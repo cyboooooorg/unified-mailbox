@@ -3,8 +3,8 @@
 Issue: #19, first part (19a: the port, no adapter). Related: #62 (i18n,
 classifier contract), #63 (`Category::Unknown`), #19b (Claude API
 adapter, same issue), #20 (Claude Code CLI adapter), #21 (resilience and
-budget), #71 (OpenAI-compatible adapter), #22 (process a mail), #50 and
-#31 (history).
+budget), #71 (OpenAI-compatible adapter), #22 (process a mail), and the
+history issues #50 and #31.
 
 ## Intent
 
@@ -135,6 +135,14 @@ In `classification.rs`, next to `Classification`:
   (`classifier_unknown_category`, `classifier_unknown_priority`), as
   for `TagError`.
 - `NoAnswer { Refused, Truncated }`.
+
+### `ports`
+
+New `classifier.rs`, re-exported from `lib.rs`. Usage types live here,
+not in `domain`: the domain model design already keeps token usage and
+model out of the domain as a classifier port concern
+(`2026-11-19-domain-model-design.md`).
+
 - `Usage { input_tokens: u64, output_tokens: u64, served_model:
   Option<String>, billing: Billing, cost: Option<Cost> }`.
   - `Billing { Api, Subscription }`, with the storage codes of
@@ -143,10 +151,6 @@ In `classification.rs`, next to `Classification`:
   - `Cost`: an exact amount in nano-dollars (`u64`), so per-token
     prices such as 0.10 USD per million tokens stay integers. (Our
     call.)
-
-### `ports`
-
-New `classifier.rs`, re-exported from `lib.rs`:
 
 - `MailToClassify { sender: Option<EmailAddress>, sender_name:
   Option<String>, recipients: Vec<EmailAddress>, received_at:
