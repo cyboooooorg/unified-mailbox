@@ -234,6 +234,25 @@ mod tests {
     }
 
     #[test]
+    fn flags_and_priorities_are_carried_over() {
+        let a = ClassifierAnswer {
+            needs_reply: false,
+            is_phishing: true,
+            ..answer()
+        };
+        let c = Classification::from_answer(a, &tags()).unwrap();
+        assert!(!c.needs_reply);
+        assert!(c.is_phishing);
+        for p in [Priority::High, Priority::Normal, Priority::Low] {
+            let a = ClassifierAnswer {
+                priority: p.as_code().to_owned(),
+                ..answer()
+            };
+            assert_eq!(Classification::from_answer(a, &tags()).unwrap().priority, p);
+        }
+    }
+
+    #[test]
     fn category_outside_the_tags_is_rejected() {
         assert_eq!(
             Classification::from_answer(with_category("news"), &tags()),
