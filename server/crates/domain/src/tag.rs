@@ -1,4 +1,4 @@
-//! Tags: the categories Claude sorts mails into, with a stable key.
+//! Tags: the categories the classifier sorts mails into, with a stable key.
 
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
@@ -133,7 +133,7 @@ impl TagName {
     }
 }
 
-/// What a tag is for, given to Claude: trimmed, 1 to 500 characters.
+/// What a tag is for, given to the classifier: trimmed, 1 to 500 characters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TagDescription(String);
 

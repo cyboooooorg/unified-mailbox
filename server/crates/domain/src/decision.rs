@@ -42,9 +42,9 @@ pub struct DecisionInput<'a> {
 /// Archives a new inbox mail of a thread the user muted, unless it is
 /// locked.
 ///
-/// It runs before any classification, so a mail Claude refused or never
-/// saw is archived too. Muting is the user's own choice: the caller
-/// applies this move even in dry-run mode.
+/// It runs before any classification, so a mail the classifier refused
+/// or never saw is archived too. Muting is the user's own choice: the
+/// caller applies this move even in dry-run mode.
 pub fn muted_thread_move(location: &Location, locked: bool, thread_muted: bool) -> Option<Move> {
     (thread_muted && !locked && *location == Location::Inbox).then_some(Move::Archive)
 }
