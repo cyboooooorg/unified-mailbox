@@ -8,7 +8,8 @@ use thiserror::Error;
 use crate::tag::{Tag, TagKey};
 
 /// The category stored for a mail: the tag of its classification, or
-/// `Unknown` when the classifier refused to classify it. A
+/// `Unknown` when the classifier gave none (refused, or answered too
+/// long and was cut: see [`NoAnswer`]). A
 /// [`Classification`] always names a tag.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Category {
@@ -146,6 +147,7 @@ pub enum AnswerError {
     /// The category is not the key of a live tag.
     #[error("classifier_unknown_category")]
     UnknownCategory,
+    /// The priority is not a known code.
     #[error("classifier_unknown_priority")]
     UnknownPriority,
 }

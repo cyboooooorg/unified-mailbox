@@ -93,6 +93,9 @@ pub struct ClassifyRequest {
 /// What a classifier returns when the call itself worked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClassifierOutcome {
+    /// Built with `Classification::from_answer` against `request.tags`,
+    /// never field by field: that check is what keeps a category outside
+    /// the live tags from reaching the caller.
     Classified {
         classification: Classification,
         usage: Usage,

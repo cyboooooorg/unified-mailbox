@@ -78,8 +78,9 @@ Modules of the `domain` crate:
     `notification`, `newsletter`, `promotion`, `spam`. Their display name
     is translated by the client until the user renames them.
 - `classification`: `Category` (`Tag(TagKey)` or `Unknown`, the
-  category stored for a mail; `Unknown` means the classifier refused it,
-  see `2026-11-27-category-unknown-design.md`), `Priority` (`High`,
+  category stored for a mail; `Unknown` means the classifier refused it
+  or its answer was truncated, see `2026-11-27-category-unknown-design.md`
+  and `2026-11-27-classifier-port-design.md`), `Priority` (`High`,
   `Normal`, `Low`), `SpamConfidence` (0 to 100, `clamped` from any
   integer), `Classification { category: TagKey, priority, needs_reply,
   is_phishing, spam_confidence, summary, reason }`. Token usage and model
