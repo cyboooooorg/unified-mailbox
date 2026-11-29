@@ -2,6 +2,7 @@
 //! the `testing` feature, for other crates' tests. Never used in the
 //! server binary.
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -10,8 +11,9 @@ use domain::{Device, DeviceId, Event, Job, JobId, JobProgress, JobStatus, Langua
 use futures_core::stream::BoxStream;
 use futures_util::StreamExt;
 use ports::{
-    BusMessage, Clock, DeviceRepository, EventBus, JobRepository, NewDevice, NewJob,
-    NewPairingCode, RepositoryError, SecretGenerator, SettingsRepository,
+    BusMessage, Classifier, ClassifierError, ClassifierOutcome, ClassifyRequest, Clock,
+    DeviceRepository, EventBus, JobRepository, NewDevice, NewJob, NewPairingCode, RepositoryError,
+    SecretGenerator, SettingsRepository,
 };
 
 /// A clock that stays at the instant it is given until moved.
@@ -449,5 +451,121 @@ impl SettingsRepository for InMemorySettings {
         state.language = Some(language);
         state.sets += 1;
         Ok(())
+    }
+}
+
+type ClassifierResult = Result<ClassifierOutcome, ClassifierError>;
+
+/// A [`Classifier`] that returns the results it was given, oldest first,
+/// and records every request. With nothing left to return it fails with
+/// [`ClassifierError::Failed`], so a test that calls it once too often
+/// fails on its assertions.
+#[derive(Debug, Default)]
+pub struct ScriptedClassifier {
+    results: Mutex<VecDeque<ClassifierResult>>,
+    requests: Mutex<Vec<ClassifyRequest>>,
+}
+
+impl ScriptedClassifier {
+    pub fn new() -> ScriptedClassifier {
+        ScriptedClassifier::default()
+    }
+
+    /// Queues the result of a later call.
+    pub fn push(&self, result: ClassifierResult) {
+        self.results.lock().unwrap().push_back(result);
+    }
+
+    /// The requests received so far, in order.
+    pub fn requests(&self) -> Vec<ClassifyRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Classifier for ScriptedClassifier {
+    async fn classify(&self, request: &ClassifyRequest) -> ClassifierResult {
+        self.requests.lock().unwrap().push(request.clone());
+        self.results.lock().unwrap().pop_front().unwrap_or_else(|| {
+            Err(ClassifierError::Failed {
+                detail: "no scripted result".to_owned(),
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+    use domain::{Color, EmailAddress, NoAnswer, Tag, TagDescription, TagKey, TagName};
+    use ports::{Billing, MailToClassify, Usage};
+
+    use super::*;
+
+    fn request(language: Language) -> ClassifyRequest {
+        ClassifyRequest {
+            mail: MailToClassify {
+                sender: Some(EmailAddress::parse("alice@example.com").unwrap()),
+                sender_name: Some("Alice".to_owned()),
+                recipients: vec![],
+                received_at: Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap(),
+                subject: "Invented subject".to_owned(),
+                has_unsubscribe: false,
+                body: "Invented body.".to_owned(),
+            },
+            tags: vec![Tag {
+                key: TagKey::from_stored("work").unwrap(),
+                name: TagName::parse("Work").unwrap(),
+                description: TagDescription::parse("Invented description.").unwrap(),
+                color: Color::default_color(),
+            }],
+            language,
+        }
+    }
+
+    fn usage() -> Usage {
+        Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            served_model: None,
+            billing: Billing::Api,
+            cost: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn scripted_classifier_returns_results_in_order() {
+        let classifier = ScriptedClassifier::new();
+        let refused = Ok(ClassifierOutcome::NoAnswer {
+            kind: NoAnswer::Refused,
+            usage: usage(),
+        });
+        let unavailable = Err(ClassifierError::Unavailable {
+            detail: "down".to_owned(),
+            retry_at: None,
+        });
+        classifier.push(refused.clone());
+        classifier.push(unavailable.clone());
+        let req = request(Language::En);
+        assert_eq!(classifier.classify(&req).await, refused);
+        assert_eq!(classifier.classify(&req).await, unavailable);
+    }
+
+    #[tokio::test]
+    async fn scripted_classifier_records_requests() {
+        let classifier = ScriptedClassifier::new();
+        let req = request(Language::Fr);
+        let _ = classifier.classify(&req).await;
+        let requests = classifier.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].language, Language::Fr);
+        assert_eq!(requests[0].tags, req.tags);
+    }
+
+    #[tokio::test]
+    async fn scripted_classifier_fails_when_empty() {
+        let classifier = ScriptedClassifier::new();
+        let result = classifier.classify(&request(Language::En)).await;
+        assert!(matches!(result, Err(ClassifierError::Failed { .. })));
     }
 }
