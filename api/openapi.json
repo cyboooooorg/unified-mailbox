@@ -794,7 +794,7 @@
             }
           },
           "422": {
-            "description": "Invalid `move_to`",
+            "description": "Invalid `move_to` or query string",
             "content": {
               "application/json": {
                 "schema": {

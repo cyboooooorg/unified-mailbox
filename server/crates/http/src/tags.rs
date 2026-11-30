@@ -3,7 +3,7 @@
 
 use application::TagSummary;
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use serde::{Deserialize, Deserializer, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -12,7 +12,7 @@ use utoipa_axum::routes;
 
 use crate::auth::CurrentDevice;
 use crate::error::{ApiError, ErrorBody};
-use crate::extract::{ApiJson, ApiPath};
+use crate::extract::{ApiJson, ApiPath, ApiQuery};
 use crate::state::AppState;
 
 /// A tag. `name` and `description` are null for a default tag the user
@@ -164,14 +164,14 @@ async fn update_tag(
         (status = 401, description = "Missing or invalid token", body = ErrorBody),
         (status = 404, description = "Unknown or malformed key", body = ErrorBody),
         (status = 409, description = "The tag is protected (`tag_protected`) or listed in ARCHIVE_CATEGORIES (`tag_in_use`)", body = ErrorBody),
-        (status = 422, description = "Invalid `move_to`", body = ErrorBody),
+        (status = 422, description = "Invalid `move_to` or query string", body = ErrorBody),
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn delete_tag(
     CurrentDevice(_): CurrentDevice,
     State(state): State<AppState>,
     ApiPath(key): ApiPath<String>,
-    Query(query): Query<DeleteTagQuery>,
+    ApiQuery(query): ApiQuery<DeleteTagQuery>,
 ) -> Result<StatusCode, ApiError> {
     state
         .delete_tag

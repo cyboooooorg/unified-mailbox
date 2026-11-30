@@ -272,3 +272,101 @@ async fn every_tag_route_needs_a_token() {
         assert_eq!(res.status(), 401, "{method} {uri}");
     }
 }
+
+#[tokio::test]
+async fn delete_archive_tag_is_409_tag_in_use() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let res = send_auth(&h.router, "DELETE", "/api/v1/tags/newsletter", &token).await;
+    assert_eq!(res.status(), 409);
+    assert_eq!(json(res).await["error"]["code"], "tag_in_use");
+    assert_eq!(list(&h, &token).await.len(), 8);
+}
+
+#[tokio::test]
+async fn delete_with_a_bad_query_string_is_422_with_the_api_error() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let res = send_auth(
+        &h.router,
+        "DELETE",
+        "/api/v1/tags/promotion?move_to=a&move_to=b",
+        &token,
+    )
+    .await;
+    assert_eq!(res.status(), 422);
+    assert_eq!(json(res).await["error"]["code"], "invalid_request");
+    assert_eq!(list(&h, &token).await.len(), 8);
+}
+
+#[tokio::test]
+async fn update_to_another_tags_name_is_409_tag_name_taken() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    with_body(
+        &h,
+        &token,
+        "POST",
+        URI,
+        r#"{"name":"Travel","description":"Trips."}"#,
+    )
+    .await;
+    let res = with_body(
+        &h,
+        &token,
+        "PUT",
+        "/api/v1/tags/work",
+        r##"{"name":"Office","description":null,"color":"#1971c2"}"##,
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    let res = with_body(
+        &h,
+        &token,
+        "PUT",
+        "/api/v1/tags/travel",
+        r##"{"name":"OFFICE","description":"Trips.","color":"#1971c2"}"##,
+    )
+    .await;
+    assert_eq!(res.status(), 409);
+    assert_eq!(json(res).await["error"]["code"], "tag_name_taken");
+}
+
+#[tokio::test]
+async fn update_with_an_invalid_color_is_422() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let res = with_body(
+        &h,
+        &token,
+        "PUT",
+        "/api/v1/tags/work",
+        r#"{"name":"Office","description":"Text","color":"red"}"#,
+    )
+    .await;
+    assert_eq!(res.status(), 422);
+    assert_eq!(json(res).await["error"]["code"], "invalid_request");
+}
+
+#[tokio::test]
+async fn update_sets_name_description_and_color_and_keeps_the_key() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let res = with_body(
+        &h,
+        &token,
+        "PUT",
+        "/api/v1/tags/work",
+        r##"{"name":"Office","description":"Desk jobs.","color":"#AABBCC"}"##,
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    let tag = json(res).await;
+    assert_eq!(tag["key"], "work");
+    assert_eq!(tag["name"], "Office");
+    assert_eq!(tag["description"], "Desk jobs.");
+    assert_eq!(tag["color"], "#aabbcc");
+    let stored = list(&h, &token).await;
+    let work = stored.iter().find(|t| t["key"] == "work").unwrap();
+    assert_eq!(work["name"], "Office");
+}

@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,6 +12,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, Response};
 use chrono::{TimeZone, Utc};
+use domain::TagKey;
 use events_memory::MemoryBus;
 use http_api::AppState;
 use tower::ServiceExt;
@@ -57,7 +59,7 @@ fn harness_parts(capacity: usize) -> (Harness, Arc<InMemoryDevices>) {
             events: bus.clone(),
             settings: Arc::new(InMemorySettings::new()),
             tags: tags.clone(),
-            archive_tags: Default::default(),
+            archive_tags: BTreeSet::from([TagKey::from_stored("newsletter").unwrap()]),
             job_ends: Arc::new(UnsavedJobEnds::new()),
         },
         shutdown_rx,

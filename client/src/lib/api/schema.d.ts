@@ -1101,7 +1101,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
-            /** @description Invalid `move_to` */
+            /** @description Invalid `move_to` or query string */
             422: {
                 headers: {
                     [name: string]: unknown;

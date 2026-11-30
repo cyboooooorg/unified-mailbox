@@ -1,7 +1,7 @@
 //! Extractors whose rejections use the API error format.
 
-use axum::extract::rejection::{JsonRejection, PathRejection};
-use axum::extract::{FromRequest, FromRequestParts, Json, Path, Request};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::extract::{FromRequest, FromRequestParts, Json, Path, Query, Request};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use serde::de::DeserializeOwned;
@@ -54,5 +54,25 @@ where
             .await
             .map(|Path(value)| ApiPath(value))
             .map_err(|_: PathRejection| ApiError::new(ErrorCode::NotFound, "not found"))
+    }
+}
+
+/// `axum::extract::Query` whose rejection is a 422 `invalid_request`.
+pub struct ApiQuery<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for ApiQuery<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        Query::<T>::from_request_parts(parts, state)
+            .await
+            .map(|Query(value)| ApiQuery(value))
+            .map_err(|_: QueryRejection| {
+                ApiError::new(ErrorCode::InvalidRequest, "invalid query string")
+            })
     }
 }
