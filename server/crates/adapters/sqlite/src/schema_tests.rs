@@ -9,6 +9,12 @@ use crate::store::test_store;
 
 const AT: &str = "'2026-11-25T08:30:00.000Z'";
 
+/// A distinct `position` for each tag a test inserts.
+fn tag_position() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 async fn exec(pool: &SqlitePool, sql: &str) -> Result<(), sqlx::Error> {
     sqlx::query(sql).execute(pool).await.map(|_| ())
 }
@@ -121,8 +127,9 @@ async fn unknown_codes_are_rejected() {
     assert!(exec(w, &audit("robot")).await.is_err());
     let tag = |key: &str, color: &str| {
         format!(
-            "INSERT INTO tags (key, name, name_folded, description, color, created_at) \
-             VALUES ('{key}', '{key}', '{key}', 'A tag', '{color}', {AT})"
+            "INSERT INTO tags (key, position, name, name_folded, description, color, created_at) \
+             VALUES ('{key}', {}, '{key}', '{key}', 'A tag', '{color}', {AT})",
+            tag_position()
         )
     };
     assert!(exec(w, &tag("red", "red")).await.is_err());
@@ -231,8 +238,9 @@ async fn tag_names_unique_when_folded() {
     let w = store.write();
     let tag = |key: &str, name: &str, folded: &str| {
         format!(
-            "INSERT INTO tags (key, name, name_folded, description, color, created_at) \
-             VALUES ('{key}', '{name}', '{folded}', 'A tag', '#868e96', {AT})"
+            "INSERT INTO tags (key, position, name, name_folded, description, color, created_at) \
+             VALUES ('{key}', {}, '{name}', '{folded}', 'A tag', '#868e96', {AT})",
+            tag_position()
         )
     };
     exec(w, &tag("ecole", "École", "école")).await.unwrap();
@@ -379,8 +387,9 @@ async fn keys_reject_null_and_duplicates() {
     let a = account(w, "gmail", "alice@example.com").await.unwrap();
     let tag = |key: &str, folded: &str| {
         format!(
-            "INSERT INTO tags (key, name, name_folded, description, color, created_at) \
-             VALUES ({key}, 'Name', '{folded}', 'A tag', '#868e96', {AT})"
+            "INSERT INTO tags (key, position, name, name_folded, description, color, created_at) \
+             VALUES ({key}, {}, 'Name', '{folded}', 'A tag', '#868e96', {AT})",
+            tag_position()
         )
     };
     assert!(exec(w, &tag("NULL", "n1")).await.is_err());
@@ -429,8 +438,9 @@ async fn tag_color_is_six_hex_digits() {
     let w = store.write();
     let tag = |key: &str, color: &str| {
         format!(
-            "INSERT INTO tags (key, name, name_folded, description, color, created_at) \
-             VALUES ('{key}', '{key}', '{key}', 'A tag', '{color}', {AT})"
+            "INSERT INTO tags (key, position, name, name_folded, description, color, created_at) \
+             VALUES ('{key}', {}, '{key}', '{key}', 'A tag', '{color}', {AT})",
+            tag_position()
         )
     };
     assert!(exec(w, &tag("five", "#abcde")).await.is_err());
@@ -446,10 +456,58 @@ async fn timestamps_are_required() {
     assert!(
         exec(
             w,
-            "INSERT INTO tags (key, name, name_folded, description, color, created_at) \
-             VALUES ('k', 'k', 'k', 'A tag', '#868e96', NULL)"
+            "INSERT INTO tags (key, position, name, name_folded, description, color, created_at) \
+             VALUES ('k', 1, 'k', 'k', 'A tag', '#868e96', NULL)"
         )
         .await
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn tag_text_may_be_null_and_several_null_names_coexist() {
+    let (store, _dir) = test_store().await;
+    let w = store.write();
+    exec(
+        w,
+        &format!("INSERT INTO tags (key, position, name, name_folded, description, color, created_at) VALUES ('work', 1, NULL, NULL, NULL, '#1971c2', {AT})"),
+    )
+    .await
+    .unwrap();
+    exec(
+        w,
+        &format!("INSERT INTO tags (key, position, name, name_folded, description, color, created_at) VALUES ('spam', 2, NULL, NULL, NULL, '#c92a2a', {AT})"),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn tag_name_and_folded_name_are_null_together() {
+    let (store, _dir) = test_store().await;
+    let w = store.write();
+    let tag = |name: &str, folded: &str| {
+        format!(
+            "INSERT INTO tags (key, position, name, name_folded, description, color, created_at) \
+             VALUES ('k', 1, {name}, {folded}, NULL, '#1971c2', {AT})"
+        )
+    };
+    assert!(exec(w, &tag("'Work'", "NULL")).await.is_err());
+    assert!(exec(w, &tag("NULL", "'work'")).await.is_err());
+    exec(w, &tag("'Work'", "'work'")).await.unwrap();
+}
+
+#[tokio::test]
+async fn tag_position_is_required_and_unique() {
+    let (store, _dir) = test_store().await;
+    let w = store.write();
+    let tag = |key: &str, position: &str| {
+        format!(
+            "INSERT INTO tags (key, position, name, name_folded, description, color, created_at) \
+             VALUES ('{key}', {position}, NULL, NULL, NULL, '#1971c2', {AT})"
+        )
+    };
+    assert!(exec(w, &tag("a", "NULL")).await.is_err());
+    exec(w, &tag("a", "1")).await.unwrap();
+    assert!(exec(w, &tag("b", "1")).await.is_err());
 }
