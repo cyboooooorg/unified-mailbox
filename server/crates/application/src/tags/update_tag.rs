@@ -29,10 +29,8 @@ impl UpdateTag {
         let name = name.map(TagName::parse).transpose()?;
         let description = description.map(TagDescription::parse).transpose()?;
         let tag = Tag::new(key, name, description, Color::parse(color)?)?;
-        if !self.0.tags.update(&tag).await? {
-            return Err(TagUseCaseError::NotFound);
-        }
-        self.0.events.publish(Event::TagsChanged);
+        // Read before the write: once it is saved, a failing read must not
+        // turn into a 500. A count a moment old is acceptable.
         let mail_count = self
             .0
             .tags
@@ -41,6 +39,10 @@ impl UpdateTag {
             .get(&tag.key)
             .copied()
             .unwrap_or(0);
+        if !self.0.tags.update(&tag).await? {
+            return Err(TagUseCaseError::NotFound);
+        }
+        self.0.events.publish(Event::TagsChanged);
         Ok(TagSummary { tag, mail_count })
     }
 }

@@ -16,7 +16,7 @@ use futures_util::StreamExt;
 use ports::{
     BusMessage, Classifier, ClassifierError, ClassifierOutcome, ClassifyRequest, Clock,
     DeviceRepository, EventBus, JobRepository, NewDevice, NewJob, NewPairingCode, RepositoryError,
-    SecretGenerator, SettingsRepository, TagRepository, TagWriteError,
+    SecretGenerator, SettingsRepository, TagDeleted, TagRepository, TagWriteError,
 };
 
 /// A clock that stays at the instant it is given until moved.
@@ -464,6 +464,8 @@ struct TagsState {
     /// Mails per category; `None` is uncategorized.
     mails: HashMap<Option<TagKey>, u64>,
     fail_writes: bool,
+    /// Inserts still to refuse with `KeyTaken`.
+    key_taken_inserts: u32,
 }
 
 /// A [`TagRepository`] in memory, with the semantics of the SQLite one:
@@ -507,6 +509,12 @@ impl InMemoryTags {
     pub fn fail_writes(&self, fail: bool) {
         self.0.lock().unwrap().fail_writes = fail;
     }
+
+    /// Makes the next insert answer `KeyTaken`, as when a concurrent
+    /// create took the key first.
+    pub fn fail_next_insert_with_key_taken(&self) {
+        self.0.lock().unwrap().key_taken_inserts += 1;
+    }
 }
 
 fn name_clash(tags: &[(i64, Tag)], tag: &Tag) -> bool {
@@ -538,8 +546,12 @@ impl TagRepository for InMemoryTags {
         if state.fail_writes {
             return Err(failure("tags write failed").into());
         }
+        if state.key_taken_inserts > 0 {
+            state.key_taken_inserts -= 1;
+            return Err(TagWriteError::KeyTaken);
+        }
         if state.tags.iter().any(|(_, t)| t.key == tag.key) {
-            return Err(failure("tag key already stored").into());
+            return Err(TagWriteError::KeyTaken);
         }
         if name_clash(&state.tags, tag) {
             return Err(TagWriteError::NameTaken);
@@ -570,18 +582,23 @@ impl TagRepository for InMemoryTags {
         &self,
         key: &TagKey,
         move_to: Option<&TagKey>,
-    ) -> Result<bool, RepositoryError> {
+    ) -> Result<TagDeleted, RepositoryError> {
         let mut state = self.0.lock().unwrap();
         if state.fail_writes {
             return Err(failure("tags write failed"));
         }
         let Some(index) = state.tags.iter().position(|(_, t)| &t.key == key) else {
-            return Ok(false);
+            return Ok(TagDeleted::NotFound);
         };
+        if let Some(target) = move_to
+            && !state.tags.iter().any(|(_, t)| &t.key == target)
+        {
+            return Ok(TagDeleted::MoveToMissing);
+        }
         state.tags.remove(index);
         let moved = state.mails.remove(&Some(key.clone())).unwrap_or(0);
         *state.mails.entry(move_to.cloned()).or_default() += moved;
-        Ok(true)
+        Ok(TagDeleted::Deleted)
     }
 
     async fn seed_if_empty(

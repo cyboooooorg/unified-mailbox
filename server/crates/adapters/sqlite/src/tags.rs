@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use domain::{Color, Tag, TagDescription, TagKey, TagName};
-use ports::{RepositoryError, TagRepository, TagWriteError};
+use ports::{RepositoryError, TagDeleted, TagRepository, TagWriteError};
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 
@@ -26,6 +26,11 @@ fn write_error(err: sqlx::Error) -> TagWriteError {
         && db.message().contains("tags.name_folded")
     {
         return TagWriteError::NameTaken;
+    }
+    if let sqlx::Error::Database(db) = &err
+        && db.message().contains("tags.key")
+    {
+        return TagWriteError::KeyTaken;
     }
     TagWriteError::Repository(fail(err))
 }
@@ -112,7 +117,7 @@ impl TagRepository for Store {
         &self,
         key: &TagKey,
         move_to: Option<&TagKey>,
-    ) -> Result<bool, RepositoryError> {
+    ) -> Result<TagDeleted, RepositoryError> {
         let mut tx = self.write().begin().await.map_err(fail)?;
         let done = sqlx::query("DELETE FROM tags WHERE key = ?")
             .bind(key.as_str())
@@ -120,7 +125,18 @@ impl TagRepository for Store {
             .await
             .map_err(fail)?;
         if done.rows_affected() == 0 {
-            return Ok(false);
+            return Ok(TagDeleted::NotFound);
+        }
+        if let Some(target) = move_to {
+            let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM tags WHERE key = ?")
+                .bind(target.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(fail)?;
+            if exists.is_none() {
+                // Dropping the transaction rolls the delete back.
+                return Ok(TagDeleted::MoveToMissing);
+            }
         }
         sqlx::query("UPDATE mails SET category = ? WHERE category = ?")
             .bind(move_to.map(TagKey::as_str))
@@ -129,7 +145,7 @@ impl TagRepository for Store {
             .await
             .map_err(fail)?;
         tx.commit().await.map_err(fail)?;
-        Ok(true)
+        Ok(TagDeleted::Deleted)
     }
 
     async fn seed_if_empty(
@@ -253,7 +269,10 @@ mod tests {
         assert_eq!(keys.len(), 8);
         assert_eq!(keys, expected);
         assert!(!store.seed_if_empty(&defaults, t0()).await.unwrap());
-        assert!(store.delete(&key("work"), None).await.unwrap());
+        assert_eq!(
+            store.delete(&key("work"), None).await.unwrap(),
+            TagDeleted::Deleted
+        );
         assert!(!store.seed_if_empty(&defaults, t0()).await.unwrap());
         assert!(store.find(&key("work")).await.unwrap().is_none());
     }
@@ -363,11 +382,12 @@ mod tests {
         mail_in(w, a, "'newsletter'", "'inbox'").await;
         mail_in(w, a, "'newsletter'", "'inbox'").await;
         let promotion = key("promotion");
-        assert!(
+        assert_eq!(
             store
                 .delete(&key("newsletter"), Some(&promotion))
                 .await
-                .unwrap()
+                .unwrap(),
+            TagDeleted::Deleted
         );
         assert_eq!(categories(w).await, vec![Some("promotion".to_string()); 2]);
         assert!(store.find(&key("newsletter")).await.unwrap().is_none());
@@ -380,7 +400,10 @@ mod tests {
         let a = account(w, "gmail", "alice@example.com").await.unwrap();
         mail_in(w, a, "'newsletter'", "'inbox'").await;
         mail_in(w, a, "'newsletter'", "'inbox'").await;
-        assert!(store.delete(&key("newsletter"), None).await.unwrap());
+        assert_eq!(
+            store.delete(&key("newsletter"), None).await.unwrap(),
+            TagDeleted::Deleted
+        );
         assert_eq!(categories(w).await, vec![None, None]);
     }
 
@@ -391,14 +414,45 @@ mod tests {
         let a = account(w, "gmail", "alice@example.com").await.unwrap();
         mail_in(w, a, "'work'", "'inbox'").await;
         mail_in(w, a, "'newsletter'", "'inbox'").await;
-        assert!(store.delete(&key("newsletter"), None).await.unwrap());
+        assert_eq!(
+            store.delete(&key("newsletter"), None).await.unwrap(),
+            TagDeleted::Deleted
+        );
         assert_eq!(categories(w).await, vec![Some("work".to_string()), None]);
     }
 
     #[tokio::test]
     async fn delete_of_a_missing_key_returns_false() {
         let (store, _dir) = seeded().await;
-        assert!(!store.delete(&key("travel"), None).await.unwrap());
+        assert_eq!(
+            store.delete(&key("travel"), None).await.unwrap(),
+            TagDeleted::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_with_missing_move_to_changes_nothing() {
+        let (store, _dir) = seeded().await;
+        let w = store.write();
+        let a = account(w, "gmail", "alice@example.com").await.unwrap();
+        mail_in(w, a, "'newsletter'", "'inbox'").await;
+        let gone = key("gone");
+        assert_eq!(
+            store.delete(&key("newsletter"), Some(&gone)).await.unwrap(),
+            TagDeleted::MoveToMissing
+        );
+        assert!(store.find(&key("newsletter")).await.unwrap().is_some());
+        assert_eq!(categories(w).await, vec![Some("newsletter".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn insert_of_an_existing_key_is_key_taken() {
+        let (store, _dir) = seeded().await;
+        let err = store
+            .insert(&user_tag("work", "Brand new"), t0())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TagWriteError::KeyTaken));
     }
 
     #[tokio::test]

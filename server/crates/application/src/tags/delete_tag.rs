@@ -1,4 +1,5 @@
 use domain::{Event, TagKey};
+use ports::TagDeleted;
 
 use super::TagUseCaseError;
 use crate::Deps;
@@ -41,8 +42,10 @@ impl DeleteTag {
                 Some(target)
             }
         };
-        if !self.0.tags.delete(&key, target.as_ref()).await? {
-            return Err(TagUseCaseError::NotFound);
+        match self.0.tags.delete(&key, target.as_ref()).await? {
+            TagDeleted::Deleted => {}
+            TagDeleted::NotFound => return Err(TagUseCaseError::NotFound),
+            TagDeleted::MoveToMissing => return Err(TagUseCaseError::InvalidMoveTo),
         }
         self.0.events.publish(Event::TagsChanged);
         Ok(())

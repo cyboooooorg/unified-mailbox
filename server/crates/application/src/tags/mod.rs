@@ -56,6 +56,9 @@ impl From<ports::TagWriteError> for TagUseCaseError {
     fn from(err: ports::TagWriteError) -> Self {
         match err {
             ports::TagWriteError::NameTaken => TagUseCaseError::NameTaken,
+            ports::TagWriteError::KeyTaken => {
+                TagUseCaseError::Repository(RepositoryError("tag key already stored".into()))
+            }
             ports::TagWriteError::Repository(err) => TagUseCaseError::Repository(err),
         }
     }
@@ -331,6 +334,64 @@ mod tests {
                 "{k}"
             );
         }
+        assert!(f.bus.events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_checks_run_in_order() {
+        let f = fixture();
+        assert!(matches!(
+            f.delete("spam", Some("nope")).await,
+            Err(TagUseCaseError::Protected)
+        ));
+        assert!(matches!(
+            f.delete("newsletter", Some("nope")).await,
+            Err(TagUseCaseError::InUse)
+        ));
+        assert!(f.bus.events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_retries_when_the_key_was_taken_meanwhile() {
+        let f = fixture();
+        f.tags.fail_next_insert_with_key_taken();
+        let created = f.create("Travel").await.unwrap();
+        assert_eq!(created.tag.key.as_str(), "travel");
+        assert_eq!(changed(&f), 1);
+        assert_eq!(f.list().await.len(), 9);
+    }
+
+    #[tokio::test]
+    async fn create_gives_up_after_three_key_clashes() {
+        let f = fixture();
+        for _ in 0..3 {
+            f.tags.fail_next_insert_with_key_taken();
+        }
+        assert!(matches!(
+            f.create("Travel").await,
+            Err(TagUseCaseError::Repository(_))
+        ));
+        assert!(f.bus.events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_deleted_default_key_is_not_reused() {
+        let f = fixture();
+        f.delete("work", None).await.unwrap();
+        let created = f.create("Work").await.unwrap();
+        assert_eq!(created.tag.key.as_str(), "work-2");
+        assert!(!created.tag.is_default());
+    }
+
+    #[tokio::test]
+    async fn update_returns_the_mail_count() {
+        let f = fixture();
+        f.tags.add_mails(&key("work"), 3);
+        let updated = UpdateTag::new(f.deps.clone())
+            .execute("work", Some("Office"), None, "#1971c2")
+            .await
+            .unwrap();
+        assert_eq!(updated.mail_count, 3);
     }
 
     #[tokio::test]

@@ -119,6 +119,8 @@ From `app/tags.py`, `app/main.py:1295-1360`, `app/db.py` and the tests:
     422.
   - Provider labels already on those mails are left to #16 and #22,
     which decide how labels are written and replaced.
+- **A default key is never given to a user tag**, even after the
+  default was deleted: `is_default` goes by key.
 - **A tag in `ARCHIVE_CATEGORIES` cannot be deleted** (409
   `tag_in_use`). Mailbot left a dead key in the setting. The use case
   receives the archive set from `SpamPolicy` as a value.

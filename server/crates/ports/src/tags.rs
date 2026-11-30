@@ -13,8 +13,21 @@ pub enum TagWriteError {
     /// Another tag has the same name, compared case-insensitively.
     #[error("tag_name_taken")]
     NameTaken,
+    /// Another tag has the same key (a concurrent create derived it too).
+    #[error("tag_key_taken")]
+    KeyTaken,
     #[error(transparent)]
     Repository(#[from] RepositoryError),
+}
+
+/// The outcome of [`TagRepository::delete`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagDeleted {
+    Deleted,
+    /// The key does not exist; nothing changed.
+    NotFound,
+    /// `move_to` does not exist (any more); nothing changed.
+    MoveToMissing,
 }
 
 /// The tags of the user, in display order.
@@ -34,10 +47,14 @@ pub trait TagRepository: Send + Sync {
     async fn update(&self, tag: &Tag) -> Result<bool, TagWriteError>;
 
     /// Deletes the tag and, in the same transaction, sets the category of
-    /// its mails to `move_to`, or NULL. `Ok(false)` when the key does not
-    /// exist.
-    async fn delete(&self, key: &TagKey, move_to: Option<&TagKey>)
-    -> Result<bool, RepositoryError>;
+    /// its mails to `move_to`, or NULL. `move_to` is checked inside the
+    /// transaction: when it does not exist, nothing changes
+    /// (`MoveToMissing`).
+    async fn delete(
+        &self,
+        key: &TagKey,
+        move_to: Option<&TagKey>,
+    ) -> Result<TagDeleted, RepositoryError>;
 
     /// Inserts `tags` with positions 1.. when the table is empty, in one
     /// transaction; `Ok(true)` when it seeded.
