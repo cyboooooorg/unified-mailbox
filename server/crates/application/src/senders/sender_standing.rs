@@ -23,7 +23,7 @@ impl SenderStanding {
 
     /// Reads the stored patterns on each call, so a pattern added through
     /// the API counts at once. `known` is always asked, even for a trusted
-    /// sender: a trusted sender that fails DMARC is still not known.
+    /// sender, so the caller gets both facts in one call.
     /// `exclude` is the mail being judged, left out of the known check.
     pub async fn execute(
         &self,

@@ -103,7 +103,7 @@ from (`server/.env` with the command above) to start.
 | `SPAM_THRESHOLD` | `90` | Spam or phishing confidence, from 0 to 100, at or above which a mail goes to the junk folder. |
 | `PROTECT_KNOWN_SENDERS` | `true` | Never send to junk a mail from a sender the user knows and that passed DMARC. |
 | `ARCHIVE_CATEGORIES` | empty | Comma-separated tag keys (such as `newsletter,promotion`) whose mails are archived once classified. `unknown` is reserved (mails the classifier refused) and rejected. Each key must be an existing tag, or the server refuses to start; to archive a user tag, create it through the API, then add its key here and restart. A listed tag cannot be deleted (`409` `tag_in_use`). |
-| `TRUSTED_SENDERS` | empty | Comma-separated addresses (`name@example.com`) or domains (`example.com`, subdomains included) whose mail is trusted. A public webmail domain such as `gmail.com` is refused (trust an address on it instead). Read-only through the API, where they show up as `config`. See [Trusted senders](#trusted-senders). |
+| `TRUSTED_SENDERS` | empty | Comma-separated addresses (`name@example.com`) or domains (`example.com`, subdomains included) whose mail is trusted, provided it passed DMARC. A public webmail domain such as `gmail.com` is refused (trust an address on it instead). Read-only through the API, where they show up as `config`. See [Trusted senders](#trusted-senders). |
 | `LISTEN_ADDR` | `127.0.0.1:8000` | Socket address (`host:port`, IPv6 as `[::1]:8000`) the API listens on. Behind Tailscale, keep the loopback address and expose it with `tailscale serve`, or use the tailnet address. In Docker, use `0.0.0.0:8000` and publish the port on the tailnet interface only. |
 | `CLIENT_DIR` | empty | Directory of the built web client, served on every path outside `/api`. It must hold an `index.html`, or the server refuses to start. Unset: the API only. See [Web client](#web-client). |
 | `RUST_LOG` | `info` | Log filter, in [`tracing-subscriber` `EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) syntax, such as `info,sqlite=debug`. Logs go to stderr. |
@@ -238,6 +238,7 @@ Every change sends a `tags_changed` event to the connected clients.
 
 A trusted sender is an address (`name@example.com`) or a domain
 (`example.com`, which also covers its subdomains) whose mail is trusted.
+A trusted sender counts only when the mail passed DMARC.
 The list holds the patterns of `TRUSTED_SENDERS`, which show up as
 `config` and cannot be removed here, then the ones added through the API
 (`user`). A pattern is trimmed and lowercased, and one leading `@` is

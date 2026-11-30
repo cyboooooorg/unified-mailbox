@@ -77,8 +77,9 @@ utoipa 5, async-trait. Client: generated types, paraglide messages.
   check. Tested in Task 1.
 - **`DELETE /trusted-senders/@Example.COM`** deletes `example.com`: the
   path goes through the same parsing as the body. Tested in Task 4.
-- **A sender trusted but failing DMARC** still needs `known`:
-  `SenderStanding` always computes both. Tested in Task 3.
+- **A sender trusted but failing DMARC**: `SenderStanding` always
+  computes both facts so the caller gets them in one call; `decide`
+  does not need `known` for a trusted sender. Tested in Task 3.
 - **A pattern both in the configuration and stored** is listed once as
   `config`, `DELETE` answers 409 and `POST` answers 409. Tested in
   Task 3.
