@@ -11,4 +11,6 @@ pub enum Event {
     DeviceRevoked(DeviceId),
     /// A setting changed: clients reload the settings.
     SettingsChanged,
+    /// A tag was created, edited or deleted: clients reload the tags.
+    TagsChanged,
 }

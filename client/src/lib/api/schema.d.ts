@@ -219,6 +219,9 @@ export interface components {
             type: "settings_changed";
         } | {
             /** @enum {string} */
+            type: "tags_changed";
+        } | {
+            /** @enum {string} */
             type: "resync";
         };
         HealthDto: {

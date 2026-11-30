@@ -637,6 +637,21 @@
           },
           {
             "type": "object",
+            "description": "The tags changed: reload them.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "tags_changed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "The subscriber missed events: reload what is shown. The stream ends\nright after it; reconnect.",
             "required": [
               "type"

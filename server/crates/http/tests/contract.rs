@@ -113,7 +113,13 @@ fn event_schema_is_a_tagged_one_of() {
     types.sort();
     assert_eq!(
         types,
-        ["device_revoked", "job", "resync", "settings_changed"]
+        [
+            "device_revoked",
+            "job",
+            "resync",
+            "settings_changed",
+            "tags_changed"
+        ]
     );
     let events = &doc["paths"]["/api/v1/events"]["get"]["responses"]["200"]["content"];
     assert!(events.get("text/event-stream").is_some(), "{events}");

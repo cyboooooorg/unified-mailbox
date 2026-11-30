@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use application::testing::{
-    FixedClock, InMemoryDevices, InMemoryJobs, InMemorySettings, SeqSecrets,
+    FixedClock, InMemoryDevices, InMemoryJobs, InMemorySettings, InMemoryTags, SeqSecrets,
 };
 use application::{Deps, UnsavedJobEnds};
 use axum::Router;
@@ -54,6 +54,8 @@ fn harness_parts(capacity: usize) -> (Harness, Arc<InMemoryDevices>) {
             jobs: jobs.clone(),
             events: bus.clone(),
             settings: Arc::new(InMemorySettings::new()),
+            tags: Arc::new(InMemoryTags::new()),
+            archive_tags: Default::default(),
             job_ends: Arc::new(UnsavedJobEnds::new()),
         },
         shutdown_rx,

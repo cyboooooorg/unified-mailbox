@@ -79,6 +79,8 @@ async fn main() -> ExitCode {
         jobs: store.clone(),
         events: Arc::new(events_memory::MemoryBus::new(events_memory::CAPACITY)),
         settings: store.clone(),
+        tags: store.clone(),
+        archive_tags: config.spam.archive.clone(),
         job_ends: Arc::new(UnsavedJobEnds::new()),
     };
 
@@ -251,7 +253,8 @@ mod tests {
     use std::path::Path;
 
     use application::testing::{
-        FixedClock, InMemoryDevices, InMemoryJobs, InMemorySettings, RecordingBus, SeqSecrets,
+        FixedClock, InMemoryDevices, InMemoryJobs, InMemorySettings, InMemoryTags, RecordingBus,
+        SeqSecrets,
     };
     use application::{GetJob, StartJob};
     use chrono::TimeZone;
@@ -273,6 +276,8 @@ mod tests {
             jobs: jobs.clone(),
             events: Arc::new(RecordingBus::new()),
             settings: Arc::new(InMemorySettings::new()),
+            tags: Arc::new(InMemoryTags::new()),
+            archive_tags: Default::default(),
             job_ends: Arc::new(UnsavedJobEnds::new()),
         };
         (deps, jobs)
