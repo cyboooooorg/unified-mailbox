@@ -138,6 +138,11 @@ struct Server {
 
 impl Server {
     fn start(dir: &Path) -> Server {
+        Server::start_with(dir, &[])
+    }
+
+    /// Starts the server with extra environment variables.
+    fn start_with(dir: &Path, vars: &[(&str, &str)]) -> Server {
         let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
         let child = Command::new(BIN)
             .current_dir(dir)
@@ -145,6 +150,7 @@ impl Server {
             .env("DATA_DIR", "./d")
             .env("LISTEN_ADDR", addr.to_string())
             .env("RUST_LOG", "off")
+            .envs(vars.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -489,4 +495,21 @@ fn tags_are_seeded_on_first_start() {
     assert_eq!(keys.len(), 8, "{body}");
     assert_eq!(keys[0], "important");
     assert_eq!(keys[7], "spam");
+}
+
+#[test]
+fn archive_categories_protect_their_tags_from_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start_with(dir.path(), &[("ARCHIVE_CATEGORIES", "newsletter")]);
+    let token = pair_device(&server, dir.path());
+    let (status, body) = request(
+        server.addr,
+        "DELETE",
+        "/api/v1/tags/newsletter",
+        &[("Authorization", &format!("Bearer {token}"))],
+        "",
+    )
+    .unwrap();
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("tag_in_use"), "{body}");
 }
