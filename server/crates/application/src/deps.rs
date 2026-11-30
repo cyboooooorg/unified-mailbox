@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use domain::TagKey;
+use domain::{TagKey, TrustedPattern};
 
 use crate::jobs::UnsavedJobEnds;
 use ports::{
-    Clock, DeviceRepository, EventBus, JobRepository, SecretGenerator, SettingsRepository,
-    TagRepository,
+    Clock, DeviceRepository, EventBus, JobRepository, KnownSenders, SecretGenerator,
+    SettingsRepository, TagRepository, TrustedSenderRepository,
 };
 
 /// What the use cases need, injected by `app`.
@@ -21,6 +21,10 @@ pub struct Deps {
     pub tags: Arc<dyn TagRepository>,
     /// `ARCHIVE_CATEGORIES`: a tag listed there cannot be deleted.
     pub archive_tags: BTreeSet<TagKey>,
+    pub trusted_senders: Arc<dyn TrustedSenderRepository>,
+    pub known_senders: Arc<dyn KnownSenders>,
+    /// `TRUSTED_SENDERS`: patterns trusted whatever is stored.
+    pub trusted_config: BTreeSet<TrustedPattern>,
     /// Job ends not written yet, shared by every use case of the process.
     pub job_ends: Arc<UnsavedJobEnds>,
 }

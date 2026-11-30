@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use application::testing::{
-    FixedClock, InMemoryDevices, InMemoryJobs, InMemorySettings, InMemoryTags, SeqSecrets,
+    FixedClock, InMemoryDevices, InMemoryJobs, InMemoryKnownSenders, InMemorySettings,
+    InMemoryTags, InMemoryTrustedSenders, SeqSecrets,
 };
 use application::{Deps, UnsavedJobEnds};
 use axum::Router;
@@ -61,6 +62,9 @@ fn harness_parts(capacity: usize) -> (Harness, Arc<InMemoryDevices>) {
             tags: tags.clone(),
             archive_tags: BTreeSet::from([TagKey::from_stored("newsletter").unwrap()]),
             job_ends: Arc::new(UnsavedJobEnds::new()),
+            trusted_senders: Arc::new(InMemoryTrustedSenders::new()),
+            known_senders: Arc::new(InMemoryKnownSenders::with(&[])),
+            trusted_config: Default::default(),
         },
         shutdown_rx,
     );

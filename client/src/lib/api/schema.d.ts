@@ -258,6 +258,9 @@ export interface components {
             type: "tags_changed";
         } | {
             /** @enum {string} */
+            type: "trusted_senders_changed";
+        } | {
+            /** @enum {string} */
             type: "resync";
         };
         HealthDto: {

@@ -5,6 +5,7 @@
 //!   listing and revocation of devices.
 //! - [`jobs`]: long operations tracked with their progress, and the event
 //!   stream that carries them to the clients.
+//! - [`senders`]: the trusted senders and the standing of a sender.
 //! - [`settings`]: the language setting, shared by all devices.
 //! - [`tags`]: the tags mail is sorted into.
 //! - `testing` (tests, or the `testing` feature): in-memory doubles of the
@@ -13,6 +14,7 @@
 mod deps;
 pub mod devices;
 pub mod jobs;
+pub mod senders;
 pub mod settings;
 pub mod tags;
 #[cfg(any(test, feature = "testing"))]
@@ -21,5 +23,6 @@ pub mod testing;
 pub use deps::Deps;
 pub use devices::*;
 pub use jobs::*;
+pub use senders::*;
 pub use settings::*;
 pub use tags::*;

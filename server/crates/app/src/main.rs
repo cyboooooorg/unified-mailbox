@@ -6,6 +6,7 @@ mod config;
 mod env;
 mod system;
 
+use std::collections::BTreeSet;
 use std::fs::DirBuilder;
 use std::path::Path;
 use std::process::ExitCode;
@@ -82,6 +83,10 @@ async fn main() -> ExitCode {
         tags: store.clone(),
         archive_tags: config.spam.archive.clone(),
         job_ends: Arc::new(UnsavedJobEnds::new()),
+        trusted_senders: store.clone(),
+        known_senders: store.clone(),
+        // Read from `TRUSTED_SENDERS` once the configuration has it.
+        trusted_config: BTreeSet::new(),
     };
 
     let code = match command {
@@ -261,8 +266,8 @@ mod tests {
     use std::path::Path;
 
     use application::testing::{
-        FixedClock, InMemoryDevices, InMemoryJobs, InMemorySettings, InMemoryTags, RecordingBus,
-        SeqSecrets,
+        FixedClock, InMemoryDevices, InMemoryJobs, InMemoryKnownSenders, InMemorySettings,
+        InMemoryTags, InMemoryTrustedSenders, RecordingBus, SeqSecrets,
     };
     use application::{GetJob, StartJob};
     use chrono::TimeZone;
@@ -287,6 +292,9 @@ mod tests {
             tags: Arc::new(InMemoryTags::new()),
             archive_tags: Default::default(),
             job_ends: Arc::new(UnsavedJobEnds::new()),
+            trusted_senders: Arc::new(InMemoryTrustedSenders::new()),
+            known_senders: Arc::new(InMemoryKnownSenders::with(&[])),
+            trusted_config: Default::default(),
         };
         (deps, jobs)
     }

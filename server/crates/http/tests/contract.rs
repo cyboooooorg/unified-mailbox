@@ -125,7 +125,8 @@ fn event_schema_is_a_tagged_one_of() {
             "job",
             "resync",
             "settings_changed",
-            "tags_changed"
+            "tags_changed",
+            "trusted_senders_changed"
         ]
     );
     let events = &doc["paths"]["/api/v1/events"]["get"]["responses"]["200"]["content"];
