@@ -513,3 +513,27 @@ fn archive_categories_protect_their_tags_from_deletion() {
     assert_eq!(status, 409, "{body}");
     assert!(body.contains("tag_in_use"), "{body}");
 }
+
+#[test]
+fn archive_category_naming_no_tag_fails_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = format!("127.0.0.1:{}", free_port());
+    let out = run(
+        dir.path(),
+        &[("ARCHIVE_CATEGORIES", "invoices"), ("LISTEN_ADDR", &addr)],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("ARCHIVE_CATEGORIES"), "{stderr}");
+    assert!(stderr.contains("invoices"), "{stderr}");
+}
+
+#[test]
+fn trusted_senders_public_domain_fails_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(dir.path(), &[("TRUSTED_SENDERS", "gmail.com")]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("TRUSTED_SENDERS"), "{stderr}");
+    assert!(stderr.contains("gmail.com"), "{stderr}");
+}

@@ -17,6 +17,7 @@ use application::{CreatePairingCode, Deps, FlushJobEnds, RecoverJobs, SeedTags, 
 use chrono::SecondsFormat;
 use cli::Command;
 use config::Config;
+use domain::{Tag, TagKey};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -85,8 +86,7 @@ async fn main() -> ExitCode {
         job_ends: Arc::new(UnsavedJobEnds::new()),
         trusted_senders: store.clone(),
         known_senders: store.clone(),
-        // Read from `TRUSTED_SENDERS` once the configuration has it.
-        trusted_config: BTreeSet::new(),
+        trusted_config: config.trusted_senders.clone(),
     };
 
     let code = match command {
@@ -130,6 +130,24 @@ async fn serve(config: &Config, deps: Deps) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    match deps.tags.list().await {
+        Ok(tags) => {
+            let missing = missing_archive_tags(&deps.archive_tags, &tags);
+            for key in &missing {
+                eprintln!(
+                    "ARCHIVE_CATEGORIES: {:?} is not a tag; create the tag first, then add it here",
+                    key.as_str()
+                );
+            }
+            if !missing.is_empty() {
+                return ExitCode::FAILURE;
+            }
+        }
+        Err(err) => {
+            eprintln!("cannot list the tags: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
     tracing::info!(addr = %config.listen_addr, "listening");
     // Kept alive for the server's lifetime: dropping it would end the
     // streams. The graceful shutdown sends `true` on it first, so open
@@ -160,6 +178,15 @@ async fn serve(config: &Config, deps: Deps) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The keys of `archive` that no tag has: archiving them would never match.
+fn missing_archive_tags(archive: &BTreeSet<TagKey>, tags: &[Tag]) -> Vec<TagKey> {
+    archive
+        .iter()
+        .filter(|key| !tags.iter().any(|tag| &tag.key == *key))
+        .cloned()
+        .collect()
 }
 
 /// How often [`retry_job_ends`] writes the job ends the store refused.
@@ -271,11 +298,29 @@ mod tests {
     };
     use application::{GetJob, StartJob};
     use chrono::TimeZone;
-    use domain::{JobId, JobKind, JobStatus};
+    use domain::{JobId, JobKind, JobStatus, default_tags};
     use ports::JobRepository;
 
     use super::*;
     use crate::config::Config;
+
+    fn keys(names: &[&str]) -> BTreeSet<TagKey> {
+        names
+            .iter()
+            .map(|name| TagKey::from_stored(name).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn missing_archive_tags_empty_when_every_key_is_a_tag() {
+        assert!(missing_archive_tags(&keys(&["newsletter"]), &default_tags()).is_empty());
+    }
+
+    #[test]
+    fn missing_archive_tags_lists_the_keys_that_are_no_tag() {
+        let missing = missing_archive_tags(&keys(&["newsletter", "invoices"]), &default_tags());
+        assert_eq!(missing, keys(&["invoices"]).into_iter().collect::<Vec<_>>());
+    }
 
     /// `Deps` over in-memory doubles, and the job store to make it fail.
     fn job_deps() -> (Deps, Arc<InMemoryJobs>) {
