@@ -515,8 +515,8 @@ mod tests {
             },
             tags: vec![Tag {
                 key: TagKey::from_stored("work").unwrap(),
-                name: TagName::parse("Work").unwrap(),
-                description: TagDescription::parse("Invented description.").unwrap(),
+                name: Some(TagName::parse("Work").unwrap()),
+                description: Some(TagDescription::parse("Invented description.").unwrap()),
                 color: Color::default_color(),
             }],
             language,
