@@ -241,11 +241,7 @@ impl Parser<'_> {
         };
         let mut patterns = BTreeSet::new();
         let mut invalid = Vec::new();
-        for item in value
-            .split(',')
-            .map(str::trim)
-            .filter(|item| !item.is_empty())
-        {
+        for item in value.split(',').filter(|item| !item.trim().is_empty()) {
             match TrustedPattern::parse(item) {
                 Ok(pattern) => {
                     patterns.insert(pattern);
