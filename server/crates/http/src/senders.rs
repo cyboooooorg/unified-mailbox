@@ -120,8 +120,6 @@ async fn add_trusted_sender(
         (status = 401, description = "Missing or invalid token", body = ErrorBody),
         (status = 404, description = "Not a stored trusted sender", body = ErrorBody),
         (status = 409, description = "Set in the configuration (`trusted_sender_from_config`)", body = ErrorBody),
-        (status = 413, description = "Body too large", body = ErrorBody),
-        (status = 415, description = "Body is not JSON", body = ErrorBody),
         (status = 422, description = "Invalid pattern; the message is `pattern_empty`, `pattern_invalid_address`, `pattern_invalid_domain` or `public_domain`", body = ErrorBody),
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
