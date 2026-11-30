@@ -11,6 +11,7 @@ mod health;
 mod jobs;
 mod settings;
 mod state;
+mod tags;
 
 use axum::Router;
 use axum::http::{HeaderName, HeaderValue, header};
@@ -46,7 +47,10 @@ pub use state::AppState;
         events::EventDto,
         settings::LanguageDto,
         settings::LanguageSettingDto,
-        settings::LanguageUpdateDto
+        settings::LanguageUpdateDto,
+        tags::TagDto,
+        tags::TagCreateDto,
+        tags::TagUpdateDto
     ))
 )]
 struct ApiDoc;
@@ -81,6 +85,7 @@ fn api() -> OpenApiRouter<AppState> {
             .merge(devices::routes())
             .merge(jobs::routes())
             .merge(settings::routes())
+            .merge(tags::routes())
             .merge(events::routes()),
     )
 }

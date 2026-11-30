@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use application::{CreatePairingCode, Deps, FlushJobEnds, RecoverJobs, UnsavedJobEnds};
+use application::{CreatePairingCode, Deps, FlushJobEnds, RecoverJobs, SeedTags, UnsavedJobEnds};
 use chrono::SecondsFormat;
 use cli::Command;
 use config::Config;
@@ -114,6 +114,14 @@ async fn serve(config: &Config, deps: Deps) -> ExitCode {
         ),
         Err(err) => {
             eprintln!("cannot recover the jobs: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    match SeedTags::new(deps.clone()).execute().await {
+        Ok(true) => tracing::info!("tags seeded"),
+        Ok(false) => {}
+        Err(err) => {
+            eprintln!("cannot seed the tags: {err}");
             return ExitCode::FAILURE;
         }
     }

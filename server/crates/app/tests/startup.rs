@@ -466,3 +466,27 @@ fn failed_bind_leaves_running_jobs_alone() {
     });
     assert_eq!(job.status, domain::JobStatus::Running);
 }
+
+#[test]
+fn tags_are_seeded_on_first_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path());
+    let token = pair_device(&server, dir.path());
+    let (status, body) = request(
+        server.addr,
+        "GET",
+        "/api/v1/tags",
+        &[("Authorization", &format!("Bearer {token}"))],
+        "",
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{body}");
+    let keys: Vec<&str> = body
+        .split("\"key\":\"")
+        .skip(1)
+        .map(|rest| rest.split('"').next().unwrap())
+        .collect();
+    assert_eq!(keys.len(), 8, "{body}");
+    assert_eq!(keys[0], "important");
+    assert_eq!(keys[7], "spam");
+}

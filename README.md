@@ -102,7 +102,7 @@ from (`server/.env` with the command above) to start.
 | `DRY_RUN` | `true` | Change nothing in the mailboxes, except actions the user confirmed. |
 | `SPAM_THRESHOLD` | `90` | Spam or phishing confidence, from 0 to 100, at or above which a mail goes to the junk folder. |
 | `PROTECT_KNOWN_SENDERS` | `true` | Never send to junk a mail from a sender the user knows and that passed DMARC. |
-| `ARCHIVE_CATEGORIES` | empty | Comma-separated tag keys (such as `newsletter,promotion`) whose mails are archived once classified. `unknown` is reserved (mails the classifier refused) and rejected. |
+| `ARCHIVE_CATEGORIES` | empty | Comma-separated tag keys (such as `newsletter,promotion`) whose mails are archived once classified. `unknown` is reserved (mails the classifier refused) and rejected. A listed tag cannot be deleted (`409` `tag_in_use`). |
 | `LISTEN_ADDR` | `127.0.0.1:8000` | Socket address (`host:port`, IPv6 as `[::1]:8000`) the API listens on. Behind Tailscale, keep the loopback address and expose it with `tailscale serve`, or use the tailnet address. In Docker, use `0.0.0.0:8000` and publish the port on the tailnet interface only. |
 | `CLIENT_DIR` | empty | Directory of the built web client, served on every path outside `/api`. It must hold an `index.html`, or the server refuses to start. Unset: the API only. See [Web client](#web-client). |
 | `RUST_LOG` | `info` | Log filter, in [`tracing-subscriber` `EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) syntax, such as `info,sqlite=debug`. Logs go to stderr. |
@@ -189,6 +189,48 @@ device. Two routes, under `/api/v1`, both need the bearer token:
   `{"language": "fr"}` stores the choice and returns it. Any other value
   is a `422` `invalid_request`. Every connected client receives a
   `settings_changed` event and reloads the setting.
+
+### Tags
+
+Tags are the categories mail is sorted into. The server creates eight
+default tags at its first start (`important`, `personal`, `work`,
+`transaction`, `notification`, `newsletter`, `promotion`, `spam`). A
+default tag is stored with a `null` name and description: the client then
+shows its own translated text, until the user edits it. Every route, under
+`/api/v1`, needs the bearer token:
+
+- `GET /tags` lists the tags in display order, each with its `key`,
+  `name`, `description`, `color`, `is_default`, `deletable` and
+  `mail_count` (mails in the tag, trash excluded).
+- `POST /tags` creates a tag and answers `201`. The `key` is derived from
+  the name (`Travel` gives `travel`) and never changes afterwards, even
+  when the tag is renamed. `color` is optional (`#rrggbb`, grey by
+  default).
+- `PUT /tags/{key}` replaces the whole tag: `name`, `description` and
+  `color` are all required. On a default tag, `null` for the name or the
+  description resets it to the translated default; on any other tag it is
+  a `422`.
+- `DELETE /tags/{key}` answers `204`. The tag's mails become
+  uncategorized, or are filed under the tag named by `?move_to=<key>`.
+  An unknown, reserved or identical `move_to` is a `422`.
+
+```bash
+TOKEN=um_...
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8000/api/v1/tags
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "Travel", "description": "Trips and bookings."}' \
+  http://127.0.0.1:8000/api/v1/tags
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": null, "description": null, "color": "#1971c2"}' \
+  http://127.0.0.1:8000/api/v1/tags/work
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  "http://127.0.0.1:8000/api/v1/tags/promotion?move_to=newsletter"
+```
+
+Three errors answer `409`: `tag_name_taken` (another tag has the name,
+compared without case), `tag_protected` (`spam` can be renamed but not
+deleted) and `tag_in_use` (the tag is listed in `ARCHIVE_CATEGORIES`).
+Every change sends a `tags_changed` event to the connected clients.
 
 ### Data files
 

@@ -20,6 +20,7 @@ pub struct Harness {
     pub clock: Arc<FixedClock>,
     pub state: AppState,
     pub jobs: Arc<InMemoryJobs>,
+    pub tags: Arc<InMemoryTags>,
     pub bus: Arc<MemoryBus>,
     pub shutdown: tokio::sync::watch::Sender<bool>,
 }
@@ -45,6 +46,7 @@ fn harness_parts(capacity: usize) -> (Harness, Arc<InMemoryDevices>) {
     ));
     let jobs = Arc::new(InMemoryJobs::new());
     let bus = Arc::new(MemoryBus::new(capacity));
+    let tags = Arc::new(InMemoryTags::with_defaults());
     let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
     let state = AppState::new(
         Deps {
@@ -54,7 +56,7 @@ fn harness_parts(capacity: usize) -> (Harness, Arc<InMemoryDevices>) {
             jobs: jobs.clone(),
             events: bus.clone(),
             settings: Arc::new(InMemorySettings::new()),
-            tags: Arc::new(InMemoryTags::new()),
+            tags: tags.clone(),
             archive_tags: Default::default(),
             job_ends: Arc::new(UnsavedJobEnds::new()),
         },
@@ -65,6 +67,7 @@ fn harness_parts(capacity: usize) -> (Harness, Arc<InMemoryDevices>) {
         clock,
         state,
         jobs,
+        tags,
         bus,
         shutdown,
     };
