@@ -113,6 +113,10 @@ From `app/config.py:7-8,42,83-90`, `app/worker.py:85-107,698-760,902-913`,
     (refuses `com`, `fr`, `.example.com`, `example..com`) and only
     letters, digits, `-` and `.`; no `*`, no whitespace, no second `@`.
   Mailbot validated nothing outside the import.
+- **Recipients are parsed addresses.** Mailbot matched the display-name
+  form of `To`; here `recipients` is stored as a JSON array of parsed
+  addresses, so there is no equivalent parsing. The substring trap
+  (`bob@example.com` is not `rob@example.com`) is still tested.
 - **Free-form add.** `POST /api/v1/trusted-senders` adds a pattern
   directly. Mailbot had only the per-mail button and the import.
 - **Errors instead of silent success.** Adding a pattern already stored
@@ -171,7 +175,10 @@ From `app/config.py:7-8,42,83-90`, `app/worker.py:85-107,698-760,902-913`,
 - `TrustedSenderRepository`: `list() -> Vec<StoredPattern>` (pattern,
   `created_at`), `insert(&TrustedPattern, DateTime<Utc>) -> Result<(),
   TrustedSenderWriteError>` (`Exists` on a primary-key clash),
-  `delete(&TrustedPattern) -> Result<bool, RepositoryError>`.
+  `delete(&str) -> Result<bool, RepositoryError>` (the stored text, so
+  a row that no longer parses can be removed). `list` skips and logs
+  (`tracing::warn!`) a stored row that no longer parses, for instance a
+  domain added to `PUBLIC_DOMAINS` since, instead of failing the list.
 - `KnownSenders`: `is_known(&EmailAddress, exclude: Option<(AccountId,
   &ProviderMailId)>) -> Result<bool, RepositoryError>`. `exclude` is
   the judged mail when it is already stored; #22 decides whether it
@@ -188,7 +195,9 @@ From `app/config.py:7-8,42,83-90`, `app/worker.py:85-107,698-760,902-913`,
   - or at least `KNOWN_MIN_MAILS` rows with `dmarc_passed = 1`,
     `category` not NULL and not `spam` or `unknown`, `is_phishing = 0`,
     `location <> 'junk'`;
-  - each excluding the `exclude` row.
+  - the rescued and legitimate-mail clauses exclude the `exclude` row;
+    the sent clause does not (Mailbot has no such exclusion, and the
+    judged mail is never a sent mail).
 
   The legit-mail filter is Mailbot's SQL as is (`app/db.py:2268-2272`):
   NULL categories (unclassified, or left by a tag deletion) do not
@@ -210,7 +219,11 @@ From `app/config.py:7-8,42,83-90`, `app/worker.py:85-107,698-760,902-913`,
   `TrustedSendersChanged`.
 - `RemoveTrustedSender(pattern: &str)`: parse, refuse when in the
   configuration (`FromConfig`), delete, `NotFound` when nothing was
-  deleted, publish on success.
+  deleted, publish on success. When the text does not parse, it is
+  normalized the same way (trimmed, lowercased, one leading `@`
+  dropped) and deleted as is: a stored row that no longer parses can
+  still be removed (success, event published); when no row matches, the
+  answer is the `Invalid` error.
 - `SenderStanding::execute(sender, exclude) -> Standing { trusted,
   known }`: `trusted` from the merged set, `known` from `KnownSenders`.
   It reports facts; DMARC and `protect_known_senders` stay in `decide`.

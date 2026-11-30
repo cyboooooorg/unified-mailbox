@@ -28,7 +28,8 @@ pub enum TrustedSenderWriteError {
 #[async_trait::async_trait]
 pub trait TrustedSenderRepository: Send + Sync {
     /// Every stored pattern, by creation time then pattern. A stored row
-    /// that no longer parses is a `RepositoryError` naming it.
+    /// that no longer parses (the rules changed since it was written) is
+    /// skipped and logged, so one bad row does not hide the others.
     async fn list(&self) -> Result<Vec<StoredPattern>, RepositoryError>;
 
     /// `Exists` when the pattern is already stored.
@@ -38,8 +39,10 @@ pub trait TrustedSenderRepository: Send + Sync {
         at: DateTime<Utc>,
     ) -> Result<(), TrustedSenderWriteError>;
 
-    /// `Ok(false)` when the pattern was not stored.
-    async fn delete(&self, pattern: &TrustedPattern) -> Result<bool, RepositoryError>;
+    /// Deletes the row whose stored text is `pattern`, so that a row that
+    /// no longer parses can still be removed. `Ok(false)` when no row
+    /// matched.
+    async fn delete(&self, pattern: &str) -> Result<bool, RepositoryError>;
 }
 
 /// Whether the mailbox itself vouches for a sender.

@@ -258,6 +258,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remove_deletes_a_stored_row_that_no_longer_parses() {
+        let f = fixture();
+        f.trusted.insert_raw("gmail.com", at());
+        f.remove("gmail.com").await.unwrap();
+        assert_eq!(changed(&f), 1);
+        assert!(matches!(
+            f.remove("gmail.com").await,
+            Err(SenderUseCaseError::Invalid(
+                TrustedPatternError::PublicDomain
+            ))
+        ));
+    }
+
+    #[tokio::test]
     async fn remove_parses_like_add() {
         let f = fixture();
         f.add("example.com").await.unwrap();

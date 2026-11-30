@@ -14,18 +14,25 @@ fn fail(err: impl std::error::Error + Send + Sync + 'static) -> RepositoryError 
     RepositoryError(Box::new(err))
 }
 
-fn stored(row: &sqlx::sqlite::SqliteRow) -> Result<StoredPattern, RepositoryError> {
+/// `None` for a row whose pattern no longer parses: it is logged and
+/// skipped so that one bad row does not hide the others.
+fn stored(row: &sqlx::sqlite::SqliteRow) -> Result<Option<StoredPattern>, RepositoryError> {
     let raw: String = row.try_get("pattern").map_err(fail)?;
     let created: String = row.try_get("created_at").map_err(fail)?;
-    let pattern = TrustedPattern::parse(&raw)
-        .map_err(|_| RepositoryError(format!("stored trusted sender {raw:?} is invalid").into()))?;
+    let pattern = match TrustedPattern::parse(&raw) {
+        Ok(pattern) => pattern,
+        Err(err) => {
+            tracing::warn!(pattern = %raw, error = %err, "skipping a stored trusted sender that no longer parses");
+            return Ok(None);
+        }
+    };
     let created_at = from_db(&created).ok_or_else(|| {
         RepositoryError(format!("stored trusted sender {raw:?} has an invalid date").into())
     })?;
-    Ok(StoredPattern {
+    Ok(Some(StoredPattern {
         pattern,
         created_at,
-    })
+    }))
 }
 
 #[async_trait::async_trait]
@@ -37,7 +44,11 @@ impl TrustedSenderRepository for Store {
         .fetch_all(self.read())
         .await
         .map_err(fail)?;
-        rows.iter().map(stored).collect()
+        let mut patterns = Vec::with_capacity(rows.len());
+        for row in &rows {
+            patterns.extend(stored(row)?);
+        }
+        Ok(patterns)
     }
 
     async fn insert(
@@ -59,9 +70,9 @@ impl TrustedSenderRepository for Store {
         }
     }
 
-    async fn delete(&self, pattern: &TrustedPattern) -> Result<bool, RepositoryError> {
+    async fn delete(&self, pattern: &str) -> Result<bool, RepositoryError> {
         let done = sqlx::query("DELETE FROM trusted_senders WHERE pattern = ?")
-            .bind(pattern.as_str())
+            .bind(pattern)
             .execute(self.write())
             .await
             .map_err(fail)?;
@@ -70,12 +81,12 @@ impl TrustedSenderRepository for Store {
 }
 
 /// `?1` the lowercased address, `?2`/`?3` the excluded account and
-/// provider id (NULL for none: `IS` then never matches a row), `?4` the
+/// provider id (NULL for none: `IS` then never matches a row; not applied
+/// to the sent clause, the judged mail is never a sent mail), `?4` the
 /// number of legitimate mails that makes a sender known.
 const IS_KNOWN: &str = "SELECT EXISTS (
     SELECT 1 FROM mails m, json_each(m.recipients) r
-    WHERE m.location = 'sent' AND lower(r.value) = ?1
-      AND NOT (m.account_id IS ?2 AND m.provider_id IS ?3))
+    WHERE m.location = 'sent' AND lower(r.value) = ?1)
   OR EXISTS (
     SELECT 1 FROM mails WHERE sender = ?1 COLLATE NOCASE AND review = 'rescued'
       AND NOT (account_id IS ?2 AND provider_id IS ?3))
@@ -93,7 +104,7 @@ impl KnownSenders for Store {
         exclude: Option<(AccountId, &ProviderMailId)>,
     ) -> Result<bool, RepositoryError> {
         sqlx::query_scalar(IS_KNOWN)
-            .bind(sender.as_str().to_lowercase())
+            .bind(sender.as_str())
             .bind(exclude.map(|(account, _)| account.get()))
             .bind(exclude.map(|(_, id)| id.as_str()))
             .bind(i64::from(KNOWN_MIN_MAILS))
@@ -174,21 +185,24 @@ mod tests {
     async fn delete_reports_whether_a_row_went() {
         let (store, _dir) = test_store().await;
         store.insert(&pattern("x.test"), t0()).await.unwrap();
-        assert!(store.delete(&pattern("x.test")).await.unwrap());
-        assert!(!store.delete(&pattern("x.test")).await.unwrap());
+        assert!(store.delete("x.test").await.unwrap());
+        assert!(!store.delete("x.test").await.unwrap());
         assert!(store.list().await.unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn a_stored_row_that_does_not_parse_is_an_error_naming_it() {
+    async fn list_skips_a_row_that_no_longer_parses() {
         let (store, _dir) = test_store().await;
+        store.insert(&pattern("x.test"), t0()).await.unwrap();
         sqlx::query("INSERT INTO trusted_senders (pattern, created_at) VALUES ('gmail.com', ?)")
             .bind(crate::time::to_db(t0()))
             .execute(store.write())
             .await
             .unwrap();
-        let err = store.list().await.unwrap_err();
-        assert!(err.to_string().contains("gmail.com"), "{err}");
+        let listed = store.list().await.unwrap();
+        let names: Vec<&str> = listed.iter().map(|s| s.pattern.as_str()).collect();
+        assert_eq!(names, ["x.test"]);
+        assert!(store.delete("gmail.com").await.unwrap());
     }
 
     #[tokio::test]
