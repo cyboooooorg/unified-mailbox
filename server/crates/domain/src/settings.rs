@@ -1,7 +1,7 @@
 //! Server-wide settings.
 
-/// The language of the user: the interface and the text Claude writes
-/// for them. Its code is stored and sent on the API.
+/// The language of the user: the interface and the text the classifier
+/// writes for them. Its code is stored and sent on the API.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Language {
     En,
@@ -32,7 +32,7 @@ impl Language {
         }
     }
 
-    /// The name in English, for the prompt sent to Claude.
+    /// The name in English, for the prompt sent to the classifier.
     pub fn english_name(self) -> &'static str {
         match self {
             Self::En => "English",

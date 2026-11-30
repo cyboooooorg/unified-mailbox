@@ -7,7 +7,7 @@
 //! - [`account`]: accounts, their provider kind, mail addresses.
 //! - [`mail`]: mail metadata and where a mail sits ([`Location`]).
 //! - [`tag`]: tags with a stable key derived once from the name.
-//! - [`classification`]: what Claude says about a mail.
+//! - [`classification`]: what the classifier says about a mail.
 //! - [`device`]: paired devices, device names and pairing codes.
 //! - [`job`]: jobs, their kind, status and progress.
 //! - [`event`]: [`Event`], what the server pushes to the clients.
