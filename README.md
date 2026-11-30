@@ -233,6 +233,42 @@ compared without case), `tag_protected` (`spam` can be renamed but not
 deleted) and `tag_in_use` (the tag is listed in `ARCHIVE_CATEGORIES`).
 Every change sends a `tags_changed` event to the connected clients.
 
+### Trusted senders
+
+A trusted sender is an address (`name@example.com`) or a domain
+(`example.com`, which also covers its subdomains) whose mail is trusted.
+The list holds the patterns of `TRUSTED_SENDERS`, which show up as
+`config` and cannot be removed here, then the ones added through the API
+(`user`). A pattern is trimmed and lowercased, and one leading `@` is
+dropped (`@Example.COM` is `example.com`). A webmail domain such as
+`gmail.com` is refused, an address on it is accepted. Every route, under
+`/api/v1`, needs the bearer token:
+
+- `GET /trusted-senders` lists the patterns, configured ones first, each
+  with its `pattern`, `kind` (`address` or `domain`), `source` (`config`
+  or `user`) and `created_at` (`null` for `config`).
+- `POST /trusted-senders` with `{"pattern": "..."}` trusts a sender and
+  answers `201` with the item. An invalid pattern is a `422`
+  `invalid_request` whose message is `pattern_empty`,
+  `pattern_invalid_address`, `pattern_invalid_domain` or `public_domain`.
+- `DELETE /trusted-senders/{pattern}` answers `204`. The path is parsed
+  like the body (`%40Example.COM` removes `example.com`); an invalid
+  pattern is a `422`, an unknown one a `404`.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8000/api/v1/trusted-senders
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"pattern": "example.com"}' \
+  http://127.0.0.1:8000/api/v1/trusted-senders
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:8000/api/v1/trusted-senders/example.com
+```
+
+Two errors answer `409`: `trusted_sender_exists` (the pattern is already
+trusted, stored or configured) and `trusted_sender_from_config` (the
+pattern is set in `TRUSTED_SENDERS`). Every change sends a
+`trusted_senders_changed` event to the connected clients.
+
 ### Data files
 
 The server keeps its state in one SQLite database (with its `-wal` and

@@ -45,6 +45,8 @@
 	"error_tag_name_taken": "Une étiquette porte déjà ce nom.",
 	"error_tag_protected": "Cette étiquette peut être renommée, pas supprimée.",
 	"error_tag_in_use": "Cette étiquette est utilisée et ne peut pas être supprimée.",
+	"error_trusted_sender_exists": "Cet expéditeur est déjà de confiance.",
+	"error_trusted_sender_from_config": "Cet expéditeur est défini dans la configuration du serveur et ne peut pas être retiré ici.",
 	"tag_default_important": "Important",
 	"tag_default_important_description": "Demande une action ou une réponse du destinataire, ou concerne un organisme avec lequel il a affaire (banque, administration, impôts, santé, employeur, propriétaire), ou comporte une échéance.",
 	"tag_default_personal": "Personnel",

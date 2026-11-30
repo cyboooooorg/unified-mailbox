@@ -13,7 +13,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, Response};
 use chrono::{TimeZone, Utc};
-use domain::TagKey;
+use domain::{TagKey, TrustedPattern};
 use events_memory::MemoryBus;
 use http_api::AppState;
 use tower::ServiceExt;
@@ -34,15 +34,20 @@ pub fn harness() -> Harness {
 
 /// A harness and its repository, to make the storage fail.
 pub fn harness_with() -> (Harness, Arc<InMemoryDevices>) {
-    harness_parts(64)
+    harness_parts(64, &[])
+}
+
+/// A harness whose configuration trusts `patterns` (`TRUSTED_SENDERS`).
+pub fn harness_trusting(patterns: &[&str]) -> Harness {
+    harness_parts(64, patterns).0
 }
 
 /// A harness whose event bus keeps only `capacity` events per subscriber.
 pub fn harness_with_bus_capacity(capacity: usize) -> Harness {
-    harness_parts(capacity).0
+    harness_parts(capacity, &[]).0
 }
 
-fn harness_parts(capacity: usize) -> (Harness, Arc<InMemoryDevices>) {
+fn harness_parts(capacity: usize, trusted: &[&str]) -> (Harness, Arc<InMemoryDevices>) {
     let repo = Arc::new(InMemoryDevices::new());
     let clock = Arc::new(FixedClock::new(
         Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
@@ -64,7 +69,10 @@ fn harness_parts(capacity: usize) -> (Harness, Arc<InMemoryDevices>) {
             job_ends: Arc::new(UnsavedJobEnds::new()),
             trusted_senders: Arc::new(InMemoryTrustedSenders::new()),
             known_senders: Arc::new(InMemoryKnownSenders::with(&[])),
-            trusted_config: Default::default(),
+            trusted_config: trusted
+                .iter()
+                .map(|p| TrustedPattern::parse(p).unwrap())
+                .collect(),
         },
         shutdown_rx,
     );
