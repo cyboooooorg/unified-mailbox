@@ -36,7 +36,9 @@ pub const PUBLIC_DOMAINS: [&str; 22] = [
     "gmx.com",
 ];
 
-/// Rescued mails a sender needs before it counts as known.
+/// The number of other legitimate mails (DMARC passed, a category other
+/// than spam or unknown, not phishing, not in junk) that makes a sender
+/// known. One rescued mail is enough on its own.
 pub const KNOWN_MIN_MAILS: u32 = 2;
 
 /// A lowercase domain name: at least two non-empty labels of ASCII
@@ -265,7 +267,33 @@ mod tests {
                 "{raw}"
             );
         }
-        for domain in PUBLIC_DOMAINS {
+        const MAILBOT: [&str; 22] = [
+            "gmail.com",
+            "googlemail.com",
+            "hotmail.com",
+            "hotmail.fr",
+            "outlook.com",
+            "outlook.fr",
+            "live.com",
+            "live.fr",
+            "msn.com",
+            "yahoo.com",
+            "yahoo.fr",
+            "icloud.com",
+            "me.com",
+            "orange.fr",
+            "free.fr",
+            "sfr.fr",
+            "laposte.net",
+            "wanadoo.fr",
+            "proton.me",
+            "protonmail.com",
+            "gmx.fr",
+            "gmx.com",
+        ];
+        assert_eq!(PUBLIC_DOMAINS.len(), 22);
+        for domain in MAILBOT {
+            assert!(PUBLIC_DOMAINS.contains(&domain), "{domain}");
             assert_eq!(
                 TrustedPattern::parse(domain),
                 Err(TrustedPatternError::PublicDomain),
