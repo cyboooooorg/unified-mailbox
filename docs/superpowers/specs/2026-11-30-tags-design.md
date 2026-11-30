@@ -135,12 +135,12 @@ From `app/tags.py`, `app/main.py:1295-1360`, `app/db.py` and the tests:
 
 ### Left to later issues
 
-- **The "used by a rule" refusal** goes to the rules issue: rules do
-  not exist yet. The rules issue adds the check to `DeleteTag` and the
+- **The "used by a rule" refusal** goes to the rules engine (#44):
+  rules do not exist yet. #44 adds the check to `DeleteTag` and the
   rule names to `TagDto`.
 - **Reclassifying a tag's mails** (`POST /tags/{key}/reclassify`) needs
-  the classifier adapter and the "process a mail" use case. A new
-  issue tracks it, after #19b and #22.
+  the classifier adapter and the "process a mail" use case: #49, after
+  #19b and #22. It also picks up the `NULL` mails a deletion leaves.
 - **The audit of tag changes**, with Mailbot's rule of no row for a
   no-op update, goes to #26. A comment on #26 records it.
 - **The rendered prompt in `GET /tags`** comes with #19b.
@@ -284,6 +284,7 @@ use cases.
 ## Non-goals
 
 - A client screen (#77 first).
-- Rules, reclassification and audit (see "Left to later issues").
+- Rules (#44), reclassification (#49) and audit (#26): see "Left to
+  later issues".
 - Syncing tag names or colours to provider labels. Mailbot never did,
   and the label is the key.
