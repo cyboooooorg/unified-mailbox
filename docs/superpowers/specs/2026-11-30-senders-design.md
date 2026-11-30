@@ -97,7 +97,8 @@ From `app/config.py:7-8,42,83-90`, `app/worker.py:85-107,698-760,902-913`,
 
 - **A public webmail domain is never a trusted pattern.** A domain
   pattern equal to one of `PUBLIC_DOMAINS` (`gmail.com`, `outlook.fr`…)
-  is refused, in the API (422 `public_domain`) and in `TRUSTED_SENDERS`
+  is refused, in the API (422 `invalid_request`, message
+  `public_domain`) and in `TRUSTED_SENDERS`
   (startup fails). Trusting it would trust every account on it, and
   DMARC passes for all of them. An address on such a domain
   (`friend@gmail.com`) is accepted. Mailbot applied the list only to

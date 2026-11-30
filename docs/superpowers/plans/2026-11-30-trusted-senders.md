@@ -58,11 +58,12 @@ utoipa 5, async-trait. Client: generated types, paraglide messages.
   Public domains appear only as the domains themselves or with an
   invented local part (`friend@gmail.com`).
 - **Contract.** `mise run openapi` regenerates `api/openapi.json`, then
-  the client's generated types are regenerated (as in #91), in the
-  commit that changes the API.
-- **CI.** `mise run ci:server` passes at the end of Tasks 1 to 3;
-  `mise run ci` (after `npm ci` in `client/`) at the end of Tasks 4
-  and 5.
+  `npm run generate` in `client/` regenerates
+  `client/src/lib/api/schema.d.ts`, in the commit that changes the
+  API.
+- **CI.** `mise run ci:server` passes at the end of Tasks 1 and 2;
+  `mise run ci` (after `npm ci` in `client/`) at the end of Tasks 3
+  to 5, which change the contract (Task 3 through `EventDto`).
 - **Packages** for `cargo -p`: `domain`, `ports`, `application`,
   `sqlite`, `http-api`, `app`.
 - **Commit scopes:** `domain`, `sqlite`, `http`, `api`, `app`,
@@ -109,9 +110,9 @@ utoipa 5, async-trait. Client: generated types, paraglide messages.
   - `TrustedPattern::matches(&self, sender: &EmailAddress) -> bool`
   - `TrustedPattern::for_sender(sender: &EmailAddress) -> TrustedPattern`
   - `pub enum TrustedPatternError { Empty, InvalidAddress, InvalidDomain, PublicDomain }`
-    (`thiserror`, messages `pattern_empty`, `pattern_invalid_address`,
-    `pattern_invalid_domain`, `public_domain`), with `code(&self) -> &'static str`
-    like `TagError`.
+    (`thiserror`; the `Display` message is the code, as for `TagError`:
+    `pattern_empty`, `pattern_invalid_address`, `pattern_invalid_domain`,
+    `public_domain`).
   - `pub const PUBLIC_DOMAINS: [&str; 22]`
   - `pub const KNOWN_MIN_MAILS: u32 = 2;`
   - `pub enum PatternSource { Config, User }` (`Clone, Copy, Debug, PartialEq, Eq`).
@@ -158,8 +159,9 @@ utoipa 5, async-trait. Client: generated types, paraglide messages.
   Expected: compile errors (`TrustedPattern` not found).
 
 - [ ] **Step 3: Implement** the items listed under Produces. Parsing
-  order: trim and lowercase; empty → `Empty`; strip one leading `@`
-  only when the remainder holds no `@`; the remainder with an `@` goes
+  order: trim and lowercase; strip one leading `@` only when the
+  remainder holds no `@`; empty (before or after the strip) → `Empty`;
+  the remainder with an `@` goes
   to `EmailAddress::parse` (any error → `InvalidAddress`), without
   one to the domain check, then the public check. `for_sender` falls
   back to the address when the domain is public or fails the domain
@@ -190,8 +192,10 @@ utoipa 5, async-trait. Client: generated types, paraglide messages.
 **Interfaces:**
 
 - Consumes: Task 1 (`TrustedPattern`, `KNOWN_MIN_MAILS`);
-  `AccountId`, `ProviderMailId`, `RepositoryError`;
-  `schema_tests::{account, mail}` helpers for tests.
+  `EmailAddress`, `AccountId` (`get() -> i64`), `ProviderMailId`,
+  `RepositoryError`; for tests `crate::store::test_store()` and
+  `crate::schema_tests::{account, mail}` (`mail` takes
+  `(column, SQL literal)` overrides, e.g. `("provider_id", "'p1'")`).
 - Produces (in `ports`, re-exported):
   - `pub struct StoredPattern { pub pattern: TrustedPattern, pub created_at: DateTime<Utc> }`
   - `pub enum TrustedSenderWriteError { Exists, Repository(#[from] RepositoryError) }`
@@ -278,12 +282,17 @@ utoipa 5, async-trait. Client: generated types, paraglide messages.
 - Create: `server/crates/application/src/senders/{mod.rs,list_trusted_senders.rs,add_trusted_sender.rs,remove_trusted_sender.rs,sender_standing.rs}`
 - Modify: `server/crates/application/src/{lib.rs,deps.rs,testing.rs}`
 - Modify: `server/crates/domain/src/event.rs` (`TrustedSendersChanged`)
-- Modify: every `Deps { .. }` literal: `server/crates/app/src/main.rs`
-  (store for both ports, `trusted_config: BTreeSet::new()` until
-  Task 5), its test `Deps` (`main.rs:264-288`),
-  `server/crates/http/tests/common/mod.rs`
-- Modify: `server/crates/http/src/events.rs` only if the event match is
-  exhaustive: map `TrustedSendersChanged` to a skip until Task 4.
+- Modify: `server/crates/http/src/events.rs`: its `forward` match on
+  `Event` is exhaustive, so the SSE variant comes with the event:
+  `EventDto::TrustedSendersChanged` (`"trusted_senders_changed"`),
+  tested in `server/crates/http/tests/events.rs`. `EventDto` is in the
+  contract: regenerate `api/openapi.json` (`mise run openapi`) and
+  `client/src/lib/api/schema.d.ts` (`npm run generate` in `client/`).
+- Modify: every `Deps { .. }` literal (8): `app/src/main.rs:75` (store
+  for both ports, `trusted_config: BTreeSet::new()` until Task 5),
+  `app/src/main.rs:278`, `http/tests/common/mod.rs:54`,
+  `http/tests/events.rs:150`, and the fixtures in
+  `application/src/{tags,devices,settings,jobs}/mod.rs`.
 
 **Interfaces:**
 
@@ -341,19 +350,22 @@ utoipa 5, async-trait. Client: generated types, paraglide messages.
     sender → both true; the fake saw the `exclude` passed in.
   - `standing_sees_a_pattern_added_through_the_api`: add then query
     with the same `Deps` → trusted.
+  - in `http/tests/events.rs`: an `AddTrustedSender` through the
+    harness's bus sends `{"type":"trusted_senders_changed"}`.
 
 - [ ] **Step 2: Run them to see them fail**
 
   Run: `cd server && cargo test -p application senders`
   Expected: compile errors.
 
-- [ ] **Step 3: Implement** the event variant, the use cases, the fakes
-  and the `Deps` fields; fix every `Deps` literal.
+- [ ] **Step 3: Implement** the event variant and its SSE mapping, the
+  use cases, the fakes and the `Deps` fields; fix every `Deps` literal;
+  regenerate the contract and the client types.
 
-- [ ] **Step 4: Run the tests and the server checks**
+- [ ] **Step 4: Run the tests and the full checks**
 
-  Run: `cd server && cargo test -p application senders && mise run ci:server`
-  Expected: PASS.
+  Run: `(cd server && cargo test -p application senders) && mise run ci`
+  Expected: PASS, contract check clean.
 
 - [ ] **Step 5: Commit**
 
@@ -366,8 +378,7 @@ utoipa 5, async-trait. Client: generated types, paraglide messages.
 **Files:**
 
 - Create: `server/crates/http/src/senders.rs`, `server/crates/http/tests/senders.rs`
-- Modify: `server/crates/http/src/{lib.rs,state.rs,error.rs,events.rs}`
-- Modify: `server/crates/http/tests/events.rs` (the new event)
+- Modify: `server/crates/http/src/{lib.rs,state.rs,error.rs}`
 - Regenerate: `api/openapi.json`, `client/src/lib/api/schema.d.ts`
 - Modify: `client/src/lib/api/errors.ts`, `client/messages/en.json`,
   `client/messages/fr.json`
@@ -390,7 +401,6 @@ utoipa 5, async-trait. Client: generated types, paraglide messages.
     `GET /trusted-senders` 200, `POST /trusted-senders` 201,
     `DELETE /trusted-senders/{pattern}` 204, each listing 401, 413,
     415, 422, 500 like the tags routes plus their 404 and 409.
-  - `EventDto::TrustedSendersChanged` (`"trusted_senders_changed"`).
   - `AppState` gains `Arc`s of the three use cases.
   - Client messages `error_trusted_sender_exists` and
     `error_trusted_sender_from_config` (en: "This sender is already
@@ -412,15 +422,15 @@ utoipa 5, async-trait. Client: generated types, paraglide messages.
     `delete_normalizes_the_path` (`/trusted-senders/%40Example.COM`
     deletes `example.com`); `delete_invalid_path_is_422` (`com`).
   - `every_route_needs_a_token` (401 on the three).
-  - in `tests/events.rs`: an add sends `{"type":"trusted_senders_changed"}`.
 
 - [ ] **Step 2: Run them to see them fail**
 
   Run: `cd server && cargo test -p http-api --test senders`
   Expected: compile errors or 404s.
 
-- [ ] **Step 3: Implement** the DTOs, routes, error mapping, SSE
-  variant and state; regenerate the contract (`mise run openapi`) and
+- [ ] **Step 3: Implement** the DTOs, routes, error mapping (`Invalid(e)`
+  → `e.to_string()` as message, like `TagUseCaseError::Invalid`) and
+  state; regenerate the contract (`mise run openapi`) and
   the client types; add the two client mappings and messages; document
   the routes in the README with a `curl` example per route and the two
   409 codes, as for tags.
@@ -475,7 +485,8 @@ utoipa 5, async-trait. Client: generated types, paraglide messages.
   - `main.rs` unit: `missing_archive_tags` on the defaults with
     `{newsletter}` → empty; with `{newsletter, invoices}` →
     `[invoices]`.
-  - `startup.rs`: `archive_category_naming_no_tag_fails_startup`
+  - `startup.rs` (helper `run(dir, vars) -> Output`):
+    `archive_category_naming_no_tag_fails_startup`
     (`ARCHIVE_CATEGORIES=invoices` on a fresh data dir → non-zero exit,
     stderr contains `ARCHIVE_CATEGORIES` and `invoices`);
     `trusted_senders_public_domain_fails_startup`; the existing
