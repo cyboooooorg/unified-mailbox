@@ -7,7 +7,7 @@ use sqlx::SqlitePool;
 
 use crate::store::test_store;
 
-const AT: &str = "'2026-11-25T08:30:00.000Z'";
+pub(crate) const AT: &str = "'2026-11-25T08:30:00.000Z'";
 
 /// A distinct `position` for each tag a test inserts.
 fn tag_position() -> u32 {
@@ -26,7 +26,11 @@ async fn count(pool: &SqlitePool, table: &str) -> i64 {
         .unwrap()
 }
 
-async fn account(pool: &SqlitePool, provider: &str, email: &str) -> Result<i64, sqlx::Error> {
+pub(crate) async fn account(
+    pool: &SqlitePool,
+    provider: &str,
+    email: &str,
+) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(&format!(
         "INSERT INTO accounts (provider, email, created_at) VALUES ('{provider}', '{email}', {AT}) RETURNING id"
     ))

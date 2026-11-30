@@ -9,6 +9,7 @@
 //! - [`jobs`]: [`JobRepository`], long operations and their progress.
 //! - [`events`]: [`EventBus`], events pushed to the clients.
 //! - [`settings`]: [`SettingsRepository`], the user's settings.
+//! - [`tags`]: [`TagRepository`], the tags mail is sorted into.
 
 pub mod classifier;
 pub mod clock;
@@ -17,6 +18,7 @@ pub mod events;
 pub mod jobs;
 pub mod secrets;
 pub mod settings;
+pub mod tags;
 
 pub use classifier::*;
 pub use clock::*;
@@ -25,3 +27,4 @@ pub use events::*;
 pub use jobs::*;
 pub use secrets::*;
 pub use settings::*;
+pub use tags::*;
