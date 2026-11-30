@@ -8,6 +8,7 @@ mod jobs;
 #[cfg(test)]
 mod schema_tests;
 mod secret;
+mod senders;
 mod settings;
 mod store;
 mod tags;

@@ -3,8 +3,8 @@
 The SQLite adapter of the server: it opens the database, runs the
 migrations and encrypts the account secrets. It implements the
 repositories of `ports`, added with the use cases that need them (so far
-`DeviceRepository`; accounts, mails, tags, trusted senders and audit
-follow). Only this crate and `app` know `sqlx`.
+`DeviceRepository`, `TrustedSenderRepository` and `KnownSenders`;
+accounts, mails and audit follow). Only this crate and `app` know `sqlx`.
 
 ## Usage
 
@@ -84,6 +84,21 @@ environment variable.
 - `interrupt_running` marks the jobs left `running` by a stopped server;
   `delete_finished_before` prunes the finished ones and never touches a
   running job.
+
+## Trusted senders
+
+- `impl TrustedSenderRepository for Store`: table `trusted_senders`, one
+  lowercased pattern (address or domain) per row, with its `created_at`.
+  `list` orders by `created_at`, then `pattern`; a stored pattern that no
+  longer parses is a `RepositoryError` naming it. `insert` answers
+  `Exists` on a primary-key clash.
+- `impl KnownSenders for Store`: `is_known` is one query. A sender is
+  known when the user wrote to it (a `sent` mail whose `recipients` JSON
+  array holds the address, compared without case), when one of its mails
+  was rescued, or when it has at least `KNOWN_MIN_MAILS` legitimate mails
+  (DMARC passed, classified, category neither `spam` nor `unknown`, not
+  phishing, not in junk), on any account. `exclude` leaves out the mail
+  being judged, matched on account and provider id.
 
 ## Search
 
