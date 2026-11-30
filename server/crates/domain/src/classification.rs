@@ -194,8 +194,8 @@ mod tests {
     fn tag(key: &str) -> Tag {
         Tag {
             key: TagKey::from_stored(key).unwrap(),
-            name: TagName::parse(key).unwrap(),
-            description: TagDescription::parse("Invented description.").unwrap(),
+            name: Some(TagName::parse(key).unwrap()),
+            description: Some(TagDescription::parse("Invented description.").unwrap()),
             color: Color::default_color(),
         }
     }

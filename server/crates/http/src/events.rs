@@ -36,6 +36,8 @@ pub enum EventDto {
     DeviceRevoked { device_id: i64 },
     /// The settings changed: reload them.
     SettingsChanged,
+    /// The tags changed: reload them.
+    TagsChanged,
     /// The subscriber missed events: reload what is shown. The stream ends
     /// right after it; reconnect.
     Resync,
@@ -85,6 +87,7 @@ fn forward(message: BusMessage, caller: DeviceId) -> Next {
             device_id: id.get(),
         }),
         BusMessage::Event(Event::SettingsChanged) => Next::Send(EventDto::SettingsChanged),
+        BusMessage::Event(Event::TagsChanged) => Next::Send(EventDto::TagsChanged),
         BusMessage::Lagged => Next::Last(EventDto::Resync),
     }
 }

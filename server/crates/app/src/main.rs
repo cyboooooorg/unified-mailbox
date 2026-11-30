@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use application::{CreatePairingCode, Deps, FlushJobEnds, RecoverJobs, UnsavedJobEnds};
+use application::{CreatePairingCode, Deps, FlushJobEnds, RecoverJobs, SeedTags, UnsavedJobEnds};
 use chrono::SecondsFormat;
 use cli::Command;
 use config::Config;
@@ -79,6 +79,8 @@ async fn main() -> ExitCode {
         jobs: store.clone(),
         events: Arc::new(events_memory::MemoryBus::new(events_memory::CAPACITY)),
         settings: store.clone(),
+        tags: store.clone(),
+        archive_tags: config.spam.archive.clone(),
         job_ends: Arc::new(UnsavedJobEnds::new()),
     };
 
@@ -112,6 +114,14 @@ async fn serve(config: &Config, deps: Deps) -> ExitCode {
         ),
         Err(err) => {
             eprintln!("cannot recover the jobs: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    match SeedTags::new(deps.clone()).execute().await {
+        Ok(true) => tracing::info!("tags seeded"),
+        Ok(false) => {}
+        Err(err) => {
+            eprintln!("cannot seed the tags: {err}");
             return ExitCode::FAILURE;
         }
     }
@@ -251,7 +261,8 @@ mod tests {
     use std::path::Path;
 
     use application::testing::{
-        FixedClock, InMemoryDevices, InMemoryJobs, InMemorySettings, RecordingBus, SeqSecrets,
+        FixedClock, InMemoryDevices, InMemoryJobs, InMemorySettings, InMemoryTags, RecordingBus,
+        SeqSecrets,
     };
     use application::{GetJob, StartJob};
     use chrono::TimeZone;
@@ -273,6 +284,8 @@ mod tests {
             jobs: jobs.clone(),
             events: Arc::new(RecordingBus::new()),
             settings: Arc::new(InMemorySettings::new()),
+            tags: Arc::new(InMemoryTags::new()),
+            archive_tags: Default::default(),
             job_ends: Arc::new(UnsavedJobEnds::new()),
         };
         (deps, jobs)

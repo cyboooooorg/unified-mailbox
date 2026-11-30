@@ -2,18 +2,21 @@
 //! the `testing` feature, for other crates' tests. Never used in the
 //! server binary.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
-use domain::{Device, DeviceId, Event, Job, JobId, JobProgress, JobStatus, Language};
+use domain::{
+    Device, DeviceId, Event, Job, JobId, JobProgress, JobStatus, Language, Tag, TagKey,
+    default_tags,
+};
 use futures_core::stream::BoxStream;
 use futures_util::StreamExt;
 use ports::{
     BusMessage, Classifier, ClassifierError, ClassifierOutcome, ClassifyRequest, Clock,
     DeviceRepository, EventBus, JobRepository, NewDevice, NewJob, NewPairingCode, RepositoryError,
-    SecretGenerator, SettingsRepository,
+    SecretGenerator, SettingsRepository, TagDeleted, TagRepository, TagWriteError,
 };
 
 /// A clock that stays at the instant it is given until moved.
@@ -454,6 +457,179 @@ impl SettingsRepository for InMemorySettings {
     }
 }
 
+#[derive(Debug, Default)]
+struct TagsState {
+    /// Tags with their position.
+    tags: Vec<(i64, Tag)>,
+    /// Mails per category; `None` is uncategorized.
+    mails: HashMap<Option<TagKey>, u64>,
+    fail_writes: bool,
+    /// Inserts still to refuse with `KeyTaken`.
+    key_taken_inserts: u32,
+}
+
+/// A [`TagRepository`] in memory, with the semantics of the SQLite one:
+/// names clash case-insensitively (a tag without a name never clashes),
+/// and deleting a tag re-files its mails.
+#[derive(Debug, Default)]
+pub struct InMemoryTags(Mutex<TagsState>);
+
+impl InMemoryTags {
+    /// No tag.
+    pub fn new() -> InMemoryTags {
+        InMemoryTags::default()
+    }
+
+    /// The default tags, at positions 1 to 8.
+    pub fn with_defaults() -> InMemoryTags {
+        let tags = default_tags()
+            .into_iter()
+            .zip(1..)
+            .map(|(tag, position)| (position, tag))
+            .collect();
+        InMemoryTags(Mutex::new(TagsState {
+            tags,
+            ..TagsState::default()
+        }))
+    }
+
+    /// Files `n` more mails under `key`.
+    pub fn add_mails(&self, key: &TagKey, n: u64) {
+        let mut state = self.0.lock().unwrap();
+        *state.mails.entry(Some(key.clone())).or_default() += n;
+    }
+
+    /// The mails filed under `key`; `None` counts the uncategorized ones.
+    pub fn mails_of(&self, key: Option<&TagKey>) -> u64 {
+        let state = self.0.lock().unwrap();
+        state.mails.get(&key.cloned()).copied().unwrap_or(0)
+    }
+
+    /// Makes every write fail (or work again).
+    pub fn fail_writes(&self, fail: bool) {
+        self.0.lock().unwrap().fail_writes = fail;
+    }
+
+    /// Makes the next insert answer `KeyTaken`, as when a concurrent
+    /// create took the key first.
+    pub fn fail_next_insert_with_key_taken(&self) {
+        self.0.lock().unwrap().key_taken_inserts += 1;
+    }
+}
+
+fn name_clash(tags: &[(i64, Tag)], tag: &Tag) -> bool {
+    let Some(name) = &tag.name else { return false };
+    tags.iter().any(|(_, other)| {
+        other.key != tag.key && other.name.as_ref().is_some_and(|n| n.same_as(name))
+    })
+}
+
+#[async_trait]
+impl TagRepository for InMemoryTags {
+    async fn list(&self) -> Result<Vec<Tag>, RepositoryError> {
+        let mut tags = self.0.lock().unwrap().tags.clone();
+        tags.sort_by_key(|(position, _)| *position);
+        Ok(tags.into_iter().map(|(_, tag)| tag).collect())
+    }
+
+    async fn find(&self, key: &TagKey) -> Result<Option<Tag>, RepositoryError> {
+        let state = self.0.lock().unwrap();
+        Ok(state
+            .tags
+            .iter()
+            .find(|(_, t)| &t.key == key)
+            .map(|(_, t)| t.clone()))
+    }
+
+    async fn insert(&self, tag: &Tag, _at: DateTime<Utc>) -> Result<(), TagWriteError> {
+        let mut state = self.0.lock().unwrap();
+        if state.fail_writes {
+            return Err(failure("tags write failed").into());
+        }
+        if state.key_taken_inserts > 0 {
+            state.key_taken_inserts -= 1;
+            return Err(TagWriteError::KeyTaken);
+        }
+        if state.tags.iter().any(|(_, t)| t.key == tag.key) {
+            return Err(TagWriteError::KeyTaken);
+        }
+        if name_clash(&state.tags, tag) {
+            return Err(TagWriteError::NameTaken);
+        }
+        let position = state.tags.iter().map(|(p, _)| *p).max().unwrap_or(0) + 1;
+        state.tags.push((position, tag.clone()));
+        Ok(())
+    }
+
+    async fn update(&self, tag: &Tag) -> Result<bool, TagWriteError> {
+        let mut state = self.0.lock().unwrap();
+        if state.fail_writes {
+            return Err(failure("tags write failed").into());
+        }
+        if name_clash(&state.tags, tag) {
+            return Err(TagWriteError::NameTaken);
+        }
+        match state.tags.iter_mut().find(|(_, t)| t.key == tag.key) {
+            Some((_, stored)) => {
+                *stored = tag.clone();
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn delete(
+        &self,
+        key: &TagKey,
+        move_to: Option<&TagKey>,
+    ) -> Result<TagDeleted, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if state.fail_writes {
+            return Err(failure("tags write failed"));
+        }
+        let Some(index) = state.tags.iter().position(|(_, t)| &t.key == key) else {
+            return Ok(TagDeleted::NotFound);
+        };
+        if let Some(target) = move_to
+            && !state.tags.iter().any(|(_, t)| &t.key == target)
+        {
+            return Ok(TagDeleted::MoveToMissing);
+        }
+        state.tags.remove(index);
+        let moved = state.mails.remove(&Some(key.clone())).unwrap_or(0);
+        *state.mails.entry(move_to.cloned()).or_default() += moved;
+        Ok(TagDeleted::Deleted)
+    }
+
+    async fn seed_if_empty(
+        &self,
+        tags: &[Tag],
+        _at: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if state.fail_writes {
+            return Err(failure("tags write failed"));
+        }
+        if !state.tags.is_empty() {
+            return Ok(false);
+        }
+        state.tags = tags.iter().cloned().zip(1..).map(|(t, p)| (p, t)).collect();
+        Ok(true)
+    }
+
+    async fn mail_counts(&self) -> Result<HashMap<TagKey, u64>, RepositoryError> {
+        let state = self.0.lock().unwrap();
+        Ok(state
+            .tags
+            .iter()
+            .filter_map(|(_, t)| {
+                let n = state.mails.get(&Some(t.key.clone())).copied().unwrap_or(0);
+                (n > 0).then(|| (t.key.clone(), n))
+            })
+            .collect())
+    }
+}
+
 type ClassifierResult = Result<ClassifierOutcome, ClassifierError>;
 
 /// A [`Classifier`] that returns the results it was given, oldest first,
@@ -515,8 +691,8 @@ mod tests {
             },
             tags: vec![Tag {
                 key: TagKey::from_stored("work").unwrap(),
-                name: TagName::parse("Work").unwrap(),
-                description: TagDescription::parse("Invented description.").unwrap(),
+                name: Some(TagName::parse("Work").unwrap()),
+                description: Some(TagDescription::parse("Invented description.").unwrap()),
                 color: Color::default_color(),
             }],
             language,

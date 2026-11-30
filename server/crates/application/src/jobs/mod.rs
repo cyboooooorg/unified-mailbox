@@ -42,7 +42,8 @@ mod tests {
     use super::*;
     use crate::Deps;
     use crate::testing::{
-        FixedClock, InMemoryDevices, InMemoryJobs, InMemorySettings, RecordingBus, SeqSecrets,
+        FixedClock, InMemoryDevices, InMemoryJobs, InMemorySettings, InMemoryTags, RecordingBus,
+        SeqSecrets,
     };
 
     struct Fixture {
@@ -67,6 +68,8 @@ mod tests {
             jobs: jobs.clone(),
             events: bus.clone(),
             settings: Arc::new(InMemorySettings::new()),
+            tags: Arc::new(InMemoryTags::new()),
+            archive_tags: Default::default(),
             job_ends: Arc::new(UnsavedJobEnds::new()),
         };
         Fixture {

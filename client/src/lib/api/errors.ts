@@ -12,6 +12,9 @@ const MESSAGES: Record<ErrorCode, () => string> = {
 	payload_too_large: () => m.error_payload_too_large(),
 	unsupported_media_type: () => m.error_unsupported_media_type(),
 	invalid_request: () => m.error_invalid_request(),
+	tag_name_taken: () => m.error_tag_name_taken(),
+	tag_protected: () => m.error_tag_protected(),
+	tag_in_use: () => m.error_tag_in_use(),
 	internal: () => m.error_internal()
 };
 

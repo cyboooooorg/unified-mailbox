@@ -49,6 +49,9 @@ fn error_codes_are_an_enum_in_the_contract() {
             "payload_too_large",
             "unsupported_media_type",
             "invalid_request",
+            "tag_name_taken",
+            "tag_protected",
+            "tag_in_use",
             "internal"
         ])
     );
@@ -68,15 +71,19 @@ fn contract_is_user_facing() {
         ids,
         [
             r#"delete /api/v1/devices/{id} "revoke_device""#,
+            r#"delete /api/v1/tags/{key} "delete_tag""#,
             r#"get /api/v1/devices "list_devices""#,
             r#"get /api/v1/events "stream_events""#,
             r#"get /api/v1/health "get_health""#,
             r#"get /api/v1/jobs "list_jobs""#,
             r#"get /api/v1/jobs/{id} "get_job""#,
             r#"get /api/v1/settings/language "get_language""#,
+            r#"get /api/v1/tags "list_tags""#,
             r#"post /api/v1/devices/pairing-codes "create_pairing_code""#,
             r#"post /api/v1/pairing "pair_device""#,
+            r#"post /api/v1/tags "create_tag""#,
             r#"put /api/v1/settings/language "set_language""#,
+            r#"put /api/v1/tags/{key} "update_tag""#,
         ]
     );
     assert!(!doc.to_string().contains("Debug"));
@@ -113,7 +120,13 @@ fn event_schema_is_a_tagged_one_of() {
     types.sort();
     assert_eq!(
         types,
-        ["device_revoked", "job", "resync", "settings_changed"]
+        [
+            "device_revoked",
+            "job",
+            "resync",
+            "settings_changed",
+            "tags_changed"
+        ]
     );
     let events = &doc["paths"]["/api/v1/events"]["get"]["responses"]["200"]["content"];
     assert!(events.get("text/event-stream").is_some(), "{events}");

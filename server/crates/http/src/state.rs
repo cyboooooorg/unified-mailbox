@@ -2,8 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use application::{
-    AuthenticateDevice, CreatePairingCode, Deps, DeviceIsActive, GetJob, GetLanguage,
-    ListActiveJobs, ListDevices, PairDevice, RevokeDevice, SetLanguage, SubscribeEvents,
+    AuthenticateDevice, CreatePairingCode, CreateTag, DeleteTag, Deps, DeviceIsActive, GetJob,
+    GetLanguage, ListActiveJobs, ListDevices, ListTags, PairDevice, RevokeDevice, SetLanguage,
+    SubscribeEvents, UpdateTag,
 };
 
 /// The use cases the routes call, built once in `app`.
@@ -20,6 +21,10 @@ pub struct AppState {
     pub subscribe_events: Arc<SubscribeEvents>,
     pub get_language: Arc<GetLanguage>,
     pub set_language: Arc<SetLanguage>,
+    pub list_tags: Arc<ListTags>,
+    pub create_tag: Arc<CreateTag>,
+    pub update_tag: Arc<UpdateTag>,
+    pub delete_tag: Arc<DeleteTag>,
     /// Turns `true` when the server starts shutting down.
     pub shutdown: tokio::sync::watch::Receiver<bool>,
     /// How often an idle event stream sends a ping.
@@ -39,7 +44,11 @@ impl AppState {
             list_active_jobs: Arc::new(ListActiveJobs::new(deps.clone())),
             subscribe_events: Arc::new(SubscribeEvents::new(deps.clone())),
             get_language: Arc::new(GetLanguage::new(deps.clone())),
-            set_language: Arc::new(SetLanguage::new(deps)),
+            set_language: Arc::new(SetLanguage::new(deps.clone())),
+            list_tags: Arc::new(ListTags::new(deps.clone())),
+            create_tag: Arc::new(CreateTag::new(deps.clone())),
+            update_tag: Arc::new(UpdateTag::new(deps.clone())),
+            delete_tag: Arc::new(DeleteTag::new(deps)),
             shutdown,
             ping_interval: Duration::from_secs(15),
         }

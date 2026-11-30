@@ -3,7 +3,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use application::testing::{InMemoryDevices, InMemorySettings, SeqSecrets};
+use application::testing::{InMemoryDevices, InMemorySettings, InMemoryTags, SeqSecrets};
 use application::{Deps, DeviceIsActive, UnsavedJobEnds};
 
 use axum::body::Body;
@@ -103,6 +103,16 @@ async fn settings_changed_arrives_as_its_type() {
 }
 
 #[tokio::test]
+async fn tags_changed_arrives_as_its_type() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let mut body = open(&h.router, &token).await;
+    h.bus.publish(Event::TagsChanged);
+    let chunk = next_chunk(&mut body, WITHIN).await.unwrap();
+    assert_eq!(data(&chunk), json!({"type": "tags_changed"}));
+}
+
+#[tokio::test]
 async fn failed_job_carries_its_error_and_end() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;
@@ -144,6 +154,8 @@ fn router_checking_in(h: &Harness, devices: Arc<InMemoryDevices>) -> axum::Route
         jobs: h.jobs.clone(),
         events: h.bus.clone(),
         settings: Arc::new(InMemorySettings::new()),
+        tags: Arc::new(InMemoryTags::new()),
+        archive_tags: Default::default(),
         job_ends: Arc::new(UnsavedJobEnds::new()),
     };
     http_api::router(AppState {

@@ -18,6 +18,9 @@ pub enum ErrorCode {
     PayloadTooLarge,
     UnsupportedMediaType,
     InvalidRequest,
+    TagNameTaken,
+    TagProtected,
+    TagInUse,
     Internal,
 }
 
@@ -31,6 +34,9 @@ impl ErrorCode {
             ErrorCode::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ErrorCode::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ErrorCode::InvalidRequest => StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::TagNameTaken | ErrorCode::TagProtected | ErrorCode::TagInUse => {
+                StatusCode::CONFLICT
+            }
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -88,5 +94,20 @@ impl From<RepositoryError> for ApiError {
     fn from(err: RepositoryError) -> ApiError {
         tracing::error!(error = %err, "storage error");
         ApiError::new(ErrorCode::Internal, "internal error")
+    }
+}
+
+impl From<application::TagUseCaseError> for ApiError {
+    fn from(err: application::TagUseCaseError) -> ApiError {
+        use application::TagUseCaseError as E;
+        match err {
+            E::NotFound => ApiError::new(ErrorCode::NotFound, "tag not found"),
+            E::NameTaken => ApiError::new(ErrorCode::TagNameTaken, "tag name taken"),
+            E::Protected => ApiError::new(ErrorCode::TagProtected, "tag is protected"),
+            E::InUse => ApiError::new(ErrorCode::TagInUse, "tag is in use"),
+            E::Invalid(e) => ApiError::new(ErrorCode::InvalidRequest, e.to_string()),
+            E::InvalidMoveTo => ApiError::new(ErrorCode::InvalidRequest, "invalid move_to"),
+            E::Repository(e) => e.into(),
+        }
     }
 }

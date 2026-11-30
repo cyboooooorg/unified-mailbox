@@ -10,6 +10,7 @@ mod schema_tests;
 mod secret;
 mod settings;
 mod store;
+mod tags;
 pub mod time;
 
 pub use secret::{KeyFileError, SecretError, SecretKey, decrypt, encrypt, load_or_create_key};
