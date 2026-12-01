@@ -86,9 +86,12 @@ struct State {
     lookups: usize,
     fail_touch: bool,
     fail_reads: bool,
+    audit: Vec<AuditEntry>,
 }
 
-/// A [`DeviceRepository`] in memory. Ids start at 1.
+/// A [`DeviceRepository`] in memory. Ids start at 1. Like the SQLite
+/// adapter, it records the audit entry of each write that changed a row,
+/// completed with the new device's id or the revoked device's name.
 #[derive(Debug, Default)]
 pub struct InMemoryDevices(Mutex<State>);
 
@@ -118,6 +121,11 @@ impl InMemoryDevices {
         self.0.lock().unwrap().fail_reads = fail;
     }
 
+    /// The audit entries of the writes that went through, oldest first.
+    pub fn audit_entries(&self) -> Vec<AuditEntry> {
+        self.0.lock().unwrap().audit.clone()
+    }
+
     /// The token hashes of every stored device, revoked ones included.
     pub fn stored_token_hashes(&self) -> Vec<String> {
         let state = self.0.lock().unwrap();
@@ -131,8 +139,13 @@ fn failure(detail: &str) -> RepositoryError {
 
 #[async_trait]
 impl DeviceRepository for InMemoryDevices {
-    async fn insert_pairing_code(&self, code: NewPairingCode) -> Result<(), RepositoryError> {
+    async fn insert_pairing_code(
+        &self,
+        code: NewPairingCode,
+        audit: &AuditEntry,
+    ) -> Result<(), RepositoryError> {
         let mut state = self.0.lock().unwrap();
+        state.audit.push(audit.clone());
         state
             .codes
             .retain(|c| !c.used && code.created_at < c.expires_at);
@@ -149,6 +162,7 @@ impl DeviceRepository for InMemoryDevices {
         code_hash: &str,
         now: DateTime<Utc>,
         device: NewDevice,
+        audit: AuditEntry,
     ) -> Result<Option<Device>, RepositoryError> {
         let mut state = self.0.lock().unwrap();
         let Some(code) = state
@@ -171,6 +185,9 @@ impl DeviceRepository for InMemoryDevices {
             device: stored.clone(),
             token_hash: device.token_hash,
         });
+        let mut audit = audit.resource_id(id.get().to_string());
+        audit.actor.id = Some(id.get().to_string());
+        state.audit.push(audit);
         Ok(Some(stored))
     }
 
@@ -221,19 +238,26 @@ impl DeviceRepository for InMemoryDevices {
         Ok(active)
     }
 
-    async fn revoke(&self, id: DeviceId, at: DateTime<Utc>) -> Result<bool, RepositoryError> {
+    async fn revoke(
+        &self,
+        id: DeviceId,
+        at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
         let mut state = self.0.lock().unwrap();
-        match state
+        let Some(d) = state
             .devices
             .iter_mut()
             .find(|d| d.device.id == id && d.device.revoked_at.is_none())
-        {
-            Some(d) => {
-                d.device.revoked_at = Some(at);
-                Ok(true)
-            }
-            None => Ok(false),
-        }
+        else {
+            return Ok(false);
+        };
+        d.device.revoked_at = Some(at);
+        let name = d.device.name.as_str().to_owned();
+        state
+            .audit
+            .push(audit.resource_id(id.get().to_string()).resource_label(name));
+        Ok(true)
     }
 }
 

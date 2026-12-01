@@ -1,4 +1,7 @@
-use domain::{Device, DeviceName, DeviceNameError, PairingCode};
+use domain::{
+    Actor, ActorKind, AuditAction, AuditEntry, Device, DeviceName, DeviceNameError, PairingCode,
+    Resource,
+};
 use ports::{NewDevice, RepositoryError};
 
 use super::{Deps, DeviceToken, hash_pairing_code, hash_token};
@@ -33,12 +36,21 @@ impl PairDevice {
 
     /// Checks the name first, then the shape of the code (a malformed code
     /// is not looked up), then redeems the code and creates the device in
-    /// one step of the repository.
+    /// one step of the repository. The new device is the actor of the
+    /// `paired` audit entry: the repository completes its id, never the
+    /// code nor the token.
     pub async fn execute(&self, code: &str, name: &str) -> Result<PairedDevice, PairError> {
         let name = DeviceName::new(name).map_err(PairError::InvalidName)?;
         let code = PairingCode::parse(code).map_err(|_| PairError::InvalidCode)?;
         let token = DeviceToken::generate(self.0.secrets.as_ref());
         let now = self.0.clock.now();
+        let actor = Actor {
+            kind: ActorKind::Device,
+            id: None,
+            label: Some(name.as_str().to_owned()),
+        };
+        let entry = AuditEntry::new(now, &actor, Resource::Device, AuditAction::Paired)
+            .resource_label(name.as_str());
         let device = self
             .0
             .repo
@@ -50,6 +62,7 @@ impl PairDevice {
                     token_hash: hash_token(token.as_str()),
                     created_at: now,
                 },
+                entry,
             )
             .await?
             .ok_or(PairError::InvalidCode)?;

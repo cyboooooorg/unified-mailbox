@@ -1,7 +1,10 @@
 mod common;
 
 use axum::body::Body;
-use common::{harness, json, new_code, pair, post_pairing, send_auth, send_with, text};
+use common::{
+    harness, harness_with, json, new_code, pair, post_pairing, send_auth, send_with, text,
+};
+use domain::{AuditAction, Resource};
 use serde_json::json;
 
 fn is_code(code: &str) -> bool {
@@ -244,4 +247,39 @@ async fn duplicate_names_are_allowed() {
         .map(|d| (d["id"].as_i64().unwrap(), d["name"].as_str().unwrap()))
         .collect();
     assert_eq!(names, [(first, "Phone"), (second, "Phone")]);
+}
+
+#[tokio::test]
+async fn revoke_records_the_calling_device() {
+    let (h, repo) = harness_with();
+    let (self_id, token) = pair(&h, "Phone").await;
+    let (other_id, _) = pair(&h, "Tablet").await;
+    let res = send_auth(
+        &h.router,
+        "DELETE",
+        &format!("/api/v1/devices/{other_id}"),
+        &token,
+    )
+    .await;
+    assert_eq!(res.status(), 204);
+    let entry = repo.audit_entries().pop().unwrap();
+    assert_eq!(entry.action, AuditAction::Revoked);
+    assert_eq!(entry.actor.id, Some(self_id.to_string()));
+    assert_eq!(entry.actor.label.as_deref(), Some("Phone"));
+    assert_eq!(entry.resource_id, Some(other_id.to_string()));
+    assert_eq!(entry.resource_label.as_deref(), Some("Tablet"));
+}
+
+#[tokio::test]
+async fn create_code_records_the_calling_device() {
+    let (h, repo) = harness_with();
+    let (self_id, token) = pair(&h, "Phone").await;
+    let res = send_auth(&h.router, "POST", "/api/v1/devices/pairing-codes", &token).await;
+    assert_eq!(res.status(), 201);
+    let code = json(res).await["code"].as_str().unwrap().to_owned();
+    let entry = repo.audit_entries().pop().unwrap();
+    assert_eq!(entry.resource, Resource::PairingCode);
+    assert_eq!(entry.actor.id, Some(self_id.to_string()));
+    assert_eq!(entry.actor.label.as_deref(), Some("Phone"));
+    assert!(!format!("{entry:?}").contains(&code.replace('-', "")));
 }

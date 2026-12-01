@@ -261,7 +261,10 @@ async fn other_device_revocation_is_forwarded() {
     let mut body = open(&h.router, &token).await;
     h.state
         .revoke_device
-        .execute(DeviceId::new(other))
+        .execute(
+            &domain::Actor::system(domain::SystemTask::Cli),
+            DeviceId::new(other),
+        )
         .await
         .unwrap();
     let chunk = next_chunk(&mut body, WITHIN).await.unwrap();

@@ -151,7 +151,10 @@ async fn create_code(
     caller: CurrentDevice,
     State(state): State<AppState>,
 ) -> Result<(StatusCode, Json<PairingCodeDto>), ApiError> {
-    let created = state.create_pairing_code.execute(Some(caller.id)).await?;
+    let created = state
+        .create_pairing_code
+        .execute(&caller.actor(), Some(caller.id))
+        .await?;
     Ok((
         StatusCode::CREATED,
         Json(PairingCodeDto {
@@ -171,11 +174,15 @@ async fn create_code(
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn revoke(
-    _: CurrentDevice,
+    caller: CurrentDevice,
     State(state): State<AppState>,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<StatusCode, ApiError> {
-    if state.revoke_device.execute(DeviceId::new(id)).await? {
+    if state
+        .revoke_device
+        .execute(&caller.actor(), DeviceId::new(id))
+        .await?
+    {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::new(ErrorCode::NotFound, "device not found"))

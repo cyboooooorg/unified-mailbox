@@ -164,7 +164,7 @@ pub async fn post_pairing(router: &Router, body: &serde_json::Value) -> Response
 pub async fn new_code(h: &Harness) -> String {
     h.state
         .create_pairing_code
-        .execute(None)
+        .execute(&domain::Actor::system(domain::SystemTask::Cli), None)
         .await
         .unwrap()
         .code

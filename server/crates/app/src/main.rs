@@ -17,7 +17,7 @@ use application::{CreatePairingCode, Deps, FlushJobEnds, RecoverJobs, SeedTags, 
 use chrono::SecondsFormat;
 use cli::Command;
 use config::Config;
-use domain::{Tag, TagKey};
+use domain::{Actor, SystemTask, Tag, TagKey};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -219,7 +219,10 @@ async fn stop_retrying_job_ends(retry: &tokio::task::JoinHandle<()>, deps: Deps)
 }
 
 async fn pair_code(deps: Deps) -> ExitCode {
-    match CreatePairingCode::new(deps).execute(None).await {
+    match CreatePairingCode::new(deps)
+        .execute(&Actor::system(SystemTask::Cli), None)
+        .await
+    {
         Ok(created) => {
             println!("Pairing code: {}", created.code);
             println!(
