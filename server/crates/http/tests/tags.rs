@@ -390,3 +390,43 @@ async fn update_sets_name_description_and_color_and_keeps_the_key() {
     let work = stored.iter().find(|t| t["key"] == "work").unwrap();
     assert_eq!(work["name"], "Office");
 }
+
+#[tokio::test]
+async fn identical_update_answers_200_twice_and_records_one_entry() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let body = r##"{"name":"Office","description":"Desk jobs.","color":"#aabbcc"}"##;
+    for _ in 0..2 {
+        let res = with_body(&h, &token, "PUT", "/api/v1/tags/work", body).await;
+        assert_eq!(res.status(), 200);
+        let tag = json(res).await;
+        assert_eq!(tag["key"], "work");
+        assert_eq!(tag["name"], "Office");
+    }
+    assert_eq!(h.tags.audit_entries().len(), 1);
+}
+
+#[tokio::test]
+async fn update_records_the_calling_device() {
+    let h = harness();
+    let (device_id, token) = pair(&h, "Phone").await;
+    let body = r##"{"name":"Office","description":"Desk jobs.","color":"#aabbcc"}"##;
+    let res = with_body(&h, &token, "PUT", "/api/v1/tags/work", body).await;
+    assert_eq!(res.status(), 200);
+    let entries = h.tags.audit_entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].actor.id, Some(device_id.to_string()));
+    assert_eq!(entries[0].actor.label.as_deref(), Some("Phone"));
+}
+
+#[tokio::test]
+async fn delete_records_the_calling_device() {
+    let h = harness();
+    let (device_id, token) = pair(&h, "Phone").await;
+    let res = send_auth(&h.router, "DELETE", "/api/v1/tags/personal", &token).await;
+    assert_eq!(res.status(), 204);
+    let entries = h.tags.audit_entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].actor.id, Some(device_id.to_string()));
+    assert_eq!(entries[0].actor.label.as_deref(), Some("Phone"));
+}

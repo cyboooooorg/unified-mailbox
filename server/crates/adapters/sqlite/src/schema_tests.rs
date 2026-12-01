@@ -393,6 +393,17 @@ async fn audit_refuses_unknown_codes() {
             .is_err()
     );
     assert!(
+        exec(w, &insert("", "tag", "created", "NULL"))
+            .await
+            .is_err()
+    );
+    assert!(
+        exec(w, &insert("device", "", "created", "NULL"))
+            .await
+            .is_err()
+    );
+    assert!(exec(w, &insert("device", "tag", "", "NULL")).await.is_err());
+    assert!(
         exec(w, &insert("device", "mail", "created", "NULL"))
             .await
             .is_err()

@@ -98,12 +98,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_same_value_publishes_nothing() {
+    async fn set_same_value_publishes_and_records_nothing() {
         let f = fixture();
         f.set(Language::Fr).await;
         f.set(Language::Fr).await;
         assert_eq!(f.bus.events().len(), 1);
         assert_eq!(f.settings.set_count(), 1);
+        assert_eq!(f.settings.audit_entries().len(), 1);
     }
 
     #[tokio::test]
@@ -127,14 +128,6 @@ mod tests {
         assert_eq!(entries[0].resource_id.as_deref(), Some("language"));
         assert_eq!(entries[0].actor.id.as_deref(), Some("7"));
         assert_eq!(entries[0].changes.as_ref().unwrap().iter().count(), 1);
-    }
-
-    #[tokio::test]
-    async fn set_same_value_records_nothing() {
-        let f = fixture();
-        f.set(Language::Fr).await;
-        f.set(Language::Fr).await;
-        assert_eq!(f.settings.audit_entries().len(), 1);
     }
 
     #[tokio::test]
