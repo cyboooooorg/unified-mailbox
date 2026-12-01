@@ -162,14 +162,21 @@ impl TagRepository for Store {
         audit: AuditEntry,
     ) -> Result<TagDeleted, RepositoryError> {
         let mut tx = self.write().begin().await.map_err(fail)?;
-        let done = sqlx::query("DELETE FROM tags WHERE key = ?")
-            .bind(key.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(fail)?;
-        if done.rows_affected() == 0 {
+        // The name is read by the delete itself: a rename between the use
+        // case's read and this transaction cannot label the entry wrongly.
+        let Some((name,)) =
+            sqlx::query_as::<_, (Option<String>,)>("DELETE FROM tags WHERE key = ? RETURNING name")
+                .bind(key.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(fail)?
+        else {
             return Ok(TagDeleted::NotFound);
-        }
+        };
+        let audit = match name {
+            Some(name) => audit.resource_label(name),
+            None => audit,
+        };
         if let Some(target) = move_to {
             let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM tags WHERE key = ?")
                 .bind(target.as_str())
@@ -487,6 +494,28 @@ mod tests {
             json(&rows[0].4),
             serde_json::json!({"move_to": "work", "mails_refiled": 2})
         );
+    }
+
+    #[tokio::test]
+    async fn delete_labels_the_entry_with_the_name_at_write_time() {
+        let (store, _dir) = seeded().await;
+        add(&store, user_tag("travel", "Old")).await.unwrap();
+        let entry = tag_entry(AuditAction::Deleted, "travel", Some("Old"));
+        sqlx::query("UPDATE tags SET name = 'New', name_folded = 'new' WHERE key = 'travel'")
+            .execute(store.write())
+            .await
+            .unwrap();
+        store.delete(&key("travel"), None, entry).await.unwrap();
+        let rows = audit_rows(store.write()).await;
+        assert_eq!(rows[1].2.as_deref(), Some("New"));
+    }
+
+    #[tokio::test]
+    async fn delete_of_a_default_tag_without_a_name_has_no_label() {
+        let (store, _dir) = seeded().await;
+        del(&store, &key("work"), None).await.unwrap();
+        let rows = audit_rows(store.write()).await;
+        assert_eq!(rows[0].2, None);
     }
 
     #[tokio::test]

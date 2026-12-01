@@ -223,7 +223,10 @@ and `tests/test_audit*.py`:
   an update, `mails_refiled` of a tag delete, and the new device's id
   (actor id and resource id) when a pairing code is redeemed, and the
   revoked device's name (`resource_label`, read by the revoking
-  `UPDATE ... RETURNING name`). The new device's name, an input of
+  `UPDATE ... RETURNING name`), and the deleted tag's name
+  (`resource_label`, read by `DELETE ... RETURNING name`, so a rename
+  between the use case's read and the transaction cannot mislabel the
+  entry). The new device's name, an input of
   `PairDevice`, is in the entry the use case builds.
 - `AuditLog` (`ports/src/audit.rs`):
   - `list(&AuditQuery) -> Result<AuditPage, RepositoryError>`;
@@ -292,7 +295,8 @@ GET /api/v1/audit
     ?actor=&actor_id=&resource=&resource_id=&action=&account_id=
     &since=&until=&q=&before=&limit=
     200 {items: [AuditEntryDto], next_before: integer|null}
-    422 invalid_request (unknown code, bad date, limit out of 1..500)
+    422 invalid_request (unknown code, bad date, limit out of 1..500,
+        q over 200 characters once trimmed: AUDIT_QUERY_MAX_CHARS)
 
 AuditEntryDto {
   id, at,

@@ -48,16 +48,14 @@ impl DeleteTag {
                 Some(target)
             }
         };
-        let mut audit = AuditEntry::new(
+        // The store labels the entry with the name it deletes.
+        let audit = AuditEntry::new(
             self.0.clock.now(),
             actor,
             Resource::Tag,
             AuditAction::Deleted,
         )
         .resource_id(key.as_str());
-        if let Some(name) = &tag.name {
-            audit = audit.resource_label(name.as_str());
-        }
         match self.0.tags.delete(&key, target.as_ref(), audit).await? {
             TagDeleted::Deleted => {}
             TagDeleted::NotFound => return Err(TagUseCaseError::NotFound),
