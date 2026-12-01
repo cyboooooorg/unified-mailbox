@@ -497,6 +497,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn q_matches_the_actor_label() {
+        let (store, _dir) = test_store().await;
+        put(&store, &tag_entry(t0(), "k1")).await;
+        let system = AuditEntry::new(
+            t0(),
+            &Actor::system(domain::SystemTask::Cli),
+            Resource::Device,
+            AuditAction::Paired,
+        );
+        put(&store, &system).await;
+        assert_eq!(searched(&store, "test pho").await, vec![1]);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn q_matches_the_resource_label_and_the_resource_id_separately() {
+        let (store, _dir) = test_store().await;
+        let entry = AuditEntry::new(
+            t0(),
+            &Actor::system(domain::SystemTask::Cli),
+            Resource::Tag,
+            AuditAction::Created,
+        )
+        .resource_id("k1")
+        .resource_label("Travel");
+        put(&store, &entry).await;
+        assert_eq!(searched(&store, "trav").await, vec![1], "label");
+        assert_eq!(searched(&store, "k1").await, vec![1], "id");
+        assert!(searched(&store, "k2").await.is_empty());
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn q_ignores_json_keys_and_syntax() {
         let (store, _dir) = test_store().await;
         let entry = AuditEntry::new(t0(), &device("Phone"), Resource::Tag, AuditAction::Updated)
@@ -597,5 +630,30 @@ mod tests {
         // JSON object keys come back sorted: compare the value.
         let details: Value = serde_json::from_str(&raw.3).unwrap();
         assert_eq!(details, json!({"retention_days": 30, "deleted": 0}));
+    }
+
+    #[tokio::test]
+    async fn purge_rolls_back_when_its_entry_cannot_be_written() {
+        let (store, _dir) = test_store().await;
+        put(&store, &tag_entry(t0() - Duration::seconds(2), "old")).await;
+        put(&store, &tag_entry(t0() + Duration::seconds(1), "new")).await;
+        sqlx::query(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit \
+             BEGIN SELECT RAISE(ABORT, 'x'); END",
+        )
+        .execute(store.write())
+        .await
+        .unwrap();
+
+        let result = store
+            .purge_before(t0(), purge_entry(t0() + Duration::seconds(5)))
+            .await;
+
+        assert!(result.is_err());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit")
+            .fetch_one(store.read())
+            .await
+            .unwrap();
+        assert_eq!(count, 2, "the old row is still there");
     }
 }
