@@ -24,6 +24,7 @@ pub struct Harness {
     pub state: AppState,
     pub jobs: Arc<InMemoryJobs>,
     pub tags: Arc<InMemoryTags>,
+    pub trusted: Arc<InMemoryTrustedSenders>,
     pub bus: Arc<MemoryBus>,
     pub shutdown: tokio::sync::watch::Sender<bool>,
 }
@@ -55,6 +56,7 @@ fn harness_parts(capacity: usize, trusted: &[&str]) -> (Harness, Arc<InMemoryDev
     let jobs = Arc::new(InMemoryJobs::new());
     let bus = Arc::new(MemoryBus::new(capacity));
     let tags = Arc::new(InMemoryTags::with_defaults());
+    let senders = Arc::new(InMemoryTrustedSenders::new());
     let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
     let state = AppState::new(
         Deps {
@@ -67,7 +69,7 @@ fn harness_parts(capacity: usize, trusted: &[&str]) -> (Harness, Arc<InMemoryDev
             tags: tags.clone(),
             archive_tags: BTreeSet::from([TagKey::from_stored("newsletter").unwrap()]),
             job_ends: Arc::new(UnsavedJobEnds::new()),
-            trusted_senders: Arc::new(InMemoryTrustedSenders::new()),
+            trusted_senders: senders.clone(),
             known_senders: Arc::new(InMemoryKnownSenders::with(&[])),
             trusted_config: trusted
                 .iter()
@@ -84,6 +86,7 @@ fn harness_parts(capacity: usize, trusted: &[&str]) -> (Harness, Arc<InMemoryDev
         state,
         jobs,
         tags,
+        trusted: senders,
         bus,
         shutdown,
     };

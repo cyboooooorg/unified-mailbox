@@ -103,11 +103,14 @@ async fn list_trusted_senders(
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn add_trusted_sender(
-    _: CurrentDevice,
+    device: CurrentDevice,
     State(state): State<AppState>,
     ApiJson(body): ApiJson<TrustedSenderCreateDto>,
 ) -> Result<(StatusCode, Json<TrustedSenderDto>), ApiError> {
-    let added = state.add_trusted_sender.execute(&body.pattern).await?;
+    let added = state
+        .add_trusted_sender
+        .execute(&device.actor(), &body.pattern)
+        .await?;
     Ok((StatusCode::CREATED, Json(added.into())))
 }
 
@@ -124,11 +127,14 @@ async fn add_trusted_sender(
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn remove_trusted_sender(
-    _: CurrentDevice,
+    device: CurrentDevice,
     State(state): State<AppState>,
     ApiPath(pattern): ApiPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    state.remove_trusted_sender.execute(&pattern).await?;
+    state
+        .remove_trusted_sender
+        .execute(&device.actor(), &pattern)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

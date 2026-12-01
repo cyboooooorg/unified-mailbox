@@ -463,17 +463,28 @@ impl SettingsRepository for InMemorySettings {
 /// A [`TrustedSenderRepository`] in memory: stored rows in insertion
 /// order. Like the SQLite adapter, `list` skips a row that does not parse.
 #[derive(Debug, Default)]
-pub struct InMemoryTrustedSenders(Mutex<Vec<(String, DateTime<Utc>)>>);
+pub struct InMemoryTrustedSenders(Mutex<TrustedSendersState>);
+
+#[derive(Debug, Default)]
+struct TrustedSendersState {
+    rows: Vec<(String, DateTime<Utc>)>,
+    audit: Vec<AuditEntry>,
+}
 
 impl InMemoryTrustedSenders {
     pub fn new() -> InMemoryTrustedSenders {
         InMemoryTrustedSenders::default()
     }
 
+    /// The audit entries of the writes that went through, oldest first.
+    pub fn audit_entries(&self) -> Vec<AuditEntry> {
+        self.0.lock().unwrap().audit.clone()
+    }
+
     /// Stores `raw` as is, without parsing it: a row an older version
     /// of the parser accepted. Test only.
     pub fn insert_raw(&self, raw: &str, at: DateTime<Utc>) {
-        self.0.lock().unwrap().push((raw.to_owned(), at));
+        self.0.lock().unwrap().rows.push((raw.to_owned(), at));
     }
 }
 
@@ -484,6 +495,7 @@ impl TrustedSenderRepository for InMemoryTrustedSenders {
             .0
             .lock()
             .unwrap()
+            .rows
             .iter()
             .filter_map(|(raw, at)| {
                 Some(StoredPattern {
@@ -498,20 +510,26 @@ impl TrustedSenderRepository for InMemoryTrustedSenders {
         &self,
         pattern: &TrustedPattern,
         at: DateTime<Utc>,
+        audit: &AuditEntry,
     ) -> Result<(), TrustedSenderWriteError> {
-        let mut stored = self.0.lock().unwrap();
-        if stored.iter().any(|(raw, _)| raw == pattern.as_str()) {
+        let mut state = self.0.lock().unwrap();
+        if state.rows.iter().any(|(raw, _)| raw == pattern.as_str()) {
             return Err(TrustedSenderWriteError::Exists);
         }
-        stored.push((pattern.as_str().to_owned(), at));
+        state.rows.push((pattern.as_str().to_owned(), at));
+        state.audit.push(audit.clone());
         Ok(())
     }
 
-    async fn delete(&self, pattern: &str) -> Result<bool, RepositoryError> {
-        let mut stored = self.0.lock().unwrap();
-        let before = stored.len();
-        stored.retain(|(raw, _)| raw != pattern);
-        Ok(stored.len() != before)
+    async fn delete(&self, pattern: &str, audit: &AuditEntry) -> Result<bool, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        let before = state.rows.len();
+        state.rows.retain(|(raw, _)| raw != pattern);
+        let deleted = state.rows.len() != before;
+        if deleted {
+            state.audit.push(audit.clone());
+        }
+        Ok(deleted)
     }
 }
 

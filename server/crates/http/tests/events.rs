@@ -121,7 +121,13 @@ async fn trusted_senders_changed_arrives_as_its_type() {
     let (_, token) = pair(&h, "Phone").await;
     let mut body = open(&h.router, &token).await;
     AddTrustedSender::new(deps_over(&h, Arc::new(InMemoryDevices::new())))
-        .execute("example.com")
+        .execute(
+            &domain::Actor::device(
+                domain::DeviceId::new(1),
+                &domain::DeviceName::new("Phone").unwrap(),
+            ),
+            "example.com",
+        )
         .await
         .unwrap();
     let chunk = next_chunk(&mut body, WITHIN).await.unwrap();

@@ -1,17 +1,24 @@
 //! `TrustedSenderRepository` and `KnownSenders` over SQLite.
 
 use chrono::{DateTime, Utc};
-use domain::{AccountId, EmailAddress, KNOWN_MIN_MAILS, ProviderMailId, TrustedPattern};
+use domain::{
+    AccountId, AuditEntry, EmailAddress, KNOWN_MIN_MAILS, ProviderMailId, TrustedPattern,
+};
 use ports::{
     KnownSenders, RepositoryError, StoredPattern, TrustedSenderRepository, TrustedSenderWriteError,
 };
 use sqlx::Row;
 
+use crate::audit::insert_entry;
 use crate::store::Store;
 use crate::time::{from_db, to_db};
 
 fn fail(err: impl std::error::Error + Send + Sync + 'static) -> RepositoryError {
     RepositoryError(Box::new(err))
+}
+
+fn write_fail(err: impl std::error::Error + Send + Sync + 'static) -> TrustedSenderWriteError {
+    TrustedSenderWriteError::Repository(fail(err))
 }
 
 /// `None` for a row whose pattern no longer parses: it is logged and
@@ -55,28 +62,39 @@ impl TrustedSenderRepository for Store {
         &self,
         pattern: &TrustedPattern,
         at: DateTime<Utc>,
+        audit: &AuditEntry,
     ) -> Result<(), TrustedSenderWriteError> {
+        let mut tx = self.write().begin().await.map_err(write_fail)?;
         let done = sqlx::query("INSERT INTO trusted_senders (pattern, created_at) VALUES (?, ?)")
             .bind(pattern.as_str())
             .bind(to_db(at))
-            .execute(self.write())
+            .execute(&mut *tx)
             .await;
         match done {
-            Ok(_) => Ok(()),
+            Ok(_) => {}
             Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
-                Err(TrustedSenderWriteError::Exists)
+                return Err(TrustedSenderWriteError::Exists);
             }
-            Err(err) => Err(TrustedSenderWriteError::Repository(fail(err))),
+            Err(err) => return Err(write_fail(err)),
         }
+        insert_entry(&mut tx, audit).await.map_err(write_fail)?;
+        tx.commit().await.map_err(write_fail)?;
+        Ok(())
     }
 
-    async fn delete(&self, pattern: &str) -> Result<bool, RepositoryError> {
+    async fn delete(&self, pattern: &str, audit: &AuditEntry) -> Result<bool, RepositoryError> {
+        let mut tx = self.write().begin().await.map_err(fail)?;
         let done = sqlx::query("DELETE FROM trusted_senders WHERE pattern = ?")
             .bind(pattern)
-            .execute(self.write())
+            .execute(&mut *tx)
             .await
             .map_err(fail)?;
-        Ok(done.rows_affected() > 0)
+        if done.rows_affected() == 0 {
+            return Ok(false);
+        }
+        insert_entry(&mut tx, audit).await.map_err(fail)?;
+        tx.commit().await.map_err(fail)?;
+        Ok(true)
     }
 }
 
@@ -117,7 +135,10 @@ impl KnownSenders for Store {
 #[cfg(test)]
 mod tests {
     use chrono::{DateTime, Duration, TimeZone, Utc};
-    use domain::{AccountId, EmailAddress, ProviderMailId, TrustedPattern};
+    use domain::{
+        AccountId, Actor, AuditAction, AuditEntry, DeviceId, DeviceName, EmailAddress,
+        ProviderMailId, Resource, TrustedPattern,
+    };
     use ports::{KnownSenders, TrustedSenderRepository, TrustedSenderWriteError};
 
     use crate::schema_tests::{account, mail};
@@ -129,6 +150,63 @@ mod tests {
 
     fn pattern(raw: &str) -> TrustedPattern {
         TrustedPattern::parse(raw).unwrap()
+    }
+
+    fn entry(action: AuditAction, stored: &str) -> AuditEntry {
+        let actor = Actor::device(DeviceId::new(7), &DeviceName::new("Test phone").unwrap());
+        AuditEntry::new(t0(), &actor, Resource::TrustedSender, action)
+            .resource_id(stored)
+            .resource_label(stored)
+    }
+
+    /// Inserts `raw` with the entry the use case builds for it.
+    async fn add(
+        store: &Store,
+        raw: &str,
+        at: DateTime<Utc>,
+    ) -> Result<(), TrustedSenderWriteError> {
+        store
+            .insert(&pattern(raw), at, &entry(AuditAction::Added, raw))
+            .await
+    }
+
+    async fn del(store: &Store, raw: &str) -> bool {
+        store
+            .delete(raw, &entry(AuditAction::Removed, raw))
+            .await
+            .unwrap()
+    }
+
+    /// `(action, resource, resource_id, resource_label, actor_id, changes,
+    /// details)` of every audit row, oldest first.
+    type Row = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+
+    async fn audit_rows(store: &Store) -> Vec<Row> {
+        sqlx::query_as(
+            "SELECT action, resource, resource_id, resource_label, actor_id, changes, details \
+             FROM audit ORDER BY id",
+        )
+        .fetch_all(store.write())
+        .await
+        .unwrap()
+    }
+
+    async fn fail_audit(store: &Store) {
+        sqlx::query(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit \
+             BEGIN SELECT RAISE(ABORT, 'x'); END",
+        )
+        .execute(store.write())
+        .await
+        .unwrap();
     }
 
     fn who(raw: &str) -> EmailAddress {
@@ -160,12 +238,11 @@ mod tests {
     #[tokio::test]
     async fn insert_then_list_in_creation_order() {
         let (store, _dir) = test_store().await;
-        store
-            .insert(&pattern("b.example.com"), t0() + Duration::seconds(1))
+        add(&store, "b.example.com", t0() + Duration::seconds(1))
             .await
             .unwrap();
-        store.insert(&pattern("z.example.com"), t0()).await.unwrap();
-        store.insert(&pattern("a.example.com"), t0()).await.unwrap();
+        add(&store, "z.example.com", t0()).await.unwrap();
+        add(&store, "a.example.com", t0()).await.unwrap();
         let listed = store.list().await.unwrap();
         let order: Vec<&str> = listed.iter().map(|s| s.pattern.as_str()).collect();
         assert_eq!(order, ["a.example.com", "z.example.com", "b.example.com"]);
@@ -175,8 +252,8 @@ mod tests {
     #[tokio::test]
     async fn insert_twice_is_exists() {
         let (store, _dir) = test_store().await;
-        store.insert(&pattern("x.test"), t0()).await.unwrap();
-        let again = store.insert(&pattern("x.test"), t0()).await;
+        add(&store, "x.test", t0()).await.unwrap();
+        let again = add(&store, "x.test", t0()).await;
         assert!(matches!(again, Err(TrustedSenderWriteError::Exists)));
         assert_eq!(store.list().await.unwrap().len(), 1);
     }
@@ -184,16 +261,16 @@ mod tests {
     #[tokio::test]
     async fn delete_reports_whether_a_row_went() {
         let (store, _dir) = test_store().await;
-        store.insert(&pattern("x.test"), t0()).await.unwrap();
-        assert!(store.delete("x.test").await.unwrap());
-        assert!(!store.delete("x.test").await.unwrap());
+        add(&store, "x.test", t0()).await.unwrap();
+        assert!(del(&store, "x.test").await);
+        assert!(!del(&store, "x.test").await);
         assert!(store.list().await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn list_skips_a_row_that_no_longer_parses() {
         let (store, _dir) = test_store().await;
-        store.insert(&pattern("x.test"), t0()).await.unwrap();
+        add(&store, "x.test", t0()).await.unwrap();
         sqlx::query("INSERT INTO trusted_senders (pattern, created_at) VALUES ('gmail.com', ?)")
             .bind(crate::time::to_db(t0()))
             .execute(store.write())
@@ -202,7 +279,76 @@ mod tests {
         let listed = store.list().await.unwrap();
         let names: Vec<&str> = listed.iter().map(|s| s.pattern.as_str()).collect();
         assert_eq!(names, ["x.test"]);
-        assert!(store.delete("gmail.com").await.unwrap());
+        assert!(del(&store, "gmail.com").await);
+    }
+
+    #[tokio::test]
+    async fn insert_writes_added_entry() {
+        let (store, _dir) = test_store().await;
+        add(&store, "x.test", t0()).await.unwrap();
+        let rows = audit_rows(&store).await;
+        assert_eq!(
+            rows,
+            [(
+                "added".into(),
+                "trusted_sender".into(),
+                Some("x.test".into()),
+                Some("x.test".into()),
+                Some("7".into()),
+                None,
+                None
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_writes_removed_entry() {
+        let (store, _dir) = test_store().await;
+        add(&store, "x.test", t0()).await.unwrap();
+        assert!(del(&store, "x.test").await);
+        let rows = audit_rows(&store).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].0, "removed");
+        assert_eq!(rows[1].2.as_deref(), Some("x.test"));
+        assert_eq!(rows[1].3.as_deref(), Some("x.test"));
+    }
+
+    #[tokio::test]
+    async fn duplicate_insert_writes_nothing() {
+        let (store, _dir) = test_store().await;
+        add(&store, "x.test", t0()).await.unwrap();
+        assert!(add(&store, "x.test", t0()).await.is_err());
+        assert_eq!(audit_rows(&store).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delete_missing_writes_nothing() {
+        let (store, _dir) = test_store().await;
+        assert!(!del(&store, "x.test").await);
+        assert!(audit_rows(&store).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_entry_rolls_back_the_insert() {
+        let (store, _dir) = test_store().await;
+        fail_audit(&store).await;
+        let err = add(&store, "x.test", t0()).await.unwrap_err();
+        assert!(matches!(err, TrustedSenderWriteError::Repository(_)));
+        assert!(store.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_entry_rolls_back_the_delete() {
+        let (store, _dir) = test_store().await;
+        add(&store, "x.test", t0()).await.unwrap();
+        fail_audit(&store).await;
+        assert!(
+            store
+                .delete("x.test", &entry(AuditAction::Removed, "x.test"))
+                .await
+                .is_err()
+        );
+        assert_eq!(store.list().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
