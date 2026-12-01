@@ -14,7 +14,7 @@ mod tests {
     use std::sync::Arc;
 
     use chrono::{TimeZone, Utc};
-    use domain::{Event, Language};
+    use domain::{Actor, DeviceId, DeviceName, Event, Language};
 
     use super::*;
     use crate::Deps;
@@ -57,10 +57,14 @@ mod tests {
         }
     }
 
+    fn actor() -> Actor {
+        Actor::device(DeviceId::new(7), &DeviceName::new("Test phone").unwrap())
+    }
+
     impl Fixture {
         async fn set(&self, language: Language) {
             SetLanguage::new(self.deps.clone())
-                .execute(language)
+                .execute(&actor(), language)
                 .await
                 .unwrap();
         }
@@ -115,25 +119,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_overwrites_when_the_read_fails() {
+    async fn set_records_the_entry_of_the_acting_device() {
         let f = fixture();
-        f.settings.fail_reads();
-        SetLanguage::new(f.deps.clone())
-            .execute(Language::Fr)
-            .await
-            .unwrap();
-        assert_eq!(f.settings.set_count(), 1);
-        assert!(matches!(
-            f.bus.events().as_slice(),
-            [Event::SettingsChanged]
-        ));
+        f.set(Language::Fr).await;
+        let entries = f.settings.audit_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].resource_id.as_deref(), Some("language"));
+        assert_eq!(entries[0].actor.id.as_deref(), Some("7"));
+        assert_eq!(entries[0].changes.as_ref().unwrap().iter().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn set_same_value_records_nothing() {
+        let f = fixture();
+        f.set(Language::Fr).await;
+        f.set(Language::Fr).await;
+        assert_eq!(f.settings.audit_entries().len(), 1);
     }
 
     #[tokio::test]
     async fn set_fails_without_publishing_when_the_write_fails() {
         let f = fixture();
         f.settings.fail_writes();
-        let result = SetLanguage::new(f.deps.clone()).execute(Language::Fr).await;
+        let result = SetLanguage::new(f.deps.clone())
+            .execute(&actor(), Language::Fr)
+            .await;
         assert!(result.is_err());
         assert!(f.bus.events().is_empty());
         assert_eq!(f.settings.set_count(), 0);

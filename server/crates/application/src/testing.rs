@@ -430,6 +430,7 @@ impl EventBus for RecordingBus {
 struct SettingsState {
     language: Option<Language>,
     sets: usize,
+    audit: Vec<AuditEntry>,
     fail_reads: bool,
     fail_writes: bool,
 }
@@ -453,6 +454,11 @@ impl InMemorySettings {
         self.0.lock().unwrap().fail_writes = true;
     }
 
+    /// The audit entries of the writes that went through, oldest first.
+    pub fn audit_entries(&self) -> Vec<AuditEntry> {
+        self.0.lock().unwrap().audit.clone()
+    }
+
     /// How many times `set_language` stored a value.
     pub fn set_count(&self) -> usize {
         self.0.lock().unwrap().sets
@@ -473,14 +479,21 @@ impl SettingsRepository for InMemorySettings {
         &self,
         language: Language,
         _at: DateTime<Utc>,
-    ) -> Result<(), RepositoryError> {
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
         let mut state = self.0.lock().unwrap();
         if state.fail_writes {
             return Err(RepositoryError("settings write failed".into()));
         }
+        if state.language == Some(language) {
+            return Ok(false);
+        }
+        let before = state.language.map(Language::as_code);
+        let changes = Changes::diff([("language", before.into(), language.as_code().into())]);
+        state.audit.push(audit.changes(changes));
         state.language = Some(language);
         state.sets += 1;
-        Ok(())
+        Ok(true)
     }
 }
 

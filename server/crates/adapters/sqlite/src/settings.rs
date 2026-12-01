@@ -1,9 +1,10 @@
 //! `SettingsRepository` over SQLite: key/value settings.
 
 use chrono::{DateTime, Utc};
-use domain::Language;
+use domain::{AuditEntry, AuditValue, Changes, Language};
 use ports::{RepositoryError, SettingsRepository};
 
+use crate::audit::insert_entry;
 use crate::store::Store;
 use crate::time::to_db;
 
@@ -32,7 +33,24 @@ impl SettingsRepository for Store {
         &self,
         language: Language,
         at: DateTime<Utc>,
-    ) -> Result<(), RepositoryError> {
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
+        let mut tx = self.write().begin().await.map_err(fail)?;
+        // Read in the transaction, so the diff is against the value this
+        // write replaces.
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'language'")
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(fail)?;
+        if stored.as_deref() == Some(language.as_code()) {
+            return Ok(false);
+        }
+        let changes = Changes::diff([(
+            "language",
+            AuditValue::from(stored.as_deref()),
+            language.as_code().into(),
+        )]);
         sqlx::query(
             "INSERT INTO settings (key, value, updated_at) VALUES ('language', ?, ?) \
              ON CONFLICT (key) DO UPDATE SET value = excluded.value, \
@@ -40,19 +58,48 @@ impl SettingsRepository for Store {
         )
         .bind(language.as_code())
         .bind(to_db(at))
-        .execute(self.write())
+        .execute(&mut *tx)
         .await
         .map_err(fail)?;
-        Ok(())
+        insert_entry(&mut tx, &audit.changes(changes))
+            .await
+            .map_err(fail)?;
+        tx.commit().await.map_err(fail)?;
+        Ok(true)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use chrono::{Duration, TimeZone};
+    use domain::{Actor, AuditAction, Resource};
+    use sqlx::SqlitePool;
 
     use super::*;
     use crate::store::test_store;
+
+    fn entry() -> AuditEntry {
+        let actor = Actor::device(
+            domain::DeviceId::new(7),
+            &domain::DeviceName::new("Test phone").unwrap(),
+        );
+        AuditEntry::new(t0(), &actor, Resource::Setting, AuditAction::Updated)
+            .resource_id("language")
+    }
+
+    async fn set(store: &Store, language: Language, at: DateTime<Utc>) -> bool {
+        store.set_language(language, at, entry()).await.unwrap()
+    }
+
+    async fn changes_rows(pool: &SqlitePool) -> Vec<serde_json::Value> {
+        let rows: Vec<(String,)> = sqlx::query_as("SELECT changes FROM audit ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        rows.iter()
+            .map(|(c,)| serde_json::from_str(c).unwrap())
+            .collect()
+    }
 
     fn t0() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 11, 27, 9, 0, 0).unwrap()
@@ -67,15 +114,15 @@ mod tests {
     #[tokio::test]
     async fn set_then_get() {
         let (store, _dir) = test_store().await;
-        store.set_language(Language::Fr, t0()).await.unwrap();
+        set(&store, Language::Fr, t0()).await;
         assert_eq!(store.language().await.unwrap(), Some(Language::Fr));
     }
 
     #[tokio::test]
     async fn set_twice_keeps_the_last() {
         let (store, _dir) = test_store().await;
-        store.set_language(Language::Fr, t0()).await.unwrap();
-        store.set_language(Language::En, t0()).await.unwrap();
+        set(&store, Language::Fr, t0()).await;
+        set(&store, Language::En, t0()).await;
         assert_eq!(store.language().await.unwrap(), Some(Language::En));
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settings WHERE key = 'language'")
             .fetch_one(store.read())
@@ -88,8 +135,8 @@ mod tests {
     async fn set_stores_the_time() {
         let (store, _dir) = test_store().await;
         let later = t0() + Duration::minutes(5);
-        store.set_language(Language::Fr, t0()).await.unwrap();
-        store.set_language(Language::En, later).await.unwrap();
+        set(&store, Language::Fr, t0()).await;
+        set(&store, Language::En, later).await;
         let stored: String =
             sqlx::query_scalar("SELECT updated_at FROM settings WHERE key = 'language'")
                 .fetch_one(store.read())
@@ -107,5 +154,91 @@ mod tests {
             .await
             .unwrap();
         assert!(store.language().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn first_language_records_null_before() {
+        let (store, _dir) = test_store().await;
+        assert!(set(&store, Language::Fr, t0()).await);
+        let row: (String, String, Option<String>, String) =
+            sqlx::query_as("SELECT resource, resource_id, actor_id, action FROM audit")
+                .fetch_one(store.write())
+                .await
+                .unwrap();
+        assert_eq!(
+            row,
+            (
+                "setting".into(),
+                "language".into(),
+                Some("7".into()),
+                "updated".into()
+            )
+        );
+        assert_eq!(
+            changes_rows(store.write()).await,
+            vec![serde_json::json!({"language": [null, "fr"]})]
+        );
+    }
+
+    #[tokio::test]
+    async fn same_language_writes_nothing() {
+        let (store, _dir) = test_store().await;
+        set(&store, Language::Fr, t0()).await;
+        let later = t0() + Duration::minutes(5);
+        assert!(!set(&store, Language::Fr, later).await);
+        assert_eq!(changes_rows(store.write()).await.len(), 1);
+        let stored: String =
+            sqlx::query_scalar("SELECT updated_at FROM settings WHERE key = 'language'")
+                .fetch_one(store.read())
+                .await
+                .unwrap();
+        assert_eq!(stored, to_db(t0()));
+    }
+
+    #[tokio::test]
+    async fn changed_language_records_both_codes() {
+        let (store, _dir) = test_store().await;
+        set(&store, Language::Fr, t0()).await;
+        assert!(set(&store, Language::En, t0()).await);
+        assert_eq!(
+            changes_rows(store.write()).await[1],
+            serde_json::json!({"language": ["fr", "en"]})
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_stored_value_is_replaced_and_is_the_before() {
+        let (store, _dir) = test_store().await;
+        sqlx::query("INSERT INTO settings (key, value, updated_at) VALUES ('language', 'de', ?)")
+            .bind(to_db(t0()))
+            .execute(store.write())
+            .await
+            .unwrap();
+        assert!(set(&store, Language::Fr, t0()).await);
+        assert_eq!(store.language().await.unwrap(), Some(Language::Fr));
+        assert_eq!(
+            changes_rows(store.write()).await,
+            vec![serde_json::json!({"language": ["de", "fr"]})]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_audit_rolls_the_language_back() {
+        let (store, _dir) = test_store().await;
+        set(&store, Language::Fr, t0()).await;
+        sqlx::query(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit \
+             BEGIN SELECT RAISE(ABORT, 'x'); END",
+        )
+        .execute(store.write())
+        .await
+        .unwrap();
+        assert!(
+            store
+                .set_language(Language::En, t0(), entry())
+                .await
+                .is_err()
+        );
+        assert_eq!(store.language().await.unwrap(), Some(Language::Fr));
     }
 }
