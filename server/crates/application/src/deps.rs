@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use domain::{TagKey, TrustedPattern};
+use domain::{AuditRetention, TagKey, TrustedPattern};
 
 use crate::jobs::UnsavedJobEnds;
 use ports::{
-    Clock, DeviceRepository, EventBus, JobRepository, KnownSenders, SecretGenerator,
+    AuditLog, Clock, DeviceRepository, EventBus, JobRepository, KnownSenders, SecretGenerator,
     SettingsRepository, TagRepository, TrustedSenderRepository,
 };
 
@@ -27,4 +27,7 @@ pub struct Deps {
     pub trusted_config: BTreeSet<TrustedPattern>,
     /// Job ends not written yet, shared by every use case of the process.
     pub job_ends: Arc<UnsavedJobEnds>,
+    pub audit: Arc<dyn AuditLog>,
+    /// How long audit entries are kept.
+    pub audit_retention: AuditRetention,
 }

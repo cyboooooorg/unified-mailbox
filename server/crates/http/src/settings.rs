@@ -65,7 +65,7 @@ pub struct LanguageUpdateDto {
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn get_language(
-    CurrentDevice(_): CurrentDevice,
+    _: CurrentDevice,
     State(state): State<AppState>,
 ) -> Result<Json<LanguageSettingDto>, ApiError> {
     let language = state.get_language.execute().await?;
@@ -86,12 +86,15 @@ async fn get_language(
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn set_language(
-    CurrentDevice(_): CurrentDevice,
+    device: CurrentDevice,
     State(state): State<AppState>,
     ApiJson(update): ApiJson<LanguageUpdateDto>,
 ) -> Result<Json<LanguageSettingDto>, ApiError> {
     let language = Language::from(update.language);
-    state.set_language.execute(language).await?;
+    state
+        .set_language
+        .execute(&device.actor(), language)
+        .await?;
     Ok(Json(LanguageSettingDto {
         language: Some(language.into()),
     }))

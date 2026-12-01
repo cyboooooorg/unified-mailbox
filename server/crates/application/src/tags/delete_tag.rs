@@ -1,4 +1,4 @@
-use domain::{Event, TagKey};
+use domain::{Actor, AuditAction, AuditEntry, Event, Resource, TagKey};
 use ports::TagDeleted;
 
 use super::TagUseCaseError;
@@ -16,8 +16,14 @@ impl DeleteTag {
     /// Checked in order: the tag exists (`NotFound`), it can be deleted
     /// (`Protected`), it is not in `ARCHIVE_CATEGORIES` (`InUse`), and
     /// `move_to` is another existing tag (`InvalidMoveTo`). Publishes
-    /// [`Event::TagsChanged`] after the write only.
-    pub async fn execute(&self, key: &str, move_to: Option<&str>) -> Result<(), TagUseCaseError> {
+    /// [`Event::TagsChanged`] after the write only. The entry (by `actor`)
+    /// is written with the delete.
+    pub async fn execute(
+        &self,
+        actor: &Actor,
+        key: &str,
+        move_to: Option<&str>,
+    ) -> Result<(), TagUseCaseError> {
         let key = TagKey::from_stored(key).map_err(|_| TagUseCaseError::NotFound)?;
         let tag = self
             .0
@@ -42,7 +48,15 @@ impl DeleteTag {
                 Some(target)
             }
         };
-        match self.0.tags.delete(&key, target.as_ref()).await? {
+        // The store labels the entry with the name it deletes.
+        let audit = AuditEntry::new(
+            self.0.clock.now(),
+            actor,
+            Resource::Tag,
+            AuditAction::Deleted,
+        )
+        .resource_id(key.as_str());
+        match self.0.tags.delete(&key, target.as_ref(), audit).await? {
             TagDeleted::Deleted => {}
             TagDeleted::NotFound => return Err(TagUseCaseError::NotFound),
             TagDeleted::MoveToMissing => return Err(TagUseCaseError::InvalidMoveTo),

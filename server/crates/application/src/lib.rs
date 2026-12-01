@@ -1,6 +1,7 @@
 //! Use cases of Unified Mailbox, one per action. Depends only on `domain`
 //! and `ports`: adapters are injected by `app`.
 //!
+//! - [`audit`]: reading and purging the audit log.
 //! - [`devices`]: pairing codes, pairing, bearer token authentication,
 //!   listing and revocation of devices.
 //! - [`jobs`]: long operations tracked with their progress, and the event
@@ -11,6 +12,7 @@
 //! - `testing` (tests, or the `testing` feature): in-memory doubles of the
 //!   ports, for tests only.
 
+pub mod audit;
 mod deps;
 pub mod devices;
 pub mod jobs;
@@ -20,6 +22,7 @@ pub mod tags;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
+pub use audit::*;
 pub use deps::Deps;
 pub use devices::*;
 pub use jobs::*;

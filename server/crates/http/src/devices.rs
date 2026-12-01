@@ -128,14 +128,14 @@ fn name_message(err: &DeviceNameError) -> String {
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn list(
-    CurrentDevice(caller): CurrentDevice,
+    caller: CurrentDevice,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<DeviceDto>>, ApiError> {
     let devices = state.list_devices.execute().await?;
     Ok(Json(
         devices
             .into_iter()
-            .map(|device| DeviceDto::new(device, caller))
+            .map(|device| DeviceDto::new(device, caller.id))
             .collect(),
     ))
 }
@@ -148,10 +148,13 @@ async fn list(
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn create_code(
-    CurrentDevice(caller): CurrentDevice,
+    caller: CurrentDevice,
     State(state): State<AppState>,
 ) -> Result<(StatusCode, Json<PairingCodeDto>), ApiError> {
-    let created = state.create_pairing_code.execute(Some(caller)).await?;
+    let created = state
+        .create_pairing_code
+        .execute(&caller.actor(), Some(caller.id))
+        .await?;
     Ok((
         StatusCode::CREATED,
         Json(PairingCodeDto {
@@ -171,11 +174,15 @@ async fn create_code(
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn revoke(
-    CurrentDevice(_): CurrentDevice,
+    caller: CurrentDevice,
     State(state): State<AppState>,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<StatusCode, ApiError> {
-    if state.revoke_device.execute(DeviceId::new(id)).await? {
+    if state
+        .revoke_device
+        .execute(&caller.actor(), DeviceId::new(id))
+        .await?
+    {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::new(ErrorCode::NotFound, "device not found"))

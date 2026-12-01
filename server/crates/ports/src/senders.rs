@@ -2,7 +2,7 @@
 //! trusts, and the senders the mailbox has already vouched for.
 
 use chrono::{DateTime, Utc};
-use domain::{AccountId, EmailAddress, ProviderMailId, TrustedPattern};
+use domain::{AccountId, AuditEntry, EmailAddress, ProviderMailId, TrustedPattern};
 
 use crate::devices::RepositoryError;
 
@@ -32,17 +32,20 @@ pub trait TrustedSenderRepository: Send + Sync {
     /// skipped and logged, so one bad row does not hide the others.
     async fn list(&self) -> Result<Vec<StoredPattern>, RepositoryError>;
 
-    /// `Exists` when the pattern is already stored.
+    /// Stores the pattern and `audit` in one transaction. `Exists` when
+    /// the pattern is already stored: nothing is written then.
     async fn insert(
         &self,
         pattern: &TrustedPattern,
         at: DateTime<Utc>,
+        audit: &AuditEntry,
     ) -> Result<(), TrustedSenderWriteError>;
 
     /// Deletes the row whose stored text is `pattern`, so that a row that
     /// no longer parses can still be removed. `Ok(false)` when no row
-    /// matched.
-    async fn delete(&self, pattern: &str) -> Result<bool, RepositoryError>;
+    /// matched. `audit` is written in the same transaction, and only when
+    /// a row went.
+    async fn delete(&self, pattern: &str, audit: &AuditEntry) -> Result<bool, RepositoryError>;
 }
 
 /// Whether the mailbox itself vouches for a sender.

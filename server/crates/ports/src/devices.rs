@@ -4,7 +4,7 @@
 //! a secret in clear.
 
 use chrono::{DateTime, Utc};
-use domain::{Device, DeviceId, DeviceName};
+use domain::{AuditEntry, Device, DeviceId, DeviceName};
 
 /// A pairing code to store, by the hash of its normalized characters.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,16 +33,24 @@ pub struct RepositoryError(pub Box<dyn std::error::Error + Send + Sync>);
 /// Paired devices and pairing codes.
 #[async_trait::async_trait]
 pub trait DeviceRepository: Send + Sync {
-    /// Also deletes the codes that are used or expired at `code.created_at`.
-    async fn insert_pairing_code(&self, code: NewPairingCode) -> Result<(), RepositoryError>;
+    /// Stores the code and `audit` in one transaction. Also deletes the
+    /// codes that are used or expired at `code.created_at`.
+    async fn insert_pairing_code(
+        &self,
+        code: NewPairingCode,
+        audit: &AuditEntry,
+    ) -> Result<(), RepositoryError>;
 
     /// In one transaction: marks the code used if it exists, is unused and
-    /// `now < expires_at`, then inserts the device. `None` otherwise.
+    /// `now < expires_at`, then inserts the device and writes `audit`,
+    /// with its actor id and resource id set to the new device's id.
+    /// `None`, and nothing written, otherwise.
     async fn redeem_pairing_code(
         &self,
         code_hash: &str,
         now: DateTime<Utc>,
         device: NewDevice,
+        audit: AuditEntry,
     ) -> Result<Option<Device>, RepositoryError>;
 
     /// Active (not revoked) devices only.
@@ -57,6 +65,14 @@ pub trait DeviceRepository: Send + Sync {
     /// Active devices, oldest `created_at` first, then by id.
     async fn list_active(&self) -> Result<Vec<Device>, RepositoryError>;
 
-    /// `false` when the device is unknown or already revoked.
-    async fn revoke(&self, id: DeviceId, at: DateTime<Utc>) -> Result<bool, RepositoryError>;
+    /// Revokes the device and writes `audit` in one transaction, with its
+    /// resource id set to the device's id and its resource label to the
+    /// device's name. `false`, and nothing written, when the device is
+    /// unknown or already revoked.
+    async fn revoke(
+        &self,
+        id: DeviceId,
+        at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError>;
 }

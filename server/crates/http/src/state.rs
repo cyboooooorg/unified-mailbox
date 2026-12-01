@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use application::{
     AddTrustedSender, AuthenticateDevice, CreatePairingCode, CreateTag, DeleteTag, Deps,
-    DeviceIsActive, GetJob, GetLanguage, ListActiveJobs, ListDevices, ListTags, ListTrustedSenders,
-    PairDevice, RemoveTrustedSender, RevokeDevice, SetLanguage, SubscribeEvents, UpdateTag,
+    DeviceIsActive, GetJob, GetLanguage, ListActiveJobs, ListAudit, ListDevices, ListTags,
+    ListTrustedSenders, PairDevice, RemoveTrustedSender, RevokeDevice, SetLanguage,
+    SubscribeEvents, UpdateTag,
 };
 
 /// The use cases the routes call, built once in `app`.
@@ -25,6 +26,7 @@ pub struct AppState {
     pub create_tag: Arc<CreateTag>,
     pub update_tag: Arc<UpdateTag>,
     pub delete_tag: Arc<DeleteTag>,
+    pub list_audit: Arc<ListAudit>,
     pub list_trusted_senders: Arc<ListTrustedSenders>,
     pub add_trusted_sender: Arc<AddTrustedSender>,
     pub remove_trusted_sender: Arc<RemoveTrustedSender>,
@@ -52,6 +54,7 @@ impl AppState {
             create_tag: Arc::new(CreateTag::new(deps.clone())),
             update_tag: Arc::new(UpdateTag::new(deps.clone())),
             delete_tag: Arc::new(DeleteTag::new(deps.clone())),
+            list_audit: Arc::new(ListAudit::new(deps.clone())),
             list_trusted_senders: Arc::new(ListTrustedSenders::new(deps.clone())),
             add_trusted_sender: Arc::new(AddTrustedSender::new(deps.clone())),
             remove_trusted_sender: Arc::new(RemoveTrustedSender::new(deps)),

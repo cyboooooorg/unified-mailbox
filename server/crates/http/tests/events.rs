@@ -121,7 +121,13 @@ async fn trusted_senders_changed_arrives_as_its_type() {
     let (_, token) = pair(&h, "Phone").await;
     let mut body = open(&h.router, &token).await;
     AddTrustedSender::new(deps_over(&h, Arc::new(InMemoryDevices::new())))
-        .execute("example.com")
+        .execute(
+            &domain::Actor::device(
+                domain::DeviceId::new(1),
+                &domain::DeviceName::new("Phone").unwrap(),
+            ),
+            "example.com",
+        )
         .await
         .unwrap();
     let chunk = next_chunk(&mut body, WITHIN).await.unwrap();
@@ -186,6 +192,8 @@ fn deps_over(h: &Harness, devices: Arc<InMemoryDevices>) -> Deps {
         trusted_senders: Arc::new(InMemoryTrustedSenders::new()),
         known_senders: Arc::new(InMemoryKnownSenders::with(&[])),
         trusted_config: Default::default(),
+        audit: Arc::new(application::testing::InMemoryAudit::new()),
+        audit_retention: domain::AuditRetention::DEFAULT,
     }
 }
 
@@ -253,7 +261,10 @@ async fn other_device_revocation_is_forwarded() {
     let mut body = open(&h.router, &token).await;
     h.state
         .revoke_device
-        .execute(DeviceId::new(other))
+        .execute(
+            &domain::Actor::system(domain::SystemTask::Cli),
+            DeviceId::new(other),
+        )
         .await
         .unwrap();
     let chunk = next_chunk(&mut body, WITHIN).await.unwrap();

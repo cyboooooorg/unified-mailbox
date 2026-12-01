@@ -124,7 +124,7 @@ async fn unknown_codes_are_rejected() {
     assert!(mail(w, a, &[("billing", "'free'")]).await.is_err());
     let audit = |actor: &str| {
         format!(
-            "INSERT INTO audit (at, actor, resource, action) VALUES ({AT}, '{actor}', 'mail', 'moved')"
+            "INSERT INTO audit (at, actor, resource, action) VALUES ({AT}, '{actor}', 'tag', 'created')"
         )
     };
     exec(w, &audit("claude")).await.unwrap();
@@ -275,7 +275,7 @@ async fn account_delete_cascades() {
     exec(
         w,
         &format!(
-            "INSERT INTO audit (at, actor, resource, action, account_id) VALUES ({AT}, 'user', 'account', 'connected', {a})"
+            "INSERT INTO audit (at, actor, resource, action, account_id) VALUES ({AT}, 'device', 'setting', 'updated', {a})"
         ),
     )
     .await
@@ -343,10 +343,10 @@ async fn every_settled_code_is_accepted() {
             .await
             .unwrap();
     }
-    for actor in ["user", "device", "system", "claude", "rule"] {
+    for actor in ["device", "system", "claude", "rule", "mailbox"] {
         exec(
             w,
-            &format!("INSERT INTO audit (at, actor, resource, action) VALUES ({AT}, '{actor}', 'mail', 'moved')"),
+            &format!("INSERT INTO audit (at, actor, resource, action) VALUES ({AT}, '{actor}', 'tag', 'created')"),
         )
         .await
         .unwrap();
@@ -372,16 +372,96 @@ async fn booleans_are_zero_or_one() {
 }
 
 #[tokio::test]
-async fn audit_codes_are_not_empty() {
+async fn audit_refuses_unknown_codes() {
     let (store, _dir) = test_store().await;
     let w = store.write();
-    let audit = |resource: &str, action: &str| {
+    let insert = |actor: &str, resource: &str, action: &str, changes: &str| {
         format!(
-            "INSERT INTO audit (at, actor, resource, action) VALUES ({AT}, 'user', '{resource}', '{action}')"
+            "INSERT INTO audit (at, actor, resource, action, changes) \
+             VALUES ({AT}, '{actor}', '{resource}', '{action}', {changes})"
         )
     };
-    assert!(exec(w, &audit("", "moved")).await.is_err());
-    assert!(exec(w, &audit("mail", "")).await.is_err());
+    exec(w, &insert("device", "tag", "created", "NULL"))
+        .await
+        .unwrap();
+    exec(w, &insert("device", "tag", "created", "'{\"a\":[null,1]}'"))
+        .await
+        .unwrap();
+    assert!(
+        exec(w, &insert("user", "tag", "created", "NULL"))
+            .await
+            .is_err()
+    );
+    assert!(
+        exec(w, &insert("", "tag", "created", "NULL"))
+            .await
+            .is_err()
+    );
+    assert!(
+        exec(w, &insert("device", "", "created", "NULL"))
+            .await
+            .is_err()
+    );
+    assert!(exec(w, &insert("device", "tag", "", "NULL")).await.is_err());
+    assert!(
+        exec(w, &insert("device", "mail", "created", "NULL"))
+            .await
+            .is_err()
+    );
+    assert!(
+        exec(w, &insert("device", "tag", "moved", "NULL"))
+            .await
+            .is_err()
+    );
+    assert!(
+        exec(w, &insert("device", "tag", "created", "'not json'"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn insert_entry_writes_json() {
+    use chrono::TimeZone;
+    use domain::{
+        Actor, AuditAction, AuditEntry, AuditValue, Changes, Details, Resource, SystemTask,
+    };
+    use sqlx::Row;
+
+    let (store, _dir) = test_store().await;
+    let w = store.write();
+    let at = chrono::Utc
+        .with_ymd_and_hms(2026, 11, 25, 8, 30, 0)
+        .unwrap();
+    let entry = AuditEntry::new(
+        at,
+        &Actor::system(SystemTask::Cli),
+        Resource::Tag,
+        AuditAction::Updated,
+    )
+    .resource_id("tag-1")
+    .changes(Changes::diff([(
+        "name",
+        AuditValue::from("A"),
+        AuditValue::from("B"),
+    )]))
+    .details(Details::new().with("mails_refiled", 3_i64));
+    let mut conn = w.acquire().await.unwrap();
+    crate::audit::insert_entry(&mut conn, &entry).await.unwrap();
+    let row = sqlx::query(
+        "SELECT at, actor, actor_id, resource, resource_id, action, changes, details FROM audit",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(row.get::<String, _>("at"), "2026-11-25T08:30:00.000Z");
+    assert_eq!(row.get::<String, _>("actor"), "system");
+    assert_eq!(row.get::<String, _>("actor_id"), "cli");
+    assert_eq!(row.get::<String, _>("resource"), "tag");
+    assert_eq!(row.get::<String, _>("resource_id"), "tag-1");
+    assert_eq!(row.get::<String, _>("action"), "updated");
+    assert_eq!(row.get::<String, _>("changes"), r#"{"name":["A","B"]}"#);
+    assert_eq!(row.get::<String, _>("details"), r#"{"mails_refiled":3}"#);
 }
 
 #[tokio::test]

@@ -1,5 +1,7 @@
-use chrono::{DateTime, Utc};
-use domain::{DeviceId, PAIRING_CODE_TTL, PairingCode};
+use chrono::{DateTime, SecondsFormat, Utc};
+use domain::{
+    Actor, AuditAction, AuditEntry, Details, DeviceId, PAIRING_CODE_TTL, PairingCode, Resource,
+};
 use ports::{NewPairingCode, RepositoryError};
 
 use super::{Deps, hash_pairing_code};
@@ -21,9 +23,12 @@ impl CreatePairingCode {
     }
 
     /// `created_by` is the device that asked for the code, `None` from the
-    /// server's `pair-code` subcommand.
+    /// server's `pair-code` subcommand. The write records a `created`
+    /// audit entry for `actor` (the calling device, or `system`/`cli`)
+    /// whose details hold only `expires_at`: never the code nor its hash.
     pub async fn execute(
         &self,
+        actor: &Actor,
         created_by: Option<DeviceId>,
     ) -> Result<CreatedPairingCode, RepositoryError> {
         let mut bytes = [0u8; 5];
@@ -31,14 +36,26 @@ impl CreatePairingCode {
         let code = PairingCode::from_bytes(bytes);
         let now = self.0.clock.now();
         let expires_at = now + PAIRING_CODE_TTL;
+        let entry = AuditEntry::new(now, actor, Resource::PairingCode, AuditAction::Created)
+            .details(
+                Details::new().with(
+                    "expires_at",
+                    expires_at
+                        .to_rfc3339_opts(SecondsFormat::Millis, true)
+                        .as_str(),
+                ),
+            );
         self.0
             .repo
-            .insert_pairing_code(NewPairingCode {
-                code_hash: hash_pairing_code(&code),
-                created_at: now,
-                expires_at,
-                created_by,
-            })
+            .insert_pairing_code(
+                NewPairingCode {
+                    code_hash: hash_pairing_code(&code),
+                    created_at: now,
+                    expires_at,
+                    created_by,
+                },
+                &entry,
+            )
             .await?;
         Ok(CreatedPairingCode { code, expires_at })
     }

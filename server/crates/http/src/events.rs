@@ -126,7 +126,7 @@ fn sse_event(event: &EventDto) -> SseEvent {
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn stream_events(
-    CurrentDevice(caller): CurrentDevice,
+    caller: CurrentDevice,
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, ApiError> {
     // Subscribed before the response is sent, so the `retry` frame proves
@@ -135,7 +135,7 @@ async fn stream_events(
     // A revocation between the authentication of this request and the
     // subscription published its event before the stream could get it:
     // check again, now that later ones cannot be missed.
-    let active = state.device_is_active.execute(caller).await?;
+    let active = state.device_is_active.execute(caller.id).await?;
     let messages = if active {
         messages
     } else {
@@ -145,7 +145,7 @@ async fn stream_events(
         if *ended {
             return ready(None);
         }
-        let event = match forward(message, caller) {
+        let event = match forward(message, caller.id) {
             Next::Send(event) => event,
             Next::Last(event) => {
                 *ended = true;

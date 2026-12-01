@@ -24,7 +24,10 @@ mod tests {
     use std::sync::Arc;
 
     use chrono::{TimeDelta, TimeZone, Utc};
-    use domain::{DeviceId, DeviceNameError};
+    use domain::{
+        Actor, ActorKind, AuditAction, AuditEntry, Details, Device, DeviceId, DeviceName,
+        DeviceNameError, Resource, SystemTask,
+    };
 
     use super::*;
     use crate::testing::{
@@ -58,6 +61,8 @@ mod tests {
             trusted_senders: Arc::new(InMemoryTrustedSenders::new()),
             known_senders: Arc::new(InMemoryKnownSenders::with(&[])),
             trusted_config: Default::default(),
+            audit: Arc::new(crate::testing::InMemoryAudit::new()),
+            audit_retention: domain::AuditRetention::DEFAULT,
         };
         Fixture {
             deps,
@@ -67,12 +72,29 @@ mod tests {
         }
     }
 
+    fn cli() -> Actor {
+        Actor::system(SystemTask::Cli)
+    }
+
+    fn caller() -> Actor {
+        Actor::device(DeviceId::new(7), &DeviceName::new("Test phone").unwrap())
+    }
+
+    /// Every entry, as text, to look for a secret in it.
+    fn entries_text(entries: &[AuditEntry]) -> String {
+        format!("{entries:?}")
+    }
+
     impl Fixture {
-        async fn code(&self) -> String {
-            let created = CreatePairingCode::new(self.deps.clone())
-                .execute(None)
+        async fn create(&self, actor: &Actor, by: Option<DeviceId>) -> CreatedPairingCode {
+            CreatePairingCode::new(self.deps.clone())
+                .execute(actor, by)
                 .await
-                .unwrap();
+                .unwrap()
+        }
+
+        async fn code(&self) -> String {
+            let created = self.create(&cli(), None).await;
             created.code.to_string().to_lowercase()
         }
 
@@ -85,19 +107,37 @@ mod tests {
             self.pair(&code, name).await.unwrap()
         }
 
-        async fn authenticate(&self, token: &str) -> Option<DeviceId> {
+        async fn authenticate_device(&self, token: &str) -> Option<Device> {
             AuthenticateDevice::new(self.deps.clone())
                 .execute(token)
                 .await
                 .unwrap()
         }
 
+        async fn authenticate(&self, token: &str) -> Option<DeviceId> {
+            self.authenticate_device(token)
+                .await
+                .map(|device| device.id)
+        }
+
         async fn revoke(&self, id: DeviceId) -> bool {
+            self.revoke_as(&caller(), id).await
+        }
+
+        async fn revoke_as(&self, actor: &Actor, id: DeviceId) -> bool {
             RevokeDevice::new(self.deps.clone())
-                .execute(id)
+                .execute(actor, id)
                 .await
                 .unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn authenticated_device_carries_its_name() {
+        let f = fixture();
+        let paired = f.pair_new("Test phone").await;
+        let device = f.authenticate_device(paired.token.as_str()).await.unwrap();
+        assert_eq!(device.name.as_str(), "Test phone");
     }
 
     #[tokio::test]
@@ -114,10 +154,7 @@ mod tests {
     #[tokio::test]
     async fn created_code_expires_after_ttl() {
         let f = fixture();
-        let created = CreatePairingCode::new(f.deps.clone())
-            .execute(None)
-            .await
-            .unwrap();
+        let created = f.create(&cli(), None).await;
         assert_eq!(
             created.expires_at,
             Utc.with_ymd_and_hms(2026, 1, 1, 0, 10, 0).unwrap()
@@ -309,5 +346,120 @@ mod tests {
     #[test]
     fn pair_error_messages_hide_secrets() {
         assert_eq!(PairError::InvalidCode.to_string(), "invalid_pairing_code");
+    }
+
+    fn code_entry(actor: &Actor, expires_at: &str) -> AuditEntry {
+        AuditEntry::new(
+            Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            actor,
+            Resource::PairingCode,
+            AuditAction::Created,
+        )
+        .details(Details::new().with("expires_at", expires_at))
+    }
+
+    #[tokio::test]
+    async fn create_code_records_the_cli_or_the_calling_device() {
+        let f = fixture();
+        f.create(&cli(), None).await;
+        f.create(&caller(), Some(DeviceId::new(7))).await;
+        let expires = "2026-01-01T00:10:00.000Z";
+        assert_eq!(
+            f.repo.audit_entries(),
+            [code_entry(&cli(), expires), code_entry(&caller(), expires)]
+        );
+        let cli = &f.repo.audit_entries()[0].actor;
+        assert_eq!(cli.kind, ActorKind::System);
+        assert_eq!(cli.id.as_deref(), Some("cli"));
+    }
+
+    #[tokio::test]
+    async fn pair_records_the_new_device_as_actor_and_resource() {
+        let f = fixture();
+        let paired = f.pair_new("Phone").await;
+        let entries = f.repo.audit_entries();
+        assert_eq!(entries.len(), 2);
+        let id = paired.device.id.get().to_string();
+        let expected = AuditEntry::new(
+            Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            &Actor {
+                kind: ActorKind::Device,
+                id: Some(id.clone()),
+                label: Some("Phone".into()),
+            },
+            Resource::Device,
+            AuditAction::Paired,
+        )
+        .resource_id(id)
+        .resource_label("Phone");
+        assert_eq!(entries[1], expected);
+    }
+
+    #[tokio::test]
+    async fn code_and_pair_entries_hold_no_secret() {
+        let f = fixture();
+        let created = f.create(&caller(), Some(DeviceId::new(7))).await;
+        let paired = f.pair(&created.code.to_string(), "Phone").await.unwrap();
+        let text = entries_text(&f.repo.audit_entries());
+        assert_eq!(f.repo.audit_entries().len(), 2);
+        let code = created.code.as_str();
+        for secret in [
+            code.to_owned(),
+            code.to_lowercase(),
+            created.code.to_string(),
+            created.code.to_string().to_lowercase(),
+            hash_pairing_code(&created.code),
+            paired.token.as_str().to_owned(),
+            hash_token(paired.token.as_str()),
+        ] {
+            assert!(!text.contains(&secret), "{secret} in {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_pairing_records_nothing() {
+        let f = fixture();
+        let code = f.code().await;
+        let _ = f.pair(&code, "  ").await; // invalid name
+        let _ = f.pair("0000-0000", "Phone").await; // unknown code
+        let _ = f.pair("nope", "Phone").await; // malformed code
+        f.pair(&code, "Phone").await.unwrap();
+        let _ = f.pair(&code, "Tablet").await; // used code
+        let actions: Vec<_> = f.repo.audit_entries().iter().map(|e| e.action).collect();
+        assert_eq!(actions, [AuditAction::Created, AuditAction::Paired]);
+    }
+
+    #[tokio::test]
+    async fn revoke_records_the_caller_and_the_device_name() {
+        let f = fixture();
+        let paired = f.pair_new("Tablet").await;
+        assert!(f.revoke(paired.device.id).await);
+        assert!(!f.revoke(paired.device.id).await);
+        assert!(!f.revoke(DeviceId::new(999)).await);
+        let entries = f.repo.audit_entries();
+        assert_eq!(entries.len(), 3);
+        let id = paired.device.id.get().to_string();
+        assert_eq!(
+            entries[2],
+            AuditEntry::new(
+                Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+                &caller(),
+                Resource::Device,
+                AuditAction::Revoked,
+            )
+            .resource_id(id)
+            .resource_label("Tablet")
+        );
+    }
+
+    #[tokio::test]
+    async fn self_revoke_records_the_device_as_both() {
+        let f = fixture();
+        let paired = f.pair_new("Phone").await;
+        let me = Actor::device(paired.device.id, &paired.device.name);
+        assert!(f.revoke_as(&me, paired.device.id).await);
+        let entry = f.repo.audit_entries().pop().unwrap();
+        assert_eq!(entry.actor.id, entry.resource_id);
+        assert_eq!(entry.actor.label, entry.resource_label);
     }
 }

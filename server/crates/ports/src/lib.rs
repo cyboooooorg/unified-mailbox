@@ -2,6 +2,7 @@
 //! `Classifier`, repositories, `Notifier`, `Clock`…), implemented by the
 //! adapters. Depends only on `domain`.
 //!
+//! - [`audit`]: [`AuditLog`], the audit log's reads and purge.
 //! - [`classifier`]: [`Classifier`], classifies one mail.
 //! - [`clock`]: [`Clock`], the current time.
 //! - [`secrets`]: [`SecretGenerator`], random bytes for tokens and codes.
@@ -13,6 +14,7 @@
 //! - [`settings`]: [`SettingsRepository`], the user's settings.
 //! - [`tags`]: [`TagRepository`], the tags mail is sorted into.
 
+pub mod audit;
 pub mod classifier;
 pub mod clock;
 pub mod devices;
@@ -23,6 +25,7 @@ pub mod senders;
 pub mod settings;
 pub mod tags;
 
+pub use audit::*;
 pub use classifier::*;
 pub use clock::*;
 pub use devices::*;

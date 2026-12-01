@@ -8,16 +8,18 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
-    AccountId, Device, DeviceId, EmailAddress, Event, Job, JobId, JobProgress, JobStatus, Language,
-    ProviderMailId, Tag, TagKey, TrustedPattern, default_tags,
+    AccountId, AuditEntry, AuditValue, Changes, Details, Device, DeviceId, EmailAddress, Event,
+    Job, JobId, JobProgress, JobStatus, Language, ProviderMailId, Tag, TagDescription, TagKey,
+    TagName, TrustedPattern, default_tags,
 };
 use futures_core::stream::BoxStream;
 use futures_util::StreamExt;
 use ports::{
-    BusMessage, Classifier, ClassifierError, ClassifierOutcome, ClassifyRequest, Clock,
-    DeviceRepository, EventBus, JobRepository, KnownSenders, NewDevice, NewJob, NewPairingCode,
-    RepositoryError, SecretGenerator, SettingsRepository, StoredPattern, TagDeleted, TagRepository,
-    TagWriteError, TrustedSenderRepository, TrustedSenderWriteError,
+    AuditLog, AuditPage, AuditQuery, BusMessage, Classifier, ClassifierError, ClassifierOutcome,
+    ClassifyRequest, Clock, DeviceRepository, EventBus, JobRepository, KnownSenders, NewDevice,
+    NewJob, NewPairingCode, RepositoryError, SecretGenerator, SettingsRepository, StoredPattern,
+    TagDeleted, TagRepository, TagUpdate, TagWriteError, TrustedSenderRepository,
+    TrustedSenderWriteError,
 };
 
 /// A clock that stays at the instant it is given until moved.
@@ -84,9 +86,12 @@ struct State {
     lookups: usize,
     fail_touch: bool,
     fail_reads: bool,
+    audit: Vec<AuditEntry>,
 }
 
-/// A [`DeviceRepository`] in memory. Ids start at 1.
+/// A [`DeviceRepository`] in memory. Ids start at 1. Like the SQLite
+/// adapter, it records the audit entry of each write that changed a row,
+/// completed with the new device's id or the revoked device's name.
 #[derive(Debug, Default)]
 pub struct InMemoryDevices(Mutex<State>);
 
@@ -116,6 +121,11 @@ impl InMemoryDevices {
         self.0.lock().unwrap().fail_reads = fail;
     }
 
+    /// The audit entries of the writes that went through, oldest first.
+    pub fn audit_entries(&self) -> Vec<AuditEntry> {
+        self.0.lock().unwrap().audit.clone()
+    }
+
     /// The token hashes of every stored device, revoked ones included.
     pub fn stored_token_hashes(&self) -> Vec<String> {
         let state = self.0.lock().unwrap();
@@ -129,8 +139,13 @@ fn failure(detail: &str) -> RepositoryError {
 
 #[async_trait]
 impl DeviceRepository for InMemoryDevices {
-    async fn insert_pairing_code(&self, code: NewPairingCode) -> Result<(), RepositoryError> {
+    async fn insert_pairing_code(
+        &self,
+        code: NewPairingCode,
+        audit: &AuditEntry,
+    ) -> Result<(), RepositoryError> {
         let mut state = self.0.lock().unwrap();
+        state.audit.push(audit.clone());
         state
             .codes
             .retain(|c| !c.used && code.created_at < c.expires_at);
@@ -147,6 +162,7 @@ impl DeviceRepository for InMemoryDevices {
         code_hash: &str,
         now: DateTime<Utc>,
         device: NewDevice,
+        audit: AuditEntry,
     ) -> Result<Option<Device>, RepositoryError> {
         let mut state = self.0.lock().unwrap();
         let Some(code) = state
@@ -169,6 +185,9 @@ impl DeviceRepository for InMemoryDevices {
             device: stored.clone(),
             token_hash: device.token_hash,
         });
+        let mut audit = audit.resource_id(id.get().to_string());
+        audit.actor.id = Some(id.get().to_string());
+        state.audit.push(audit);
         Ok(Some(stored))
     }
 
@@ -219,19 +238,26 @@ impl DeviceRepository for InMemoryDevices {
         Ok(active)
     }
 
-    async fn revoke(&self, id: DeviceId, at: DateTime<Utc>) -> Result<bool, RepositoryError> {
+    async fn revoke(
+        &self,
+        id: DeviceId,
+        at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
         let mut state = self.0.lock().unwrap();
-        match state
+        let Some(d) = state
             .devices
             .iter_mut()
             .find(|d| d.device.id == id && d.device.revoked_at.is_none())
-        {
-            Some(d) => {
-                d.device.revoked_at = Some(at);
-                Ok(true)
-            }
-            None => Ok(false),
-        }
+        else {
+            return Ok(false);
+        };
+        d.device.revoked_at = Some(at);
+        let name = d.device.name.as_str().to_owned();
+        state
+            .audit
+            .push(audit.resource_id(id.get().to_string()).resource_label(name));
+        Ok(true)
     }
 }
 
@@ -404,6 +430,7 @@ impl EventBus for RecordingBus {
 struct SettingsState {
     language: Option<Language>,
     sets: usize,
+    audit: Vec<AuditEntry>,
     fail_reads: bool,
     fail_writes: bool,
 }
@@ -427,6 +454,11 @@ impl InMemorySettings {
         self.0.lock().unwrap().fail_writes = true;
     }
 
+    /// The audit entries of the writes that went through, oldest first.
+    pub fn audit_entries(&self) -> Vec<AuditEntry> {
+        self.0.lock().unwrap().audit.clone()
+    }
+
     /// How many times `set_language` stored a value.
     pub fn set_count(&self) -> usize {
         self.0.lock().unwrap().sets
@@ -447,31 +479,49 @@ impl SettingsRepository for InMemorySettings {
         &self,
         language: Language,
         _at: DateTime<Utc>,
-    ) -> Result<(), RepositoryError> {
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
         let mut state = self.0.lock().unwrap();
         if state.fail_writes {
             return Err(RepositoryError("settings write failed".into()));
         }
+        if state.language == Some(language) {
+            return Ok(false);
+        }
+        let before = state.language.map(Language::as_code);
+        let changes = Changes::diff([("language", before.into(), language.as_code().into())]);
+        state.audit.push(audit.changes(changes));
         state.language = Some(language);
         state.sets += 1;
-        Ok(())
+        Ok(true)
     }
 }
 
 /// A [`TrustedSenderRepository`] in memory: stored rows in insertion
 /// order. Like the SQLite adapter, `list` skips a row that does not parse.
 #[derive(Debug, Default)]
-pub struct InMemoryTrustedSenders(Mutex<Vec<(String, DateTime<Utc>)>>);
+pub struct InMemoryTrustedSenders(Mutex<TrustedSendersState>);
+
+#[derive(Debug, Default)]
+struct TrustedSendersState {
+    rows: Vec<(String, DateTime<Utc>)>,
+    audit: Vec<AuditEntry>,
+}
 
 impl InMemoryTrustedSenders {
     pub fn new() -> InMemoryTrustedSenders {
         InMemoryTrustedSenders::default()
     }
 
+    /// The audit entries of the writes that went through, oldest first.
+    pub fn audit_entries(&self) -> Vec<AuditEntry> {
+        self.0.lock().unwrap().audit.clone()
+    }
+
     /// Stores `raw` as is, without parsing it: a row an older version
     /// of the parser accepted. Test only.
     pub fn insert_raw(&self, raw: &str, at: DateTime<Utc>) {
-        self.0.lock().unwrap().push((raw.to_owned(), at));
+        self.0.lock().unwrap().rows.push((raw.to_owned(), at));
     }
 }
 
@@ -482,6 +532,7 @@ impl TrustedSenderRepository for InMemoryTrustedSenders {
             .0
             .lock()
             .unwrap()
+            .rows
             .iter()
             .filter_map(|(raw, at)| {
                 Some(StoredPattern {
@@ -496,20 +547,26 @@ impl TrustedSenderRepository for InMemoryTrustedSenders {
         &self,
         pattern: &TrustedPattern,
         at: DateTime<Utc>,
+        audit: &AuditEntry,
     ) -> Result<(), TrustedSenderWriteError> {
-        let mut stored = self.0.lock().unwrap();
-        if stored.iter().any(|(raw, _)| raw == pattern.as_str()) {
+        let mut state = self.0.lock().unwrap();
+        if state.rows.iter().any(|(raw, _)| raw == pattern.as_str()) {
             return Err(TrustedSenderWriteError::Exists);
         }
-        stored.push((pattern.as_str().to_owned(), at));
+        state.rows.push((pattern.as_str().to_owned(), at));
+        state.audit.push(audit.clone());
         Ok(())
     }
 
-    async fn delete(&self, pattern: &str) -> Result<bool, RepositoryError> {
-        let mut stored = self.0.lock().unwrap();
-        let before = stored.len();
-        stored.retain(|(raw, _)| raw != pattern);
-        Ok(stored.len() != before)
+    async fn delete(&self, pattern: &str, audit: &AuditEntry) -> Result<bool, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        let before = state.rows.len();
+        state.rows.retain(|(raw, _)| raw != pattern);
+        let deleted = state.rows.len() != before;
+        if deleted {
+            state.audit.push(audit.clone());
+        }
+        Ok(deleted)
     }
 }
 
@@ -566,6 +623,8 @@ struct TagsState {
     fail_writes: bool,
     /// Inserts still to refuse with `KeyTaken`.
     key_taken_inserts: u32,
+    /// The audit entries received, completed as the SQLite adapter does.
+    audit: Vec<AuditEntry>,
 }
 
 /// A [`TagRepository`] in memory, with the semantics of the SQLite one:
@@ -605,6 +664,11 @@ impl InMemoryTags {
         state.mails.get(&key.cloned()).copied().unwrap_or(0)
     }
 
+    /// The audit entries of the writes that went through, oldest first.
+    pub fn audit_entries(&self) -> Vec<AuditEntry> {
+        self.0.lock().unwrap().audit.clone()
+    }
+
     /// Makes every write fail (or work again).
     pub fn fail_writes(&self, fail: bool) {
         self.0.lock().unwrap().fail_writes = fail;
@@ -641,7 +705,12 @@ impl TagRepository for InMemoryTags {
             .map(|(_, t)| t.clone()))
     }
 
-    async fn insert(&self, tag: &Tag, _at: DateTime<Utc>) -> Result<(), TagWriteError> {
+    async fn insert(
+        &self,
+        tag: &Tag,
+        _at: DateTime<Utc>,
+        audit: &AuditEntry,
+    ) -> Result<(), TagWriteError> {
         let mut state = self.0.lock().unwrap();
         if state.fail_writes {
             return Err(failure("tags write failed").into());
@@ -658,10 +727,11 @@ impl TagRepository for InMemoryTags {
         }
         let position = state.tags.iter().map(|(p, _)| *p).max().unwrap_or(0) + 1;
         state.tags.push((position, tag.clone()));
+        state.audit.push(audit.clone());
         Ok(())
     }
 
-    async fn update(&self, tag: &Tag) -> Result<bool, TagWriteError> {
+    async fn update(&self, tag: &Tag, audit: AuditEntry) -> Result<TagUpdate, TagWriteError> {
         let mut state = self.0.lock().unwrap();
         if state.fail_writes {
             return Err(failure("tags write failed").into());
@@ -669,19 +739,42 @@ impl TagRepository for InMemoryTags {
         if name_clash(&state.tags, tag) {
             return Err(TagWriteError::NameTaken);
         }
-        match state.tags.iter_mut().find(|(_, t)| t.key == tag.key) {
-            Some((_, stored)) => {
-                *stored = tag.clone();
-                Ok(true)
-            }
-            None => Ok(false),
+        let Some((_, stored)) = state.tags.iter().find(|(_, t)| t.key == tag.key) else {
+            return Ok(TagUpdate::NotFound);
+        };
+        let text = |value: Option<&str>| AuditValue::from(value);
+        let changes = Changes::diff([
+            (
+                "name",
+                text(stored.name.as_ref().map(TagName::as_str)),
+                text(tag.name.as_ref().map(TagName::as_str)),
+            ),
+            (
+                "description",
+                text(stored.description.as_ref().map(TagDescription::as_str)),
+                text(tag.description.as_ref().map(TagDescription::as_str)),
+            ),
+            (
+                "color",
+                text(Some(stored.color.as_str())),
+                text(Some(tag.color.as_str())),
+            ),
+        ]);
+        if changes.is_empty() {
+            return Ok(TagUpdate::Unchanged);
         }
+        state.audit.push(audit.changes(changes));
+        if let Some((_, stored)) = state.tags.iter_mut().find(|(_, t)| t.key == tag.key) {
+            *stored = tag.clone();
+        }
+        Ok(TagUpdate::Updated)
     }
 
     async fn delete(
         &self,
         key: &TagKey,
         move_to: Option<&TagKey>,
+        audit: AuditEntry,
     ) -> Result<TagDeleted, RepositoryError> {
         let mut state = self.0.lock().unwrap();
         if state.fail_writes {
@@ -695,9 +788,18 @@ impl TagRepository for InMemoryTags {
         {
             return Ok(TagDeleted::MoveToMissing);
         }
-        state.tags.remove(index);
+        let (_, removed) = state.tags.remove(index);
+        let audit = match &removed.name {
+            Some(name) => audit.resource_label(name.as_str()),
+            None => audit,
+        };
         let moved = state.mails.remove(&Some(key.clone())).unwrap_or(0);
         *state.mails.entry(move_to.cloned()).or_default() += moved;
+        // The fake has no mails table: the count is the one it tracks.
+        let details = Details::new()
+            .with("move_to", move_to.map(TagKey::as_str))
+            .with("mails_refiled", moved);
+        state.audit.push(audit.details(details));
         Ok(TagDeleted::Deleted)
     }
 
@@ -843,5 +945,69 @@ mod tests {
         let classifier = ScriptedClassifier::new();
         let result = classifier.classify(&request(Language::En)).await;
         assert!(matches!(result, Err(ClassifierError::Failed { .. })));
+    }
+}
+
+/// An [`AuditLog`] that does not query: `list` records the query and
+/// returns the page it was given, `purge_before` records its entry.
+#[derive(Debug, Default)]
+pub struct InMemoryAudit {
+    page: Mutex<AuditPage>,
+    last_query: Mutex<Option<AuditQuery>>,
+    entries: Mutex<Vec<AuditEntry>>,
+    cutoffs: Mutex<Vec<DateTime<Utc>>>,
+    fail_purge: std::sync::atomic::AtomicBool,
+}
+
+impl InMemoryAudit {
+    pub fn new() -> InMemoryAudit {
+        InMemoryAudit::default()
+    }
+
+    /// The page `list` answers from now on.
+    pub fn set_page(&self, page: AuditPage) {
+        *self.page.lock().unwrap() = page;
+    }
+
+    /// Makes `purge_before` fail (after recording its cutoff) or work again.
+    pub fn fail_purge(&self, fail: bool) {
+        self.fail_purge
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The query of the last `list` call.
+    pub fn last_query(&self) -> Option<AuditQuery> {
+        self.last_query.lock().unwrap().clone()
+    }
+
+    /// The cutoffs `purge_before` received.
+    pub fn cutoffs(&self) -> Vec<DateTime<Utc>> {
+        self.cutoffs.lock().unwrap().clone()
+    }
+
+    /// The entries `purge_before` received.
+    pub fn entries(&self) -> Vec<AuditEntry> {
+        self.entries.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl AuditLog for InMemoryAudit {
+    async fn list(&self, query: &AuditQuery) -> Result<AuditPage, RepositoryError> {
+        *self.last_query.lock().unwrap() = Some(query.clone());
+        Ok(self.page.lock().unwrap().clone())
+    }
+
+    async fn purge_before(
+        &self,
+        cutoff: DateTime<Utc>,
+        entry: AuditEntry,
+    ) -> Result<u64, RepositoryError> {
+        self.cutoffs.lock().unwrap().push(cutoff);
+        if self.fail_purge.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(failure("purge refused"));
+        }
+        self.entries.lock().unwrap().push(entry);
+        Ok(0)
     }
 }

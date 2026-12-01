@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use domain::{Tag, TagKey};
+use domain::{AuditEntry, Tag, TagKey};
 
 use crate::devices::RepositoryError;
 
@@ -30,6 +30,17 @@ pub enum TagDeleted {
     MoveToMissing,
 }
 
+/// The outcome of [`TagRepository::update`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagUpdate {
+    Updated,
+    /// The stored tag already has these values: nothing was written, not
+    /// even an audit entry.
+    Unchanged,
+    /// The key does not exist; nothing changed.
+    NotFound,
+}
+
 /// The tags of the user, in display order.
 #[async_trait::async_trait]
 pub trait TagRepository: Send + Sync {
@@ -38,22 +49,31 @@ pub trait TagRepository: Send + Sync {
 
     async fn find(&self, key: &TagKey) -> Result<Option<Tag>, RepositoryError>;
 
-    /// Appends the tag at the end (max position + 1, in one transaction).
-    /// A folded-name clash is `NameTaken`.
-    async fn insert(&self, tag: &Tag, at: DateTime<Utc>) -> Result<(), TagWriteError>;
+    /// Appends the tag at the end (max position + 1) and writes `audit`,
+    /// in one transaction. A folded-name clash is `NameTaken`.
+    async fn insert(
+        &self,
+        tag: &Tag,
+        at: DateTime<Utc>,
+        audit: &AuditEntry,
+    ) -> Result<(), TagWriteError>;
 
-    /// Replaces name, description and colour; `Ok(false)` when the key
-    /// does not exist. A clash with another tag's name is `NameTaken`.
-    async fn update(&self, tag: &Tag) -> Result<bool, TagWriteError>;
+    /// Replaces name, description and colour. The row is read in the
+    /// transaction: the entry gets `changes` from the fields that differ,
+    /// and no difference is `Unchanged` (no `UPDATE`, no entry). A clash
+    /// with another tag's name is `NameTaken`.
+    async fn update(&self, tag: &Tag, audit: AuditEntry) -> Result<TagUpdate, TagWriteError>;
 
     /// Deletes the tag and, in the same transaction, sets the category of
-    /// its mails to `move_to`, or NULL. `move_to` is checked inside the
+    /// its mails to `move_to`, or NULL, and writes `audit` with `details`
+    /// (`move_to`, `mails_refiled`). `move_to` is checked inside the
     /// transaction: when it does not exist, nothing changes
     /// (`MoveToMissing`).
     async fn delete(
         &self,
         key: &TagKey,
         move_to: Option<&TagKey>,
+        audit: AuditEntry,
     ) -> Result<TagDeleted, RepositoryError>;
 
     /// Inserts `tags` with positions 1.. when the table is empty, in one

@@ -82,7 +82,7 @@ impl From<Job> for JobDto {
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn list(
-    CurrentDevice(_): CurrentDevice,
+    _: CurrentDevice,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<JobDto>>, ApiError> {
     let jobs = state.list_active_jobs.execute().await?;
@@ -99,7 +99,7 @@ async fn list(
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn get(
-    CurrentDevice(_): CurrentDevice,
+    _: CurrentDevice,
     State(state): State<AppState>,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<JobDto>, ApiError> {

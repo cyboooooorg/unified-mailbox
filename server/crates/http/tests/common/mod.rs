@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use application::testing::{
-    FixedClock, InMemoryDevices, InMemoryJobs, InMemoryKnownSenders, InMemorySettings,
-    InMemoryTags, InMemoryTrustedSenders, SeqSecrets,
+    FixedClock, InMemoryAudit, InMemoryDevices, InMemoryJobs, InMemoryKnownSenders,
+    InMemorySettings, InMemoryTags, InMemoryTrustedSenders, SeqSecrets,
 };
 use application::{Deps, UnsavedJobEnds};
 use axum::Router;
@@ -24,6 +24,8 @@ pub struct Harness {
     pub state: AppState,
     pub jobs: Arc<InMemoryJobs>,
     pub tags: Arc<InMemoryTags>,
+    pub settings: Arc<InMemorySettings>,
+    pub trusted: Arc<InMemoryTrustedSenders>,
     pub bus: Arc<MemoryBus>,
     pub shutdown: tokio::sync::watch::Sender<bool>,
 }
@@ -32,22 +34,32 @@ pub fn harness() -> Harness {
     harness_with().0
 }
 
+/// A harness and its audit log double, to set the page `GET /audit` returns.
+pub fn harness_with_audit() -> (Harness, Arc<InMemoryAudit>) {
+    let audit = Arc::new(InMemoryAudit::new());
+    (harness_parts(64, &[], audit.clone()).0, audit)
+}
+
 /// A harness and its repository, to make the storage fail.
 pub fn harness_with() -> (Harness, Arc<InMemoryDevices>) {
-    harness_parts(64, &[])
+    harness_parts(64, &[], Arc::new(InMemoryAudit::new()))
 }
 
 /// A harness whose configuration trusts `patterns` (`TRUSTED_SENDERS`).
 pub fn harness_trusting(patterns: &[&str]) -> Harness {
-    harness_parts(64, patterns).0
+    harness_parts(64, patterns, Arc::new(InMemoryAudit::new())).0
 }
 
 /// A harness whose event bus keeps only `capacity` events per subscriber.
 pub fn harness_with_bus_capacity(capacity: usize) -> Harness {
-    harness_parts(capacity, &[]).0
+    harness_parts(capacity, &[], Arc::new(InMemoryAudit::new())).0
 }
 
-fn harness_parts(capacity: usize, trusted: &[&str]) -> (Harness, Arc<InMemoryDevices>) {
+fn harness_parts(
+    capacity: usize,
+    trusted: &[&str],
+    audit: Arc<InMemoryAudit>,
+) -> (Harness, Arc<InMemoryDevices>) {
     let repo = Arc::new(InMemoryDevices::new());
     let clock = Arc::new(FixedClock::new(
         Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
@@ -55,6 +67,8 @@ fn harness_parts(capacity: usize, trusted: &[&str]) -> (Harness, Arc<InMemoryDev
     let jobs = Arc::new(InMemoryJobs::new());
     let bus = Arc::new(MemoryBus::new(capacity));
     let tags = Arc::new(InMemoryTags::with_defaults());
+    let settings = Arc::new(InMemorySettings::new());
+    let senders = Arc::new(InMemoryTrustedSenders::new());
     let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
     let state = AppState::new(
         Deps {
@@ -63,16 +77,18 @@ fn harness_parts(capacity: usize, trusted: &[&str]) -> (Harness, Arc<InMemoryDev
             secrets: Arc::new(SeqSecrets::new()),
             jobs: jobs.clone(),
             events: bus.clone(),
-            settings: Arc::new(InMemorySettings::new()),
+            settings: settings.clone(),
             tags: tags.clone(),
             archive_tags: BTreeSet::from([TagKey::from_stored("newsletter").unwrap()]),
             job_ends: Arc::new(UnsavedJobEnds::new()),
-            trusted_senders: Arc::new(InMemoryTrustedSenders::new()),
+            trusted_senders: senders.clone(),
             known_senders: Arc::new(InMemoryKnownSenders::with(&[])),
             trusted_config: trusted
                 .iter()
                 .map(|p| TrustedPattern::parse(p).unwrap())
                 .collect(),
+            audit,
+            audit_retention: domain::AuditRetention::DEFAULT,
         },
         shutdown_rx,
     );
@@ -82,6 +98,8 @@ fn harness_parts(capacity: usize, trusted: &[&str]) -> (Harness, Arc<InMemoryDev
         state,
         jobs,
         tags,
+        settings,
+        trusted: senders,
         bus,
         shutdown,
     };
@@ -159,7 +177,7 @@ pub async fn post_pairing(router: &Router, body: &serde_json::Value) -> Response
 pub async fn new_code(h: &Harness) -> String {
     h.state
         .create_pairing_code
-        .execute(None)
+        .execute(&domain::Actor::system(domain::SystemTask::Cli), None)
         .await
         .unwrap()
         .code

@@ -99,3 +99,14 @@ async fn put_publishes_settings_changed() {
     let chunk = next_chunk(&mut body, within).await.unwrap();
     assert_eq!(chunk, "data: {\"type\":\"settings_changed\"}\n\n");
 }
+
+#[tokio::test]
+async fn put_records_the_calling_device() {
+    let h = harness();
+    let (device_id, token) = pair(&h, "Phone").await;
+    assert_eq!(put(&h, &token, r#"{"language":"fr"}"#).await.status(), 200);
+    let entries = h.settings.audit_entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].actor.id, Some(device_id.to_string()));
+    assert_eq!(entries[0].actor.label.as_deref(), Some("Phone"));
+}

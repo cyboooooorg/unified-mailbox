@@ -1,4 +1,4 @@
-use domain::{DeviceId, Event};
+use domain::{Actor, AuditAction, AuditEntry, DeviceId, Event, Resource};
 use ports::RepositoryError;
 
 use crate::Deps;
@@ -14,9 +14,12 @@ impl RevokeDevice {
 
     /// Publishes [`Event::DeviceRevoked`] so the device's streams close.
     /// `false` (and no event) when the device is unknown or already revoked.
-    pub async fn execute(&self, id: DeviceId) -> Result<bool, RepositoryError> {
+    /// A revocation records a `revoked` audit entry for `actor`; the
+    /// repository completes it with the device's id and name.
+    pub async fn execute(&self, actor: &Actor, id: DeviceId) -> Result<bool, RepositoryError> {
         let now = self.0.clock.now();
-        let revoked = self.0.repo.revoke(id, now).await?;
+        let entry = AuditEntry::new(now, actor, Resource::Device, AuditAction::Revoked);
+        let revoked = self.0.repo.revoke(id, now, entry).await?;
         if revoked {
             self.0.events.publish(Event::DeviceRevoked(id));
         }

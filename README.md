@@ -106,6 +106,7 @@ from (`server/.env` with the command above) to start.
 | `TRUSTED_SENDERS` | empty | Comma-separated addresses (`name@example.com`) or domains (`example.com`, subdomains included) whose mail is trusted, provided it passed DMARC. A public webmail domain such as `gmail.com` is refused (trust an address on it instead). Read-only through the API, where they show up as `config`. See [Trusted senders](#trusted-senders). |
 | `LISTEN_ADDR` | `127.0.0.1:8000` | Socket address (`host:port`, IPv6 as `[::1]:8000`) the API listens on. Behind Tailscale, keep the loopback address and expose it with `tailscale serve`, or use the tailnet address. In Docker, use `0.0.0.0:8000` and publish the port on the tailnet interface only. |
 | `CLIENT_DIR` | empty | Directory of the built web client, served on every path outside `/api`. It must hold an `index.html`, or the server refuses to start. Unset: the API only. See [Web client](#web-client). |
+| `AUDIT_RETENTION_DAYS` | `30` | Days the audit log keeps an entry (1 to 3650). See [Audit log](#audit-log). |
 | `RUST_LOG` | `info` | Log filter, in [`tracing-subscriber` `EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) syntax, such as `info,sqlite=debug`. Logs go to stderr. |
 
 Each later feature adds its variables to this table and to
@@ -270,6 +271,52 @@ Two errors answer `409`: `trusted_sender_exists` (the pattern is already
 trusted, stored or configured) and `trusted_sender_from_config` (the
 pattern is set in `TRUSTED_SENDERS`). Every change sends a
 `trusted_senders_changed` event to the connected clients.
+
+### Audit log
+
+Every change made through the API or the command line is recorded: who
+made it, what it touched, and the values before and after. Entries hold
+codes and values, never a sentence; the client translates them.
+`GET /api/v1/audit` (bearer token) lists them, newest first, a page at a
+time. It is the first paginated list of the API, and its convention is
+the one to follow: `limit` (1 to 500, 50 by default) sets the page size,
+`next_before` in the answer is the `before` of the next page, and it is
+`null` on the last page. A cursor stays valid while new entries arrive.
+
+The server deletes the entries older than `AUDIT_RETENTION_DAYS` (30 by
+default) at startup, then every 24 hours. Each purge records an entry
+(actor `system`/`audit_retention`, resource `audit`, action `purged`,
+details `retention_days` and `deleted`), even when it deleted nothing. A
+failed purge is logged and retried at the next run.
+
+Every parameter is optional and they combine with AND:
+
+- `actor` (`device`, `system`, `claude`, `rule`, `mailbox`) and
+  `actor_id` (a device id, a task code).
+- `resource` (`tag`, `trusted_sender`, `device`, `pairing_code`,
+  `setting`, `audit`) and `resource_id` (a tag key, a pattern…).
+- `action` (`created`, `updated`, `deleted`, `added`, `removed`,
+  `paired`, `revoked`, `purged`) and `account_id`.
+- `since` and `until`, RFC 3339 times, both inclusive.
+- `q`, a text searched in the actor and resource labels, the resource id
+  and the values of the changes and details, never in their field names.
+  ASCII letters match without case; `%`, `_` and `\` match themselves.
+  Trimmed, at most 200 characters, else a `422`.
+- `before` and `limit`, the cursor and the page size.
+
+An unknown code, a bad date, a `limit` outside 1 to 500 or a `q` over
+200 characters is a `422`
+`invalid_request`. Each item has `id`, `at`, `actor` and `resource`
+(`{kind, id, label}`), `account_id`, `action`, `changes`
+(`{field: [before, after]}`) and `details` (`{field: value}`); the last
+two are `null` when the entry has none.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" \
+  "http://127.0.0.1:8000/api/v1/audit?resource=tag&action=updated&limit=20"
+curl -H "Authorization: Bearer $TOKEN" \
+  "http://127.0.0.1:8000/api/v1/audit?q=newsletter&before=120"
+```
 
 ### Data files
 

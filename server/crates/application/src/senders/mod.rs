@@ -68,7 +68,10 @@ mod tests {
     use std::sync::Arc;
 
     use chrono::TimeZone;
-    use domain::{AccountId, EmailAddress, Event, ProviderMailId};
+    use domain::{
+        AccountId, Actor, AuditAction, AuditEntry, DeviceId, DeviceName, EmailAddress, Event,
+        ProviderMailId, Resource,
+    };
     use ports::TrustedSenderRepository;
 
     use super::*;
@@ -87,6 +90,17 @@ mod tests {
 
     fn at() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
+    }
+
+    fn actor() -> Actor {
+        Actor::device(DeviceId::new(7), &DeviceName::new("Test phone").unwrap())
+    }
+
+    /// The entry a use case builds for `stored`.
+    fn entry(action: AuditAction, stored: &str) -> AuditEntry {
+        AuditEntry::new(at(), &actor(), Resource::TrustedSender, action)
+            .resource_id(stored)
+            .resource_label(stored)
     }
 
     fn pat(raw: &str) -> TrustedPattern {
@@ -114,6 +128,8 @@ mod tests {
             trusted_senders: trusted.clone(),
             known_senders: known.clone(),
             trusted_config: config.iter().map(|raw| pat(raw)).collect(),
+            audit: Arc::new(crate::testing::InMemoryAudit::new()),
+            audit_retention: domain::AuditRetention::DEFAULT,
         };
         Fixture {
             deps,
@@ -137,12 +153,14 @@ mod tests {
 
     impl Fixture {
         async fn add(&self, raw: &str) -> Result<TrustedSenderSummary, SenderUseCaseError> {
-            AddTrustedSender::new(self.deps.clone()).execute(raw).await
+            AddTrustedSender::new(self.deps.clone())
+                .execute(&actor(), raw)
+                .await
         }
 
         async fn remove(&self, raw: &str) -> Result<(), SenderUseCaseError> {
             RemoveTrustedSender::new(self.deps.clone())
-                .execute(raw)
+                .execute(&actor(), raw)
                 .await
         }
 
@@ -272,6 +290,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn add_and_remove_record_an_entry_for_the_actor() {
+        let f = fixture();
+        f.add("@Example.COM").await.unwrap();
+        f.remove("example.com").await.unwrap();
+        assert_eq!(
+            f.trusted.audit_entries(),
+            [
+                entry(AuditAction::Added, "example.com"),
+                entry(AuditAction::Removed, "example.com"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_fallback_records_the_stored_text() {
+        let f = fixture();
+        f.trusted.insert_raw("gmail.com", at());
+        f.remove(" @Gmail.com ").await.unwrap();
+        assert_eq!(
+            f.trusted.audit_entries(),
+            [entry(AuditAction::Removed, "gmail.com")]
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_writes_record_nothing() {
+        let f = fixture_with(&["example.org"], &[]);
+        f.add("example.com").await.unwrap();
+        let _ = f.add("example.com").await; // Exists
+        let _ = f.add("example.org").await; // Exists, from the config
+        let _ = f.add("com").await; // Invalid
+        let _ = f.remove("example.org").await; // FromConfig
+        let _ = f.remove("other.example.net").await; // NotFound
+        let _ = f.remove("gmail.com").await; // Invalid, no stored row
+        assert_eq!(
+            f.trusted.audit_entries(),
+            [entry(AuditAction::Added, "example.com")]
+        );
+    }
+
+    #[tokio::test]
     async fn remove_parses_like_add() {
         let f = fixture();
         f.add("example.com").await.unwrap();
@@ -281,8 +340,15 @@ mod tests {
 
     async fn config_and_stored_duplicate() -> Fixture {
         let f = fixture_with(&["example.org"], &[]);
-        f.trusted.insert(&pat("example.com"), at()).await.unwrap();
-        f.trusted.insert(&pat("example.org"), at()).await.unwrap();
+        let e = entry(AuditAction::Added, "x");
+        f.trusted
+            .insert(&pat("example.com"), at(), &e)
+            .await
+            .unwrap();
+        f.trusted
+            .insert(&pat("example.org"), at(), &e)
+            .await
+            .unwrap();
         f
     }
 
@@ -321,7 +387,11 @@ mod tests {
     async fn standing_reports_trusted_and_known() {
         let f = fixture_with(&["example.org"], &["papa@example.net"]);
         f.trusted
-            .insert(&pat("friend@example.com"), at())
+            .insert(
+                &pat("friend@example.com"),
+                at(),
+                &entry(AuditAction::Added, "x"),
+            )
             .await
             .unwrap();
         let s = f.standing("x@mail.example.org").await;

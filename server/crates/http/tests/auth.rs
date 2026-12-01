@@ -2,7 +2,7 @@ mod common;
 
 use axum::body::Body;
 use common::{harness, json, pair, send, send_with};
-use domain::DeviceId;
+use domain::{Actor, DeviceId, SystemTask};
 use http_api::openapi;
 
 const PUBLIC: [&str; 2] = ["/api/v1/health", "/api/v1/pairing"];
@@ -121,7 +121,7 @@ async fn revoked_token_401() {
     assert!(
         h.state
             .revoke_device
-            .execute(DeviceId::new(id))
+            .execute(&Actor::system(SystemTask::Cli), DeviceId::new(id))
             .await
             .unwrap()
     );

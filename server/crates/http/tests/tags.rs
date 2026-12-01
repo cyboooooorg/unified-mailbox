@@ -71,6 +71,26 @@ async fn create_returns_201_and_the_tag() {
 }
 
 #[tokio::test]
+async fn create_records_the_calling_device() {
+    let h = harness();
+    let (device_id, token) = pair(&h, "Phone").await;
+    let res = with_body(
+        &h,
+        &token,
+        "POST",
+        URI,
+        r#"{"name":"Travel","description":"Trips."}"#,
+    )
+    .await;
+    assert_eq!(res.status(), 201);
+    let entries = h.tags.audit_entries();
+    assert_eq!(entries.len(), 1);
+    let actor = &entries[0].actor;
+    assert_eq!(actor.id, Some(device_id.to_string()));
+    assert_eq!(actor.label.as_deref(), Some("Phone"));
+}
+
+#[tokio::test]
 async fn create_duplicate_name_is_409_tag_name_taken() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;
@@ -369,4 +389,44 @@ async fn update_sets_name_description_and_color_and_keeps_the_key() {
     let stored = list(&h, &token).await;
     let work = stored.iter().find(|t| t["key"] == "work").unwrap();
     assert_eq!(work["name"], "Office");
+}
+
+#[tokio::test]
+async fn identical_update_answers_200_twice_and_records_one_entry() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let body = r##"{"name":"Office","description":"Desk jobs.","color":"#aabbcc"}"##;
+    for _ in 0..2 {
+        let res = with_body(&h, &token, "PUT", "/api/v1/tags/work", body).await;
+        assert_eq!(res.status(), 200);
+        let tag = json(res).await;
+        assert_eq!(tag["key"], "work");
+        assert_eq!(tag["name"], "Office");
+    }
+    assert_eq!(h.tags.audit_entries().len(), 1);
+}
+
+#[tokio::test]
+async fn update_records_the_calling_device() {
+    let h = harness();
+    let (device_id, token) = pair(&h, "Phone").await;
+    let body = r##"{"name":"Office","description":"Desk jobs.","color":"#aabbcc"}"##;
+    let res = with_body(&h, &token, "PUT", "/api/v1/tags/work", body).await;
+    assert_eq!(res.status(), 200);
+    let entries = h.tags.audit_entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].actor.id, Some(device_id.to_string()));
+    assert_eq!(entries[0].actor.label.as_deref(), Some("Phone"));
+}
+
+#[tokio::test]
+async fn delete_records_the_calling_device() {
+    let h = harness();
+    let (device_id, token) = pair(&h, "Phone").await;
+    let res = send_auth(&h.router, "DELETE", "/api/v1/tags/personal", &token).await;
+    assert_eq!(res.status(), 204);
+    let entries = h.tags.audit_entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].actor.id, Some(device_id.to_string()));
+    assert_eq!(entries[0].actor.label.as_deref(), Some("Phone"));
 }

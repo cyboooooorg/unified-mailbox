@@ -66,6 +66,22 @@ async fn list_shape() {
 }
 
 #[tokio::test]
+async fn add_and_remove_record_the_calling_device() {
+    let h = harness();
+    let (device_id, token) = pair(&h, "Phone").await;
+    assert_eq!(add(&h, &token, "example.com").await.status(), 201);
+    let res = send_auth(&h.router, "DELETE", &format!("{URI}/example.com"), &token).await;
+    assert_eq!(res.status(), 204);
+    let entries = h.trusted.audit_entries();
+    assert_eq!(entries.len(), 2);
+    for entry in &entries {
+        assert_eq!(entry.actor.id, Some(device_id.to_string()));
+        assert_eq!(entry.actor.label.as_deref(), Some("Phone"));
+        assert_eq!(entry.resource_id.as_deref(), Some("example.com"));
+    }
+}
+
+#[tokio::test]
 async fn add_answers_201_with_the_item() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;

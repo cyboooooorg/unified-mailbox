@@ -1,11 +1,12 @@
 //! `DeviceRepository` over SQLite: paired devices and pairing codes.
 
 use chrono::{DateTime, Utc};
-use domain::{Device, DeviceId, DeviceName};
+use domain::{AuditEntry, Device, DeviceId, DeviceName};
 use ports::{DeviceRepository, NewDevice, NewPairingCode, RepositoryError};
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 
+use crate::audit::insert_entry;
 use crate::store::Store;
 use crate::time::{from_db, to_db};
 
@@ -46,7 +47,11 @@ fn device(row: &SqliteRow) -> Result<Device, RepositoryError> {
 
 #[async_trait::async_trait]
 impl DeviceRepository for Store {
-    async fn insert_pairing_code(&self, code: NewPairingCode) -> Result<(), RepositoryError> {
+    async fn insert_pairing_code(
+        &self,
+        code: NewPairingCode,
+        audit: &AuditEntry,
+    ) -> Result<(), RepositoryError> {
         let now = to_db(code.created_at);
         let mut tx = self.write().begin().await.map_err(fail)?;
         sqlx::query("DELETE FROM pairing_codes WHERE used_at IS NOT NULL OR expires_at <= ?")
@@ -65,6 +70,7 @@ impl DeviceRepository for Store {
         .execute(&mut *tx)
         .await
         .map_err(fail)?;
+        insert_entry(&mut tx, audit).await.map_err(fail)?;
         tx.commit().await.map_err(fail)
     }
 
@@ -73,6 +79,7 @@ impl DeviceRepository for Store {
         code_hash: &str,
         now: DateTime<Utc>,
         new: NewDevice,
+        audit: AuditEntry,
     ) -> Result<Option<Device>, RepositoryError> {
         let now = to_db(now);
         let mut tx = self.write().begin().await.map_err(fail)?;
@@ -100,6 +107,10 @@ impl DeviceRepository for Store {
         .await
         .map_err(fail)?;
         let created = device(&row)?;
+        let id = created.id.get().to_string();
+        let mut audit = audit.resource_id(id.clone());
+        audit.actor.id = Some(id);
+        insert_entry(&mut tx, &audit).await.map_err(fail)?;
         tx.commit().await.map_err(fail)?;
         Ok(Some(created))
     }
@@ -143,24 +154,149 @@ impl DeviceRepository for Store {
         rows.iter().map(device).collect()
     }
 
-    async fn revoke(&self, id: DeviceId, at: DateTime<Utc>) -> Result<bool, RepositoryError> {
-        let done =
-            sqlx::query("UPDATE devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
-                .bind(to_db(at))
-                .bind(id.get())
-                .execute(self.write())
-                .await
-                .map_err(fail)?;
-        Ok(done.rows_affected() == 1)
+    async fn revoke(
+        &self,
+        id: DeviceId,
+        at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
+        let mut tx = self.write().begin().await.map_err(fail)?;
+        let name: Option<String> = sqlx::query_scalar(
+            "UPDATE devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL \
+             RETURNING name",
+        )
+        .bind(to_db(at))
+        .bind(id.get())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(fail)?;
+        let Some(name) = name else {
+            return Ok(false);
+        };
+        let audit = audit.resource_id(id.get().to_string()).resource_label(name);
+        insert_entry(&mut tx, &audit).await.map_err(fail)?;
+        tx.commit().await.map_err(fail)?;
+        Ok(true)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::{Duration, TimeZone};
+    use chrono::{Duration, SecondsFormat, TimeZone};
+    use domain::{Actor, AuditAction, Details, Resource, SystemTask};
 
     use super::*;
     use crate::store::test_store;
+
+    fn caller() -> Actor {
+        Actor::device(DeviceId::new(7), &DeviceName::new("Test phone").unwrap())
+    }
+
+    /// The entry `CreatePairingCode` builds for `code`.
+    fn code_entry(code: &NewPairingCode) -> AuditEntry {
+        AuditEntry::new(
+            code.created_at,
+            &Actor::system(SystemTask::Cli),
+            Resource::PairingCode,
+            AuditAction::Created,
+        )
+        .details(
+            Details::new().with(
+                "expires_at",
+                code.expires_at
+                    .to_rfc3339_opts(SecondsFormat::Millis, true)
+                    .as_str(),
+            ),
+        )
+    }
+
+    /// The entry `PairDevice` builds for `new`: no id yet.
+    fn pair_entry(new: &NewDevice) -> AuditEntry {
+        let actor = Actor {
+            kind: domain::ActorKind::Device,
+            id: None,
+            label: Some(new.name.as_str().to_owned()),
+        };
+        AuditEntry::new(
+            new.created_at,
+            &actor,
+            Resource::Device,
+            AuditAction::Paired,
+        )
+        .resource_label(new.name.as_str())
+    }
+
+    fn revoke_entry(actor: &Actor, at: DateTime<Utc>) -> AuditEntry {
+        AuditEntry::new(at, actor, Resource::Device, AuditAction::Revoked)
+    }
+
+    async fn insert_code(store: &Store, code: NewPairingCode) -> Result<(), RepositoryError> {
+        let entry = code_entry(&code);
+        store.insert_pairing_code(code, &entry).await
+    }
+
+    async fn redeem(
+        store: &Store,
+        code_hash: &str,
+        now: DateTime<Utc>,
+        new: NewDevice,
+    ) -> Result<Option<Device>, RepositoryError> {
+        let entry = pair_entry(&new);
+        store.redeem_pairing_code(code_hash, now, new, entry).await
+    }
+
+    async fn revoke(
+        store: &Store,
+        id: DeviceId,
+        at: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError> {
+        store.revoke(id, at, revoke_entry(&caller(), at)).await
+    }
+
+    /// `(actor, actor_id, actor_label, resource, resource_id,
+    /// resource_label, action, details)` of every audit row, oldest first.
+    type Row = (
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<String>,
+    );
+
+    async fn audit_rows(store: &Store) -> Vec<Row> {
+        sqlx::query_as(
+            "SELECT actor, actor_id, actor_label, resource, resource_id, resource_label, \
+             action, details FROM audit ORDER BY id",
+        )
+        .fetch_all(store.write())
+        .await
+        .unwrap()
+    }
+
+    /// Every column of every audit row, as one text.
+    async fn audit_text(store: &Store) -> String {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT concat_ws('|', id, at, actor, actor_id, actor_label, resource, \
+             resource_id, resource_label, account_id, action, changes, details) FROM audit",
+        )
+        .fetch_all(store.write())
+        .await
+        .unwrap();
+        rows.join("\n")
+    }
+
+    async fn fail_audit(store: &Store) {
+        sqlx::query(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit \
+             BEGIN SELECT RAISE(ABORT, 'x'); END",
+        )
+        .execute(store.write())
+        .await
+        .unwrap();
+    }
 
     fn t0() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 11, 26, 9, 0, 0).unwrap()
@@ -189,9 +325,8 @@ mod tests {
 
     async fn pair(store: &Store, name: &str, token: char, at: DateTime<Utc>) -> Device {
         let c = code(token.to_ascii_uppercase(), at, None);
-        store.insert_pairing_code(c.clone()).await.unwrap();
-        store
-            .redeem_pairing_code(&c.code_hash, at, new_device(name, token, at))
+        insert_code(store, c.clone()).await.unwrap();
+        redeem(store, &c.code_hash, at, new_device(name, token, at))
             .await
             .unwrap()
             .unwrap()
@@ -217,14 +352,11 @@ mod tests {
         let (store, _dir) = test_store().await;
         pair(&store, "Phone", 'a', t0()).await;
         let c = code('B', t0(), None);
-        store.insert_pairing_code(c.clone()).await.unwrap();
-        let second = store
-            .redeem_pairing_code(&c.code_hash, t0(), new_device("Tablet", 'a', t0()))
-            .await;
+        insert_code(&store, c.clone()).await.unwrap();
+        let second = redeem(&store, &c.code_hash, t0(), new_device("Tablet", 'a', t0())).await;
         assert!(second.is_err());
         // The failed redemption rolled back: the code is still usable.
-        let retry = store
-            .redeem_pairing_code(&c.code_hash, t0(), new_device("Tablet", 'c', t0()))
+        let retry = redeem(&store, &c.code_hash, t0(), new_device("Tablet", 'c', t0()))
             .await
             .unwrap();
         assert!(retry.is_some());
@@ -233,12 +365,8 @@ mod tests {
     #[tokio::test]
     async fn redeem_once() {
         let (store, _dir) = test_store().await;
-        store
-            .insert_pairing_code(code('A', t0(), None))
-            .await
-            .unwrap();
-        let first = store
-            .redeem_pairing_code(&hash('A'), t0(), new_device("Phone", 'a', t0()))
+        insert_code(&store, code('A', t0(), None)).await.unwrap();
+        let first = redeem(&store, &hash('A'), t0(), new_device("Phone", 'a', t0()))
             .await
             .unwrap()
             .unwrap();
@@ -246,8 +374,7 @@ mod tests {
         assert_eq!(first.created_at, t0());
         assert_eq!(first.last_seen_at, None);
         assert_eq!(first.revoked_at, None);
-        let again = store
-            .redeem_pairing_code(&hash('A'), t0(), new_device("Phone", 'b', t0()))
+        let again = redeem(&store, &hash('A'), t0(), new_device("Phone", 'b', t0()))
             .await
             .unwrap();
         assert_eq!(again, None);
@@ -257,26 +384,25 @@ mod tests {
     #[tokio::test]
     async fn redeem_expired_or_unknown() {
         let (store, _dir) = test_store().await;
-        store
-            .insert_pairing_code(code('A', t0(), None))
-            .await
-            .unwrap();
+        insert_code(&store, code('A', t0(), None)).await.unwrap();
         let at_expiry = t0() + Duration::minutes(10);
-        let expired = store
-            .redeem_pairing_code(&hash('A'), at_expiry, new_device("Phone", 'a', at_expiry))
-            .await
-            .unwrap();
+        let expired = redeem(
+            &store,
+            &hash('A'),
+            at_expiry,
+            new_device("Phone", 'a', at_expiry),
+        )
+        .await
+        .unwrap();
         assert_eq!(expired, None);
-        let unknown = store
-            .redeem_pairing_code(&hash('Z'), t0(), new_device("Phone", 'a', t0()))
+        let unknown = redeem(&store, &hash('Z'), t0(), new_device("Phone", 'a', t0()))
             .await
             .unwrap();
         assert_eq!(unknown, None);
         assert_eq!(count(&store, "devices").await, 0);
         // One millisecond earlier still works.
         let before = at_expiry - Duration::milliseconds(1);
-        let ok = store
-            .redeem_pairing_code(&hash('A'), before, new_device("Phone", 'a', before))
+        let ok = redeem(&store, &hash('A'), before, new_device("Phone", 'a', before))
             .await
             .unwrap();
         assert!(ok.is_some());
@@ -285,14 +411,11 @@ mod tests {
     #[tokio::test]
     async fn concurrent_redeem_yields_one_device() {
         let (store, _dir) = test_store().await;
-        store
-            .insert_pairing_code(code('A', t0(), None))
-            .await
-            .unwrap();
+        insert_code(&store, code('A', t0(), None)).await.unwrap();
         let code_hash = hash('A');
         let (a, b) = tokio::join!(
-            store.redeem_pairing_code(&code_hash, t0(), new_device("One", 'a', t0())),
-            store.redeem_pairing_code(&code_hash, t0(), new_device("Two", 'b', t0())),
+            redeem(&store, &code_hash, t0(), new_device("One", 'a', t0())),
+            redeem(&store, &code_hash, t0(), new_device("Two", 'b', t0())),
         );
         let results = [a.unwrap(), b.unwrap()];
         assert_eq!(results.iter().filter(|r| r.is_some()).count(), 1);
@@ -305,22 +428,13 @@ mod tests {
         let later = t0() + Duration::minutes(10);
         let mid = t0() + Duration::minutes(9);
         // Expired at `later`, unused.
-        store
-            .insert_pairing_code(code('E', t0(), None))
-            .await
-            .unwrap();
+        insert_code(&store, code('E', t0(), None)).await.unwrap();
         // Valid at `later`, unused.
-        store
-            .insert_pairing_code(code('V', mid, None))
-            .await
-            .unwrap();
+        insert_code(&store, code('V', mid, None)).await.unwrap();
         // Used.
         pair(&store, "Phone", 'a', mid).await;
         assert_eq!(count(&store, "pairing_codes").await, 3);
-        store
-            .insert_pairing_code(code('N', later, None))
-            .await
-            .unwrap();
+        insert_code(&store, code('N', later, None)).await.unwrap();
         let left: Vec<String> =
             sqlx::query_scalar("SELECT code_hash FROM pairing_codes ORDER BY code_hash")
                 .fetch_all(store.read())
@@ -339,13 +453,13 @@ mod tests {
             store.find_active_by_token_hash(&hash('z')).await.unwrap(),
             None
         );
-        assert!(store.revoke(d.id, t0()).await.unwrap());
+        assert!(revoke(&store, d.id, t0()).await.unwrap());
         assert_eq!(
             store.find_active_by_token_hash(&hash('a')).await.unwrap(),
             None
         );
-        assert!(!store.revoke(d.id, t0()).await.unwrap());
-        assert!(!store.revoke(DeviceId::new(9999), t0()).await.unwrap());
+        assert!(!revoke(&store, d.id, t0()).await.unwrap());
+        assert!(!revoke(&store, DeviceId::new(9999), t0()).await.unwrap());
         assert!(store.list_active().await.unwrap().is_empty());
     }
 
@@ -386,8 +500,7 @@ mod tests {
     async fn created_by_kept() {
         let (store, _dir) = test_store().await;
         let d = pair(&store, "Phone", 'a', t0()).await;
-        store
-            .insert_pairing_code(code('B', t0(), Some(d.id)))
+        insert_code(&store, code('B', t0(), Some(d.id)))
             .await
             .unwrap();
         let by: Option<i64> =
@@ -412,5 +525,163 @@ mod tests {
             .await
             .unwrap();
         assert!(store.list_active().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn pairing_code_entry_holds_no_secret() {
+        let (store, _dir) = test_store().await;
+        let c = code('Q', t0(), None);
+        insert_code(&store, c.clone()).await.unwrap();
+        let text = audit_text(&store).await;
+        assert!(!text.is_empty());
+        assert!(!text.contains(&c.code_hash), "{text}");
+        let rows = audit_rows(&store).await;
+        assert_eq!(
+            rows,
+            [(
+                "system".into(),
+                Some("cli".into()),
+                None,
+                "pairing_code".into(),
+                None,
+                None,
+                "created".into(),
+                Some(r#"{"expires_at":"2026-11-26T09:10:00.000Z"}"#.into()),
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn pair_entry_holds_no_secret() {
+        let (store, _dir) = test_store().await;
+        let c = code('Q', t0(), None);
+        insert_code(&store, c.clone()).await.unwrap();
+        let new = new_device("Phone", 'k', t0());
+        redeem(&store, &c.code_hash, t0(), new.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let text = audit_text(&store).await;
+        assert_eq!(audit_rows(&store).await.len(), 2);
+        assert!(!text.contains(&c.code_hash), "{text}");
+        assert!(!text.contains(&new.token_hash), "{text}");
+    }
+
+    #[tokio::test]
+    async fn pair_entry_names_the_new_device() {
+        let (store, _dir) = test_store().await;
+        pair(&store, "First", 'a', t0()).await;
+        let d = pair(&store, "Phone", 'b', t0()).await;
+        let rows = audit_rows(&store).await;
+        let id = d.id.get().to_string();
+        assert_eq!(
+            rows.last().unwrap(),
+            &(
+                "device".into(),
+                Some(id.clone()),
+                Some("Phone".into()),
+                "device".into(),
+                Some(id),
+                Some("Phone".into()),
+                "paired".into(),
+                None,
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_code_writes_nothing() {
+        let (store, _dir) = test_store().await;
+        let unknown = redeem(&store, &hash('Z'), t0(), new_device("Phone", 'a', t0()))
+            .await
+            .unwrap();
+        assert_eq!(unknown, None);
+        assert!(audit_rows(&store).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn revoke_records_the_name() {
+        let (store, _dir) = test_store().await;
+        let d = pair(&store, "Tablet", 'a', t0()).await;
+        let before = audit_rows(&store).await.len();
+        assert!(revoke(&store, d.id, t0()).await.unwrap());
+        let rows = audit_rows(&store).await;
+        assert_eq!(rows.len(), before + 1);
+        assert_eq!(
+            rows.last().unwrap(),
+            &(
+                "device".into(),
+                Some("7".into()),
+                Some("Test phone".into()),
+                "device".into(),
+                Some(d.id.get().to_string()),
+                Some("Tablet".into()),
+                "revoked".into(),
+                None,
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn revoking_twice_writes_one_entry() {
+        let (store, _dir) = test_store().await;
+        let d = pair(&store, "Tablet", 'a', t0()).await;
+        let before = audit_rows(&store).await.len();
+        assert!(revoke(&store, d.id, t0()).await.unwrap());
+        assert!(!revoke(&store, d.id, t0()).await.unwrap());
+        assert!(!revoke(&store, DeviceId::new(9999), t0()).await.unwrap());
+        assert_eq!(audit_rows(&store).await.len(), before + 1);
+    }
+
+    #[tokio::test]
+    async fn self_revoke_is_recorded() {
+        let (store, _dir) = test_store().await;
+        let d = pair(&store, "Phone", 'a', t0()).await;
+        let me = Actor::device(d.id, &d.name);
+        assert!(
+            store
+                .revoke(d.id, t0(), revoke_entry(&me, t0()))
+                .await
+                .unwrap()
+        );
+        let (_, actor_id, actor_label, _, resource_id, resource_label, _, _) =
+            audit_rows(&store).await.pop().unwrap();
+        assert_eq!(actor_id, resource_id);
+        assert_eq!(actor_label, resource_label);
+        assert_eq!(actor_id, Some(d.id.get().to_string()));
+    }
+
+    #[tokio::test]
+    async fn failed_entry_rolls_back_the_code() {
+        let (store, _dir) = test_store().await;
+        fail_audit(&store).await;
+        assert!(insert_code(&store, code('A', t0(), None)).await.is_err());
+        assert_eq!(count(&store, "pairing_codes").await, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_entry_rolls_back_the_redeem() {
+        let (store, _dir) = test_store().await;
+        insert_code(&store, code('A', t0(), None)).await.unwrap();
+        fail_audit(&store).await;
+        let failed = redeem(&store, &hash('A'), t0(), new_device("Phone", 'a', t0())).await;
+        assert!(failed.is_err());
+        assert_eq!(count(&store, "devices").await, 0);
+        let used: Option<String> =
+            sqlx::query_scalar("SELECT used_at FROM pairing_codes WHERE code_hash = ?")
+                .bind(hash('A'))
+                .fetch_one(store.read())
+                .await
+                .unwrap();
+        assert_eq!(used, None);
+    }
+
+    #[tokio::test]
+    async fn failed_entry_rolls_back_the_revoke() {
+        let (store, _dir) = test_store().await;
+        let d = pair(&store, "Phone", 'a', t0()).await;
+        fail_audit(&store).await;
+        assert!(revoke(&store, d.id, t0()).await.is_err());
+        assert_eq!(store.list_active().await.unwrap(), [d]);
     }
 }

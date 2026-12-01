@@ -1645,6 +1645,7 @@ dependencies = [
  "domain",
  "getrandom 0.3.4",
  "ports",
+ "serde_json",
  "sqlx",
  "tempfile",
  "thiserror",

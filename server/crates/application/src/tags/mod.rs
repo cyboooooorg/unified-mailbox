@@ -76,7 +76,7 @@ mod tests {
     use std::sync::Arc;
 
     use chrono::{TimeZone, Utc};
-    use domain::{Event, TagError, TagKey};
+    use domain::{Actor, AuditAction, DeviceId, DeviceName, Event, Resource, TagError, TagKey};
 
     use super::*;
     use crate::Deps;
@@ -109,6 +109,8 @@ mod tests {
             trusted_senders: Arc::new(InMemoryTrustedSenders::new()),
             known_senders: Arc::new(InMemoryKnownSenders::with(&[])),
             trusted_config: Default::default(),
+            audit: Arc::new(crate::testing::InMemoryAudit::new()),
+            audit_retention: domain::AuditRetention::DEFAULT,
         };
         Fixture { deps, tags, bus }
     }
@@ -119,6 +121,10 @@ mod tests {
 
     fn empty_fixture() -> Fixture {
         fixture_over(InMemoryTags::new())
+    }
+
+    fn actor() -> Actor {
+        Actor::device(DeviceId::new(7), &DeviceName::new("Test phone").unwrap())
     }
 
     fn key(raw: &str) -> TagKey {
@@ -140,12 +146,14 @@ mod tests {
 
         async fn create(&self, name: &str) -> Result<TagSummary, TagUseCaseError> {
             CreateTag::new(self.deps.clone())
-                .execute(name, "An invented description", None)
+                .execute(&actor(), name, "An invented description", None)
                 .await
         }
 
         async fn delete(&self, k: &str, move_to: Option<&str>) -> Result<(), TagUseCaseError> {
-            DeleteTag::new(self.deps.clone()).execute(k, move_to).await
+            DeleteTag::new(self.deps.clone())
+                .execute(&actor(), k, move_to)
+                .await
         }
     }
 
@@ -225,17 +233,21 @@ mod tests {
         let f = fixture();
         let create = CreateTag::new(f.deps.clone());
         assert!(matches!(
-            create.execute("  ", "A description", None).await,
+            create.execute(&actor(), "  ", "A description", None).await,
             Err(TagUseCaseError::Invalid(TagError::NameEmpty))
         ));
         assert!(matches!(
-            create.execute("Name", &"x".repeat(501), None).await,
+            create
+                .execute(&actor(), "Name", &"x".repeat(501), None)
+                .await,
             Err(TagUseCaseError::Invalid(TagError::DescriptionTooLong {
                 max: 500
             }))
         ));
         assert!(matches!(
-            create.execute("Name", "A description", Some("red")).await,
+            create
+                .execute(&actor(), "Name", "A description", Some("red"))
+                .await,
             Err(TagUseCaseError::Invalid(TagError::InvalidColor))
         ));
         assert!(f.bus.events().is_empty());
@@ -246,7 +258,7 @@ mod tests {
         let f = fixture();
         f.create("Travel").await.unwrap();
         let updated = UpdateTag::new(f.deps.clone())
-            .execute("travel", Some("TRAVEL"), Some("Trips"), "#AABBCC")
+            .execute(&actor(), "travel", Some("TRAVEL"), Some("Trips"), "#AABBCC")
             .await
             .unwrap();
         assert_eq!(updated.tag.key.as_str(), "travel");
@@ -261,7 +273,7 @@ mod tests {
         f.create("Travel").await.unwrap();
         f.create("Sport").await.unwrap();
         let err = UpdateTag::new(f.deps.clone())
-            .execute("sport", Some("travel"), Some("Trips"), "#aabbcc")
+            .execute(&actor(), "sport", Some("travel"), Some("Trips"), "#aabbcc")
             .await;
         assert!(matches!(err, Err(TagUseCaseError::NameTaken)));
         assert_eq!(changed(&f), 2);
@@ -272,11 +284,14 @@ mod tests {
         let f = fixture();
         let update = UpdateTag::new(f.deps.clone());
         let named = update
-            .execute("work", Some("Office"), None, "#1971c2")
+            .execute(&actor(), "work", Some("Office"), None, "#1971c2")
             .await
             .unwrap();
         assert_eq!(named.tag.name.unwrap().as_str(), "Office");
-        let reset = update.execute("work", None, None, "#1971c2").await.unwrap();
+        let reset = update
+            .execute(&actor(), "work", None, None, "#1971c2")
+            .await
+            .unwrap();
         assert!(reset.tag.name.is_none());
         assert_eq!(changed(&f), 2);
     }
@@ -286,7 +301,7 @@ mod tests {
         let f = fixture();
         f.create("Travel").await.unwrap();
         let err = UpdateTag::new(f.deps.clone())
-            .execute("travel", None, Some("Trips"), "#aabbcc")
+            .execute(&actor(), "travel", None, Some("Trips"), "#aabbcc")
             .await;
         assert!(matches!(
             err,
@@ -300,7 +315,7 @@ mod tests {
         let f = fixture();
         for k in ["nope", "Bad Key", "unknown"] {
             let err = UpdateTag::new(f.deps.clone())
-                .execute(k, Some("Name"), Some("Text"), "#aabbcc")
+                .execute(&actor(), k, Some("Name"), Some("Text"), "#aabbcc")
                 .await;
             assert!(matches!(err, Err(TagUseCaseError::NotFound)), "{k}");
         }
@@ -391,7 +406,7 @@ mod tests {
         let f = fixture();
         f.tags.add_mails(&key("work"), 3);
         let updated = UpdateTag::new(f.deps.clone())
-            .execute("work", Some("Office"), None, "#1971c2")
+            .execute(&actor(), "work", Some("Office"), None, "#1971c2")
             .await
             .unwrap();
         assert_eq!(updated.mail_count, 3);
@@ -446,5 +461,163 @@ mod tests {
             Err(TagUseCaseError::Repository(_))
         ));
         assert!(f.bus.events().is_empty());
+    }
+
+    fn update_tag(f: &Fixture) -> UpdateTag {
+        UpdateTag::new(f.deps.clone())
+    }
+
+    #[tokio::test]
+    async fn create_records_one_entry_with_the_actor() {
+        let f = fixture();
+        f.create("Travel").await.unwrap();
+        let entries = f.tags.audit_entries();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.actor, actor());
+        assert_eq!(entry.resource, Resource::Tag);
+        assert_eq!(entry.action, AuditAction::Created);
+        assert_eq!(entry.resource_id.as_deref(), Some("travel"));
+        assert_eq!(entry.resource_label.as_deref(), Some("Travel"));
+        let fields: Vec<&str> = entry
+            .changes
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|(field, _, _)| field.as_str())
+            .collect();
+        assert_eq!(fields, ["name", "description", "color"]);
+    }
+
+    #[tokio::test]
+    async fn create_retry_records_the_stored_key() {
+        let f = fixture();
+        f.create("Travel").await.unwrap();
+        f.tags.fail_next_insert_with_key_taken();
+        f.create("Travel!").await.unwrap();
+        let ids: Vec<_> = f
+            .tags
+            .audit_entries()
+            .into_iter()
+            .map(|e| e.resource_id.unwrap())
+            .collect();
+        assert_eq!(ids, ["travel", "travel-2"]);
+    }
+
+    #[tokio::test]
+    async fn update_records_one_entry_with_the_actor() {
+        let f = fixture();
+        f.create("Travel").await.unwrap();
+        update_tag(&f)
+            .execute(
+                &actor(),
+                "travel",
+                Some("Trips"),
+                Some("An invented description"),
+                "#868e96",
+            )
+            .await
+            .unwrap();
+        let entries = f.tags.audit_entries();
+        assert_eq!(entries.len(), 2);
+        let entry = &entries[1];
+        assert_eq!(entry.actor, actor());
+        assert_eq!(entry.action, AuditAction::Updated);
+        assert_eq!(entry.resource_id.as_deref(), Some("travel"));
+        assert_eq!(entry.resource_label.as_deref(), Some("Trips"));
+        assert_eq!(entry.changes.as_ref().unwrap().iter().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn identical_update_publishes_nothing() {
+        let f = fixture();
+        f.create("Travel").await.unwrap();
+        let before = changed(&f);
+        let same = update_tag(&f)
+            .execute(
+                &actor(),
+                "travel",
+                Some("Travel"),
+                Some("An invented description"),
+                "#868e96",
+            )
+            .await
+            .unwrap();
+        assert_eq!(same.tag.name.unwrap().as_str(), "Travel");
+        assert_eq!(changed(&f), before);
+        assert_eq!(f.tags.audit_entries().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delete_records_one_entry_with_the_actor() {
+        let f = fixture();
+        f.create("Travel").await.unwrap();
+        f.tags.add_mails(&key("travel"), 2);
+        f.delete("travel", Some("work")).await.unwrap();
+        let entries = f.tags.audit_entries();
+        let entry = &entries[1];
+        assert_eq!(entry.actor, actor());
+        assert_eq!(entry.action, AuditAction::Deleted);
+        assert_eq!(entry.resource_id.as_deref(), Some("travel"));
+        assert_eq!(entry.resource_label.as_deref(), Some("Travel"));
+        assert!(entry.changes.is_none());
+        let details: Vec<_> = entry.details.as_ref().unwrap().iter().cloned().collect();
+        assert_eq!(
+            details,
+            [
+                ("move_to".to_owned(), "work".into()),
+                ("mails_refiled".to_owned(), 2u64.into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_default_tag_without_a_name_has_no_label() {
+        let f = fixture();
+        f.delete("work", None).await.unwrap();
+        assert_eq!(f.tags.audit_entries()[0].resource_label, None);
+    }
+
+    #[tokio::test]
+    async fn refusals_record_no_entry() {
+        let f = fixture();
+        assert!(matches!(
+            f.create("  ").await,
+            Err(TagUseCaseError::Invalid(_))
+        ));
+        f.create("Travel").await.unwrap();
+        assert!(matches!(
+            f.create("TRAVEL").await,
+            Err(TagUseCaseError::NameTaken)
+        ));
+        assert!(matches!(
+            update_tag(&f)
+                .execute(&actor(), "nope", Some("N"), Some("D"), "#aabbcc")
+                .await,
+            Err(TagUseCaseError::NotFound)
+        ));
+        assert!(matches!(
+            update_tag(&f)
+                .execute(&actor(), "travel", None, Some("D"), "#aabbcc")
+                .await,
+            Err(TagUseCaseError::Invalid(_))
+        ));
+        assert!(matches!(
+            f.delete("nope", None).await,
+            Err(TagUseCaseError::NotFound)
+        ));
+        assert!(matches!(
+            f.delete("spam", None).await,
+            Err(TagUseCaseError::Protected)
+        ));
+        assert!(matches!(
+            f.delete("newsletter", None).await,
+            Err(TagUseCaseError::InUse)
+        ));
+        assert!(matches!(
+            f.delete("travel", Some("nope")).await,
+            Err(TagUseCaseError::InvalidMoveTo)
+        ));
+        assert_eq!(f.tags.audit_entries().len(), 1);
     }
 }
