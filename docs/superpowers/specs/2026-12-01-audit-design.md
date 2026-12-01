@@ -213,8 +213,8 @@ and `tests/test_audit*.py`:
   `changes` or a wrong "nothing changed". `TagRepository::update` and
   `SettingsRepository::set_language` read the stored row in their
   transaction, compute `Changes::diff`, and write nothing (row nor
-  entry) when it is empty. `update` returns `Updated(Changes) |
-  Unchanged | NotFound` instead of `bool`; `set_language` returns
+  entry) when it is empty. `update` returns `Updated | Unchanged |
+  NotFound` instead of `bool`; `set_language` returns
   whether it changed. The use case passes the entry without `changes`;
   the adapter fills them. The use case still reads first to validate
   (404, name taken), as today.
