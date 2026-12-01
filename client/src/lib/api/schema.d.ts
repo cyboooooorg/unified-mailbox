@@ -4,6 +4,23 @@
  */
 
 export interface paths {
+    "/api/v1/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists the audit log, newest first, a page at a time. */
+        get: operations["list_audit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/devices": {
         parameters: {
             query?: never;
@@ -248,6 +265,68 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * @description Who made a change.
+         * @enum {string}
+         */
+        ActorKindDto: "device" | "system" | "claude" | "rule" | "mailbox";
+        /**
+         * @description What was done.
+         * @enum {string}
+         */
+        AuditActionDto: "created" | "updated" | "deleted" | "added" | "removed" | "paired" | "revoked" | "purged";
+        /** @description Who made a change, as it was when the change was made. */
+        AuditActorDto: {
+            /** @description A device id, a task code…; null when the kind says it all. */
+            id: string | null;
+            kind: components["schemas"]["ActorKindDto"];
+            /** @description The actor's name at the time of the change. */
+            label: string | null;
+        };
+        /**
+         * @description One change. Codes and values only, never a sentence: the client
+         *     translates them.
+         */
+        AuditEntryDto: {
+            /** Format: int64 */
+            account_id: number | null;
+            action: components["schemas"]["AuditActionDto"];
+            actor: components["schemas"]["AuditActorDto"];
+            /** Format: date-time */
+            at: string;
+            /**
+             * @description `{field: [before, after]}`; each value is null, a boolean, an
+             *     integer or a string. Null when the entry has no before and after.
+             */
+            changes: {
+                [key: string]: unknown[];
+            } | null;
+            /** @description `{field: value}` for the facts that are not a before and after. */
+            details: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Format: int64
+             * @description Increases with time: the cursor of the list.
+             */
+            id: number;
+            resource: components["schemas"]["AuditResourceDto"];
+        };
+        /** @description A page of the log, newest first. */
+        AuditPageDto: {
+            items: components["schemas"]["AuditEntryDto"][];
+            /**
+             * Format: int64
+             * @description Pass it as `before` to get the next page; null on the last page.
+             */
+            next_before: number | null;
+        };
+        /** @description What a change touched, as it was when the change was made. */
+        AuditResourceDto: {
+            id: string | null;
+            kind: components["schemas"]["ResourceDto"];
+            label: string | null;
+        };
         /** @description A paired device that is not revoked. */
         DeviceDto: {
             /** Format: date-time */
@@ -391,6 +470,11 @@ export interface components {
              */
             token: string;
         };
+        /**
+         * @description What a change touched.
+         * @enum {string}
+         */
+        ResourceDto: "tag" | "trusted_sender" | "device" | "pairing_code" | "setting" | "audit";
         /** @description A new tag. */
         TagCreateDto: {
             /** @description `#rrggbb`; a grey when absent. */
@@ -470,6 +554,76 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    list_audit: {
+        parameters: {
+            query?: {
+                actor?: components["schemas"]["ActorKindDto"];
+                /** @description Exact id of the actor, such as a device id. */
+                actor_id?: string;
+                resource?: components["schemas"]["ResourceDto"];
+                /** @description Exact id of the resource, such as a tag key. */
+                resource_id?: string;
+                action?: components["schemas"]["AuditActionDto"];
+                account_id?: number;
+                /** @description Entries at or after this time (RFC 3339). */
+                since?: string;
+                /** @description Entries at or before this time (RFC 3339). */
+                until?: string;
+                /**
+                 * @description Text searched, without case for ASCII letters, in the labels, the
+                 *     resource id and the values of the changes and details. `%` and `_`
+                 *     match themselves.
+                 */
+                q?: string;
+                /** @description The `next_before` of the previous page. */
+                before?: number;
+                /** @description Page size, 1 to 500; 50 when absent. */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of the log */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditPageDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unknown code, bad date or `limit` outside 1..500 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     list_devices: {
         parameters: {
             query?: never;

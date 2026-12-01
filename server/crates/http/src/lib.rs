@@ -1,6 +1,7 @@
 //! Inbound HTTP adapter: axum routes under `/api/v1`, the error format and
 //! the OpenAPI contract (`api/openapi.json`, `mise run openapi`).
 
+mod audit;
 mod auth;
 mod client;
 mod devices;
@@ -49,6 +50,13 @@ pub use state::AppState;
         settings::LanguageDto,
         settings::LanguageSettingDto,
         settings::LanguageUpdateDto,
+        audit::AuditPageDto,
+        audit::AuditEntryDto,
+        audit::AuditActorDto,
+        audit::AuditResourceDto,
+        audit::ActorKindDto,
+        audit::ResourceDto,
+        audit::AuditActionDto,
         tags::TagDto,
         tags::TagCreateDto,
         tags::TagUpdateDto,
@@ -92,6 +100,7 @@ fn api() -> OpenApiRouter<AppState> {
             .merge(settings::routes())
             .merge(tags::routes())
             .merge(senders::routes())
+            .merge(audit::routes())
             .merge(events::routes()),
     )
 }

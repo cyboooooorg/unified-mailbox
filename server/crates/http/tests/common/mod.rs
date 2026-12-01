@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use application::testing::{
-    FixedClock, InMemoryDevices, InMemoryJobs, InMemoryKnownSenders, InMemorySettings,
-    InMemoryTags, InMemoryTrustedSenders, SeqSecrets,
+    FixedClock, InMemoryAudit, InMemoryDevices, InMemoryJobs, InMemoryKnownSenders,
+    InMemorySettings, InMemoryTags, InMemoryTrustedSenders, SeqSecrets,
 };
 use application::{Deps, UnsavedJobEnds};
 use axum::Router;
@@ -33,22 +33,32 @@ pub fn harness() -> Harness {
     harness_with().0
 }
 
+/// A harness and its audit log double, to set the page `GET /audit` returns.
+pub fn harness_with_audit() -> (Harness, Arc<InMemoryAudit>) {
+    let audit = Arc::new(InMemoryAudit::new());
+    (harness_parts(64, &[], audit.clone()).0, audit)
+}
+
 /// A harness and its repository, to make the storage fail.
 pub fn harness_with() -> (Harness, Arc<InMemoryDevices>) {
-    harness_parts(64, &[])
+    harness_parts(64, &[], Arc::new(InMemoryAudit::new()))
 }
 
 /// A harness whose configuration trusts `patterns` (`TRUSTED_SENDERS`).
 pub fn harness_trusting(patterns: &[&str]) -> Harness {
-    harness_parts(64, patterns).0
+    harness_parts(64, patterns, Arc::new(InMemoryAudit::new())).0
 }
 
 /// A harness whose event bus keeps only `capacity` events per subscriber.
 pub fn harness_with_bus_capacity(capacity: usize) -> Harness {
-    harness_parts(capacity, &[]).0
+    harness_parts(capacity, &[], Arc::new(InMemoryAudit::new())).0
 }
 
-fn harness_parts(capacity: usize, trusted: &[&str]) -> (Harness, Arc<InMemoryDevices>) {
+fn harness_parts(
+    capacity: usize,
+    trusted: &[&str],
+    audit: Arc<InMemoryAudit>,
+) -> (Harness, Arc<InMemoryDevices>) {
     let repo = Arc::new(InMemoryDevices::new());
     let clock = Arc::new(FixedClock::new(
         Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
@@ -75,7 +85,7 @@ fn harness_parts(capacity: usize, trusted: &[&str]) -> (Harness, Arc<InMemoryDev
                 .iter()
                 .map(|p| TrustedPattern::parse(p).unwrap())
                 .collect(),
-            audit: Arc::new(application::testing::InMemoryAudit::new()),
+            audit,
             audit_retention: domain::AuditRetention::DEFAULT,
         },
         shutdown_rx,

@@ -10,6 +10,158 @@
     "version": "0.1.0"
   },
   "paths": {
+    "/api/v1/audit": {
+      "get": {
+        "summary": "Lists the audit log, newest first, a page at a time.",
+        "operationId": "list_audit",
+        "parameters": [
+          {
+            "name": "actor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ActorKindDto"
+            }
+          },
+          {
+            "name": "actor_id",
+            "in": "query",
+            "description": "Exact id of the actor, such as a device id.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "resource",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ResourceDto"
+            }
+          },
+          {
+            "name": "resource_id",
+            "in": "query",
+            "description": "Exact id of the resource, such as a tag key.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/AuditActionDto"
+            }
+          },
+          {
+            "name": "account_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "description": "Entries at or after this time (RFC 3339).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "description": "Entries at or before this time (RFC 3339).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Text searched, without case for ASCII letters, in the labels, the\nresource id and the values of the changes and details. `%` and `_`\nmatch themselves.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "The `next_before` of the previous page.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 500; 50 when absent.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 500,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of the log",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditPageDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unknown code, bad date or `limit` outside 1..500",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/devices": {
       "get": {
         "summary": "Lists the devices not revoked, oldest first.",
@@ -1018,6 +1170,175 @@
   },
   "components": {
     "schemas": {
+      "ActorKindDto": {
+        "type": "string",
+        "description": "Who made a change.",
+        "enum": [
+          "device",
+          "system",
+          "claude",
+          "rule",
+          "mailbox"
+        ]
+      },
+      "AuditActionDto": {
+        "type": "string",
+        "description": "What was done.",
+        "enum": [
+          "created",
+          "updated",
+          "deleted",
+          "added",
+          "removed",
+          "paired",
+          "revoked",
+          "purged"
+        ]
+      },
+      "AuditActorDto": {
+        "type": "object",
+        "description": "Who made a change, as it was when the change was made.",
+        "required": [
+          "kind",
+          "id",
+          "label"
+        ],
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A device id, a task code…; null when the kind says it all."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ActorKindDto"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The actor's name at the time of the change."
+          }
+        }
+      },
+      "AuditEntryDto": {
+        "type": "object",
+        "description": "One change. Codes and values only, never a sentence: the client\ntranslates them.",
+        "required": [
+          "id",
+          "at",
+          "actor",
+          "resource",
+          "account_id",
+          "action",
+          "changes",
+          "details"
+        ],
+        "properties": {
+          "account_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "action": {
+            "$ref": "#/components/schemas/AuditActionDto"
+          },
+          "actor": {
+            "$ref": "#/components/schemas/AuditActorDto"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "changes": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "`{field: [before, after]}`; each value is null, a boolean, an\ninteger or a string. Null when the entry has no before and after.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {}
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "details": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "`{field: value}` for the facts that are not a before and after.",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Increases with time: the cursor of the list."
+          },
+          "resource": {
+            "$ref": "#/components/schemas/AuditResourceDto"
+          }
+        }
+      },
+      "AuditPageDto": {
+        "type": "object",
+        "description": "A page of the log, newest first.",
+        "required": [
+          "items",
+          "next_before"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditEntryDto"
+            }
+          },
+          "next_before": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Pass it as `before` to get the next page; null on the last page."
+          }
+        }
+      },
+      "AuditResourceDto": {
+        "type": "object",
+        "description": "What a change touched, as it was when the change was made.",
+        "required": [
+          "kind",
+          "id",
+          "label"
+        ],
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ResourceDto"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "DeviceDto": {
         "type": "object",
         "description": "A paired device that is not revoked.",
@@ -1405,6 +1726,18 @@
             "description": "`um_` then 43 base64url characters. Send it as\n`Authorization: Bearer <token>`."
           }
         }
+      },
+      "ResourceDto": {
+        "type": "string",
+        "description": "What a change touched.",
+        "enum": [
+          "tag",
+          "trusted_sender",
+          "device",
+          "pairing_code",
+          "setting",
+          "audit"
+        ]
       },
       "TagCreateDto": {
         "type": "object",

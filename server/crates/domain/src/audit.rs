@@ -188,6 +188,11 @@ impl Changes {
         )
     }
 
+    /// Rebuilds the changes of a stored entry, as they were written.
+    pub fn from_fields(fields: Vec<(String, AuditValue, AuditValue)>) -> Changes {
+        Changes(fields)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -204,6 +209,11 @@ pub struct Details(Vec<(String, AuditValue)>);
 impl Details {
     pub fn new() -> Details {
         Details::default()
+    }
+
+    /// Rebuilds the details of a stored entry, as they were written.
+    pub fn from_fields(fields: Vec<(String, AuditValue)>) -> Details {
+        Details(fields)
     }
 
     pub fn with(mut self, field: &str, value: impl Into<AuditValue>) -> Details {
