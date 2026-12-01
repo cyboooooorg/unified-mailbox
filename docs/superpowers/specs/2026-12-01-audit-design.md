@@ -154,13 +154,16 @@ and `tests/test_audit*.py`:
   `pairing_code`, `setting`, `audit`.
 - `AuditAction`: `Created`, `Updated`, `Deleted`, `Added`, `Removed`,
   `Paired`, `Revoked`, `Purged`, codes as their snake_case names.
-- `Changes`: an ordered map `field -> (before, after)` of
-  `serde_json::Value`, with `Changes::diff(fields)` that keeps only the
-  pairs that differ, and `is_empty()`. `serde_json` is a pure crate;
-  the domain stays free of I/O.
+- `AuditValue`: `Null`, `Bool`, `Int(i64)`, `Text(String)`. The
+  domain derives no `serde` (its own rule): the adapters and `http`
+  convert values to JSON.
+- `Changes`: an ordered list of `(field, before, after)` of
+  `AuditValue`, with `Changes::diff(fields)` that keeps only the
+  triples that differ, and `is_empty()`. `Details`: an ordered list of
+  `(key, AuditValue)`.
 - `AuditEntry { at, actor, resource, resource_id: Option<String>,
   resource_label: Option<String>, account_id: Option<AccountId>,
-  action, changes: Option<Changes>, details: Option<Map> }`. The use
+  action, changes: Option<Changes>, details: Option<Details> }`. The use
   case sets `at` from `clock.now()`; the adapter has no clock and
   writes it as is. A write method that already takes an `at` uses the
   same value for the row and the entry.
@@ -218,9 +221,10 @@ and `tests/test_audit*.py`:
 - **What the adapter completes** (author's call): the use case builds
   the whole entry except what only the transaction knows: `changes` of
   an update, `mails_refiled` of a tag delete, and the new device's id
-  (actor id and resource id) when a pairing code is redeemed. The
-  device's name, an input of `PairDevice`, is in the entry the use
-  case builds.
+  (actor id and resource id) when a pairing code is redeemed, and the
+  revoked device's name (`resource_label`, read by the revoking
+  `UPDATE ... RETURNING name`). The new device's name, an input of
+  `PairDevice`, is in the entry the use case builds.
 - `AuditLog` (`ports/src/audit.rs`):
   - `list(&AuditQuery) -> Result<AuditPage, RepositoryError>`;
   - `purge_before(cutoff, retention_days, &Actor, at) -> Result<u64,
