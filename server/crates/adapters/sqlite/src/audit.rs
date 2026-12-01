@@ -21,8 +21,6 @@ fn json_value(value: &AuditValue) -> Value {
 /// Writes one entry on `conn`, so the caller's transaction holds the
 /// change and its entry together. `changes` is stored as
 /// `{field: [before, after]}` and `details` as `{field: value}`.
-// No caller outside the tests until the use cases write entries (task 3).
-#[allow(dead_code)]
 pub(crate) async fn insert_entry(
     conn: &mut SqliteConnection,
     entry: &AuditEntry,

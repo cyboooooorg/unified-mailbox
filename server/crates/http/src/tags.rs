@@ -113,13 +113,18 @@ async fn list_tags(
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn create_tag(
-    _: CurrentDevice,
+    device: CurrentDevice,
     State(state): State<AppState>,
     ApiJson(body): ApiJson<TagCreateDto>,
 ) -> Result<(StatusCode, Json<TagDto>), ApiError> {
     let created = state
         .create_tag
-        .execute(&body.name, &body.description, body.color.as_deref())
+        .execute(
+            &device.actor(),
+            &body.name,
+            &body.description,
+            body.color.as_deref(),
+        )
         .await?;
     Ok((StatusCode::CREATED, Json(created.into())))
 }
@@ -139,7 +144,7 @@ async fn create_tag(
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn update_tag(
-    _: CurrentDevice,
+    device: CurrentDevice,
     State(state): State<AppState>,
     ApiPath(key): ApiPath<String>,
     ApiJson(body): ApiJson<TagUpdateDto>,
@@ -147,6 +152,7 @@ async fn update_tag(
     let updated = state
         .update_tag
         .execute(
+            &device.actor(),
             &key,
             body.name.as_deref(),
             body.description.as_deref(),
@@ -168,14 +174,14 @@ async fn update_tag(
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn delete_tag(
-    _: CurrentDevice,
+    device: CurrentDevice,
     State(state): State<AppState>,
     ApiPath(key): ApiPath<String>,
     ApiQuery(query): ApiQuery<DeleteTagQuery>,
 ) -> Result<StatusCode, ApiError> {
     state
         .delete_tag
-        .execute(&key, query.move_to.as_deref())
+        .execute(&device.actor(), &key, query.move_to.as_deref())
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

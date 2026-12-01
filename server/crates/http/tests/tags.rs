@@ -71,6 +71,26 @@ async fn create_returns_201_and_the_tag() {
 }
 
 #[tokio::test]
+async fn create_records_the_calling_device() {
+    let h = harness();
+    let (device_id, token) = pair(&h, "Phone").await;
+    let res = with_body(
+        &h,
+        &token,
+        "POST",
+        URI,
+        r#"{"name":"Travel","description":"Trips."}"#,
+    )
+    .await;
+    assert_eq!(res.status(), 201);
+    let entries = h.tags.audit_entries();
+    assert_eq!(entries.len(), 1);
+    let actor = &entries[0].actor;
+    assert_eq!(actor.id, Some(device_id.to_string()));
+    assert_eq!(actor.label.as_deref(), Some("Phone"));
+}
+
+#[tokio::test]
 async fn create_duplicate_name_is_409_tag_name_taken() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;

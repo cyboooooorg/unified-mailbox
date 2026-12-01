@@ -32,7 +32,8 @@ From `app/tags.py`, `app/main.py:1295-1360`, `app/db.py` and the tests:
 - Update (`PUT /api/tags/{key}`) changes the name, the description and
   the colour, never the key. Stored mails, provider labels
   (`Mailbot/<key>`) and rules are untouched. The changes apply to the
-  next classifications.
+  next classifications. An update that changes nothing writes no audit
+  entry and publishes no event (#26).
 - Deletion (`DELETE /api/tags/{key}`) is checked in this order:
   1. an unknown key answers 422;
   2. `spam` answers 409;

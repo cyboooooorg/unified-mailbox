@@ -1,4 +1,7 @@
-use domain::{Color, DEFAULT_TAGS, Event, Tag, TagDescription, TagKey, TagName};
+use domain::{
+    Actor, AuditAction, AuditEntry, AuditValue, Changes, Color, DEFAULT_TAGS, Event, Resource, Tag,
+    TagDescription, TagKey, TagName,
+};
 use ports::{RepositoryError, TagWriteError};
 
 use super::{TagSummary, TagUseCaseError};
@@ -17,9 +20,11 @@ impl CreateTag {
 
     /// The key comes from the name (see [`TagKey::derive`]) and never
     /// changes. `color` defaults to grey. Publishes [`Event::TagsChanged`]
-    /// after the write only.
+    /// after the write only. The tag and its audit entry (by `actor`) are
+    /// written together.
     pub async fn execute(
         &self,
+        actor: &Actor,
         name: &str,
         description: &str,
         color: Option<&str>,
@@ -41,7 +46,17 @@ impl CreateTag {
                 Some(description.clone()),
                 color.clone(),
             )?;
-            match self.0.tags.insert(&tag, self.0.clock.now()).await {
+            // One entry per attempt: it records the key that is stored.
+            let now = self.0.clock.now();
+            let audit = AuditEntry::new(now, actor, Resource::Tag, AuditAction::Created)
+                .resource_id(tag.key.as_str())
+                .resource_label(name.as_str())
+                .changes(Changes::created([
+                    ("name", AuditValue::from(name.as_str())),
+                    ("description", AuditValue::from(description.as_str())),
+                    ("color", AuditValue::from(color.as_str())),
+                ]));
+            match self.0.tags.insert(&tag, now, &audit).await {
                 Ok(()) => {
                     self.0.events.publish(Event::TagsChanged);
                     return Ok(TagSummary { tag, mail_count: 0 });

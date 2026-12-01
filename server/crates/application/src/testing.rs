@@ -8,8 +8,9 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
-    AccountId, AuditEntry, Device, DeviceId, EmailAddress, Event, Job, JobId, JobProgress,
-    JobStatus, Language, ProviderMailId, Tag, TagKey, TrustedPattern, default_tags,
+    AccountId, AuditEntry, AuditValue, Changes, Details, Device, DeviceId, EmailAddress, Event,
+    Job, JobId, JobProgress, JobStatus, Language, ProviderMailId, Tag, TagDescription, TagKey,
+    TagName, TrustedPattern, default_tags,
 };
 use futures_core::stream::BoxStream;
 use futures_util::StreamExt;
@@ -17,7 +18,8 @@ use ports::{
     AuditLog, AuditPage, AuditQuery, BusMessage, Classifier, ClassifierError, ClassifierOutcome,
     ClassifyRequest, Clock, DeviceRepository, EventBus, JobRepository, KnownSenders, NewDevice,
     NewJob, NewPairingCode, RepositoryError, SecretGenerator, SettingsRepository, StoredPattern,
-    TagDeleted, TagRepository, TagWriteError, TrustedSenderRepository, TrustedSenderWriteError,
+    TagDeleted, TagRepository, TagUpdate, TagWriteError, TrustedSenderRepository,
+    TrustedSenderWriteError,
 };
 
 /// A clock that stays at the instant it is given until moved.
@@ -566,6 +568,8 @@ struct TagsState {
     fail_writes: bool,
     /// Inserts still to refuse with `KeyTaken`.
     key_taken_inserts: u32,
+    /// The audit entries received, completed as the SQLite adapter does.
+    audit: Vec<AuditEntry>,
 }
 
 /// A [`TagRepository`] in memory, with the semantics of the SQLite one:
@@ -605,6 +609,11 @@ impl InMemoryTags {
         state.mails.get(&key.cloned()).copied().unwrap_or(0)
     }
 
+    /// The audit entries of the writes that went through, oldest first.
+    pub fn audit_entries(&self) -> Vec<AuditEntry> {
+        self.0.lock().unwrap().audit.clone()
+    }
+
     /// Makes every write fail (or work again).
     pub fn fail_writes(&self, fail: bool) {
         self.0.lock().unwrap().fail_writes = fail;
@@ -641,7 +650,12 @@ impl TagRepository for InMemoryTags {
             .map(|(_, t)| t.clone()))
     }
 
-    async fn insert(&self, tag: &Tag, _at: DateTime<Utc>) -> Result<(), TagWriteError> {
+    async fn insert(
+        &self,
+        tag: &Tag,
+        _at: DateTime<Utc>,
+        audit: &AuditEntry,
+    ) -> Result<(), TagWriteError> {
         let mut state = self.0.lock().unwrap();
         if state.fail_writes {
             return Err(failure("tags write failed").into());
@@ -658,10 +672,11 @@ impl TagRepository for InMemoryTags {
         }
         let position = state.tags.iter().map(|(p, _)| *p).max().unwrap_or(0) + 1;
         state.tags.push((position, tag.clone()));
+        state.audit.push(audit.clone());
         Ok(())
     }
 
-    async fn update(&self, tag: &Tag) -> Result<bool, TagWriteError> {
+    async fn update(&self, tag: &Tag, audit: AuditEntry) -> Result<TagUpdate, TagWriteError> {
         let mut state = self.0.lock().unwrap();
         if state.fail_writes {
             return Err(failure("tags write failed").into());
@@ -669,19 +684,42 @@ impl TagRepository for InMemoryTags {
         if name_clash(&state.tags, tag) {
             return Err(TagWriteError::NameTaken);
         }
-        match state.tags.iter_mut().find(|(_, t)| t.key == tag.key) {
-            Some((_, stored)) => {
-                *stored = tag.clone();
-                Ok(true)
-            }
-            None => Ok(false),
+        let Some((_, stored)) = state.tags.iter().find(|(_, t)| t.key == tag.key) else {
+            return Ok(TagUpdate::NotFound);
+        };
+        let text = |value: Option<&str>| AuditValue::from(value);
+        let changes = Changes::diff([
+            (
+                "name",
+                text(stored.name.as_ref().map(TagName::as_str)),
+                text(tag.name.as_ref().map(TagName::as_str)),
+            ),
+            (
+                "description",
+                text(stored.description.as_ref().map(TagDescription::as_str)),
+                text(tag.description.as_ref().map(TagDescription::as_str)),
+            ),
+            (
+                "color",
+                text(Some(stored.color.as_str())),
+                text(Some(tag.color.as_str())),
+            ),
+        ]);
+        if changes.is_empty() {
+            return Ok(TagUpdate::Unchanged);
         }
+        state.audit.push(audit.changes(changes));
+        if let Some((_, stored)) = state.tags.iter_mut().find(|(_, t)| t.key == tag.key) {
+            *stored = tag.clone();
+        }
+        Ok(TagUpdate::Updated)
     }
 
     async fn delete(
         &self,
         key: &TagKey,
         move_to: Option<&TagKey>,
+        audit: AuditEntry,
     ) -> Result<TagDeleted, RepositoryError> {
         let mut state = self.0.lock().unwrap();
         if state.fail_writes {
@@ -698,6 +736,11 @@ impl TagRepository for InMemoryTags {
         state.tags.remove(index);
         let moved = state.mails.remove(&Some(key.clone())).unwrap_or(0);
         *state.mails.entry(move_to.cloned()).or_default() += moved;
+        // The fake has no mails table: the count is the one it tracks.
+        let details = Details::new()
+            .with("move_to", move_to.map(TagKey::as_str))
+            .with("mails_refiled", moved);
+        state.audit.push(audit.details(details));
         Ok(TagDeleted::Deleted)
     }
 

@@ -1,4 +1,7 @@
-use domain::{Color, Event, Tag, TagDescription, TagKey, TagName};
+use domain::{
+    Actor, AuditAction, AuditEntry, Color, Event, Resource, Tag, TagDescription, TagKey, TagName,
+};
+use ports::TagUpdate;
 
 use super::{TagSummary, TagUseCaseError};
 use crate::Deps;
@@ -14,9 +17,12 @@ impl UpdateTag {
     /// The key stays. `None` for the name or the description is only
     /// accepted on a default tag (it falls back to the built-in text);
     /// a user tag gets `Invalid(TextRequired)`. Publishes
-    /// [`Event::TagsChanged`] after the write only.
+    /// [`Event::TagsChanged`] after the write only. The entry (by `actor`)
+    /// is written with the change; a tag that already has these values is
+    /// returned as stored, with no entry and no event.
     pub async fn execute(
         &self,
+        actor: &Actor,
         key: &str,
         name: Option<&str>,
         description: Option<&str>,
@@ -39,10 +45,21 @@ impl UpdateTag {
             .get(&tag.key)
             .copied()
             .unwrap_or(0);
-        if !self.0.tags.update(&tag).await? {
-            return Err(TagUseCaseError::NotFound);
+        let mut audit = AuditEntry::new(
+            self.0.clock.now(),
+            actor,
+            Resource::Tag,
+            AuditAction::Updated,
+        )
+        .resource_id(tag.key.as_str());
+        if let Some(name) = &tag.name {
+            audit = audit.resource_label(name.as_str());
         }
-        self.0.events.publish(Event::TagsChanged);
+        match self.0.tags.update(&tag, audit).await? {
+            TagUpdate::Updated => self.0.events.publish(Event::TagsChanged),
+            TagUpdate::Unchanged => {}
+            TagUpdate::NotFound => return Err(TagUseCaseError::NotFound),
+        }
         Ok(TagSummary { tag, mail_count })
     }
 }
