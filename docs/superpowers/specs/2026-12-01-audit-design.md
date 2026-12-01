@@ -4,7 +4,7 @@ Issue: #26. Related: #11 (SQLite adapter, the `audit` table), #12
 (configuration, `AUDIT_RETENTION_DAYS`), #13 (devices and pairing), #24
 (trusted senders), #25 (tags), #62 (internationalization), and the
 later writers of mail entries: #18 (sync), #22 (process a mail), #44
-(rules), #19b (Claude adapter).
+(rules), #19 (its Claude API adapter part).
 
 ## Intent
 
@@ -121,10 +121,10 @@ and `tests/test_audit*.py`:
   with its own migration. Mailbot's tracked fields and action
   priority (`app/db.py:630-667`) are the reference.
 - **The Claude actor's detail** (model requested and served, effort,
-  engine): #19b or #22, with an `actor_detail` JSON column added by
+  engine): #19 or #22, with an `actor_detail` JSON column added by
   `ALTER TABLE`.
 - **Account entries** (added, reconnected, removed): the issue that
-  adds accounts (#16).
+  adds accounts (#17).
 - **Dry-run**: Mailbot writes no entry for an action dry-run did not
   apply. #22 keeps that rule.
 - **Carrying the journal over a restore**: the issue that adds backups.
