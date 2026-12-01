@@ -52,6 +52,8 @@ fn error_codes_are_an_enum_in_the_contract() {
             "tag_name_taken",
             "tag_protected",
             "tag_in_use",
+            "trusted_sender_exists",
+            "trusted_sender_from_config",
             "internal"
         ])
     );
@@ -72,6 +74,7 @@ fn contract_is_user_facing() {
         [
             r#"delete /api/v1/devices/{id} "revoke_device""#,
             r#"delete /api/v1/tags/{key} "delete_tag""#,
+            r#"delete /api/v1/trusted-senders/{pattern} "remove_trusted_sender""#,
             r#"get /api/v1/devices "list_devices""#,
             r#"get /api/v1/events "stream_events""#,
             r#"get /api/v1/health "get_health""#,
@@ -79,9 +82,11 @@ fn contract_is_user_facing() {
             r#"get /api/v1/jobs/{id} "get_job""#,
             r#"get /api/v1/settings/language "get_language""#,
             r#"get /api/v1/tags "list_tags""#,
+            r#"get /api/v1/trusted-senders "list_trusted_senders""#,
             r#"post /api/v1/devices/pairing-codes "create_pairing_code""#,
             r#"post /api/v1/pairing "pair_device""#,
             r#"post /api/v1/tags "create_tag""#,
+            r#"post /api/v1/trusted-senders "add_trusted_sender""#,
             r#"put /api/v1/settings/language "set_language""#,
             r#"put /api/v1/tags/{key} "update_tag""#,
         ]
@@ -125,7 +130,8 @@ fn event_schema_is_a_tagged_one_of() {
             "job",
             "resync",
             "settings_changed",
-            "tags_changed"
+            "tags_changed",
+            "trusted_senders_changed"
         ]
     );
     let events = &doc["paths"]["/api/v1/events"]["get"]["responses"]["200"]["content"];

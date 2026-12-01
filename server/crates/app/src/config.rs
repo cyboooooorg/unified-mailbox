@@ -10,7 +10,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use domain::{SpamConfidence, SpamPolicy, TagError, TagKey};
+use domain::{SpamConfidence, SpamPolicy, TagError, TagKey, TrustedPattern, TrustedPatternError};
 use sqlite::StoreConfig;
 use tracing_subscriber::EnvFilter;
 
@@ -23,13 +23,14 @@ const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8000";
 
 /// Every variable [`Config::from_vars`] reads. A process variable of one
 /// of these names whose value is not valid UTF-8 is an error, not skipped.
-pub const KNOWN_VARIABLES: [&str; 9] = [
+pub const KNOWN_VARIABLES: [&str; 10] = [
     "DATA_DIR",
     "KEY_FILE",
     "DRY_RUN",
     "SPAM_THRESHOLD",
     "PROTECT_KNOWN_SENDERS",
     "ARCHIVE_CATEGORIES",
+    "TRUSTED_SENDERS",
     "RUST_LOG",
     "LISTEN_ADDR",
     "CLIENT_DIR",
@@ -42,6 +43,8 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub store: StoreConfig,
     pub spam: SpamPolicy,
+    /// Addresses and domains trusted from the start; the API cannot remove them.
+    pub trusted_senders: BTreeSet<TrustedPattern>,
     pub dry_run: bool,
     /// A `tracing-subscriber` `EnvFilter` directive, already validated.
     pub log_filter: String,
@@ -100,6 +103,7 @@ impl Config {
         let threshold = parser.threshold("SPAM_THRESHOLD");
         let protect_known_senders = parser.bool("PROTECT_KNOWN_SENDERS", true);
         let archive = parser.tag_keys("ARCHIVE_CATEGORIES");
+        let trusted_senders = parser.trusted_senders("TRUSTED_SENDERS");
         let log_filter = parser.log_filter("RUST_LOG");
         let listen_addr = parser.socket_addr("LISTEN_ADDR", DEFAULT_LISTEN_ADDR);
         let client_dir = parser.client_dir("CLIENT_DIR");
@@ -118,6 +122,7 @@ impl Config {
                 archive,
                 protect_known_senders,
             },
+            trusted_senders,
             dry_run,
             log_filter,
             listen_addr,
@@ -228,6 +233,37 @@ impl Parser<'_> {
         keys
     }
 
+    /// A comma-separated list of trusted senders (addresses or domains):
+    /// empty items dropped, duplicates collapsed.
+    fn trusted_senders(&mut self, name: &'static str) -> BTreeSet<TrustedPattern> {
+        let Some(value) = self.get(name) else {
+            return BTreeSet::new();
+        };
+        let mut patterns = BTreeSet::new();
+        let mut invalid = Vec::new();
+        for item in value.split(',').filter(|item| !item.trim().is_empty()) {
+            match TrustedPattern::parse(item) {
+                Ok(pattern) => {
+                    patterns.insert(pattern);
+                }
+                Err(TrustedPatternError::PublicDomain) => invalid.push((
+                    item.to_owned(),
+                    "an address or a domain: it is a public webmail domain; \
+                     trust an address on it instead"
+                        .to_owned(),
+                )),
+                Err(_) => invalid.push((
+                    item.to_owned(),
+                    "an address or a domain such as example.com".to_owned(),
+                )),
+            }
+        }
+        for (item, expected) in invalid {
+            self.fail(name, &item, &expected);
+        }
+        patterns
+    }
+
     /// A socket address with a port, such as `127.0.0.1:8000` or `[::1]:8000`.
     fn socket_addr(&mut self, name: &'static str, default: &str) -> SocketAddr {
         let fallback: SocketAddr = default.parse().expect("default is a socket address");
@@ -319,6 +355,7 @@ mod tests {
         assert_eq!(config.spam.threshold.get(), 90);
         assert!(config.spam.protect_known_senders);
         assert!(config.spam.archive.is_empty());
+        assert!(config.trusted_senders.is_empty());
         assert_eq!(config.log_filter, "info");
         assert_eq!(config.listen_addr, "127.0.0.1:8000".parse().unwrap());
         assert_eq!(config.client_dir, None);
@@ -505,6 +542,52 @@ mod tests {
         assert_eq!(errs.len(), 2);
         assert!(errs[0].to_string().contains("a b"), "{}", errs[0]);
         assert!(errs[1].to_string().contains("c_d"), "{}", errs[1]);
+    }
+
+    #[test]
+    fn trusted_senders_default_empty() {
+        let config = Config::from_vars(&vars(&[])).unwrap();
+        assert!(config.trusted_senders.is_empty());
+    }
+
+    #[test]
+    fn trusted_senders_parsed() {
+        let config = Config::from_vars(&vars(&[(
+            "TRUSTED_SENDERS",
+            " Example.com, friend@gmail.com,,@example.com ",
+        )]))
+        .unwrap();
+        let patterns: BTreeSet<&str> = config.trusted_senders.iter().map(|p| p.as_str()).collect();
+        assert_eq!(
+            patterns,
+            BTreeSet::from(["example.com", "friend@gmail.com"])
+        );
+    }
+
+    #[test]
+    fn trusted_senders_bad_item() {
+        let errs = errors(&[("TRUSTED_SENDERS", "example.org,com")]);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].variable, "TRUSTED_SENDERS");
+        assert!(errs[0].message.contains("\"com\""), "{}", errs[0]);
+        assert!(
+            errs[0].message.contains("a domain such as example.com"),
+            "{}",
+            errs[0]
+        );
+    }
+
+    #[test]
+    fn trusted_senders_public_domain() {
+        let errs = errors(&[("TRUSTED_SENDERS", "gmail.com")]);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].variable, "TRUSTED_SENDERS");
+        assert!(errs[0].message.contains("\"gmail.com\""), "{}", errs[0]);
+        assert!(
+            errs[0].message.contains("public webmail domain"),
+            "{}",
+            errs[0]
+        );
     }
 
     #[test]

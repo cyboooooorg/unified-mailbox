@@ -815,6 +815,205 @@
           }
         }
       }
+    },
+    "/api/v1/trusted-senders": {
+      "get": {
+        "summary": "Lists the trusted senders: the configured ones, then the added ones.",
+        "operationId": "list_trusted_senders",
+        "responses": {
+          "200": {
+            "description": "The trusted senders",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TrustedSenderDto"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Trusts an address or a domain.",
+        "operationId": "add_trusted_sender",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrustedSenderCreateDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The new trusted sender",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrustedSenderDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Already trusted (`trusted_sender_exists`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Body is not JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed body or invalid pattern; the message is `pattern_empty`, `pattern_invalid_address`, `pattern_invalid_domain` or `public_domain`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/trusted-senders/{pattern}": {
+      "delete": {
+        "summary": "Stops trusting a pattern; the path is parsed like the body of the add\nroute (`%40Example.COM` removes `example.com`).",
+        "operationId": "remove_trusted_sender",
+        "parameters": [
+          {
+            "name": "pattern",
+            "in": "path",
+            "description": "Address or domain, as written when adding it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a stored trusted sender",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Set in the configuration (`trusted_sender_from_config`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid pattern; the message is `pattern_empty`, `pattern_invalid_address`, `pattern_invalid_domain` or `public_domain`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -881,6 +1080,8 @@
           "tag_name_taken",
           "tag_protected",
           "tag_in_use",
+          "trusted_sender_exists",
+          "trusted_sender_from_config",
           "internal"
         ]
       },
@@ -967,6 +1168,21 @@
                 "type": "string",
                 "enum": [
                   "tags_changed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The trusted senders changed: reload them.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "trusted_senders_changed"
                 ]
               }
             }
@@ -1289,6 +1505,65 @@
             ]
           }
         }
+      },
+      "TrustedSenderCreateDto": {
+        "type": "object",
+        "description": "A sender to trust.",
+        "required": [
+          "pattern"
+        ],
+        "properties": {
+          "pattern": {
+            "type": "string",
+            "description": "An address (`name@example.com`) or a domain (`example.com`, with or\nwithout a leading `@`); trimmed and lowercased. A webmail domain\nsuch as `gmail.com` is refused."
+          }
+        }
+      },
+      "TrustedSenderDto": {
+        "type": "object",
+        "description": "An address or a domain whose mail is trusted.",
+        "required": [
+          "pattern",
+          "kind",
+          "source",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it was added; null for a pattern of the configuration."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TrustedSenderKindDto"
+          },
+          "pattern": {
+            "type": "string",
+            "description": "Lowercase: an address, or a domain without `@`."
+          },
+          "source": {
+            "$ref": "#/components/schemas/TrustedSenderSourceDto"
+          }
+        }
+      },
+      "TrustedSenderKindDto": {
+        "type": "string",
+        "description": "What a trusted pattern designates.",
+        "enum": [
+          "address",
+          "domain"
+        ]
+      },
+      "TrustedSenderSourceDto": {
+        "type": "string",
+        "description": "Where a trusted pattern comes from.",
+        "enum": [
+          "config",
+          "user"
+        ]
       }
     },
     "securitySchemes": {

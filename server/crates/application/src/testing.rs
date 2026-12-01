@@ -8,15 +8,16 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
-    Device, DeviceId, Event, Job, JobId, JobProgress, JobStatus, Language, Tag, TagKey,
-    default_tags,
+    AccountId, Device, DeviceId, EmailAddress, Event, Job, JobId, JobProgress, JobStatus, Language,
+    ProviderMailId, Tag, TagKey, TrustedPattern, default_tags,
 };
 use futures_core::stream::BoxStream;
 use futures_util::StreamExt;
 use ports::{
     BusMessage, Classifier, ClassifierError, ClassifierOutcome, ClassifyRequest, Clock,
-    DeviceRepository, EventBus, JobRepository, NewDevice, NewJob, NewPairingCode, RepositoryError,
-    SecretGenerator, SettingsRepository, TagDeleted, TagRepository, TagWriteError,
+    DeviceRepository, EventBus, JobRepository, KnownSenders, NewDevice, NewJob, NewPairingCode,
+    RepositoryError, SecretGenerator, SettingsRepository, StoredPattern, TagDeleted, TagRepository,
+    TagWriteError, TrustedSenderRepository, TrustedSenderWriteError,
 };
 
 /// A clock that stays at the instant it is given until moved.
@@ -454,6 +455,105 @@ impl SettingsRepository for InMemorySettings {
         state.language = Some(language);
         state.sets += 1;
         Ok(())
+    }
+}
+
+/// A [`TrustedSenderRepository`] in memory: stored rows in insertion
+/// order. Like the SQLite adapter, `list` skips a row that does not parse.
+#[derive(Debug, Default)]
+pub struct InMemoryTrustedSenders(Mutex<Vec<(String, DateTime<Utc>)>>);
+
+impl InMemoryTrustedSenders {
+    pub fn new() -> InMemoryTrustedSenders {
+        InMemoryTrustedSenders::default()
+    }
+
+    /// Stores `raw` as is, without parsing it: a row an older version
+    /// of the parser accepted. Test only.
+    pub fn insert_raw(&self, raw: &str, at: DateTime<Utc>) {
+        self.0.lock().unwrap().push((raw.to_owned(), at));
+    }
+}
+
+#[async_trait]
+impl TrustedSenderRepository for InMemoryTrustedSenders {
+    async fn list(&self) -> Result<Vec<StoredPattern>, RepositoryError> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(raw, at)| {
+                Some(StoredPattern {
+                    pattern: TrustedPattern::parse(raw).ok()?,
+                    created_at: *at,
+                })
+            })
+            .collect())
+    }
+
+    async fn insert(
+        &self,
+        pattern: &TrustedPattern,
+        at: DateTime<Utc>,
+    ) -> Result<(), TrustedSenderWriteError> {
+        let mut stored = self.0.lock().unwrap();
+        if stored.iter().any(|(raw, _)| raw == pattern.as_str()) {
+            return Err(TrustedSenderWriteError::Exists);
+        }
+        stored.push((pattern.as_str().to_owned(), at));
+        Ok(())
+    }
+
+    async fn delete(&self, pattern: &str) -> Result<bool, RepositoryError> {
+        let mut stored = self.0.lock().unwrap();
+        let before = stored.len();
+        stored.retain(|(raw, _)| raw != pattern);
+        Ok(stored.len() != before)
+    }
+}
+
+/// The `exclude` argument of one `is_known` call.
+pub type KnownExclude = Option<(AccountId, ProviderMailId)>;
+
+/// A [`KnownSenders`] over a fixed list of addresses. It records the
+/// `exclude` of each call.
+#[derive(Debug, Default)]
+pub struct InMemoryKnownSenders {
+    known: Vec<EmailAddress>,
+    excludes: Mutex<Vec<KnownExclude>>,
+}
+
+impl InMemoryKnownSenders {
+    /// Panics on an invalid address: test data only.
+    pub fn with(addresses: &[&str]) -> InMemoryKnownSenders {
+        InMemoryKnownSenders {
+            known: addresses
+                .iter()
+                .map(|a| EmailAddress::parse(a).unwrap())
+                .collect(),
+            excludes: Mutex::default(),
+        }
+    }
+
+    /// The `exclude` received by each call, in order.
+    pub fn excludes(&self) -> Vec<KnownExclude> {
+        self.excludes.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl KnownSenders for InMemoryKnownSenders {
+    async fn is_known(
+        &self,
+        sender: &EmailAddress,
+        exclude: Option<(AccountId, &ProviderMailId)>,
+    ) -> Result<bool, RepositoryError> {
+        self.excludes
+            .lock()
+            .unwrap()
+            .push(exclude.map(|(account, id)| (account, id.clone())));
+        Ok(self.known.contains(sender))
     }
 }
 

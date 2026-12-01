@@ -21,6 +21,8 @@ pub enum ErrorCode {
     TagNameTaken,
     TagProtected,
     TagInUse,
+    TrustedSenderExists,
+    TrustedSenderFromConfig,
     Internal,
 }
 
@@ -34,9 +36,11 @@ impl ErrorCode {
             ErrorCode::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ErrorCode::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ErrorCode::InvalidRequest => StatusCode::UNPROCESSABLE_ENTITY,
-            ErrorCode::TagNameTaken | ErrorCode::TagProtected | ErrorCode::TagInUse => {
-                StatusCode::CONFLICT
-            }
+            ErrorCode::TagNameTaken
+            | ErrorCode::TagProtected
+            | ErrorCode::TagInUse
+            | ErrorCode::TrustedSenderExists
+            | ErrorCode::TrustedSenderFromConfig => StatusCode::CONFLICT,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -107,6 +111,22 @@ impl From<application::TagUseCaseError> for ApiError {
             E::InUse => ApiError::new(ErrorCode::TagInUse, "tag is in use"),
             E::Invalid(e) => ApiError::new(ErrorCode::InvalidRequest, e.to_string()),
             E::InvalidMoveTo => ApiError::new(ErrorCode::InvalidRequest, "invalid move_to"),
+            E::Repository(e) => e.into(),
+        }
+    }
+}
+
+impl From<application::SenderUseCaseError> for ApiError {
+    fn from(err: application::SenderUseCaseError) -> ApiError {
+        use application::SenderUseCaseError as E;
+        match err {
+            E::Invalid(e) => ApiError::new(ErrorCode::InvalidRequest, e.to_string()),
+            E::Exists => ApiError::new(ErrorCode::TrustedSenderExists, "trusted sender exists"),
+            E::FromConfig => ApiError::new(
+                ErrorCode::TrustedSenderFromConfig,
+                "trusted sender is set in the configuration",
+            ),
+            E::NotFound => ApiError::new(ErrorCode::NotFound, "trusted sender not found"),
             E::Repository(e) => e.into(),
         }
     }

@@ -206,6 +206,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/trusted-senders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists the trusted senders: the configured ones, then the added ones. */
+        get: operations["list_trusted_senders"];
+        put?: never;
+        /** Trusts an address or a domain. */
+        post: operations["add_trusted_sender"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/trusted-senders/{pattern}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Stops trusting a pattern; the path is parsed like the body of the add
+         *     route (`%40Example.COM` removes `example.com`).
+         */
+        delete: operations["remove_trusted_sender"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -234,7 +272,7 @@ export interface components {
          * @description Machine-readable error code, stable across versions.
          * @enum {string}
          */
-        ErrorCode: "invalid_pairing_code" | "unauthorized" | "not_found" | "method_not_allowed" | "payload_too_large" | "unsupported_media_type" | "invalid_request" | "tag_name_taken" | "tag_protected" | "tag_in_use" | "internal";
+        ErrorCode: "invalid_pairing_code" | "unauthorized" | "not_found" | "method_not_allowed" | "payload_too_large" | "unsupported_media_type" | "invalid_request" | "tag_name_taken" | "tag_protected" | "tag_in_use" | "trusted_sender_exists" | "trusted_sender_from_config" | "internal";
         ErrorDetail: {
             code: components["schemas"]["ErrorCode"];
             /** @description Human-readable, English; not meant to be parsed. */
@@ -256,6 +294,9 @@ export interface components {
         } | {
             /** @enum {string} */
             type: "tags_changed";
+        } | {
+            /** @enum {string} */
+            type: "trusted_senders_changed";
         } | {
             /** @enum {string} */
             type: "resync";
@@ -389,6 +430,37 @@ export interface components {
             description: string | null;
             name: string | null;
         };
+        /** @description A sender to trust. */
+        TrustedSenderCreateDto: {
+            /**
+             * @description An address (`name@example.com`) or a domain (`example.com`, with or
+             *     without a leading `@`); trimmed and lowercased. A webmail domain
+             *     such as `gmail.com` is refused.
+             */
+            pattern: string;
+        };
+        /** @description An address or a domain whose mail is trusted. */
+        TrustedSenderDto: {
+            /**
+             * Format: date-time
+             * @description When it was added; null for a pattern of the configuration.
+             */
+            created_at: string | null;
+            kind: components["schemas"]["TrustedSenderKindDto"];
+            /** @description Lowercase: an address, or a domain without `@`. */
+            pattern: string;
+            source: components["schemas"]["TrustedSenderSourceDto"];
+        };
+        /**
+         * @description What a trusted pattern designates.
+         * @enum {string}
+         */
+        TrustedSenderKindDto: "address" | "domain";
+        /**
+         * @description Where a trusted pattern comes from.
+         * @enum {string}
+         */
+        TrustedSenderSourceDto: "config" | "user";
     };
     responses: never;
     parameters: never;
@@ -1102,6 +1174,188 @@ export interface operations {
                 };
             };
             /** @description Invalid `move_to` or query string */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_trusted_senders: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The trusted senders */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrustedSenderDto"][];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    add_trusted_sender: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrustedSenderCreateDto"];
+            };
+        };
+        responses: {
+            /** @description The new trusted sender */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrustedSenderDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Already trusted (`trusted_sender_exists`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body is not JSON */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Malformed body or invalid pattern; the message is `pattern_empty`, `pattern_invalid_address`, `pattern_invalid_domain` or `public_domain` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    remove_trusted_sender: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Address or domain, as written when adding it */
+                pattern: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Not a stored trusted sender */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Set in the configuration (`trusted_sender_from_config`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Invalid pattern; the message is `pattern_empty`, `pattern_invalid_address`, `pattern_invalid_domain` or `public_domain` */
             422: {
                 headers: {
                     [name: string]: unknown;

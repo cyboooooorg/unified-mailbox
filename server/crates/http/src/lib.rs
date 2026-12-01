@@ -9,6 +9,7 @@ mod events;
 mod extract;
 mod health;
 mod jobs;
+mod senders;
 mod settings;
 mod state;
 mod tags;
@@ -50,7 +51,11 @@ pub use state::AppState;
         settings::LanguageUpdateDto,
         tags::TagDto,
         tags::TagCreateDto,
-        tags::TagUpdateDto
+        tags::TagUpdateDto,
+        senders::TrustedSenderDto,
+        senders::TrustedSenderKindDto,
+        senders::TrustedSenderSourceDto,
+        senders::TrustedSenderCreateDto
     ))
 )]
 struct ApiDoc;
@@ -86,6 +91,7 @@ fn api() -> OpenApiRouter<AppState> {
             .merge(jobs::routes())
             .merge(settings::routes())
             .merge(tags::routes())
+            .merge(senders::routes())
             .merge(events::routes()),
     )
 }

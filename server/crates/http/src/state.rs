@@ -2,9 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use application::{
-    AuthenticateDevice, CreatePairingCode, CreateTag, DeleteTag, Deps, DeviceIsActive, GetJob,
-    GetLanguage, ListActiveJobs, ListDevices, ListTags, PairDevice, RevokeDevice, SetLanguage,
-    SubscribeEvents, UpdateTag,
+    AddTrustedSender, AuthenticateDevice, CreatePairingCode, CreateTag, DeleteTag, Deps,
+    DeviceIsActive, GetJob, GetLanguage, ListActiveJobs, ListDevices, ListTags, ListTrustedSenders,
+    PairDevice, RemoveTrustedSender, RevokeDevice, SetLanguage, SubscribeEvents, UpdateTag,
 };
 
 /// The use cases the routes call, built once in `app`.
@@ -25,6 +25,9 @@ pub struct AppState {
     pub create_tag: Arc<CreateTag>,
     pub update_tag: Arc<UpdateTag>,
     pub delete_tag: Arc<DeleteTag>,
+    pub list_trusted_senders: Arc<ListTrustedSenders>,
+    pub add_trusted_sender: Arc<AddTrustedSender>,
+    pub remove_trusted_sender: Arc<RemoveTrustedSender>,
     /// Turns `true` when the server starts shutting down.
     pub shutdown: tokio::sync::watch::Receiver<bool>,
     /// How often an idle event stream sends a ping.
@@ -48,7 +51,10 @@ impl AppState {
             list_tags: Arc::new(ListTags::new(deps.clone())),
             create_tag: Arc::new(CreateTag::new(deps.clone())),
             update_tag: Arc::new(UpdateTag::new(deps.clone())),
-            delete_tag: Arc::new(DeleteTag::new(deps)),
+            delete_tag: Arc::new(DeleteTag::new(deps.clone())),
+            list_trusted_senders: Arc::new(ListTrustedSenders::new(deps.clone())),
+            add_trusted_sender: Arc::new(AddTrustedSender::new(deps.clone())),
+            remove_trusted_sender: Arc::new(RemoveTrustedSender::new(deps)),
             shutdown,
             ping_interval: Duration::from_secs(15),
         }

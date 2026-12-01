@@ -8,6 +8,8 @@
 //! - [`devices`]: [`DeviceRepository`], paired devices and pairing codes.
 //! - [`jobs`]: [`JobRepository`], long operations and their progress.
 //! - [`events`]: [`EventBus`], events pushed to the clients.
+//! - [`senders`]: [`TrustedSenderRepository`] and [`KnownSenders`], the
+//!   trusted patterns and the senders the mailbox vouches for.
 //! - [`settings`]: [`SettingsRepository`], the user's settings.
 //! - [`tags`]: [`TagRepository`], the tags mail is sorted into.
 
@@ -17,6 +19,7 @@ pub mod devices;
 pub mod events;
 pub mod jobs;
 pub mod secrets;
+pub mod senders;
 pub mod settings;
 pub mod tags;
 
@@ -26,5 +29,6 @@ pub use devices::*;
 pub use events::*;
 pub use jobs::*;
 pub use secrets::*;
+pub use senders::*;
 pub use settings::*;
 pub use tags::*;

@@ -38,6 +38,8 @@ pub enum EventDto {
     SettingsChanged,
     /// The tags changed: reload them.
     TagsChanged,
+    /// The trusted senders changed: reload them.
+    TrustedSendersChanged,
     /// The subscriber missed events: reload what is shown. The stream ends
     /// right after it; reconnect.
     Resync,
@@ -88,6 +90,9 @@ fn forward(message: BusMessage, caller: DeviceId) -> Next {
         }),
         BusMessage::Event(Event::SettingsChanged) => Next::Send(EventDto::SettingsChanged),
         BusMessage::Event(Event::TagsChanged) => Next::Send(EventDto::TagsChanged),
+        BusMessage::Event(Event::TrustedSendersChanged) => {
+            Next::Send(EventDto::TrustedSendersChanged)
+        }
         BusMessage::Lagged => Next::Last(EventDto::Resync),
     }
 }

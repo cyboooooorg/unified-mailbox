@@ -19,8 +19,8 @@ mod tests {
     use super::*;
     use crate::Deps;
     use crate::testing::{
-        FixedClock, InMemoryDevices, InMemoryJobs, InMemorySettings, InMemoryTags, RecordingBus,
-        SeqSecrets,
+        FixedClock, InMemoryDevices, InMemoryJobs, InMemoryKnownSenders, InMemorySettings,
+        InMemoryTags, InMemoryTrustedSenders, RecordingBus, SeqSecrets,
     };
 
     struct Fixture {
@@ -44,6 +44,9 @@ mod tests {
             tags: Arc::new(InMemoryTags::new()),
             archive_tags: Default::default(),
             job_ends: Arc::new(crate::UnsavedJobEnds::new()),
+            trusted_senders: Arc::new(InMemoryTrustedSenders::new()),
+            known_senders: Arc::new(InMemoryKnownSenders::with(&[])),
+            trusted_config: Default::default(),
         };
         Fixture {
             deps,

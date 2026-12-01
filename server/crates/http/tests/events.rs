@@ -3,8 +3,11 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use application::testing::{InMemoryDevices, InMemorySettings, InMemoryTags, SeqSecrets};
-use application::{Deps, DeviceIsActive, UnsavedJobEnds};
+use application::testing::{
+    InMemoryDevices, InMemoryKnownSenders, InMemorySettings, InMemoryTags, InMemoryTrustedSenders,
+    SeqSecrets,
+};
+use application::{AddTrustedSender, Deps, DeviceIsActive, UnsavedJobEnds};
 
 use axum::body::Body;
 use chrono::{TimeZone, Utc};
@@ -113,6 +116,19 @@ async fn tags_changed_arrives_as_its_type() {
 }
 
 #[tokio::test]
+async fn trusted_senders_changed_arrives_as_its_type() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let mut body = open(&h.router, &token).await;
+    AddTrustedSender::new(deps_over(&h, Arc::new(InMemoryDevices::new())))
+        .execute("example.com")
+        .await
+        .unwrap();
+    let chunk = next_chunk(&mut body, WITHIN).await.unwrap();
+    assert_eq!(data(&chunk), json!({"type": "trusted_senders_changed"}));
+}
+
+#[tokio::test]
 async fn failed_job_carries_its_error_and_end() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;
@@ -147,7 +163,17 @@ async fn lag_sends_resync_then_ends_the_stream() {
 /// A router whose check of the caller after subscribing reads `devices`,
 /// while authentication still reads the harness's store.
 fn router_checking_in(h: &Harness, devices: Arc<InMemoryDevices>) -> axum::Router {
-    let elsewhere = Deps {
+    let elsewhere = deps_over(h, devices);
+    http_api::router(AppState {
+        device_is_active: Arc::new(DeviceIsActive::new(elsewhere)),
+        ..h.state.clone()
+    })
+}
+
+/// `Deps` over in-memory doubles that share the harness's clock, jobs and
+/// bus.
+fn deps_over(h: &Harness, devices: Arc<InMemoryDevices>) -> Deps {
+    Deps {
         repo: devices,
         clock: h.clock.clone(),
         secrets: Arc::new(SeqSecrets::new()),
@@ -157,11 +183,10 @@ fn router_checking_in(h: &Harness, devices: Arc<InMemoryDevices>) -> axum::Route
         tags: Arc::new(InMemoryTags::new()),
         archive_tags: Default::default(),
         job_ends: Arc::new(UnsavedJobEnds::new()),
-    };
-    http_api::router(AppState {
-        device_is_active: Arc::new(DeviceIsActive::new(elsewhere)),
-        ..h.state.clone()
-    })
+        trusted_senders: Arc::new(InMemoryTrustedSenders::new()),
+        known_senders: Arc::new(InMemoryKnownSenders::with(&[])),
+        trusted_config: Default::default(),
+    }
 }
 
 #[tokio::test]

@@ -14,6 +14,8 @@
 //! - [`moves`]: the moves the code may apply. [`Move`] has no `Delete`
 //!   by design: nothing deletes a mail permanently.
 //! - [`decision`]: [`decide`], the rule from a classification to a move.
+//! - [`sender`]: trusted-sender patterns, the public domains and the
+//!   known-sender threshold.
 //! - [`settings`]: [`Language`], the user's language.
 //!
 //! Types are validated when built, so an invalid value cannot travel
@@ -29,6 +31,7 @@ pub mod event;
 pub mod job;
 pub mod mail;
 pub mod moves;
+pub mod sender;
 pub mod settings;
 pub mod tag;
 
@@ -40,5 +43,6 @@ pub use event::*;
 pub use job::*;
 pub use mail::*;
 pub use moves::*;
+pub use sender::*;
 pub use settings::*;
 pub use tag::*;
