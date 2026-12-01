@@ -301,9 +301,11 @@ Every parameter is optional and they combine with AND:
 - `q`, a text searched in the actor and resource labels, the resource id
   and the values of the changes and details, never in their field names.
   ASCII letters match without case; `%`, `_` and `\` match themselves.
+  Trimmed, at most 200 characters, else a `422`.
 - `before` and `limit`, the cursor and the page size.
 
-An unknown code, a bad date or a `limit` outside 1 to 500 is a `422`
+An unknown code, a bad date, a `limit` outside 1 to 500 or a `q` over
+200 characters is a `422`
 `invalid_request`. Each item has `id`, `at`, `actor` and `resource`
 (`{kind, id, label}`), `account_id`, `action`, `changes`
 (`{field: [before, after]}`) and `details` (`{field: value}`); the last

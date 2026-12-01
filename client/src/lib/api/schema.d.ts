@@ -571,8 +571,8 @@ export interface operations {
                 until?: string;
                 /**
                  * @description Text searched, without case for ASCII letters, in the labels, the
-                 *     resource id and the values of the changes and details. `%` and `_`
-                 *     match themselves.
+                 *     resource id and the values of the changes and details. `%`, `_` and
+                 *     `\` match themselves. Trimmed; at most 200 characters, else 422.
                  */
                 q?: string;
                 /** @description The `next_before` of the previous page. */
@@ -604,7 +604,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
-            /** @description Unknown code, bad date or `limit` outside 1..500 */
+            /** @description Unknown code, bad date, `limit` outside 1..500 or `q` over 200 characters */
             422: {
                 headers: {
                     [name: string]: unknown;

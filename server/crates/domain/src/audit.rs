@@ -12,6 +12,9 @@ use crate::{AccountId, DeviceId, DeviceName};
 pub const AUDIT_PAGE_DEFAULT: u16 = 50;
 /// Largest page size of the audit list.
 pub const AUDIT_PAGE_MAX: u16 = 500;
+/// Longest free-text search (`q`) of the audit list, in characters, once
+/// trimmed. SQLite refuses a `LIKE` pattern over 50,000 bytes.
+pub const AUDIT_QUERY_MAX_CHARS: usize = 200;
 
 macro_rules! coded_enum {
     ($(#[$meta:meta])* $name:ident { $($variant:ident => $code:literal),+ $(,)? }) => {
@@ -188,7 +191,9 @@ impl Changes {
         )
     }
 
-    /// Rebuilds the changes of a stored entry, as they were written.
+    /// Rebuilds the changes of a stored entry. The order is the one given:
+    /// a stored entry comes back with its fields sorted by name, since
+    /// JSON object keys are stored sorted.
     pub fn from_fields(fields: Vec<(String, AuditValue, AuditValue)>) -> Changes {
         Changes(fields)
     }

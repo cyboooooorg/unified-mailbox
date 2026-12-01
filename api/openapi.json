@@ -89,7 +89,7 @@
           {
             "name": "q",
             "in": "query",
-            "description": "Text searched, without case for ASCII letters, in the labels, the\nresource id and the values of the changes and details. `%` and `_`\nmatch themselves.",
+            "description": "Text searched, without case for ASCII letters, in the labels, the\nresource id and the values of the changes and details. `%`, `_` and\n`\\` match themselves. Trimmed; at most 200 characters, else 422.",
             "required": false,
             "schema": {
               "type": "string"
@@ -140,7 +140,7 @@
             }
           },
           "422": {
-            "description": "Unknown code, bad date or `limit` outside 1..500",
+            "description": "Unknown code, bad date, `limit` outside 1..500 or `q` over 200 characters",
             "content": {
               "application/json": {
                 "schema": {

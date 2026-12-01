@@ -6,8 +6,8 @@ use axum::Json;
 use axum::extract::State;
 use chrono::{DateTime, Utc};
 use domain::{
-    AUDIT_PAGE_DEFAULT, AUDIT_PAGE_MAX, AccountId, ActorKind, AuditAction, AuditRecord, AuditValue,
-    Resource,
+    AUDIT_PAGE_DEFAULT, AUDIT_PAGE_MAX, AUDIT_QUERY_MAX_CHARS, AccountId, ActorKind, AuditAction,
+    AuditRecord, AuditValue, Resource,
 };
 use ports::{AuditPage, AuditQuery};
 use serde::{Deserialize, Serialize};
@@ -263,8 +263,8 @@ pub struct AuditQueryDto {
     /// Entries at or before this time (RFC 3339).
     pub until: Option<DateTime<Utc>>,
     /// Text searched, without case for ASCII letters, in the labels, the
-    /// resource id and the values of the changes and details. `%` and `_`
-    /// match themselves.
+    /// resource id and the values of the changes and details. `%`, `_` and
+    /// `\` match themselves. Trimmed; at most 200 characters, else 422.
     pub q: Option<String>,
     /// The `next_before` of the previous page.
     pub before: Option<i64>,
@@ -282,6 +282,15 @@ impl AuditQueryDto {
                 "limit must be between 1 and 500",
             ));
         }
+        let q = self.q.map(|q| q.trim().to_owned());
+        if q.as_deref()
+            .is_some_and(|q| q.chars().count() > AUDIT_QUERY_MAX_CHARS)
+        {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "q must be at most 200 characters",
+            ));
+        }
         Ok(AuditQuery {
             actor: self.actor.map(Into::into),
             actor_id: self.actor_id,
@@ -291,7 +300,7 @@ impl AuditQueryDto {
             account_id: self.account_id.map(AccountId::new),
             since: self.since,
             until: self.until,
-            q: self.q,
+            q,
             before: self.before,
             limit,
         })
@@ -304,7 +313,7 @@ impl AuditQueryDto {
     responses(
         (status = 200, description = "A page of the log", body = AuditPageDto),
         (status = 401, description = "Missing or invalid token", body = ErrorBody),
-        (status = 422, description = "Unknown code, bad date or `limit` outside 1..500", body = ErrorBody),
+        (status = 422, description = "Unknown code, bad date, `limit` outside 1..500 or `q` over 200 characters", body = ErrorBody),
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn list_audit(

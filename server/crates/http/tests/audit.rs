@@ -3,7 +3,8 @@ mod common;
 use chrono::{TimeZone, Utc};
 use common::{harness_with_audit, json, pair, send, send_auth};
 use domain::{
-    Actor, ActorKind, AuditAction, AuditEntry, AuditRecord, Changes, DeviceId, DeviceName, Resource,
+    AUDIT_QUERY_MAX_CHARS, Actor, ActorKind, AuditAction, AuditEntry, AuditRecord, Changes,
+    DeviceId, DeviceName, Resource,
 };
 use ports::AuditPage;
 
@@ -39,6 +40,29 @@ async fn invalid_parameters_answer_422() {
         );
     }
     assert_eq!(audit.last_query(), None);
+}
+
+#[tokio::test]
+async fn q_is_capped_at_200_characters_after_trimming() {
+    let (h, audit) = harness_with_audit();
+    let (_, token) = pair(&h, "Phone").await;
+
+    let longest = "é".repeat(AUDIT_QUERY_MAX_CHARS);
+    let padded = format!("%20%20{longest}%20");
+    let uri = format!("{URI}?q={padded}");
+    assert_eq!(
+        send_auth(&h.router, "GET", &uri, &token).await.status(),
+        200
+    );
+    assert_eq!(
+        audit.last_query().unwrap().q.as_deref(),
+        Some(longest.as_str())
+    );
+
+    let too_long = "é".repeat(AUDIT_QUERY_MAX_CHARS + 1);
+    let res = send_auth(&h.router, "GET", &format!("{URI}?q={too_long}"), &token).await;
+    assert_eq!(res.status(), 422);
+    assert_eq!(json(res).await["error"]["code"], "invalid_request");
 }
 
 #[tokio::test]
