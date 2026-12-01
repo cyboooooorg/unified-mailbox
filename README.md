@@ -106,6 +106,7 @@ from (`server/.env` with the command above) to start.
 | `TRUSTED_SENDERS` | empty | Comma-separated addresses (`name@example.com`) or domains (`example.com`, subdomains included) whose mail is trusted, provided it passed DMARC. A public webmail domain such as `gmail.com` is refused (trust an address on it instead). Read-only through the API, where they show up as `config`. See [Trusted senders](#trusted-senders). |
 | `LISTEN_ADDR` | `127.0.0.1:8000` | Socket address (`host:port`, IPv6 as `[::1]:8000`) the API listens on. Behind Tailscale, keep the loopback address and expose it with `tailscale serve`, or use the tailnet address. In Docker, use `0.0.0.0:8000` and publish the port on the tailnet interface only. |
 | `CLIENT_DIR` | empty | Directory of the built web client, served on every path outside `/api`. It must hold an `index.html`, or the server refuses to start. Unset: the API only. See [Web client](#web-client). |
+| `AUDIT_RETENTION_DAYS` | `30` | Days the audit log keeps an entry (1 to 3650). See [Audit log](#audit-log). |
 | `RUST_LOG` | `info` | Log filter, in [`tracing-subscriber` `EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) syntax, such as `info,sqlite=debug`. Logs go to stderr. |
 
 Each later feature adds its variables to this table and to
@@ -281,6 +282,12 @@ time. It is the first paginated list of the API, and its convention is
 the one to follow: `limit` (1 to 500, 50 by default) sets the page size,
 `next_before` in the answer is the `before` of the next page, and it is
 `null` on the last page. A cursor stays valid while new entries arrive.
+
+The server deletes the entries older than `AUDIT_RETENTION_DAYS` (30 by
+default) at startup, then every 24 hours. Each purge records an entry
+(actor `system`/`audit_retention`, resource `audit`, action `purged`,
+details `retention_days` and `deleted`), even when it deleted nothing. A
+failed purge is logged and retried at the next run.
 
 Every parameter is optional and they combine with AND:
 

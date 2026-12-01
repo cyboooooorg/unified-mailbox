@@ -951,6 +951,7 @@ pub struct InMemoryAudit {
     page: Mutex<AuditPage>,
     last_query: Mutex<Option<AuditQuery>>,
     entries: Mutex<Vec<AuditEntry>>,
+    cutoffs: Mutex<Vec<DateTime<Utc>>>,
 }
 
 impl InMemoryAudit {
@@ -968,6 +969,11 @@ impl InMemoryAudit {
         self.last_query.lock().unwrap().clone()
     }
 
+    /// The cutoffs `purge_before` received.
+    pub fn cutoffs(&self) -> Vec<DateTime<Utc>> {
+        self.cutoffs.lock().unwrap().clone()
+    }
+
     /// The entries `purge_before` received.
     pub fn entries(&self) -> Vec<AuditEntry> {
         self.entries.lock().unwrap().clone()
@@ -983,9 +989,10 @@ impl AuditLog for InMemoryAudit {
 
     async fn purge_before(
         &self,
-        _cutoff: DateTime<Utc>,
+        cutoff: DateTime<Utc>,
         entry: AuditEntry,
     ) -> Result<u64, RepositoryError> {
+        self.cutoffs.lock().unwrap().push(cutoff);
         self.entries.lock().unwrap().push(entry);
         Ok(0)
     }

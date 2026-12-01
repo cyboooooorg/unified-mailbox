@@ -251,13 +251,28 @@ impl AuditLog for Store {
         Ok(AuditPage { items, next_before })
     }
 
-    /// Stub: Task 8 implements `purge_before`.
     async fn purge_before(
         &self,
-        _cutoff: DateTime<Utc>,
-        _entry: AuditEntry,
+        cutoff: DateTime<Utc>,
+        mut entry: AuditEntry,
     ) -> Result<u64, RepositoryError> {
-        Ok(0)
+        let mut tx = self.write().begin().await.map_err(fail)?;
+        let deleted = sqlx::query("DELETE FROM audit WHERE at < ?")
+            .bind(to_db(cutoff))
+            .execute(&mut *tx)
+            .await
+            .map_err(fail)?
+            .rows_affected();
+        entry.details = Some(
+            entry
+                .details
+                .take()
+                .unwrap_or_default()
+                .with("deleted", deleted),
+        );
+        insert_entry(&mut tx, &entry).await.map_err(fail)?;
+        tx.commit().await.map_err(fail)?;
+        Ok(deleted)
     }
 }
 
@@ -520,5 +535,67 @@ mod tests {
         let got = store.list(&query(5)).await.unwrap().items.remove(0).entry;
         assert_eq!(got, entry);
         store.close().await;
+    }
+
+    fn purge_entry(at: DateTime<Utc>) -> AuditEntry {
+        AuditEntry::new(
+            at,
+            &Actor::system(domain::SystemTask::AuditRetention),
+            Resource::Audit,
+            AuditAction::Purged,
+        )
+        .details(Details::new().with("retention_days", 30_i64))
+    }
+
+    #[tokio::test]
+    async fn purge_deletes_only_older_rows() {
+        let (store, _dir) = test_store().await;
+        put(&store, &tag_entry(t0() - Duration::seconds(2), "old")).await;
+        put(&store, &tag_entry(t0() - Duration::seconds(1), "older")).await;
+        put(&store, &tag_entry(t0() + Duration::seconds(1), "new")).await;
+        let deleted = store
+            .purge_before(t0(), purge_entry(t0() + Duration::seconds(5)))
+            .await
+            .unwrap();
+        assert_eq!(deleted, 2);
+        let page = store.list(&query(10)).await.unwrap();
+        let keys: Vec<_> = page
+            .items
+            .iter()
+            .map(|r| r.entry.resource_id.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(keys, ["", "new"]);
+    }
+
+    #[tokio::test]
+    async fn purge_keeps_the_boundary_row() {
+        let (store, _dir) = test_store().await;
+        put(&store, &tag_entry(t0(), "edge")).await;
+        let deleted = store
+            .purge_before(t0(), purge_entry(t0() + Duration::seconds(5)))
+            .await
+            .unwrap();
+        assert_eq!(deleted, 0);
+        let page = store.list(&query(10)).await.unwrap();
+        assert_eq!(page.items.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn purge_writes_its_entry_when_nothing_deleted() {
+        let (store, _dir) = test_store().await;
+        let deleted = store.purge_before(t0(), purge_entry(t0())).await.unwrap();
+        assert_eq!(deleted, 0);
+        let raw: (String, String, String, String) =
+            sqlx::query_as("SELECT actor, resource, action, details FROM audit")
+                .fetch_one(store.read())
+                .await
+                .unwrap();
+        assert_eq!(
+            (raw.0.as_str(), raw.1.as_str(), raw.2.as_str()),
+            ("system", "audit", "purged")
+        );
+        // JSON object keys come back sorted: compare the value.
+        let details: Value = serde_json::from_str(&raw.3).unwrap();
+        assert_eq!(details, json!({"retention_days": 30, "deleted": 0}));
     }
 }

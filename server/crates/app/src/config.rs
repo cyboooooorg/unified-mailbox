@@ -10,7 +10,10 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use domain::{SpamConfidence, SpamPolicy, TagError, TagKey, TrustedPattern, TrustedPatternError};
+use domain::{
+    AuditRetention, SpamConfidence, SpamPolicy, TagError, TagKey, TrustedPattern,
+    TrustedPatternError,
+};
 use sqlite::StoreConfig;
 use tracing_subscriber::EnvFilter;
 
@@ -23,7 +26,7 @@ const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8000";
 
 /// Every variable [`Config::from_vars`] reads. A process variable of one
 /// of these names whose value is not valid UTF-8 is an error, not skipped.
-pub const KNOWN_VARIABLES: [&str; 10] = [
+pub const KNOWN_VARIABLES: [&str; 11] = [
     "DATA_DIR",
     "KEY_FILE",
     "DRY_RUN",
@@ -34,6 +37,7 @@ pub const KNOWN_VARIABLES: [&str; 10] = [
     "RUST_LOG",
     "LISTEN_ADDR",
     "CLIENT_DIR",
+    "AUDIT_RETENTION_DAYS",
 ];
 
 /// Everything the server reads from its configuration.
@@ -52,6 +56,8 @@ pub struct Config {
     pub listen_addr: SocketAddr,
     /// The built web client, served outside `/api`; `None` serves the API only.
     pub client_dir: Option<PathBuf>,
+    /// How long the audit log keeps an entry.
+    pub audit_retention: AuditRetention,
 }
 
 /// One invalid variable.
@@ -107,6 +113,7 @@ impl Config {
         let log_filter = parser.log_filter("RUST_LOG");
         let listen_addr = parser.socket_addr("LISTEN_ADDR", DEFAULT_LISTEN_ADDR);
         let client_dir = parser.client_dir("CLIENT_DIR");
+        let audit_retention = parser.audit_retention("AUDIT_RETENTION_DAYS");
 
         if !parser.errors.is_empty() {
             return Err(ConfigErrors(parser.errors));
@@ -127,6 +134,7 @@ impl Config {
             log_filter,
             listen_addr,
             client_dir,
+            audit_retention,
         })
     }
 }
@@ -193,6 +201,24 @@ impl Parser<'_> {
                 let value = value.to_owned();
                 self.fail(name, &value, "an integer from 0 to 100");
                 default
+            }
+        }
+    }
+
+    fn audit_retention(&mut self, name: &'static str) -> AuditRetention {
+        let Some(value) = self.get(name) else {
+            return AuditRetention::DEFAULT;
+        };
+        match value
+            .parse::<u32>()
+            .ok()
+            .and_then(|n| AuditRetention::new(n).ok())
+        {
+            Some(retention) => retention,
+            None => {
+                let value = value.to_owned();
+                self.fail(name, &value, "an integer from 1 to 3650");
+                AuditRetention::DEFAULT
             }
         }
     }
@@ -359,6 +385,7 @@ mod tests {
         assert_eq!(config.log_filter, "info");
         assert_eq!(config.listen_addr, "127.0.0.1:8000".parse().unwrap());
         assert_eq!(config.client_dir, None);
+        assert_eq!(config.audit_retention.days(), 30);
     }
 
     #[test]
@@ -443,6 +470,7 @@ mod tests {
             ("ARCHIVE_CATEGORIES", " "),
             ("RUST_LOG", "  "),
             ("LISTEN_ADDR", " "),
+            ("AUDIT_RETENTION_DAYS", " "),
         ]))
         .unwrap();
         assert_defaults(&config);
@@ -504,6 +532,20 @@ mod tests {
             assert_eq!(errs.len(), 1, "{value}");
             assert_eq!(errs[0].variable, "SPAM_THRESHOLD");
             assert!(errs[0].to_string().contains(value), "{}", errs[0]);
+        }
+    }
+
+    #[test]
+    fn audit_retention_bounds() {
+        for (value, expected) in [("1", 1), ("3650", 3650), (" 90 ", 90)] {
+            let config = Config::from_vars(&vars(&[("AUDIT_RETENTION_DAYS", value)])).unwrap();
+            assert_eq!(config.audit_retention.days(), expected);
+        }
+        for value in ["0", "3651", "-1", "abc"] {
+            let errs = errors(&[("AUDIT_RETENTION_DAYS", value)]);
+            assert_eq!(errs.len(), 1, "{value}");
+            assert_eq!(errs[0].variable, "AUDIT_RETENTION_DAYS");
+            assert!(errs[0].to_string().contains("1 to 3650"), "{}", errs[0]);
         }
     }
 

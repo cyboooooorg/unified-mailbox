@@ -3,8 +3,8 @@
 The SQLite adapter of the server: it opens the database, runs the
 migrations and encrypts the account secrets. It implements the
 repositories of `ports`, added with the use cases that need them (so far
-devices, jobs, settings, tags, trusted senders and known senders;
-accounts, mails and audit follow). Only this crate and `app` know `sqlx`.
+devices, jobs, settings, tags, trusted senders, known senders and the
+audit log; accounts and mails follow). Only this crate and `app` know `sqlx`.
 
 ## Usage
 
@@ -116,6 +116,18 @@ environment variable.
   being judged, matched on account and provider id, from the rescued and
   legitimate-mail checks (not from the sent one: the judged mail is never
   a sent mail).
+
+## Audit log
+
+- `impl AuditLog for Store`: table `audit`. The writes of the other
+  repositories insert their entry (`insert_entry`) in their own
+  transaction, so a change and its entry are stored together or not at
+  all.
+- `list` filters, searches and pages newest first with an `id` cursor.
+- `purge_before(cutoff, entry)` deletes the rows with `at < cutoff` (a
+  row at the cutoff is kept) and inserts the purge's own entry, with
+  `deleted` added to its details, in one transaction. The entry is
+  written even when nothing was deleted.
 
 ## Search
 

@@ -13,7 +13,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use application::{CreatePairingCode, Deps, FlushJobEnds, RecoverJobs, SeedTags, UnsavedJobEnds};
+use application::{
+    CreatePairingCode, Deps, FlushJobEnds, PurgeAudit, RecoverJobs, SeedTags, UnsavedJobEnds,
+};
 use chrono::SecondsFormat;
 use cli::Command;
 use config::Config;
@@ -88,7 +90,7 @@ async fn main() -> ExitCode {
         known_senders: store.clone(),
         trusted_config: config.trusted_senders.clone(),
         audit: store.clone(),
-        audit_retention: domain::AuditRetention::DEFAULT,
+        audit_retention: config.audit_retention,
     };
 
     let code = match command {
@@ -123,6 +125,11 @@ async fn serve(config: &Config, deps: Deps) -> ExitCode {
             eprintln!("cannot recover the jobs: {err}");
             return ExitCode::FAILURE;
         }
+    }
+    // A failed purge only leaves old entries for the next run.
+    match PurgeAudit::new(deps.clone()).execute().await {
+        Ok(deleted) => tracing::info!(deleted, "audit purged"),
+        Err(err) => tracing::warn!(error = %err, "cannot purge the audit log"),
     }
     match SeedTags::new(deps.clone()).execute().await {
         Ok(true) => tracing::info!("tags seeded"),
@@ -159,6 +166,7 @@ async fn serve(config: &Config, deps: Deps) -> ExitCode {
         tracing::info!(client_dir = %dir.display(), "serving the web client");
     }
     let retry = tokio::spawn(retry_job_ends(deps.clone(), JOB_ENDS_RETRY));
+    let purge = tokio::spawn(purge_audit_daily(deps.clone(), AUDIT_PURGE_PERIOD));
     let app = http_api::router_with_client(
         http_api::AppState::new(deps.clone(), shutdown_rx),
         config.client_dir.clone().map(http_api::ClientDir::new),
@@ -169,6 +177,7 @@ async fn serve(config: &Config, deps: Deps) -> ExitCode {
             let _ = shutdown_tx.send(true);
         })
         .await;
+    purge.abort();
     stop_retrying_job_ends(&retry, deps).await;
     match served {
         Ok(()) => {
@@ -203,6 +212,25 @@ async fn retry_job_ends(deps: Deps, period: Duration) {
     loop {
         ticks.tick().await;
         flush.execute().await;
+    }
+}
+
+/// How often [`purge_audit_daily`] deletes the audit entries past their retention.
+const AUDIT_PURGE_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Purges the audit log every `period` (the first time one `period` after
+/// the start: `serve` purges once at startup), until the task is aborted.
+/// A failure is logged and the next tick tries again.
+async fn purge_audit_daily(deps: Deps, period: Duration) {
+    let purge = PurgeAudit::new(deps);
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        match purge.execute().await {
+            Ok(deleted) => tracing::info!(deleted, "audit purged"),
+            Err(err) => tracing::warn!(error = %err, "cannot purge the audit log"),
+        }
     }
 }
 
@@ -391,6 +419,24 @@ mod tests {
         assert_eq!(status_in_store(&jobs, id).await, JobStatus::Succeeded);
         assert!(deps.job_ends.is_empty());
         retry.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn audit_is_purged_once_per_period() {
+        let (mut deps, _jobs) = job_deps();
+        let audit = Arc::new(application::testing::InMemoryAudit::new());
+        deps.audit = audit.clone();
+        let purge = tokio::spawn(purge_audit_daily(deps, AUDIT_PURGE_PERIOD));
+
+        settle().await;
+        tokio::time::advance(AUDIT_PURGE_PERIOD - Duration::from_millis(1)).await;
+        settle().await;
+        assert!(audit.entries().is_empty());
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        settle().await;
+        assert_eq!(audit.entries().len(), 1);
+        purge.abort();
     }
 
     #[tokio::test(start_paused = true)]

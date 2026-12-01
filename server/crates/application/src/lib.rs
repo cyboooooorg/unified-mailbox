@@ -1,7 +1,7 @@
 //! Use cases of Unified Mailbox, one per action. Depends only on `domain`
 //! and `ports`: adapters are injected by `app`.
 //!
-//! - [`audit`]: reading the audit log.
+//! - [`audit`]: reading and purging the audit log.
 //! - [`devices`]: pairing codes, pairing, bearer token authentication,
 //!   listing and revocation of devices.
 //! - [`jobs`]: long operations tracked with their progress, and the event
