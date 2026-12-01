@@ -127,10 +127,7 @@ async fn serve(config: &Config, deps: Deps) -> ExitCode {
         }
     }
     // A failed purge only leaves old entries for the next run.
-    match PurgeAudit::new(deps.clone()).execute().await {
-        Ok(deleted) => tracing::info!(deleted, "audit purged"),
-        Err(err) => tracing::warn!(error = %err, "cannot purge the audit log"),
-    }
+    purge_audit_at_startup(&deps).await;
     match SeedTags::new(deps.clone()).execute().await {
         Ok(true) => tracing::info!("tags seeded"),
         Ok(false) => {}
@@ -212,6 +209,15 @@ async fn retry_job_ends(deps: Deps, period: Duration) {
     loop {
         ticks.tick().await;
         flush.execute().await;
+    }
+}
+
+/// Purges the audit log once, at startup. A failure is logged and does not
+/// stop the start: the old entries wait for the next purge.
+async fn purge_audit_at_startup(deps: &Deps) {
+    match PurgeAudit::new(deps.clone()).execute().await {
+        Ok(deleted) => tracing::info!(deleted, "audit purged"),
+        Err(err) => tracing::warn!(error = %err, "cannot purge the audit log"),
     }
 }
 
@@ -436,6 +442,50 @@ mod tests {
         tokio::time::advance(Duration::from_millis(1)).await;
         settle().await;
         assert_eq!(audit.entries().len(), 1);
+        purge.abort();
+    }
+
+    #[tokio::test]
+    async fn startup_purge_records_the_purge() {
+        let (mut deps, _jobs) = job_deps();
+        let audit = Arc::new(application::testing::InMemoryAudit::new());
+        deps.audit = audit.clone();
+
+        purge_audit_at_startup(&deps).await;
+
+        assert_eq!(audit.cutoffs().len(), 1);
+        assert_eq!(audit.entries().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn startup_purge_failure_only_logs() {
+        let (mut deps, _jobs) = job_deps();
+        let audit = Arc::new(application::testing::InMemoryAudit::new());
+        audit.fail_purge(true);
+        deps.audit = audit.clone();
+
+        purge_audit_at_startup(&deps).await;
+
+        assert_eq!(audit.cutoffs().len(), 1, "the purge was attempted");
+        assert!(audit.entries().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn daily_purge_keeps_ticking_after_a_failure() {
+        let (mut deps, _jobs) = job_deps();
+        let audit = Arc::new(application::testing::InMemoryAudit::new());
+        audit.fail_purge(true);
+        deps.audit = audit.clone();
+        let purge = tokio::spawn(purge_audit_daily(deps, AUDIT_PURGE_PERIOD));
+
+        settle().await;
+        tokio::time::advance(AUDIT_PURGE_PERIOD).await;
+        settle().await;
+        tokio::time::advance(AUDIT_PURGE_PERIOD).await;
+        settle().await;
+
+        assert_eq!(audit.cutoffs().len(), 2);
+        assert!(!purge.is_finished());
         purge.abort();
     }
 

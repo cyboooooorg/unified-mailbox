@@ -788,7 +788,11 @@ impl TagRepository for InMemoryTags {
         {
             return Ok(TagDeleted::MoveToMissing);
         }
-        state.tags.remove(index);
+        let (_, removed) = state.tags.remove(index);
+        let audit = match &removed.name {
+            Some(name) => audit.resource_label(name.as_str()),
+            None => audit,
+        };
         let moved = state.mails.remove(&Some(key.clone())).unwrap_or(0);
         *state.mails.entry(move_to.cloned()).or_default() += moved;
         // The fake has no mails table: the count is the one it tracks.
@@ -952,6 +956,7 @@ pub struct InMemoryAudit {
     last_query: Mutex<Option<AuditQuery>>,
     entries: Mutex<Vec<AuditEntry>>,
     cutoffs: Mutex<Vec<DateTime<Utc>>>,
+    fail_purge: std::sync::atomic::AtomicBool,
 }
 
 impl InMemoryAudit {
@@ -962,6 +967,12 @@ impl InMemoryAudit {
     /// The page `list` answers from now on.
     pub fn set_page(&self, page: AuditPage) {
         *self.page.lock().unwrap() = page;
+    }
+
+    /// Makes `purge_before` fail (after recording its cutoff) or work again.
+    pub fn fail_purge(&self, fail: bool) {
+        self.fail_purge
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The query of the last `list` call.
@@ -993,6 +1004,9 @@ impl AuditLog for InMemoryAudit {
         entry: AuditEntry,
     ) -> Result<u64, RepositoryError> {
         self.cutoffs.lock().unwrap().push(cutoff);
+        if self.fail_purge.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(failure("purge refused"));
+        }
         self.entries.lock().unwrap().push(entry);
         Ok(0)
     }
