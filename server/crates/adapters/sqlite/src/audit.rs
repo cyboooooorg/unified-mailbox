@@ -1,9 +1,12 @@
 //! The audit log over SQLite.
 
+use chrono::{DateTime, Utc};
 use domain::{AuditEntry, AuditValue};
+use ports::{AuditLog, AuditPage, AuditQuery, RepositoryError};
 use serde_json::{Map, Value, json};
 use sqlx::SqliteConnection;
 
+use crate::Store;
 use crate::time::to_db;
 
 fn json_value(value: &AuditValue) -> Value {
@@ -62,4 +65,19 @@ pub(crate) async fn insert_entry(
     .execute(conn)
     .await?;
     Ok(())
+}
+/// Stub: Task 7 implements `list`, Task 8 `purge_before`.
+#[async_trait::async_trait]
+impl AuditLog for Store {
+    async fn list(&self, _query: &AuditQuery) -> Result<AuditPage, RepositoryError> {
+        Ok(AuditPage::default())
+    }
+
+    async fn purge_before(
+        &self,
+        _cutoff: DateTime<Utc>,
+        _entry: AuditEntry,
+    ) -> Result<u64, RepositoryError> {
+        Ok(0)
+    }
 }

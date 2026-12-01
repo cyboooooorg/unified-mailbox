@@ -24,7 +24,7 @@ mod tests {
     use std::sync::Arc;
 
     use chrono::{TimeDelta, TimeZone, Utc};
-    use domain::{DeviceId, DeviceNameError};
+    use domain::{Device, DeviceId, DeviceNameError};
 
     use super::*;
     use crate::testing::{
@@ -58,6 +58,8 @@ mod tests {
             trusted_senders: Arc::new(InMemoryTrustedSenders::new()),
             known_senders: Arc::new(InMemoryKnownSenders::with(&[])),
             trusted_config: Default::default(),
+            audit: Arc::new(crate::testing::InMemoryAudit::new()),
+            audit_retention: domain::AuditRetention::DEFAULT,
         };
         Fixture {
             deps,
@@ -85,11 +87,17 @@ mod tests {
             self.pair(&code, name).await.unwrap()
         }
 
-        async fn authenticate(&self, token: &str) -> Option<DeviceId> {
+        async fn authenticate_device(&self, token: &str) -> Option<Device> {
             AuthenticateDevice::new(self.deps.clone())
                 .execute(token)
                 .await
                 .unwrap()
+        }
+
+        async fn authenticate(&self, token: &str) -> Option<DeviceId> {
+            self.authenticate_device(token)
+                .await
+                .map(|device| device.id)
         }
 
         async fn revoke(&self, id: DeviceId) -> bool {
@@ -98,6 +106,14 @@ mod tests {
                 .await
                 .unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn authenticated_device_carries_its_name() {
+        let f = fixture();
+        let paired = f.pair_new("Test phone").await;
+        let device = f.authenticate_device(paired.token.as_str()).await.unwrap();
+        assert_eq!(device.name.as_str(), "Test phone");
     }
 
     #[tokio::test]

@@ -73,6 +73,8 @@ fn harness_parts(capacity: usize, trusted: &[&str]) -> (Harness, Arc<InMemoryDev
                 .iter()
                 .map(|p| TrustedPattern::parse(p).unwrap())
                 .collect(),
+            audit: Arc::new(application::testing::InMemoryAudit::new()),
+            audit_retention: domain::AuditRetention::DEFAULT,
         },
         shutdown_rx,
     );

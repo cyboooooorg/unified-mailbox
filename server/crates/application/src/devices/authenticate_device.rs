@@ -1,4 +1,4 @@
-use domain::{DeviceId, LAST_SEEN_RESOLUTION};
+use domain::{Device, LAST_SEEN_RESOLUTION};
 use ports::RepositoryError;
 
 use super::{Deps, hash_token, looks_like_token};
@@ -12,9 +12,9 @@ impl AuthenticateDevice {
         AuthenticateDevice(deps)
     }
 
-    /// `None` for anything that is not the token of an active device. A
+    /// The device, or `None` for anything that is not the token of an active device. A
     /// string that does not look like a token is not looked up.
-    pub async fn execute(&self, token: &str) -> Result<Option<DeviceId>, RepositoryError> {
+    pub async fn execute(&self, token: &str) -> Result<Option<Device>, RepositoryError> {
         if !looks_like_token(token) {
             return Ok(None);
         }
@@ -37,6 +37,6 @@ impl AuthenticateDevice {
                 tracing::warn!(error = %err, device = device.id.get(), "cannot record last_seen_at");
             }
         }
-        Ok(Some(device.id))
+        Ok(Some(device))
     }
 }

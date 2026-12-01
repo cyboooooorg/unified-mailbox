@@ -8,16 +8,16 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
-    AccountId, Device, DeviceId, EmailAddress, Event, Job, JobId, JobProgress, JobStatus, Language,
-    ProviderMailId, Tag, TagKey, TrustedPattern, default_tags,
+    AccountId, AuditEntry, Device, DeviceId, EmailAddress, Event, Job, JobId, JobProgress,
+    JobStatus, Language, ProviderMailId, Tag, TagKey, TrustedPattern, default_tags,
 };
 use futures_core::stream::BoxStream;
 use futures_util::StreamExt;
 use ports::{
-    BusMessage, Classifier, ClassifierError, ClassifierOutcome, ClassifyRequest, Clock,
-    DeviceRepository, EventBus, JobRepository, KnownSenders, NewDevice, NewJob, NewPairingCode,
-    RepositoryError, SecretGenerator, SettingsRepository, StoredPattern, TagDeleted, TagRepository,
-    TagWriteError, TrustedSenderRepository, TrustedSenderWriteError,
+    AuditLog, AuditPage, AuditQuery, BusMessage, Classifier, ClassifierError, ClassifierOutcome,
+    ClassifyRequest, Clock, DeviceRepository, EventBus, JobRepository, KnownSenders, NewDevice,
+    NewJob, NewPairingCode, RepositoryError, SecretGenerator, SettingsRepository, StoredPattern,
+    TagDeleted, TagRepository, TagWriteError, TrustedSenderRepository, TrustedSenderWriteError,
 };
 
 /// A clock that stays at the instant it is given until moved.
@@ -843,5 +843,52 @@ mod tests {
         let classifier = ScriptedClassifier::new();
         let result = classifier.classify(&request(Language::En)).await;
         assert!(matches!(result, Err(ClassifierError::Failed { .. })));
+    }
+}
+
+/// An [`AuditLog`] that does not query: `list` records the query and
+/// returns the page it was given, `purge_before` records its entry.
+#[derive(Debug, Default)]
+pub struct InMemoryAudit {
+    page: Mutex<AuditPage>,
+    last_query: Mutex<Option<AuditQuery>>,
+    entries: Mutex<Vec<AuditEntry>>,
+}
+
+impl InMemoryAudit {
+    pub fn new() -> InMemoryAudit {
+        InMemoryAudit::default()
+    }
+
+    /// The page `list` answers from now on.
+    pub fn set_page(&self, page: AuditPage) {
+        *self.page.lock().unwrap() = page;
+    }
+
+    /// The query of the last `list` call.
+    pub fn last_query(&self) -> Option<AuditQuery> {
+        self.last_query.lock().unwrap().clone()
+    }
+
+    /// The entries `purge_before` received.
+    pub fn entries(&self) -> Vec<AuditEntry> {
+        self.entries.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl AuditLog for InMemoryAudit {
+    async fn list(&self, query: &AuditQuery) -> Result<AuditPage, RepositoryError> {
+        *self.last_query.lock().unwrap() = Some(query.clone());
+        Ok(self.page.lock().unwrap().clone())
+    }
+
+    async fn purge_before(
+        &self,
+        _cutoff: DateTime<Utc>,
+        entry: AuditEntry,
+    ) -> Result<u64, RepositoryError> {
+        self.entries.lock().unwrap().push(entry);
+        Ok(0)
     }
 }

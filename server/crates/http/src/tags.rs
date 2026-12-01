@@ -93,7 +93,7 @@ pub struct DeleteTagQuery {
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn list_tags(
-    CurrentDevice(_): CurrentDevice,
+    _: CurrentDevice,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<TagDto>>, ApiError> {
     let tags = state.list_tags.execute().await?;
@@ -113,7 +113,7 @@ async fn list_tags(
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn create_tag(
-    CurrentDevice(_): CurrentDevice,
+    _: CurrentDevice,
     State(state): State<AppState>,
     ApiJson(body): ApiJson<TagCreateDto>,
 ) -> Result<(StatusCode, Json<TagDto>), ApiError> {
@@ -139,7 +139,7 @@ async fn create_tag(
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn update_tag(
-    CurrentDevice(_): CurrentDevice,
+    _: CurrentDevice,
     State(state): State<AppState>,
     ApiPath(key): ApiPath<String>,
     ApiJson(body): ApiJson<TagUpdateDto>,
@@ -168,7 +168,7 @@ async fn update_tag(
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn delete_tag(
-    CurrentDevice(_): CurrentDevice,
+    _: CurrentDevice,
     State(state): State<AppState>,
     ApiPath(key): ApiPath<String>,
     ApiQuery(query): ApiQuery<DeleteTagQuery>,

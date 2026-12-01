@@ -114,6 +114,8 @@ mod tests {
             trusted_senders: trusted.clone(),
             known_senders: known.clone(),
             trusted_config: config.iter().map(|raw| pat(raw)).collect(),
+            audit: Arc::new(crate::testing::InMemoryAudit::new()),
+            audit_retention: domain::AuditRetention::DEFAULT,
         };
         Fixture {
             deps,

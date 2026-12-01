@@ -87,6 +87,8 @@ async fn main() -> ExitCode {
         trusted_senders: store.clone(),
         known_senders: store.clone(),
         trusted_config: config.trusted_senders.clone(),
+        audit: store.clone(),
+        audit_retention: domain::AuditRetention::DEFAULT,
     };
 
     let code = match command {
@@ -340,6 +342,8 @@ mod tests {
             trusted_senders: Arc::new(InMemoryTrustedSenders::new()),
             known_senders: Arc::new(InMemoryKnownSenders::with(&[])),
             trusted_config: Default::default(),
+            audit: Arc::new(application::testing::InMemoryAudit::new()),
+            audit_retention: domain::AuditRetention::DEFAULT,
         };
         (deps, jobs)
     }

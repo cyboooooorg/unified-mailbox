@@ -186,6 +186,8 @@ fn deps_over(h: &Harness, devices: Arc<InMemoryDevices>) -> Deps {
         trusted_senders: Arc::new(InMemoryTrustedSenders::new()),
         known_senders: Arc::new(InMemoryKnownSenders::with(&[])),
         trusted_config: Default::default(),
+        audit: Arc::new(application::testing::InMemoryAudit::new()),
+        audit_retention: domain::AuditRetention::DEFAULT,
     }
 }
 

@@ -109,6 +109,8 @@ mod tests {
             trusted_senders: Arc::new(InMemoryTrustedSenders::new()),
             known_senders: Arc::new(InMemoryKnownSenders::with(&[])),
             trusted_config: Default::default(),
+            audit: Arc::new(crate::testing::InMemoryAudit::new()),
+            audit_retention: domain::AuditRetention::DEFAULT,
         };
         Fixture { deps, tags, bus }
     }

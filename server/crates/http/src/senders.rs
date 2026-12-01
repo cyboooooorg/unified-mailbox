@@ -83,7 +83,7 @@ pub struct TrustedSenderCreateDto {
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn list_trusted_senders(
-    CurrentDevice(_): CurrentDevice,
+    _: CurrentDevice,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<TrustedSenderDto>>, ApiError> {
     let senders = state.list_trusted_senders.execute().await?;
@@ -103,7 +103,7 @@ async fn list_trusted_senders(
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn add_trusted_sender(
-    CurrentDevice(_): CurrentDevice,
+    _: CurrentDevice,
     State(state): State<AppState>,
     ApiJson(body): ApiJson<TrustedSenderCreateDto>,
 ) -> Result<(StatusCode, Json<TrustedSenderDto>), ApiError> {
@@ -124,7 +124,7 @@ async fn add_trusted_sender(
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn remove_trusted_sender(
-    CurrentDevice(_): CurrentDevice,
+    _: CurrentDevice,
     State(state): State<AppState>,
     ApiPath(pattern): ApiPath<String>,
 ) -> Result<StatusCode, ApiError> {
