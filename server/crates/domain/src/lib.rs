@@ -17,6 +17,7 @@
 //! - [`sender`]: trusted-sender patterns, the public domains and the
 //!   known-sender threshold.
 //! - [`settings`]: [`Language`], the user's language.
+//! - [`audit`]: audit log entries: actor, resource, action and changes.
 //!
 //! Types are validated when built, so an invalid value cannot travel
 //! further. Values are stable English codes and errors are codes with
@@ -24,6 +25,7 @@
 //! derives `serde`; the HTTP layer converts to its own DTOs.
 
 pub mod account;
+pub mod audit;
 pub mod classification;
 pub mod decision;
 pub mod device;
@@ -36,6 +38,7 @@ pub mod settings;
 pub mod tag;
 
 pub use account::*;
+pub use audit::*;
 pub use classification::*;
 pub use decision::*;
 pub use device::*;
