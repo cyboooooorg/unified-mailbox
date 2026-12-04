@@ -2,7 +2,8 @@
 
 The classifier adapter over the Claude Messages API. This part holds the
 models the adapter accepts, the effort levels and the exact price table;
-the request and the HTTP classifier come with the next changes of #19.
+the Messages API request (body and headers); the HTTP classifier comes
+with the next change of #19.
 
 ## Prerequisites
 
@@ -21,8 +22,27 @@ assert_eq!(Effort::DEFAULT, Effort::Low);
 
 ## Configuration
 
-The adapter takes a `ClaudeModel` (default Haiku 5.5) and an `Effort`
-(default `low`). Both parse exact, case-sensitive strings.
+`ClaudeApiConfig` is built once by `app` and passed down as values:
+
+| Field | Meaning | Default |
+| --- | --- | --- |
+| `api_key` | `Option<Secret>`; `Debug` never shows it | none |
+| `model` | `ClaudeModel` | Haiku 5.5 |
+| `effort` | `Effort` | `low` |
+| `max_body_chars` | mail body length sent to the model | 2,000 |
+| `base_url` | API origin (`DEFAULT_BASE_URL`) | `https://api.anthropic.com` |
+| `timeout` | per request (`DEFAULT_TIMEOUT`) | 60 s |
+
+`ClaudeModel` and `Effort` parse exact, case-sensitive strings.
+
+## Request
+
+The body carries the system prompt (cached with an ephemeral
+`cache_control`), the fenced mail, a JSON schema output format and the
+effort, with `max_tokens` 4096. It sets no `temperature` and no
+`thinking`. For Sonnet and Opus it adds `"fallbacks": "default"` and the
+`anthropic-beta: server-side-fallback-2026-07-01` header. Headers also
+hold `anthropic-version: 2026-10-21`; `x-api-key` is marked sensitive.
 
 ## Pricing
 
