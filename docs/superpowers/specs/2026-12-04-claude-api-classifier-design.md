@@ -117,6 +117,11 @@ From `app/classifier.py`, `app/claude_code.py`, `app/config.py`,
 
 ### Changed from Mailbot
 
+- The whole `From:` value (`{sender_name} <{sender}>`) is fenced as one
+  string. Mailbot fenced the name and the address apart and wrote the
+  brackets around them (`classifier.py:269`), so a sender address such
+  as `/email>@evil.example` (a valid local part) closed the fence with
+  the `<` Mailbot added. Found in the branch review.
 - The prompt is in English and provider-neutral (it never says
   "Claude"). The French summary line becomes the built instruction
   "Write `summary` and `reason` in {english_name}." from
@@ -293,7 +298,9 @@ json), `serde`, `serde_json`, `chrono`, `tracing`, `async-trait`.
   | `ANTHROPIC_API_KEY` | none | secret; optional (see below) |
 
 - An error about `ANTHROPIC_API_KEY` names the variable, never its
-  value.
+  value. A key that cannot be sent as an HTTP header value (a
+  character outside visible ASCII) is such an error: the server does
+  not start, instead of failing every call with a 401.
 - A missing (unset or blank) `ANTHROPIC_API_KEY` with the
   `anthropic-api` backend does not stop the server, as in Mailbot
   (whose client was built lazily so the dashboard starts without a

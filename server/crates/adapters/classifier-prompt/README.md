@@ -28,6 +28,8 @@ Used by the Claude API (#19), Claude Code (#20) and OpenAI-compatible
   Other tags are left alone.
 - `render` fences every field that comes from the mail, so the output has
   exactly one opening and one closing `<email>` tag, the ones it writes.
+  The `From:` value (name, brackets and address) is fenced as one string,
+  so an address cannot close the block with its own `<` or `>`.
 - The body is cut to `MaxBodyChars` characters (200 to 20,000, default
   2,000) and `[…truncated]` is appended only when text was removed.
 
