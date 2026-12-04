@@ -36,20 +36,7 @@ impl Billing {
     }
 }
 
-/// An exact amount of money in nano-dollars, so per-token prices such as
-/// 0.10 USD per million tokens stay integers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
-pub struct Cost(u64);
-
-impl Cost {
-    pub fn from_nanodollars(nanodollars: u64) -> Self {
-        Self(nanodollars)
-    }
-
-    pub fn nanodollars(self) -> u64 {
-        self.0
-    }
-}
+pub use domain::Cost;
 
 /// What one classifier call used.
 #[derive(Clone, Debug, PartialEq, Eq)]
