@@ -33,6 +33,7 @@ server/                  # Cargo workspace
       sqlite/            # impl the repositories (sqlx, migrations)
       ntfy/              # impl Notifier
       events/            # package events-memory: in-memory EventBus
+      classifier-prompt/  # prompt, fencing, schema shared by the classifier adapters
     http/                # inbound adapter: axum routes, DTOs, SSE, OpenAPI
     app/                 # binary: config, wiring, background tasks
 api/openapi.json         # the contract, generated from server/crates/http

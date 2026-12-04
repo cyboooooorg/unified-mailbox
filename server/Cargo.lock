@@ -315,6 +315,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "classifier-prompt"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "domain",
+ "ports",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
