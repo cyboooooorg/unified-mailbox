@@ -389,6 +389,7 @@ name = "claude-api"
 version = "0.1.0"
 dependencies = [
  "application",
+ "async-trait",
  "chrono",
  "classifier-prompt",
  "domain",

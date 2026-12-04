@@ -6,7 +6,6 @@ use serde::Deserialize;
 
 /// The `usage` object of a Messages API response.
 #[derive(Clone, Debug, Deserialize)]
-#[allow(dead_code)] // used by the HTTP classifier
 pub(crate) struct ApiUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -65,7 +64,6 @@ fn is_model(served: &str, model: ClaudeModel) -> bool {
 /// The cost of a call, from the model the API reports having served.
 /// An unknown model is priced at the highest rates, so a bill is never
 /// underestimated.
-#[allow(dead_code)] // used by the HTTP classifier
 pub(crate) fn price(served_model: &str, usage: &ApiUsage) -> Cost {
     let prompt = usage
         .input_tokens

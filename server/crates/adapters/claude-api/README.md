@@ -2,19 +2,22 @@
 
 The classifier adapter over the Claude Messages API. This part holds the
 models the adapter accepts, the effort levels and the exact price table;
-the Messages API request (body and headers); the HTTP classifier comes
-with the next change of #19.
+the Messages API request (body and headers); and `ClaudeApiClassifier`,
+which implements `ports::Classifier` over HTTP.
 
 ## Prerequisites
 
-None yet: pure code, no I/O, no configuration file, no environment
-variable. The HTTP classifier will need an Anthropic API key.
+An Anthropic API key, passed in `ClaudeApiConfig::api_key` by `app`. The
+crate reads no file and no environment variable. The caller provides a
+Tokio runtime.
 
 ## Usage
 
 ```rust
 use claude_api::{ClaudeModel, Effort};
 
+// let classifier = ClaudeApiClassifier::new(config, clock);
+// let outcome = classifier.classify(&request).await;
 let model = ClaudeModel::from_str_exact("claude-haiku-5-5").unwrap();
 assert_eq!(model.as_str(), "claude-haiku-5-5");
 assert_eq!(Effort::DEFAULT, Effort::Low);
@@ -61,7 +64,44 @@ plus cache read tokens. A dated snapshot (`claude-haiku-5-5-20261001`)
 uses its model's row. An unknown served model is priced at the highest
 rates (Opus) and logs a warning.
 
+## Outcomes and errors
+
+`ClaudeApiClassifier::new(config, clock)` builds one HTTP client with
+the configured timeout. `classify` posts to `{base_url}/v1/messages`.
+Before any request: no key gives `Unavailable` (`anthropic_api_key_missing`),
+no tags gives `Failed` (`classifier_no_tags`).
+
+On a 200, `usage` sums input, cache write and cache read tokens, takes
+the served model from the response and prices it (`Billing::Api`).
+
+| `stop_reason` | Result |
+| --- | --- |
+| `end_turn` | first text block, parsed and checked against the tags: `Classified` |
+| `refusal` | `NoAnswer::Refused` |
+| `max_tokens` | `NoAnswer::Truncated` |
+| anything else | `Rejected` with usage, detail `claude_stop_<reason>` |
+
+An `end_turn` without text (`claude_no_text`), with an unparsable answer
+or a category outside the tags is `Rejected` with the billed usage.
+
+| Failure | Result |
+| --- | --- |
+| no connection, timeout | `Unavailable`, no `retry_at` |
+| 400 mentioning the credit balance | `Unavailable` |
+| 400, 413, 422 | `Rejected`, no usage |
+| 401, 403, 429, 503, 529 | `Unavailable`, `retry_at` from `retry-after` |
+| other status | `Failed` |
+| unreadable 200 | `Failed` (`claude_response_unreadable`) |
+
+`retry-after` in integer seconds is added to the clock's now; an HTTP
+date is used as is; anything else gives no `retry_at`. `detail` is
+`http <status> <error type>` (or `http <status>`) and never holds mail
+content or the key. `Debug` of the classifier shows the model and effort
+only.
+
 ## Testing
 
-Unit tests only for now. Later tests run against a local `wiremock`
-server on `127.0.0.1`: no test reaches the network or a real key.
+Unit tests cover the request and the price table. `tests/http.rs` runs
+the classifier against a local `wiremock` server on `127.0.0.1`, with
+invented response bodies in `tests/fixtures/` and a fixed clock: no test
+reaches the network or a real key.
