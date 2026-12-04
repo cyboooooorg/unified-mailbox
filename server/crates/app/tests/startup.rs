@@ -143,6 +143,11 @@ impl Server {
 
     /// Starts the server with extra environment variables.
     fn start_with(dir: &Path, vars: &[(&str, &str)]) -> Server {
+        Server::start_logging_to(dir, vars, Stdio::null())
+    }
+
+    /// Like `start_with`, with the server's stderr sent to `stderr`.
+    fn start_logging_to(dir: &Path, vars: &[(&str, &str)], stderr: Stdio) -> Server {
         let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
         let child = Command::new(BIN)
             .current_dir(dir)
@@ -152,7 +157,7 @@ impl Server {
             .env("RUST_LOG", "off")
             .envs(vars.iter().copied())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(stderr)
             .spawn()
             .expect("spawn the server");
         let mut server = Server { child, addr };
@@ -224,6 +229,22 @@ fn serves_until_sigterm() {
     assert!(dir.path().join("d/unified-mailbox.db").is_file());
     assert!(dir.path().join("d/secret.key").is_file());
     assert!(server.terminate().success());
+}
+
+#[test]
+fn serves_without_an_anthropic_key_and_warns() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stderr.log");
+    let stderr = Stdio::from(std::fs::File::create(&log).unwrap());
+    let mut server = Server::start_logging_to(dir.path(), &[("RUST_LOG", "warn")], stderr);
+    let (status, _) = request(server.addr, "GET", "/api/v1/health", &[], "").unwrap();
+    assert_eq!(status, 200);
+    assert!(server.terminate().success());
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("ANTHROPIC_API_KEY is not set: the classifier is unavailable"),
+        "{logged}"
+    );
 }
 
 #[test]

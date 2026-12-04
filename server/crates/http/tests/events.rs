@@ -194,6 +194,7 @@ fn deps_over(h: &Harness, devices: Arc<InMemoryDevices>) -> Deps {
         trusted_config: Default::default(),
         audit: Arc::new(application::testing::InMemoryAudit::new()),
         audit_retention: domain::AuditRetention::DEFAULT,
+        classifier: Arc::new(application::testing::ScriptedClassifier::new()),
     }
 }
 

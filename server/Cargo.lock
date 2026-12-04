@@ -44,6 +44,8 @@ dependencies = [
  "axum",
  "cargo_metadata",
  "chrono",
+ "classifier-prompt",
+ "claude-api",
  "domain",
  "dotenvy",
  "events-memory",
