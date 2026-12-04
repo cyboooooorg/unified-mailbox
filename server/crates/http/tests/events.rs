@@ -12,7 +12,7 @@ use application::{AddTrustedSender, Deps, DeviceIsActive, UnsavedJobEnds};
 use axum::body::Body;
 use chrono::{TimeZone, Utc};
 use common::{Harness, harness, harness_with_bus_capacity, next_chunk, pair, send_auth};
-use domain::{DeviceId, Event, Job, JobId, JobKind, JobProgress, JobStatus};
+use domain::{BudgetAlert, DeviceId, Event, Job, JobId, JobKind, JobProgress, JobStatus};
 use http_api::AppState;
 use ports::EventBus;
 use serde_json::{Value, json};
@@ -103,6 +103,24 @@ async fn settings_changed_arrives_as_its_type() {
     h.bus.publish(Event::SettingsChanged);
     let chunk = next_chunk(&mut body, WITHIN).await.unwrap();
     assert_eq!(data(&chunk), json!({"type": "settings_changed"}));
+}
+
+#[tokio::test]
+async fn classifier_budget_arrives_with_its_level() {
+    for (alert, level) in [
+        (BudgetAlert::Warning, "warning"),
+        (BudgetAlert::Reached, "reached"),
+    ] {
+        let h = harness();
+        let (_, token) = pair(&h, "Phone").await;
+        let mut body = open(&h.router, &token).await;
+        h.bus.publish(Event::ClassifierBudget(alert));
+        let chunk = next_chunk(&mut body, WITHIN).await.unwrap();
+        assert_eq!(
+            data(&chunk),
+            json!({"type": "classifier_budget", "level": level})
+        );
+    }
 }
 
 #[tokio::test]

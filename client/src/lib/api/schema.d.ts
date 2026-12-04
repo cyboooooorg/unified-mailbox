@@ -327,6 +327,11 @@ export interface components {
             kind: components["schemas"]["ResourceDto"];
             label: string | null;
         };
+        /**
+         * @description How far the monthly classifier budget is spent.
+         * @enum {string}
+         */
+        BudgetAlertDto: "warning" | "reached";
         /** @description A paired device that is not revoked. */
         DeviceDto: {
             /** Format: date-time */
@@ -376,6 +381,10 @@ export interface components {
         } | {
             /** @enum {string} */
             type: "trusted_senders_changed";
+        } | {
+            level: components["schemas"]["BudgetAlertDto"];
+            /** @enum {string} */
+            type: "classifier_budget";
         } | {
             /** @enum {string} */
             type: "resync";

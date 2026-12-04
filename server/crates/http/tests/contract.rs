@@ -127,6 +127,7 @@ fn event_schema_is_a_tagged_one_of() {
     assert_eq!(
         types,
         [
+            "classifier_budget",
             "device_revoked",
             "job",
             "resync",

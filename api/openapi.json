@@ -1339,6 +1339,14 @@
           }
         }
       },
+      "BudgetAlertDto": {
+        "type": "string",
+        "description": "How far the monthly classifier budget is spent.",
+        "enum": [
+          "warning",
+          "reached"
+        ]
+      },
       "DeviceDto": {
         "type": "object",
         "description": "A paired device that is not revoked.",
@@ -1504,6 +1512,25 @@
                 "type": "string",
                 "enum": [
                   "trusted_senders_changed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The monthly classifier budget crossed a threshold: reload\n`GET /api/v1/classifier/status`.",
+            "required": [
+              "level",
+              "type"
+            ],
+            "properties": {
+              "level": {
+                "$ref": "#/components/schemas/BudgetAlertDto"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "classifier_budget"
                 ]
               }
             }

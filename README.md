@@ -163,7 +163,9 @@ The stream starts with `retry: 3000`. Each event is one `data:` line
 holding JSON tagged by `type`: `job` (a job changed), `device_revoked`
 (reload the device list), `settings_changed` (reload the settings),
 `tags_changed` (reload the tags), `trusted_senders_changed` (reload the
-trusted senders) or `resync` (events were missed). A `: ping` comment
+trusted senders), `classifier_budget` (the monthly classifier budget
+crossed a threshold, `level` is `warning` or `reached`: reload
+`GET /api/v1/classifier/status`) or `resync` (events were missed). A `: ping` comment
 goes out every 15 seconds. The stream ends after a `resync` (the
 client reconnects), when its own device is revoked, and when the server
 stops.
