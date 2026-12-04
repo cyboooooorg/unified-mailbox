@@ -1,6 +1,6 @@
 [package]
 name = "classifier-prompt"
-description = "Fence and user message rendering shared by the classifier adapters"
+description = "Fence, prompt, schema and answer parsing shared by the classifier adapters"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,10 +9,11 @@ publish.workspace = true
 
 [dependencies]
 chrono.workspace = true
-ports.workspace = true
-
-[dev-dependencies]
 domain.workspace = true
+ports.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true
