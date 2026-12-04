@@ -117,6 +117,15 @@ From `app/classifier.py`, `app/claude_code.py`, `app/config.py`,
 
 ### Changed from Mailbot
 
+- `summary` and `reason` are plain text. The prompt says so, and
+  `Classification::from_answer` (shared by every adapter) removes
+  what slips through, before the trim and the 300-character cut:
+  each markup tag (`<`, an optional `/`, an ASCII letter, up to the
+  next `>`) becomes a space, whitespace runs collapse to one space,
+  and closing braces left unbalanced at the end are dropped. A `<`
+  not followed by a letter (`a < b`) stays. Found on `develop` with
+  a real call (Haiku 5.5, effort `low`): summaries ending in `</br>`
+  and `}`. Mailbot stored the text as returned.
 - The whole `From:` value (`{sender_name} <{sender}>`) is fenced as one
   string. Mailbot fenced the name and the address apart and wrote the
   brackets around them (`classifier.py:269`), so a sender address such

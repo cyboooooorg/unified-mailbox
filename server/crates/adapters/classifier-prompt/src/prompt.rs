@@ -43,7 +43,8 @@ pub fn system_prompt(tags: &[Tag], language: Language) -> String {
          - needs_reply: true when the person is expected to answer.\n\
          - priority: high, normal or low.\n\
          - summary: one sentence, 120 characters at most.\n\
-         - reason: the main reason for the classification, 15 words at most.\n\n",
+         - reason: the main reason for the classification, 15 words at most.\n\
+         summary and reason are plain text: no HTML tags, Markdown or other markup.\n\n",
     );
     prompt.push_str("Write summary and reason in ");
     prompt.push_str(language.english_name());
@@ -120,6 +121,9 @@ mod tests {
     fn prompt_language_line() {
         let tags = default_tags();
         assert!(system_prompt(&tags, Language::Fr).contains("Write summary and reason in French."));
+        assert!(system_prompt(&tags, Language::En).contains(
+            "summary and reason are plain text: no HTML tags, Markdown or other markup.\n"
+        ));
         assert!(
             system_prompt(&tags, Language::En).contains("Write summary and reason in English.")
         );

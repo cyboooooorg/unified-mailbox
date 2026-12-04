@@ -95,8 +95,10 @@ impl Classification {
     ///
     /// The category must be the exact key of one of `tags` (so never the
     /// reserved `unknown`) and the priority a known code; the spam
-    /// confidence is clamped to 0..=100; `summary` and `reason` are
-    /// trimmed and cut to [`Self::TEXT_MAX_CHARS`] characters.
+    /// confidence is clamped to 0..=100; `summary` and `reason` are made
+    /// plain text (markup tags and unbalanced trailing braces removed,
+    /// whitespace collapsed) and cut to [`Self::TEXT_MAX_CHARS`]
+    /// characters.
     pub fn from_answer(answer: ClassifierAnswer, tags: &[Tag]) -> Result<Self, AnswerError> {
         let category = tags
             .iter()
@@ -116,11 +118,42 @@ impl Classification {
     }
 }
 
-/// Trimmed, cut to [`Classification::TEXT_MAX_CHARS`] characters, and
-/// trimmed again so the cut leaves no trailing space.
+/// Plain text: each markup tag (`<`, an optional `/`, an ASCII letter, up
+/// to the next `>`) becomes a space, whitespace runs collapse to one
+/// space, and closing braces left unbalanced at the end are dropped. A
+/// model at low effort sometimes ends a summary with `</br>` or `}`.
+fn plain_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let name = after.strip_prefix('/').unwrap_or(after);
+        let is_tag = name.starts_with(|c: char| c.is_ascii_alphabetic());
+        match after.find('>').filter(|_| is_tag) {
+            Some(end) => {
+                out.push(' ');
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('<');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    let mut text = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    while text.ends_with('}') && text.matches('}').count() > text.matches('{').count() {
+        text.pop();
+        text.truncate(text.trim_end().len());
+    }
+    text
+}
+
+/// Plain text ([`plain_text`]), cut to [`Classification::TEXT_MAX_CHARS`]
+/// characters, and trimmed again so the cut leaves no trailing space.
 fn bounded_text(raw: &str) -> String {
-    let cut: String = raw
-        .trim()
+    let cut: String = plain_text(raw)
         .chars()
         .take(Classification::TEXT_MAX_CHARS)
         .collect();
@@ -333,5 +366,48 @@ mod tests {
         let c = Classification::from_answer(a, &tags()).unwrap();
         assert_eq!(c.summary, "é".repeat(Classification::TEXT_MAX_CHARS));
         assert_eq!(c.reason, "a".repeat(299));
+    }
+
+    fn texts(summary: &str) -> String {
+        let a = ClassifierAnswer {
+            summary: summary.to_owned(),
+            ..answer()
+        };
+        Classification::from_answer(a, &tags()).unwrap().summary
+    }
+
+    #[test]
+    fn markup_tags_are_removed() {
+        // Seen from Haiku 5.5 at effort low on a real call.
+        assert_eq!(
+            texts("Jardinage : rosiers et bulbes avant le gel.</br>"),
+            "Jardinage : rosiers et bulbes avant le gel."
+        );
+        assert_eq!(texts("<b>Invoice</b> due<br/>soon"), "Invoice due soon");
+        assert_eq!(texts("A < B and C > D"), "A < B and C > D");
+        assert_eq!(texts("Unclosed <b tag"), "Unclosed <b tag");
+    }
+
+    #[test]
+    fn whitespace_runs_collapse() {
+        assert_eq!(texts("One\n\ntwo \t three"), "One two three");
+    }
+
+    #[test]
+    fn unbalanced_trailing_braces_are_dropped() {
+        // Seen from Haiku 5.5 at effort low on a real call.
+        assert_eq!(texts("Ne pas suivre le lien.}"), "Ne pas suivre le lien.");
+        assert_eq!(texts("Code {x}"), "Code {x}");
+        assert_eq!(texts("Two }}"), "Two");
+    }
+
+    #[test]
+    fn reason_is_cleaned_too() {
+        let a = ClassifierAnswer {
+            reason: "<i>Phishing</i> attempt}".to_owned(),
+            ..answer()
+        };
+        let c = Classification::from_answer(a, &tags()).unwrap();
+        assert_eq!(c.reason, "Phishing attempt");
     }
 }
