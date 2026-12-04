@@ -12,7 +12,7 @@ use ports::{
     Billing, Classifier, ClassifierError, ClassifierOutcome, ClassifyRequest, Cost, MailToClassify,
     Secret,
 };
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const KEY: &str = "test-key-not-real";
@@ -21,6 +21,7 @@ const SUBJECT: &str = "Quarterly zebra invoice";
 const END_TURN: &str = include_str!("fixtures/end_turn.json");
 const END_TURN_OPUS: &str = include_str!("fixtures/end_turn_opus.json");
 const USAGE_OVERFLOW: &str = include_str!("fixtures/usage_overflow.json");
+const CACHED: &str = include_str!("fixtures/cached_usage.json");
 const REFUSAL: &str = include_str!("fixtures/refusal.json");
 const MAX_TOKENS: &str = include_str!("fixtures/max_tokens.json");
 const OUTSIDE_TAGS: &str = include_str!("fixtures/category_outside_tags.json");
@@ -246,10 +247,14 @@ async fn detail_names_status_and_error_type() {
 }
 
 async fn retry_at_for(retry_after: &str) -> Option<DateTime<Utc>> {
+    retry_at_for_status(429, ERROR_INVALID, retry_after).await
+}
+
+async fn retry_at_for_status(status: u16, body: &str, retry_after: &str) -> Option<DateTime<Utc>> {
     let server = MockServer::start().await;
     mock(
         &server,
-        json(429, ERROR_INVALID).insert_header("retry-after", retry_after),
+        json(status, body).insert_header("retry-after", retry_after),
     )
     .await;
     match classifier(config(&server, ClaudeModel::Haiku55))
@@ -368,4 +373,128 @@ async fn detail_never_holds_mail_or_key() {
     };
     assert!(!detail.contains(SUBJECT));
     assert!(!detail.contains(KEY));
+}
+
+#[tokio::test]
+async fn haiku_wire_format() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(header("x-api-key", KEY))
+        .and(header("anthropic-version", "2026-10-21"))
+        .and(header("content-type", "application/json"))
+        .and(body_partial_json(serde_json::json!({
+            "model": "claude-haiku-5-5",
+            "output_config": {"effort": "low"},
+        })))
+        .respond_with(json(200, END_TURN))
+        .expect(1)
+        .mount(&server)
+        .await;
+    classifier(config(&server, ClaudeModel::Haiku55))
+        .classify(&request())
+        .await
+        .unwrap();
+    let received = server.received_requests().await.unwrap();
+    assert!(received[0].headers.get("anthropic-beta").is_none());
+    let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
+    assert!(body.get("fallbacks").is_none());
+}
+
+#[tokio::test]
+async fn opus_wire_format() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(header("x-api-key", KEY))
+        .and(header("anthropic-version", "2026-10-21"))
+        .and(header("content-type", "application/json"))
+        .and(header("anthropic-beta", "server-side-fallback-2026-07-01"))
+        .and(body_partial_json(serde_json::json!({
+            "model": "claude-opus-5-5",
+            "output_config": {"effort": "low"},
+            "fallbacks": "default",
+        })))
+        .respond_with(json(200, END_TURN_OPUS))
+        .expect(1)
+        .mount(&server)
+        .await;
+    classifier(config(&server, ClaudeModel::Opus55))
+        .classify(&request())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cached_usage_counts_every_input_token_and_prices_each_rate() {
+    let Ok(ClassifierOutcome::Classified { usage, .. }) = run(200, CACHED).await else {
+        panic!("expected Classified");
+    };
+    assert_eq!(usage.input_tokens, 1_900);
+    assert_eq!(usage.output_tokens, 100);
+    assert_eq!(usage.cost, Some(Cost::from_nanodollars(165_000)));
+}
+
+#[tokio::test]
+async fn credit_message_is_matched_case_insensitively() {
+    let body = ERROR_CREDIT.replace("credit balance", "Credit Balance");
+    assert!(body.contains("Your Credit Balance is too low"));
+    let Err(ClassifierError::Unavailable { retry_at, .. }) = run(400, &body).await else {
+        panic!("expected Unavailable");
+    };
+    assert_eq!(retry_at, None);
+}
+
+#[tokio::test]
+async fn connection_refused_is_unavailable() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let server = MockServer::start().await;
+    let mut cfg = config(&server, ClaudeModel::Haiku55);
+    cfg.base_url = format!("http://127.0.0.1:{port}").parse().unwrap();
+    let result = classifier(cfg).classify(&request()).await;
+    assert_eq!(
+        result,
+        Err(ClassifierError::Unavailable {
+            detail: "claude_api_unreachable".into(),
+            retry_at: None,
+        })
+    );
+}
+
+#[tokio::test]
+async fn null_stop_reason_is_rejected() {
+    let body = END_TURN.replace("\"stop_reason\": \"end_turn\"", "\"stop_reason\": null");
+    assert!(body.contains("\"stop_reason\": null"));
+    assert_eq!(rejected_detail(&body).await, "claude_stop_none");
+}
+
+#[tokio::test]
+async fn retry_after_zero_is_now() {
+    assert_eq!(retry_at_for("0").await, Some(now()));
+}
+
+#[tokio::test]
+async fn retry_after_past_date_is_not_clamped() {
+    assert_eq!(
+        retry_at_for("Sat, 28 Feb 2026 08:00:00 GMT").await,
+        Some(Utc.with_ymd_and_hms(2026, 2, 28, 8, 0, 0).unwrap())
+    );
+}
+
+#[tokio::test]
+async fn retry_after_out_of_range_is_none() {
+    assert_eq!(retry_at_for("99999999999999999999").await, None);
+}
+
+#[tokio::test]
+async fn retry_after_honoured_on_503_and_529() {
+    for status in [503, 529] {
+        assert_eq!(
+            retry_at_for_status(status, ERROR_OVERLOADED, "120").await,
+            Some(Utc.with_ymd_and_hms(2026, 3, 1, 8, 2, 0).unwrap()),
+            "status {status}"
+        );
+    }
 }

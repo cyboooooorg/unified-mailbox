@@ -155,6 +155,14 @@ mod tests {
     }
 
     #[test]
+    fn key_with_control_character_does_not_panic_and_stays_sensitive() {
+        let key = Secret::new("bad\u{7f}key".to_string());
+        let map = headers(&config(ClaudeModel::Haiku55), &key);
+        assert!(map["x-api-key"].is_sensitive());
+        assert!(map.contains_key("anthropic-version"));
+    }
+
+    #[test]
     fn config_debug_hides_key() {
         let shown = format!("{:?}", config(ClaudeModel::Haiku55));
         assert!(!shown.contains(KEY));

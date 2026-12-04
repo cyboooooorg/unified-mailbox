@@ -55,4 +55,19 @@ mod tests {
         assert_eq!(schema["properties"]["summary"]["type"], "string");
         assert_eq!(schema["properties"]["reason"]["type"], "string");
     }
+
+    #[test]
+    fn schema_category_enum_follows_a_custom_tag_list() {
+        let mut tags = default_tags();
+        tags.reverse();
+        tags.truncate(3);
+        let keys: Vec<&str> = tags.iter().map(|t| t.key.as_str()).collect();
+        let default_keys: Vec<String> = default_tags()
+            .iter()
+            .map(|t| t.key.as_str().to_owned())
+            .collect();
+        assert_ne!(keys, default_keys[..3]);
+        let schema = output_schema(&tags);
+        assert_eq!(schema["properties"]["category"]["enum"], json!(keys));
+    }
 }
