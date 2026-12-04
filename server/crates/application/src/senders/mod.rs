@@ -130,6 +130,7 @@ mod tests {
             trusted_config: config.iter().map(|raw| pat(raw)).collect(),
             audit: Arc::new(crate::testing::InMemoryAudit::new()),
             audit_retention: domain::AuditRetention::DEFAULT,
+            classifier: Arc::new(crate::testing::ScriptedClassifier::new()),
         };
         Fixture {
             deps,

@@ -14,7 +14,9 @@ path = "src/main.rs"
 [dependencies]
 application.workspace = true
 axum.workspace = true
+claude-api.workspace = true
 chrono = { workspace = true, features = ["clock"] }
+classifier-prompt.workspace = true
 domain.workspace = true
 dotenvy.workspace = true
 events-memory.workspace = true

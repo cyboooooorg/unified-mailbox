@@ -5,6 +5,7 @@
 //! - [`audit`]: [`AuditLog`], the audit log's reads and purge.
 //! - [`classifier`]: [`Classifier`], classifies one mail.
 //! - [`clock`]: [`Clock`], the current time.
+//! - [`secret`]: [`Secret`], a credential that never shows in `Debug`.
 //! - [`secrets`]: [`SecretGenerator`], random bytes for tokens and codes.
 //! - [`devices`]: [`DeviceRepository`], paired devices and pairing codes.
 //! - [`jobs`]: [`JobRepository`], long operations and their progress.
@@ -20,6 +21,7 @@ pub mod clock;
 pub mod devices;
 pub mod events;
 pub mod jobs;
+pub mod secret;
 pub mod secrets;
 pub mod senders;
 pub mod settings;
@@ -31,6 +33,7 @@ pub use clock::*;
 pub use devices::*;
 pub use events::*;
 pub use jobs::*;
+pub use secret::*;
 pub use secrets::*;
 pub use senders::*;
 pub use settings::*;

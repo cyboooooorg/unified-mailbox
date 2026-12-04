@@ -17,9 +17,11 @@ use application::{
     CreatePairingCode, Deps, FlushJobEnds, PurgeAudit, RecoverJobs, SeedTags, UnsavedJobEnds,
 };
 use chrono::SecondsFormat;
+use claude_api::ClaudeApiClassifier;
 use cli::Command;
-use config::Config;
+use config::{ClassifierConfig, Config};
 use domain::{Actor, SystemTask, Tag, TagKey};
+use ports::Classifier;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -76,6 +78,17 @@ async fn main() -> ExitCode {
         archive = ?config.spam.archive.iter().map(|key| key.as_str()).collect::<Vec<_>>(),
         "store ready"
     );
+    let ClassifierConfig::AnthropicApi(claude) = &config.classifier;
+    if claude.api_key.is_none() {
+        tracing::warn!("ANTHROPIC_API_KEY is not set: the classifier is unavailable");
+    }
+    let classifier = match ClaudeApiClassifier::new(claude.clone(), Arc::new(system::SystemClock)) {
+        Ok(classifier) => Arc::new(classifier) as Arc<dyn Classifier>,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let deps = Deps {
         repo: store.clone(),
         clock: Arc::new(system::SystemClock),
@@ -91,6 +104,7 @@ async fn main() -> ExitCode {
         trusted_config: config.trusted_senders.clone(),
         audit: store.clone(),
         audit_retention: config.audit_retention,
+        classifier,
     };
 
     let code = match command {
@@ -381,6 +395,7 @@ mod tests {
             trusted_config: Default::default(),
             audit: Arc::new(application::testing::InMemoryAudit::new()),
             audit_retention: domain::AuditRetention::DEFAULT,
+            classifier: Arc::new(application::testing::ScriptedClassifier::new()),
         };
         (deps, jobs)
     }

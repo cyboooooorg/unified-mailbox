@@ -10,10 +10,13 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use classifier_prompt::MaxBodyChars;
+use claude_api::{ClaudeApiConfig, ClaudeModel, DEFAULT_BASE_URL, DEFAULT_TIMEOUT, Effort};
 use domain::{
     AuditRetention, SpamConfidence, SpamPolicy, TagError, TagKey, TrustedPattern,
     TrustedPatternError,
 };
+use ports::Secret;
 use sqlite::StoreConfig;
 use tracing_subscriber::EnvFilter;
 
@@ -26,7 +29,7 @@ const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8000";
 
 /// Every variable [`Config::from_vars`] reads. A process variable of one
 /// of these names whose value is not valid UTF-8 is an error, not skipped.
-pub const KNOWN_VARIABLES: [&str; 11] = [
+pub const KNOWN_VARIABLES: [&str; 16] = [
     "DATA_DIR",
     "KEY_FILE",
     "DRY_RUN",
@@ -38,6 +41,11 @@ pub const KNOWN_VARIABLES: [&str; 11] = [
     "LISTEN_ADDR",
     "CLIENT_DIR",
     "AUDIT_RETENTION_DAYS",
+    "CLASSIFIER_BACKEND",
+    "CLAUDE_MODEL",
+    "CLAUDE_EFFORT",
+    "MAX_BODY_CHARS",
+    "ANTHROPIC_API_KEY",
 ];
 
 /// Everything the server reads from its configuration.
@@ -58,6 +66,15 @@ pub struct Config {
     pub client_dir: Option<PathBuf>,
     /// How long the audit log keeps an entry.
     pub audit_retention: AuditRetention,
+    /// Which classifier backend runs, with its settings.
+    pub classifier: ClassifierConfig,
+}
+
+/// The classifier backend chosen by `CLASSIFIER_BACKEND`.
+#[derive(Clone, Debug)]
+pub enum ClassifierConfig {
+    /// Claude through the Messages API.
+    AnthropicApi(ClaudeApiConfig),
 }
 
 /// One invalid variable.
@@ -114,6 +131,7 @@ impl Config {
         let listen_addr = parser.socket_addr("LISTEN_ADDR", DEFAULT_LISTEN_ADDR);
         let client_dir = parser.client_dir("CLIENT_DIR");
         let audit_retention = parser.audit_retention("AUDIT_RETENTION_DAYS");
+        let classifier = parser.classifier();
 
         if !parser.errors.is_empty() {
             return Err(ConfigErrors(parser.errors));
@@ -135,6 +153,7 @@ impl Config {
             listen_addr,
             client_dir,
             audit_retention,
+            classifier,
         })
     }
 }
@@ -325,6 +344,82 @@ impl Parser<'_> {
         None
     }
 
+    /// The classifier backend and its settings. The API key is wrapped in
+    /// a `Secret` and never quoted in an error.
+    fn classifier(&mut self) -> ClassifierConfig {
+        match self.get("CLASSIFIER_BACKEND") {
+            None | Some("anthropic-api") => {}
+            Some(value) => {
+                let value = value.to_owned();
+                self.fail(
+                    "CLASSIFIER_BACKEND",
+                    &value,
+                    "a classifier backend (anthropic-api)",
+                );
+            }
+        }
+        let model = match self.get("CLAUDE_MODEL").map(str::to_owned) {
+            None => ClaudeModel::DEFAULT,
+            Some(value) => ClaudeModel::from_str_exact(&value).unwrap_or_else(|| {
+                let allowed = ClaudeModel::ALL.map(ClaudeModel::as_str).join(", ");
+                self.fail(
+                    "CLAUDE_MODEL",
+                    &value,
+                    &format!("a Claude model ({allowed})"),
+                );
+                ClaudeModel::DEFAULT
+            }),
+        };
+        let effort = match self.get("CLAUDE_EFFORT").map(str::to_owned) {
+            None => Effort::DEFAULT,
+            Some(value) => Effort::from_str_exact(&value).unwrap_or_else(|| {
+                let allowed = Effort::ALL.map(Effort::as_str).join(", ");
+                self.fail("CLAUDE_EFFORT", &value, &format!("an effort ({allowed})"));
+                Effort::DEFAULT
+            }),
+        };
+        let max_body_chars = match self.get("MAX_BODY_CHARS").map(str::to_owned) {
+            None => MaxBodyChars::DEFAULT,
+            Some(value) => value
+                .parse::<u32>()
+                .ok()
+                .and_then(MaxBodyChars::new)
+                .unwrap_or_else(|| {
+                    let expected = format!(
+                        "an integer from {} to {}",
+                        MaxBodyChars::MIN.get(),
+                        MaxBodyChars::MAX.get()
+                    );
+                    self.fail("MAX_BODY_CHARS", &value, &expected);
+                    MaxBodyChars::DEFAULT
+                }),
+        };
+        let api_key = self
+            .get("ANTHROPIC_API_KEY")
+            .map(str::to_owned)
+            .and_then(|key| {
+                if key.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+                    Some(Secret::new(key))
+                } else {
+                    // Never quote the value: it is a secret.
+                    self.errors.push(ConfigError {
+                        variable: "ANTHROPIC_API_KEY",
+                        message: "is not a valid API key (visible ASCII characters only)"
+                            .to_owned(),
+                    });
+                    None
+                }
+            });
+        ClassifierConfig::AnthropicApi(ClaudeApiConfig {
+            api_key,
+            model,
+            effort,
+            max_body_chars,
+            base_url: DEFAULT_BASE_URL.parse().expect("default base URL is valid"),
+            timeout: DEFAULT_TIMEOUT,
+        })
+    }
+
     fn log_filter(&mut self, name: &'static str) -> String {
         let Some(value) = self.get(name) else {
             return DEFAULT_LOG_FILTER.to_owned();
@@ -343,6 +438,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use claude_api::{ClaudeModel, Effort};
 
     // The check is a `debug_assert!`: a release build has none.
     #[cfg(debug_assertions)]
@@ -386,6 +482,108 @@ mod tests {
         assert_eq!(config.listen_addr, "127.0.0.1:8000".parse().unwrap());
         assert_eq!(config.client_dir, None);
         assert_eq!(config.audit_retention.days(), 30);
+        let ClassifierConfig::AnthropicApi(classifier) = &config.classifier;
+        assert_eq!(classifier.model, ClaudeModel::Haiku55);
+        assert_eq!(classifier.effort, Effort::Low);
+        assert_eq!(classifier.max_body_chars.get(), 2_000);
+        assert!(classifier.api_key.is_none());
+    }
+
+    fn classifier(config: &Config) -> &ClaudeApiConfig {
+        let ClassifierConfig::AnthropicApi(classifier) = &config.classifier;
+        classifier
+    }
+
+    #[test]
+    fn classifier_values_parsed() {
+        let config = Config::from_vars(&vars(&[
+            ("CLASSIFIER_BACKEND", " anthropic-api "),
+            ("CLAUDE_MODEL", "claude-opus-5-5"),
+            ("CLAUDE_EFFORT", "high"),
+            ("MAX_BODY_CHARS", "500"),
+            ("ANTHROPIC_API_KEY", " test-key-not-real "),
+        ]))
+        .unwrap();
+        let classifier = classifier(&config);
+        assert_eq!(classifier.model.as_str(), "claude-opus-5-5");
+        assert_eq!(classifier.effort, Effort::High);
+        assert_eq!(classifier.max_body_chars.get(), 500);
+        assert_eq!(
+            classifier.api_key.as_ref().unwrap().expose(),
+            "test-key-not-real"
+        );
+        assert_eq!(classifier.base_url.as_str(), "https://api.anthropic.com/");
+        assert_eq!(classifier.timeout, claude_api::DEFAULT_TIMEOUT);
+    }
+
+    #[test]
+    fn classifier_bounds() {
+        for value in ["199", "20001", "abc", "-1"] {
+            let errs = errors(&[("MAX_BODY_CHARS", value)]);
+            assert_eq!(errs.len(), 1, "{value}");
+            assert_eq!(errs[0].variable, "MAX_BODY_CHARS");
+            assert!(errs[0].to_string().contains("200 to 20000"), "{}", errs[0]);
+        }
+        for (value, expected) in [("200", 200), ("20000", 20_000)] {
+            let config = Config::from_vars(&vars(&[("MAX_BODY_CHARS", value)])).unwrap();
+            assert_eq!(classifier(&config).max_body_chars.get(), expected);
+        }
+    }
+
+    #[test]
+    fn classifier_lists() {
+        for (name, value, allowed) in [
+            ("CLAUDE_MODEL", "claude-3-haiku", "claude-haiku-5-5"),
+            ("CLAUDE_EFFORT", "max", "low"),
+            ("CLASSIFIER_BACKEND", "claude-code", "anthropic-api"),
+        ] {
+            let errs = errors(&[(name, value)]);
+            assert_eq!(errs.len(), 1, "{name}");
+            assert_eq!(errs[0].variable, name);
+            assert!(errs[0].message.contains(value), "{}", errs[0]);
+            assert!(errs[0].message.contains(allowed), "{}", errs[0]);
+        }
+    }
+
+    #[test]
+    fn key_with_invalid_characters_is_rejected_without_quoting_it() {
+        for key in ["abc\u{7f}def", "cl\u{e9}", "with space", "tab\tkey"] {
+            let errs = errors(&[("ANTHROPIC_API_KEY", key)]);
+            assert_eq!(errs.len(), 1, "{key:?}");
+            assert_eq!(errs[0].variable, "ANTHROPIC_API_KEY");
+            assert_eq!(
+                errs[0].message,
+                "is not a valid API key (visible ASCII characters only)"
+            );
+            assert!(!format!("{:?} {}", errs[0], errs[0]).contains(key.trim()));
+        }
+    }
+
+    #[test]
+    fn max_body_chars_is_trimmed() {
+        let config = Config::from_vars(&vars(&[("MAX_BODY_CHARS", " 500 ")])).unwrap();
+        assert_eq!(classifier(&config).max_body_chars.get(), 500);
+    }
+
+    #[test]
+    fn blank_key_is_none() {
+        let config = Config::from_vars(&vars(&[("ANTHROPIC_API_KEY", "   ")])).unwrap();
+        assert!(classifier(&config).api_key.is_none());
+    }
+
+    #[test]
+    fn key_never_in_errors_or_debug() {
+        let key = "test-key-not-real-0001";
+        let pairs = [
+            ("ANTHROPIC_API_KEY", key),
+            ("CLAUDE_MODEL", "nope"),
+            ("MAX_BODY_CHARS", "1"),
+        ];
+        for error in errors(&pairs) {
+            assert!(!format!("{error:?} {error}").contains(key));
+        }
+        let config = Config::from_vars(&vars(&pairs[..1])).unwrap();
+        assert!(!format!("{config:?}").contains(key));
     }
 
     #[test]

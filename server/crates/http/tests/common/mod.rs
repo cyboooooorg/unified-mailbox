@@ -89,6 +89,7 @@ fn harness_parts(
                 .collect(),
             audit,
             audit_retention: domain::AuditRetention::DEFAULT,
+            classifier: Arc::new(application::testing::ScriptedClassifier::new()),
         },
         shutdown_rx,
     );

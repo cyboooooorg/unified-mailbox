@@ -1,0 +1,28 @@
+[package]
+name = "claude-api"
+description = "Classifier adapter over the Claude Messages API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+classifier-prompt.workspace = true
+domain.workspace = true
+ports.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+wiremock.workspace = true
+application = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

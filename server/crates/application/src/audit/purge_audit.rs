@@ -63,6 +63,7 @@ mod tests {
             trusted_config: BTreeSet::new(),
             audit: audit.clone(),
             audit_retention: AuditRetention::new(7).unwrap(),
+            classifier: Arc::new(crate::testing::ScriptedClassifier::new()),
         };
         let deleted = PurgeAudit::new(deps).execute().await.unwrap();
         assert_eq!(deleted, 0);

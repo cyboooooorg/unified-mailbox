@@ -5,8 +5,8 @@ use domain::{AuditRetention, TagKey, TrustedPattern};
 
 use crate::jobs::UnsavedJobEnds;
 use ports::{
-    AuditLog, Clock, DeviceRepository, EventBus, JobRepository, KnownSenders, SecretGenerator,
-    SettingsRepository, TagRepository, TrustedSenderRepository,
+    AuditLog, Classifier, Clock, DeviceRepository, EventBus, JobRepository, KnownSenders,
+    SecretGenerator, SettingsRepository, TagRepository, TrustedSenderRepository,
 };
 
 /// What the use cases need, injected by `app`.
@@ -30,4 +30,6 @@ pub struct Deps {
     pub audit: Arc<dyn AuditLog>,
     /// How long audit entries are kept.
     pub audit_retention: AuditRetention,
+    /// Classifies mails; used from #22.
+    pub classifier: Arc<dyn Classifier>,
 }

@@ -36,6 +36,7 @@ const ALLOWED_WORKSPACE_DEPS: &[(&str, &[&str])] = &[
     ("domain", &[]),
     ("ports", &["domain"]),
     ("application", &["domain", "ports"]),
+    ("classifier-prompt", &["domain", "ports"]),
 ];
 
 fn metadata() -> Metadata {
