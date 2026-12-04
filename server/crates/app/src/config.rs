@@ -396,7 +396,20 @@ impl Parser<'_> {
         };
         let api_key = self
             .get("ANTHROPIC_API_KEY")
-            .map(|key| Secret::new(key.to_owned()));
+            .map(str::to_owned)
+            .and_then(|key| {
+                if key.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+                    Some(Secret::new(key))
+                } else {
+                    // Never quote the value: it is a secret.
+                    self.errors.push(ConfigError {
+                        variable: "ANTHROPIC_API_KEY",
+                        message: "is not a valid API key (visible ASCII characters only)"
+                            .to_owned(),
+                    });
+                    None
+                }
+            });
         ClassifierConfig::AnthropicApi(ClaudeApiConfig {
             api_key,
             model,
@@ -530,6 +543,26 @@ mod tests {
             assert!(errs[0].message.contains(value), "{}", errs[0]);
             assert!(errs[0].message.contains(allowed), "{}", errs[0]);
         }
+    }
+
+    #[test]
+    fn key_with_invalid_characters_is_rejected_without_quoting_it() {
+        for key in ["abc\u{7f}def", "cl\u{e9}", "with space", "tab\tkey"] {
+            let errs = errors(&[("ANTHROPIC_API_KEY", key)]);
+            assert_eq!(errs.len(), 1, "{key:?}");
+            assert_eq!(errs[0].variable, "ANTHROPIC_API_KEY");
+            assert_eq!(
+                errs[0].message,
+                "is not a valid API key (visible ASCII characters only)"
+            );
+            assert!(!format!("{:?} {}", errs[0], errs[0]).contains(key.trim()));
+        }
+    }
+
+    #[test]
+    fn max_body_chars_is_trimmed() {
+        let config = Config::from_vars(&vars(&[("MAX_BODY_CHARS", " 500 ")])).unwrap();
+        assert_eq!(classifier(&config).max_body_chars.get(), 500);
     }
 
     #[test]

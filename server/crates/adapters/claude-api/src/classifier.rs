@@ -18,6 +18,11 @@ use crate::pricing::price;
 use crate::request::{headers, request_body};
 use crate::response::{ApiError, ApiResponse};
 
+/// The HTTP client could not be built (for example, no TLS backend).
+#[derive(Debug, thiserror::Error)]
+#[error("cannot build the HTTP client")]
+pub struct ClientBuildError;
+
 /// Classifies mails through the Anthropic Messages API.
 pub struct ClaudeApiClassifier {
     config: ClaudeApiConfig,
@@ -27,16 +32,18 @@ pub struct ClaudeApiClassifier {
 
 impl ClaudeApiClassifier {
     /// Builds the HTTP client once, with the configured timeout.
-    pub fn new(config: ClaudeApiConfig, clock: Arc<dyn Clock>) -> Self {
+    pub fn new(config: ClaudeApiConfig, clock: Arc<dyn Clock>) -> Result<Self, ClientBuildError> {
         let client = reqwest::Client::builder()
             .timeout(config.timeout)
             .build()
-            .expect("a client with only a timeout always builds");
-        Self {
+            // The source error is dropped on purpose: keep any text it
+            // carries out of logs.
+            .map_err(|_| ClientBuildError)?;
+        Ok(Self {
             config,
             client,
             clock,
-        }
+        })
     }
 
     fn endpoint(&self) -> Result<reqwest::Url, ClassifierError> {
@@ -93,9 +100,11 @@ impl ClaudeApiClassifier {
         request: &ClassifyRequest,
     ) -> Result<ClassifierOutcome, ClassifierError> {
         let usage = Usage {
-            input_tokens: response.usage.input_tokens
-                + response.usage.cache_creation_input_tokens
-                + response.usage.cache_read_input_tokens,
+            input_tokens: response
+                .usage
+                .input_tokens
+                .saturating_add(response.usage.cache_creation_input_tokens)
+                .saturating_add(response.usage.cache_read_input_tokens),
             output_tokens: response.usage.output_tokens,
             served_model: Some(response.model.clone()),
             billing: Billing::Api,

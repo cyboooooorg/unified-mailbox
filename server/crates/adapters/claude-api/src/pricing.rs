@@ -86,11 +86,22 @@ pub(crate) fn price(served_model: &str, usage: &ApiUsage) -> Cost {
         );
         OPUS
     };
+    // Saturating: absurd usage numbers must not panic the worker.
     Cost::from_nanodollars(
-        usage.input_tokens * rates.input
-            + usage.output_tokens * rates.output
-            + usage.cache_creation_input_tokens * rates.cache_write
-            + usage.cache_read_input_tokens * rates.cache_read,
+        usage
+            .input_tokens
+            .saturating_mul(rates.input)
+            .saturating_add(usage.output_tokens.saturating_mul(rates.output))
+            .saturating_add(
+                usage
+                    .cache_creation_input_tokens
+                    .saturating_mul(rates.cache_write),
+            )
+            .saturating_add(
+                usage
+                    .cache_read_input_tokens
+                    .saturating_mul(rates.cache_read),
+            ),
     )
 }
 
@@ -109,6 +120,15 @@ mod tests {
 
     fn nano(model: &str, u: ApiUsage) -> u64 {
         price(model, &u).nanodollars()
+    }
+
+    #[test]
+    fn huge_usage_saturates() {
+        let huge = u64::MAX;
+        assert_eq!(
+            nano("claude-haiku-5-5", usage(huge, huge, huge, huge)),
+            u64::MAX
+        );
     }
 
     #[test]

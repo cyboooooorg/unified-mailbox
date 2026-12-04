@@ -111,7 +111,7 @@ from (`server/.env` with the command above) to start.
 | `CLAUDE_MODEL` | `claude-haiku-5-5` | Model that classifies: `claude-haiku-5-5`, `claude-sonnet-5-5` or `claude-opus-5-5`. |
 | `CLAUDE_EFFORT` | `low` | Reasoning effort: `low`, `medium` or `high`. |
 | `MAX_BODY_CHARS` | `2000` | Characters of a mail body sent to the classifier (200 to 20000). |
-| `ANTHROPIC_API_KEY` | unset | Anthropic API key. A secret, never logged. Unset: the server runs but classifies nothing. |
+| `ANTHROPIC_API_KEY` | unset | Anthropic API key. Visible ASCII only (else the server refuses to start). A secret, never logged. Unset: the server runs but classifies nothing. |
 | `RUST_LOG` | `info` | Log filter, in [`tracing-subscriber` `EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) syntax, such as `info,sqlite=debug`. Logs go to stderr. |
 
 Each later feature adds its variables to this table and to

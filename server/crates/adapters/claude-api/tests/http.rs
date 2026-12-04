@@ -20,6 +20,7 @@ const SUBJECT: &str = "Quarterly zebra invoice";
 
 const END_TURN: &str = include_str!("fixtures/end_turn.json");
 const END_TURN_OPUS: &str = include_str!("fixtures/end_turn_opus.json");
+const USAGE_OVERFLOW: &str = include_str!("fixtures/usage_overflow.json");
 const REFUSAL: &str = include_str!("fixtures/refusal.json");
 const MAX_TOKENS: &str = include_str!("fixtures/max_tokens.json");
 const OUTSIDE_TAGS: &str = include_str!("fixtures/category_outside_tags.json");
@@ -46,7 +47,7 @@ fn config(server: &MockServer, model: ClaudeModel) -> ClaudeApiConfig {
 }
 
 fn classifier(config: ClaudeApiConfig) -> ClaudeApiClassifier {
-    ClaudeApiClassifier::new(config, Arc::new(FixedClock::new(now())))
+    ClaudeApiClassifier::new(config, Arc::new(FixedClock::new(now()))).unwrap()
 }
 
 fn request() -> ClassifyRequest {
@@ -129,6 +130,15 @@ async fn served_model_from_response() {
     assert_eq!(usage.served_model.as_deref(), Some("claude-opus-4-8"));
     // 1,000 x 4,000 + 50 x 20,000: the unknown model is priced as Opus.
     assert_eq!(usage.cost, Some(Cost::from_nanodollars(5_000_000)));
+}
+
+#[tokio::test]
+async fn huge_usage_saturates_instead_of_panicking() {
+    let Ok(ClassifierOutcome::Classified { usage, .. }) = run(200, USAGE_OVERFLOW).await else {
+        panic!("expected Classified");
+    };
+    assert_eq!(usage.input_tokens, u64::MAX);
+    assert_eq!(usage.cost, Some(Cost::from_nanodollars(u64::MAX)));
 }
 
 #[tokio::test]
@@ -330,6 +340,14 @@ async fn no_tags_is_failed() {
         })
     );
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[test]
+fn client_build_error_message_is_fixed() {
+    assert_eq!(
+        claude_api::ClientBuildError.to_string(),
+        "cannot build the HTTP client"
+    );
 }
 
 #[tokio::test]

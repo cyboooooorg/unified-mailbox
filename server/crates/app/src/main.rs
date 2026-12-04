@@ -82,10 +82,13 @@ async fn main() -> ExitCode {
     if claude.api_key.is_none() {
         tracing::warn!("ANTHROPIC_API_KEY is not set: the classifier is unavailable");
     }
-    let classifier: Arc<dyn Classifier> = Arc::new(ClaudeApiClassifier::new(
-        claude.clone(),
-        Arc::new(system::SystemClock),
-    ));
+    let classifier = match ClaudeApiClassifier::new(claude.clone(), Arc::new(system::SystemClock)) {
+        Ok(classifier) => Arc::new(classifier) as Arc<dyn Classifier>,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let deps = Deps {
         repo: store.clone(),
         clock: Arc::new(system::SystemClock),

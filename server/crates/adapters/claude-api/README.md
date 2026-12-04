@@ -16,7 +16,7 @@ Tokio runtime.
 ```rust
 use claude_api::{ClaudeModel, Effort};
 
-// let classifier = ClaudeApiClassifier::new(config, clock);
+// let classifier = ClaudeApiClassifier::new(config, clock)?;
 // let outcome = classifier.classify(&request).await;
 let model = ClaudeModel::from_str_exact("claude-haiku-5-5").unwrap();
 assert_eq!(model.as_str(), "claude-haiku-5-5");
@@ -67,7 +67,7 @@ rates (Opus) and logs a warning.
 ## Outcomes and errors
 
 `ClaudeApiClassifier::new(config, clock)` builds one HTTP client with
-the configured timeout. `classify` posts to `{base_url}/v1/messages`.
+the configured timeout and returns `ClientBuildError` if it cannot. `classify` posts to `{base_url}/v1/messages`.
 Before any request: no key gives `Unavailable` (`anthropic_api_key_missing`),
 no tags gives `Failed` (`classifier_no_tags`).
 
