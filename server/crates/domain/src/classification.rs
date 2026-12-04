@@ -96,8 +96,8 @@ impl Classification {
     /// The category must be the exact key of one of `tags` (so never the
     /// reserved `unknown`) and the priority a known code; the spam
     /// confidence is clamped to 0..=100; `summary` and `reason` are made
-    /// plain text (markup tags and unbalanced trailing braces removed,
-    /// whitespace collapsed) and cut to [`Self::TEXT_MAX_CHARS`]
+    /// plain text (markup tags and trailing symbols removed, whitespace
+    /// collapsed) and cut to [`Self::TEXT_MAX_CHARS`]
     /// characters.
     pub fn from_answer(answer: ClassifierAnswer, tags: &[Tag]) -> Result<Self, AnswerError> {
         let category = tags
@@ -120,8 +120,9 @@ impl Classification {
 
 /// Plain text: each markup tag (`<`, an optional `/`, an ASCII letter, up
 /// to the next `>`) becomes a space, whitespace runs collapse to one
-/// space, and closing braces left unbalanced at the end are dropped. A
-/// model at low effort sometimes ends a summary with `</br>` or `}`.
+/// space, and trailing symbols ([`TRAILING_JUNK`], and closing braces
+/// left unbalanced) are dropped. A model at low effort sometimes ends a
+/// summary with `</br>`, `}`, `*` or `} {`.
 fn plain_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
@@ -143,12 +144,22 @@ fn plain_text(raw: &str) -> String {
     }
     out.push_str(rest);
     let mut text = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    while text.ends_with('}') && text.matches('}').count() > text.matches('{').count() {
+    while let Some(last) = text.chars().last() {
+        let junk = TRAILING_JUNK.contains(last)
+            || (last == '}' && text.matches('}').count() > text.matches('{').count());
+        if !junk {
+            break;
+        }
         text.pop();
         text.truncate(text.trim_end().len());
     }
     text
 }
+
+/// Symbols a sentence never ends with, dropped from the end of a text.
+/// Closing quotes, parentheses and brackets are kept; `}` is dropped only
+/// when unbalanced.
+const TRAILING_JUNK: &str = "{*#_|`~^=+/\\<>";
 
 /// Plain text ([`plain_text`]), cut to [`Classification::TEXT_MAX_CHARS`]
 /// characters, and trimmed again so the cut leaves no trailing space.
@@ -399,6 +410,19 @@ mod tests {
         assert_eq!(texts("Ne pas suivre le lien.}"), "Ne pas suivre le lien.");
         assert_eq!(texts("Code {x}"), "Code {x}");
         assert_eq!(texts("Two }}"), "Two");
+    }
+
+    #[test]
+    fn trailing_symbols_are_dropped() {
+        // Both seen from Haiku 5.5 at effort low on a real call.
+        assert_eq!(texts("Avant le gel.*"), "Avant le gel.");
+        assert_eq!(texts("Menace de suspension.} {"), "Menace de suspension.");
+        assert_eq!(texts("Mixed junk. #|~^=+/\\<>_`"), "Mixed junk.");
+        assert_eq!(
+            texts("Il a dit « oui » (enfin)."),
+            "Il a dit « oui » (enfin)."
+        );
+        assert_eq!(texts("Liste [a, b]"), "Liste [a, b]");
     }
 
     #[test]

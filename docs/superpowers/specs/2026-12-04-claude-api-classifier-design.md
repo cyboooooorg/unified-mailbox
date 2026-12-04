@@ -122,10 +122,14 @@ From `app/classifier.py`, `app/claude_code.py`, `app/config.py`,
   what slips through, before the trim and the 300-character cut:
   each markup tag (`<`, an optional `/`, an ASCII letter, up to the
   next `>`) becomes a space, whitespace runs collapse to one space,
-  and closing braces left unbalanced at the end are dropped. A `<`
-  not followed by a letter (`a < b`) stays. Found on `develop` with
-  a real call (Haiku 5.5, effort `low`): summaries ending in `</br>`
-  and `}`. Mailbot stored the text as returned.
+  and symbols a sentence never ends with are dropped from the end
+  (opening brace, asterisk, hash, underscore, pipe, backtick, tilde,
+  caret, equals, plus, slash, backslash, angle brackets, and a closing
+  brace when unbalanced; closing quotes, parentheses and brackets
+  stay). A `<` not followed
+  by a letter (`a < b`) stays. Found on `develop` with real calls
+  (Haiku 5.5, effort `low`): summaries ending in `</br>`, `}`, `*`
+  and `} {`. Mailbot stored the text as returned.
 - The whole `From:` value (`{sender_name} <{sender}>`) is fenced as one
   string. Mailbot fenced the name and the address apart and wrote the
   brackets around them (`classifier.py:269`), so a sender address such
