@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use classifier_prompt::MaxBodyChars;
 use claude_api::{ClaudeApiConfig, ClaudeModel, DEFAULT_BASE_URL, DEFAULT_TIMEOUT, Effort};
 use domain::{
-    AuditRetention, SpamConfidence, SpamPolicy, TagError, TagKey, TrustedPattern,
+    AuditRetention, Budget, SpamConfidence, SpamPolicy, TagError, TagKey, TrustedPattern,
     TrustedPatternError,
 };
 use ports::Secret;
@@ -29,7 +29,7 @@ const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8000";
 
 /// Every variable [`Config::from_vars`] reads. A process variable of one
 /// of these names whose value is not valid UTF-8 is an error, not skipped.
-pub const KNOWN_VARIABLES: [&str; 16] = [
+pub const KNOWN_VARIABLES: [&str; 17] = [
     "DATA_DIR",
     "KEY_FILE",
     "DRY_RUN",
@@ -44,6 +44,7 @@ pub const KNOWN_VARIABLES: [&str; 16] = [
     "CLASSIFIER_BACKEND",
     "CLAUDE_MODEL",
     "CLAUDE_EFFORT",
+    "CLAUDE_BUDGET",
     "MAX_BODY_CHARS",
     "ANTHROPIC_API_KEY",
 ];
@@ -68,6 +69,8 @@ pub struct Config {
     pub audit_retention: AuditRetention,
     /// Which classifier backend runs, with its settings.
     pub classifier: ClassifierConfig,
+    /// `CLAUDE_BUDGET`: what the classifier may spend per UTC month.
+    pub budget: Budget,
 }
 
 /// The classifier backend chosen by `CLASSIFIER_BACKEND`.
@@ -132,6 +135,7 @@ impl Config {
         let client_dir = parser.client_dir("CLIENT_DIR");
         let audit_retention = parser.audit_retention("AUDIT_RETENTION_DAYS");
         let classifier = parser.classifier();
+        let budget = parser.budget("CLAUDE_BUDGET");
 
         if !parser.errors.is_empty() {
             return Err(ConfigErrors(parser.errors));
@@ -154,6 +158,7 @@ impl Config {
             client_dir,
             audit_retention,
             classifier,
+            budget,
         })
     }
 }
@@ -238,6 +243,24 @@ impl Parser<'_> {
                 let value = value.to_owned();
                 self.fail(name, &value, "an integer from 1 to 3650");
                 AuditRetention::DEFAULT
+            }
+        }
+    }
+
+    fn budget(&mut self, name: &'static str) -> Budget {
+        let Some(value) = self.get(name) else {
+            return Budget::DEFAULT;
+        };
+        match value
+            .parse::<u32>()
+            .ok()
+            .and_then(|n| Budget::from_dollars(n).ok())
+        {
+            Some(budget) => budget,
+            None => {
+                let value = value.to_owned();
+                self.fail(name, &value, "an integer from 0 to 1000");
+                Budget::DEFAULT
             }
         }
     }
@@ -439,6 +462,7 @@ mod tests {
 
     use super::*;
     use claude_api::{ClaudeModel, Effort};
+    use domain::Cost;
 
     // The check is a `debug_assert!`: a release build has none.
     #[cfg(debug_assertions)]
@@ -744,6 +768,32 @@ mod tests {
             assert_eq!(errs.len(), 1, "{value}");
             assert_eq!(errs[0].variable, "AUDIT_RETENTION_DAYS");
             assert!(errs[0].to_string().contains("1 to 3650"), "{}", errs[0]);
+        }
+    }
+
+    #[test]
+    fn claude_budget_bounds() {
+        let config = Config::from_vars(&vars(&[])).unwrap();
+        assert_eq!(config.budget, Budget::Unlimited);
+        for (value, expected) in [
+            ("0", Budget::Unlimited),
+            (
+                "1000",
+                Budget::Monthly(Cost::from_nanodollars(1_000_000_000_000)),
+            ),
+            (
+                " 50 ",
+                Budget::Monthly(Cost::from_nanodollars(50_000_000_000)),
+            ),
+        ] {
+            let config = Config::from_vars(&vars(&[("CLAUDE_BUDGET", value)])).unwrap();
+            assert_eq!(config.budget, expected, "{value}");
+        }
+        for value in ["1001", "-1", "abc", "1.5"] {
+            let errs = errors(&[("CLAUDE_BUDGET", value)]);
+            assert_eq!(errs.len(), 1, "{value}");
+            assert_eq!(errs[0].variable, "CLAUDE_BUDGET");
+            assert!(errs[0].to_string().contains("0 to 1000"), "{}", errs[0]);
         }
     }
 

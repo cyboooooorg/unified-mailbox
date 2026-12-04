@@ -1117,3 +1117,18 @@ impl AuditLog for InMemoryAudit {
         Ok(0)
     }
 }
+
+/// A gate over doubles of its own and no budget, for `Deps` literals whose
+/// tests never classify.
+pub fn idle_gate() -> std::sync::Arc<crate::ClassifierGate> {
+    use std::sync::Arc;
+    Arc::new(crate::ClassifierGate::new(
+        Arc::new(ScriptedClassifier::new()),
+        Arc::new(FixedClock::new(
+            chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 1, 1, 0, 0, 0).unwrap(),
+        )),
+        Arc::new(InMemoryClassifierSpend::new()),
+        Arc::new(RecordingBus::new()),
+        domain::Budget::Unlimited,
+    ))
+}

@@ -5,15 +5,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use application::testing::{
-    FixedClock, InMemoryAudit, InMemoryDevices, InMemoryJobs, InMemoryKnownSenders,
-    InMemorySettings, InMemoryTags, InMemoryTrustedSenders, SeqSecrets,
+    FixedClock, InMemoryAudit, InMemoryClassifierSpend, InMemoryDevices, InMemoryJobs,
+    InMemoryKnownSenders, InMemorySettings, InMemoryTags, InMemoryTrustedSenders,
+    ScriptedClassifier, SeqSecrets,
 };
-use application::{Deps, UnsavedJobEnds};
+use application::{ClassifierGate, Deps, UnsavedJobEnds};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, Response};
 use chrono::{TimeZone, Utc};
-use domain::{TagKey, TrustedPattern};
+use domain::{Budget, TagKey, TrustedPattern};
 use events_memory::MemoryBus;
 use http_api::AppState;
 use tower::ServiceExt;
@@ -27,6 +28,9 @@ pub struct Harness {
     pub settings: Arc<InMemorySettings>,
     pub trusted: Arc<InMemoryTrustedSenders>,
     pub bus: Arc<MemoryBus>,
+    pub spend: Arc<InMemoryClassifierSpend>,
+    pub classifier: Arc<ScriptedClassifier>,
+    pub gate: Arc<ClassifierGate>,
     pub shutdown: tokio::sync::watch::Sender<bool>,
 }
 
@@ -37,28 +41,49 @@ pub fn harness() -> Harness {
 /// A harness and its audit log double, to set the page `GET /audit` returns.
 pub fn harness_with_audit() -> (Harness, Arc<InMemoryAudit>) {
     let audit = Arc::new(InMemoryAudit::new());
-    (harness_parts(64, &[], audit.clone()).0, audit)
+    (
+        harness_parts(64, &[], audit.clone(), Budget::Unlimited).0,
+        audit,
+    )
 }
 
 /// A harness and its repository, to make the storage fail.
 pub fn harness_with() -> (Harness, Arc<InMemoryDevices>) {
-    harness_parts(64, &[], Arc::new(InMemoryAudit::new()))
+    harness_parts(64, &[], Arc::new(InMemoryAudit::new()), Budget::Unlimited)
 }
 
 /// A harness whose configuration trusts `patterns` (`TRUSTED_SENDERS`).
 pub fn harness_trusting(patterns: &[&str]) -> Harness {
-    harness_parts(64, patterns, Arc::new(InMemoryAudit::new())).0
+    harness_parts(
+        64,
+        patterns,
+        Arc::new(InMemoryAudit::new()),
+        Budget::Unlimited,
+    )
+    .0
 }
 
 /// A harness whose event bus keeps only `capacity` events per subscriber.
 pub fn harness_with_bus_capacity(capacity: usize) -> Harness {
-    harness_parts(capacity, &[], Arc::new(InMemoryAudit::new())).0
+    harness_parts(
+        capacity,
+        &[],
+        Arc::new(InMemoryAudit::new()),
+        Budget::Unlimited,
+    )
+    .0
+}
+
+/// A harness whose classifier gate enforces `budget`.
+pub fn harness_with_budget(budget: Budget) -> Harness {
+    harness_parts(64, &[], Arc::new(InMemoryAudit::new()), budget).0
 }
 
 fn harness_parts(
     capacity: usize,
     trusted: &[&str],
     audit: Arc<InMemoryAudit>,
+    budget: Budget,
 ) -> (Harness, Arc<InMemoryDevices>) {
     let repo = Arc::new(InMemoryDevices::new());
     let clock = Arc::new(FixedClock::new(
@@ -69,6 +94,15 @@ fn harness_parts(
     let tags = Arc::new(InMemoryTags::with_defaults());
     let settings = Arc::new(InMemorySettings::new());
     let senders = Arc::new(InMemoryTrustedSenders::new());
+    let spend = Arc::new(InMemoryClassifierSpend::new());
+    let classifier = Arc::new(ScriptedClassifier::new());
+    let gate = Arc::new(ClassifierGate::new(
+        classifier.clone(),
+        clock.clone(),
+        spend.clone(),
+        bus.clone(),
+        budget,
+    ));
     let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
     let state = AppState::new(
         Deps {
@@ -89,7 +123,8 @@ fn harness_parts(
                 .collect(),
             audit,
             audit_retention: domain::AuditRetention::DEFAULT,
-            classifier: Arc::new(application::testing::ScriptedClassifier::new()),
+            classifier: gate.clone(),
+            classifier_spend: spend.clone(),
         },
         shutdown_rx,
     );
@@ -102,6 +137,9 @@ fn harness_parts(
         settings,
         trusted: senders,
         bus,
+        spend,
+        classifier,
+        gate,
         shutdown,
     };
     (harness, repo)

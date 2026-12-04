@@ -49,7 +49,8 @@ mod tests {
             trusted_config: Default::default(),
             audit: Arc::new(crate::testing::InMemoryAudit::new()),
             audit_retention: domain::AuditRetention::DEFAULT,
-            classifier: Arc::new(crate::testing::ScriptedClassifier::new()),
+            classifier: crate::testing::idle_gate(),
+            classifier_spend: Arc::new(crate::testing::InMemoryClassifierSpend::new()),
         };
         Fixture {
             deps,

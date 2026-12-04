@@ -107,6 +107,7 @@ from (`server/.env` with the command above) to start.
 | `LISTEN_ADDR` | `127.0.0.1:8000` | Socket address (`host:port`, IPv6 as `[::1]:8000`) the API listens on. Behind Tailscale, keep the loopback address and expose it with `tailscale serve`, or use the tailnet address. In Docker, use `0.0.0.0:8000` and publish the port on the tailnet interface only. |
 | `CLIENT_DIR` | empty | Directory of the built web client, served on every path outside `/api`. It must hold an `index.html`, or the server refuses to start. Unset: the API only. See [Web client](#web-client). |
 | `AUDIT_RETENTION_DAYS` | `30` | Days the audit log keeps an entry (1 to 3650). See [Audit log](#audit-log). |
+| `CLAUDE_BUDGET` | `0` | Whole US dollars per UTC month the classifier may spend through the API (0 to 1000, 0 = unlimited). Counted from the price table of the adapter; the Claude subscription never counts. |
 | `CLASSIFIER_BACKEND` | `anthropic-api` | Which classifier runs. Only `anthropic-api` (Claude through the Messages API) exists. |
 | `CLAUDE_MODEL` | `claude-haiku-5-5` | Model that classifies: `claude-haiku-5-5`, `claude-sonnet-5-5` or `claude-opus-5-5`. |
 | `CLAUDE_EFFORT` | `low` | Reasoning effort: `low`, `medium` or `high`. |
