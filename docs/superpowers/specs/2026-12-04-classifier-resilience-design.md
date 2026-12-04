@@ -121,7 +121,9 @@ carries no mail identity): it is a separate `MailFailures`, used by
   down).
 - Delay 1 min, doubling, capped at 30 min; the error's `retry_at` wins
   when later, without changing the delay sequence; a successful call
-  resets both.
+  resets the delay, and ends the pause only when its end has passed:
+  a call sent before a `retry-after` that succeeds afterwards does not
+  lift it (deviation found in review; Mailbot reset both).
 - `Rejected`: no pause; #22 indexes the mail without AI at once.
 - `Unavailable`: pause; the mail is not counted and is retried later
   (#18).
@@ -243,10 +245,16 @@ GateError>`:
    logged (`error`) and swallowed: the answer is valid and is returned; the
    spend is under-counted by that call. The spend is recorded even with
    an unlimited budget, for the status.
-5. Pause state: `Ok` and `Rejected` reset it; `Unavailable` and
-   `Failed` set `delay = Backoff::next(delay)` and `paused_until =
-   pause_end(now, delay, retry_at)` (`Failed` has no `retry_at`), with a
-   `warn` log (detail only, never mail content).
+5. Pause state: `Ok` and `Rejected` reset `delay` and clear
+   `paused_until` only when it is not in the future; `Unavailable` and
+   `Failed` set `delay = Backoff::next(delay)` and `paused_until =` the
+   later of the current end and `pause_end(now, delay, retry_at)`
+   (`Failed` has no `retry_at`; `now` is read after the call), with a
+   `warn` log (detail and end, never mail content).
+
+The pause is checked again after the budget read (step 2), which
+awaits: a pause set meanwhile stops the call. `mark` is called only
+when the date it sets is still empty in the spend just read or added.
 6. Return the outcome, or `Err(Classifier(error))`.
 
 `GateError`: `Paused { until }`, `OverBudget`, `Classifier(ClassifierError)`,
@@ -268,8 +276,11 @@ Use case returning `{ month, spent: Cost, budget: Budget, warned:
 bool, reached: bool, paused_until }` from the repository and the gate.
 Read only: the month is the clock's current UTC month, and a month
 without a row reads as zero spend and no marks (no row is created).
-`warned` and `reached` are the persisted marks; with an unlimited
-budget they stay `false`.
+`warned` and `reached` come from the current budget's level for the
+spend (`Warning` or above, `Reached`), not from the stored marks: after
+a restart with a higher or unlimited budget they follow it. The marks
+only keep each event to one per month; a raised budget crossed again
+the same month sends no new event.
 
 ### `Deps`
 
