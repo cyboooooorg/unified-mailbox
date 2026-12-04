@@ -2,9 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use application::{
-    AddTrustedSender, AuthenticateDevice, CreatePairingCode, CreateTag, DeleteTag, Deps,
-    DeviceIsActive, GetJob, GetLanguage, ListActiveJobs, ListAudit, ListDevices, ListTags,
-    ListTrustedSenders, PairDevice, RemoveTrustedSender, RevokeDevice, SetLanguage,
+    AddTrustedSender, AuthenticateDevice, ClassifierStatus, CreatePairingCode, CreateTag,
+    DeleteTag, Deps, DeviceIsActive, GetJob, GetLanguage, ListActiveJobs, ListAudit, ListDevices,
+    ListTags, ListTrustedSenders, PairDevice, RemoveTrustedSender, RevokeDevice, SetLanguage,
     SubscribeEvents, UpdateTag,
 };
 
@@ -30,6 +30,7 @@ pub struct AppState {
     pub list_trusted_senders: Arc<ListTrustedSenders>,
     pub add_trusted_sender: Arc<AddTrustedSender>,
     pub remove_trusted_sender: Arc<RemoveTrustedSender>,
+    pub classifier_status: Arc<ClassifierStatus>,
     /// Turns `true` when the server starts shutting down.
     pub shutdown: tokio::sync::watch::Receiver<bool>,
     /// How often an idle event stream sends a ping.
@@ -57,7 +58,8 @@ impl AppState {
             list_audit: Arc::new(ListAudit::new(deps.clone())),
             list_trusted_senders: Arc::new(ListTrustedSenders::new(deps.clone())),
             add_trusted_sender: Arc::new(AddTrustedSender::new(deps.clone())),
-            remove_trusted_sender: Arc::new(RemoveTrustedSender::new(deps)),
+            remove_trusted_sender: Arc::new(RemoveTrustedSender::new(deps.clone())),
+            classifier_status: Arc::new(ClassifierStatus::new(deps)),
             shutdown,
             ping_interval: Duration::from_secs(15),
         }

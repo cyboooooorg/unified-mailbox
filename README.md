@@ -187,6 +187,28 @@ the server writes it again every 30 seconds and once more when it
 stops. Only if the process dies before that write succeeds is the job
 found `interrupted` at the next startup.
 
+### Classifier budget and pause
+
+`CLAUDE_BUDGET` caps what the classifier may spend through the API in a
+UTC month (whole US dollars, `0` = unlimited). The spend counts every
+API cost the adapter reports, refusals and rejected mails included,
+from the adapter's price table. The Claude subscription never counts.
+The month turns at 00:00 UTC.
+
+- At 80 % of the budget the server publishes one `classifier_budget`
+  event with `level` `warning`, and at 100 % one with `reached`. Each goes
+  out once per month, restarts included.
+- Over budget, mails are indexed without AI: the classifier is not
+  called until the next month.
+- After a transient failure of the service, the classifier is paused:
+  1 minute, then 2, 4, 8, 16 and at most 30 minutes while it keeps
+  failing, or the service's own `retry-after` when it is later. A
+  success ends the pause. A restart clears it.
+- `GET /api/v1/classifier/status` returns `month`, `spent_nanodollars`
+  (1 nanodollar is 1e-9 USD), `budget_nanodollars` (`null` when
+  unlimited), `warned`, `reached` and `paused_until` (`null` unless
+  paused). It needs the bearer token.
+
 ### Language
 
 The language setting drives the client interface and the text Claude

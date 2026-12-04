@@ -3,6 +3,8 @@
 
 mod failures;
 mod gate;
+mod status;
 
 pub use failures::{MAX_MAIL_TRIES, MailFailures, Verdict};
 pub use gate::{ClassifierGate, GateError};
+pub use status::{ClassifierStatus, ClassifierStatusView};

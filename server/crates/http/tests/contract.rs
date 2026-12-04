@@ -76,6 +76,7 @@ fn contract_is_user_facing() {
             r#"delete /api/v1/tags/{key} "delete_tag""#,
             r#"delete /api/v1/trusted-senders/{pattern} "remove_trusted_sender""#,
             r#"get /api/v1/audit "list_audit""#,
+            r#"get /api/v1/classifier/status "get_classifier_status""#,
             r#"get /api/v1/devices "list_devices""#,
             r#"get /api/v1/events "stream_events""#,
             r#"get /api/v1/health "get_health""#,

@@ -21,6 +21,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/classifier/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Returns the classifier's budget, spend and pause. */
+        get: operations["get_classifier_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/devices": {
         parameters: {
             query?: never;
@@ -332,6 +349,31 @@ export interface components {
          * @enum {string}
          */
         BudgetAlertDto: "warning" | "reached";
+        /** @description This month's classifier spend and whether the classifier is paused. */
+        ClassifierStatusDto: {
+            /**
+             * Format: int64
+             * @description Always present, `null` when the budget is unlimited.
+             */
+            budget_nanodollars: number | null;
+            /** @description The UTC month the spend counts, such as `2026-12`. */
+            month: string;
+            /**
+             * Format: date-time
+             * @description Always present, `null` unless the classifier is paused after a
+             *     transient failure.
+             */
+            paused_until: string | null;
+            /** @description The budget was reached this month: mails are indexed without AI. */
+            reached: boolean;
+            /**
+             * Format: int64
+             * @description What the API calls cost this month, in nanodollars (1e-9 USD).
+             */
+            spent_nanodollars: number;
+            /** @description The 80 % alert was raised this month. */
+            warned: boolean;
+        };
         /** @description A paired device that is not revoked. */
         DeviceDto: {
             /** Format: date-time */
@@ -615,6 +657,44 @@ export interface operations {
             };
             /** @description Unknown code, bad date, `limit` outside 1..500 or `q` over 200 characters */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_classifier_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The classifier status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClassifierStatusDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
