@@ -55,8 +55,8 @@ Branch: `feat/classifier-resilience` (spec already committed).
    call returns `OverBudget` and publishes `Reached` once (no `Warning`
    needed). Test in Task 4.
 4. `Rejected` with a usage whose cost is `None` (local model) or with
-   `Billing::Subscription`: nothing recorded, no storage call. Test in
-   Task 4.
+   `Billing::Subscription`: nothing recorded, no `add` (only the
+   pre-call read). Test in Task 4.
 5. `CLAUDE_BUDGET` with spaces (`" 50 "`) is accepted like the other
    integer variables. Test in Task 6.
 
@@ -91,7 +91,8 @@ Branch: `feat/classifier-resilience` (spec already committed).
     `level(&self, spent: Cost) -> BudgetLevel`.
   - `pub enum BudgetLevel { Under, Warning, Reached }` with
     `alerts(self) -> &'static [BudgetAlert]` (`[]`, `[Warning]`,
-    `[Warning, Reached]`).
+    `[Warning, Reached]`). The spec's `mark(month, level, at)` takes a
+    `BudgetAlert` instead: `Under` is never marked or published.
   - `pub enum BudgetAlert { Warning, Reached }` (Copy, Eq, Debug) with
     `as_code()` → `"warning"` / `"reached"`.
   - `BudgetOutOfRange` (thiserror, `"budget_out_of_range"`).
@@ -112,7 +113,7 @@ fn delays_double_to_the_cap() {
 }
 #[test]
 fn pause_end_takes_the_later() {
-    let now = "2026-12-04T10:00:00Z".parse().unwrap();
+    let now: DateTime<Utc> = "2026-12-04T10:00:00Z".parse().unwrap();
     assert_eq!(pause_end(now, TimeDelta::minutes(2), None), now + TimeDelta::minutes(2));
     let later = now + TimeDelta::hours(3);
     assert_eq!(pause_end(now, TimeDelta::minutes(2), Some(later)), later);
@@ -138,11 +139,13 @@ fn pause_end_takes_the_later() {
   - `month_codes`: round trip `"2026-03"`; `from_code` refuses
     `"2026-13"`, `"2026-00"`, `"2026-3"`, `"26-03"`, `"2026-03 "`.
   - `cost_saturating_add`: `u64::MAX - 1 + 5` → `u64::MAX`.
+  - `alert_codes`: `Warning.as_code()` = `"warning"`, `Reached` →
+    `"reached"`.
 
 - [ ] **Step 2: Run, expect compile failure**
 
-  Run: `cd server && cargo test -p domain budget backoff`
-  Expected: FAIL (items not defined).
+  Run: `cd server && cargo test -p domain`
+  Expected: FAIL to compile (items not defined).
 
 - [ ] **Step 3: Implement** the items above. `level` compares in `u128`:
   `spent >= limit` → `Reached`, `spent * 5 >= limit * 4` → `Warning`.
@@ -160,8 +163,11 @@ fn pause_end_takes_the_later() {
 
 - Modify: `server/crates/domain/src/event.rs` (variant)
 - Modify: `server/crates/http/src/events.rs` (`EventDto` variant,
-  `BudgetAlertDto`, `forward` arm, register the schema in
-  `http/src/lib.rs` components)
+  `BudgetAlertDto`, `forward` arm; `forward` has no wildcard, so the
+  build fails until the arm exists); register `BudgetAlertDto` in the
+  `components(schemas(…))` of `http/src/lib.rs` if utoipa does not pick
+  it up through `EventDto`
+- Test: `server/crates/http/tests/events.rs`
 - Regenerate: `api/openapi.json` (`mise run openapi`), client types
   (`cd client && npm run generate`)
 - Modify: `README.md` "Jobs and events" section (the new event)
@@ -172,13 +178,14 @@ fn pause_end_takes_the_later() {
 - Produces: `Event::ClassifierBudget(BudgetAlert)`; DTO
   `{"type": "classifier_budget", "level": "warning" | "reached"}`.
 
-- [ ] **Step 1: Failing test** in `http/src/events.rs` tests, next to the
-  existing `forward` tests: forwarding
-  `BusMessage::Event(Event::ClassifierBudget(BudgetAlert::Reached))`
-  serializes to exactly
-  `{"type":"classifier_budget","level":"reached"}`; same for
-  `Warning` → `"warning"`.
-- [ ] **Step 2: Run** `cd server && cargo test -p http-api events` — FAIL.
+- [ ] **Step 1: Failing tests** in `server/crates/http/tests/events.rs`,
+  shaped like `settings_changed_arrives_as_its_type` (`:98`):
+  `classifier_budget_arrives_with_its_level` publishes
+  `Event::ClassifierBudget(BudgetAlert::Reached)` on `h.bus` and asserts
+  `data(&chunk) == json!({"type": "classifier_budget", "level":
+  "reached"})`; same for `Warning` → `"warning"`.
+- [ ] **Step 2: Run** `cd server && cargo test -p http-api --test events` — FAIL
+  to compile (variant missing).
 - [ ] **Step 3: Implement** the variant, `BudgetAlertDto`
   (`rename_all = "snake_case"`), the arm in `forward`, schema
   registration. README: one bullet in "Jobs and events": the event is a
@@ -204,7 +211,8 @@ fn pause_end_takes_the_later() {
 - Modify: `server/crates/adapters/sqlite/src/schema_tests.rs` (table and
   `CHECK`s)
 - Modify: `server/crates/application/src/testing.rs`
-  (`InMemoryClassifierSpend`)
+  (`InMemoryClassifierSpend`, implementing the port with
+  `Cost::saturating_add`)
 
 **Interfaces:**
 
@@ -242,8 +250,9 @@ pub trait ClassifierSpendRepository: Send + Sync {
     `SELECT COUNT(*) FROM classifier_spend` = 0);
   - `add_creates_then_accumulates`: add 300, add 700 → `spent` 1000;
     another month stays 0;
-  - `concurrent_adds_are_all_counted`: 20 `add(…, 1_000)` with
-    `futures::future::join_all` → 20_000;
+  - `concurrent_adds_are_all_counted`: 20 `add(…, 1_000)` spawned on a
+    `tokio::task::JoinSet` over an `Arc<Store>` (no new dev-dependency)
+    → 20_000;
   - `mark_sets_once`: `mark(Warning)` → `true`, again → `false`,
     `mark(Reached)` → `true`; `spend()` returns both dates; `mark` on a
     month with no row creates it with `spent` 0;
@@ -261,11 +270,14 @@ pub trait ClassifierSpendRepository: Send + Sync {
   `INSERT … VALUES (?, ?, ?) ON CONFLICT (month) DO UPDATE SET
   nanodollars = nanodollars + excluded.nanodollars, updated_at =
   excluded.updated_at RETURNING nanodollars, warned_at, reached_at` on
-  `self.write()`. `mark`: insert-if-missing then `UPDATE … SET warned_at
-  = ? WHERE month = ? AND warned_at IS NULL`, `rows_affected() == 1`, in
-  one transaction. Dates through `crate::time::to_db` / its reader; a
-  negative stored total or unreadable date → the existing `corrupt(…)`
-  error.
+  `self.write()`. `mark`, in one transaction: `INSERT … ON CONFLICT
+  (month) DO NOTHING`, then `UPDATE classifier_spend SET warned_at = ?
+  WHERE month = ? AND warned_at IS NULL` (or the same on `reached_at`:
+  two static queries chosen by `alert`, never a formatted column name);
+  `true` when `rows_affected() == 1`. Dates through `crate::time`'s
+  writer and reader; a negative stored total or unreadable date → a
+  file-local `fn corrupt(what: &str) -> RepositoryError`, as each
+  sqlite module defines its own (e.g. `settings.rs:15`).
 - [ ] **Step 4: Run** `mise run ci:server` — PASS.
 - [ ] **Step 5: Commit** `feat(sqlite): store the classifier's monthly spend`
 
@@ -278,7 +290,7 @@ pub trait ClassifierSpendRepository: Send + Sync {
 - Create: `server/crates/application/src/classifier/mod.rs`,
   `.../classifier/gate.rs` (+ `lib.rs` module and doc line)
 - Modify: `server/crates/application/src/testing.rs` (helpers to build a
-  `Usage` with a cost, if not present)
+  `ClassifyRequest` and a `Usage` with a cost, if not present)
 
 **Interfaces:**
 
@@ -380,7 +392,9 @@ Points the spec leaves to the code, decided here:
   - `storage_error_before_the_call_defers`: `fail_reads()` →
     `Err(Storage)`, classifier not called.
   - `storage_error_after_the_call_keeps_the_answer`: `fail_adds()` →
-    `Ok(Classified)`.
+    `Ok(Classified)`; and with spend seeded at 700_000_000,
+    `fail_marks()` and a call costing 200_000_000 → `Ok(Classified)`,
+    no event.
   - `mark_error_still_refuses`: seeded over budget, `fail_marks()` →
     `OverBudget`, classifier not called, no event.
 - [ ] **Step 2: Run** `cd server && cargo test -p application classifier::gate` — FAIL.
@@ -418,8 +432,10 @@ impl<K: Hash + Eq> MailFailures<K> {
   → `Retry`; keys `"a"` and `"b"` independent
   (`test_claude_resilience.py` step 4).
 - [ ] **Step 2: Run** `cd server && cargo test -p application failures` — FAIL.
-- [ ] **Step 3: Implement.** Doc comment: lost on restart (as Mailbot),
-  for #22; `Unavailable` and `Paused` never reach it.
+- [ ] **Step 3: Implement**, with `impl Default` (clippy's
+  `new_without_default`) and `Verdict` deriving `Debug, PartialEq, Eq`.
+  Doc comment: lost on restart (as Mailbot), for #22; only `Failed`
+  reaches it (`Unavailable` and `Paused` defer, `Rejected` clears).
 - [ ] **Step 4: Run** `mise run ci:server` — PASS.
 - [ ] **Step 5: Commit** `feat(claude): count classification failures per mail`
 
@@ -434,10 +450,27 @@ impl<K: Hash + Eq> MailFailures<K> {
 - Modify: `server/crates/application/src/deps.rs` (`classifier:
   Arc<ClassifierGate>`, new `classifier_spend: Arc<dyn
   ClassifierSpendRepository>`)
-- Modify: `server/crates/app/src/main.rs:81-108` (build the gate with
-  `SystemClock`, the store, the bus, `config.budget`) and its test
-  `Deps` (~`:381-399`)
-- Modify: `server/crates/http/tests/common/mod.rs:92`
+- Modify: `server/crates/app/src/main.rs:81-108`: hoist the bus and the
+  clock out of the `Deps` literal (`let events = Arc::new(MemoryBus::new(CAPACITY))`),
+  build the gate from the classifier, the clock, `store.clone()`, the
+  bus and `config.budget`; `classifier_spend: store.clone()`. Same in its
+  test `Deps` (~`:381-399`).
+- Modify: `server/crates/application/src/testing.rs`: `pub fn
+  idle_gate() -> Arc<ClassifierGate>` (a `ScriptedClassifier`, its own
+  `FixedClock`, `InMemoryClassifierSpend`, `RecordingBus`,
+  `Budget::Unlimited`) for the `Deps` literals whose tests never
+  classify.
+- Modify: every other `Deps { … }` literal: `application/src/{audit/list_audit.rs,
+  audit/purge_audit.rs, senders/mod.rs, jobs/mod.rs, settings/mod.rs,
+  devices/mod.rs}`, `http/tests/common/mod.rs:92`, `http/tests/events.rs`
+  (`grep -rn 'Deps {' server/crates` must list no site left with
+  `ScriptedClassifier` as `classifier`). In `http/tests/common/mod.rs`,
+  `harness_parts` takes a `Budget` and keeps the gate's
+  `Arc<InMemoryClassifierSpend>`, `Arc<ScriptedClassifier>` and
+  `Arc<ClassifierGate>` in `Harness` (`spend`, `classifier`, `gate`),
+  built on the harness' own clock and
+  bus; existing helpers pass `Budget::Unlimited`, a new
+  `harness_with_budget(Budget)` is added for Task 7.
 - Modify: `README.md` (Configuration table row after
   `AUDIT_RETENTION_DAYS`), `.env.example`
 
@@ -451,7 +484,8 @@ impl<K: Hash + Eq> MailFailures<K> {
 - [ ] **Step 1: Failing test** `claude_budget_bounds` in `config.rs`,
   shaped like `audit_retention_bounds` (`:737`): unset →
   `Budget::Unlimited`; `"0"` → `Unlimited`; `"1000"` →
-  `Monthly(1_000_000_000_000)`; `" 50 "` → `Monthly(50_000_000_000)`
+  `Budget::Monthly(Cost::from_nanodollars(1_000_000_000_000))`;
+  `" 50 "` → `Monthly(Cost::from_nanodollars(50_000_000_000))`
   (Review Focus 5); `"1001"`, `"-1"`, `"abc"`, `"1.5"` → one error on
   `CLAUDE_BUDGET` containing `"0 to 1000"`.
 - [ ] **Step 2: Run** `cd server && cargo test -p app config` — FAIL.
@@ -490,8 +524,9 @@ impl<K: Hash + Eq> MailFailures<K> {
 
 **Interfaces:**
 
-- Consumes: `Deps.classifier` (gate), `Deps.classifier_spend`,
-  `Deps.clock`.
+- Consumes: `Deps.classifier` (gate: `paused_until()`, `budget()`),
+  `Deps.classifier_spend` (`spend(Month::of(clock.now()))`),
+  `Deps.clock`; `harness_with_budget` (Task 6).
 - Produces:
 
 ```rust
@@ -515,15 +550,21 @@ impl ClassifierStatus {
 
 - [ ] **Step 1: Failing tests:**
   - application: `status_reads_without_writing` (empty month → spent 0,
-    marks false, `calls()` = 1 read, no row);
+    marks false, `calls()` = 1, the read);
     `status_reports_marks_and_pause` (seeded spend with both marks,
     gate paused by one `Unavailable` → `paused_until` set).
   - http: `GET /api/v1/classifier/status` without token → 401; with
-    token, unlimited → `{"month":"…","spent_nanodollars":0,
+    token, unlimited (the harness clock is `2026-01-01T00:00:00Z`) →
+    `{"month":"2026-01","spent_nanodollars":0,
     "budget_nanodollars":null,"warned":false,"reached":false,
     "paused_until":null}` (exact JSON); with a 5 USD budget →
-    `"budget_nanodollars":5000000000`; storage failure → 500.
-- [ ] **Step 2: Run** `cd server && cargo test -p application status && cargo test -p http-api classifier` — FAIL.
+    `"budget_nanodollars":5000000000` (`harness_with_budget`); with
+    `h.spend.fail_reads()` → 500 (limited budget: an unlimited one
+    still reads the spend for the status); after
+    `h.classifier.push(Err(Unavailable{…}))` and one
+    `h.gate.classify(&request)`, `paused_until` is 1 min after the
+    harness clock, in the RFC 3339 format the `Job` DTO uses.
+- [ ] **Step 2: Run** `cd server && cargo test -p application classifier::status && cargo test -p http-api --test classifier` — FAIL.
 - [ ] **Step 3: Implement** the use case, DTO, route, state field,
   README section.
 - [ ] **Step 4: Run** `mise run openapi`, then `mise run ci` — PASS.
