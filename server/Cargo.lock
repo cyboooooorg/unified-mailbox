@@ -1292,6 +1292,7 @@ dependencies = [
  "domain",
  "futures-core",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]
