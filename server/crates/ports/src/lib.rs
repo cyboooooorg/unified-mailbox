@@ -4,6 +4,8 @@
 //!
 //! - [`audit`]: [`AuditLog`], the audit log's reads and purge.
 //! - [`classifier`]: [`Classifier`], classifies one mail.
+//! - [`classifier_spend`]: [`ClassifierSpendRepository`], the classifier's
+//!   monthly spend.
 //! - [`clock`]: [`Clock`], the current time.
 //! - [`secret`]: [`Secret`], a credential that never shows in `Debug`.
 //! - [`secrets`]: [`SecretGenerator`], random bytes for tokens and codes.
@@ -17,6 +19,7 @@
 
 pub mod audit;
 pub mod classifier;
+pub mod classifier_spend;
 pub mod clock;
 pub mod devices;
 pub mod events;
@@ -29,6 +32,7 @@ pub mod tags;
 
 pub use audit::*;
 pub use classifier::*;
+pub use classifier_spend::*;
 pub use clock::*;
 pub use devices::*;
 pub use events::*;

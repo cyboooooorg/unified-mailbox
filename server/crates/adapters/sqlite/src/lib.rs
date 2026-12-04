@@ -2,6 +2,7 @@
 //! account secrets, and implements the repositories of the ports.
 
 mod audit;
+mod classifier_spend;
 mod devices;
 #[cfg(test)]
 mod fts_tests;
