@@ -215,10 +215,12 @@ Depends on `domain`, `ports`, `serde`, `serde_json`. No I/O.
 Depends on `domain`, `ports`, `classifier-prompt`, `reqwest` (rustls,
 json), `serde`, `serde_json`, `chrono`, `tracing`, `async-trait`.
 
-- `ClaudeApiConfig { api_key: Secret, model: ClaudeModel, effort:
-  Effort, max_body_chars: MaxBodyChars, base_url: Url }`. `base_url`
-  defaults to `https://api.anthropic.com` and exists for tests; it is
-  not an environment variable.
+- `ClaudeApiConfig { api_key: Option<Secret>, model: ClaudeModel,
+  effort: Effort, max_body_chars: MaxBodyChars, base_url: Url,
+  timeout: Duration }`. `base_url` defaults to
+  `https://api.anthropic.com` and `timeout` to 60 s; both exist for
+  tests and are not environment variables. With `api_key: None` the
+  classifier answers `Unavailable` without a request (below).
 - `ClaudeModel { Haiku55, Sonnet55, Opus55 }` and `Effort { Low,
   Medium, High }` with their API strings; `ClaudeModel::fallback()`
   says whether the request carries `fallbacks`.
@@ -295,9 +297,10 @@ json), `serde`, `serde_json`, `chrono`, `tracing`, `async-trait`.
 - A missing (unset or blank) `ANTHROPIC_API_KEY` with the
   `anthropic-api` backend does not stop the server, as in Mailbot
   (whose client was built lazily so the dashboard starts without a
-  key): startup logs a warning naming the variable, and `app` wires a
-  classifier that answers every call with `Unavailable { detail:
-  "anthropic_api_key_missing", retry_at: None }` without any request.
+  key): startup logs a warning naming the variable, and the
+  `ClaudeApiClassifier` built with no key answers every call with
+  `Unavailable { detail: "anthropic_api_key_missing", retry_at: None }`
+  without any request.
   #21 pauses the sort on it; the rest of the server works. Decided
   with the user on 2026-12-04 (it replaces "required" in the first
   draft).

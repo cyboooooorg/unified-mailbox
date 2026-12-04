@@ -16,7 +16,7 @@ message and a JSON schema, and parses the model's text into a
 `reqwest`, maps responses and errors to the port, and prices usage.
 `app` reads the new variables and wires the adapter.
 
-**Tech Stack:** Rust 1.99, edition 2024, `reqwest` (rustls, json),
+**Tech Stack:** Rust 1.99, edition 2024, `reqwest` 0.13 (rustls, json),
 `serde`/`serde_json`, `chrono`, `zeroize`, `wiremock` (dev only).
 
 **Spec:** `docs/superpowers/specs/2026-12-04-claude-api-classifier-design.md`
@@ -46,8 +46,8 @@ message and a JSON schema, and parses the model's text into a
 - A tag description containing `{}` or `<email>` must reach the prompt
   unchanged and not break the build of the prompt (Task 3 tests).
 - A body cut exactly on a multibyte character must not panic (Task 2).
-- An API key must not show up in `{:?}` of `Config`,
-  `ClaudeApiConfig` or `ClaudeApiClassifier` (Tasks 1, 5, 7 tests).
+- An API key must not show up in `{:?}` of `Secret`, `ClaudeApiConfig`,
+  `ClaudeApiClassifier` or `Config` (Tasks 1, 5, 6, 7 tests).
 - The server must start with no `ANTHROPIC_API_KEY` and its classifier
   must answer `Unavailable` without sending a request (Tasks 6, 7).
 
@@ -83,7 +83,9 @@ message and a JSON schema, and parses the model's text into a
 
 - Create: `server/crates/adapters/classifier-prompt/Cargo.toml`
   (package `classifier-prompt`; deps `domain`, `ports`, `serde`,
-  `serde_json`, `chrono`), `src/lib.rs`, `src/render.rs`
+  `serde_json`, `chrono`, `thiserror`), `src/lib.rs`, `src/render.rs`,
+  `README.md` (purpose, what it exports, who uses it: #19, #20, #71;
+  same layout as `crates/adapters/events/README.md`)
 - Modify: `server/Cargo.toml`: in `[workspace.dependencies]`, add
   `classifier-prompt` with path `crates/adapters/classifier-prompt`
 
@@ -147,9 +149,11 @@ only when it was longer.
 - [ ] **Step 3:** Implement `fence`, `MaxBodyChars`, `render`.
 - [ ] **Step 4:** `cargo test -p classifier-prompt` → PASS.
 - [ ] **Step 5:** Add `("classifier-prompt", &["domain", "ports"])` to
-  `ALLOWED_WORKSPACE_DEPS` in `server/crates/app/tests/layering.rs`
-  (check the I/O-crate test iterates that list; if it uses a separate
-  list of core crates, add it there too). `mise run ci:server` → green.
+  `ALLOWED_WORKSPACE_DEPS` in `server/crates/app/tests/layering.rs`;
+  both layering tests iterate that list, so the crate is also checked
+  for I/O crates. Add `classifier-prompt/` to the architecture tree in
+  `CLAUDE.md` (under `adapters/`, "prompt, fencing, schema shared by
+  the classifier adapters"). `mise run ci:server` → green.
 - [ ] **Step 6:** Commit `feat(claude): fence and render a mail for the classifier`.
 
 ### Task 3: `classifier-prompt`: system prompt, schema, answer parsing
@@ -236,11 +240,14 @@ syntax error → `InvalidJson`, any other serde error → `Shape`.
 - Create: `server/crates/adapters/claude-api/Cargo.toml` (package
   `claude-api`; deps `domain`, `ports`, `classifier-prompt`, `reqwest`,
   `serde`, `serde_json`, `chrono`, `tracing`, `async-trait`; dev
-  `wiremock`, `tokio`), `src/lib.rs`, `src/model.rs`, `src/pricing.rs`
+  `wiremock`, `tokio`, and `application` with feature `testing` for
+  `FixedClock`), `src/lib.rs`, `src/model.rs`, `src/pricing.rs`,
+  `README.md` (purpose, configuration it takes, how it is tested)
 - Modify: `server/Cargo.toml` workspace deps:
-  `reqwest` 0.12 without default features, with `json` and
-  `rustls-tls`; `wiremock` 0.6; `claude-api` with path
-  `crates/adapters/claude-api`
+  `reqwest` 0.13 without default features, with `json`, `rustls`
+  and `http2` (`rustls` builds `aws-lc-sys`: if it fails to build
+  under `mise`, stop and report rather than switching TLS stack);
+  `wiremock` 0.6; `claude-api` with path `crates/adapters/claude-api`
 
 **Interfaces:**
 
@@ -267,7 +274,9 @@ Rates in nano-dollars per token (spec table):
 | Sonnet 5.5 | 2,000 | 10,000 | 2,500 | 100 |
 | Opus 5.5 | 4,000 | 20,000 | 5,000 | 200 |
 
-Prompt = `input + cache_creation + cache_read`. An unknown served model
+Prompt = `input + cache_creation + cache_read`. A served model matches
+a row when it equals the model id or starts with `{id}-` (a dated
+snapshot). An unknown served model
 uses the highest of each column (Opus row) and logs a warning with
 the served model: "no price for the served model; priced at the
 highest rates".
@@ -282,6 +291,9 @@ highest rates".
     `3_000_000`.
   - `unknown_model_priced_at_highest`: `"claude-opus-4-8"`, in 1,000,
     out 100 → `6_000_000`.
+  - `dated_snapshot_matches`: `"claude-haiku-5-5-20261001"`, in 1,000,
+    out 200 → `200_000`; `"claude-haiku-5-55"` is unknown
+    (→ Opus rates).
   - `model_and_effort_round_trip` over `ALL`;
     `from_str_exact("Claude-Haiku-5-5")` is `None`;
     `Haiku55.has_fallback()` false, the others true.
@@ -380,7 +392,8 @@ Behavior (spec "Design"), in order:
    usage: None }`; 401, 403, 429, 503, 529 → `Unavailable { retry_at }`
    from `retry-after` (integer seconds added to `clock.now()`, or an
    RFC 2822 HTTP date; anything else → `None`); every other status →
-   `Failed`. `detail` = `"http {status} {error.type}"`.
+   `Failed`. `detail` = `"http {status} {error.type}"`, or
+   `"http {status}"` when the body has no readable error type.
 5. 200: deserialize `{model, stop_reason, content, usage}`; failure →
    `Failed { detail: "claude_response_unreadable" }`. Build `Usage {
    input_tokens: input + cache_creation + cache_read, output_tokens,
@@ -418,6 +431,8 @@ Behavior (spec "Design"), in order:
     `Unavailable { detail: "anthropic_api_key_missing" }`; mock
     received 0 requests).
   - `no_tags_is_failed` (0 requests).
+  - `classifier_debug_hides_key` (`format!("{classifier:?}")` shows the
+    model and not `test-key-not-real`).
   - `detail_never_holds_mail_or_key` (on a 400 whose message echoes the
     subject, `detail` contains neither the subject nor the key).
 - [ ] **Step 2:** `cargo test -p claude-api` → FAIL.
@@ -447,13 +462,16 @@ Behavior (spec "Design"), in order:
   - `pub enum ClassifierConfig { AnthropicApi(ClaudeApiConfig) }` and
     `Config.classifier: ClassifierConfig`.
   - `KNOWN_VARIABLES` gains `CLASSIFIER_BACKEND`, `CLAUDE_MODEL`,
-    `CLAUDE_EFFORT`, `MAX_BODY_CHARS`, `ANTHROPIC_API_KEY` (16 names).
+    `CLAUDE_EFFORT`, `MAX_BODY_CHARS`, `ANTHROPIC_API_KEY`; its type
+    becomes `[&str; 16]`.
 
 Parsing: `CLASSIFIER_BACKEND` default `anthropic-api`, else error
 "is not a classifier backend (anthropic-api)"; `CLAUDE_MODEL` /
 `CLAUDE_EFFORT` exact strings, error listing the allowed values;
 `MAX_BODY_CHARS` integer in 200..=20000; `ANTHROPIC_API_KEY` read with
-`get` and wrapped in `Secret`, never passed to `fail`. In `main.rs`,
+`get` (so a blank value is `None`) and wrapped in `Secret`, never
+passed to `fail`. `base_url` and `timeout` take the `claude-api`
+defaults. In `main.rs`,
 after logging is set up: when the key is `None`, warn
 "ANTHROPIC_API_KEY is not set: the classifier is unavailable";
 build `ClaudeApiClassifier::new(config, Arc::new(SystemClock))`. Test
@@ -477,8 +495,10 @@ build `ClaudeApiClassifier::new(config, Arc::new(SystemClock))`. Test
 - [ ] **Step 3:** Implement parsing, `ClassifierConfig`, the `Deps`
   field and every literal, the wiring and warning in `main.rs`.
 - [ ] **Step 4:** Add a test to `server/crates/app/tests/startup.rs`
-  (follow its existing pattern) that the server starts with no
-  `ANTHROPIC_API_KEY` and the warning is logged. Run
+  with its `Server::start` helper (it runs the binary with
+  `env_clear`, so no key from the developer's shell leaks in): the
+  server answers on `/api` with no `ANTHROPIC_API_KEY`, and its stderr
+  holds the warning. Run
   `cargo test -p app` → PASS.
 - [ ] **Step 5:** Documentation: five rows in the `README.md` table
   (after `AUDIT_RETENTION_DAYS`), each with default and meaning (the
