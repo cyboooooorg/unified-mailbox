@@ -76,6 +76,10 @@ impl ClassifierGate {
             return Err(GateError::Paused { until });
         }
         self.check_budget(now).await?;
+        // Another call may have failed while the spend was being read.
+        if let Some(until) = self.pause_end_after(self.clock.now()) {
+            return Err(GateError::Paused { until });
+        }
 
         let result = self.classifier.classify(request).await;
 
@@ -97,11 +101,11 @@ impl ClassifierGate {
 
         match result {
             Ok(outcome) => {
-                self.on_success();
+                self.on_success(self.clock.now());
                 Ok(outcome)
             }
             Err(error @ ClassifierError::Rejected { .. }) => {
-                self.on_success();
+                self.on_success(self.clock.now());
                 Err(GateError::Classifier(error))
             }
             Err(error) => {
@@ -109,7 +113,8 @@ impl ClassifierGate {
                     ClassifierError::Unavailable { retry_at, .. } => *retry_at,
                     _ => None,
                 };
-                self.on_failure(self.clock.now(), retry_at);
+                let until = self.on_failure(self.clock.now(), retry_at);
+                warn!(%until, %error, "classifier paused after a failure");
                 Err(GateError::Classifier(error))
             }
         }
@@ -129,24 +134,24 @@ impl ClassifierGate {
         state.paused_until.filter(|until| *until > now)
     }
 
-    fn on_success(&self) {
+    /// Resets the backoff. A pause that a concurrent failure set and that
+    /// is still running stays: only a past pause is cleared.
+    fn on_success(&self, now: DateTime<Utc>) {
         let mut state = self.pause.lock().unwrap();
         state.delay = None;
-        state.paused_until = None;
+        state.paused_until = state.paused_until.filter(|until| *until > now);
     }
 
-    fn on_failure(&self, now: DateTime<Utc>, retry_at: Option<DateTime<Utc>>) {
-        let until = {
-            let mut state = self.pause.lock().unwrap();
-            let delay = next_delay(state.delay);
-            state.delay = Some(delay);
-            let end = pause_end(now, delay, retry_at);
-            // A call that was already in flight must not shorten a pause.
-            let until = state.paused_until.map_or(end, |existing| existing.max(end));
-            state.paused_until = Some(until);
-            until
-        };
-        warn!(%until, "classifier paused after a failure");
+    /// Starts or extends the pause; returns its end.
+    fn on_failure(&self, now: DateTime<Utc>, retry_at: Option<DateTime<Utc>>) -> DateTime<Utc> {
+        let mut state = self.pause.lock().unwrap();
+        let delay = next_delay(state.delay);
+        state.delay = Some(delay);
+        let end = pause_end(now, delay, retry_at);
+        // A call that was already in flight must not shorten a pause.
+        let until = state.paused_until.map_or(end, |existing| existing.max(end));
+        state.paused_until = Some(until);
+        until
     }
 
     async fn check_budget(&self, now: DateTime<Utc>) -> Result<(), GateError> {
@@ -156,8 +161,10 @@ impl ClassifierGate {
         let month = Month::of(now);
         let spent = self.spend.spend(month).await.map_err(GateError::Storage)?;
         if self.budget.level(spent.spent) == domain::BudgetLevel::Reached {
-            self.mark_and_publish(month, BudgetAlert::Reached, now)
-                .await;
+            if spent.reached_at.is_none() {
+                self.mark_and_publish(month, BudgetAlert::Reached, now)
+                    .await;
+            }
             return Err(GateError::OverBudget);
         }
         Ok(())
@@ -176,7 +183,13 @@ impl ClassifierGate {
             }
         };
         for alert in self.budget.level(total.spent).alerts() {
-            self.mark_and_publish(month, *alert, now).await;
+            let marked = match alert {
+                BudgetAlert::Warning => total.warned_at.is_some(),
+                BudgetAlert::Reached => total.reached_at.is_some(),
+            };
+            if !marked {
+                self.mark_and_publish(month, *alert, now).await;
+            }
         }
     }
 
@@ -661,5 +674,164 @@ mod tests {
         ));
         assert!(f.classifier.requests().is_empty());
         assert!(alerts(&f).is_empty());
+    }
+
+    #[test]
+    fn success_in_flight_keeps_a_future_pause() {
+        let f = fixture();
+        let now = t0();
+        f.gate.on_failure(now, Some(now + TimeDelta::hours(3)));
+        f.gate.on_success(now);
+        assert_eq!(f.gate.paused_until(), Some(now + TimeDelta::hours(3)));
+        // The delay was reset: the next failure after the pause lasts 1 min.
+        let later = now + TimeDelta::hours(3);
+        f.gate.on_failure(later, None);
+        assert_eq!(f.gate.paused_until(), Some(later + minutes(1)));
+    }
+
+    #[test]
+    fn success_clears_a_past_pause() {
+        let f = fixture();
+        f.gate.on_failure(t0(), None);
+        f.gate.on_success(t0() + minutes(5));
+        assert_eq!(f.gate.paused_until(), None);
+    }
+
+    struct PausingClassifier {
+        gate: std::sync::OnceLock<Arc<ClassifierGate>>,
+        until: DateTime<Utc>,
+    }
+
+    #[async_trait]
+    impl Classifier for PausingClassifier {
+        async fn classify(
+            &self,
+            _request: &ClassifyRequest,
+        ) -> Result<ClassifierOutcome, ClassifierError> {
+            // Another call fails while this one is in flight.
+            self.gate.get().unwrap().on_failure(t0(), Some(self.until));
+            classified(1)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_success_after_a_concurrent_failure_keeps_the_pause() {
+        let clock = Arc::new(FixedClock::new(t0()));
+        let until = t0() + TimeDelta::hours(3);
+        let classifier = Arc::new(PausingClassifier {
+            gate: std::sync::OnceLock::new(),
+            until,
+        });
+        let gate = Arc::new(ClassifierGate::new(
+            classifier.clone(),
+            clock,
+            Arc::new(InMemoryClassifierSpend::new()),
+            Arc::new(RecordingBus::new()),
+            Budget::from_dollars(1).unwrap(),
+        ));
+        classifier.gate.set(gate.clone()).ok();
+        assert!(gate.classify(&request()).await.is_ok());
+        assert_eq!(gate.paused_until(), Some(until));
+    }
+
+    #[tokio::test]
+    async fn rejected_and_no_answer_reset_the_delay() {
+        for reset in [rejected(None), no_answer(1)] {
+            let f = fixture();
+            f.classifier.push(unavailable(None));
+            let _ = f.gate.classify(&request()).await;
+            f.clock.advance(minutes(1));
+            f.classifier.push(unavailable(None));
+            let _ = f.gate.classify(&request()).await;
+            assert_eq!(f.gate.paused_until(), Some(f.clock.now() + minutes(2)));
+            f.clock.advance(minutes(2));
+            f.classifier.push(reset);
+            let _ = f.gate.classify(&request()).await;
+            f.classifier.push(unavailable(None));
+            let _ = f.gate.classify(&request()).await;
+            assert_eq!(f.gate.paused_until(), Some(f.clock.now() + minutes(1)));
+        }
+    }
+
+    #[tokio::test]
+    async fn pause_is_checked_before_the_budget() {
+        let f = fixture();
+        seed(&f, december(), 2_000_000_000);
+        f.gate.on_failure(t0(), None);
+        match f.gate.classify(&request()).await {
+            Err(GateError::Paused { until }) => assert_eq!(until, t0() + minutes(1)),
+            other => panic!("expected Paused, got {other:?}"),
+        }
+        assert_eq!(f.spend.calls(), 0);
+        assert!(alerts(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn over_budget_with_reached_mark_set_does_not_mark_again() {
+        let f = fixture();
+        f.spend.set(
+            december(),
+            MonthSpend {
+                spent: Cost::from_nanodollars(2_000_000_000),
+                warned_at: Some(t0()),
+                reached_at: Some(t0()),
+            },
+        );
+        assert!(matches!(
+            f.gate.classify(&request()).await,
+            Err(GateError::OverBudget)
+        ));
+        assert_eq!(f.spend.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn warned_mark_set_does_not_mark_again() {
+        let f = fixture();
+        f.spend.set(
+            december(),
+            MonthSpend {
+                spent: Cost::from_nanodollars(850_000_000),
+                warned_at: Some(t0()),
+                reached_at: None,
+            },
+        );
+        f.classifier.push(classified(1_000));
+        f.gate.classify(&request()).await.unwrap();
+        // The read and the add, no mark.
+        assert_eq!(f.spend.calls(), 2);
+    }
+
+    struct SlowFailingClassifier {
+        clock: Arc<FixedClock>,
+    }
+
+    #[async_trait]
+    impl Classifier for SlowFailingClassifier {
+        async fn classify(
+            &self,
+            _request: &ClassifyRequest,
+        ) -> Result<ClassifierOutcome, ClassifierError> {
+            self.clock.advance(TimeDelta::seconds(10));
+            unavailable(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn failure_pause_starts_after_the_call() {
+        let clock = Arc::new(FixedClock::new(t0()));
+        let gate = ClassifierGate::new(
+            Arc::new(SlowFailingClassifier {
+                clock: clock.clone(),
+            }),
+            clock,
+            Arc::new(InMemoryClassifierSpend::new()),
+            Arc::new(RecordingBus::new()),
+            Budget::from_dollars(1).unwrap(),
+        );
+        let _ = gate.classify(&request()).await;
+        assert_eq!(
+            gate.paused_until(),
+            Some(t0() + TimeDelta::seconds(10) + minutes(1))
+        );
     }
 }

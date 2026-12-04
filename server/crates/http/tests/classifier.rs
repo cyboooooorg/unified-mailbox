@@ -80,3 +80,24 @@ async fn status_shows_the_pause() {
     assert_eq!(res.status(), 200);
     assert_eq!(json(res).await["paused_until"], "2026-01-01T00:01:00Z");
 }
+
+#[tokio::test]
+async fn status_shows_the_spend_and_the_warning() {
+    let h = harness_with_budget(Budget::from_dollars(1).unwrap());
+    let (_, token) = pair(&h, "Phone").await;
+    h.spend.set(
+        domain::Month::of(
+            chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 1, 1, 0, 0, 0).unwrap(),
+        ),
+        ports::MonthSpend {
+            spent: domain::Cost::from_nanodollars(850_000_000),
+            ..ports::MonthSpend::default()
+        },
+    );
+    let res = send_auth(&h.router, "GET", URI, &token).await;
+    assert_eq!(res.status(), 200);
+    let body = json(res).await;
+    assert_eq!(body["spent_nanodollars"], 850_000_000u64);
+    assert_eq!(body["warned"], true);
+    assert_eq!(body["reached"], false);
+}

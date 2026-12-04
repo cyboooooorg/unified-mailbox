@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use domain::{Budget, Cost, Month};
+use domain::{Budget, BudgetLevel, Cost, Month};
 use ports::RepositoryError;
 
 use crate::Deps;
@@ -10,9 +10,9 @@ pub struct ClassifierStatusView {
     pub month: Month,
     pub spent: Cost,
     pub budget: Budget,
-    /// The 80 % alert was raised this month.
+    /// The month's spend is at 80 % of the budget or more.
     pub warned: bool,
-    /// The budget was reached this month.
+    /// The month's spend has reached the budget.
     pub reached: bool,
     /// The end of the pause, only when in the future.
     pub paused_until: Option<DateTime<Utc>>,
@@ -29,12 +29,14 @@ impl ClassifierStatus {
     pub async fn execute(&self) -> Result<ClassifierStatusView, RepositoryError> {
         let month = Month::of(self.0.clock.now());
         let spend = self.0.classifier_spend.spend(month).await?;
+        let budget = self.0.classifier.budget();
+        let level = budget.level(spend.spent);
         Ok(ClassifierStatusView {
             month,
             spent: spend.spent,
-            budget: self.0.classifier.budget(),
-            warned: spend.warned_at.is_some(),
-            reached: spend.reached_at.is_some(),
+            budget,
+            warned: level != BudgetLevel::Under,
+            reached: level == BudgetLevel::Reached,
             paused_until: self.0.classifier.paused_until(),
         })
     }
@@ -67,6 +69,10 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with(Budget::from_dollars(5).unwrap())
+    }
+
+    fn fixture_with(budget: Budget) -> Fixture {
         let clock = Arc::new(FixedClock::new(t0()));
         let spend = Arc::new(InMemoryClassifierSpend::new());
         let bus = Arc::new(RecordingBus::new());
@@ -76,7 +82,7 @@ mod tests {
             clock.clone(),
             spend.clone(),
             bus.clone(),
-            Budget::from_dollars(5).unwrap(),
+            budget,
         ));
         let deps = Deps {
             repo: Arc::new(InMemoryDevices::new()),
@@ -135,7 +141,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn status_reports_marks_and_pause() {
+    async fn stored_marks_do_not_count_without_a_budget() {
+        let f = fixture_with(Budget::Unlimited);
+        f.spend.set(
+            Month::of(t0()),
+            MonthSpend {
+                spent: Cost::from_nanodollars(4_500_000_000),
+                warned_at: Some(t0()),
+                reached_at: Some(t0()),
+            },
+        );
+        let view = f.status.execute().await.unwrap();
+        assert!(!view.warned && !view.reached);
+    }
+
+    #[tokio::test]
+    async fn warned_at_85_percent_without_marks() {
+        let f = fixture();
+        f.spend.set(
+            Month::of(t0()),
+            MonthSpend {
+                spent: Cost::from_nanodollars(4_250_000_000),
+                ..MonthSpend::default()
+            },
+        );
+        let view = f.status.execute().await.unwrap();
+        assert!(view.warned && !view.reached);
+    }
+
+    #[tokio::test]
+    async fn reached_when_spent_reaches_the_budget() {
+        let f = fixture();
+        f.spend.set(
+            Month::of(t0()),
+            MonthSpend {
+                spent: Cost::from_nanodollars(5_000_000_000),
+                ..MonthSpend::default()
+            },
+        );
+        let view = f.status.execute().await.unwrap();
+        assert!(view.warned && view.reached);
+    }
+
+    #[tokio::test]
+    async fn status_reports_level_and_pause() {
         let f = fixture();
         f.spend.set(
             Month::of(t0()),
@@ -152,7 +201,7 @@ mod tests {
         let _ = f.gate.classify(&request()).await;
         let view = f.status.execute().await.unwrap();
         assert_eq!(view.spent, Cost::from_nanodollars(4_500_000_000));
-        assert!(view.warned && view.reached);
+        assert!(view.warned && !view.reached);
         assert_eq!(
             view.paused_until,
             Some(t0() + chrono::TimeDelta::minutes(1))
