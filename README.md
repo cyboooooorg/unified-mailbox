@@ -198,8 +198,10 @@ The month turns at 00:00 UTC.
 - At 80 % of the budget the server publishes one `classifier_budget`
   event with `level` `warning`, and at 100 % one with `reached`. Each goes
   out once per month, restarts included.
-- Over budget, mails are indexed without AI: the classifier is not
-  called until the next month.
+- Over budget, the classifier is not called; once mail processing lands
+  (#22), such mails are indexed without AI. Raising `CLAUDE_BUDGET`
+  lifts the limit at the next start; the 80 % and 100 % events already
+  sent this month are not sent again.
 - After a transient failure of the service, the classifier is paused:
   1 minute, then 2, 4, 8, 16 and at most 30 minutes while it keeps
   failing, or the service's own `retry-after` when it is later. A
