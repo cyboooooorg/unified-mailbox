@@ -268,7 +268,8 @@ Depends on `domain`, `ports`, `classifier-prompt`, `tokio` (with
   re-export them from `claude-api` so its public API keeps them. The CLI
   accepts more efforts (`xhigh`, `max`); the list stays `low`, `medium`,
   `high` for both backends.
-- `ClaudeCodeClassifier::new(config, clock)` implements `Classifier`.
+- `ClaudeCodeClassifier::new(config)` implements `Classifier` (no
+  clock: nothing in the adapter reads the time).
 
 ### `app`
 
@@ -285,7 +286,7 @@ Depends on `domain`, `ports`, `classifier-prompt`, `tokio` (with
   chosen backend misses.
 - `DATA_DIR/claude-code/` is created `0700` at startup with the
   `claude-code` backend.
-- The layering test allows the new crate in `app` only.
+- The layering test is unchanged: `classifier-prompt` keeps no `tokio`.
 - README configuration table and `.env.example`: the two variables,
   `claude-code` among the backends, how to get the token
   (`claude setup-token` on a machine with a browser), and that the
