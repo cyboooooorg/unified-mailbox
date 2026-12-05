@@ -162,6 +162,44 @@
         }
       }
     },
+    "/api/v1/classifier/status": {
+      "get": {
+        "summary": "Returns the classifier's budget, spend and pause.",
+        "operationId": "get_classifier_status",
+        "responses": {
+          "200": {
+            "description": "The classifier status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClassifierStatusDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/devices": {
       "get": {
         "summary": "Lists the devices not revoked, oldest first.",
@@ -1339,6 +1377,63 @@
           }
         }
       },
+      "BudgetAlertDto": {
+        "type": "string",
+        "description": "How far the monthly classifier budget is spent.",
+        "enum": [
+          "warning",
+          "reached"
+        ]
+      },
+      "ClassifierStatusDto": {
+        "type": "object",
+        "description": "This month's classifier spend and whether the classifier is paused.",
+        "required": [
+          "month",
+          "spent_nanodollars",
+          "budget_nanodollars",
+          "warned",
+          "reached",
+          "paused_until"
+        ],
+        "properties": {
+          "budget_nanodollars": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Always present, `null` when the budget is unlimited.",
+            "minimum": 0
+          },
+          "month": {
+            "type": "string",
+            "description": "The UTC month the spend counts, such as `2026-12`."
+          },
+          "paused_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Always present, `null` unless the classifier is paused after a\ntransient failure."
+          },
+          "reached": {
+            "type": "boolean",
+            "description": "The budget was reached this month: mails are indexed without AI."
+          },
+          "spent_nanodollars": {
+            "type": "integer",
+            "format": "int64",
+            "description": "What the API calls cost this month, in nanodollars (1e-9 USD).",
+            "minimum": 0
+          },
+          "warned": {
+            "type": "boolean",
+            "description": "The 80 % alert was raised this month."
+          }
+        }
+      },
       "DeviceDto": {
         "type": "object",
         "description": "A paired device that is not revoked.",
@@ -1504,6 +1599,25 @@
                 "type": "string",
                 "enum": [
                   "trusted_senders_changed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The monthly classifier budget crossed a threshold: reload\n`GET /api/v1/classifier/status`.",
+            "required": [
+              "level",
+              "type"
+            ],
+            "properties": {
+              "level": {
+                "$ref": "#/components/schemas/BudgetAlertDto"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "classifier_budget"
                 ]
               }
             }

@@ -8,18 +8,18 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
-    AccountId, AuditEntry, AuditValue, Changes, Details, Device, DeviceId, EmailAddress, Event,
-    Job, JobId, JobProgress, JobStatus, Language, ProviderMailId, Tag, TagDescription, TagKey,
-    TagName, TrustedPattern, default_tags,
+    AccountId, AuditEntry, AuditValue, BudgetAlert, Changes, Cost, Details, Device, DeviceId,
+    EmailAddress, Event, Job, JobId, JobProgress, JobStatus, Language, Month, ProviderMailId, Tag,
+    TagDescription, TagKey, TagName, TrustedPattern, default_tags,
 };
 use futures_core::stream::BoxStream;
 use futures_util::StreamExt;
 use ports::{
     AuditLog, AuditPage, AuditQuery, BusMessage, Classifier, ClassifierError, ClassifierOutcome,
-    ClassifyRequest, Clock, DeviceRepository, EventBus, JobRepository, KnownSenders, NewDevice,
-    NewJob, NewPairingCode, RepositoryError, SecretGenerator, SettingsRepository, StoredPattern,
-    TagDeleted, TagRepository, TagUpdate, TagWriteError, TrustedSenderRepository,
-    TrustedSenderWriteError,
+    ClassifierSpendRepository, ClassifyRequest, Clock, DeviceRepository, EventBus, JobRepository,
+    KnownSenders, MonthSpend, NewDevice, NewJob, NewPairingCode, RepositoryError, SecretGenerator,
+    SettingsRepository, StoredPattern, TagDeleted, TagRepository, TagUpdate, TagWriteError,
+    TrustedSenderRepository, TrustedSenderWriteError,
 };
 
 /// A clock that stays at the instant it is given until moved.
@@ -493,6 +493,112 @@ impl SettingsRepository for InMemorySettings {
         state.audit.push(audit.changes(changes));
         state.language = Some(language);
         state.sets += 1;
+        Ok(true)
+    }
+}
+
+#[derive(Debug, Default)]
+struct SpendState {
+    months: HashMap<Month, MonthSpend>,
+    calls: usize,
+    fail_reads: bool,
+    fail_adds: bool,
+    fail_marks: bool,
+}
+
+/// A [`ClassifierSpendRepository`] in memory. Every month is empty at first.
+#[derive(Debug, Default)]
+pub struct InMemoryClassifierSpend(Mutex<SpendState>);
+
+impl InMemoryClassifierSpend {
+    pub fn new() -> InMemoryClassifierSpend {
+        InMemoryClassifierSpend::default()
+    }
+
+    /// Makes every `spend` fail.
+    pub fn fail_reads(&self) {
+        self.0.lock().unwrap().fail_reads = true;
+    }
+
+    /// Makes every `add` fail.
+    pub fn fail_adds(&self) {
+        self.0.lock().unwrap().fail_adds = true;
+    }
+
+    /// Makes every `mark` fail.
+    pub fn fail_marks(&self) {
+        self.0.lock().unwrap().fail_marks = true;
+    }
+
+    /// Seeds a month.
+    pub fn set(&self, month: Month, spend: MonthSpend) {
+        self.0.lock().unwrap().months.insert(month, spend);
+    }
+
+    /// A month's spend, without counting as a call.
+    pub fn get(&self, month: Month) -> MonthSpend {
+        self.0
+            .lock()
+            .unwrap()
+            .months
+            .get(&month)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// How many times any method was called, failed ones included.
+    pub fn calls(&self) -> usize {
+        self.0.lock().unwrap().calls
+    }
+}
+
+#[async_trait]
+impl ClassifierSpendRepository for InMemoryClassifierSpend {
+    async fn spend(&self, month: Month) -> Result<MonthSpend, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        state.calls += 1;
+        if state.fail_reads {
+            return Err(RepositoryError("spend read failed".into()));
+        }
+        Ok(state.months.get(&month).cloned().unwrap_or_default())
+    }
+
+    async fn add(
+        &self,
+        month: Month,
+        cost: Cost,
+        _at: DateTime<Utc>,
+    ) -> Result<MonthSpend, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        state.calls += 1;
+        if state.fail_adds {
+            return Err(RepositoryError("spend add failed".into()));
+        }
+        let entry = state.months.entry(month).or_default();
+        entry.spent = entry.spent.saturating_add(cost);
+        Ok(entry.clone())
+    }
+
+    async fn mark(
+        &self,
+        month: Month,
+        alert: BudgetAlert,
+        at: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        state.calls += 1;
+        if state.fail_marks {
+            return Err(RepositoryError("spend mark failed".into()));
+        }
+        let entry = state.months.entry(month).or_default();
+        let slot = match alert {
+            BudgetAlert::Warning => &mut entry.warned_at,
+            BudgetAlert::Reached => &mut entry.reached_at,
+        };
+        if slot.is_some() {
+            return Ok(false);
+        }
+        *slot = Some(at);
         Ok(true)
     }
 }
@@ -1010,4 +1116,19 @@ impl AuditLog for InMemoryAudit {
         self.entries.lock().unwrap().push(entry);
         Ok(0)
     }
+}
+
+/// A gate over doubles of its own and no budget, for `Deps` literals whose
+/// tests never classify.
+pub fn idle_gate() -> std::sync::Arc<crate::ClassifierGate> {
+    use std::sync::Arc;
+    Arc::new(crate::ClassifierGate::new(
+        Arc::new(ScriptedClassifier::new()),
+        Arc::new(FixedClock::new(
+            chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 1, 1, 0, 0, 0).unwrap(),
+        )),
+        Arc::new(InMemoryClassifierSpend::new()),
+        Arc::new(RecordingBus::new()),
+        domain::Budget::Unlimited,
+    ))
 }

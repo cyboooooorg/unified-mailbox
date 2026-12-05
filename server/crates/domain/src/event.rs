@@ -1,6 +1,6 @@
 //! Events the server pushes to the connected clients.
 
-use crate::{DeviceId, Job};
+use crate::{BudgetAlert, DeviceId, Job};
 
 /// Something that happened and that clients may want to know at once.
 #[derive(Clone, Debug)]
@@ -15,4 +15,7 @@ pub enum Event {
     TagsChanged,
     /// A trusted sender was added or removed: clients reload the list.
     TrustedSendersChanged,
+    /// The monthly classifier budget crossed a threshold: clients reload
+    /// the classifier status.
+    ClassifierBudget(BudgetAlert),
 }

@@ -3,6 +3,7 @@
 
 mod audit;
 mod auth;
+mod classifier;
 mod client;
 mod devices;
 mod error;
@@ -47,6 +48,7 @@ pub use state::AppState;
         jobs::JobDto,
         jobs::JobStatusDto,
         events::EventDto,
+        classifier::ClassifierStatusDto,
         settings::LanguageDto,
         settings::LanguageSettingDto,
         settings::LanguageUpdateDto,
@@ -97,6 +99,7 @@ fn api() -> OpenApiRouter<AppState> {
         health::routes()
             .merge(devices::routes())
             .merge(jobs::routes())
+            .merge(classifier::routes())
             .merge(settings::routes())
             .merge(tags::routes())
             .merge(senders::routes())

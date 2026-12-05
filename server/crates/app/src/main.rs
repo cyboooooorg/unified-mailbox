@@ -14,14 +14,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use application::{
-    CreatePairingCode, Deps, FlushJobEnds, PurgeAudit, RecoverJobs, SeedTags, UnsavedJobEnds,
+    ClassifierGate, CreatePairingCode, Deps, FlushJobEnds, PurgeAudit, RecoverJobs, SeedTags,
+    UnsavedJobEnds,
 };
 use chrono::SecondsFormat;
 use claude_api::ClaudeApiClassifier;
 use cli::Command;
 use config::{ClassifierConfig, Config};
 use domain::{Actor, SystemTask, Tag, TagKey};
-use ports::Classifier;
+use ports::{Classifier, Clock};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -82,19 +83,28 @@ async fn main() -> ExitCode {
     if claude.api_key.is_none() {
         tracing::warn!("ANTHROPIC_API_KEY is not set: the classifier is unavailable");
     }
-    let classifier = match ClaudeApiClassifier::new(claude.clone(), Arc::new(system::SystemClock)) {
+    let clock: Arc<dyn Clock> = Arc::new(system::SystemClock);
+    let events = Arc::new(events_memory::MemoryBus::new(events_memory::CAPACITY));
+    let classifier = match ClaudeApiClassifier::new(claude.clone(), clock.clone()) {
         Ok(classifier) => Arc::new(classifier) as Arc<dyn Classifier>,
         Err(err) => {
             eprintln!("{err}");
             return ExitCode::FAILURE;
         }
     };
+    let classifier = Arc::new(ClassifierGate::new(
+        classifier,
+        clock.clone(),
+        store.clone(),
+        events.clone(),
+        config.budget,
+    ));
     let deps = Deps {
         repo: store.clone(),
-        clock: Arc::new(system::SystemClock),
+        clock,
         secrets: Arc::new(system::OsSecrets),
         jobs: store.clone(),
-        events: Arc::new(events_memory::MemoryBus::new(events_memory::CAPACITY)),
+        events,
         settings: store.clone(),
         tags: store.clone(),
         archive_tags: config.spam.archive.clone(),
@@ -105,6 +115,7 @@ async fn main() -> ExitCode {
         audit: store.clone(),
         audit_retention: config.audit_retention,
         classifier,
+        classifier_spend: store.clone(),
     };
 
     let code = match command {
@@ -395,7 +406,8 @@ mod tests {
             trusted_config: Default::default(),
             audit: Arc::new(application::testing::InMemoryAudit::new()),
             audit_retention: domain::AuditRetention::DEFAULT,
-            classifier: Arc::new(application::testing::ScriptedClassifier::new()),
+            classifier: application::testing::idle_gate(),
+            classifier_spend: Arc::new(application::testing::InMemoryClassifierSpend::new()),
         };
         (deps, jobs)
     }

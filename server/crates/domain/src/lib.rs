@@ -18,6 +18,8 @@
 //!   known-sender threshold.
 //! - [`settings`]: [`Language`], the user's language.
 //! - [`audit`]: audit log entries: actor, resource, action and changes.
+//! - [`budget`]: [`Cost`], [`Month`] and the monthly classifier [`Budget`].
+//! - [`backoff`]: the delays of the classifier gate after a failure.
 //!
 //! Types are validated when built, so an invalid value cannot travel
 //! further. Values are stable English codes and errors are codes with
@@ -26,6 +28,8 @@
 
 pub mod account;
 pub mod audit;
+pub mod backoff;
+pub mod budget;
 pub mod classification;
 pub mod decision;
 pub mod device;
@@ -39,6 +43,7 @@ pub mod tag;
 
 pub use account::*;
 pub use audit::*;
+pub use budget::*;
 pub use classification::*;
 pub use decision::*;
 pub use device::*;

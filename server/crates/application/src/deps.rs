@@ -3,10 +3,11 @@ use std::sync::Arc;
 
 use domain::{AuditRetention, TagKey, TrustedPattern};
 
+use crate::classifier::ClassifierGate;
 use crate::jobs::UnsavedJobEnds;
 use ports::{
-    AuditLog, Classifier, Clock, DeviceRepository, EventBus, JobRepository, KnownSenders,
-    SecretGenerator, SettingsRepository, TagRepository, TrustedSenderRepository,
+    AuditLog, ClassifierSpendRepository, Clock, DeviceRepository, EventBus, JobRepository,
+    KnownSenders, SecretGenerator, SettingsRepository, TagRepository, TrustedSenderRepository,
 };
 
 /// What the use cases need, injected by `app`.
@@ -30,6 +31,8 @@ pub struct Deps {
     pub audit: Arc<dyn AuditLog>,
     /// How long audit entries are kept.
     pub audit_retention: AuditRetention,
-    /// Classifies mails; used from #22.
-    pub classifier: Arc<dyn Classifier>,
+    /// Classifies mails through the pause and the monthly budget.
+    pub classifier: Arc<ClassifierGate>,
+    /// The classifier's spend per month, for the budget readings.
+    pub classifier_spend: Arc<dyn ClassifierSpendRepository>,
 }

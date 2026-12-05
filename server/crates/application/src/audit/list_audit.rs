@@ -65,7 +65,8 @@ mod tests {
             trusted_config: BTreeSet::new(),
             audit: audit.clone(),
             audit_retention: AuditRetention::DEFAULT,
-            classifier: Arc::new(crate::testing::ScriptedClassifier::new()),
+            classifier: crate::testing::idle_gate(),
+            classifier_spend: Arc::new(crate::testing::InMemoryClassifierSpend::new()),
         };
         let query = AuditQuery {
             actor: None,

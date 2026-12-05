@@ -595,3 +595,18 @@ async fn tag_position_is_required_and_unique() {
     exec(w, &tag("a", "1")).await.unwrap();
     assert!(exec(w, &tag("b", "1")).await.is_err());
 }
+
+#[tokio::test]
+async fn classifier_spend_checks_month_and_amount() {
+    let (store, _dir) = test_store().await;
+    let w = store.write();
+    let row = |month: &str, nano: &str| {
+        format!(
+            "INSERT INTO classifier_spend (month, nanodollars, updated_at) \
+             VALUES ('{month}', {nano}, {AT})"
+        )
+    };
+    assert!(exec(w, &row("2026-13x", "0")).await.is_err());
+    assert!(exec(w, &row("2026-12", "-1")).await.is_err());
+    exec(w, &row("2026-12", "0")).await.unwrap();
+}

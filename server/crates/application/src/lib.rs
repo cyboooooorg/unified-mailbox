@@ -2,6 +2,8 @@
 //! and `ports`: adapters are injected by `app`.
 //!
 //! - [`audit`]: reading and purging the audit log.
+//! - [`classifier`]: the gate in front of the classifier port: pause with
+//!   backoff and the monthly budget.
 //! - [`devices`]: pairing codes, pairing, bearer token authentication,
 //!   listing and revocation of devices.
 //! - [`jobs`]: long operations tracked with their progress, and the event
@@ -13,6 +15,7 @@
 //!   ports, for tests only.
 
 pub mod audit;
+pub mod classifier;
 mod deps;
 pub mod devices;
 pub mod jobs;
@@ -23,6 +26,7 @@ pub mod tags;
 pub mod testing;
 
 pub use audit::*;
+pub use classifier::*;
 pub use deps::Deps;
 pub use devices::*;
 pub use jobs::*;

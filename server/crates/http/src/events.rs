@@ -8,7 +8,7 @@ use axum::extract::State;
 use axum::http::HeaderName;
 use axum::response::IntoResponse;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
-use domain::{DeviceId, Event};
+use domain::{BudgetAlert, DeviceId, Event};
 use futures_util::{StreamExt, stream};
 use ports::BusMessage;
 use serde::Serialize;
@@ -40,9 +40,31 @@ pub enum EventDto {
     TagsChanged,
     /// The trusted senders changed: reload them.
     TrustedSendersChanged,
+    /// The monthly classifier budget crossed a threshold: reload
+    /// `GET /api/v1/classifier/status`.
+    ClassifierBudget { level: BudgetAlertDto },
     /// The subscriber missed events: reload what is shown. The stream ends
     /// right after it; reconnect.
     Resync,
+}
+
+/// How far the monthly classifier budget is spent.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetAlertDto {
+    /// The warning threshold was crossed.
+    Warning,
+    /// The budget is used up.
+    Reached,
+}
+
+impl From<BudgetAlert> for BudgetAlertDto {
+    fn from(alert: BudgetAlert) -> Self {
+        match alert {
+            BudgetAlert::Warning => Self::Warning,
+            BudgetAlert::Reached => Self::Reached,
+        }
+    }
 }
 
 /// Adds the `type` discriminator to the `EventDto` schema: utoipa derives
@@ -92,6 +114,11 @@ fn forward(message: BusMessage, caller: DeviceId) -> Next {
         BusMessage::Event(Event::TagsChanged) => Next::Send(EventDto::TagsChanged),
         BusMessage::Event(Event::TrustedSendersChanged) => {
             Next::Send(EventDto::TrustedSendersChanged)
+        }
+        BusMessage::Event(Event::ClassifierBudget(alert)) => {
+            Next::Send(EventDto::ClassifierBudget {
+                level: alert.into(),
+            })
         }
         BusMessage::Lagged => Next::Last(EventDto::Resync),
     }
