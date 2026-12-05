@@ -284,6 +284,9 @@ Depends on `domain`, `ports`, `classifier-prompt`, `tokio` (with
   checked) with `claude-code`, but not used; `CLAUDE_CODE_OAUTH_TOKEN`
   likewise with `anthropic-api`. A warning names only the variable the
   chosen backend misses.
+- The `PATH` given to the CLI is the server's, read by `app` with the
+  other variables and passed in the adapter's configuration (no crate
+  but `app` reads the environment).
 - `DATA_DIR/claude-code/` is created `0700` at startup with the
   `claude-code` backend.
 - The layering test is unchanged: `classifier-prompt` keeps no `tokio`.

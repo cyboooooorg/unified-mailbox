@@ -111,8 +111,10 @@ the adapter.
 - Produces:
   - `pub struct ClaudeCodeConfig { pub token: Option<Secret>, pub
     program: PathBuf, pub model: ClaudeModel, pub effort: Effort, pub
-    max_body_chars: MaxBodyChars, pub home: PathBuf, pub timeout:
-    Duration }`, `#[derive(Clone, Debug)]`.
+    max_body_chars: MaxBodyChars, pub home: PathBuf, pub search_path:
+    Option<String>, pub timeout: Duration }`, `#[derive(Clone,
+    Debug)]`. `search_path` is the `PATH` given to the CLI, read by
+    `app` (no crate but `app` reads the environment).
   - `pub const DEFAULT_PROGRAM: &str = "claude";`
     `pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);`
   - `pub(crate) struct Run` with `Run::default()` and
@@ -122,11 +124,9 @@ the adapter.
   - `pub(crate) fn outcome(run: Run, tags: &[Tag]) ->
     Result<ClassifierOutcome, ClassifierError>`.
 
-Cargo dependencies: `async-trait`, `chrono`, `classifier-prompt`,
-`domain`, `ports`, `serde`, `serde_json`, `tracing`,
-`tokio = { workspace = true, features = ["process", "io-util", "time"] }`;
-dev: `tempfile`, `tokio` (`macros`, `rt-multi-thread`), `application`
-(`testing`).
+Cargo dependencies of this task: `chrono`, `classifier-prompt`,
+`domain`, `ports`, `serde`, `serde_json`, `tracing` (Task 3 adds the
+process ones).
 
 `Run` keeps, per the spec's "Reading the stream" table: whether an
 `init` was seen and its `apiKeySource` (absent counts as not `none`);
@@ -220,6 +220,9 @@ Fixtures (invented, one JSON object per line). Shapes to use:
 
 - Consumes: Task 2 (`Run`, `Step`, `outcome`, `ClaudeCodeConfig`);
   `classifier_prompt::{render, system_prompt, output_schema}`.
+  Cargo: add `async-trait` and `tokio = { workspace = true, features =
+  ["process", "io-util", "time", "rt"] }`; dev `tempfile`, `tokio`
+  (`macros`, `rt-multi-thread`), `application` (`testing`).
 - Produces: `pub struct ClaudeCodeClassifier`,
   `pub fn new(config: ClaudeCodeConfig) -> Self`, `impl Classifier`;
   manual `Debug` showing model and effort only. (No clock: nothing in
@@ -227,18 +230,22 @@ Fixtures (invented, one JSON object per line). Shapes to use:
 
 `classify`, in order: no token → `Unavailable("claude_code_token_missing")`;
 empty tags → `Failed("classifier_no_tags")`; build the command; spawn
-(error → `Unavailable("claude_code_spawn")`); write stdin and read
-stdout concurrently (`tokio::join!`), stdin closed after the write,
-stderr `Stdio::null()`; each stdout line goes to `Run::push`, and
-`Step::Stop` ends the read; the whole run is inside
+(error → `Unavailable("claude_code_spawn")`); stdin and stdout piped,
+stderr `Stdio::null()`; write `render(…)` to stdin from a spawned task
+(`tokio::spawn`) that closes stdin after the write and whose error is
+ignored (a killed child gives `EPIPE`); read stdout meanwhile, each
+line to `Run::push`, `Step::Stop` ending the read. Never wait for the
+writer before the child is killed or has exited: a child that stops
+reading stdin would otherwise block the call until the timeout. Abort
+the writer task when the call ends; the whole run is inside
 `tokio::time::timeout(config.timeout, …)` (elapsed →
 `child.kill().await`, `Unavailable("claude_code_timeout")`). After a
 `Stop`, `child.kill().await` before mapping. Then `outcome(run, tags)`.
 The exit status is waited for but does not change the mapping.
 
 Command (`tokio::process::Command::new(&config.program)`):
-`.env_clear()`, envs `PATH` (the server's, `std::env::var_os("PATH")`
-when set), `HOME` = `config.home`, `CLAUDE_CODE_OAUTH_TOKEN`,
+`.env_clear()`, envs `PATH` (`config.search_path`, when `Some`; a
+bare `program` is then looked up in it), `HOME` = `config.home`, `CLAUDE_CODE_OAUTH_TOKEN`,
 `DISABLE_AUTOUPDATER=1`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`;
 `.current_dir(&config.home)`; `.kill_on_drop(true)`; arguments in this
 order:
@@ -252,13 +259,16 @@ order:
 --disable-slash-commands --no-session-persistence --max-turns 4
 ```
 
-`tests/fake-claude` (`#!/bin/sh`): writes `printf '%s\0' "$@"` to
-`$HOME/args`, `env` to `$HOME/env`, stdin to `$HOME/stdin`, touches
-`$HOME/ran`; `cat "$HOME/stream.jsonl"` if it exists; if
-`$HOME/sleep` exists, `echo $$ > "$HOME/pid"; exec sleep 30`; exits
-with the code in `$HOME/exit` (default 0). Each test makes a
+`tests/fake-claude` (`#!/bin/sh`), in this order: `echo $$ >
+"$HOME/pid"` (first, so a test can check the process even when the
+adapter kills it early); writes `printf '%s\0' "$@"` to `$HOME/args`,
+`env` to `$HOME/env`, stdin to `$HOME/stdin` (`cat >`), touches
+`$HOME/ran`; `cat "$HOME/stream.jsonl"` if it exists; if `$HOME/sleep`
+exists, `exec sleep 30` (same PID); exits with the code in
+`$HOME/exit` (default 0). Each test makes a
 `tempfile::tempdir()` as `home`, writes the files it needs, and sets
-`program` to `concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-claude")`.
+`program` to `concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-claude")`
+and `search_path` to the test process's `PATH` (tests may read it).
 A committed script avoids "text file busy" errors from writing an
 executable while tests fork.
 
@@ -266,7 +276,7 @@ executable while tests fork.
   (`#[tokio::test]`, invented request with a body containing
   `UNIQUE-BODY-MARKER`):
   - `arguments_and_stdin`: with the classification fixture →
-    `Classified`; the NUL-split `args` equal the list above (model
+    `Classified`; `args` split with `split_terminator('\0')` equal the list above (model
     `claude-haiku-5-5`, effort `low`; system prompt and schema
     compared to `system_prompt`/`output_schema`); no argument contains
     `UNIQUE-BODY-MARKER`; `stdin` equals `render(&mail, max)`.
@@ -290,7 +300,8 @@ executable while tests fork.
     `Unavailable("claude_code_token_missing")`, no `ran` file.
   - `empty_tags_spawn_nothing`: → `Failed("classifier_no_tags")`, no
     `ran` file.
-  - `debug_hides_token`: `format!("{classifier:?}")` lacks the token.
+  - `classifier_debug_hides_token`: `format!("{classifier:?}")` lacks
+    the token.
 - [ ] **Step 2:** `cargo test -p claude-code --test cli` → FAIL.
 - [ ] **Step 3:** Implement `process.rs` (command, run, timeout, kill)
   and `classifier.rs` as described above.
@@ -317,8 +328,8 @@ executable while tests fork.
 
 - Consumes: Tasks 1–3.
 - Produces: `ClassifierConfig::ClaudeCode(ClaudeCodeConfig)`;
-  `KNOWN_VARIABLES: [&str; 19]` with `CLAUDE_CODE_OAUTH_TOKEN` and
-  `CLAUDE_CODE_PATH`.
+  `KNOWN_VARIABLES: [&str; 20]` with `CLAUDE_CODE_OAUTH_TOKEN`,
+  `CLAUDE_CODE_PATH` and `PATH`.
 
 Parsing: `CLASSIFIER_BACKEND` accepts `anthropic-api` (default) and
 `claude-code`; other values fail with "a classifier backend
@@ -329,7 +340,10 @@ key is an error with either). `CLAUDE_CODE_OAUTH_TOKEN`: read with
 error "is not a valid token (visible ASCII characters only)", wrapped
 in `Secret`, parsed with either backend. `CLAUDE_CODE_PATH`: default
 `claude`, any non-blank value as a `PathBuf`. `home` =
-`data_dir.join("claude-code")`, `timeout` = `claude_code::DEFAULT_TIMEOUT`.
+`data_dir.join("claude-code")`, `search_path` = the `PATH` variable
+of the map (`get`, so blank → `None`), `timeout` =
+`claude_code::DEFAULT_TIMEOUT`. `PATH` is not documented as a setting:
+the README section says the CLI gets the server's `PATH`.
 
 `main.rs`: `match &config.classifier`; for `ClaudeCode`, warn
 "CLAUDE_CODE_OAUTH_TOKEN is not set: the classifier is unavailable"
@@ -348,6 +362,8 @@ when the token is `None`, and build `ClaudeCodeClassifier::new`.
     exposed `test-token-not-real`, `program` `claude`, `home`
     `<DATA_DIR>/claude-code`, timeout 120 s; with
     `CLAUDE_CODE_PATH=/opt/claude/bin/claude` → that path;
+    `PATH=/usr/local/bin:/usr/bin` → `search_path` equal; unset →
+    `None`;
   - `blank_token_is_none`;
   - `token_with_invalid_characters_is_rejected_without_quoting_it`
     (same inputs as the API key test);
@@ -382,9 +398,11 @@ when the token is `None`, and build `ClaudeCodeClassifier::new`.
 
 - [ ] On `develop`, ask the user before using their token. With
   approval, run the server with `CLASSIFIER_BACKEND=claude-code` (or
-  the CLI directly with the Task 3 arguments) on one invented mail,
-  and check against the fixtures: the `init` line and its
-  `apiKeySource` value, the `result` fields (`subtype`, `stop_reason`,
-  `structured_output`, `usage`, `modelUsage`), and that the CLI
-  accepts the model ids. Fix a fixture or field name on the branch if
-  they differ, and note the CLI version and the result in the PR.
+  the CLI directly with the Task 3 arguments) on one invented mail.
+  Check that the CLI accepts every argument of Task 3 (`--max-turns`
+  is not listed in `claude --help`) and the model ids, then compare
+  its output with the fixtures: the `init` line and its `apiKeySource`
+  value, the `result` fields (`subtype`, `stop_reason`,
+  `structured_output`, `usage`, `modelUsage`). Fix a fixture or field
+  name on the branch if they differ, and note the CLI version and the
+  result in the PR.
