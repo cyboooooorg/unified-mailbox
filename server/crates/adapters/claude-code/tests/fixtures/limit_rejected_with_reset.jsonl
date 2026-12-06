@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init","apiKeySource":"none","model":"claude-haiku-5-5","tools":[]}
+{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1796482800,"rateLimitType":"five_hour","utilization":1.0}}
+{"type":"assistant","message":{"role":"assistant","content":[]},"error":"rate_limit"}
+{"type":"result","subtype":"success","is_error":true,"stop_reason":"stop_sequence","api_error_status":429,"usage":{"input_tokens":50,"cache_creation_input_tokens":0,"cache_read_input_tokens":900,"output_tokens":40},"modelUsage":{"claude-haiku-5-5":{"outputTokens":40},"claude-sonnet-5-5":{"outputTokens":5}},"total_cost_usd":0.0012}

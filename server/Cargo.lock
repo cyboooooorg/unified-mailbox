@@ -406,6 +406,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "claude-code"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "classifier-prompt",
+ "domain",
+ "ports",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
