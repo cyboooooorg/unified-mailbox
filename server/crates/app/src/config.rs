@@ -32,7 +32,7 @@ const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8000";
 
 /// Every variable [`Config::from_vars`] reads. A process variable of one
 /// of these names whose value is not valid UTF-8 is an error, not skipped.
-pub const KNOWN_VARIABLES: [&str; 20] = [
+pub const KNOWN_VARIABLES: [&str; 19] = [
     "DATA_DIR",
     "KEY_FILE",
     "DRY_RUN",
@@ -52,8 +52,6 @@ pub const KNOWN_VARIABLES: [&str; 20] = [
     "ANTHROPIC_API_KEY",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "CLAUDE_CODE_PATH",
-    // Not a setting: the Claude Code CLI gets the server's own `PATH`.
-    "PATH",
 ];
 
 /// Everything the server reads from its configuration.
@@ -461,9 +459,17 @@ impl Parser<'_> {
             });
         let program = self.get("CLAUDE_CODE_PATH").map_or_else(
             || PathBuf::from(claude_code::DEFAULT_PROGRAM),
-            PathBuf::from,
+            |value| {
+                let path = PathBuf::from(value);
+                // A bare name is looked up in `PATH`; a path is fixed now,
+                // the CLI runs from another directory.
+                if value.contains('/') {
+                    std::path::absolute(&path).unwrap_or(path)
+                } else {
+                    path
+                }
+            },
         );
-        let search_path = self.get("PATH").map(str::to_owned);
         if claude_code {
             return ClassifierConfig::ClaudeCode(ClaudeCodeConfig {
                 token,
@@ -471,8 +477,10 @@ impl Parser<'_> {
                 model,
                 effort,
                 max_body_chars,
-                home: data_dir.join(CLAUDE_CODE_HOME),
-                search_path,
+                home: std::path::absolute(data_dir.join(CLAUDE_CODE_HOME))
+                    .unwrap_or_else(|_| data_dir.join(CLAUDE_CODE_HOME)),
+                // Set by `main`, from the process environment.
+                search_path: None,
                 timeout: claude_code::DEFAULT_TIMEOUT,
             });
         }
@@ -600,11 +608,46 @@ mod tests {
         .unwrap();
         let classifier = claude_code(&config);
         assert_eq!(classifier.program, Path::new("/opt/claude/bin/claude"));
-        assert_eq!(
-            classifier.search_path.as_deref(),
-            Some("/usr/local/bin:/usr/bin")
-        );
+        // `PATH` is read by `main`, not by the parser.
+        assert_eq!(classifier.search_path, None);
         assert!(classifier.token.is_none());
+    }
+
+    #[test]
+    fn claude_code_paths_are_absolute() {
+        let config = Config::from_vars(&vars(&[
+            ("CLASSIFIER_BACKEND", "claude-code"),
+            ("DATA_DIR", "./data"),
+            ("CLAUDE_CODE_PATH", "./bin/claude"),
+        ]))
+        .unwrap();
+        let classifier = claude_code(&config);
+        assert!(classifier.home.is_absolute(), "{:?}", classifier.home);
+        assert!(classifier.home.ends_with("data/claude-code"));
+        assert!(classifier.program.is_absolute(), "{:?}", classifier.program);
+        assert!(classifier.program.ends_with("bin/claude"));
+        for value in ["claude", "  "] {
+            let config = Config::from_vars(&vars(&[
+                ("CLASSIFIER_BACKEND", "claude-code"),
+                ("CLAUDE_CODE_PATH", value),
+            ]))
+            .unwrap();
+            assert_eq!(
+                claude_code(&config).program,
+                Path::new("claude"),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_api_key_is_refused_with_the_claude_code_backend() {
+        let errs = errors(&[
+            ("CLASSIFIER_BACKEND", "claude-code"),
+            ("ANTHROPIC_API_KEY", "with space"),
+        ]);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].variable, "ANTHROPIC_API_KEY");
     }
 
     #[test]

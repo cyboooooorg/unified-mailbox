@@ -99,7 +99,9 @@ async fn main() -> ExitCode {
             if claude.token.is_none() {
                 tracing::warn!("CLAUDE_CODE_OAUTH_TOKEN is not set: the classifier is unavailable");
             }
-            Arc::new(ClaudeCodeClassifier::new(claude.clone())) as Arc<dyn Classifier>
+            let mut claude = claude.clone();
+            claude.search_path = search_path(std::env::var("PATH"));
+            Arc::new(ClaudeCodeClassifier::new(claude)) as Arc<dyn Classifier>
         }
     };
     let classifier = Arc::new(ClassifierGate::new(
@@ -324,6 +326,19 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// The `PATH` the Claude Code CLI gets: the server's own. Unset or not
+/// valid UTF-8 gives none.
+fn search_path(var: Result<String, std::env::VarError>) -> Option<String> {
+    match var {
+        Ok(path) => Some(path),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            tracing::warn!("PATH is not valid UTF-8: the Claude Code CLI gets no PATH");
+            None
+        }
+        Err(std::env::VarError::NotPresent) => None,
     }
 }
 
@@ -580,6 +595,20 @@ mod tests {
             let mode = fs::metadata(&data_dir).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
         }
+    }
+
+    #[test]
+    fn search_path_from_the_environment() {
+        use std::env::VarError;
+        assert_eq!(
+            search_path(Ok("/usr/bin".to_owned())).as_deref(),
+            Some("/usr/bin")
+        );
+        assert_eq!(search_path(Err(VarError::NotPresent)), None);
+        assert_eq!(
+            search_path(Err(VarError::NotUnicode(std::ffi::OsString::from("x")))),
+            None
+        );
     }
 
     #[test]

@@ -114,7 +114,7 @@ from (`server/.env` with the command above) to start.
 | `MAX_BODY_CHARS` | `2000` | Characters of a mail body sent to the classifier (200 to 20000). |
 | `ANTHROPIC_API_KEY` | unset | Anthropic API key. Visible ASCII only (else the server refuses to start). A secret, never logged. Unset: the server runs but classifies nothing. |
 | `CLAUDE_CODE_OAUTH_TOKEN` | unset | Long-lived token of the Claude subscription, for `claude-code`. Visible ASCII only (else the server refuses to start). A secret, never logged. Unset with `claude-code`: the server runs but classifies nothing. |
-| `CLAUDE_CODE_PATH` | `claude` | The Claude Code CLI program, looked up in `PATH` when it has no directory. |
+| `CLAUDE_CODE_PATH` | `claude` | The Claude Code CLI program. A bare name is looked up in `PATH`; a relative path with a `/` is taken from the server's working directory. |
 | `RUST_LOG` | `info` | Log filter, in [`tracing-subscriber` `EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) syntax, such as `info,sqlite=debug`. Logs go to stderr. |
 
 Each later feature adds its variables to this table and to
@@ -233,7 +233,8 @@ key. The CLI must be installed on the server and found in the server's
 The CLI runs with no tools, settings, MCP servers, commands or stored
 session, with `DATA_DIR/claude-code/` as its home (created with mode
 `0700`). `CLAUDE_MODEL`, `CLAUDE_EFFORT` and `MAX_BODY_CHARS` apply as
-with the API. Subscription calls are not counted by `CLAUDE_BUDGET`.
+with the API. Subscription calls are not counted by `CLAUDE_BUDGET`, but a budget
+already reached by API calls that month blocks the subscription too.
 When the subscription's usage limit is reached, the sort pauses until the
 limit ends (`paused_until` in `GET /api/v1/classifier/status`).
 
