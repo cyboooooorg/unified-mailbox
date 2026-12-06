@@ -3,9 +3,6 @@
 //! Pure: no process, no clock. Envelopes allow unknown fields; only the
 //! classifier's answer is checked strictly (in `classifier_prompt`).
 
-// Used by the classifier (next commit).
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::fmt;
 
 use chrono::{DateTime, Utc};

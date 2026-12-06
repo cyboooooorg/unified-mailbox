@@ -409,12 +409,15 @@ dependencies = [
 name = "claude-code"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "classifier-prompt",
  "domain",
  "ports",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
  "tracing",
 ]
 

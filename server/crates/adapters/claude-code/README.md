@@ -1,9 +1,9 @@
 # claude-code
 
 The classifier adapter over the Claude Code CLI (`claude -p`), so that a
-subscription can pay for classification instead of an API key. This part
-holds the configuration and the pure reading of the CLI's `stream-json`
-output; the process that runs the CLI comes in the next change.
+subscription can pay for classification instead of an API key. Each mail
+is one `claude -p` run: the CLI answers in `stream-json`, the adapter maps
+the stream to the `Classifier` port.
 
 ## Prerequisites
 
@@ -14,10 +14,27 @@ and no environment variable.
 ## Usage
 
 ```rust
-use claude_code::{ClaudeCodeConfig, DEFAULT_PROGRAM, DEFAULT_TIMEOUT};
+use std::path::PathBuf;
 
-assert_eq!(DEFAULT_PROGRAM, "claude");
-assert_eq!(DEFAULT_TIMEOUT.as_secs(), 120);
+use claude_code::{
+    ClaudeCodeClassifier, ClaudeCodeConfig, ClaudeModel, DEFAULT_PROGRAM, DEFAULT_TIMEOUT,
+    Effort,
+};
+use classifier_prompt::MaxBodyChars;
+use ports::Secret;
+
+let classifier = ClaudeCodeClassifier::new(ClaudeCodeConfig {
+    token: Some(Secret::new("invented-token".into())),
+    program: PathBuf::from(DEFAULT_PROGRAM),
+    model: ClaudeModel::DEFAULT,
+    effort: Effort::DEFAULT,
+    max_body_chars: MaxBodyChars::DEFAULT,
+    home: PathBuf::from("/var/lib/unified-mailbox/claude"),
+    search_path: Some("/usr/local/bin:/usr/bin:/bin".into()),
+    timeout: DEFAULT_TIMEOUT,
+});
+// `classifier` implements `ports::Classifier`; `Debug` shows the model
+// and effort only.
 ```
 
 `ClaudeModel` and `Effort` are shared with `claude-api` and re-exported
@@ -36,6 +53,46 @@ from `classifier-prompt`.
 | `home` | home directory given to the CLI |
 | `search_path` | the `PATH` given to the CLI, read by `app` |
 | `timeout` | per run (`DEFAULT_TIMEOUT`, 120 s) |
+
+## What the CLI may do
+
+The CLI runs with every extension point off:
+
+```text
+claude -p --output-format stream-json --verbose --input-format text
+  --model <model> --effort <effort>
+  --system-prompt <system prompt> --json-schema <output schema>
+  --tools "" --setting-sources "" --strict-mcp-config
+  --disable-slash-commands --no-session-persistence --max-turns 4
+```
+
+No tools, no settings files (so no `CLAUDE.md`, hooks or plugins of the
+server user), no MCP servers, no slash commands, no session kept on disk.
+
+The environment is cleared, then set to `PATH` (`search_path`, when
+given; a bare `program` is looked up in it), `HOME` (`home`, also the
+working directory), `CLAUDE_CODE_OAUTH_TOKEN`, `DISABLE_AUTOUPDATER=1`
+and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. No `ANTHROPIC_API_KEY`
+reaches the CLI, and an `init` line that reports any other key source
+stops the run.
+
+The mail goes through stdin only, rendered and fenced by
+`classifier-prompt`, then stdin is closed. Arguments, readable by any
+process in `/proc`, hold the tags and the schema, never mail content.
+stderr is discarded and never logged.
+
+The run is bounded by `timeout`. The process is killed when the time is
+up, when the stream says it would bill an API key, and when the call is
+dropped; none outlives its call. The exit status is waited for but does
+not change the result: a `result` line with a non-zero exit still
+counts.
+
+| Before or around the run | Result |
+| --- | --- |
+| no `token` | `Unavailable` `claude_code_token_missing`, nothing started |
+| no tags | `Failed` `classifier_no_tags`, nothing started |
+| the program cannot start | `Unavailable` `claude_code_spawn` |
+| `timeout` elapsed | `Unavailable` `claude_code_timeout` |
 
 ## Reading the stream
 
@@ -72,5 +129,8 @@ tokens (the first on a tie), billing is `Subscription` and cost is
 
 ## Testing
 
-Unit tests read invented `stream-json` lines from `tests/fixtures/`: no
-test runs the CLI or reaches the network.
+Unit tests read invented `stream-json` lines from `tests/fixtures/`.
+`tests/cli.rs` runs `tests/fake-claude`, a shell script standing in for
+the CLI: it records its arguments, environment and stdin in its `HOME`,
+replays `stream.jsonl` and can sleep or exit with a given code. It is
+committed executable. No test runs the real CLI or reaches the network.

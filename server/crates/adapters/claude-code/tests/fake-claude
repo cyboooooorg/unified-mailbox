@@ -1,0 +1,19 @@
+#!/bin/sh
+# Stands in for the Claude Code CLI in tests/cli.rs. Everything it reads
+# and writes lives in $HOME, a temporary directory per test.
+echo $$ > "$HOME/pid"
+printf '%s\0' "$@" > "$HOME/args"
+env > "$HOME/env"
+cat > "$HOME/stdin"
+touch "$HOME/ran"
+if [ -f "$HOME/stream.jsonl" ]; then
+  cat "$HOME/stream.jsonl"
+fi
+if [ -f "$HOME/sleep" ]; then
+  exec sleep 30
+fi
+code=0
+if [ -f "$HOME/exit" ]; then
+  code=$(cat "$HOME/exit")
+fi
+exit "$code"

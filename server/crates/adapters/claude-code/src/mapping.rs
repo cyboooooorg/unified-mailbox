@@ -43,8 +43,6 @@ fn usage_of(result: &ResultLine) -> Usage {
 
 /// Applies the mapping table from the `init` source row down; the rows
 /// above it (token, spawn, timeout) belong to the process code.
-// Used by the classifier (next commit).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn outcome(run: Run, tags: &[Tag]) -> Result<ClassifierOutcome, ClassifierError> {
     if run.init_seen && run.api_key_source.as_deref() != Some("none") {
         return Err(unavailable("claude_code_api_key_source".into(), None));
