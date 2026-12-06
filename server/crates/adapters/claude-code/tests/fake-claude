@@ -4,10 +4,18 @@
 echo $$ > "$HOME/pid"
 printf '%s\0' "$@" > "$HOME/args"
 env > "$HOME/env"
+pwd > "$HOME/pwd"
+if [ -f "$HOME/noread" ]; then
+  # Never reads stdin: the adapter must not block on its write.
+  exec sleep 30
+fi
 cat > "$HOME/stdin"
 touch "$HOME/ran"
 if [ -f "$HOME/stream.jsonl" ]; then
   cat "$HOME/stream.jsonl"
+fi
+if [ -f "$HOME/close_stdout" ]; then
+  exec >&-
 fi
 if [ -f "$HOME/sleep" ]; then
   exec sleep 30

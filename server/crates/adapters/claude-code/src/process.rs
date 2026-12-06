@@ -76,8 +76,10 @@ impl Drop for AbortOnDrop {
 /// until EOF or [`Step::Stop`], within `timeout`.
 ///
 /// The child is killed on `Stop` and on timeout, and by `kill_on_drop`
-/// when the future is dropped. Its exit status is waited for but not
-/// read: the stream alone decides the outcome.
+/// when the future is dropped. A timeout after the `result` line was read
+/// (stdout closed, the child slow to exit) keeps the run as read; before
+/// it, the call is `claude_code_timeout`. The exit status is waited for
+/// but not read: the stream alone decides the outcome.
 pub(crate) async fn run(
     mut command: Command,
     input: String,
@@ -105,18 +107,23 @@ pub(crate) async fn run(
     });
     let _writer = AbortOnDrop(writer.abort_handle());
 
-    match tokio::time::timeout(timeout, read(&mut child, stdout)).await {
-        Ok(run) => Ok(run),
-        Err(_) => {
-            let _ = child.kill().await;
-            Err(unavailable("claude_code_timeout"))
+    // Outside the timed future, so that what was read before a timeout
+    // is kept: a `result` already read still counts.
+    let mut run = Run::default();
+    let finished = tokio::time::timeout(timeout, read(&mut child, stdout, &mut run))
+        .await
+        .is_ok();
+    if !finished {
+        let _ = child.kill().await;
+        if run.result.is_none() {
+            return Err(unavailable("claude_code_timeout"));
         }
     }
+    Ok(run)
 }
 
-async fn read(child: &mut Child, stdout: ChildStdout) -> Run {
+async fn read(child: &mut Child, stdout: ChildStdout, run: &mut Run) {
     let mut reader = BufReader::new(stdout);
-    let mut run = Run::default();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -126,9 +133,8 @@ async fn read(child: &mut Child, stdout: ChildStdout) -> Run {
         }
         if run.push(&String::from_utf8_lossy(&line)) == Step::Stop {
             let _ = child.kill().await;
-            return run;
+            return;
         }
     }
     let _ = child.wait().await;
-    run
 }

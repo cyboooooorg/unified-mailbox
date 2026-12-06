@@ -37,8 +37,8 @@ let classifier = ClaudeCodeClassifier::new(ClaudeCodeConfig {
 // and effort only.
 ```
 
-`ClaudeModel` and `Effort` are shared with `claude-api` and re-exported
-from `classifier-prompt`.
+`ClaudeModel` and `Effort` live in `classifier-prompt`, shared with
+`claude-api`; `claude-code` uses them and re-exports them.
 
 ## Configuration
 
@@ -83,7 +83,9 @@ stderr is discarded and never logged.
 
 The run is bounded by `timeout`. The process is killed when the time is
 up, when the stream says it would bill an API key, and when the call is
-dropped; none outlives its call. The exit status is waited for but does
+dropped; none outlives its call. A timeout that comes after the
+`result` line was read (stdout closed, the process slow to exit) keeps
+that result; before it, the call is `claude_code_timeout`. The exit status is waited for but does
 not change the result: a `result` line with a non-zero exit still
 counts.
 
@@ -92,7 +94,7 @@ counts.
 | no `token` | `Unavailable` `claude_code_token_missing`, nothing started |
 | no tags | `Failed` `classifier_no_tags`, nothing started |
 | the program cannot start | `Unavailable` `claude_code_spawn` |
-| `timeout` elapsed | `Unavailable` `claude_code_timeout` |
+| `timeout` elapsed before a `result` line | `Unavailable` `claude_code_timeout` |
 
 ## Reading the stream
 
@@ -108,8 +110,8 @@ codes only, never mail content, stderr or the token.
 
 | Run | Result |
 | --- | --- |
-| `init` source not `none` | `Unavailable` `claude_code_api_key_source` |
-| rejected rate-limit event, or assistant error `rate_limit` | `Unavailable` `claude_code_usage_limit`, `retry_at` from `resetsAt` |
+| `init` source not `none`, or no `init` line before the `result` | `Unavailable` `claude_code_api_key_source` (fail closed) |
+| rejected rate-limit event, or assistant error `rate_limit` | `Unavailable` `claude_code_usage_limit`, `retry_at` from `resetsAt` (none when it is not a valid Unix time) |
 | assistant error `invalid_request` | `Rejected` `claude_code_invalid_request` |
 | another assistant error | `Unavailable` `claude_code_<error>` |
 | no `result` line | `Unavailable` `claude_code_no_result` |
@@ -131,6 +133,7 @@ tokens (the first on a tie), billing is `Subscription` and cost is
 
 Unit tests read invented `stream-json` lines from `tests/fixtures/`.
 `tests/cli.rs` runs `tests/fake-claude`, a shell script standing in for
-the CLI: it records its arguments, environment and stdin in its `HOME`,
-replays `stream.jsonl` and can sleep or exit with a given code. It is
-committed executable. No test runs the real CLI or reaches the network.
+the CLI: it records its arguments, environment, stdin and working
+directory in its `HOME`, replays `stream.jsonl`, and can skip reading
+stdin (`noread`), close stdout (`close_stdout`), sleep (`sleep`) or exit
+with a given code (`exit`). It is committed executable. No test runs the real CLI or reaches the network.

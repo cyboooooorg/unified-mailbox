@@ -93,8 +93,10 @@ struct Line {
 #[derive(Deserialize)]
 struct RateLimitInfo {
     status: Option<String>,
+    /// Read loosely: a value that is not an integer must not drop the
+    /// whole line, only the reset time.
     #[serde(rename = "resetsAt")]
-    resets_at: Option<i64>,
+    resets_at: Option<serde_json::Value>,
     #[serde(rename = "rateLimitType")]
     rate_limit_type: Option<String>,
     utilization: Option<f64>,
@@ -104,6 +106,8 @@ struct RateLimitInfo {
 #[derive(Debug, Default)]
 pub(crate) struct Run {
     pub init_seen: bool,
+    /// Whether an `init` line came before the last `result` line.
+    pub init_before_result: bool,
     /// `apiKeySource` of the `init` line; absent counts as not `none`.
     pub api_key_source: Option<String>,
     pub limit_rejected: bool,
@@ -138,6 +142,7 @@ impl Run {
             }
             Some("result") => {
                 if let Ok(result) = serde_json::from_str::<ResultLine>(line) {
+                    self.init_before_result = self.init_seen;
                     self.result = Some(result);
                 }
             }
@@ -152,6 +157,7 @@ impl Run {
                 self.limit_rejected = true;
                 self.retry_at = info
                     .resets_at
+                    .and_then(|value| value.as_i64())
                     .and_then(|secs| DateTime::from_timestamp(secs, 0));
             }
             Some("allowed_warning") => tracing::info!(

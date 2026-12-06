@@ -25,8 +25,10 @@ impl ClaudeModel {
         Self::ALL.into_iter().find(|m| m.as_str() == s)
     }
 
-    /// Used by the API adapter only. Whether a stronger model exists to retry with: false for Haiku,
-    /// the default and cheapest model, which is the last resort itself.
+    /// Whether a stronger model exists to retry with: false for Haiku, the
+    /// default and cheapest model, which is the last resort itself.
+    ///
+    /// Used by the API adapter only.
     pub fn has_fallback(self) -> bool {
         self != Self::Haiku55
     }

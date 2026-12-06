@@ -161,6 +161,8 @@ async fn environment_is_cleared() {
     let value = |name: &str| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
     assert_eq!(value("CLAUDE_CODE_OAUTH_TOKEN"), Some(TOKEN));
     assert_eq!(value("HOME"), dir.path().to_str());
+    let search_path = config(dir.path()).search_path;
+    assert_eq!(value("PATH"), search_path.as_deref());
     assert_eq!(value("DISABLE_AUTOUPDATER"), Some("1"));
     assert_eq!(value("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"), Some("1"));
     assert_eq!(value("ANTHROPIC_API_KEY"), None);
@@ -252,4 +254,66 @@ fn classifier_debug_hides_token() {
     let debug = format!("{classifier:?}");
     assert!(!debug.contains(TOKEN));
     assert!(debug.contains("claude-haiku-5-5"));
+}
+
+/// Polls for up to 2 s until the process the fake wrote in `pid` is gone.
+async fn gone(home: &Path) -> bool {
+    for _ in 0..40 {
+        if !alive(home) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn runs_in_home() {
+    let dir = home(Some(CLASSIFICATION), &[]);
+    classify(config(dir.path())).await.unwrap();
+    let expected = dir.path().canonicalize().unwrap();
+    assert_eq!(
+        read(dir.path(), "pwd").trim_end(),
+        expected.to_str().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn result_read_before_a_late_timeout_counts() {
+    let dir = home(Some(CLASSIFICATION), &[("close_stdout", ""), ("sleep", "")]);
+    let mut config = config(dir.path());
+    config.timeout = Duration::from_millis(300);
+    let result = classify(config).await;
+    assert!(
+        matches!(result, Ok(ClassifierOutcome::Classified { .. })),
+        "{result:?}"
+    );
+    assert!(!alive(dir.path()));
+}
+
+#[tokio::test]
+async fn dropped_call_kills_the_child() {
+    let dir = home(None, &[("sleep", "")]);
+    let outer =
+        tokio::time::timeout(Duration::from_millis(300), classify(config(dir.path()))).await;
+    assert!(outer.is_err(), "the call should still be running");
+    assert!(gone(dir.path()).await);
+}
+
+#[tokio::test]
+async fn child_that_never_reads_stdin_does_not_block() {
+    let dir = home(None, &[("noread", "")]);
+    let mut config = config(dir.path());
+    config.timeout = Duration::from_millis(300);
+    config.max_body_chars = MaxBodyChars::MAX;
+    let mut request = request();
+    // 4-byte characters: the rendered body is well past a 64 KiB pipe
+    // buffer even once cut to `MaxBodyChars::MAX` characters.
+    request.mail.body = "\u{1D538}".repeat(50_000);
+    assert_eq!(request.mail.body.len(), 200_000);
+    let started = Instant::now();
+    let result = ClaudeCodeClassifier::new(config).classify(&request).await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(unavailable_detail(result), "claude_code_timeout");
+    assert!(!alive(dir.path()));
 }

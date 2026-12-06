@@ -47,6 +47,11 @@ pub(crate) fn outcome(run: Run, tags: &[Tag]) -> Result<ClassifierOutcome, Class
     if run.init_seen && run.api_key_source.as_deref() != Some("none") {
         return Err(unavailable("claude_code_api_key_source".into(), None));
     }
+    // Fail closed: without an `init` line, nothing shows the call was not
+    // billed to an API key.
+    if run.result.is_some() && !run.init_before_result {
+        return Err(unavailable("claude_code_api_key_source".into(), None));
+    }
     let assistant_error = run.assistant_error.as_deref();
     if run.limit_rejected || assistant_error == Some("rate_limit") {
         return Err(unavailable("claude_code_usage_limit".into(), run.retry_at));
@@ -372,8 +377,66 @@ mod tests {
 
     #[test]
     fn served_model_tie_takes_first_in_key_order() {
-        let text = r#"{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","structured_output":{"category":"spam","priority":"low","needs_reply":false,"is_phishing":false,"spam_confidence":50,"summary":"s","reason":"r"},"modelUsage":{"zeta-model":{"outputTokens":7},"alpha-model":{"outputTokens":7}}}"#;
+        let text = r#"{"type":"system","subtype":"init","apiKeySource":"none"}
+{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","structured_output":{"category":"spam","priority":"low","needs_reply":false,"is_phishing":false,"spam_confidence":50,"summary":"s","reason":"r"},"modelUsage":{"zeta-model":{"outputTokens":7},"alpha-model":{"outputTokens":7}}}"#;
         let (_, usage) = classified(text);
         assert_eq!(usage.served_model.as_deref(), Some("zeta-model"));
+    }
+
+    #[test]
+    fn no_init_line() {
+        assert_eq!(
+            unavailable(fixture!("no_init_line")),
+            ("claude_code_api_key_source".into(), None)
+        );
+        // An `init` that comes after the `result` does not count.
+        let late = format!(
+            "{}{}",
+            fixture!("no_init_line"),
+            fixture!("classification").lines().next().unwrap()
+        );
+        assert_eq!(
+            unavailable(&late),
+            ("claude_code_api_key_source".into(), None)
+        );
+    }
+
+    #[test]
+    fn input_sums_all_three_terms() {
+        let (_, usage) = classified(fixture!("cache_creation"));
+        assert_eq!(usage.input_tokens, 50 + 300 + 900);
+    }
+
+    #[test]
+    fn last_assistant_error_wins() {
+        assert_eq!(
+            rejected(fixture!("two_assistant_errors")),
+            ("claude_code_invalid_request".into(), None)
+        );
+    }
+
+    #[test]
+    fn invalid_reset_gives_no_retry_at() {
+        for text in [
+            fixture!("limit_rejected_reset_string"),
+            fixture!("limit_rejected_reset_out_of_range"),
+        ] {
+            assert_eq!(unavailable(text), ("claude_code_usage_limit".into(), None));
+        }
+    }
+
+    #[test]
+    fn text_without_structured_output_is_rejected() {
+        let (detail, usage) = rejected(fixture!("success_with_text_only"));
+        assert_eq!(detail, "claude_code_structured_output");
+        assert_eq!(usage.unwrap().input_tokens, 950);
+    }
+
+    #[test]
+    fn unreadable_result_line_is_no_result() {
+        assert_eq!(
+            unavailable(fixture!("result_unreadable")),
+            ("claude_code_no_result".into(), None)
+        );
     }
 }
