@@ -73,8 +73,11 @@ From `app/claude_code.py`, `app/classifier.py:70-92`,
   `AssistantMessage.error == "rate_limit"`, raises
   `ClaudeCodeUnavailable(retry_at)` before any other check. The last
   state is kept in memory for the dashboard (`usage_state`, `:43`).
-- `total_cost_usd` is never read. Subscription calls count no spend
-  and the budget never applies to them (`worker.py:327`).
+- `total_cost_usd` is never read. Subscription calls add no spend
+  (`worker.py:327`), but the budget check before each call
+  (`worker.py:301-308`) applies to them too: once the month's API
+  spend has reached `CLAUDE_BUDGET`, the subscription is blocked as
+  well.
 - Tokens: input is `input + cache_creation + cache_read`; the served
   model is the `model_usage` key with the most output tokens.
 - Errors, in order (`:109-172`): no token → unavailable; the `init`
@@ -129,7 +132,8 @@ the environment instead.
 - Token counts and served model computed as Mailbot did.
 - No retry inside the adapter; `ClassifierGate` owns pauses (#21).
 - `Billing::Subscription`; the budget never counts these calls (the
-  gate already ignores non-API billing).
+  gate already ignores non-API billing), but a budget already reached
+  by API calls that month blocks them too, as in Mailbot.
 - A missing token does not stop the server (same rule as the missing
   API key, #19b): startup warns, every call is `Unavailable` without
   spawning anything.
@@ -225,7 +229,7 @@ In this order (the first that applies wins):
 | no token | `Unavailable("claude_code_token_missing")`, nothing spawned |
 | spawn error (not found, permission) | `Unavailable("claude_code_spawn")` |
 | timeout | kill; `Unavailable("claude_code_timeout")` |
-| `init` source not `none` | `Unavailable("claude_code_api_key_source")` |
+| `init` source not `none`, or no `init` line before the `result` | `Unavailable("claude_code_api_key_source")` (fail closed: the guard is the barrier against an API-billed call; review ruling) |
 | a `rejected` rate-limit event, or assistant error `rate_limit` | `Unavailable("claude_code_usage_limit", retry_at)` |
 | assistant error `invalid_request` | `Rejected { usage: None }` |
 | another assistant error (`authentication_failed`, `billing_error`, …) | `Unavailable("claude_code_{error}")` |
@@ -249,7 +253,8 @@ non-zero exit code after a `result` line does not change the mapping.
 `input_tokens = input_tokens + cache_creation_input_tokens +
 cache_read_input_tokens` (saturating), `output_tokens`,
 `served_model` = the `modelUsage` key with the most `outputTokens`
-(none when absent), `billing: Subscription`, `cost: None`. A `result`
+(none when absent; on a tie, the first key in the line's order),
+`billing: Subscription`, `cost: None`. A `result`
 without `usage` gives zero tokens (our call: the run did happen).
 
 ### Crate `adapters/claude-code` (package `claude-code`)
@@ -277,18 +282,23 @@ Depends on `domain`, `ports`, `classifier-prompt`, `tokio` (with
 | --- | --- | --- |
 | `CLASSIFIER_BACKEND` | `anthropic-api` | `anthropic-api` or `claude-code` |
 | `CLAUDE_CODE_OAUTH_TOKEN` | none | secret; visible ASCII; optional (warn when missing with `claude-code`) |
-| `CLAUDE_CODE_PATH` | `claude` | non-empty; a bare name is looked up in `PATH` at each call |
+| `CLAUDE_CODE_PATH` | `claude` | a bare name is looked up in `PATH` at each call; a path with a `/` is made absolute against the server's working directory at startup |
 
 - `ClassifierConfig` gets a `ClaudeCode(ClaudeCodeConfig)` variant;
   `main.rs` matches on it. `ANTHROPIC_API_KEY` is still parsed (and
   checked) with `claude-code`, but not used; `CLAUDE_CODE_OAUTH_TOKEN`
   likewise with `anthropic-api`. A warning names only the variable the
   chosen backend misses.
-- The `PATH` given to the CLI is the server's, read by `app` with the
-  other variables and passed in the adapter's configuration (no crate
-  but `app` reads the environment).
+- The `PATH` given to the CLI is the server's process `PATH`, read by
+  `main.rs` only with the `claude-code` backend and passed in the
+  adapter's configuration (no crate but `app` reads the environment).
+  It is not a configuration variable: `.env` cannot set it, and a
+  value that is not UTF-8 gives no `PATH` and a warning, never a
+  startup error (review ruling).
 - `DATA_DIR/claude-code/` is created `0700` at startup with the
-  `claude-code` backend.
+  `claude-code` backend, and passed as an absolute path: `DATA_DIR`
+  defaults to the relative `./data`, and a relative `HOME` would
+  resolve again from inside the working directory (review ruling).
 - The layering test is unchanged: `classifier-prompt` keeps no `tokio`.
 - README configuration table and `.env.example`: the two variables,
   `claude-code` among the backends, how to get the token
