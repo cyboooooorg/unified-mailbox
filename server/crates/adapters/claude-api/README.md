@@ -36,7 +36,8 @@ assert_eq!(Effort::DEFAULT, Effort::Low);
 | `base_url` | API origin (`DEFAULT_BASE_URL`) | `https://api.anthropic.com` |
 | `timeout` | per request (`DEFAULT_TIMEOUT`) | 60 s |
 
-`ClaudeModel` and `Effort` parse exact, case-sensitive strings.
+`ClaudeModel` and `Effort` live in `classifier-prompt` (shared with the
+Claude Code adapter) and are re-exported from this crate. They parse exact, case-sensitive strings.
 
 ## Request
 

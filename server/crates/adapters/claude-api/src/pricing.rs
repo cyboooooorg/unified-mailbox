@@ -1,6 +1,6 @@
 //! Exact cost of a call, in nano-dollars, from the usage the API reports.
 
-use crate::model::ClaudeModel;
+use classifier_prompt::ClaudeModel;
 use ports::Cost;
 use serde::Deserialize;
 

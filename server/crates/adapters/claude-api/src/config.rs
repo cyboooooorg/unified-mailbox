@@ -5,7 +5,7 @@ use std::time::Duration;
 use classifier_prompt::MaxBodyChars;
 use ports::Secret;
 
-use crate::{ClaudeModel, Effort};
+use classifier_prompt::{ClaudeModel, Effort};
 
 /// The Anthropic API origin.
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
