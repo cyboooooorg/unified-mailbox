@@ -46,6 +46,7 @@ dependencies = [
  "chrono",
  "classifier-prompt",
  "claude-api",
+ "claude-code",
  "domain",
  "dotenvy",
  "events-memory",

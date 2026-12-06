@@ -19,6 +19,7 @@ use application::{
 };
 use chrono::SecondsFormat;
 use claude_api::ClaudeApiClassifier;
+use claude_code::ClaudeCodeClassifier;
 use cli::Command;
 use config::{ClassifierConfig, Config};
 use domain::{Actor, SystemTask, Tag, TagKey};
@@ -79,17 +80,26 @@ async fn main() -> ExitCode {
         archive = ?config.spam.archive.iter().map(|key| key.as_str()).collect::<Vec<_>>(),
         "store ready"
     );
-    let ClassifierConfig::AnthropicApi(claude) = &config.classifier;
-    if claude.api_key.is_none() {
-        tracing::warn!("ANTHROPIC_API_KEY is not set: the classifier is unavailable");
-    }
     let clock: Arc<dyn Clock> = Arc::new(system::SystemClock);
     let events = Arc::new(events_memory::MemoryBus::new(events_memory::CAPACITY));
-    let classifier = match ClaudeApiClassifier::new(claude.clone(), clock.clone()) {
-        Ok(classifier) => Arc::new(classifier) as Arc<dyn Classifier>,
-        Err(err) => {
-            eprintln!("{err}");
-            return ExitCode::FAILURE;
+    let classifier = match &config.classifier {
+        ClassifierConfig::AnthropicApi(claude) => {
+            if claude.api_key.is_none() {
+                tracing::warn!("ANTHROPIC_API_KEY is not set: the classifier is unavailable");
+            }
+            match ClaudeApiClassifier::new(claude.clone(), clock.clone()) {
+                Ok(classifier) => Arc::new(classifier) as Arc<dyn Classifier>,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        ClassifierConfig::ClaudeCode(claude) => {
+            if claude.token.is_none() {
+                tracing::warn!("CLAUDE_CODE_OAUTH_TOKEN is not set: the classifier is unavailable");
+            }
+            Arc::new(ClaudeCodeClassifier::new(claude.clone())) as Arc<dyn Classifier>
         }
     };
     let classifier = Arc::new(ClassifierGate::new(
@@ -317,18 +327,23 @@ async fn shutdown_signal() {
     }
 }
 
+/// Creates `path` and its missing parents, mode `0700` on Unix.
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
 /// Creates `DATA_DIR` (mode `0700`) when missing and checks that the key
-/// file has a directory to live in. An existing `DATA_DIR` keeps its
+/// file has a directory to live in. With the `claude-code` backend, also
+/// creates the CLI's home under it (mode `0700`). An existing `DATA_DIR` keeps its
 /// permissions. The store creates the files themselves.
 fn prepare_dirs(config: &Config) -> Result<(), String> {
     let data_dir = &config.data_dir;
     if !data_dir.exists() {
-        let mut builder = DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder
-            .create(data_dir)
+        create_private_dir(data_dir)
             .map_err(|err| format!("DATA_DIR: cannot create {}: {err}", data_dir.display()))?;
     }
     if !data_dir.is_dir() {
@@ -336,6 +351,10 @@ fn prepare_dirs(config: &Config) -> Result<(), String> {
             "DATA_DIR: {} is not a directory",
             data_dir.display()
         ));
+    }
+    if let ClassifierConfig::ClaudeCode(claude) = &config.classifier {
+        create_private_dir(&claude.home)
+            .map_err(|err| format!("cannot create {}: {err}", claude.home.display()))?;
     }
     // A bare file name has an empty parent: the working directory.
     let key_dir = match config.store.key_file.parent() {
@@ -561,6 +580,28 @@ mod tests {
             let mode = fs::metadata(&data_dir).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
         }
+    }
+
+    #[test]
+    fn prepare_dirs_creates_claude_code_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let mut vars = std::collections::HashMap::new();
+        vars.insert("DATA_DIR".to_owned(), data_dir.display().to_string());
+        vars.insert("CLASSIFIER_BACKEND".to_owned(), "claude-code".to_owned());
+        prepare_dirs(&Config::from_vars(&vars).unwrap()).unwrap();
+        let home = data_dir.join("claude-code");
+        assert!(home.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&home).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        // The API backend does not need it.
+        let other = tmp.path().join("other");
+        prepare_dirs(&config(&other, None)).unwrap();
+        assert!(!other.join("claude-code").exists());
     }
 
     #[cfg(unix)]

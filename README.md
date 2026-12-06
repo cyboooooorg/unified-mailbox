@@ -107,12 +107,14 @@ from (`server/.env` with the command above) to start.
 | `LISTEN_ADDR` | `127.0.0.1:8000` | Socket address (`host:port`, IPv6 as `[::1]:8000`) the API listens on. Behind Tailscale, keep the loopback address and expose it with `tailscale serve`, or use the tailnet address. In Docker, use `0.0.0.0:8000` and publish the port on the tailnet interface only. |
 | `CLIENT_DIR` | empty | Directory of the built web client, served on every path outside `/api`. It must hold an `index.html`, or the server refuses to start. Unset: the API only. See [Web client](#web-client). |
 | `AUDIT_RETENTION_DAYS` | `30` | Days the audit log keeps an entry (1 to 3650). See [Audit log](#audit-log). |
-| `CLAUDE_BUDGET` | `0` | Whole US dollars per UTC month the classifier may spend through the API (0 to 1000, 0 = unlimited). Counted from the price table of the adapter; the Claude subscription never counts. |
-| `CLASSIFIER_BACKEND` | `anthropic-api` | Which classifier runs. Only `anthropic-api` (Claude through the Messages API) exists. |
+| `CLAUDE_BUDGET` | `0` | Whole US dollars per UTC month the classifier may spend through the API (0 to 1000, 0 = unlimited). Counted from the price table of the adapter; calls made on a Claude subscription (`claude-code`) are not counted. |
+| `CLASSIFIER_BACKEND` | `anthropic-api` | Which classifier runs: `anthropic-api` (Claude through the Messages API) or `claude-code` (the Claude Code CLI, on a subscription; see [Classify on a Claude subscription](#classify-on-a-claude-subscription)). |
 | `CLAUDE_MODEL` | `claude-haiku-5-5` | Model that classifies: `claude-haiku-5-5`, `claude-sonnet-5-5` or `claude-opus-5-5`. |
 | `CLAUDE_EFFORT` | `low` | Reasoning effort: `low`, `medium` or `high`. |
 | `MAX_BODY_CHARS` | `2000` | Characters of a mail body sent to the classifier (200 to 20000). |
 | `ANTHROPIC_API_KEY` | unset | Anthropic API key. Visible ASCII only (else the server refuses to start). A secret, never logged. Unset: the server runs but classifies nothing. |
+| `CLAUDE_CODE_OAUTH_TOKEN` | unset | Long-lived token of the Claude subscription, for `claude-code`. Visible ASCII only (else the server refuses to start). A secret, never logged. Unset with `claude-code`: the server runs but classifies nothing. |
+| `CLAUDE_CODE_PATH` | `claude` | The Claude Code CLI program, looked up in `PATH` when it has no directory. |
 | `RUST_LOG` | `info` | Log filter, in [`tracing-subscriber` `EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) syntax, such as `info,sqlite=debug`. Logs go to stderr. |
 
 Each later feature adds its variables to this table and to
@@ -210,6 +212,30 @@ The month turns at 00:00 UTC.
   (1 nanodollar is 1e-9 USD), `budget_nanodollars` (`null` when
   unlimited), `warned`, `reached` and `paused_until` (`null` unless
   paused). It needs the bearer token.
+
+### Classify on a Claude subscription
+
+With `CLASSIFIER_BACKEND=claude-code`, the server classifies through the
+Claude Code CLI (`claude -p`) on a Claude subscription instead of an API
+key. The CLI must be installed on the server and found in the server's
+`PATH` (the CLI gets that `PATH`), or its location set in
+`CLAUDE_CODE_PATH`.
+
+1. On a machine with a browser, run `claude setup-token` and copy the
+   token it prints.
+2. Put it in `.env`, then restart the server:
+
+   ```bash
+   CLASSIFIER_BACKEND=claude-code
+   CLAUDE_CODE_OAUTH_TOKEN=<the token>
+   ```
+
+The CLI runs with no tools, settings, MCP servers, commands or stored
+session, with `DATA_DIR/claude-code/` as its home (created with mode
+`0700`). `CLAUDE_MODEL`, `CLAUDE_EFFORT` and `MAX_BODY_CHARS` apply as
+with the API. Subscription calls are not counted by `CLAUDE_BUDGET`.
+When the subscription's usage limit is reached, the sort pauses until the
+limit ends (`paused_until` in `GET /api/v1/classifier/status`).
 
 ### Language
 

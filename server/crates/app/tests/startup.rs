@@ -248,6 +248,27 @@ fn serves_without_an_anthropic_key_and_warns() {
 }
 
 #[test]
+fn serves_with_claude_code_without_a_token_and_warns() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stderr.log");
+    let stderr = Stdio::from(std::fs::File::create(&log).unwrap());
+    let mut server = Server::start_logging_to(
+        dir.path(),
+        &[("RUST_LOG", "warn"), ("CLASSIFIER_BACKEND", "claude-code")],
+        stderr,
+    );
+    let (status, _) = request(server.addr, "GET", "/api/v1/health", &[], "").unwrap();
+    assert_eq!(status, 200);
+    assert!(server.terminate().success());
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("CLAUDE_CODE_OAUTH_TOKEN is not set: the classifier is unavailable"),
+        "{logged}"
+    );
+    assert!(dir.path().join("d/claude-code").is_dir());
+}
+
+#[test]
 fn serves_until_sigint() {
     let dir = tempfile::tempdir().unwrap();
     let mut server = Server::start(dir.path());
