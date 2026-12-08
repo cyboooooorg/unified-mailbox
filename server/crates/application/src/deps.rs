@@ -51,8 +51,8 @@ pub struct Deps {
     pub sleeper: Arc<dyn Sleeper>,
     /// The mails processed, with the decision taken for each.
     pub mails: Arc<dyn MailRepository>,
-    /// Whether automatic actions touch the mailbox (`DRY_RUN`).
-    pub mode: Mode,
+    /// The mode when none is stored, from `DRY_RUN`.
+    pub default_mode: Mode,
     /// `SPAM_THRESHOLD`, `ARCHIVE_CATEGORIES` and the known-sender
     /// protection: what `decide` applies. Its `archive` is the same set as
     /// `archive_tags`.

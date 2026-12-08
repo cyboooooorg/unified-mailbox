@@ -208,7 +208,7 @@ impl ProcessMail {
                 &deps.spam_policy,
             );
             action = Some(PlannedAction::from_move(planned.as_ref()));
-            action_status = Some(if deps.mode.applies(ActionOrigin::ClaudeDecision) {
+            action_status = Some(if deps.default_mode.applies(ActionOrigin::ClaudeDecision) {
                 ActionStatus::Pending
             } else {
                 ActionStatus::Simulated
@@ -654,7 +654,7 @@ mod tests {
             pending: Arc::new(crate::PendingAuthorizations::new()),
             sleeper: FakeSleeper::new(SleepMode::Never),
             mails: mails.clone(),
-            mode,
+            default_mode: mode,
             spam_policy: SpamPolicy {
                 threshold: SpamConfidence::new(90).unwrap(),
                 archive,

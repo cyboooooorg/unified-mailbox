@@ -2,12 +2,16 @@
 //! shared by all devices.
 
 mod effective_language;
+mod effective_mode;
 mod get_language;
 mod set_language;
+mod set_mode;
 
 pub use effective_language::*;
+pub use effective_mode::*;
 pub use get_language::*;
 pub use set_language::*;
+pub use set_mode::*;
 
 #[cfg(test)]
 mod tests {
@@ -32,6 +36,10 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with_default(Mode::DryRun)
+    }
+
+    fn fixture_with_default(default_mode: Mode) -> Fixture {
         let settings = Arc::new(InMemorySettings::new());
         let bus = Arc::new(RecordingBus::new());
         let deps = Deps {
@@ -58,7 +66,7 @@ mod tests {
             pending: std::sync::Arc::new(crate::PendingAuthorizations::new()),
             sleeper: crate::testing::FakeSleeper::new(crate::testing::SleepMode::Never),
             mails: crate::testing::InMemoryMails::new(),
-            mode: domain::Mode::DryRun,
+            default_mode,
             spam_policy: crate::testing::spam_policy(),
             classifier_identity: crate::testing::classifier_identity(),
             mail_failures: Default::default(),
@@ -153,6 +161,101 @@ mod tests {
         assert!(result.is_err());
         assert!(f.bus.events().is_empty());
         assert_eq!(f.settings.set_count(), 0);
+    }
+
+    impl Fixture {
+        async fn set_mode(&self, mode: Mode, confirmed: bool) -> Result<(), SetModeError> {
+            SetMode::new(self.deps.clone())
+                .execute(&actor(), mode, confirmed)
+                .await
+        }
+
+        async fn effective_mode(&self) -> Mode {
+            EffectiveMode::new(self.deps.clone())
+                .execute()
+                .await
+                .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn effective_mode_is_the_default_until_stored() {
+        assert_eq!(fixture().effective_mode().await, Mode::DryRun);
+        assert_eq!(
+            fixture_with_default(Mode::Active).effective_mode().await,
+            Mode::Active
+        );
+    }
+
+    #[tokio::test]
+    async fn effective_mode_prefers_the_stored_one() {
+        let f = fixture();
+        f.settings.store_mode(Mode::Active);
+        assert_eq!(f.effective_mode().await, Mode::Active);
+        let f = fixture_with_default(Mode::Active);
+        f.settings.store_mode(Mode::DryRun);
+        assert_eq!(f.effective_mode().await, Mode::DryRun);
+    }
+
+    #[tokio::test]
+    async fn going_active_without_confirmation_is_refused() {
+        let f = fixture();
+        let result = f.set_mode(Mode::Active, false).await;
+        assert!(matches!(result, Err(SetModeError::ConfirmationRequired)));
+        assert_eq!(f.settings.mode_set_count(), 0);
+        assert!(f.bus.events().is_empty());
+        assert!(f.settings.audit_entries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn going_active_when_already_active_still_needs_confirmation() {
+        let f = fixture_with_default(Mode::Active);
+        f.settings.store_mode(Mode::Active);
+        let result = f.set_mode(Mode::Active, false).await;
+        assert!(matches!(result, Err(SetModeError::ConfirmationRequired)));
+        assert_eq!(f.settings.mode_set_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn going_active_with_confirmation_stores_and_publishes() {
+        let f = fixture();
+        f.set_mode(Mode::Active, true).await.unwrap();
+        assert_eq!(f.effective_mode().await, Mode::Active);
+        assert!(matches!(
+            f.bus.events().as_slice(),
+            [Event::SettingsChanged]
+        ));
+        let entries = f.settings.audit_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].resource_id.as_deref(), Some("mode"));
+        assert_eq!(entries[0].actor.id.as_deref(), Some("7"));
+    }
+
+    #[tokio::test]
+    async fn going_back_to_dry_run_needs_no_confirmation() {
+        let f = fixture();
+        f.settings.store_mode(Mode::Active);
+        f.set_mode(Mode::DryRun, false).await.unwrap();
+        assert_eq!(f.effective_mode().await, Mode::DryRun);
+        assert_eq!(f.bus.events().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn first_choice_equal_to_default_publishes_nothing() {
+        let f = fixture();
+        f.set_mode(Mode::DryRun, false).await.unwrap();
+        assert_eq!(f.settings.mode_set_count(), 1);
+        assert!(f.bus.events().is_empty());
+        assert!(f.settings.audit_entries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_write_publishes_nothing() {
+        let f = fixture();
+        f.settings.fail_writes();
+        let result = f.set_mode(Mode::Active, true).await;
+        assert!(matches!(result, Err(SetModeError::Repository(_))));
+        assert!(f.bus.events().is_empty());
     }
 
     fn mode_entry() -> domain::AuditEntry {

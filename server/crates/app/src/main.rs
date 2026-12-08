@@ -155,7 +155,7 @@ async fn main() -> ExitCode {
         pending: Arc::new(application::PendingAuthorizations::new()),
         sleeper: Arc::new(system::TokioSleeper),
         mails: store.clone(),
-        mode: if config.dry_run {
+        default_mode: if config.dry_run {
             domain::Mode::DryRun
         } else {
             domain::Mode::Active
@@ -525,7 +525,7 @@ mod tests {
             pending: std::sync::Arc::new(application::PendingAuthorizations::new()),
             sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
             mails: application::testing::InMemoryMails::new(),
-            mode: domain::Mode::DryRun,
+            default_mode: domain::Mode::DryRun,
             spam_policy: application::testing::spam_policy(),
             classifier_identity: application::testing::classifier_identity(),
             mail_failures: Default::default(),
