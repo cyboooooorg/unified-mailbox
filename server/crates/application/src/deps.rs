@@ -3,12 +3,14 @@ use std::sync::Arc;
 
 use domain::{AuditRetention, TagKey, TrustedPattern};
 
+use crate::accounts::PendingAuthorizations;
 use crate::classifier::ClassifierGate;
 use crate::jobs::UnsavedJobEnds;
 use crate::mail::MailConnectors;
 use ports::{
-    AuditLog, ClassifierSpendRepository, Clock, DeviceRepository, EventBus, JobRepository,
-    KnownSenders, SecretGenerator, SettingsRepository, TagRepository, TrustedSenderRepository,
+    AccountRepository, AuditLog, ClassifierSpendRepository, Clock, DeviceRepository, EventBus,
+    JobRepository, KnownSenders, SecretGenerator, SettingsRepository, Sleeper, TagRepository,
+    TrustedSenderRepository,
 };
 
 /// What the use cases need, injected by `app`.
@@ -38,4 +40,10 @@ pub struct Deps {
     pub classifier_spend: Arc<dyn ClassifierSpendRepository>,
     /// The mail connectors, by provider kind.
     pub mail: MailConnectors,
+    /// The connected mailboxes and their credentials.
+    pub accounts: Arc<dyn AccountRepository>,
+    /// OAuth authorizations in flight, shared by every use case.
+    pub pending: Arc<PendingAuthorizations>,
+    /// The timer the use cases race a call against.
+    pub sleeper: Arc<dyn Sleeper>,
 }

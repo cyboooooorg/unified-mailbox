@@ -47,6 +47,7 @@
 	"error_tag_in_use": "This tag is in use and cannot be deleted.",
 	"error_trusted_sender_exists": "This sender is already trusted.",
 	"error_trusted_sender_from_config": "This sender is set in the server configuration and cannot be removed here.",
+	"error_provider_not_configured": "This provider is not configured on the server.",
 	"tag_default_important": "Important",
 	"tag_default_important_description": "Asks the recipient for an action or a reply, or concerns an organisation they deal with (bank, administration, taxes, health, employer, landlord), or carries a deadline.",
 	"tag_default_personal": "Personal",

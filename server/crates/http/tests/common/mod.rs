@@ -4,17 +4,18 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use application::mail::MailConnectors;
 use application::testing::{
-    FixedClock, InMemoryAudit, InMemoryClassifierSpend, InMemoryDevices, InMemoryJobs,
-    InMemoryKnownSenders, InMemorySettings, InMemoryTags, InMemoryTrustedSenders,
-    ScriptedClassifier, SeqSecrets,
+    FakeMailConnector, FakeMailProvider, FakeOAuthConnector, FixedClock, InMemoryAccounts,
+    InMemoryAudit, InMemoryClassifierSpend, InMemoryDevices, InMemoryJobs, InMemoryKnownSenders,
+    InMemorySettings, InMemoryTags, InMemoryTrustedSenders, ScriptedClassifier, SeqSecrets,
 };
-use application::{ClassifierGate, Deps, UnsavedJobEnds};
+use application::{ClassifierGate, Deps, MailConnectorEntry, UnsavedJobEnds};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, Response};
 use chrono::{TimeZone, Utc};
-use domain::{Budget, TagKey, TrustedPattern};
+use domain::{Budget, ProviderKind, TagKey, TrustedPattern};
 use events_memory::MemoryBus;
 use http_api::AppState;
 use tower::ServiceExt;
@@ -31,6 +32,7 @@ pub struct Harness {
     pub spend: Arc<InMemoryClassifierSpend>,
     pub classifier: Arc<ScriptedClassifier>,
     pub gate: Arc<ClassifierGate>,
+    pub accounts: Arc<InMemoryAccounts>,
     pub shutdown: tokio::sync::watch::Sender<bool>,
 }
 
@@ -50,6 +52,33 @@ pub fn harness_with_audit() -> (Harness, Arc<InMemoryAudit>) {
 /// A harness and its repository, to make the storage fail.
 pub fn harness_with() -> (Harness, Arc<InMemoryDevices>) {
     harness_parts(64, &[], Arc::new(InMemoryAudit::new()), Budget::Unlimited)
+}
+
+/// A harness where Gmail is configured with OAuth, and its account
+/// repository and OAuth connector doubles.
+pub fn harness_with_accounts() -> (Harness, Arc<InMemoryAccounts>, Arc<FakeOAuthConnector>) {
+    let oauth = FakeOAuthConnector::new();
+    let mail = MailConnectors::default().with(
+        ProviderKind::Gmail,
+        MailConnectorEntry {
+            connector: Arc::new(FakeMailConnector::new(FakeMailProvider::new())),
+            oauth: Some(oauth.clone()),
+        },
+    );
+    let h = harness_mail(mail);
+    let accounts = h.accounts.clone();
+    (h, accounts, oauth)
+}
+
+fn harness_mail(mail: MailConnectors) -> Harness {
+    harness_full(
+        64,
+        &[],
+        Arc::new(InMemoryAudit::new()),
+        Budget::Unlimited,
+        mail,
+    )
+    .0
 }
 
 /// A harness whose configuration trusts `patterns` (`TRUSTED_SENDERS`).
@@ -85,6 +114,17 @@ fn harness_parts(
     audit: Arc<InMemoryAudit>,
     budget: Budget,
 ) -> (Harness, Arc<InMemoryDevices>) {
+    harness_full(capacity, trusted, audit, budget, MailConnectors::default())
+}
+
+fn harness_full(
+    capacity: usize,
+    trusted: &[&str],
+    audit: Arc<InMemoryAudit>,
+    budget: Budget,
+    mail: MailConnectors,
+) -> (Harness, Arc<InMemoryDevices>) {
+    let accounts = InMemoryAccounts::new();
     let repo = Arc::new(InMemoryDevices::new());
     let clock = Arc::new(FixedClock::new(
         Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
@@ -125,7 +165,10 @@ fn harness_parts(
             audit_retention: domain::AuditRetention::DEFAULT,
             classifier: gate.clone(),
             classifier_spend: spend.clone(),
-            mail: application::mail::MailConnectors::default(),
+            mail,
+            accounts: accounts.clone(),
+            pending: std::sync::Arc::new(application::PendingAuthorizations::new()),
+            sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
         },
         shutdown_rx,
     );
@@ -141,6 +184,7 @@ fn harness_parts(
         spend,
         classifier,
         gate,
+        accounts,
         shutdown,
     };
     (harness, repo)

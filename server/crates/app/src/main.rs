@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use application::mail::{MailConnectorEntry, MailConnectors};
 use application::{
-    ClassifierGate, CreatePairingCode, Deps, FlushJobEnds, PurgeAudit, RecoverJobs, SeedTags,
-    UnsavedJobEnds,
+    ClassifierGate, CreatePairingCode, Deps, FlushJobEnds, PurgeAudit, RecoverJobs, ResumeRemovals,
+    SeedTags, UnsavedJobEnds,
 };
 use chrono::SecondsFormat;
 use claude_api::ClaudeApiClassifier;
@@ -79,6 +79,7 @@ async fn main() -> ExitCode {
         spam_threshold = config.spam.threshold.get(),
         protect_known_senders = config.spam.protect_known_senders,
         gmail = config.gmail.is_some(),
+        base_url = config.base_url.is_some(),
         archive = ?config.spam.archive.iter().map(|key| key.as_str()).collect::<Vec<_>>(),
         "store ready"
     );
@@ -150,6 +151,9 @@ async fn main() -> ExitCode {
         classifier,
         classifier_spend: store.clone(),
         mail,
+        accounts: store.clone(),
+        pending: Arc::new(application::PendingAuthorizations::new()),
+        sleeper: Arc::new(system::TokioSleeper),
     };
 
     let code = match command {
@@ -182,6 +186,16 @@ async fn serve(config: &Config, deps: Deps) -> ExitCode {
         ),
         Err(err) => {
             eprintln!("cannot recover the jobs: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    // After `RecoverJobs`: the removals the previous process left half
+    // done restart as new jobs.
+    match resume_removals(&deps).await {
+        Ok(0) => {}
+        Ok(resumed) => tracing::info!(resumed, "account removals resumed"),
+        Err(err) => {
+            eprintln!("cannot resume the account removals: {err}");
             return ExitCode::FAILURE;
         }
     }
@@ -245,6 +259,18 @@ async fn serve(config: &Config, deps: Deps) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Spawns a new `account_removal` job for each account the previous
+/// process was removing, and returns how many. The tasks end on their own;
+/// a failed one leaves its account hidden until the next start.
+async fn resume_removals(deps: &Deps) -> Result<usize, ports::RepositoryError> {
+    let works = ResumeRemovals::new(deps.clone()).execute().await?;
+    let resumed = works.len();
+    for work in works {
+        tokio::spawn(work);
+    }
+    Ok(resumed)
 }
 
 /// The keys of `archive` that no tag has: archiving them would never match.
@@ -465,6 +491,9 @@ mod tests {
             classifier: application::testing::idle_gate(),
             classifier_spend: Arc::new(application::testing::InMemoryClassifierSpend::new()),
             mail: application::mail::MailConnectors::default(),
+            accounts: application::testing::InMemoryAccounts::new(),
+            pending: std::sync::Arc::new(application::PendingAuthorizations::new()),
+            sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
         };
         (deps, jobs)
     }
@@ -595,6 +624,51 @@ mod tests {
         let kept = GetJob::new(deps).execute(id).await.unwrap().unwrap();
         assert_eq!(kept.status, JobStatus::Succeeded);
         assert_eq!(status_in_store(&jobs, id).await, JobStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn unfinished_removals_are_resumed_at_start() {
+        use domain::{AuditAction, AuditEntry, EmailAddress, Resource};
+        use ports::{ProviderCredentials, Secret};
+
+        let (deps, _jobs) = job_deps();
+        let now = deps.clock.now();
+        let audit = || {
+            AuditEntry::new(
+                now,
+                &Actor::system(SystemTask::Sync),
+                Resource::Account,
+                AuditAction::Removed,
+            )
+        };
+        let upserted = deps
+            .accounts
+            .upsert_connected(
+                ProviderKind::Gmail,
+                &EmailAddress::parse("alice@example.com").unwrap(),
+                &ProviderCredentials::new(Secret::new("token-a".to_owned())),
+                now,
+                audit(),
+            )
+            .await
+            .unwrap();
+        let ports::Upserted::Added(id) = upserted else {
+            panic!("expected a new account");
+        };
+        assert!(deps.accounts.begin_removal(id, now, audit()).await.unwrap());
+        assert_eq!(deps.accounts.removing().await.unwrap().len(), 1);
+
+        assert_eq!(resume_removals(&deps).await.unwrap(), 1);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !deps.accounts.removing().await.unwrap().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "removal not resumed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(deps.accounts.get(id).await.unwrap().is_none());
     }
 
     fn config(data_dir: &Path, key_file: Option<&Path>) -> Config {

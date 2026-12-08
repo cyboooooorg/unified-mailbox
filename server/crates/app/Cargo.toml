@@ -26,6 +26,7 @@ gmail.workspace = true
 http-api.workspace = true
 ports.workspace = true
 sqlite.workspace = true
+async-trait.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

@@ -54,6 +54,7 @@ fn error_codes_are_an_enum_in_the_contract() {
             "tag_in_use",
             "trusted_sender_exists",
             "trusted_sender_from_config",
+            "provider_not_configured",
             "internal"
         ])
     );
@@ -72,9 +73,11 @@ fn contract_is_user_facing() {
     assert_eq!(
         ids,
         [
+            r#"delete /api/v1/accounts/{id} "remove_account""#,
             r#"delete /api/v1/devices/{id} "revoke_device""#,
             r#"delete /api/v1/tags/{key} "delete_tag""#,
             r#"delete /api/v1/trusted-senders/{pattern} "remove_trusted_sender""#,
+            r#"get /api/v1/accounts "list_accounts""#,
             r#"get /api/v1/audit "list_audit""#,
             r#"get /api/v1/classifier/status "get_classifier_status""#,
             r#"get /api/v1/devices "list_devices""#,
@@ -85,10 +88,13 @@ fn contract_is_user_facing() {
             r#"get /api/v1/settings/language "get_language""#,
             r#"get /api/v1/tags "list_tags""#,
             r#"get /api/v1/trusted-senders "list_trusted_senders""#,
+            r#"post /api/v1/accounts/connect "connect_account""#,
+            r#"post /api/v1/accounts/{id}/reconnect "reconnect_account""#,
             r#"post /api/v1/devices/pairing-codes "create_pairing_code""#,
             r#"post /api/v1/pairing "pair_device""#,
             r#"post /api/v1/tags "create_tag""#,
             r#"post /api/v1/trusted-senders "add_trusted_sender""#,
+            r#"put /api/v1/accounts/{id}/history "set_account_history""#,
             r#"put /api/v1/settings/language "set_language""#,
             r#"put /api/v1/tags/{key} "update_tag""#,
         ]
@@ -98,6 +104,12 @@ fn contract_is_user_facing() {
         .as_array()
         .unwrap();
     assert!(required.iter().any(|f| f == "last_seen_at"));
+    let required = doc["components"]["schemas"]["AccountDto"]["required"]
+        .as_array()
+        .unwrap();
+    for field in ["last_error", "last_sync_at"] {
+        assert!(required.iter().any(|f| f == field), "{field}");
+    }
 }
 
 #[test]
@@ -128,6 +140,7 @@ fn event_schema_is_a_tagged_one_of() {
     assert_eq!(
         types,
         [
+            "accounts_changed",
             "classifier_budget",
             "device_revoked",
             "job",

@@ -266,6 +266,7 @@ struct JobsState {
     jobs: Vec<Job>,
     saves: usize,
     fail_writes: bool,
+    fail_next_create: bool,
 }
 
 /// A [`JobRepository`] in memory. Ids start at 1.
@@ -283,6 +284,11 @@ impl InMemoryJobs {
         self.0.lock().unwrap().fail_writes = fail;
     }
 
+    /// Makes the next `create`, and only that one, fail.
+    pub fn fail_next_create(&self) {
+        self.0.lock().unwrap().fail_next_create = true;
+    }
+
     /// How many times `save_progress` was called, failed calls included.
     pub fn save_count(&self) -> usize {
         self.0.lock().unwrap().saves
@@ -298,7 +304,7 @@ impl InMemoryJobs {
 impl JobRepository for InMemoryJobs {
     async fn create(&self, job: NewJob) -> Result<Job, RepositoryError> {
         let mut state = self.0.lock().unwrap();
-        if state.fail_writes {
+        if state.fail_writes || std::mem::take(&mut state.fail_next_create) {
             return Err(failure("secret detail of the creation"));
         }
         let id = JobId::new(state.jobs.iter().map(|j| j.id.get()).max().unwrap_or(0) + 1);
@@ -1515,4 +1521,501 @@ pub fn idle_gate() -> std::sync::Arc<crate::ClassifierGate> {
         Arc::new(RecordingBus::new()),
         domain::Budget::Unlimited,
     ))
+}
+
+#[derive(Debug)]
+struct AccountRow {
+    account: domain::Account,
+    credentials: Option<String>,
+    removing: bool,
+    mails: u64,
+    undecryptable: bool,
+}
+
+#[derive(Debug, Default)]
+struct AccountsState {
+    /// Ids come from this counter and are never reused, like SQLite's
+    /// `AUTOINCREMENT`.
+    last_id: i64,
+    rows: Vec<AccountRow>,
+    audit: Vec<AuditEntry>,
+    fail_next: Option<RepositoryError>,
+    /// `(limit, deleted)` of each `delete_mails`, in order.
+    deletions: Vec<(u32, u64)>,
+}
+
+impl AccountsState {
+    fn take_failure(&mut self) -> Result<(), RepositoryError> {
+        self.fail_next.take().map_or(Ok(()), Err)
+    }
+
+    fn row(&mut self, id: AccountId) -> Option<&mut AccountRow> {
+        self.rows.iter_mut().find(|r| r.account.id == id)
+    }
+}
+
+/// An in-memory [`ports::AccountRepository`] with the rules of the SQLite
+/// one: ids never reused, the `removing` flag, audit written with the
+/// change. Mails are a count per account.
+#[derive(Debug, Default)]
+pub struct InMemoryAccounts(Mutex<AccountsState>);
+
+impl InMemoryAccounts {
+    pub fn new() -> std::sync::Arc<InMemoryAccounts> {
+        std::sync::Arc::new(InMemoryAccounts::default())
+    }
+
+    /// Makes the next call, whichever it is, fail with `error`.
+    pub fn fail_next(&self, error: RepositoryError) {
+        self.0.lock().unwrap().fail_next = Some(error);
+    }
+
+    /// Sets the number of mails of an account.
+    pub fn set_mails(&self, id: AccountId, count: u64) {
+        if let Some(row) = self.0.lock().unwrap().row(id) {
+            row.mails = count;
+        }
+    }
+
+    /// Makes `credentials` of this account fail as undecryptable.
+    pub fn set_undecryptable(&self, id: AccountId) {
+        if let Some(row) = self.0.lock().unwrap().row(id) {
+            row.undecryptable = true;
+        }
+    }
+
+    /// The audit entries written, in order, as the repository stored them.
+    pub fn audit(&self) -> Vec<AuditEntry> {
+        self.0.lock().unwrap().audit.clone()
+    }
+
+    /// The `(limit, deleted)` of each `delete_mails` call, in order.
+    pub fn deletions(&self) -> Vec<(u32, u64)> {
+        self.0.lock().unwrap().deletions.clone()
+    }
+}
+
+#[async_trait]
+impl ports::AccountRepository for InMemoryAccounts {
+    async fn list(&self) -> Result<Vec<domain::Account>, RepositoryError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        Ok(s.rows
+            .iter()
+            .filter(|r| !r.removing)
+            .map(|r| r.account.clone())
+            .collect())
+    }
+
+    async fn get(&self, id: AccountId) -> Result<Option<domain::Account>, RepositoryError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        Ok(s.row(id).filter(|r| !r.removing).map(|r| r.account.clone()))
+    }
+
+    async fn find_by_email(
+        &self,
+        provider: domain::ProviderKind,
+        email: &EmailAddress,
+    ) -> Result<Option<AccountId>, RepositoryError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        Ok(s.rows
+            .iter()
+            .find(|r| r.account.provider == provider && &r.account.email == email)
+            .map(|r| r.account.id))
+    }
+
+    async fn removing(&self) -> Result<Vec<(AccountId, domain::ProviderKind)>, RepositoryError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        Ok(s.rows
+            .iter()
+            .filter(|r| r.removing)
+            .map(|r| (r.account.id, r.account.provider))
+            .collect())
+    }
+
+    async fn upsert_connected(
+        &self,
+        provider: domain::ProviderKind,
+        email: &EmailAddress,
+        credentials: &ports::ProviderCredentials,
+        at: DateTime<Utc>,
+        mut audit: AuditEntry,
+    ) -> Result<ports::Upserted, RepositoryError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        let existing = s
+            .rows
+            .iter()
+            .position(|r| r.account.provider == provider && &r.account.email == email);
+        let (id, reconnected) = match existing {
+            Some(i) if s.rows[i].removing => return Ok(ports::Upserted::Removing),
+            Some(i) => {
+                let row = &mut s.rows[i];
+                row.account.last_error = None;
+                row.account.status = domain::AccountStatus::Connected;
+                row.credentials = Some(credentials.expose().to_owned());
+                row.undecryptable = false;
+                (row.account.id, true)
+            }
+            None => {
+                s.last_id += 1;
+                let id = AccountId::new(s.last_id);
+                s.rows.push(AccountRow {
+                    account: domain::Account {
+                        id,
+                        provider,
+                        email: email.clone(),
+                        status: domain::AccountStatus::Connected,
+                        last_error: None,
+                        history_enabled: false,
+                        created_at: at,
+                        last_sync_at: None,
+                    },
+                    credentials: Some(credentials.expose().to_owned()),
+                    removing: false,
+                    mails: 0,
+                    undecryptable: false,
+                });
+                (id, false)
+            }
+        };
+        audit.resource_id = Some(id.get().to_string());
+        audit.account_id = Some(id);
+        audit.action = if reconnected {
+            domain::AuditAction::Reconnected
+        } else {
+            domain::AuditAction::Added
+        };
+        s.audit.push(audit);
+        Ok(if reconnected {
+            ports::Upserted::Reconnected(id)
+        } else {
+            ports::Upserted::Added(id)
+        })
+    }
+
+    async fn credentials(
+        &self,
+        id: AccountId,
+    ) -> Result<Option<ports::ProviderCredentials>, ports::CredentialsError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        let Some(row) = s.row(id) else {
+            return Ok(None);
+        };
+        let Some(raw) = row.credentials.clone() else {
+            return Ok(None);
+        };
+        if row.undecryptable {
+            return Err(ports::CredentialsError::Undecryptable);
+        }
+        Ok(Some(ports::ProviderCredentials::new(ports::Secret::new(
+            raw,
+        ))))
+    }
+
+    async fn mark_for_reconnect(
+        &self,
+        id: AccountId,
+        code: &str,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        let Some(row) = s.row(id) else {
+            return Ok(false);
+        };
+        if row.removing || row.credentials.is_none() {
+            return Ok(false);
+        }
+        row.credentials = None;
+        row.account.status = domain::AccountStatus::NeedsReconnect;
+        row.account.last_error = Some(code.to_owned());
+        s.audit.push(audit);
+        Ok(true)
+    }
+
+    async fn begin_removal(
+        &self,
+        id: AccountId,
+        _at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        let Some(row) = s.row(id) else {
+            return Ok(false);
+        };
+        if row.removing {
+            return Ok(false);
+        }
+        row.removing = true;
+        s.audit.push(audit);
+        Ok(true)
+    }
+
+    async fn count_mails(&self, id: AccountId) -> Result<u64, RepositoryError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        Ok(s.row(id).map_or(0, |r| r.mails))
+    }
+
+    async fn delete_mails(&self, id: AccountId, limit: u32) -> Result<u64, RepositoryError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        let deleted = match s.row(id) {
+            Some(row) => {
+                let deleted = row.mails.min(u64::from(limit));
+                row.mails -= deleted;
+                deleted
+            }
+            None => 0,
+        };
+        s.deletions.push((limit, deleted));
+        Ok(deleted)
+    }
+
+    async fn delete(&self, id: AccountId) -> Result<(), RepositoryError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        s.rows.retain(|r| !(r.account.id == id && r.removing));
+        Ok(())
+    }
+
+    async fn set_history(
+        &self,
+        id: AccountId,
+        enabled: bool,
+        mut audit: AuditEntry,
+    ) -> Result<Option<bool>, RepositoryError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        let Some(row) = s.row(id).filter(|r| !r.removing) else {
+            return Ok(None);
+        };
+        let previous = row.account.history_enabled;
+        if previous == enabled {
+            return Ok(Some(previous));
+        }
+        row.account.history_enabled = enabled;
+        audit.changes = Some(Changes::diff([(
+            "history_enabled",
+            AuditValue::from(previous),
+            AuditValue::from(enabled),
+        )]));
+        s.audit.push(audit);
+        Ok(Some(previous))
+    }
+}
+
+#[derive(Default)]
+struct OAuthState {
+    exchange_results: VecDeque<Result<ports::ConnectedAccount, ports::MailProviderError>>,
+    revoke_results: VecDeque<Result<(), ports::MailProviderError>>,
+    revoke_hangs: bool,
+    exchanges: Vec<(String, String)>,
+    revoked: Vec<String>,
+}
+
+/// An [`ports::OAuthConnector`] that answers from a script. Test-only:
+/// it records the verifier and the credentials it receives as plain
+/// strings.
+#[derive(Default)]
+pub struct FakeOAuthConnector(Mutex<OAuthState>);
+
+impl FakeOAuthConnector {
+    pub fn new() -> std::sync::Arc<FakeOAuthConnector> {
+        std::sync::Arc::new(FakeOAuthConnector::default())
+    }
+
+    /// Queues the answer of the next unanswered `exchange`; without one
+    /// `exchange` fails with `Failed`.
+    pub fn push_exchange(&self, result: Result<ports::ConnectedAccount, ports::MailProviderError>) {
+        self.0.lock().unwrap().exchange_results.push_back(result);
+    }
+
+    /// Queues the answer of the next `revoke`; without one it succeeds.
+    pub fn push_revoke(&self, result: Result<(), ports::MailProviderError>) {
+        self.0.lock().unwrap().revoke_results.push_back(result);
+    }
+
+    /// Makes the next `revoke` never resolve.
+    pub fn revoke_hangs(&self) {
+        self.0.lock().unwrap().revoke_hangs = true;
+    }
+
+    /// The `(code, code_verifier)` of each `exchange`.
+    pub fn exchanges(&self) -> Vec<(String, String)> {
+        self.0.lock().unwrap().exchanges.clone()
+    }
+
+    /// The credentials of each `revoke`.
+    pub fn revoked(&self) -> Vec<String> {
+        self.0.lock().unwrap().revoked.clone()
+    }
+}
+
+#[async_trait]
+impl ports::OAuthConnector for FakeOAuthConnector {
+    fn authorize_url(&self, state: &str, code_challenge: &str) -> String {
+        format!("https://auth.example.com/?state={state}&code_challenge={code_challenge}")
+    }
+
+    async fn exchange(
+        &self,
+        code: &str,
+        code_verifier: &str,
+    ) -> Result<ports::ConnectedAccount, ports::MailProviderError> {
+        let mut s = self.0.lock().unwrap();
+        s.exchanges
+            .push((code.to_owned(), code_verifier.to_owned()));
+        s.exchange_results.pop_front().unwrap_or_else(|| {
+            Err(ports::MailProviderError::Failed {
+                detail: "unscripted_exchange".to_owned(),
+            })
+        })
+    }
+
+    async fn revoke(
+        &self,
+        credentials: &ports::ProviderCredentials,
+    ) -> Result<(), ports::MailProviderError> {
+        let hangs = {
+            let mut s = self.0.lock().unwrap();
+            s.revoked.push(credentials.expose().to_owned());
+            std::mem::take(&mut s.revoke_hangs)
+        };
+        if hangs {
+            futures_util::future::pending::<()>().await;
+        }
+        self.0
+            .lock()
+            .unwrap()
+            .revoke_results
+            .pop_front()
+            .unwrap_or(Ok(()))
+    }
+}
+
+/// What a [`FakeSleeper`] does when asked to sleep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SleepMode {
+    /// Never resolves: a timeout racing it never fires.
+    Never,
+    /// Resolves at once: a timeout racing it fires first.
+    Instant,
+}
+
+/// A [`ports::Sleeper`] that does not wait.
+#[derive(Debug)]
+pub struct FakeSleeper(SleepMode);
+
+impl FakeSleeper {
+    pub fn new(mode: SleepMode) -> std::sync::Arc<FakeSleeper> {
+        std::sync::Arc::new(FakeSleeper(mode))
+    }
+}
+
+#[async_trait]
+impl ports::Sleeper for FakeSleeper {
+    async fn sleep(&self, _duration: std::time::Duration) {
+        if self.0 == SleepMode::Never {
+            futures_util::future::pending::<()>().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod account_fakes_tests {
+    use chrono::TimeZone;
+    use domain::{Actor, AuditAction, ProviderKind, Resource, SystemTask};
+    use ports::{AccountRepository, ProviderCredentials, Secret, Upserted};
+
+    use super::*;
+
+    fn at() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 8, 9, 0, 0).unwrap()
+    }
+
+    fn entry(action: AuditAction) -> AuditEntry {
+        AuditEntry::new(
+            at(),
+            &Actor::system(SystemTask::Sync),
+            Resource::Account,
+            action,
+        )
+    }
+
+    async fn connect(repo: &InMemoryAccounts, address: &str) -> Upserted {
+        repo.upsert_connected(
+            ProviderKind::Gmail,
+            &EmailAddress::parse(address).unwrap(),
+            &ProviderCredentials::new(Secret::new("secret".into())),
+            at(),
+            entry(AuditAction::Added),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn in_memory_accounts_never_reuse_an_id_after_a_removal() {
+        let repo = InMemoryAccounts::new();
+        let Upserted::Added(first) = connect(&repo, "alice@example.com").await else {
+            panic!("expected an insert");
+        };
+        assert!(
+            repo.begin_removal(first, at(), entry(AuditAction::Removed))
+                .await
+                .unwrap()
+        );
+        repo.delete(first).await.unwrap();
+        let Upserted::Added(second) = connect(&repo, "bob@example.com").await else {
+            panic!("expected an insert");
+        };
+        assert_ne!(first, second);
+        assert!(repo.get(first).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn in_memory_accounts_audit_a_reconnection_and_skip_a_removing_account() {
+        let repo = InMemoryAccounts::new();
+        let Upserted::Added(id) = connect(&repo, "alice@example.com").await else {
+            panic!("expected an insert");
+        };
+        assert_eq!(
+            connect(&repo, "alice@example.com").await,
+            Upserted::Reconnected(id)
+        );
+        let audit = repo.audit();
+        assert_eq!(audit[1].action, AuditAction::Reconnected);
+        assert_eq!(audit[1].resource_id.as_deref(), Some("1"));
+        assert_eq!(audit[1].account_id, Some(id));
+        repo.begin_removal(id, at(), entry(AuditAction::Removed))
+            .await
+            .unwrap();
+        let before = repo.audit().len();
+        assert_eq!(
+            connect(&repo, "alice@example.com").await,
+            Upserted::Removing
+        );
+        assert_eq!(repo.audit().len(), before);
+    }
+
+    #[tokio::test]
+    async fn fake_sleeper_instant_resolves_and_never_does_not() {
+        use ports::Sleeper;
+        let d = std::time::Duration::from_secs(10);
+        FakeSleeper::new(SleepMode::Instant).sleep(d).await;
+        let never = FakeSleeper::new(SleepMode::Never);
+        let raced = futures_util::future::select(
+            Box::pin(never.sleep(d)),
+            Box::pin(futures_util::future::ready(())),
+        )
+        .await;
+        assert!(matches!(raced, futures_util::future::Either::Right(_)));
+    }
 }

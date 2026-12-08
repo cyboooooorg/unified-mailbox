@@ -1,0 +1,441 @@
+mod common;
+
+use std::time::Duration;
+
+use application::testing::FakeOAuthConnector;
+use axum::body::Body;
+use axum::http::Response;
+use common::{Harness, harness, harness_with_accounts, json, pair, send, send_auth, send_with};
+use ports::{ConnectedAccount, MailProviderError, ProviderCredentials, RepositoryError, Secret};
+use serde_json::{Value, json};
+
+const CALLBACK: &str = "/oauth/google/callback";
+
+async fn with_body(
+    h: &Harness,
+    token: &str,
+    method: &str,
+    uri: &str,
+    body: &str,
+) -> Response<Body> {
+    let bearer = format!("Bearer {token}");
+    send_with(
+        &h.router,
+        method,
+        uri,
+        &[
+            ("authorization", &bearer),
+            ("content-type", "application/json"),
+        ],
+        body.to_owned(),
+    )
+    .await
+}
+
+fn grant(address: &str) -> Result<ConnectedAccount, MailProviderError> {
+    Ok(ConnectedAccount {
+        email: domain::EmailAddress::parse(address).unwrap(),
+        credentials: ProviderCredentials::new(Secret::new("token-a".to_owned())),
+    })
+}
+
+/// The `state` the fake connector echoes in its authorize URL.
+fn state_of(authorize_url: &str) -> String {
+    let query = authorize_url.split_once('?').unwrap().1;
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("state="))
+        .unwrap()
+        .to_owned()
+}
+
+/// `POST /accounts/connect` for Gmail; returns the pending `state`.
+async fn start(h: &Harness, token: &str) -> String {
+    let res = with_body(
+        h,
+        token,
+        "POST",
+        "/api/v1/accounts/connect",
+        r#"{"provider":"gmail"}"#,
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    state_of(json(res).await["authorize_url"].as_str().unwrap())
+}
+
+fn location(res: &Response<Body>) -> &str {
+    res.headers()["location"].to_str().unwrap()
+}
+
+/// Asserts a callback answer: 303 to the client's page with `outcome`.
+fn assert_redirect(res: &Response<Body>, outcome: &str) {
+    assert_eq!(res.status(), 303);
+    assert_eq!(location(res), format!("/accounts/oauth?result={outcome}"));
+    assert_eq!(res.headers()["referrer-policy"], "no-referrer");
+    assert_eq!(res.headers()["cache-control"], "no-store");
+}
+
+/// Connects `address` through the API and the callback; returns its id.
+async fn connect(h: &Harness, oauth: &FakeOAuthConnector, token: &str, address: &str) -> i64 {
+    let state = start(h, token).await;
+    oauth.push_exchange(grant(address));
+    let res = send(
+        &h.router,
+        "GET",
+        &format!("{CALLBACK}?code=auth-code&state={state}"),
+    )
+    .await;
+    assert_redirect(&res, "connected");
+    let res = send_auth(&h.router, "GET", "/api/v1/accounts", token).await;
+    let body = json(res).await;
+    body["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["email"] == address)
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn every_account_route_requires_a_token() {
+    let (h, _, _) = harness_with_accounts();
+    for (method, uri) in [
+        ("GET", "/api/v1/accounts"),
+        ("POST", "/api/v1/accounts/connect"),
+        ("POST", "/api/v1/accounts/1/reconnect"),
+        ("DELETE", "/api/v1/accounts/1"),
+        ("PUT", "/api/v1/accounts/1/history"),
+    ] {
+        let res = send(&h.router, method, uri).await;
+        assert_eq!(res.status(), 401, "{method} {uri}");
+        assert_eq!(json(res).await["error"]["code"], "unauthorized");
+    }
+}
+
+#[tokio::test]
+async fn list_returns_accounts_and_connectable_providers() {
+    let (h, _, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let id = connect(&h, &oauth, &token, "alice@example.com").await;
+    let res = send_auth(&h.router, "GET", "/api/v1/accounts", &token).await;
+    assert_eq!(res.status(), 200);
+    let body = json(res).await;
+    assert_eq!(body["connectable"], json!(["gmail"]));
+    let accounts = body["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 1);
+    let account = &accounts[0];
+    assert_eq!(account["id"], id);
+    assert_eq!(account["provider"], "gmail");
+    assert_eq!(account["email"], "alice@example.com");
+    assert_eq!(account["status"], "connected");
+    assert_eq!(account["last_error"], Value::Null);
+    assert_eq!(account["history_enabled"], false);
+    assert!(account["created_at"].is_string());
+    assert_eq!(account["last_sync_at"], Value::Null);
+}
+
+#[tokio::test]
+async fn list_without_oauth_has_nothing_connectable() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let res = send_auth(&h.router, "GET", "/api/v1/accounts", &token).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(json(res).await, json!({"accounts": [], "connectable": []}));
+}
+
+#[tokio::test]
+async fn connect_returns_the_authorize_url() {
+    let (h, _, _) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let res = with_body(
+        &h,
+        &token,
+        "POST",
+        "/api/v1/accounts/connect",
+        r#"{"provider":"gmail"}"#,
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    let url = json(res).await["authorize_url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(url.starts_with("https://auth.example.com/?state="), "{url}");
+}
+
+#[tokio::test]
+async fn connect_without_oauth_is_provider_not_configured() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let res = with_body(
+        &h,
+        &token,
+        "POST",
+        "/api/v1/accounts/connect",
+        r#"{"provider":"gmail"}"#,
+    )
+    .await;
+    assert_eq!(res.status(), 422);
+    assert_eq!(json(res).await["error"]["code"], "provider_not_configured");
+}
+
+#[tokio::test]
+async fn connect_an_unknown_provider_is_invalid_request() {
+    let (h, _, _) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let res = with_body(
+        &h,
+        &token,
+        "POST",
+        "/api/v1/accounts/connect",
+        r#"{"provider":"aol"}"#,
+    )
+    .await;
+    assert_eq!(res.status(), 422);
+    assert_eq!(json(res).await["error"]["code"], "invalid_request");
+}
+
+#[tokio::test]
+async fn reconnect_returns_the_authorize_url() {
+    let (h, _, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let id = connect(&h, &oauth, &token, "alice@example.com").await;
+    let res = send_auth(
+        &h.router,
+        "POST",
+        &format!("/api/v1/accounts/{id}/reconnect"),
+        &token,
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    let state = state_of(json(res).await["authorize_url"].as_str().unwrap());
+    oauth.push_exchange(grant("alice@example.com"));
+    let res = send(
+        &h.router,
+        "GET",
+        &format!("{CALLBACK}?code=auth-code&state={state}"),
+    )
+    .await;
+    assert_redirect(&res, "reconnected");
+}
+
+#[tokio::test]
+async fn reconnect_unknown_is_404() {
+    let (h, _, _) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let res = send_auth(&h.router, "POST", "/api/v1/accounts/42/reconnect", &token).await;
+    assert_eq!(res.status(), 404);
+    assert_eq!(json(res).await["error"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn remove_answers_202_and_the_job_succeeds() {
+    let (h, _, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let id = connect(&h, &oauth, &token, "alice@example.com").await;
+    let res = send_auth(
+        &h.router,
+        "DELETE",
+        &format!("/api/v1/accounts/{id}"),
+        &token,
+    )
+    .await;
+    assert_eq!(res.status(), 202);
+    let body = json(res).await;
+    let job_id = body["job_id"].as_i64().unwrap();
+    assert_eq!(body, json!({"job_id": job_id}));
+
+    let mut status = Value::Null;
+    for _ in 0..200 {
+        let res = send_auth(&h.router, "GET", &format!("/api/v1/jobs/{job_id}"), &token).await;
+        let job = json(res).await;
+        assert_eq!(job["kind"], "account_removal");
+        status = job["status"].clone();
+        if status != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(status, "succeeded");
+    let res = send_auth(&h.router, "GET", "/api/v1/accounts", &token).await;
+    assert_eq!(json(res).await["accounts"], json!([]));
+    assert_eq!(oauth.revoked(), ["token-a"]);
+}
+
+#[tokio::test]
+async fn remove_unknown_or_twice_is_404() {
+    let (h, _, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let res = send_auth(&h.router, "DELETE", "/api/v1/accounts/42", &token).await;
+    assert_eq!(res.status(), 404);
+    assert_eq!(json(res).await["error"]["code"], "not_found");
+
+    let id = connect(&h, &oauth, &token, "alice@example.com").await;
+    let uri = format!("/api/v1/accounts/{id}");
+    assert_eq!(
+        send_auth(&h.router, "DELETE", &uri, &token).await.status(),
+        202
+    );
+    assert_eq!(
+        send_auth(&h.router, "DELETE", &uri, &token).await.status(),
+        404
+    );
+}
+
+#[tokio::test]
+async fn history_returns_the_updated_account() {
+    let (h, _, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let id = connect(&h, &oauth, &token, "alice@example.com").await;
+    let res = with_body(
+        &h,
+        &token,
+        "PUT",
+        &format!("/api/v1/accounts/{id}/history"),
+        r#"{"enabled":true}"#,
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    let body = json(res).await;
+    assert_eq!(body["id"], id);
+    assert_eq!(body["history_enabled"], true);
+}
+
+#[tokio::test]
+async fn history_unknown_is_404() {
+    let (h, _, _) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let res = with_body(
+        &h,
+        &token,
+        "PUT",
+        "/api/v1/accounts/42/history",
+        r#"{"enabled":true}"#,
+    )
+    .await;
+    assert_eq!(res.status(), 404);
+    assert_eq!(json(res).await["error"]["code"], "not_found");
+}
+
+// The callback
+
+#[tokio::test]
+async fn callback_without_token_connects() {
+    let (h, _, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let state = start(&h, &token).await;
+    oauth.push_exchange(grant("alice@example.com"));
+    let res = send(
+        &h.router,
+        "GET",
+        &format!("{CALLBACK}?code=auth-code&state={state}"),
+    )
+    .await;
+    assert_redirect(&res, "connected");
+    assert_eq!(oauth.exchanges()[0].0, "auth-code");
+}
+
+#[tokio::test]
+async fn callback_access_denied_is_denied() {
+    let (h, _, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let state = start(&h, &token).await;
+    let res = send(
+        &h.router,
+        "GET",
+        &format!("{CALLBACK}?error=access_denied&state={state}"),
+    )
+    .await;
+    assert_redirect(&res, "denied");
+    assert!(oauth.exchanges().is_empty());
+}
+
+#[tokio::test]
+async fn callback_decodes_percent_and_plus() {
+    let (h, _, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let state = start(&h, &token).await;
+    oauth.push_exchange(grant("alice@example.com"));
+    let res = send(
+        &h.router,
+        "GET",
+        &format!("{CALLBACK}?code=4%2Fauth+code&state={state}"),
+    )
+    .await;
+    assert_redirect(&res, "connected");
+    assert_eq!(oauth.exchanges()[0].0, "4/auth code");
+}
+
+#[tokio::test]
+async fn callback_with_a_malformed_query_is_expired() {
+    let (h, _, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let state = start(&h, &token).await;
+    for uri in [
+        CALLBACK.to_owned(),
+        format!("{CALLBACK}?state=a&state={state}&code=auth-code"),
+        format!("{CALLBACK}?state=%FF&code=auth-code"),
+        format!("{CALLBACK}?state&code"),
+    ] {
+        let res = send(&h.router, "GET", &uri).await;
+        assert_redirect(&res, "expired");
+    }
+    assert!(oauth.exchanges().is_empty());
+}
+
+#[tokio::test]
+async fn callback_first_repeated_key_wins() {
+    let (h, _, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let state = start(&h, &token).await;
+    oauth.push_exchange(grant("alice@example.com"));
+    let res = send(
+        &h.router,
+        "GET",
+        &format!("{CALLBACK}?state={state}&state=other&code=auth-code"),
+    )
+    .await;
+    assert_redirect(&res, "connected");
+}
+
+#[tokio::test]
+async fn callback_undecodable_code_is_missing() {
+    let (h, _, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let state = start(&h, &token).await;
+    let res = send(
+        &h.router,
+        "GET",
+        &format!("{CALLBACK}?state={state}&code=%FF"),
+    )
+    .await;
+    // No usable code and no error: the use case's `failed`.
+    assert_redirect(&res, "failed");
+    assert!(oauth.exchanges().is_empty());
+}
+
+#[tokio::test]
+async fn callback_storage_failure_is_failed() {
+    let (h, accounts, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let state = start(&h, &token).await;
+    oauth.push_exchange(grant("alice@example.com"));
+    accounts.fail_next(RepositoryError("down".into()));
+    let res = send(
+        &h.router,
+        "GET",
+        &format!("{CALLBACK}?code=auth-code&state={state}"),
+    )
+    .await;
+    assert_redirect(&res, "failed");
+}
+
+#[tokio::test]
+async fn callback_is_not_in_the_contract() {
+    let doc = serde_json::to_value(http_api::openapi()).unwrap();
+    let paths = doc["paths"].as_object().unwrap();
+    assert!(paths.keys().all(|p| !p.contains("oauth")), "{paths:?}");
+    assert_eq!(http_api::GOOGLE_CALLBACK_PATH, CALLBACK);
+}

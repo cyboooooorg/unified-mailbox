@@ -134,6 +134,16 @@ async fn tags_changed_arrives_as_its_type() {
 }
 
 #[tokio::test]
+async fn accounts_changed_arrives_as_its_type() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let mut body = open(&h.router, &token).await;
+    h.bus.publish(Event::AccountsChanged);
+    let chunk = next_chunk(&mut body, WITHIN).await.unwrap();
+    assert_eq!(data(&chunk), json!({"type": "accounts_changed"}));
+}
+
+#[tokio::test]
 async fn trusted_senders_changed_arrives_as_its_type() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;
@@ -215,6 +225,9 @@ fn deps_over(h: &Harness, devices: Arc<InMemoryDevices>) -> Deps {
         classifier: h.gate.clone(),
         classifier_spend: h.spend.clone(),
         mail: application::mail::MailConnectors::default(),
+        accounts: application::testing::InMemoryAccounts::new(),
+        pending: std::sync::Arc::new(application::PendingAuthorizations::new()),
+        sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
     }
 }
 

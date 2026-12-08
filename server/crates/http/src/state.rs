@@ -3,9 +3,10 @@ use std::time::Duration;
 
 use application::{
     AddTrustedSender, AuthenticateDevice, ClassifierStatus, CreatePairingCode, CreateTag,
-    DeleteTag, Deps, DeviceIsActive, GetJob, GetLanguage, ListActiveJobs, ListAudit, ListDevices,
-    ListTags, ListTrustedSenders, PairDevice, RemoveTrustedSender, RevokeDevice, SetLanguage,
-    SubscribeEvents, UpdateTag,
+    DeleteTag, Deps, DeviceIsActive, FinishConnect, GetJob, GetLanguage, ListAccounts,
+    ListActiveJobs, ListAudit, ListDevices, ListTags, ListTrustedSenders, PairDevice,
+    RemoveAccount, RemoveTrustedSender, RevokeDevice, SetHistory, SetLanguage, StartConnect,
+    StartReconnect, SubscribeEvents, UpdateTag,
 };
 
 /// The use cases the routes call, built once in `app`.
@@ -31,6 +32,12 @@ pub struct AppState {
     pub add_trusted_sender: Arc<AddTrustedSender>,
     pub remove_trusted_sender: Arc<RemoveTrustedSender>,
     pub classifier_status: Arc<ClassifierStatus>,
+    pub list_accounts: Arc<ListAccounts>,
+    pub start_connect: Arc<StartConnect>,
+    pub start_reconnect: Arc<StartReconnect>,
+    pub finish_connect: Arc<FinishConnect>,
+    pub remove_account: Arc<RemoveAccount>,
+    pub set_history: Arc<SetHistory>,
     /// Turns `true` when the server starts shutting down.
     pub shutdown: tokio::sync::watch::Receiver<bool>,
     /// How often an idle event stream sends a ping.
@@ -59,6 +66,12 @@ impl AppState {
             list_trusted_senders: Arc::new(ListTrustedSenders::new(deps.clone())),
             add_trusted_sender: Arc::new(AddTrustedSender::new(deps.clone())),
             remove_trusted_sender: Arc::new(RemoveTrustedSender::new(deps.clone())),
+            list_accounts: Arc::new(ListAccounts::new(deps.clone())),
+            start_connect: Arc::new(StartConnect::new(deps.clone())),
+            start_reconnect: Arc::new(StartReconnect::new(deps.clone())),
+            finish_connect: Arc::new(FinishConnect::new(deps.clone())),
+            remove_account: Arc::new(RemoveAccount::new(deps.clone())),
+            set_history: Arc::new(SetHistory::new(deps.clone())),
             classifier_status: Arc::new(ClassifierStatus::new(deps)),
             shutdown,
             ping_interval: Duration::from_secs(15),

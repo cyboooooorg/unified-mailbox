@@ -1,5 +1,6 @@
 //! Mail accounts and the providers that host them.
 
+use chrono::{DateTime, Utc};
 use thiserror::Error;
 
 /// Identifier of a mail account in Unified Mailbox.
@@ -43,6 +44,39 @@ impl ProviderKind {
             _ => None,
         }
     }
+}
+
+/// Whether an account can be synced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AccountStatus {
+    Connected,
+    /// The provider refused the stored credentials: the user must
+    /// connect the account again.
+    NeedsReconnect,
+}
+
+impl AccountStatus {
+    /// Stable code, used in storage and in the API.
+    pub fn as_code(self) -> &'static str {
+        match self {
+            Self::Connected => "connected",
+            Self::NeedsReconnect => "needs_reconnect",
+        }
+    }
+}
+
+/// A connected mail account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Account {
+    pub id: AccountId,
+    pub provider: ProviderKind,
+    pub email: EmailAddress,
+    pub status: AccountStatus,
+    /// The code of the last failure, never a provider message.
+    pub last_error: Option<String>,
+    pub history_enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub last_sync_at: Option<DateTime<Utc>>,
 }
 
 /// A mail address, trimmed and lowercased.
@@ -128,6 +162,12 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn status_codes() {
+        assert_eq!(AccountStatus::Connected.as_code(), "connected");
+        assert_eq!(AccountStatus::NeedsReconnect.as_code(), "needs_reconnect");
     }
 
     #[test]

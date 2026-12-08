@@ -68,6 +68,7 @@ pub enum ResourceDto {
     PairingCode,
     Setting,
     Audit,
+    Account,
 }
 
 impl From<ResourceDto> for Resource {
@@ -79,6 +80,7 @@ impl From<ResourceDto> for Resource {
             ResourceDto::PairingCode => Resource::PairingCode,
             ResourceDto::Setting => Resource::Setting,
             ResourceDto::Audit => Resource::Audit,
+            ResourceDto::Account => Resource::Account,
         }
     }
 }
@@ -92,6 +94,7 @@ impl From<Resource> for ResourceDto {
             Resource::PairingCode => ResourceDto::PairingCode,
             Resource::Setting => ResourceDto::Setting,
             Resource::Audit => ResourceDto::Audit,
+            Resource::Account => ResourceDto::Account,
         }
     }
 }
@@ -108,6 +111,8 @@ pub enum AuditActionDto {
     Paired,
     Revoked,
     Purged,
+    Reconnected,
+    Disconnected,
 }
 
 impl From<AuditActionDto> for AuditAction {
@@ -121,6 +126,8 @@ impl From<AuditActionDto> for AuditAction {
             AuditActionDto::Paired => AuditAction::Paired,
             AuditActionDto::Revoked => AuditAction::Revoked,
             AuditActionDto::Purged => AuditAction::Purged,
+            AuditActionDto::Reconnected => AuditAction::Reconnected,
+            AuditActionDto::Disconnected => AuditAction::Disconnected,
         }
     }
 }
@@ -136,6 +143,8 @@ impl From<AuditAction> for AuditActionDto {
             AuditAction::Paired => AuditActionDto::Paired,
             AuditAction::Revoked => AuditActionDto::Revoked,
             AuditAction::Purged => AuditActionDto::Purged,
+            AuditAction::Reconnected => AuditActionDto::Reconnected,
+            AuditAction::Disconnected => AuditActionDto::Disconnected,
         }
     }
 }

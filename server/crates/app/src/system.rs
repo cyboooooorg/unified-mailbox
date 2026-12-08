@@ -19,3 +19,13 @@ impl SecretGenerator for OsSecrets {
         getrandom::fill(buf).expect("the OS random number generator failed");
     }
 }
+
+/// The Tokio timer, for the timeouts the use cases race against.
+pub struct TokioSleeper;
+
+#[async_trait::async_trait]
+impl ports::Sleeper for TokioSleeper {
+    async fn sleep(&self, duration: std::time::Duration) {
+        tokio::time::sleep(duration).await;
+    }
+}

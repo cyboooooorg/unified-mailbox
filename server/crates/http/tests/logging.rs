@@ -3,8 +3,24 @@ mod common;
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use common::{harness, pair, send_auth};
+use common::{harness, harness_with_accounts, json, pair, send, send_auth, send_with};
 use tracing_subscriber::fmt::MakeWriter;
+
+/// Captures the INFO logs of the current thread until the guard drops.
+fn capture() -> (Buffer, tracing::subscriber::DefaultGuard) {
+    let buffer = Buffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buffer.clone())
+        .with_max_level(tracing::Level::INFO)
+        .finish();
+    (buffer.clone(), tracing::subscriber::set_default(subscriber))
+}
+
+impl Buffer {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
 
 #[derive(Clone, Default)]
 struct Buffer(Arc<Mutex<Vec<u8>>>);
@@ -54,4 +70,122 @@ async fn logs_the_path_without_query_or_token() {
     assert!(!logs.contains("secret-value"), "{logs}");
     assert!(!logs.contains("ticket"), "{logs}");
     assert!(!logs.contains(&token), "{logs}");
+}
+
+/// The callback's query (code, state, error_description) never reaches the
+/// logs; the outcome does.
+#[tokio::test]
+async fn callback_query_is_not_logged() {
+    let (buffer, _guard) = capture();
+    let (h, _, _) = harness_with_accounts();
+    let res = send(
+        &h.router,
+        "GET",
+        "/oauth/google/callback?code=SECRETCODE&state=SECRETSTATE&error=access_denied&error_description=SECRETDESC",
+    )
+    .await;
+    assert_eq!(res.status(), 303);
+
+    let logs = buffer.text();
+    assert!(logs.contains("/oauth/google/callback"), "{logs}");
+    assert!(logs.contains("expired"), "{logs}");
+    for secret in ["SECRETCODE", "SECRETSTATE", "SECRETDESC"] {
+        assert!(!logs.contains(secret), "{secret} in {logs}");
+    }
+}
+
+/// The exchange path (a rejected grant, then a good one) logs outcomes and
+/// codes, never the code, the state or the verifier.
+#[tokio::test]
+async fn callback_exchange_does_not_log_the_code_state_or_verifier() {
+    let (buffer, _guard) = capture();
+    let (h, _, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let bearer = format!("Bearer {token}");
+    let mut states = Vec::new();
+    for _ in 0..2 {
+        let res = send_with(
+            &h.router,
+            "POST",
+            "/api/v1/accounts/connect",
+            &[
+                ("authorization", &bearer),
+                ("content-type", "application/json"),
+            ],
+            r#"{"provider":"gmail"}"#.to_owned(),
+        )
+        .await;
+        assert_eq!(res.status(), 200);
+        let url = json(res).await["authorize_url"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let state = url.split("state=").nth(1).unwrap();
+        states.push(state.split('&').next().unwrap().to_owned());
+    }
+    oauth.push_exchange(Err(ports::MailProviderError::Rejected {
+        detail: "gmail_scope_missing".to_owned(),
+    }));
+    oauth.push_exchange(Ok(ports::ConnectedAccount {
+        email: domain::EmailAddress::parse("alice@example.com").unwrap(),
+        credentials: ports::ProviderCredentials::new(ports::Secret::new("TOKENSECRET".to_owned())),
+    }));
+    for (state, outcome) in states.iter().zip(["scope_missing", "connected"]) {
+        let res = send(
+            &h.router,
+            "GET",
+            &format!("/oauth/google/callback?code=SECRETCODE&state={state}"),
+        )
+        .await;
+        assert_eq!(res.status(), 303);
+        let location = res.headers()["location"].to_str().unwrap().to_owned();
+        assert!(location.ends_with(outcome), "{location}");
+    }
+
+    let logs = buffer.text();
+    assert!(logs.contains("scope_missing"), "{logs}");
+    let mut secrets = vec!["SECRETCODE".to_owned(), "TOKENSECRET".to_owned()];
+    secrets.extend(states);
+    secrets.extend(oauth.exchanges().into_iter().map(|(_, verifier)| verifier));
+    assert_eq!(secrets.len(), 6);
+    for secret in secrets {
+        assert!(!logs.contains(&secret), "{secret} in {logs}");
+    }
+}
+
+/// Starting a connection logs neither the authorize URL nor its state.
+#[tokio::test]
+async fn connect_does_not_log_the_authorize_url() {
+    let (buffer, _guard) = capture();
+    let (h, _, _) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let bearer = format!("Bearer {token}");
+    let res = send_with(
+        &h.router,
+        "POST",
+        "/api/v1/accounts/connect",
+        &[
+            ("authorization", &bearer),
+            ("content-type", "application/json"),
+        ],
+        r#"{"provider":"gmail"}"#.to_owned(),
+    )
+    .await;
+    assert_eq!(res.status(), 200);
+    let url = json(res).await["authorize_url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let state = url
+        .split("state=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
+
+    let logs = buffer.text();
+    assert!(logs.contains("/api/v1/accounts/connect"), "{logs}");
+    assert!(!logs.contains("auth.example.com"), "{logs}");
+    assert!(!logs.contains(state), "{logs}");
 }

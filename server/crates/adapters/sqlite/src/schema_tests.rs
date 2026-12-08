@@ -610,3 +610,137 @@ async fn classifier_spend_checks_month_and_amount() {
     assert!(exec(w, &row("2026-12", "-1")).await.is_err());
     exec(w, &row("2026-12", "0")).await.unwrap();
 }
+
+/// A database migrated up to `last` only, through a migrator built from
+/// copies of the first migration files (same checksums as the embedded
+/// ones, so `Store::open` later applies only the rest).
+async fn database_at_version(dir: &tempfile::TempDir, last: i64) {
+    let source = dir.path().join("migrations");
+    std::fs::create_dir(&source).unwrap();
+    for migration in sqlx::migrate!("./migrations").iter() {
+        if migration.version <= last {
+            let name = format!(
+                "{:04}_{}.sql",
+                migration.version,
+                migration.description.replace(' ', "_")
+            );
+            std::fs::write(source.join(name), &*migration.sql).unwrap();
+        }
+    }
+    let migrator = sqlx::migrate::Migrator::new(source.as_path())
+        .await
+        .unwrap();
+    assert_eq!(migrator.iter().count() as i64, last);
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(crate::store::config(dir).database)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    migrator.run(&pool).await.unwrap();
+    let a = account(&pool, "gmail", "alice@example.com").await.unwrap();
+    mail(&pool, a, &[]).await.unwrap();
+    exec(
+        &pool,
+        &format!(
+            "INSERT INTO muted_threads (account_id, thread_id, created_at) VALUES ({a}, 't1', {AT})"
+        ),
+    )
+    .await
+    .unwrap();
+    exec(
+        &pool,
+        &format!("INSERT INTO sync_state (account_id, location, days) VALUES ({a}, 'inbox', 90)"),
+    )
+    .await
+    .unwrap();
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn accounts_migration_keeps_dependent_rows() {
+    let dir = tempfile::TempDir::new().unwrap();
+    database_at_version(&dir, 7).await;
+    let store = crate::store::Store::open(crate::store::config(&dir))
+        .await
+        .unwrap();
+    let w = store.write();
+    for table in ["accounts", "mails", "muted_threads", "sync_state"] {
+        assert_eq!(count(w, table).await, 1, "{table}");
+    }
+    let (history, removing): (i64, Option<String>) =
+        sqlx::query_as("SELECT history_enabled, removing_at FROM accounts")
+            .fetch_one(w)
+            .await
+            .unwrap();
+    assert_eq!(history, 0);
+    assert_eq!(removing, None);
+    let violations: Vec<(String,)> = sqlx::query_as("PRAGMA foreign_key_check")
+        .fetch_all(w)
+        .await
+        .unwrap();
+    assert!(violations.is_empty());
+    // The references survived the rename: deleting still cascades.
+    exec(w, "DELETE FROM accounts").await.unwrap();
+    for table in ["mails", "muted_threads", "sync_state"] {
+        assert_eq!(count(w, table).await, 0, "{table}");
+    }
+    store.close().await;
+}
+
+#[tokio::test]
+async fn account_ids_are_not_reused() {
+    let (store, _dir) = test_store().await;
+    let w = store.write();
+    assert_eq!(account(w, "gmail", "alice@example.com").await.unwrap(), 1);
+    assert_eq!(account(w, "gmail", "bob@example.com").await.unwrap(), 2);
+    exec(w, "DELETE FROM accounts WHERE id = 2").await.unwrap();
+    assert_eq!(account(w, "outlook", "bob@example.com").await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn account_flags_are_checked() {
+    let (store, _dir) = test_store().await;
+    let w = store.write();
+    let a = account(w, "gmail", "alice@example.com").await.unwrap();
+    exec(
+        w,
+        &format!("UPDATE accounts SET history_enabled = 1, removing_at = {AT} WHERE id = {a}"),
+    )
+    .await
+    .unwrap();
+    assert!(
+        exec(
+            w,
+            &format!("UPDATE accounts SET history_enabled = 2 WHERE id = {a}")
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        exec(
+            w,
+            &format!("UPDATE accounts SET history_enabled = NULL WHERE id = {a}")
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn audit_accepts_account_codes() {
+    let (store, _dir) = test_store().await;
+    let w = store.write();
+    let insert = |action: &str| {
+        format!(
+            "INSERT INTO audit (at, actor, resource, action) VALUES ({AT}, 'device', 'account', '{action}')"
+        )
+    };
+    for action in ["added", "reconnected", "removed", "disconnected", "updated"] {
+        exec(w, &insert(action)).await.unwrap();
+    }
+    assert!(exec(w, &insert("moved")).await.is_err());
+}

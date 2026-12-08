@@ -168,7 +168,8 @@ bearer token.
 The stream starts with `retry: 3000`. Each event is one `data:` line
 holding JSON tagged by `type`: `job` (a job changed), `device_revoked`
 (reload the device list), `settings_changed` (reload the settings),
-`tags_changed` (reload the tags), `trusted_senders_changed` (reload the
+`tags_changed` (reload the tags), `accounts_changed` (reload the
+accounts), `trusted_senders_changed` (reload the
 trusted senders), `classifier_budget` (the monthly classifier budget
 crossed a threshold, `level` is `warning` or `reached`: reload
 `GET /api/v1/classifier/status`) or `resync` (events were missed). A `: ping` comment
@@ -254,7 +255,8 @@ third party holds your mail or your tokens.
 3. Add the scope `https://www.googleapis.com/auth/gmail.modify` and no
    other: it reads, labels and moves mail, and cannot delete it for good.
 4. Create an OAuth client of type "Web application" and register the
-   redirect URI `$BASE_URL/oauth/google/callback`.
+   redirect URI `$BASE_URL/oauth/google/callback` (the exact URL to
+   register in Google Cloud).
 5. Expose the server over HTTPS on your tailnet with `tailscale serve`;
    `BASE_URL` is then `https://<machine>.<tailnet>.ts.net`. Google
    refuses plain-HTTP redirect URIs other than `localhost`.
@@ -269,11 +271,43 @@ third party holds your mail or your tokens.
 The startup log line "store ready" shows `gmail = true` once the
 connector is wired.
 
-Connecting an account itself (the consent screen and its callback) comes
-with #17 and is not available yet. Registering a redirect URI on a
-`ts.net` name is still to be confirmed with a real Google project before
-that feature ships. The adapter is described in
+Registering a redirect URI on a `ts.net` name is still to be confirmed
+with a real Google project. The adapter is described in
 [its README](server/crates/adapters/gmail/README.md).
+
+### Accounts
+
+The mailboxes the server sorts. Every route is under `/api/v1` and needs
+the bearer token.
+
+- `GET /accounts` lists the accounts (`status` is `connected` or
+  `needs_reconnect`, `last_error` a snake_case code or `null`) and
+  `connectable`, the providers configured with OAuth (`["gmail"]` once
+  the Google variables are set).
+- `POST /accounts/connect` with `{"provider": "gmail"}` returns
+  `{"authorize_url": …}`, Google's consent page, valid ten minutes and
+  single use; `422 provider_not_configured` without the Google
+  variables.
+- `POST /accounts/{id}/reconnect` does the same for an existing account;
+  Google must grant the same address.
+- `DELETE /accounts/{id}` answers `202 {"job_id": …}`: the account
+  disappears at once, then an `account_removal` job revokes its grant
+  and deletes its mails from the server (never from the mailbox). The
+  job follows the usual `/jobs/{id}` and event stream; if the server
+  stops before it ends, the next start resumes the removal as a new job.
+- `PUT /accounts/{id}/history` with `{"enabled": true}` turns the
+  import of the account's older mail on or off.
+
+After consent, Google sends the browser to
+`GET /oauth/google/callback`, outside `/api/v1`: it needs no token and
+is not in the OpenAPI contract. It always answers `303` to
+`/accounts/oauth?result=<outcome>`, with `Referrer-Policy: no-referrer`;
+`<outcome>` is `connected`, `reconnected`, `denied`, `expired`,
+`scope_missing`, `account_mismatch`, `account_removing`, `unavailable`
+or `failed`. A success also publishes `accounts_changed` on the event
+stream. Pending consents live in memory: after a restart the callback
+answers `expired`. Neither the callback's query nor `authorize_url` is
+ever logged.
 
 ### Language
 

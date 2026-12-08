@@ -54,16 +54,20 @@ error `detail` and never in a `Debug` output.
 
 ## OAuth flow
 
-1. A route (issue #17) builds the consent URL with `state` and a PKCE
-   challenge, and sends the user to Google.
-2. Google redirects to `{BASE_URL}/oauth/google/callback`; the route
+1. The account use cases (`StartConnect`, `StartReconnect` in
+   `application`) build the consent URL with `authorize_url`, a random
+   `state` and a PKCE challenge, and the HTTP route returns it as
+   `authorize_url` for the client to open.
+2. Google redirects to `{BASE_URL}/oauth/google/callback`; `FinishConnect`
    checks `state` and calls `exchange`, which returns the account's
    address and its credentials (a refresh token). Without the scope or
    without a refresh token the exchange is `Rejected`
    (`gmail_scope_missing`, `gmail_no_refresh_token`).
 3. Refresh is internal to the adapter.
 4. `Reconnect` tells the caller to clear the stored credentials.
-5. Removing an account calls `revoke` first, best effort.
+5. The account removal job calls `revoke` first, best effort (10 s
+   limit), and a use case that has just exchanged a grant it cannot
+   keep revokes it too.
 
 `BASE_URL` must be an `https://` URL (the server's tailnet name through
 `tailscale serve`), or `http://localhost`: Google refuses other

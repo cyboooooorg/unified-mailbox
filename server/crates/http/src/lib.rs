@@ -1,6 +1,8 @@
 //! Inbound HTTP adapter: axum routes under `/api/v1`, the error format and
-//! the OpenAPI contract (`api/openapi.json`, `mise run openapi`).
+//! the OpenAPI contract (`api/openapi.json`, `mise run openapi`), plus the
+//! public OAuth callback ([`GOOGLE_CALLBACK_PATH`]), outside the contract.
 
+mod accounts;
 mod audit;
 mod auth;
 mod classifier;
@@ -11,6 +13,7 @@ mod events;
 mod extract;
 mod health;
 mod jobs;
+mod oauth;
 mod senders;
 mod settings;
 mod state;
@@ -32,6 +35,7 @@ pub use auth::CurrentDevice;
 pub use client::ClientDir;
 pub use error::{ApiError, ErrorBody, ErrorCode, ErrorDetail};
 pub use extract::{ApiJson, ApiPath};
+pub use oauth::GOOGLE_CALLBACK_PATH;
 pub use state::AppState;
 
 #[derive(utoipa::OpenApi)]
@@ -65,7 +69,15 @@ pub use state::AppState;
         senders::TrustedSenderDto,
         senders::TrustedSenderKindDto,
         senders::TrustedSenderSourceDto,
-        senders::TrustedSenderCreateDto
+        senders::TrustedSenderCreateDto,
+        accounts::AccountsDto,
+        accounts::AccountDto,
+        accounts::AccountStatusDto,
+        accounts::ProviderDto,
+        accounts::ConnectRequest,
+        accounts::AuthorizeDto,
+        accounts::HistoryRequest,
+        accounts::JobStartedDto
     ))
 )]
 struct ApiDoc;
@@ -104,6 +116,7 @@ fn api() -> OpenApiRouter<AppState> {
             .merge(tags::routes())
             .merge(senders::routes())
             .merge(audit::routes())
+            .merge(accounts::routes())
             .merge(events::routes()),
     )
 }
@@ -113,12 +126,14 @@ pub fn router(state: AppState) -> Router {
     router_with_client(state, None)
 }
 
-/// The API, and with `client` the web client served next to it: a file of
-/// the directory, `index.html` for an app page, a plain 404 for a missing
-/// asset. An unknown `/api` path stays the JSON `not_found`.
+/// The API and the OAuth callback, and with `client` the web client served
+/// next to them: a file of the directory, `index.html` for an app page, a
+/// plain 404 for a missing asset. An unknown `/api` path stays the JSON
+/// `not_found`.
 pub fn router_with_client(state: AppState, client: Option<ClientDir>) -> Router {
     let (router, _) = api().split_for_parts();
     router
+        .merge(oauth::routes())
         .fallback(move |request| client::fallback(client.clone(), request))
         .method_not_allowed_fallback(|| async {
             ApiError::new(ErrorCode::MethodNotAllowed, "method not allowed")

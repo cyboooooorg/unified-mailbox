@@ -4,6 +4,101 @@
  */
 
 export interface paths {
+    "/api/v1/accounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists the accounts and the providers a new account may use. */
+        get: operations["list_accounts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/accounts/connect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Starts the connection of a new account: returns the provider's consent
+         *     page. The account is created when the provider sends the browser back.
+         */
+        post: operations["connect_account"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/accounts/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Removes an account: it disappears from the list at once; its mails are
+         *     deleted from the server (never from the mailbox) and its grant revoked
+         *     in an `account_removal` job.
+         */
+        delete: operations["remove_account"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/accounts/{id}/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Turns the import of an account's history on or off. */
+        put: operations["set_account_history"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/accounts/{id}/reconnect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Starts a new authorization for an existing account, whatever its
+         *     status; the provider must grant the same address.
+         */
+        post: operations["reconnect_account"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/audit": {
         parameters: {
             query?: never;
@@ -282,6 +377,48 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description A connected mailbox. An account being removed is not listed. */
+        AccountDto: {
+            /** Format: date-time */
+            created_at: string;
+            /** @description The address the provider granted, lowercased. */
+            email: string;
+            /** @description Whether the mail received before the connection is imported too. */
+            history_enabled: boolean;
+            /** Format: int64 */
+            id: number;
+            /**
+             * @description Always present: `null`, or the snake_case code of the last failure,
+             *     never a provider message. An open set that grows with the
+             *     providers: `gmail_invalid_grant` (the grant was revoked or
+             *     expired), `secret_undecryptable` (the server's encryption key
+             *     changed); show a generic message for an unknown code. Cleared by
+             *     a successful connect.
+             */
+            last_error: string | null;
+            /**
+             * Format: date-time
+             * @description Always present, `null` until the first sync.
+             */
+            last_sync_at: string | null;
+            provider: components["schemas"]["ProviderDto"];
+            status: components["schemas"]["AccountStatusDto"];
+        };
+        /**
+         * @description Whether the server can use an account's credentials.
+         * @enum {string}
+         */
+        AccountStatusDto: "connected" | "needs_reconnect";
+        /** @description The accounts, and the providers a new account may use. */
+        AccountsDto: {
+            /** @description Oldest first. */
+            accounts: components["schemas"]["AccountDto"][];
+            /**
+             * @description The providers configured with OAuth on the server, by code; empty
+             *     when none is: then no account can be connected.
+             */
+            connectable: components["schemas"]["ProviderDto"][];
+        };
         /**
          * @description Who made a change.
          * @enum {string}
@@ -291,7 +428,7 @@ export interface components {
          * @description What was done.
          * @enum {string}
          */
-        AuditActionDto: "created" | "updated" | "deleted" | "added" | "removed" | "paired" | "revoked" | "purged";
+        AuditActionDto: "created" | "updated" | "deleted" | "added" | "removed" | "paired" | "revoked" | "purged" | "reconnected" | "disconnected";
         /** @description Who made a change, as it was when the change was made. */
         AuditActorDto: {
             /** @description A device id, a task code…; null when the kind says it all. */
@@ -344,6 +481,17 @@ export interface components {
             kind: components["schemas"]["ResourceDto"];
             label: string | null;
         };
+        /** @description Where to send the user to grant access. */
+        AuthorizeDto: {
+            /**
+             * @description The provider's consent page. Open it in the browser (the in-app
+             *     browser on mobile) within ten minutes; it is single use. The
+             *     provider then sends the browser back to the server, which
+             *     redirects it to the client's `/accounts/oauth?result=<outcome>`
+             *     and publishes `accounts_changed` on success. Never log it.
+             */
+            authorize_url: string;
+        };
         /**
          * @description How far the monthly classifier budget is spent.
          * @enum {string}
@@ -374,6 +522,10 @@ export interface components {
             /** @description The 80 % alert was raised this month. */
             warned: boolean;
         };
+        /** @description The provider to connect a new account of. */
+        ConnectRequest: {
+            provider: components["schemas"]["ProviderDto"];
+        };
         /** @description A paired device that is not revoked. */
         DeviceDto: {
             /** Format: date-time */
@@ -398,7 +550,7 @@ export interface components {
          * @description Machine-readable error code, stable across versions.
          * @enum {string}
          */
-        ErrorCode: "invalid_pairing_code" | "unauthorized" | "not_found" | "method_not_allowed" | "payload_too_large" | "unsupported_media_type" | "invalid_request" | "tag_name_taken" | "tag_protected" | "tag_in_use" | "trusted_sender_exists" | "trusted_sender_from_config" | "internal";
+        ErrorCode: "invalid_pairing_code" | "unauthorized" | "not_found" | "method_not_allowed" | "payload_too_large" | "unsupported_media_type" | "invalid_request" | "tag_name_taken" | "tag_protected" | "tag_in_use" | "trusted_sender_exists" | "trusted_sender_from_config" | "provider_not_configured" | "internal";
         ErrorDetail: {
             code: components["schemas"]["ErrorCode"];
             /** @description Human-readable, English; not meant to be parsed. */
@@ -422,6 +574,9 @@ export interface components {
             type: "tags_changed";
         } | {
             /** @enum {string} */
+            type: "accounts_changed";
+        } | {
+            /** @enum {string} */
             type: "trusted_senders_changed";
         } | {
             level: components["schemas"]["BudgetAlertDto"];
@@ -438,6 +593,10 @@ export interface components {
         };
         /** @enum {string} */
         HealthStatus: "ok";
+        /** @description Turns the import of an account's history on or off. */
+        HistoryRequest: {
+            enabled: boolean;
+        };
         /** @description A long operation and its progress. */
         JobDto: {
             /** Format: date-time */
@@ -468,6 +627,14 @@ export interface components {
              * @description Always present, `null` while the number of items is unknown.
              */
             total: number | null;
+        };
+        /**
+         * @description The first answer of a route that starts a job: follow it with the
+         *     `job` events on SSE and with `GET /api/v1/jobs/{id}`.
+         */
+        JobStartedDto: {
+            /** Format: int64 */
+            job_id: number;
         };
         /**
          * @description Where a job stands.
@@ -522,10 +689,15 @@ export interface components {
             token: string;
         };
         /**
+         * @description A mail provider. The client holds the display names.
+         * @enum {string}
+         */
+        ProviderDto: "gmail" | "outlook" | "imap";
+        /**
          * @description What a change touched.
          * @enum {string}
          */
-        ResourceDto: "tag" | "trusted_sender" | "device" | "pairing_code" | "setting" | "audit";
+        ResourceDto: "tag" | "trusted_sender" | "device" | "pairing_code" | "setting" | "audit" | "account";
         /** @description A new tag. */
         TagCreateDto: {
             /** @description `#rrggbb`; a grey when absent. */
@@ -605,6 +777,303 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    list_accounts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The accounts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountsDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    connect_account: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectRequest"];
+            };
+        };
+        responses: {
+            /** @description The consent page to open */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthorizeDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body is not JSON */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unknown provider (`invalid_request`), or no OAuth client configured for it (`provider_not_configured`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    remove_account: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Account id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removal started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobStartedDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unknown account, or its removal already started */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error. When the job could not be stored, the removal still started: the account is hidden and a retry answers 404; the next server start finishes the removal */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    set_account_history: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Account id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HistoryRequest"];
+            };
+        };
+        responses: {
+            /** @description The account with the new value */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unknown account, or one being removed */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body is not JSON */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Malformed body */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    reconnect_account: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Account id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The consent page to open */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthorizeDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unknown account, or one being removed */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description No OAuth client configured for its provider (`provider_not_configured`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     list_audit: {
         parameters: {
             query?: {

@@ -100,6 +100,12 @@ impl Progress {
         .await;
     }
 
+    /// `count` more items processed at once, none failed. Throttled like
+    /// [`step`](Progress::step).
+    pub async fn advance(&self, count: u64) {
+        self.update(|progress| progress.done += count).await;
+    }
+
     /// The number of items turned out to be `total`. Throttled like
     /// [`step`](Progress::step); the end of the job always carries it.
     pub async fn set_total(&self, total: u64) {

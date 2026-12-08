@@ -63,6 +63,7 @@ coded_enum! {
         PairingCode => "pairing_code",
         Setting => "setting",
         Audit => "audit",
+        Account => "account",
     }
 }
 
@@ -77,6 +78,8 @@ coded_enum! {
         Paired => "paired",
         Revoked => "revoked",
         Purged => "purged",
+        Reconnected => "reconnected",
+        Disconnected => "disconnected",
     }
 }
 
@@ -85,6 +88,8 @@ coded_enum! {
 pub enum SystemTask {
     Cli,
     AuditRetention,
+    /// The background sync of the mailboxes.
+    Sync,
 }
 
 impl SystemTask {
@@ -92,6 +97,7 @@ impl SystemTask {
         match self {
             Self::Cli => "cli",
             Self::AuditRetention => "audit_retention",
+            Self::Sync => "sync",
         }
     }
 }
@@ -275,6 +281,12 @@ impl AuditEntry {
         self
     }
 
+    /// The account the change belongs to.
+    pub fn account_id(mut self, id: AccountId) -> AuditEntry {
+        self.account_id = Some(id);
+        self
+    }
+
     pub fn changes(mut self, changes: Changes) -> AuditEntry {
         self.changes = Some(changes);
         self
@@ -365,12 +377,22 @@ mod tests {
             "pairing_code",
             "setting",
             "audit",
+            "account",
         ];
         for code in resources {
             assert_eq!(Resource::from_code(code).unwrap().code(), code);
         }
         let actions = [
-            "created", "updated", "deleted", "added", "removed", "paired", "revoked", "purged",
+            "created",
+            "updated",
+            "deleted",
+            "added",
+            "removed",
+            "paired",
+            "revoked",
+            "purged",
+            "reconnected",
+            "disconnected",
         ];
         for code in actions {
             assert_eq!(AuditAction::from_code(code).unwrap().code(), code);
@@ -405,6 +427,27 @@ mod tests {
         assert_eq!(actor.kind, ActorKind::System);
         assert_eq!(actor.id.as_deref(), Some("audit_retention"));
         assert_eq!(actor.label, None);
+    }
+
+    #[test]
+    fn sync_actor_carries_the_task_code() {
+        let actor = Actor::system(SystemTask::Sync);
+        assert_eq!(actor.id.as_deref(), Some("sync"));
+    }
+
+    #[test]
+    fn entry_carries_its_account() {
+        let entry = AuditEntry::new(
+            DateTime::<Utc>::UNIX_EPOCH,
+            &Actor::system(SystemTask::Sync),
+            Resource::Account,
+            AuditAction::Added,
+        );
+        assert_eq!(entry.account_id, None);
+        assert_eq!(
+            entry.account_id(AccountId::new(7)).account_id,
+            Some(AccountId::new(7))
+        );
     }
 
     #[test]

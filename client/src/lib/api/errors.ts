@@ -17,6 +17,7 @@ const MESSAGES: Record<ErrorCode, () => string> = {
 	tag_in_use: () => m.error_tag_in_use(),
 	trusted_sender_exists: () => m.error_trusted_sender_exists(),
 	trusted_sender_from_config: () => m.error_trusted_sender_from_config(),
+	provider_not_configured: () => m.error_provider_not_configured(),
 	internal: () => m.error_internal()
 };
 

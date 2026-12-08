@@ -102,6 +102,9 @@ mod tests {
             classifier: gate.clone(),
             classifier_spend: spend.clone(),
             mail: crate::mail::MailConnectors::default(),
+            accounts: crate::testing::InMemoryAccounts::new(),
+            pending: std::sync::Arc::new(crate::PendingAuthorizations::new()),
+            sleeper: crate::testing::FakeSleeper::new(crate::testing::SleepMode::Never),
         };
         Fixture {
             status: ClassifierStatus::new(deps),

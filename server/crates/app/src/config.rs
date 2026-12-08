@@ -82,6 +82,9 @@ pub struct Config {
     pub budget: Budget,
     /// The Gmail connector's settings; `None` when `GOOGLE_CLIENT_ID` is unset.
     pub gmail: Option<GmailConfig>,
+    /// `BASE_URL`, the server's public address; `None` when unset. Gmail
+    /// gets the redirect URI built from it; other features may use it.
+    pub base_url: Option<Url>,
 }
 
 /// The classifier backend chosen by `CLASSIFIER_BACKEND`.
@@ -150,7 +153,9 @@ impl Config {
         let audit_retention = parser.audit_retention("AUDIT_RETENTION_DAYS");
         let classifier = parser.classifier(&data_dir);
         let budget = parser.budget("CLAUDE_BUDGET");
-        let gmail = parser.gmail();
+        // Checked whenever it is set, even without a feature that needs it.
+        let base_url = parser.base_url("BASE_URL");
+        let gmail = parser.gmail(base_url.clone());
 
         if !parser.errors.is_empty() {
             return Err(ConfigErrors(parser.errors));
@@ -175,6 +180,7 @@ impl Config {
             classifier,
             budget,
             gmail,
+            base_url,
         })
     }
 }
@@ -503,11 +509,10 @@ impl Parser<'_> {
         })
     }
 
-    /// The Gmail settings. `BASE_URL` is checked whenever it is set (other
-    /// features will use it); the client secret is wrapped in a `Secret`
-    /// and never quoted in an error.
-    fn gmail(&mut self) -> Option<GmailConfig> {
-        let base_url = self.base_url("BASE_URL");
+    /// The Gmail settings, with the redirect URI built from `base_url`;
+    /// the client secret is wrapped in a `Secret` and never quoted in an
+    /// error.
+    fn gmail(&mut self, base_url: Option<Url>) -> Option<GmailConfig> {
         let client_id = self.get("GOOGLE_CLIENT_ID").map(str::to_owned)?;
         let secret = match self.get("GOOGLE_CLIENT_SECRET").map(str::to_owned) {
             None => {
@@ -592,6 +597,13 @@ mod tests {
     use super::*;
     use claude_api::{ClaudeModel, Effort};
     use domain::Cost;
+
+    /// The redirect URI given to Google and the route the http crate
+    /// mounts name the same path.
+    #[test]
+    fn google_redirect_path_is_the_mounted_callback() {
+        assert_eq!(REDIRECT_PATH, http_api::GOOGLE_CALLBACK_PATH);
+    }
 
     // The check is a `debug_assert!`: a release build has none.
     #[cfg(debug_assertions)]
@@ -1181,6 +1193,18 @@ mod tests {
         assert_eq!(errs.len(), 1);
         assert_eq!(errs[0].variable, "BASE_URL");
         let config = Config::from_vars(&vars(&[("BASE_URL", "   ")])).unwrap();
+        assert!(config.gmail.is_none());
+        assert!(config.base_url.is_none());
+    }
+
+    #[test]
+    fn base_url_is_kept_without_gmail() {
+        let config =
+            Config::from_vars(&vars(&[("BASE_URL", "https://box.example.ts.net")])).unwrap();
+        assert_eq!(
+            config.base_url.unwrap().as_str(),
+            "https://box.example.ts.net/"
+        );
         assert!(config.gmail.is_none());
     }
 

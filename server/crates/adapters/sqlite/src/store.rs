@@ -38,6 +38,10 @@ pub enum StoreError {
     Database(#[from] sqlx::Error),
     #[error("migration: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
+    /// A row of `table` references a missing parent after the
+    /// migrations. Only the table is named, never row content.
+    #[error("foreign_key_violation: {table}")]
+    ForeignKeyViolation { table: String },
 }
 
 impl Store {
@@ -64,7 +68,7 @@ impl Store {
             .max_connections(1)
             .connect_with(options.clone())
             .await?;
-        sqlx::migrate!("./migrations").run(&write).await?;
+        migrate(&write).await?;
         let read = SqlitePoolOptions::new()
             .connect_with(options.pragma("query_only", "ON"))
             .await?;
@@ -102,6 +106,52 @@ impl Store {
     }
 }
 
+/// Runs the pending migrations on the write connection with foreign keys
+/// off, as SQLite's table rebuild procedure requires: sqlx wraps each
+/// migration in a transaction, where `PRAGMA foreign_keys` is ignored,
+/// and dropping a parent table with them on would cascade. Then checks
+/// that no reference dangles and turns foreign keys back on, since that
+/// connection is kept.
+async fn migrate(write: &SqlitePool) -> Result<(), StoreError> {
+    let mut conn = write.acquire().await?;
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *conn)
+        .await?;
+    let before = applied_migrations(&mut conn).await?;
+    sqlx::migrate!("./migrations").run(&mut *conn).await?;
+    // The check scans every table: only a migration can have left a
+    // dangling reference, so a start that ran none skips it.
+    if applied_migrations(&mut conn).await? != before {
+        let dangling: Option<String> =
+            sqlx::query_scalar("SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1")
+                .fetch_optional(&mut *conn)
+                .await?;
+        if let Some(table) = dangling {
+            return Err(StoreError::ForeignKeyViolation { table });
+        }
+    }
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// How many migrations the database records as applied; 0 before the
+/// first start, when sqlx has not created its table yet.
+async fn applied_migrations(conn: &mut sqlx::SqliteConnection) -> Result<i64, StoreError> {
+    let table: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if table == 0 {
+        return Ok(0);
+    }
+    Ok(sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
+        .fetch_one(&mut *conn)
+        .await?)
+}
+
 /// Creates `path` with mode `0600` if it does not exist; an existing file
 /// is left as it is.
 fn create_private_file(path: &Path) -> io::Result<()> {
@@ -125,7 +175,7 @@ pub(crate) async fn test_store() -> (Store, tempfile::TempDir) {
 }
 
 #[cfg(test)]
-fn config(dir: &tempfile::TempDir) -> StoreConfig {
+pub(crate) fn config(dir: &tempfile::TempDir) -> StoreConfig {
     StoreConfig {
         database: dir.path().join("mailbox.db"),
         key_file: dir.path().join("secret.key"),
@@ -209,6 +259,86 @@ mod tests {
             }
         }
         store.close().await;
+    }
+
+    #[tokio::test]
+    async fn foreign_keys_on_after_open() {
+        let (store, _dir) = test_store().await;
+        let on: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(store.write())
+            .await
+            .unwrap();
+        assert_eq!(on, 1);
+        let a = crate::schema_tests::account(store.write(), "gmail", "alice@example.com")
+            .await
+            .unwrap();
+        crate::schema_tests::mail(store.write(), a, &[])
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM accounts")
+            .execute(store.write())
+            .await
+            .unwrap();
+        let mails: i64 = sqlx::query_scalar("SELECT count(*) FROM mails")
+            .fetch_one(store.write())
+            .await
+            .unwrap();
+        assert_eq!(mails, 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn dangling_reference_stops_open() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(config(&dir)).await.unwrap();
+        let mut conn = store.write().acquire().await.unwrap();
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO mails (account_id, provider_id, received_at, location, source) \
+             VALUES (999, 'm1', '2026-11-25T08:30:00.000Z', 'inbox', 'inbox')",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        // Forget the last migration so the next open runs it again: the
+        // check only follows a start that applied a migration.
+        sqlx::query(
+            "DELETE FROM _sqlx_migrations WHERE version = (SELECT max(version) FROM _sqlx_migrations)",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        drop(conn);
+        store.close().await;
+        match Store::open(config(&dir)).await {
+            Err(StoreError::ForeignKeyViolation { table }) => assert_eq!(table, "mails"),
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("opened"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dangling_reference_is_not_checked_without_a_migration() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(config(&dir)).await.unwrap();
+        let mut conn = store.write().acquire().await.unwrap();
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO mails (account_id, provider_id, received_at, location, source) \
+             VALUES (999, 'm1', '2026-11-25T08:30:00.000Z', 'inbox', 'inbox')",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        drop(conn);
+        store.close().await;
+        Store::open(config(&dir)).await.unwrap().close().await;
     }
 
     #[tokio::test]

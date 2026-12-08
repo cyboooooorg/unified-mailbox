@@ -10,6 +10,352 @@
     "version": "0.1.0"
   },
   "paths": {
+    "/api/v1/accounts": {
+      "get": {
+        "summary": "Lists the accounts and the providers a new account may use.",
+        "operationId": "list_accounts",
+        "responses": {
+          "200": {
+            "description": "The accounts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountsDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/accounts/connect": {
+      "post": {
+        "summary": "Starts the connection of a new account: returns the provider's consent\npage. The account is created when the provider sends the browser back.",
+        "operationId": "connect_account",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The consent page to open",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthorizeDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Body is not JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unknown provider (`invalid_request`), or no OAuth client configured for it (`provider_not_configured`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/accounts/{id}": {
+      "delete": {
+        "summary": "Removes an account: it disappears from the list at once; its mails are\ndeleted from the server (never from the mailbox) and its grant revoked\nin an `account_removal` job.",
+        "operationId": "remove_account",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Account id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Removal started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobStartedDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown account, or its removal already started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error. When the job could not be stored, the removal still started: the account is hidden and a retry answers 404; the next server start finishes the removal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/accounts/{id}/history": {
+      "put": {
+        "summary": "Turns the import of an account's history on or off.",
+        "operationId": "set_account_history",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Account id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HistoryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The account with the new value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown account, or one being removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Body is not JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/accounts/{id}/reconnect": {
+      "post": {
+        "summary": "Starts a new authorization for an existing account, whatever its\nstatus; the provider must grant the same address.",
+        "operationId": "reconnect_account",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Account id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The consent page to open",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthorizeDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown account, or one being removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "No OAuth client configured for its provider (`provider_not_configured`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/audit": {
       "get": {
         "summary": "Lists the audit log, newest first, a page at a time.",
@@ -1208,6 +1554,91 @@
   },
   "components": {
     "schemas": {
+      "AccountDto": {
+        "type": "object",
+        "description": "A connected mailbox. An account being removed is not listed.",
+        "required": [
+          "id",
+          "provider",
+          "email",
+          "status",
+          "last_error",
+          "history_enabled",
+          "created_at",
+          "last_sync_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "email": {
+            "type": "string",
+            "description": "The address the provider granted, lowercased."
+          },
+          "history_enabled": {
+            "type": "boolean",
+            "description": "Whether the mail received before the connection is imported too."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Always present: `null`, or the snake_case code of the last failure,\nnever a provider message. An open set that grows with the\nproviders: `gmail_invalid_grant` (the grant was revoked or\nexpired), `secret_undecryptable` (the server's encryption key\nchanged); show a generic message for an unknown code. Cleared by\na successful connect."
+          },
+          "last_sync_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Always present, `null` until the first sync."
+          },
+          "provider": {
+            "$ref": "#/components/schemas/ProviderDto"
+          },
+          "status": {
+            "$ref": "#/components/schemas/AccountStatusDto"
+          }
+        }
+      },
+      "AccountStatusDto": {
+        "type": "string",
+        "description": "Whether the server can use an account's credentials.",
+        "enum": [
+          "connected",
+          "needs_reconnect"
+        ]
+      },
+      "AccountsDto": {
+        "type": "object",
+        "description": "The accounts, and the providers a new account may use.",
+        "required": [
+          "accounts",
+          "connectable"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountDto"
+            },
+            "description": "Oldest first."
+          },
+          "connectable": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProviderDto"
+            },
+            "description": "The providers configured with OAuth on the server, by code; empty\nwhen none is: then no account can be connected."
+          }
+        }
+      },
       "ActorKindDto": {
         "type": "string",
         "description": "Who made a change.",
@@ -1230,7 +1661,9 @@
           "removed",
           "paired",
           "revoked",
-          "purged"
+          "purged",
+          "reconnected",
+          "disconnected"
         ]
       },
       "AuditActorDto": {
@@ -1377,6 +1810,19 @@
           }
         }
       },
+      "AuthorizeDto": {
+        "type": "object",
+        "description": "Where to send the user to grant access.",
+        "required": [
+          "authorize_url"
+        ],
+        "properties": {
+          "authorize_url": {
+            "type": "string",
+            "description": "The provider's consent page. Open it in the browser (the in-app\nbrowser on mobile) within ten minutes; it is single use. The\nprovider then sends the browser back to the server, which\nredirects it to the client's `/accounts/oauth?result=<outcome>`\nand publishes `accounts_changed` on success. Never log it."
+          }
+        }
+      },
       "BudgetAlertDto": {
         "type": "string",
         "description": "How far the monthly classifier budget is spent.",
@@ -1431,6 +1877,18 @@
           "warned": {
             "type": "boolean",
             "description": "The 80 % alert was raised this month."
+          }
+        }
+      },
+      "ConnectRequest": {
+        "type": "object",
+        "description": "The provider to connect a new account of.",
+        "required": [
+          "provider"
+        ],
+        "properties": {
+          "provider": {
+            "$ref": "#/components/schemas/ProviderDto"
           }
         }
       },
@@ -1498,6 +1956,7 @@
           "tag_in_use",
           "trusted_sender_exists",
           "trusted_sender_from_config",
+          "provider_not_configured",
           "internal"
         ]
       },
@@ -1590,6 +2049,21 @@
           },
           {
             "type": "object",
+            "description": "An account was added, reconnected, removed or needs reconnecting:\nclients reload the accounts.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "accounts_changed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "The trusted senders changed: reload them.",
             "required": [
               "type"
@@ -1665,6 +2139,18 @@
           "ok"
         ]
       },
+      "HistoryRequest": {
+        "type": "object",
+        "description": "Turns the import of an account's history on or off.",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          }
+        }
+      },
       "JobDto": {
         "type": "object",
         "description": "A long operation and its progress.",
@@ -1729,6 +2215,19 @@
             "format": "int64",
             "description": "Always present, `null` while the number of items is unknown.",
             "minimum": 0
+          }
+        }
+      },
+      "JobStartedDto": {
+        "type": "object",
+        "description": "The first answer of a route that starts a job: follow it with the\n`job` events on SSE and with `GET /api/v1/jobs/{id}`.",
+        "required": [
+          "job_id"
+        ],
+        "properties": {
+          "job_id": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -1841,6 +2340,15 @@
           }
         }
       },
+      "ProviderDto": {
+        "type": "string",
+        "description": "A mail provider. The client holds the display names.",
+        "enum": [
+          "gmail",
+          "outlook",
+          "imap"
+        ]
+      },
       "ResourceDto": {
         "type": "string",
         "description": "What a change touched.",
@@ -1850,7 +2358,8 @@
           "device",
           "pairing_code",
           "setting",
-          "audit"
+          "audit",
+          "account"
         ]
       },
       "TagCreateDto": {

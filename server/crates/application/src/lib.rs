@@ -1,6 +1,8 @@
 //! Use cases of Unified Mailbox, one per action. Depends only on `domain`
 //! and `ports`: adapters are injected by `app`.
 //!
+//! - [`accounts`]: listing accounts and connecting or reconnecting one
+//!   through OAuth, with the in-memory store of authorizations in flight.
 //! - [`audit`]: reading and purging the audit log.
 //! - [`classifier`]: the gate in front of the classifier port: pause with
 //!   backoff and the monthly budget.
@@ -15,6 +17,7 @@
 //! - `testing` (tests, or the `testing` feature): in-memory doubles of the
 //!   ports, for tests only.
 
+pub mod accounts;
 pub mod audit;
 pub mod classifier;
 mod deps;
@@ -27,6 +30,7 @@ pub mod tags;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
+pub use accounts::*;
 pub use audit::*;
 pub use classifier::*;
 pub use deps::Deps;
