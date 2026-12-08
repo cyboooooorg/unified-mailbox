@@ -225,6 +225,9 @@ fn deps_over(h: &Harness, devices: Arc<InMemoryDevices>) -> Deps {
         classifier: h.gate.clone(),
         classifier_spend: h.spend.clone(),
         mail: application::mail::MailConnectors::default(),
+        accounts: application::testing::InMemoryAccounts::new(),
+        pending: std::sync::Arc::new(application::PendingAuthorizations::new()),
+        sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
     }
 }
 

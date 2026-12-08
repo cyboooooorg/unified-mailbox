@@ -150,6 +150,9 @@ async fn main() -> ExitCode {
         classifier,
         classifier_spend: store.clone(),
         mail,
+        accounts: store.clone(),
+        pending: Arc::new(application::PendingAuthorizations::new()),
+        sleeper: Arc::new(system::TokioSleeper),
     };
 
     let code = match command {
@@ -465,6 +468,9 @@ mod tests {
             classifier: application::testing::idle_gate(),
             classifier_spend: Arc::new(application::testing::InMemoryClassifierSpend::new()),
             mail: application::mail::MailConnectors::default(),
+            accounts: application::testing::InMemoryAccounts::new(),
+            pending: std::sync::Arc::new(application::PendingAuthorizations::new()),
+            sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
         };
         (deps, jobs)
     }

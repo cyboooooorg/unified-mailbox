@@ -126,6 +126,9 @@ fn harness_parts(
             classifier: gate.clone(),
             classifier_spend: spend.clone(),
             mail: application::mail::MailConnectors::default(),
+            accounts: application::testing::InMemoryAccounts::new(),
+            pending: std::sync::Arc::new(application::PendingAuthorizations::new()),
+            sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
         },
         shutdown_rx,
     );

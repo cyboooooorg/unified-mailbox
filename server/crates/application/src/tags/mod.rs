@@ -114,6 +114,9 @@ mod tests {
             classifier: crate::testing::idle_gate(),
             classifier_spend: Arc::new(crate::testing::InMemoryClassifierSpend::new()),
             mail: crate::mail::MailConnectors::default(),
+            accounts: crate::testing::InMemoryAccounts::new(),
+            pending: std::sync::Arc::new(crate::PendingAuthorizations::new()),
+            sleeper: crate::testing::FakeSleeper::new(crate::testing::SleepMode::Never),
         };
         Fixture { deps, tags, bus }
     }

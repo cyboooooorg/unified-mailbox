@@ -19,6 +19,7 @@
 //! - [`senders`]: [`TrustedSenderRepository`] and [`KnownSenders`], the
 //!   trusted patterns and the senders the mailbox vouches for.
 //! - [`settings`]: [`SettingsRepository`], the user's settings.
+//! - [`sleeper`]: [`Sleeper`], a timer to race a call against.
 //! - [`tags`]: [`TagRepository`], the tags mail is sorted into.
 
 pub mod accounts;
@@ -34,6 +35,7 @@ pub mod secret;
 pub mod secrets;
 pub mod senders;
 pub mod settings;
+pub mod sleeper;
 pub mod tags;
 
 pub use accounts::*;
@@ -49,4 +51,5 @@ pub use secret::*;
 pub use secrets::*;
 pub use senders::*;
 pub use settings::*;
+pub use sleeper::*;
 pub use tags::*;

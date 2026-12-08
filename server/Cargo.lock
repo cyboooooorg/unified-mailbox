@@ -41,6 +41,7 @@ name = "app"
 version = "0.1.0"
 dependencies = [
  "application",
+ "async-trait",
  "axum",
  "cargo_metadata",
  "chrono",
