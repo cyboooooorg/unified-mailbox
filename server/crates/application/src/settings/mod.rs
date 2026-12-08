@@ -250,6 +250,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn first_choice_is_compared_with_the_configured_default() {
+        let f = fixture_with_default(Mode::Active);
+        f.set_mode(Mode::Active, true).await.unwrap();
+        assert!(f.bus.events().is_empty());
+        assert!(f.settings.audit_entries().is_empty());
+        assert_eq!(f.settings.mode_set_count(), 1);
+        f.set_mode(Mode::DryRun, false).await.unwrap();
+        assert_eq!(f.bus.events().len(), 1);
+        let entries = f.settings.audit_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].changes,
+            Some(Changes::diff([("mode", "active".into(), "dry_run".into())]))
+        );
+    }
+
+    #[tokio::test]
     async fn failed_write_publishes_nothing() {
         let f = fixture();
         f.settings.fail_writes();

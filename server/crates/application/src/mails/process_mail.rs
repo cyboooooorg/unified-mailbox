@@ -141,6 +141,12 @@ impl ProcessMail {
         {
             return Ok(Processed::AlreadyKnown);
         }
+        // Read before any provider or classifier call: an unreadable mode
+        // stops the mail untouched.
+        let mode = EffectiveMode::new(deps.clone())
+            .execute()
+            .await
+            .map_err(ProcessError::Storage)?;
         let fetched = mail
             .provider
             .fetch(&mail.id)
@@ -148,10 +154,6 @@ impl ProcessMail {
             .map_err(ProcessError::Provider)?;
         let tags = deps.tags.list().await.map_err(ProcessError::Storage)?;
         let language = EffectiveLanguage::new(deps.clone())
-            .execute()
-            .await
-            .map_err(ProcessError::Storage)?;
-        let mode = EffectiveMode::new(deps.clone())
             .execute()
             .await
             .map_err(ProcessError::Storage)?;
@@ -1252,11 +1254,18 @@ mod tests {
         f.provider.insert(fetched("m2", Location::Inbox));
         f.classifier.push(answer("spam", 99));
         f.classifier.push(answer("spam", 99));
-        let first = f.process("m1", true).await.unwrap();
+        let process = ProcessMail::new(f.deps.clone());
+        let mail = |id: &str| MailToProcess {
+            account: AccountId::new(1),
+            provider: f.provider.clone(),
+            id: pid(id),
+            ask_classifier: true,
+        };
+        let first = process.execute(mail("m1")).await.unwrap();
         assert_eq!(stored_of(&first).2, Some(ActionStatus::Simulated));
         assert_eq!(f.provider.calls(), vec!["fetch m1".to_owned()]);
         f.settings.store_mode(Mode::Active);
-        let second = f.process("m2", true).await.unwrap();
+        let second = process.execute(mail("m2")).await.unwrap();
         assert_eq!(stored_of(&second).2, Some(ActionStatus::Applied));
         assert!(
             f.provider
@@ -1285,7 +1294,7 @@ mod tests {
         assert!(matches!(result, Err(ProcessError::Storage(_))));
         assert!(f.mails.rows().is_empty());
         assert!(f.classifier.requests().is_empty());
-        assert_eq!(f.provider.calls(), vec!["fetch m1".to_owned()]);
+        assert!(f.provider.calls().is_empty());
     }
 
     #[tokio::test]

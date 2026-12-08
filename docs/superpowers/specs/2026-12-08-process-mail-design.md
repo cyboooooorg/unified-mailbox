@@ -155,9 +155,9 @@ From `app/worker.py` (W), `app/db.py` (DB) and their tests:
 
 ### `domain`
 
-- `Mode { DryRun, Active }` (`domain/src/mode.rs`), codes `dry_run`,
-  `active`. `Mode::applies_automatic_actions(self) -> bool`. #23
-  extends this module with the origin list.
+- `Mode { DryRun, Active }` (`domain/src/processing.rs`), codes
+  `dry_run`, `active`. `Mode::applies(self, origin: ActionOrigin) -> bool`
+  (the origin list is in the dry-run spec).
 - `AiOutcome` (`domain/src/mail.rs` or a new `processing.rs`), stored
   codes: `classified`, `adopted`, `refused`, `truncated`,
   `over_budget`, `rejected`, `failed`, `not_asked`. `not_asked` is a

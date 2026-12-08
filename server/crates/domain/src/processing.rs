@@ -257,55 +257,28 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_skips_the_automatic_origins() {
-        for origin in [
-            ActionOrigin::ClaudeDecision,
-            ActionOrigin::LockMirror,
-            ActionOrigin::LabelCheck,
-            ActionOrigin::Reclassify,
-        ] {
-            assert!(!origin.applies_in_dry_run(), "{origin:?}");
-            assert!(!Mode::DryRun.applies(origin), "{origin:?}");
-        }
-    }
-
-    #[test]
-    fn dry_run_applies_the_user_and_rule_origins() {
-        for origin in [
-            ActionOrigin::Rule,
-            ActionOrigin::SpamPurge,
-            ActionOrigin::Mute,
-            ActionOrigin::Rescue,
-            ActionOrigin::TrustSender,
-            ActionOrigin::ConfirmSpam,
-            ActionOrigin::ClearPhishing,
-            ActionOrigin::LabelSync,
-            ActionOrigin::LockPush,
-            ActionOrigin::CategoryChange,
-        ] {
-            assert!(origin.applies_in_dry_run(), "{origin:?}");
-            assert!(Mode::DryRun.applies(origin), "{origin:?}");
-        }
-    }
-
-    #[test]
-    fn active_applies_every_origin() {
-        for origin in [
-            ActionOrigin::ClaudeDecision,
-            ActionOrigin::LockMirror,
-            ActionOrigin::LabelCheck,
-            ActionOrigin::Reclassify,
-            ActionOrigin::Rule,
-            ActionOrigin::SpamPurge,
-            ActionOrigin::Mute,
-            ActionOrigin::Rescue,
-            ActionOrigin::TrustSender,
-            ActionOrigin::ConfirmSpam,
-            ActionOrigin::ClearPhishing,
-            ActionOrigin::LabelSync,
-            ActionOrigin::LockPush,
-            ActionOrigin::CategoryChange,
-        ] {
+    fn dry_run_applies_only_the_user_and_rule_origins() {
+        use ActionOrigin::*;
+        // (origin, applies in dry-run)
+        let table: [(ActionOrigin, bool); 14] = [
+            (ClaudeDecision, false),
+            (LockMirror, false),
+            (LabelCheck, false),
+            (Reclassify, false),
+            (Rule, true),
+            (SpamPurge, true),
+            (Mute, true),
+            (Rescue, true),
+            (TrustSender, true),
+            (ConfirmSpam, true),
+            (ClearPhishing, true),
+            (LabelSync, true),
+            (LockPush, true),
+            (CategoryChange, true),
+        ];
+        for (origin, in_dry_run) in table {
+            assert_eq!(origin.applies_in_dry_run(), in_dry_run, "{origin:?}");
+            assert_eq!(Mode::DryRun.applies(origin), in_dry_run, "{origin:?}");
             assert!(Mode::Active.applies(origin), "{origin:?}");
         }
     }

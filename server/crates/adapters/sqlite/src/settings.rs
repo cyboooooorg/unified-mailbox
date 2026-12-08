@@ -67,6 +67,7 @@ impl SettingsRepository for Store {
         tx.commit().await.map_err(fail)?;
         Ok(true)
     }
+
     async fn mode(&self) -> Result<Option<Mode>, RepositoryError> {
         let value: Option<String> =
             sqlx::query_scalar("SELECT value FROM settings WHERE key = 'mode'")

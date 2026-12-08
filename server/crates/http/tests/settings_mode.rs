@@ -40,22 +40,17 @@ async fn get_is_the_default_until_set() {
 }
 
 #[tokio::test]
-async fn put_active_without_confirm_is_a_conflict() {
+async fn put_active_without_confirmation_is_a_conflict() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;
-    let res = put(&h, &token, r#"{"mode":"active"}"#).await;
-    assert_eq!(res.status(), 409);
-    assert_eq!(json(res).await["error"]["code"], "confirmation_required");
-    assert_eq!(get_mode(&h, &token).await, json!({"mode": "dry_run"}));
-}
-
-#[tokio::test]
-async fn put_active_with_confirm_false_is_a_conflict() {
-    let h = harness();
-    let (_, token) = pair(&h, "Phone").await;
-    let res = put(&h, &token, r#"{"mode":"active","confirm":false}"#).await;
-    assert_eq!(res.status(), 409);
-    assert_eq!(json(res).await["error"]["code"], "confirmation_required");
+    for body in [
+        r#"{"mode":"active"}"#,
+        r#"{"mode":"active","confirm":false}"#,
+    ] {
+        let res = put(&h, &token, body).await;
+        assert_eq!(res.status(), 409, "{body}");
+        assert_eq!(json(res).await["error"]["code"], "confirmation_required");
+    }
     assert_eq!(get_mode(&h, &token).await, json!({"mode": "dry_run"}));
 }
 

@@ -2428,7 +2428,7 @@
       },
       "ModeDto": {
         "type": "string",
-        "description": "How the server treats mail: `dry_run` changes nothing in the mailboxes,\n`active` applies the decided actions.",
+        "description": "How the server treats mail: `dry_run` changes nothing in the mailboxes\nexcept actions the user asked for, `active` applies the decided actions.",
         "enum": [
           "dry_run",
           "active"

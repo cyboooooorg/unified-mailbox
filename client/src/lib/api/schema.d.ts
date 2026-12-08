@@ -687,8 +687,8 @@ export interface components {
             language: components["schemas"]["LanguageDto"];
         };
         /**
-         * @description How the server treats mail: `dry_run` changes nothing in the mailboxes,
-         *     `active` applies the decided actions.
+         * @description How the server treats mail: `dry_run` changes nothing in the mailboxes
+         *     except actions the user asked for, `active` applies the decided actions.
          * @enum {string}
          */
         ModeDto: "dry_run" | "active";

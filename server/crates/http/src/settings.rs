@@ -100,8 +100,8 @@ async fn set_language(
     }))
 }
 
-/// How the server treats mail: `dry_run` changes nothing in the mailboxes,
-/// `active` applies the decided actions.
+/// How the server treats mail: `dry_run` changes nothing in the mailboxes
+/// except actions the user asked for, `active` applies the decided actions.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ModeDto {
