@@ -365,8 +365,10 @@ The callback, outside `/api/v1` and outside the OpenAPI contract (the
 client never calls it):
 
 - `GET /oauth/google/callback` (`gmail::REDIRECT_PATH`), no device
-  token. Query `code`, `state`, `error`, all optional; an unparsable
-  query is `failed`.
+  token. Query `code`, `state`, `error`, all optional, parsed
+  leniently (a repeated key: the first wins; an undecodable value:
+  missing), so a malformed query never gets a JSON error: without a
+  usable `state` it answers `expired`.
 - Answer: 303 to `/accounts/oauth?result=<outcome>` (relative to the
   server, which is `BASE_URL`), with `Referrer-Policy: no-referrer`
   and the usual `Cache-Control: no-store`. The account id is not in
