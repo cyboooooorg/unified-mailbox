@@ -190,18 +190,21 @@ pub trait MailProvider: Send + Sync {
     /// Marks a mail read or unread.
     async fn set_read(&self, id: &ProviderMailId, read: bool) -> Result<(), MailProviderError>;
 
-    /// The mails that carry a tag among `keys`, with the key each carries.
+    /// The mails that carry a tag among `keys`, with the key each carries,
+    /// wherever they are: inbox, archive, spam and trash.
     async fn tagged(
         &self,
         keys: &[TagKey],
     ) -> Result<Vec<(ProviderMailId, String)>, MailProviderError>;
 
-    /// The ids of the locked mails.
+    /// The ids of the locked mails, wherever they are: inbox, archive,
+    /// spam and trash.
     async fn locked_ids(&self) -> Result<Vec<ProviderMailId>, MailProviderError>;
 
-    /// What is in the mailbox now, outside trash and spam, at most
-    /// `limit`: the caller reconciles its own records with it, and only
-    /// trusts a missing mail when `complete` is `true`.
+    /// The ids of what is in the mailbox now, spam and trash included, at
+    /// most `limit`: the caller reconciles its own records with it, and
+    /// only trusts a missing mail when `complete` is `true`. Presence
+    /// only: `Listed::is_read` carries no meaning here.
     async fn present(&self, limit: usize) -> Result<Listing, MailProviderError>;
 
     /// The user's folders.

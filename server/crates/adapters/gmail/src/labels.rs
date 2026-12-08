@@ -134,17 +134,6 @@ impl LabelCache {
         Ok(find(&labels))
     }
 
-    /// The name of the label with this id, if any.
-    #[allow(dead_code)] // Used by the write methods (Task 7).
-    pub(crate) async fn name_of(&self, id: &str) -> Result<Option<String>, MailProviderError> {
-        Ok(self
-            .labels_of(&[id])
-            .await?
-            .into_iter()
-            .next()
-            .map(|l| l.name))
-    }
-
     /// The known labels among `ids`, with a single reload when one is
     /// unknown.
     pub(crate) async fn labels_of(&self, ids: &[&str]) -> Result<Vec<Label>, MailProviderError> {
@@ -160,7 +149,6 @@ impl LabelCache {
     /// The id of the label `name`, created when missing. The creation is
     /// never retried; on failure the list is reloaded in case a concurrent
     /// call created the label.
-    #[allow(dead_code)] // Used by the write methods (Task 7).
     pub(crate) async fn ensure(&self, name: &str) -> Result<String, MailProviderError> {
         if let Some(id) = self.id_of(name).await? {
             return Ok(id);

@@ -240,18 +240,16 @@ async fn present_includes_spam_and_trash() {
     Mock::given(method("GET"))
         .and(path(LIST_PATH))
         .and(query_param("q", "is:unread"))
-        .and(query_param("includeSpamTrash", "true"))
         .respond_with(json(200, &ids(&["a"])))
-        .expect(1)
+        .expect(0)
         .mount(&env.server)
         .await;
 
     let listing = provider.present(2).await.unwrap();
 
+    // Presence only: the read state is not listed.
     assert_eq!(item_ids(&listing), ["a", "b"]);
     assert!(!listing.complete);
-    assert!(!listing.items[0].is_read);
-    assert!(listing.items[1].is_read);
 }
 
 // --- fetch --------------------------------------------------------------
@@ -666,22 +664,6 @@ async fn labels_are_loaded_once_per_provider() {
     provider.folders().await.unwrap();
 
     assert_eq!(calls(&env.server, LABELS_PATH).await, 1);
-}
-
-#[tokio::test]
-async fn write_methods_are_not_implemented_yet() {
-    let env = env().await;
-    let provider = open(&env).await;
-    let err = provider
-        .set_read(&ProviderMailId::new("m1").unwrap(), true)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        err,
-        MailProviderError::Failed {
-            detail: "gmail_not_implemented".into()
-        }
-    );
 }
 
 #[tokio::test]

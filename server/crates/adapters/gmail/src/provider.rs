@@ -10,7 +10,8 @@ use ports::{
     FetchedMail, ListScope, Listed, Listing, MailConnector, MailProvider, MailProviderError,
     ProviderCredentials, Secret,
 };
-use serde_json::Value;
+use reqwest::Method;
+use serde_json::{Value, json};
 
 use crate::http::{Api, RequestSpec};
 use crate::labels::{LOCK_LABEL, LabelCache, is_own, is_system_id};
@@ -22,9 +23,17 @@ const PAGE_SIZE: usize = 500;
 const LABEL_LIMIT: usize = 100_000;
 const MESSAGES_PATH: &str = "gmail/v1/users/me/messages";
 
-fn not_implemented() -> MailProviderError {
-    MailProviderError::Failed {
-        detail: "gmail_not_implemented".into(),
+/// The ids go into URL paths: Gmail's are hexadecimal, anything else is
+/// no mail of this mailbox.
+fn path_id(id: &ProviderMailId) -> Result<&str, MailProviderError> {
+    let text = id.as_str();
+    if text
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        Ok(text)
+    } else {
+        Err(MailProviderError::NotFound)
     }
 }
 
@@ -165,6 +174,32 @@ impl GmailProvider {
         Ok(Listing { items, complete })
     }
 
+    /// `messages.modify` (idempotent); nothing is sent when both lists are
+    /// empty.
+    async fn modify(
+        &self,
+        id: &ProviderMailId,
+        add: Vec<String>,
+        remove: Vec<String>,
+    ) -> Result<(), MailProviderError> {
+        if add.is_empty() && remove.is_empty() {
+            return Ok(());
+        }
+        let id = path_id(id)?;
+        let mut request = RequestSpec::get(format!("{MESSAGES_PATH}/{id}/modify"));
+        request.method = Method::POST;
+        request.body = Some(json!({ "addLabelIds": add, "removeLabelIds": remove }));
+        self.send(request).await.map(|_| ())
+    }
+
+    /// `messages.trash` or `messages.untrash` (idempotent, no body).
+    async fn trash_call(&self, id: &ProviderMailId, verb: &str) -> Result<(), MailProviderError> {
+        let id = path_id(id)?;
+        let mut request = RequestSpec::get(format!("{MESSAGES_PATH}/{id}/{verb}"));
+        request.method = Method::POST;
+        self.send(request).await.map(|_| ())
+    }
+
     async fn ids_of_label(&self, label_id: &str) -> Result<Vec<String>, MailProviderError> {
         let query = ListQuery {
             q: None,
@@ -197,14 +232,7 @@ impl MailProvider for GmailProvider {
     }
 
     async fn fetch(&self, id: &ProviderMailId) -> Result<FetchedMail, MailProviderError> {
-        // The id goes into the URL path: Gmail's are hexadecimal.
-        let id_text = id.as_str();
-        if !id_text
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return Err(MailProviderError::NotFound);
-        }
+        let id_text = path_id(id)?;
         let mut request = RequestSpec::get(format!("{MESSAGES_PATH}/{id_text}"));
         request.query.push(("format".into(), "full".into()));
         let value = self.send(request).await?;
@@ -224,31 +252,84 @@ impl MailProvider for GmailProvider {
 
     async fn move_to(
         &self,
-        _id: &ProviderMailId,
-        _from: &Location,
-        _to: &Move,
+        id: &ProviderMailId,
+        from: &Location,
+        to: &Move,
     ) -> Result<ProviderMailId, MailProviderError> {
-        Err(not_implemented())
+        let from_trash = *from == Location::Trash;
+        if *to == Move::Trash {
+            if !from_trash {
+                self.trash_call(id, "trash").await?;
+            }
+            return Ok(id.clone());
+        }
+        if from_trash {
+            self.trash_call(id, "untrash").await?;
+        }
+        let inbox = || "INBOX".to_owned();
+        let spam = || "SPAM".to_owned();
+        let (add, remove) = match to {
+            Move::Inbox => (vec![inbox()], vec![spam()]),
+            Move::Archive => (Vec::new(), vec![inbox(), spam()]),
+            Move::Junk => (vec![spam()], vec![inbox()]),
+            Move::Trash => unreachable!("handled above"),
+            Move::Folder(path) => {
+                let levels = path.levels();
+                let mut last = String::new();
+                for end in 1..=levels.len() {
+                    last = self.labels.ensure(&levels[..end].join("/")).await?;
+                }
+                (vec![last], vec![inbox(), spam()])
+            }
+        };
+        self.modify(id, add, remove).await?;
+        Ok(id.clone())
     }
 
     async fn set_tag(
         &self,
-        _id: &ProviderMailId,
-        _tag: Option<&TagKey>,
+        id: &ProviderMailId,
+        tag: Option<&TagKey>,
     ) -> Result<(), MailProviderError> {
-        Err(not_implemented())
+        let add = match tag {
+            Some(key) => Some(
+                self.labels
+                    .ensure(&format!("Mailbot/{}", key.as_str()))
+                    .await?,
+            ),
+            None => None,
+        };
+        // Every other tag of the tool goes, the lock stays.
+        let remove = self
+            .labels
+            .tag_labels()
+            .await?
+            .into_iter()
+            .map(|(label, _)| label.id)
+            .filter(|label| Some(label) != add.as_ref())
+            .collect();
+        self.modify(id, add.into_iter().collect(), remove).await
     }
 
-    async fn set_locked(
-        &self,
-        _id: &ProviderMailId,
-        _locked: bool,
-    ) -> Result<(), MailProviderError> {
-        Err(not_implemented())
+    async fn set_locked(&self, id: &ProviderMailId, locked: bool) -> Result<(), MailProviderError> {
+        if locked {
+            let lock = self.labels.ensure(LOCK_LABEL).await?;
+            self.modify(id, vec![lock], Vec::new()).await
+        } else {
+            match self.labels.id_of(LOCK_LABEL).await? {
+                Some(lock) => self.modify(id, Vec::new(), vec![lock]).await,
+                None => Ok(()),
+            }
+        }
     }
 
-    async fn set_read(&self, _id: &ProviderMailId, _read: bool) -> Result<(), MailProviderError> {
-        Err(not_implemented())
+    async fn set_read(&self, id: &ProviderMailId, read: bool) -> Result<(), MailProviderError> {
+        let unread = vec!["UNREAD".to_owned()];
+        if read {
+            self.modify(id, Vec::new(), unread).await
+        } else {
+            self.modify(id, unread, Vec::new()).await
+        }
     }
 
     async fn tagged(
@@ -287,7 +368,19 @@ impl MailProvider for GmailProvider {
             label_id: None,
             include_spam_trash: true,
         };
-        self.listing(query, limit).await
+        // Presence only: no read state, so no second listing.
+        let (ids, complete) = self.list_ids(&query, limit).await?;
+        let items = ids
+            .iter()
+            .filter_map(|id| {
+                Some(Listed {
+                    id: ProviderMailId::new(id.as_str()).ok()?,
+                    key: None,
+                    is_read: false,
+                })
+            })
+            .collect();
+        Ok(Listing { items, complete })
     }
 
     async fn folders(&self) -> Result<Vec<FolderPath>, MailProviderError> {
