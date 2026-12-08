@@ -47,6 +47,18 @@ environment variable.
   file. A migration that is not purely additive carries its data
   migration in the same file.
 - Each phase adds the tables it needs with its own migration.
+- Foreign keys are off while the migrations run, so a migration can
+  rebuild a parent table (create the new table, copy, drop, rename) as
+  SQLite's procedure for table schema changes requires: sqlx wraps each
+  migration in a transaction, where `PRAGMA foreign_keys` is ignored,
+  and dropping `accounts` with them on would cascade to its mails,
+  muted threads and sync state. Do not rely on `-- no-transaction`: the
+  SQLite driver of sqlx 0.8 ignores it. After the migrations,
+  `Store::open` runs `PRAGMA foreign_key_check`, fails with
+  `StoreError::ForeignKeyViolation { table }` (the table only, never row
+  content) when a reference dangles, then turns foreign keys back on.
+- `accounts` ids are `AUTOINCREMENT` (0008): a removed account's id is
+  never given to a new one.
 - `build.rs` makes cargo rebuild the crate when a migration file is
   added, since `sqlx::migrate!` does not watch the directory on stable.
 
