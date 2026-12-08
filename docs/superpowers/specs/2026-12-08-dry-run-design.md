@@ -275,6 +275,9 @@ three cases.
   set and differs from `DRY_RUN`, log a `warn` saying the stored mode
   wins and how to change it (the client, or the API). Log the effective
   mode at `info` in place of the current `dry_run` log.
+- When the stored mode cannot be read at startup, log a `warn` that
+  mails will not be processed until a `PUT /api/v1/settings/mode`
+  replaces it; the server still starts (the `PUT` is the way out).
 
 ## Tests
 
