@@ -51,6 +51,7 @@ dependencies = [
  "dotenvy",
  "events-memory",
  "getrandom 0.3.4",
+ "gmail",
  "http-api",
  "ports",
  "sqlite",

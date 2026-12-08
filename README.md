@@ -115,6 +115,9 @@ from (`server/.env` with the command above) to start.
 | `ANTHROPIC_API_KEY` | unset | Anthropic API key. Visible ASCII only (else the server refuses to start). A secret, never logged. Unset: the server runs but classifies nothing. |
 | `CLAUDE_CODE_OAUTH_TOKEN` | unset | Long-lived token of the Claude subscription, for `claude-code`. Visible ASCII only (else the server refuses to start). A secret, never logged. Unset with `claude-code`: the server runs but classifies nothing. |
 | `CLAUDE_CODE_PATH` | `claude` | The Claude Code CLI program. A bare name is looked up in `PATH`; a relative path with a `/` is taken from the server's working directory. |
+| `GOOGLE_CLIENT_ID` | unset | OAuth client ID of your Google Cloud project. Unset or blank: Gmail is disabled and `GOOGLE_CLIENT_SECRET` is ignored. See [Connect Gmail](#connect-gmail). |
+| `GOOGLE_CLIENT_SECRET` | unset | OAuth client secret. Required when `GOOGLE_CLIENT_ID` is set. Visible ASCII only (else the server refuses to start). A secret, never logged or quoted in an error. |
+| `BASE_URL` | unset | Public URL of the server, such as `https://box.example-tailnet.ts.net`. Required when `GOOGLE_CLIENT_ID` is set, and checked whenever set: `https://`, or `http://` on `localhost` or `127.0.0.1`; no path, query or fragment. Google redirects to `BASE_URL/oauth/google/callback`. |
 | `RUST_LOG` | `info` | Log filter, in [`tracing-subscriber` `EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) syntax, such as `info,sqlite=debug`. Logs go to stderr. |
 
 Each later feature adds its variables to this table and to
@@ -237,6 +240,40 @@ with the API. Subscription calls are not counted by `CLAUDE_BUDGET`, but a budge
 already reached by API calls that month blocks the subscription too.
 When the subscription's usage limit is reached, the sort pauses until the
 limit ends (`paused_until` in `GET /api/v1/classifier/status`).
+
+### Connect Gmail
+
+The server reaches Gmail through your own Google Cloud project, so no
+third party holds your mail or your tokens.
+
+1. In the [Google Cloud console](https://console.cloud.google.com/),
+   create a project and enable the Gmail API.
+2. Configure the OAuth consent screen and set its publishing status to
+   "In production". In "Testing", Google expires refresh tokens after 7
+   days and every account would have to be reconnected weekly.
+3. Add the scope `https://www.googleapis.com/auth/gmail.modify` and no
+   other: it reads, labels and moves mail, and cannot delete it for good.
+4. Create an OAuth client of type "Web application" and register the
+   redirect URI `$BASE_URL/oauth/google/callback`.
+5. Expose the server over HTTPS on your tailnet with `tailscale serve`;
+   `BASE_URL` is then `https://<machine>.<tailnet>.ts.net`. Google
+   refuses plain-HTTP redirect URIs other than `localhost`.
+6. Put the three variables in `.env`, then restart the server:
+
+   ```bash
+   GOOGLE_CLIENT_ID=<the client ID>
+   GOOGLE_CLIENT_SECRET=<the client secret>
+   BASE_URL=https://<machine>.<tailnet>.ts.net
+   ```
+
+The startup log line "store ready" shows `gmail = true` once the
+connector is wired.
+
+Connecting an account itself (the consent screen and its callback) comes
+with #17 and is not available yet. Registering a redirect URI on a
+`ts.net` name is still to be confirmed with a real Google project before
+that feature ships. The adapter is described in
+[its README](server/crates/adapters/gmail/README.md).
 
 ### Language
 
