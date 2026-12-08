@@ -305,7 +305,10 @@ Use cases (one per action, `Deps` in, own error enum):
      recorded in the entry
      (a device revoked since is still the actor; the entry records its
      id and label as known then); publish `AccountsChanged`;
-     `connected` or `reconnected`.
+     `connected` or `reconnected`. When the write itself fails, the
+     fresh grant is revoked best effort under the same rule as step 4
+     (only when no account has that address; a failing lookup revokes
+     nothing), then the error is returned.
 - `RemoveAccount { account, actor }` → `RemovalStarted { job_id, work }`,
   or `NotFound` (unknown id, or a removal already started); `work` is
   the job's future, which the route spawns (`application` spawns

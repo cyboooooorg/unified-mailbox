@@ -40,6 +40,8 @@ impl FinishConnect {
     ///    previous credentials of a reconnected account are dropped, never
     ///    revoked: that would end the new grant too. An account being
     ///    removed is `AccountRemoving`, nothing written, nothing revoked.
+    ///    When the write fails, the fresh grant is revoked best effort
+    ///    unless an account has that address or the lookup fails too.
     pub async fn execute(
         &self,
         provider: ProviderKind,
@@ -125,7 +127,7 @@ impl FinishConnect {
             AuditAction::Added,
         )
         .resource_label(granted.email.as_str());
-        let (outcome, id) = match deps
+        let upserted = match deps
             .accounts
             .upsert_connected(
                 provider,
@@ -134,8 +136,23 @@ impl FinishConnect {
                 deps.clock.now(),
                 audit,
             )
-            .await?
+            .await
         {
+            Ok(upserted) => upserted,
+            Err(err) => {
+                // The grant is neither stored nor usable: revoke it, unless
+                // an account holds that address (or the lookup fails: then
+                // revoking could end a grant in use).
+                if matches!(
+                    deps.accounts.find_by_email(provider, &granted.email).await,
+                    Ok(None)
+                ) {
+                    revoke_best_effort(deps, oauth.as_ref(), &granted.credentials, provider).await;
+                }
+                return Err(err);
+            }
+        };
+        let (outcome, id) = match upserted {
             Upserted::Added(id) => (ConnectOutcome::Connected, Some(id)),
             Upserted::Reconnected(id) => (ConnectOutcome::Reconnected, Some(id)),
             Upserted::Removing => (ConnectOutcome::AccountRemoving, None),

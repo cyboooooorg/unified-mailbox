@@ -266,6 +266,7 @@ struct JobsState {
     jobs: Vec<Job>,
     saves: usize,
     fail_writes: bool,
+    fail_next_create: bool,
 }
 
 /// A [`JobRepository`] in memory. Ids start at 1.
@@ -283,6 +284,11 @@ impl InMemoryJobs {
         self.0.lock().unwrap().fail_writes = fail;
     }
 
+    /// Makes the next `create`, and only that one, fail.
+    pub fn fail_next_create(&self) {
+        self.0.lock().unwrap().fail_next_create = true;
+    }
+
     /// How many times `save_progress` was called, failed calls included.
     pub fn save_count(&self) -> usize {
         self.0.lock().unwrap().saves
@@ -298,7 +304,7 @@ impl InMemoryJobs {
 impl JobRepository for InMemoryJobs {
     async fn create(&self, job: NewJob) -> Result<Job, RepositoryError> {
         let mut state = self.0.lock().unwrap();
-        if state.fail_writes {
+        if state.fail_writes || std::mem::take(&mut state.fail_next_create) {
             return Err(failure("secret detail of the creation"));
         }
         let id = JobId::new(state.jobs.iter().map(|j| j.id.get()).max().unwrap_or(0) + 1);

@@ -57,12 +57,14 @@ mod tests {
         accounts: Arc<InMemoryAccounts>,
         oauth: Arc<FakeOAuthConnector>,
         bus: Arc<RecordingBus>,
+        jobs: Arc<InMemoryJobs>,
     }
 
     fn deps(
         mail: MailConnectors,
         accounts: Arc<InMemoryAccounts>,
         bus: Arc<RecordingBus>,
+        jobs: Arc<InMemoryJobs>,
         sleep: SleepMode,
     ) -> Deps {
         Deps {
@@ -71,7 +73,7 @@ mod tests {
                 Utc.with_ymd_and_hms(2026, 12, 8, 9, 0, 0).unwrap(),
             )),
             secrets: Arc::new(SeqSecrets::new()),
-            jobs: Arc::new(InMemoryJobs::new()),
+            jobs,
             events: bus,
             settings: Arc::new(InMemorySettings::new()),
             tags: Arc::new(InMemoryTags::new()),
@@ -102,12 +104,14 @@ mod tests {
         let accounts = InMemoryAccounts::new();
         let oauth = FakeOAuthConnector::new();
         let bus = Arc::new(RecordingBus::new());
+        let jobs = Arc::new(InMemoryJobs::new());
         let mail = MailConnectors::default().with(ProviderKind::Gmail, entry(Some(oauth.clone())));
         Fixture {
-            deps: deps(mail, accounts.clone(), bus.clone(), sleep),
+            deps: deps(mail, accounts.clone(), bus.clone(), jobs.clone(), sleep),
             accounts,
             oauth,
             bus,
+            jobs,
         }
     }
 
@@ -236,6 +240,7 @@ mod tests {
             MailConnectors::default().with(ProviderKind::Gmail, entry(None)),
             InMemoryAccounts::new(),
             Arc::new(RecordingBus::new()),
+            Arc::new(InMemoryJobs::new()),
             SleepMode::Never,
         );
         let list = ListAccounts::new(bare).execute().await.unwrap();
@@ -255,6 +260,7 @@ mod tests {
             mail,
             InMemoryAccounts::new(),
             Arc::new(RecordingBus::new()),
+            Arc::new(InMemoryJobs::new()),
             SleepMode::Never,
         );
         let list = ListAccounts::new(d).execute().await.unwrap();
@@ -288,6 +294,7 @@ mod tests {
             MailConnectors::default().with(ProviderKind::Gmail, entry(None)),
             InMemoryAccounts::new(),
             Arc::new(RecordingBus::new()),
+            Arc::new(InMemoryJobs::new()),
             SleepMode::Never,
         );
         assert!(matches!(
@@ -557,7 +564,9 @@ mod tests {
         assert_eq!(entry.resource, Resource::Account);
         assert_eq!(entry.actor, actor());
         assert_eq!(entry.account_id, Some(alice));
+        assert_eq!(entry.resource_id, Some(alice.get().to_string()));
         assert_eq!(entry.resource_label.as_deref(), Some("alice@example.com"));
+        assert!(!format!("{entries:?}").contains("token-a"));
         assert_eq!(changed(&f), 1);
         assert!(f.oauth.revoked().is_empty());
         let stored = f.accounts.credentials(alice).await.unwrap().unwrap();
@@ -692,6 +701,7 @@ mod tests {
         f.accounts.fail_next(RepositoryError("disk full".into()));
         assert!(f.finish_code_result(&state).await.is_err());
         assert_eq!(changed(&f), 0);
+        assert_eq!(f.oauth.revoked(), ["token-a"]);
     }
 
     #[tokio::test]
@@ -903,6 +913,7 @@ mod tests {
             MailConnectors::default(),
             f.accounts.clone(),
             f.bus.clone(),
+            f.jobs.clone(),
             SleepMode::Never,
         );
         let started = RemoveAccount::new(bare)
@@ -946,7 +957,7 @@ mod tests {
         assert_eq!(started.work.await, domain::JobStatus::Failed);
         let job = f.job(started.job_id).await;
         assert_eq!(job.status, domain::JobStatus::Failed);
-        assert!(job.error.is_some());
+        assert_eq!(job.error.as_deref(), Some("storage_error"));
         assert!(f.accounts.get(id).await.unwrap().is_none());
         assert_eq!(
             f.accounts.removing().await.unwrap(),
@@ -994,6 +1005,23 @@ mod tests {
         revoked.sort();
         assert_eq!(revoked, ["token-a", "token-a", "token-b"]);
         assert_eq!(f.accounts.audit().len(), audit);
+    }
+
+    #[tokio::test]
+    async fn resume_skips_an_account_whose_job_cannot_be_stored() {
+        let f = fixture();
+        let alice = f.connect("alice@example.com", "token-a").await;
+        let bob = f.connect("bob@example.com", "token-b").await;
+        f.begin_removal(alice).await;
+        f.begin_removal(bob).await;
+        f.jobs.fail_next_create();
+        let works = ResumeRemovals::new(f.deps.clone()).execute().await.unwrap();
+        assert_eq!(works.len(), 1);
+        for work in works {
+            assert_eq!(work.await, domain::JobStatus::Succeeded);
+        }
+        // The skipped account stays hidden for the next start.
+        assert_eq!(f.accounts.removing().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
