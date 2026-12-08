@@ -1,0 +1,43 @@
+{
+  "id": "m1",
+  "threadId": "t-m1",
+  "labelIds": [
+    "INBOX",
+    "UNREAD"
+  ],
+  "snippet": "Lunch snippet",
+  "internalDate": "1767268800000",
+  "payload": {
+    "mimeType": "text/plain",
+    "headers": [
+      {
+        "name": "From",
+        "value": "Alice Example <alice@example.com>"
+      },
+      {
+        "name": "To",
+        "value": "Bob <bob@example.org>, \"Doe, Carol\" <carol@example.org>"
+      },
+      {
+        "name": "Subject",
+        "value": "Lunch on Friday"
+      },
+      {
+        "name": "Message-ID",
+        "value": "<msg-1@example.com>"
+      },
+      {
+        "name": "Authentication-Results",
+        "value": "mx.example.net; dmarc=pass (p=none) header.from=example.com; spf=pass"
+      },
+      {
+        "name": "Content-Type",
+        "value": "text/plain; charset=\"UTF-8\""
+      }
+    ],
+    "body": {
+      "size": 30,
+      "data": "SGVsbG8gQm9iLAoKTHVuY2ggb24gRnJpZGF5Pwo"
+    }
+  }
+}

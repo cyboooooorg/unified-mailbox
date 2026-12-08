@@ -1,0 +1,74 @@
+{
+  "labels": [
+    {
+      "id": "INBOX",
+      "name": "INBOX",
+      "type": "system"
+    },
+    {
+      "id": "SPAM",
+      "name": "SPAM",
+      "type": "system"
+    },
+    {
+      "id": "TRASH",
+      "name": "TRASH",
+      "type": "system"
+    },
+    {
+      "id": "SENT",
+      "name": "SENT",
+      "type": "system"
+    },
+    {
+      "id": "UNREAD",
+      "name": "UNREAD",
+      "type": "system"
+    },
+    {
+      "id": "Label_7",
+      "name": "Clients/Acme",
+      "type": "user"
+    },
+    {
+      "id": "Label_8",
+      "name": "Archive old",
+      "type": "user"
+    },
+    {
+      "id": "Label_9",
+      "name": "Mailbot/news",
+      "type": "user"
+    },
+    {
+      "id": "Label_10",
+      "name": "Mailbot/work",
+      "type": "user"
+    },
+    {
+      "id": "Label_11",
+      "name": "Mailbot/Verrouillé",
+      "type": "user"
+    },
+    {
+      "id": "Label_12",
+      "name": "Mailbot",
+      "type": "user"
+    },
+    {
+      "id": "Label_13",
+      "name": "mailbot/x",
+      "type": "user"
+    },
+    {
+      "id": "Label_14",
+      "name": "Clients/Mailbot",
+      "type": "user"
+    },
+    {
+      "id": "Label_15",
+      "name": "Clients",
+      "type": "user"
+    }
+  ]
+}

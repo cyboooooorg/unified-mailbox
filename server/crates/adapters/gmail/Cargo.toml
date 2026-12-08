@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
+encoding_rs.workspace = true
 chrono.workspace = true
 domain.workspace = true
 ports.workspace = true

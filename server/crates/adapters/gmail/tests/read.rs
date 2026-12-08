@@ -1,0 +1,714 @@
+//! Reading a Gmail mailbox against a local `wiremock` server: listings,
+//! mails, labels and folders. Every address and body is invented.
+
+mod common;
+
+use std::sync::Arc;
+
+use chrono::{TimeZone, Utc};
+use common::*;
+use domain::{AccountId, FolderPath, Location, ProviderMailId};
+use ports::{ListScope, MailConnector, MailProvider, MailProviderError};
+use serde_json::{Value, json};
+use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const LABELS: &str = include_str!("fixtures/labels.json");
+const PLAIN: &str = include_str!("fixtures/message_plain.json");
+const MULTIPART: &str = include_str!("fixtures/message_multipart.json");
+const HTML_ONLY: &str = include_str!("fixtures/message_html_only.json");
+const NO_SENDER: &str = include_str!("fixtures/message_no_sender.json");
+const LATIN1: &str = include_str!("fixtures/message_latin1.json");
+
+const LIST_PATH: &str = "/gmail/v1/users/me/messages";
+const LABELS_PATH: &str = "/gmail/v1/users/me/labels";
+/// `now()` as epoch seconds.
+const SINCE: &str = "1767225600";
+
+async fn open(env: &Env) -> Arc<dyn MailProvider> {
+    mount_token(&env.server).await;
+    env.connector
+        .open(AccountId::new(1), credentials())
+        .await
+        .unwrap()
+}
+
+fn since() -> chrono::DateTime<Utc> {
+    now()
+}
+
+async fn mount_labels(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path(LABELS_PATH))
+        .respond_with(json(200, LABELS))
+        .mount(server)
+        .await;
+}
+
+async fn mount_message(server: &MockServer, id: &str, body: &Value) {
+    Mock::given(method("GET"))
+        .and(path(format!("{LIST_PATH}/{id}")))
+        .and(query_param("format", "full"))
+        .respond_with(json(200, &body.to_string()))
+        .mount(server)
+        .await;
+}
+
+fn ids(list: &[&str]) -> String {
+    let messages: Vec<Value> = list
+        .iter()
+        .map(|id| json!({"id": id, "threadId": format!("t-{id}")}))
+        .collect();
+    json!({ "messages": messages }).to_string()
+}
+
+fn ids_with_token(list: &[&str], token: &str) -> String {
+    let mut v: Value = serde_json::from_str(&ids(list)).unwrap();
+    v["nextPageToken"] = json!(token);
+    v.to_string()
+}
+
+async fn mount_list(server: &MockServer, q: Option<&str>, body: String) {
+    let mut mock = Mock::given(method("GET")).and(path(LIST_PATH));
+    mock = match q {
+        Some(q) => mock.and(query_param("q", q)),
+        None => mock.and(query_param_is_missing("q")),
+    };
+    mock.respond_with(json(200, &body)).mount(server).await;
+}
+
+/// Fetches `fixture` after `edit`, with the label list mounted.
+async fn fetch_edited(fixture: &str, edit: impl FnOnce(&mut Value)) -> (Env, ports::FetchedMail) {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+    let mut message: Value = serde_json::from_str(fixture).unwrap();
+    edit(&mut message);
+    mount_message(&env.server, "m1", &message).await;
+    let mail = provider
+        .fetch(&ProviderMailId::new("m1").unwrap())
+        .await
+        .unwrap();
+    (env, mail)
+}
+
+async fn fetch_labels(label_ids: &[&str]) -> ports::FetchedMail {
+    fetch_edited(PLAIN, |m| m["labelIds"] = json!(label_ids))
+        .await
+        .1
+}
+
+fn item_ids(listing: &ports::Listing) -> Vec<&str> {
+    listing.items.iter().map(|i| i.id.as_str()).collect()
+}
+
+// --- listings -----------------------------------------------------------
+
+#[tokio::test]
+async fn list_builds_query_per_scope() {
+    for (scope, q, spam) in [
+        (ListScope::Inbox, "in:inbox", false),
+        (ListScope::Junk, "in:spam", true),
+        (ListScope::Sent, "in:sent", false),
+    ] {
+        let env = env().await;
+        let provider = open(&env).await;
+        let q_all = format!("{q} after:{SINCE}");
+        let mut all = Mock::given(method("GET"))
+            .and(path(LIST_PATH))
+            .and(query_param("q", q_all.as_str()))
+            .and(query_param("maxResults", "500"));
+        let mut unread = Mock::given(method("GET"))
+            .and(path(LIST_PATH))
+            .and(query_param("q", format!("{q_all} is:unread")))
+            .and(query_param("maxResults", "500"));
+        if spam {
+            all = all.and(query_param("includeSpamTrash", "true"));
+            unread = unread.and(query_param("includeSpamTrash", "true"));
+        } else {
+            all = all.and(query_param_is_missing("includeSpamTrash"));
+            unread = unread.and(query_param_is_missing("includeSpamTrash"));
+        }
+        all.respond_with(json(200, &ids(&["a", "b"])))
+            .expect(1)
+            .mount(&env.server)
+            .await;
+        unread
+            .respond_with(json(200, &ids(&["b"])))
+            .expect(1)
+            .mount(&env.server)
+            .await;
+
+        let listing = provider.list(scope, since(), 1000).await.unwrap();
+
+        assert_eq!(item_ids(&listing), ["a", "b"], "{scope:?}");
+    }
+}
+
+#[tokio::test]
+async fn list_paginates_to_limit() {
+    let env = env().await;
+    let provider = open(&env).await;
+    let q = format!("in:inbox after:{SINCE}");
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param("q", q.as_str()))
+        .and(query_param("maxResults", "3"))
+        .respond_with(json(200, &ids_with_token(&["a", "b"], "p2")))
+        .expect(1)
+        .mount(&env.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param("q", q.as_str()))
+        .and(query_param("maxResults", "1"))
+        .and(query_param("pageToken", "p2"))
+        .respond_with(json(200, &ids_with_token(&["c"], "p3")))
+        .expect(1)
+        .mount(&env.server)
+        .await;
+    mount_list(&env.server, Some(&format!("{q} is:unread")), "{}".into()).await;
+
+    let listing = provider.list(ListScope::Inbox, since(), 3).await.unwrap();
+
+    assert_eq!(item_ids(&listing), ["a", "b", "c"]);
+    assert!(!listing.complete);
+}
+
+#[tokio::test]
+async fn list_complete_when_all_fit() {
+    let env = env().await;
+    let provider = open(&env).await;
+    let q = format!("in:inbox after:{SINCE}");
+    mount_list(&env.server, Some(&q), ids(&["a", "b", "c"])).await;
+    mount_list(&env.server, Some(&format!("{q} is:unread")), "{}".into()).await;
+
+    let listing = provider.list(ListScope::Inbox, since(), 3).await.unwrap();
+
+    assert_eq!(item_ids(&listing), ["a", "b", "c"]);
+    assert!(listing.complete, "exactly `limit` mails and no next page");
+}
+
+#[tokio::test]
+async fn list_empty_has_no_messages_key() {
+    let env = env().await;
+    let provider = open(&env).await;
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .respond_with(json(200, "{}"))
+        .mount(&env.server)
+        .await;
+
+    let listing = provider.list(ListScope::Sent, since(), 10).await.unwrap();
+
+    assert!(listing.items.is_empty());
+    assert!(listing.complete);
+}
+
+#[tokio::test]
+async fn list_marks_unread_from_second_listing() {
+    let env = env().await;
+    let provider = open(&env).await;
+    let q = format!("in:inbox after:{SINCE}");
+    mount_list(&env.server, Some(&q), ids(&["a", "b", "c"])).await;
+    mount_list(&env.server, Some(&format!("{q} is:unread")), ids(&["b"])).await;
+
+    let listing = provider.list(ListScope::Inbox, since(), 10).await.unwrap();
+
+    let read: Vec<(&str, bool)> = listing
+        .items
+        .iter()
+        .map(|i| (i.id.as_str(), i.is_read))
+        .collect();
+    assert_eq!(read, [("a", true), ("b", false), ("c", true)]);
+    assert!(listing.items.iter().all(|i| i.key.is_none()));
+}
+
+#[tokio::test]
+async fn present_includes_spam_and_trash() {
+    let env = env().await;
+    let provider = open(&env).await;
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param_is_missing("q"))
+        .and(query_param("includeSpamTrash", "true"))
+        .and(query_param("maxResults", "2"))
+        .respond_with(json(200, &ids_with_token(&["a", "b"], "more")))
+        .expect(1)
+        .mount(&env.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param("q", "is:unread"))
+        .and(query_param("includeSpamTrash", "true"))
+        .respond_with(json(200, &ids(&["a"])))
+        .expect(1)
+        .mount(&env.server)
+        .await;
+
+    let listing = provider.present(2).await.unwrap();
+
+    assert_eq!(item_ids(&listing), ["a", "b"]);
+    assert!(!listing.complete);
+    assert!(!listing.items[0].is_read);
+    assert!(listing.items[1].is_read);
+}
+
+// --- fetch --------------------------------------------------------------
+
+#[tokio::test]
+async fn fetch_reads_headers_and_plain_body() {
+    let (_env, mail) = fetch_edited(PLAIN, |_| {}).await;
+
+    let meta = &mail.meta;
+    assert_eq!(meta.account, AccountId::new(1));
+    assert_eq!(meta.provider_id.as_str(), "m1");
+    assert_eq!(meta.sender.as_ref().unwrap().as_str(), "alice@example.com");
+    assert_eq!(meta.sender_name.as_deref(), Some("Alice Example"));
+    let to: Vec<&str> = meta.recipients.iter().map(|a| a.as_str()).collect();
+    assert_eq!(to, ["bob@example.org", "carol@example.org"]);
+    assert_eq!(meta.subject, "Lunch on Friday");
+    assert_eq!(
+        meta.received_at,
+        Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap()
+    );
+    assert_eq!(meta.thread.as_ref().unwrap().as_str(), "t-m1");
+    assert_eq!(meta.is_read, Some(false));
+    assert!(!meta.locked);
+    assert!(meta.dmarc_passed);
+    assert_eq!(meta.location, Location::Inbox);
+    assert_eq!(
+        mail.message_key.as_ref().unwrap().as_str(),
+        "<msg-1@example.com>"
+    );
+    assert_eq!(mail.body, "Hello Bob,\n\nLunch on Friday?");
+    assert_eq!(mail.tag, None);
+}
+
+#[tokio::test]
+async fn fetch_without_subject_or_message_id() {
+    let (_env, mail) = fetch_edited(PLAIN, |m| {
+        let headers = m["payload"]["headers"].as_array_mut().unwrap();
+        headers.retain(|h| h["name"] != "Subject" && h["name"] != "Message-ID");
+    })
+    .await;
+
+    assert_eq!(mail.meta.subject, "");
+    assert_eq!(mail.message_key, None);
+}
+
+#[tokio::test]
+async fn fetch_prefers_plain_over_html() {
+    let (_env, mail) = fetch_edited(MULTIPART, |_| {}).await;
+    assert_eq!(mail.body, "Plain version here");
+}
+
+#[tokio::test]
+async fn fetch_falls_back_to_html_text() {
+    let (_env, mail) = fetch_edited(HTML_ONLY, |_| {}).await;
+    // Mailbot's html_to_text: script and style dropped, tags to spaces,
+    // four entities decoded, blank runs collapsed.
+    assert_eq!(mail.body, "Hello Bob \n\n 5 > 3 & 2 < 4");
+}
+
+#[tokio::test]
+async fn fetch_falls_back_to_snippet() {
+    let (_env, mail) = fetch_edited(PLAIN, |m| {
+        m["payload"]["body"] = json!({"size": 0});
+    })
+    .await;
+    assert_eq!(mail.body, "Lunch snippet");
+}
+
+#[tokio::test]
+async fn fetch_decodes_latin1_body() {
+    let (_env, mail) = fetch_edited(LATIN1, |_| {}).await;
+    assert_eq!(mail.body, "café");
+}
+
+#[tokio::test]
+async fn fetch_invalid_utf8_or_unknown_charset_is_replaced() {
+    // "ok" then a lone 0xFF byte, in the declared charset UTF-8; the same
+    // bytes with a charset nobody knows read as UTF-8.
+    for content_type in [
+        "text/plain; charset=utf-8",
+        "text/plain; charset=nonsense-9",
+    ] {
+        let (_env, mail) = fetch_edited(PLAIN, |m| {
+            m["payload"]["body"]["data"] = json!("b2v_");
+            let headers = m["payload"]["headers"].as_array_mut().unwrap();
+            headers.retain(|h| h["name"] != "Content-Type");
+            headers.push(json!({"name": "Content-Type", "value": content_type}));
+        })
+        .await;
+        assert_eq!(mail.body, "ok\u{FFFD}", "{content_type}");
+    }
+}
+
+#[tokio::test]
+async fn fetch_tolerates_padded_base64() {
+    let (_env, mail) = fetch_edited(PLAIN, |m| {
+        m["payload"]["body"]["data"] = json!("SGk=");
+    })
+    .await;
+    assert_eq!(mail.body, "Hi");
+}
+
+#[tokio::test]
+async fn fetch_without_sender_address() {
+    let (_env, mail) = fetch_edited(NO_SENDER, |_| {}).await;
+
+    assert_eq!(mail.meta.sender, None);
+    assert_eq!(mail.meta.sender_name.as_deref(), Some("Totally Legit Bank"));
+    // `dmarc=pass` without `header.from`: Mailbot compares with "".
+    assert!(mail.meta.dmarc_passed);
+
+    let (_env, mail) = fetch_edited(NO_SENDER, |m| {
+        for h in m["payload"]["headers"].as_array_mut().unwrap() {
+            if h["name"] == "Authentication-Results" {
+                h["value"] = json!("mx.example.net; dmarc=pass header.from=example.com");
+            }
+        }
+    })
+    .await;
+    assert_eq!(mail.meta.sender, None);
+    assert!(!mail.meta.dmarc_passed);
+}
+
+#[tokio::test]
+async fn fetch_dmarc_uses_first_header_only() {
+    let (_env, mail) = fetch_edited(PLAIN, |m| {
+        let headers = m["payload"]["headers"].as_array_mut().unwrap();
+        headers.retain(|h| h["name"] != "Authentication-Results");
+        headers.push(json!({"name": "Authentication-Results",
+            "value": "mx.example.net; dmarc=fail header.from=example.com"}));
+        headers.push(json!({"name": "Authentication-Results",
+            "value": "forged.example; dmarc=pass header.from=example.com"}));
+    })
+    .await;
+    assert!(!mail.meta.dmarc_passed);
+}
+
+#[tokio::test]
+async fn fetch_without_authentication_results_fails_dmarc() {
+    let (_env, mail) = fetch_edited(PLAIN, |m| {
+        let headers = m["payload"]["headers"].as_array_mut().unwrap();
+        headers.retain(|h| h["name"] != "Authentication-Results");
+    })
+    .await;
+    assert!(!mail.meta.dmarc_passed);
+}
+
+#[tokio::test]
+async fn fetch_parses_address_forms() {
+    let (_env, mail) = fetch_edited(PLAIN, |m| {
+        for h in m["payload"]["headers"].as_array_mut().unwrap() {
+            match h["name"].as_str().unwrap() {
+                "From" => h["value"] = json!("\"Example, Alice\" <Alice@Example.com>"),
+                "To" => {
+                    h["value"] =
+                        json!("bare@example.org, Broken Name <nope>, <bracket@example.org>")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    assert_eq!(mail.meta.sender.unwrap().as_str(), "alice@example.com");
+    assert_eq!(mail.meta.sender_name.as_deref(), Some("Example, Alice"));
+    let to: Vec<&str> = mail.meta.recipients.iter().map(|a| a.as_str()).collect();
+    assert_eq!(to, ["bare@example.org", "bracket@example.org"]);
+}
+
+#[tokio::test]
+async fn fetch_group_recipients_yield_none() {
+    let (_env, mail) = fetch_edited(PLAIN, |m| {
+        for h in m["payload"]["headers"].as_array_mut().unwrap() {
+            if h["name"] == "To" {
+                h["value"] = json!("undisclosed-recipients:;");
+            }
+        }
+    })
+    .await;
+    assert!(mail.meta.recipients.is_empty());
+}
+
+#[tokio::test]
+async fn fetch_location_precedence() {
+    let folder = |s: &str| Location::Folder(FolderPath::parse(s).unwrap());
+    let table: [(&[&str], Location); 7] = [
+        (&["TRASH", "INBOX"], Location::Trash),
+        (&["SPAM"], Location::Junk),
+        (&["INBOX", "Label_7"], Location::Inbox),
+        (&["Label_7", "Label_8"], folder("Archive old")),
+        (&["Label_7", "SENT"], folder("Clients/Acme")),
+        (&["SENT"], Location::Sent),
+        (&[], Location::Archive),
+    ];
+    for (labels, expected) in table {
+        assert_eq!(
+            fetch_labels(labels).await.meta.location,
+            expected,
+            "{labels:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fetch_own_labels_are_not_folders() {
+    let mail = fetch_labels(&["Label_9", "Label_11", "Label_12", "Label_13"]).await;
+    assert_eq!(mail.meta.location, Location::Archive);
+}
+
+#[tokio::test]
+async fn fetch_reads_tag_and_lock() {
+    let mail = fetch_labels(&["INBOX", "Label_9", "Label_11"]).await;
+    assert_eq!(mail.tag.as_deref(), Some("news"));
+    assert!(mail.meta.locked);
+    assert_eq!(mail.meta.is_read, Some(true));
+
+    let mail = fetch_labels(&["INBOX", "Label_11"]).await;
+    assert_eq!(mail.tag, None, "the lock is not a tag");
+    assert!(mail.meta.locked);
+}
+
+#[tokio::test]
+async fn fetch_two_tags_picks_first_by_name() {
+    let mail = fetch_labels(&["Label_10", "Label_9"]).await;
+    assert_eq!(mail.tag.as_deref(), Some("news"));
+}
+
+#[tokio::test]
+async fn fetch_unknown_label_reloads_cache_once() {
+    let env = env().await;
+    let provider = open(&env).await;
+    // First load, then one reload for the two unknown ids together.
+    Mock::given(method("GET"))
+        .and(path(LABELS_PATH))
+        .respond_with(json(200, LABELS))
+        .expect(2)
+        .mount(&env.server)
+        .await;
+    let mut known: Value = serde_json::from_str(PLAIN).unwrap();
+    known["labelIds"] = json!(["INBOX", "Label_9"]);
+    mount_message(&env.server, "m1", &known).await;
+    let mut unknown: Value = serde_json::from_str(PLAIN).unwrap();
+    unknown["labelIds"] = json!(["INBOX", "Label_404", "Label_405", "Label_10"]);
+    mount_message(&env.server, "m2", &unknown).await;
+
+    let first = provider
+        .fetch(&ProviderMailId::new("m1").unwrap())
+        .await
+        .unwrap();
+    let second = provider
+        .fetch(&ProviderMailId::new("m2").unwrap())
+        .await
+        .unwrap();
+
+    assert_eq!(first.tag.as_deref(), Some("news"));
+    assert_eq!(second.tag.as_deref(), Some("work"));
+}
+
+#[tokio::test]
+async fn fetch_missing_is_not_found() {
+    let env = env().await;
+    let provider = open(&env).await;
+    Mock::given(method("GET"))
+        .and(path(format!("{LIST_PATH}/gone")))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&env.server)
+        .await;
+
+    let err = provider
+        .fetch(&ProviderMailId::new("gone").unwrap())
+        .await
+        .unwrap_err();
+
+    assert_eq!(err, MailProviderError::NotFound);
+}
+
+#[tokio::test]
+async fn fetch_id_with_path_characters_is_not_found() {
+    let env = env().await;
+    let provider = open(&env).await;
+
+    let err = provider
+        .fetch(&ProviderMailId::new("../labels").unwrap())
+        .await
+        .unwrap_err();
+
+    assert_eq!(err, MailProviderError::NotFound);
+    assert_eq!(calls(&env.server, LABELS_PATH).await, 0);
+    assert_eq!(env.server.received_requests().await.unwrap().len(), 0);
+}
+
+// --- tagged, locked, folders ---------------------------------------------
+
+#[tokio::test]
+async fn tagged_lists_each_mailbot_label() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+    // Only the tag labels are listed (`mailbot/x`, Label_13, has no
+    // mail): not the lock (Label_11), not `Mailbot` (Label_12), not
+    // `Clients/Mailbot` (Label_14).
+    for (label, page, token) in [
+        ("Label_9", ids_with_token(&["a", "b"], "p2"), None),
+        ("Label_9", ids(&["c"]), Some("p2")),
+        ("Label_10", ids(&["b", "d"]), None),
+        ("Label_13", "{}".to_owned(), None),
+    ] {
+        let mut mock = Mock::given(method("GET"))
+            .and(path(LIST_PATH))
+            .and(query_param("labelIds", label))
+            .and(query_param("includeSpamTrash", "true"))
+            .and(query_param_is_missing("q"));
+        mock = match token {
+            Some(t) => mock.and(query_param("pageToken", t)),
+            None => mock.and(query_param_is_missing("pageToken")),
+        };
+        mock.respond_with(json(200, &page)).mount(&env.server).await;
+    }
+
+    let tagged = provider.tagged(&[]).await.unwrap();
+
+    let tagged: Vec<(&str, &str)> = tagged
+        .iter()
+        .map(|(id, key)| (id.as_str(), key.as_str()))
+        .collect();
+    // `b` carries two tags: it is returned once, with the first in name
+    // order.
+    assert_eq!(
+        tagged,
+        [("a", "news"), ("b", "news"), ("c", "news"), ("d", "work")]
+    );
+}
+
+#[tokio::test]
+async fn locked_ids_lists_the_lock_label() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param("labelIds", "Label_11"))
+        .and(query_param("includeSpamTrash", "true"))
+        .respond_with(json(200, &ids(&["x", "y"])))
+        .mount(&env.server)
+        .await;
+
+    let locked = provider.locked_ids().await.unwrap();
+
+    let locked: Vec<&str> = locked.iter().map(|i| i.as_str()).collect();
+    assert_eq!(locked, ["x", "y"]);
+}
+
+#[tokio::test]
+async fn locked_ids_without_lock_label_is_empty() {
+    let env = env().await;
+    let provider = open(&env).await;
+    Mock::given(method("GET"))
+        .and(path(LABELS_PATH))
+        .respond_with(json(
+            200,
+            r#"{"labels":[{"id":"INBOX","name":"INBOX","type":"system"}]}"#,
+        ))
+        .mount(&env.server)
+        .await;
+
+    assert!(provider.locked_ids().await.unwrap().is_empty());
+    assert_eq!(calls(&env.server, LIST_PATH).await, 0);
+}
+
+#[tokio::test]
+async fn folders_excludes_own_labels() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+
+    let folders = provider.folders().await.unwrap();
+
+    let folders: Vec<String> = folders.iter().map(|f| f.to_path_string()).collect();
+    assert_eq!(
+        folders,
+        ["Archive old", "Clients", "Clients/Acme", "Clients/Mailbot"]
+    );
+}
+
+#[tokio::test]
+async fn folders_skips_names_that_do_not_parse() {
+    let env = env().await;
+    let provider = open(&env).await;
+    Mock::given(method("GET"))
+        .and(path(LABELS_PATH))
+        .respond_with(json(
+            200,
+            r#"{"labels":[{"id":"Label_1","name":"a//b","type":"user"},
+                {"id":"Label_2","name":"Fine","type":"user"}]}"#,
+        ))
+        .mount(&env.server)
+        .await;
+
+    let folders = provider.folders().await.unwrap();
+
+    let folders: Vec<String> = folders.iter().map(|f| f.to_path_string()).collect();
+    assert_eq!(folders, ["Fine"]);
+}
+
+#[tokio::test]
+async fn labels_are_loaded_once_per_provider() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+
+    provider.folders().await.unwrap();
+    provider.folders().await.unwrap();
+
+    assert_eq!(calls(&env.server, LABELS_PATH).await, 1);
+}
+
+#[tokio::test]
+async fn write_methods_are_not_implemented_yet() {
+    let env = env().await;
+    let provider = open(&env).await;
+    let err = provider
+        .set_read(&ProviderMailId::new("m1").unwrap(), true)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        MailProviderError::Failed {
+            detail: "gmail_not_implemented".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn open_does_not_touch_the_network() {
+    let env = env().await;
+    let _ = env
+        .connector
+        .open(AccountId::new(1), credentials())
+        .await
+        .unwrap();
+    assert!(env.server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn open_rejects_unreadable_credentials() {
+    let env = env().await;
+    let bad = ports::ProviderCredentials::new(ports::Secret::new("not json".into()));
+    let err = env
+        .connector
+        .open(AccountId::new(1), bad)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        err,
+        MailProviderError::Reconnect {
+            detail: "gmail_credentials_unreadable".into()
+        }
+    );
+}

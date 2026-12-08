@@ -8,7 +8,10 @@ mod config;
 mod credentials;
 mod error;
 mod http;
+mod labels;
+mod message;
 mod oauth;
+mod provider;
 mod token;
 
 use std::fmt;
