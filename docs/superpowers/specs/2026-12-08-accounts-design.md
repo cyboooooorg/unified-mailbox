@@ -182,8 +182,9 @@ For the browser's return after the callback:
 - `list() -> Vec<Account>`, ordered by id, without the accounts being
   removed (`removing_at` set).
 - `get(id) -> Option<Account>`, `None` for an account being removed.
-- `removing() -> Vec<AccountId>`: the accounts whose removal must be
-  (re)started.
+- `removing() -> Vec<(AccountId, ProviderKind)>`: the accounts whose
+  removal must be (re)started, with their provider: `get` hides them,
+  and the resumed job needs the provider to revoke the grant.
 - `upsert_connected(provider, email, &ProviderCredentials, audit_for:
   impl Fn(Upserted, AccountId) -> AuditEntry) -> (AccountId,
   Upserted)` where `Upserted { Added, Reconnected, Removing }`. One transaction:

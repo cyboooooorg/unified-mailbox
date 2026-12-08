@@ -92,13 +92,20 @@ impl AccountRepository for Store {
         Ok(id.map(AccountId::new))
     }
 
-    async fn removing(&self) -> Result<Vec<AccountId>, RepositoryError> {
-        let ids: Vec<i64> =
-            sqlx::query_scalar("SELECT id FROM accounts WHERE removing_at IS NOT NULL ORDER BY id")
-                .fetch_all(self.read())
-                .await
-                .map_err(fail)?;
-        Ok(ids.into_iter().map(AccountId::new).collect())
+    async fn removing(&self) -> Result<Vec<(AccountId, ProviderKind)>, RepositoryError> {
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, provider FROM accounts WHERE removing_at IS NOT NULL ORDER BY id",
+        )
+        .fetch_all(self.read())
+        .await
+        .map_err(fail)?;
+        rows.into_iter()
+            .map(|(id, provider)| {
+                let provider =
+                    ProviderKind::from_code(&provider).ok_or_else(|| corrupt("provider"))?;
+                Ok((AccountId::new(id), provider))
+            })
+            .collect()
     }
 
     async fn upsert_connected(
@@ -485,7 +492,10 @@ mod tests {
         let listed: Vec<_> = store.list().await.unwrap().iter().map(|a| a.id).collect();
         assert_eq!(listed, vec![keep]);
         assert!(store.get(id).await.unwrap().is_none());
-        assert_eq!(store.removing().await.unwrap(), vec![id]);
+        assert_eq!(
+            store.removing().await.unwrap(),
+            vec![(id, ProviderKind::Gmail)]
+        );
         assert_eq!(
             store
                 .find_by_email(ProviderKind::Gmail, &email("alice@example.com"))

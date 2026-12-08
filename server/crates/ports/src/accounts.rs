@@ -43,8 +43,9 @@ pub trait AccountRepository: Send + Sync {
         email: &EmailAddress,
     ) -> Result<Option<AccountId>, RepositoryError>;
 
-    /// Ids of the accounts whose removal has started.
-    async fn removing(&self) -> Result<Vec<AccountId>, RepositoryError>;
+    /// The accounts whose removal has started, by id, with their
+    /// provider (the removal job revokes their grant).
+    async fn removing(&self) -> Result<Vec<(AccountId, ProviderKind)>, RepositoryError>;
 
     /// One transaction: insert or update by (provider, email) keeping the
     /// id, clear `last_error`, write the encrypted credentials, write

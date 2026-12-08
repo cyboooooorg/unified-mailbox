@@ -1534,6 +1534,8 @@ struct AccountsState {
     rows: Vec<AccountRow>,
     audit: Vec<AuditEntry>,
     fail_next: Option<RepositoryError>,
+    /// `(limit, deleted)` of each `delete_mails`, in order.
+    deletions: Vec<(u32, u64)>,
 }
 
 impl AccountsState {
@@ -1580,6 +1582,11 @@ impl InMemoryAccounts {
     pub fn audit(&self) -> Vec<AuditEntry> {
         self.0.lock().unwrap().audit.clone()
     }
+
+    /// The `(limit, deleted)` of each `delete_mails` call, in order.
+    pub fn deletions(&self) -> Vec<(u32, u64)> {
+        self.0.lock().unwrap().deletions.clone()
+    }
 }
 
 #[async_trait]
@@ -1613,13 +1620,13 @@ impl ports::AccountRepository for InMemoryAccounts {
             .map(|r| r.account.id))
     }
 
-    async fn removing(&self) -> Result<Vec<AccountId>, RepositoryError> {
+    async fn removing(&self) -> Result<Vec<(AccountId, domain::ProviderKind)>, RepositoryError> {
         let mut s = self.0.lock().unwrap();
         s.take_failure()?;
         Ok(s.rows
             .iter()
             .filter(|r| r.removing)
-            .map(|r| r.account.id)
+            .map(|r| (r.account.id, r.account.provider))
             .collect())
     }
 
@@ -1753,11 +1760,15 @@ impl ports::AccountRepository for InMemoryAccounts {
     async fn delete_mails(&self, id: AccountId, limit: u32) -> Result<u64, RepositoryError> {
         let mut s = self.0.lock().unwrap();
         s.take_failure()?;
-        let Some(row) = s.row(id) else {
-            return Ok(0);
+        let deleted = match s.row(id) {
+            Some(row) => {
+                let deleted = row.mails.min(u64::from(limit));
+                row.mails -= deleted;
+                deleted
+            }
+            None => 0,
         };
-        let deleted = row.mails.min(u64::from(limit));
-        row.mails -= deleted;
+        s.deletions.push((limit, deleted));
         Ok(deleted)
     }
 

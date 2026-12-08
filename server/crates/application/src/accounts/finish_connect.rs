@@ -7,7 +7,7 @@ use ports::{MailProviderError, OAuthConnector, ProviderCredentials, RepositoryEr
 use crate::Deps;
 
 /// How long a best-effort revocation may take before it is abandoned.
-pub(crate) const REVOKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const REVOKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The query of the provider's callback. Not `Debug`: `state` and `code`
 /// are never logged.

@@ -6,15 +6,26 @@
 //! - [`StartConnect`], [`StartReconnect`]: start an authorization and
 //!   return the provider's URL.
 //! - [`FinishConnect`]: complete it from the provider's callback.
+//! - [`RemoveAccount`]: hide an account at once and delete it in an
+//!   `account_removal` job; [`ResumeRemovals`] restarts the unfinished
+//!   ones at start.
+//! - [`MarkForReconnect`]: the sync found the credentials broken.
+//! - [`SetHistory`]: turn the history import on or off.
 
 mod finish_connect;
 mod list_accounts;
+mod mark_for_reconnect;
 mod pending;
+mod remove_account;
+mod set_history;
 mod start_connect;
 
 pub use finish_connect::*;
 pub use list_accounts::*;
+pub use mark_for_reconnect::*;
 pub use pending::*;
+pub use remove_account::*;
+pub use set_history::*;
 pub use start_connect::*;
 
 #[cfg(test)]
@@ -708,5 +719,420 @@ mod tests {
             self.finish(callback(Some(state), Some("auth-code"), None))
                 .await
         }
+    }
+
+    // RemoveAccount, run_removal, ResumeRemovals
+
+    fn removed_audit(f: &Fixture) -> usize {
+        f.accounts
+            .audit()
+            .iter()
+            .filter(|e| e.action == AuditAction::Removed)
+            .count()
+    }
+
+    impl Fixture {
+        async fn remove(&self, id: AccountId) -> RemovalStarted {
+            RemoveAccount::new(self.deps.clone())
+                .execute(id, &actor())
+                .await
+                .unwrap()
+        }
+
+        async fn job(&self, id: domain::JobId) -> domain::Job {
+            crate::GetJob::new(self.deps.clone())
+                .execute(id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        async fn mails(&self, id: AccountId) -> u64 {
+            self.accounts.count_mails(id).await.unwrap()
+        }
+
+        /// Whether the account row is gone, removing or not.
+        async fn deleted(&self, id: AccountId) -> bool {
+            self.accounts
+                .find_by_email(ProviderKind::Gmail, &email("alice@example.com"))
+                .await
+                .unwrap()
+                != Some(id)
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_hides_at_once_and_returns_a_job() {
+        let f = fixture();
+        let id = f.connect("alice@example.com", "token-a").await;
+        let before = changed(&f);
+        let started = f.remove(id).await;
+
+        assert!(f.accounts.get(id).await.unwrap().is_none());
+        let removed: Vec<_> = f
+            .accounts
+            .audit()
+            .into_iter()
+            .filter(|e| e.action == AuditAction::Removed)
+            .collect();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].actor, actor());
+        assert_eq!(removed[0].resource, Resource::Account);
+        assert_eq!(
+            removed[0].resource_id.as_deref(),
+            Some(id.get().to_string().as_str())
+        );
+        assert_eq!(
+            removed[0].resource_label.as_deref(),
+            Some("alice@example.com")
+        );
+        assert_eq!(removed[0].account_id, Some(id));
+        assert_eq!(changed(&f) - before, 1);
+        let job = f.job(started.job_id).await;
+        assert_eq!(job.kind.as_str(), "account_removal");
+        assert_eq!(job.status, domain::JobStatus::Running);
+        // Nothing happened in the background yet.
+        assert!(f.oauth.revoked().is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_unknown_or_twice_is_not_found() {
+        let f = fixture();
+        let unknown = RemoveAccount::new(f.deps.clone())
+            .execute(AccountId::new(99), &actor())
+            .await;
+        assert!(matches!(unknown, Err(RemoveError::NotFound)));
+
+        let id = f.connect("alice@example.com", "token-a").await;
+        let _started = f.remove(id).await;
+        let before = changed(&f);
+        let again = RemoveAccount::new(f.deps.clone())
+            .execute(id, &actor())
+            .await;
+        assert!(matches!(again, Err(RemoveError::NotFound)));
+        assert_eq!(removed_audit(&f), 1);
+        assert_eq!(changed(&f), before);
+    }
+
+    #[tokio::test]
+    async fn remove_storage_error_is_err() {
+        let f = fixture();
+        let id = f.connect("alice@example.com", "token-a").await;
+        f.accounts.fail_next(RepositoryError("disk full".into()));
+        let result = RemoveAccount::new(f.deps.clone())
+            .execute(id, &actor())
+            .await;
+        assert!(matches!(result, Err(RemoveError::Repository(_))));
+    }
+
+    #[tokio::test]
+    async fn work_revokes_before_deleting() {
+        let f = fixture();
+        let id = f.connect("alice@example.com", "token-a").await;
+        f.accounts.set_mails(id, 10);
+        f.oauth.revoke_hangs();
+        let mut work = f.remove(id).await.work;
+        // The revocation hangs and the timeout never fires: the work
+        // stops at the revocation, before any deletion.
+        assert!(futures_util::poll!(&mut work).is_pending());
+        assert_eq!(f.oauth.revoked(), ["token-a"]);
+        assert_eq!(f.mails(id).await, 10);
+        assert!(f.accounts.deletions().is_empty());
+        assert!(!f.deleted(id).await);
+    }
+
+    async fn removal_succeeds_despite(f: &Fixture, id: AccountId) {
+        let started = f.remove(id).await;
+        assert_eq!(started.work.await, domain::JobStatus::Succeeded);
+        assert!(f.deleted(id).await);
+        assert_eq!(
+            f.job(started.job_id).await.status,
+            domain::JobStatus::Succeeded
+        );
+    }
+
+    #[tokio::test]
+    async fn work_goes_on_after_revoke_error() {
+        let f = fixture();
+        let id = f.connect("alice@example.com", "token-a").await;
+        f.oauth.push_revoke(Err(MailProviderError::Unavailable {
+            detail: "google_unreachable".into(),
+            retry_at: None,
+        }));
+        removal_succeeds_despite(&f, id).await;
+        assert_eq!(f.oauth.revoked(), ["token-a"]);
+    }
+
+    #[tokio::test]
+    async fn work_goes_on_after_timeout() {
+        let f = fixture_with(SleepMode::Instant);
+        let id = f.connect("alice@example.com", "token-a").await;
+        f.oauth.revoke_hangs();
+        removal_succeeds_despite(&f, id).await;
+        assert_eq!(f.oauth.revoked(), ["token-a"]);
+    }
+
+    #[tokio::test]
+    async fn work_goes_on_with_null_credentials() {
+        let f = fixture();
+        let id = f.connect("alice@example.com", "token-a").await;
+        MarkForReconnect::new(f.deps.clone())
+            .execute(id, "gmail_invalid_grant")
+            .await
+            .unwrap();
+        removal_succeeds_despite(&f, id).await;
+        assert!(f.oauth.revoked().is_empty());
+    }
+
+    #[tokio::test]
+    async fn work_goes_on_with_undecryptable_credentials() {
+        let f = fixture();
+        let id = f.connect("alice@example.com", "token-a").await;
+        f.accounts.set_undecryptable(id);
+        removal_succeeds_despite(&f, id).await;
+        assert!(f.oauth.revoked().is_empty());
+    }
+
+    #[tokio::test]
+    async fn work_goes_on_with_provider_no_longer_configured() {
+        let f = fixture();
+        let id = f.connect("alice@example.com", "token-a").await;
+        f.accounts.set_mails(id, 3);
+        // The server restarted without Google's OAuth configuration.
+        let bare = deps(
+            MailConnectors::default(),
+            f.accounts.clone(),
+            f.bus.clone(),
+            SleepMode::Never,
+        );
+        let started = RemoveAccount::new(bare)
+            .execute(id, &actor())
+            .await
+            .unwrap();
+        assert_eq!(started.work.await, domain::JobStatus::Succeeded);
+        assert!(f.deleted(id).await);
+        assert!(f.oauth.revoked().is_empty());
+    }
+
+    #[tokio::test]
+    async fn work_deletes_in_batches() {
+        let f = fixture();
+        let id = f.connect("alice@example.com", "token-a").await;
+        f.accounts.set_mails(id, 2_500);
+        let before = changed(&f);
+        let started = f.remove(id).await;
+        assert_eq!(started.work.await, domain::JobStatus::Succeeded);
+        assert_eq!(
+            f.accounts.deletions(),
+            [(1_000, 1_000), (1_000, 1_000), (1_000, 500), (1_000, 0)]
+        );
+        let job = f.job(started.job_id).await;
+        assert_eq!(job.progress.total, Some(2_500));
+        assert_eq!(job.progress.done, 2_500);
+        assert_eq!(job.progress.failed, 0);
+        assert!(f.deleted(id).await);
+        // One at the start, one at the end.
+        assert_eq!(changed(&f) - before, 2);
+    }
+
+    #[tokio::test]
+    async fn storage_error_fails_the_job_and_keeps_the_account_hidden() {
+        let f = fixture();
+        let id = f.connect("alice@example.com", "token-a").await;
+        f.accounts.set_mails(id, 5);
+        let started = f.remove(id).await;
+        let before = changed(&f);
+        f.accounts.fail_next(RepositoryError("disk full".into()));
+        assert_eq!(started.work.await, domain::JobStatus::Failed);
+        let job = f.job(started.job_id).await;
+        assert_eq!(job.status, domain::JobStatus::Failed);
+        assert!(job.error.is_some());
+        assert!(f.accounts.get(id).await.unwrap().is_none());
+        assert_eq!(
+            f.accounts.removing().await.unwrap(),
+            [(id, ProviderKind::Gmail)]
+        );
+        assert_eq!(f.mails(id).await, 5);
+        assert_eq!(changed(&f), before);
+    }
+
+    #[tokio::test]
+    async fn resume_starts_one_job_per_removing_account_without_new_audit() {
+        let f = fixture();
+        let alice = f.connect("alice@example.com", "token-a").await;
+        let bob = f.connect("bob@example.com", "token-b").await;
+        let keep = f.connect("carol@example.com", "token-c").await;
+        f.accounts.set_mails(alice, 1_200);
+        f.accounts.set_mails(bob, 4);
+        // Alice's removal stopped during the revocation (the server
+        // stopped); Bob's job never ran.
+        f.oauth.revoke_hangs();
+        let mut first = f.remove(alice).await.work;
+        assert!(futures_util::poll!(&mut first).is_pending());
+        drop(first);
+        drop(f.remove(bob).await);
+        let audit = f.accounts.audit().len();
+
+        let works = ResumeRemovals::new(f.deps.clone()).execute().await.unwrap();
+        assert_eq!(works.len(), 2);
+        assert_eq!(f.accounts.audit().len(), audit);
+        for work in works {
+            assert_eq!(work.await, domain::JobStatus::Succeeded);
+        }
+        assert!(f.accounts.removing().await.unwrap().is_empty());
+        let left: Vec<_> = f
+            .accounts
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(left, [keep]);
+        // Alice's grant is revoked again: harmless.
+        let mut revoked = f.oauth.revoked();
+        revoked.sort();
+        assert_eq!(revoked, ["token-a", "token-a", "token-b"]);
+        assert_eq!(f.accounts.audit().len(), audit);
+    }
+
+    #[tokio::test]
+    async fn resume_without_removing_accounts_starts_nothing() {
+        let f = fixture();
+        f.connect("alice@example.com", "token-a").await;
+        let works = ResumeRemovals::new(f.deps.clone()).execute().await.unwrap();
+        assert!(works.is_empty());
+    }
+
+    #[tokio::test]
+    async fn resume_storage_error_is_err() {
+        let f = fixture();
+        f.accounts.fail_next(RepositoryError("disk full".into()));
+        assert!(ResumeRemovals::new(f.deps.clone()).execute().await.is_err());
+    }
+
+    // MarkForReconnect
+
+    #[tokio::test]
+    async fn mark_for_reconnect_once() {
+        let f = fixture();
+        let id = f.connect("alice@example.com", "token-a").await;
+        let audit = f.accounts.audit().len();
+        let before = changed(&f);
+        let mark = MarkForReconnect::new(f.deps.clone());
+
+        assert!(mark.execute(id, "gmail_invalid_grant").await.unwrap());
+        let entries = f.accounts.audit();
+        assert_eq!(entries.len(), audit + 1);
+        let entry = entries.last().unwrap();
+        assert_eq!(entry.action, AuditAction::Disconnected);
+        assert_eq!(entry.actor, Actor::system(domain::SystemTask::Sync));
+        assert_eq!(entry.account_id, Some(id));
+        assert_eq!(
+            entry.details,
+            Some(domain::Details::new().with("code", "gmail_invalid_grant"))
+        );
+        assert_eq!(changed(&f) - before, 1);
+        let account = f.accounts.get(id).await.unwrap().unwrap();
+        assert_eq!(account.status, domain::AccountStatus::NeedsReconnect);
+        assert_eq!(account.last_error.as_deref(), Some("gmail_invalid_grant"));
+
+        assert!(!mark.execute(id, "gmail_invalid_grant").await.unwrap());
+        assert_eq!(f.accounts.audit().len(), audit + 1);
+        assert_eq!(changed(&f) - before, 1);
+    }
+
+    #[tokio::test]
+    async fn mark_for_reconnect_of_unknown_or_removing_is_false() {
+        let f = fixture();
+        let mark = MarkForReconnect::new(f.deps.clone());
+        assert!(
+            !mark
+                .execute(AccountId::new(99), "secret_undecryptable")
+                .await
+                .unwrap()
+        );
+        let id = f.connect("alice@example.com", "token-a").await;
+        f.begin_removal(id).await;
+        let audit = f.accounts.audit().len();
+        let before = changed(&f);
+        assert!(!mark.execute(id, "secret_undecryptable").await.unwrap());
+        assert_eq!(f.accounts.audit().len(), audit);
+        assert_eq!(changed(&f), before);
+    }
+
+    #[tokio::test]
+    async fn mark_for_reconnect_storage_error_is_err() {
+        let f = fixture();
+        let id = f.connect("alice@example.com", "token-a").await;
+        f.accounts.fail_next(RepositoryError("disk full".into()));
+        assert!(
+            MarkForReconnect::new(f.deps.clone())
+                .execute(id, "gmail_invalid_grant")
+                .await
+                .is_err()
+        );
+    }
+
+    // SetHistory
+
+    #[tokio::test]
+    async fn set_history_twice_one_entry_one_event() {
+        let f = fixture();
+        let id = f.connect("alice@example.com", "token-a").await;
+        let audit = f.accounts.audit().len();
+        let before = changed(&f);
+        let set = SetHistory::new(f.deps.clone());
+
+        let account = set.execute(id, true, &actor()).await.unwrap();
+        assert!(account.history_enabled);
+        assert_eq!(account.id, id);
+        let account = set.execute(id, true, &actor()).await.unwrap();
+        assert!(account.history_enabled);
+
+        let entries = f.accounts.audit();
+        assert_eq!(entries.len(), audit + 1);
+        let entry = entries.last().unwrap();
+        assert_eq!(entry.action, AuditAction::Updated);
+        assert_eq!(entry.actor, actor());
+        assert_eq!(entry.account_id, Some(id));
+        assert_eq!(changed(&f) - before, 1);
+        assert!(f.accounts.get(id).await.unwrap().unwrap().history_enabled);
+
+        let account = set.execute(id, false, &actor()).await.unwrap();
+        assert!(!account.history_enabled);
+        assert_eq!(f.accounts.audit().len(), audit + 2);
+        assert_eq!(changed(&f) - before, 2);
+    }
+
+    #[tokio::test]
+    async fn set_history_of_unknown_or_removing_is_not_found() {
+        let f = fixture();
+        let set = SetHistory::new(f.deps.clone());
+        assert!(matches!(
+            set.execute(AccountId::new(99), true, &actor()).await,
+            Err(HistoryError::NotFound)
+        ));
+        let id = f.connect("alice@example.com", "token-a").await;
+        f.begin_removal(id).await;
+        let audit = f.accounts.audit().len();
+        assert!(matches!(
+            set.execute(id, true, &actor()).await,
+            Err(HistoryError::NotFound)
+        ));
+        assert_eq!(f.accounts.audit().len(), audit);
+    }
+
+    #[tokio::test]
+    async fn set_history_storage_error_is_err() {
+        let f = fixture();
+        let id = f.connect("alice@example.com", "token-a").await;
+        f.accounts.fail_next(RepositoryError("disk full".into()));
+        assert!(matches!(
+            SetHistory::new(f.deps.clone())
+                .execute(id, true, &actor())
+                .await,
+            Err(HistoryError::Repository(_))
+        ));
     }
 }
