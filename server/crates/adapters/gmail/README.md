@@ -115,27 +115,32 @@ its status alone.
 
 | Gmail answer | Error |
 | --- | --- |
-| 429; 403 `rateLimitExceeded`, `userRateLimitExceeded` | retried, then `Unavailable` (`gmail_rate_limited`) |
-| 403 `dailyLimitExceeded`, `quotaExceeded` | `Unavailable` (`gmail_quota_exceeded`), `retry_at` from `Retry-After` |
-| 500, 502, 503, 504 | retried, then `Unavailable` (`gmail_http_<status>`) |
+| 429; 403 `rateLimitExceeded`, `userRateLimitExceeded`, `RATE_LIMIT_EXCEEDED` | retried, then `Unavailable` (`gmail_rate_limited`) |
+| 403 `dailyLimitExceeded`, `quotaExceeded` | `Unavailable` (`gmail_quota_exceeded`), `retry_at` from `Retry-After`, not retried |
+| 500, 502, 503, 504 | retried (not on the code exchange), then `Unavailable` (`gmail_http_<status>`) |
 | other 5xx | `Unavailable` (`gmail_http_<status>`), not retried |
-| transport error, timeout | retried, then `Unavailable` (`gmail_unreachable`) |
-| 401 | one refresh and one retry, then `Reconnect` (`gmail_unauthorized`) |
-| 403 `insufficientPermissions` or a scope reason | `Reconnect` (`gmail_insufficient_scope`) |
-| 404 on a message | `NotFound` |
+| transport error, timeout | retried (not on the code exchange), then `Unavailable` (`gmail_unreachable`) |
+| 401 | one refresh and one retry, then `Reconnect` (`gmail_unauthorized`); right after the code exchange, `Reconnect` at once |
+| 403 `insufficientPermissions` or `ACCESS_TOKEN_SCOPE_INSUFFICIENT` | `Reconnect` (`gmail_insufficient_scope`) |
+| 404 | `NotFound` |
 | other 4xx | `Rejected` (`gmail_http_<status>` or `gmail_http_<status>_<reason>`) |
-| token endpoint 400 `invalid_grant` | `Reconnect` (`gmail_invalid_grant`) |
-| token endpoint 401 or `invalid_client` | `Failed` (`gmail_oauth_client_rejected`) |
+| any other status (1xx, 3xx) | `Failed` (`gmail_http_<status>`) |
+| token endpoint `invalid_grant` | `Reconnect` (`gmail_invalid_grant`) |
+| token endpoint 401, `invalid_client` or `unauthorized_client` | `Failed` (`gmail_oauth_client_rejected`) |
 | unreadable 2xx body | `Failed` (`gmail_response_unreadable`) |
+| exchange without the `gmail.modify` scope | `Rejected` (`gmail_scope_missing`) |
+| exchange without a refresh token | `Rejected` (`gmail_no_refresh_token`) |
 | profile without a valid address | `Failed` (`gmail_profile_unreadable`) |
-| stored credentials that cannot be read | `Failed` (`gmail_credentials_unreadable`) |
+| stored credentials that cannot be read, or of an unknown version | `Reconnect` (`gmail_credentials_unreadable`) |
 | `api_base` that cannot hold a path | `Failed` (`gmail_base_url_invalid`) |
+| mail id with characters other than letters, digits, `-` and `_` | `NotFound`, without a call |
 
 ## Testing
 
 `tests/` runs the connector against a local `wiremock` server on
 `127.0.0.1` for every Google URL, with invented response bodies in
 `tests/fixtures/` (`example.com` addresses, no real mail or token) and a
-fixed clock with a zero retry delay. No test reaches the network or a
-real Google account. A test mounts the delete routes with `expect(0)` to
+fixed clock with a retry delay of 1 ms, so retries barely sleep (the
+backoff test sets its own delay to measure it). No test reaches the
+network or a real Google account. A test mounts the delete routes with `expect(0)` to
 prove the adapter never calls them.
