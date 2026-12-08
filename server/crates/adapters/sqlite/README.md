@@ -4,7 +4,7 @@ The SQLite adapter of the server: it opens the database, runs the
 migrations and encrypts the account secrets. It implements the
 repositories of `ports`, added with the use cases that need them (so far
 devices, jobs, settings, tags, trusted senders, known senders, the
-audit log and accounts; mails follow). Only this crate and `app` know `sqlx`.
+audit log, accounts and processed mails). Only this crate and `app` know `sqlx`.
 
 ## Usage
 
@@ -59,6 +59,11 @@ environment variable.
   content) when a reference dangles, then turns foreign keys back on.
 - `accounts` ids are `AUTOINCREMENT` (0008): a removed account's id is
   never given to a new one.
+- 0009 adds the processing columns of `mails` (`ai_outcome`, `action`,
+  `action_status`) and rebuilds `audit` for the `mail` resource, its
+  `classified`, `moved` and `rescued` actions and the `actor_detail`
+  column. The rule that `action` and `action_status` are set together is
+  checked by `MailRepository::insert`, not by a `CHECK`.
 - `build.rs` makes cargo rebuild the crate when a migration file is
   added, since `sqlx::migrate!` does not watch the directory on stable.
 
@@ -153,6 +158,21 @@ environment variable.
   row at the cutoff is kept) and inserts the purge's own entry, with
   `deleted` added to its details, in one transaction. The entry is
   written even when nothing was deleted.
+
+## Processed mails
+
+- `impl MailRepository for Store`: `insert` stores a mail with the
+  classifier's answer and the planned action, and `record_action`
+  records how the move ended. Each writes its audit entry in the same
+  transaction; `insert` sets the entry's `resource_id` to the new id.
+- `insert` answers `AccountGone` when the account is unknown or being
+  removed, and `AlreadyKnown` (no audit entry) when the account already
+  stores the provider id. An action without a status, or the reverse, is
+  a `RepositoryError`.
+- `record_action` sets `review_at` only when it sets a review; an unknown
+  id is `RecordError::NotFound`.
+- The audit entry's `actor.detail` is stored in `actor_detail` as a JSON
+  object and read back (keys come back sorted).
 
 ## Search
 

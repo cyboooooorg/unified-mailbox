@@ -299,4 +299,32 @@ mod tests {
         f.classification.category = key("newsletter");
         assert_eq!(f.decide(), Some(Move::Archive));
     }
+
+    #[test]
+    fn phishing_boundary_is_the_threshold() {
+        let mut f = fixture();
+        f.classification.is_phishing = true;
+        f.classification.spam_confidence = SpamConfidence::clamped(89);
+        assert_eq!(f.decide(), None);
+        f.classification.spam_confidence = SpamConfidence::clamped(90);
+        assert_eq!(f.decide(), Some(Move::Junk));
+    }
+
+    #[test]
+    fn spam_wins_over_an_archived_category() {
+        let mut f = fixture().spam(95);
+        f.policy.archive.insert(key("spam"));
+        assert_eq!(f.decide(), Some(Move::Junk));
+    }
+
+    #[test]
+    fn known_sender_is_spared_from_junk_but_not_from_archive() {
+        let mut f = fixture().spam(95);
+        (f.known_sender, f.dmarc_passed) = (true, true);
+        assert_eq!(f.decide(), None);
+        f.classification.category = key("newsletter");
+        f.classification.spam_confidence = SpamConfidence::clamped(0);
+        f.policy.archive.insert(key("newsletter"));
+        assert_eq!(f.decide(), Some(Move::Archive));
+    }
 }

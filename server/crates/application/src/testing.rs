@@ -9,17 +9,18 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
     AccountId, AuditEntry, AuditValue, BudgetAlert, Changes, Cost, Details, Device, DeviceId,
-    EmailAddress, Event, Job, JobId, JobProgress, JobStatus, Language, Location, Month,
+    EmailAddress, Event, Job, JobId, JobProgress, JobStatus, Language, Location, MailId, Month,
     ProviderMailId, Tag, TagDescription, TagKey, TagName, TrustedPattern, default_tags,
 };
 use futures_core::stream::BoxStream;
 use futures_util::StreamExt;
 use ports::{
-    AuditLog, AuditPage, AuditQuery, BusMessage, Classifier, ClassifierError, ClassifierOutcome,
-    ClassifierSpendRepository, ClassifyRequest, Clock, DeviceRepository, EventBus, JobRepository,
-    KnownSenders, MonthSpend, NewDevice, NewJob, NewPairingCode, RepositoryError, SecretGenerator,
-    SettingsRepository, StoredPattern, TagDeleted, TagRepository, TagUpdate, TagWriteError,
-    TrustedSenderRepository, TrustedSenderWriteError,
+    ActionResult, AuditLog, AuditPage, AuditQuery, BusMessage, Classifier, ClassifierError,
+    ClassifierOutcome, ClassifierSpendRepository, ClassifyRequest, Clock, DeviceRepository,
+    EventBus, Inserted, JobRepository, KnownSenders, MailRepository, MonthSpend, NewDevice, NewJob,
+    NewMail, NewPairingCode, RecordError, RepositoryError, SecretGenerator, SettingsRepository,
+    StoredPattern, TagDeleted, TagRepository, TagUpdate, TagWriteError, TrustedSenderRepository,
+    TrustedSenderWriteError,
 };
 
 /// A clock that stays at the instant it is given until moved.
@@ -1011,6 +1012,7 @@ mod tests {
             message_key: None,
             body: "Invented body.".to_owned(),
             tag: None,
+            has_unsubscribe: false,
         }
     }
 
@@ -1270,11 +1272,22 @@ struct MailState {
     mails: Vec<ports::FetchedMail>,
     calls: Vec<String>,
     fail_next: Option<ports::MailProviderError>,
+    /// Fails the next call whose line starts with the prefix.
+    fail_on: Option<(String, ports::MailProviderError)>,
 }
 
 impl MailState {
-    /// Records the call, then fails it when `fail_next` is armed.
+    /// Records the call, then fails it when `fail_next` is armed, or when
+    /// `fail_on` names it.
     fn enter(&mut self, call: String) -> Result<(), ports::MailProviderError> {
+        if self
+            .fail_on
+            .as_ref()
+            .is_some_and(|(prefix, _)| call.starts_with(prefix.as_str()))
+        {
+            self.calls.push(call);
+            return Err(self.fail_on.take().map(|(_, error)| error).unwrap());
+        }
         self.calls.push(call);
         match self.fail_next.take() {
             Some(error) => Err(error),
@@ -1339,6 +1352,13 @@ impl FakeMailProvider {
 
     pub fn fail_next(&self, error: ports::MailProviderError) {
         self.0.lock().unwrap().fail_next = Some(error);
+    }
+
+    /// Fails the next call whose [`calls`](Self::calls) line starts with
+    /// `prefix` (`"move_to"`), once, and lets the others through: to fail a
+    /// write that follows a fetch inside one use case.
+    pub fn fail_on(&self, prefix: &str, error: ports::MailProviderError) {
+        self.0.lock().unwrap().fail_on = Some((prefix.to_owned(), error));
     }
 }
 
@@ -1521,6 +1541,153 @@ pub fn idle_gate() -> std::sync::Arc<crate::ClassifierGate> {
         Arc::new(RecordingBus::new()),
         domain::Budget::Unlimited,
     ))
+}
+
+#[derive(Debug, Default)]
+struct MailsState {
+    next_id: i64,
+    rows: Vec<(MailId, NewMail, Option<ActionResult>)>,
+    audit: Vec<AuditEntry>,
+    fail_next: Option<RepositoryError>,
+    gone: Vec<AccountId>,
+    vanish_on_record: bool,
+    already_known_on_insert: bool,
+}
+
+/// A [`MailRepository`] in memory: rows in insertion order, with the audit
+/// entries completed as the SQLite adapter does on `insert` (`resource_id`
+/// is the mail id); `record_action` keeps the entry as given.
+#[derive(Debug, Default)]
+pub struct InMemoryMails(Mutex<MailsState>);
+
+impl InMemoryMails {
+    pub fn new() -> std::sync::Arc<InMemoryMails> {
+        std::sync::Arc::new(InMemoryMails::default())
+    }
+
+    /// Fails the next call, whichever it is, once.
+    pub fn fail_next(&self, error: RepositoryError) {
+        self.0.lock().unwrap().fail_next = Some(error);
+    }
+
+    /// The account counts as deleted: every insert for it returns
+    /// `AccountGone`.
+    pub fn gone(&self, account: AccountId) {
+        self.0.lock().unwrap().gone.push(account);
+    }
+
+    /// The rows go missing between the insert and `record_action`, as when
+    /// the account is removed meanwhile: `record_action` returns `NotFound`.
+    pub fn vanish_on_record(&self) {
+        self.0.lock().unwrap().vanish_on_record = true;
+    }
+
+    /// `insert` reports `AlreadyKnown` while `exists` says no: a concurrent
+    /// run stored the mail between the two calls.
+    pub fn already_known_on_insert(&self) {
+        self.0.lock().unwrap().already_known_on_insert = true;
+    }
+
+    /// The stored mails with the result recorded for each, if any.
+    pub fn rows(&self) -> Vec<(MailId, NewMail, Option<ActionResult>)> {
+        self.0.lock().unwrap().rows.clone()
+    }
+
+    /// The audit entries written with the mails, oldest first.
+    pub fn audit(&self) -> Vec<AuditEntry> {
+        self.0.lock().unwrap().audit.clone()
+    }
+}
+
+#[async_trait]
+impl MailRepository for InMemoryMails {
+    async fn exists(
+        &self,
+        account: AccountId,
+        id: &ProviderMailId,
+    ) -> Result<bool, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        Ok(state
+            .rows
+            .iter()
+            .any(|(_, mail, _)| mail.meta.account == account && &mail.meta.provider_id == id))
+    }
+
+    async fn insert(
+        &self,
+        mail: NewMail,
+        audit: Option<AuditEntry>,
+    ) -> Result<Inserted, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        if state.gone.contains(&mail.meta.account) {
+            return Ok(Inserted::AccountGone);
+        }
+        if state.already_known_on_insert {
+            return Ok(Inserted::AlreadyKnown);
+        }
+        if state.rows.iter().any(|(_, m, _)| {
+            m.meta.account == mail.meta.account && m.meta.provider_id == mail.meta.provider_id
+        }) {
+            return Ok(Inserted::AlreadyKnown);
+        }
+        state.next_id += 1;
+        let id = MailId::new(state.next_id);
+        if let Some(entry) = audit {
+            state.audit.push(entry.resource_id(id.to_string()));
+        }
+        state.rows.push((id, mail, None));
+        Ok(Inserted::Stored(id))
+    }
+
+    async fn record_action(
+        &self,
+        id: MailId,
+        result: ActionResult,
+        audit: Option<AuditEntry>,
+    ) -> Result<(), RecordError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(RecordError::Repository(error));
+        }
+        if state.vanish_on_record {
+            return Err(RecordError::NotFound);
+        }
+        let row = state
+            .rows
+            .iter_mut()
+            .find(|(row_id, _, _)| *row_id == id)
+            .ok_or(RecordError::NotFound)?;
+        row.2 = Some(result);
+        if let Some(entry) = audit {
+            state.audit.push(entry);
+        }
+        Ok(())
+    }
+}
+
+/// The spam policy of the tests that build a `Deps` and never decide:
+/// threshold 90, nothing archived, known senders protected.
+pub fn spam_policy() -> domain::SpamPolicy {
+    domain::SpamPolicy {
+        threshold: domain::SpamConfidence::new(90).unwrap(),
+        archive: Default::default(),
+        protect_known_senders: true,
+    }
+}
+
+/// An invented classifier identity, for `Deps` literals.
+pub fn classifier_identity() -> domain::ClassifierIdentity {
+    domain::ClassifierIdentity {
+        engine: domain::ClassifierEngine::Api,
+        model: "invented-model".to_owned(),
+        effort: Some("low".to_owned()),
+    }
 }
 
 #[derive(Debug)]

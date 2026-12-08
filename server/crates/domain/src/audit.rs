@@ -6,7 +6,7 @@
 use chrono::{DateTime, Utc};
 use thiserror::Error;
 
-use crate::{AccountId, DeviceId, DeviceName};
+use crate::{AccountId, ClassifierIdentity, DeviceId, DeviceName};
 
 /// Default page size of the audit list.
 pub const AUDIT_PAGE_DEFAULT: u16 = 50;
@@ -43,6 +43,8 @@ macro_rules! coded_enum {
     };
 }
 
+pub(crate) use coded_enum;
+
 coded_enum! {
     /// Who made a change.
     ActorKind {
@@ -64,6 +66,7 @@ coded_enum! {
         Setting => "setting",
         Audit => "audit",
         Account => "account",
+        Mail => "mail",
     }
 }
 
@@ -80,6 +83,9 @@ coded_enum! {
         Purged => "purged",
         Reconnected => "reconnected",
         Disconnected => "disconnected",
+        Classified => "classified",
+        Moved => "moved",
+        Rescued => "rescued",
     }
 }
 
@@ -108,6 +114,9 @@ pub struct Actor {
     pub kind: ActorKind,
     pub id: Option<String>,
     pub label: Option<String>,
+    /// Structured facts about the actor, such as the model that
+    /// classified a mail. `None` for devices and system tasks.
+    pub detail: Option<Details>,
 }
 
 impl Actor {
@@ -117,6 +126,7 @@ impl Actor {
             kind: ActorKind::Device,
             id: Some(id.get().to_string()),
             label: Some(name.as_str().to_owned()),
+            detail: None,
         }
     }
 
@@ -126,6 +136,27 @@ impl Actor {
             kind: ActorKind::System,
             id: Some(task.code().to_owned()),
             label: None,
+            detail: None,
+        }
+    }
+
+    /// Claude, as the classifier of a mail. The detail records which
+    /// engine and model were configured and which model the provider
+    /// said it served, so an audit entry explains a classification long
+    /// after the configuration changed. `effort` and `served_model` are
+    /// `Null` when unknown.
+    pub fn claude(identity: &ClassifierIdentity, served_model: Option<&str>) -> Actor {
+        Actor {
+            kind: ActorKind::Claude,
+            id: None,
+            label: None,
+            detail: Some(
+                Details::new()
+                    .with("engine", identity.engine.code())
+                    .with("model", identity.model.as_str())
+                    .with("effort", identity.effort.as_deref())
+                    .with("served_model", served_model),
+            ),
         }
     }
 }
@@ -332,6 +363,7 @@ impl AuditRetention {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ClassifierEngine;
 
     fn name(raw: &str) -> DeviceName {
         DeviceName::new(raw).unwrap()
@@ -371,6 +403,7 @@ mod tests {
             assert_eq!(ActorKind::from_code(code).unwrap().code(), code);
         }
         let resources = [
+            "mail",
             "tag",
             "trusted_sender",
             "device",
@@ -383,6 +416,9 @@ mod tests {
             assert_eq!(Resource::from_code(code).unwrap().code(), code);
         }
         let actions = [
+            "classified",
+            "moved",
+            "rescued",
             "created",
             "updated",
             "deleted",
@@ -398,8 +434,8 @@ mod tests {
             assert_eq!(AuditAction::from_code(code).unwrap().code(), code);
         }
         assert_eq!(ActorKind::from_code("user"), None);
-        assert_eq!(Resource::from_code("mail"), None);
-        assert_eq!(AuditAction::from_code("moved"), None);
+        assert_eq!(Resource::from_code("message"), None);
+        assert_eq!(AuditAction::from_code("deleted_forever"), None);
     }
 
     #[test]
@@ -427,6 +463,40 @@ mod tests {
         assert_eq!(actor.kind, ActorKind::System);
         assert_eq!(actor.id.as_deref(), Some("audit_retention"));
         assert_eq!(actor.label, None);
+    }
+
+    fn identity(effort: Option<&str>) -> ClassifierIdentity {
+        ClassifierIdentity {
+            engine: ClassifierEngine::Api,
+            model: "claude-sonnet-x".into(),
+            effort: effort.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn claude_actor_carries_the_model_detail() {
+        let actor = Actor::claude(&identity(Some("low")), Some("claude-sonnet-x-served"));
+        assert_eq!(actor.kind, ActorKind::Claude);
+        assert_eq!(actor.id, None);
+        assert_eq!(actor.label, None);
+        let detail: Vec<_> = actor.detail.unwrap().iter().cloned().collect();
+        assert_eq!(
+            detail,
+            vec![
+                ("engine".to_owned(), text("api")),
+                ("model".to_owned(), text("claude-sonnet-x")),
+                ("effort".to_owned(), text("low")),
+                ("served_model".to_owned(), text("claude-sonnet-x-served")),
+            ]
+        );
+    }
+
+    #[test]
+    fn claude_actor_without_effort_or_served_model_has_nulls() {
+        let actor = Actor::claude(&identity(None), None);
+        let detail: Vec<_> = actor.detail.unwrap().iter().cloned().collect();
+        assert_eq!(detail[2], ("effort".to_owned(), AuditValue::Null));
+        assert_eq!(detail[3], ("served_model".to_owned(), AuditValue::Null));
     }
 
     #[test]

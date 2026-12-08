@@ -428,9 +428,16 @@ export interface components {
          * @description What was done.
          * @enum {string}
          */
-        AuditActionDto: "created" | "updated" | "deleted" | "added" | "removed" | "paired" | "revoked" | "purged" | "reconnected" | "disconnected";
+        AuditActionDto: "created" | "updated" | "deleted" | "added" | "removed" | "paired" | "revoked" | "purged" | "reconnected" | "disconnected" | "classified" | "moved" | "rescued";
         /** @description Who made a change, as it was when the change was made. */
         AuditActorDto: {
+            /**
+             * @description The classifier's engine, model, effort and served model for a
+             *     `claude` actor; null otherwise.
+             */
+            detail: {
+                [key: string]: unknown;
+            } | null;
             /** @description A device id, a task code…; null when the kind says it all. */
             id: string | null;
             kind: components["schemas"]["ActorKindDto"];
@@ -697,7 +704,7 @@ export interface components {
          * @description What a change touched.
          * @enum {string}
          */
-        ResourceDto: "tag" | "trusted_sender" | "device" | "pairing_code" | "setting" | "audit" | "account";
+        ResourceDto: "tag" | "trusted_sender" | "device" | "pairing_code" | "setting" | "audit" | "account" | "mail";
         /** @description A new tag. */
         TagCreateDto: {
             /** @description `#rrggbb`; a grey when absent. */

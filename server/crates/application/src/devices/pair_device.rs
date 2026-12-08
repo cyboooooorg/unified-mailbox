@@ -48,6 +48,7 @@ impl PairDevice {
             kind: ActorKind::Device,
             id: None,
             label: Some(name.as_str().to_owned()),
+            detail: None,
         };
         let entry = AuditEntry::new(now, &actor, Resource::Device, AuditAction::Paired)
             .resource_label(name.as_str());

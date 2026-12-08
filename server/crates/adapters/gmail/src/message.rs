@@ -82,6 +82,7 @@ pub(crate) fn parse(
         message_key: header(&headers, "message-id").and_then(|k| MessageKey::new(k.trim()).ok()),
         body,
         tag: tag_of(labels),
+        has_unsubscribe: header(&headers, "list-unsubscribe").is_some(),
     })
 }
 

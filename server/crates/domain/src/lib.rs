@@ -14,6 +14,7 @@
 //! - [`event`]: [`Event`], what the server pushes to the clients.
 //! - [`moves`]: the moves the code may apply. [`Move`] has no `Delete`
 //!   by design: nothing deletes a mail permanently.
+//! - [`processing`]: processing modes and the codes of a processed mail.
 //! - [`decision`]: [`decide`], the rule from a classification to a move.
 //! - [`sender`]: trusted-sender patterns, the public domains and the
 //!   known-sender threshold.
@@ -41,6 +42,7 @@ pub mod event;
 pub mod job;
 pub mod mail;
 pub mod moves;
+pub mod processing;
 pub mod sender;
 pub mod settings;
 pub mod tag;
@@ -56,6 +58,7 @@ pub use event::*;
 pub use job::*;
 pub use mail::*;
 pub use moves::*;
+pub use processing::*;
 pub use sender::*;
 pub use settings::*;
 pub use tag::*;

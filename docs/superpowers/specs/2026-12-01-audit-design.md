@@ -119,7 +119,9 @@ and `tests/test_audit*.py`:
   the tracked mail fields and their action codes, the per-mail
   history): #22, #18, #44. Each adds its codes to the `CHECK` lists
   with its own migration. Mailbot's tracked fields and action
-  priority (`app/db.py:630-667`) are the reference.
+  priority (`app/db.py:630-667`) are the reference. Mail entries and
+  the Claude actor's detail are specified in
+  `2026-12-08-process-mail-design.md`.
 - **The Claude actor's detail** (model requested and served, effort,
   engine): #19 or #22, with an `actor_detail` JSON column added by
   `ALTER TABLE`.

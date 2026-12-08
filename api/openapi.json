@@ -1663,7 +1663,10 @@
           "revoked",
           "purged",
           "reconnected",
-          "disconnected"
+          "disconnected",
+          "classified",
+          "moved",
+          "rescued"
         ]
       },
       "AuditActorDto": {
@@ -1672,9 +1675,21 @@
         "required": [
           "kind",
           "id",
-          "label"
+          "label",
+          "detail"
         ],
         "properties": {
+          "detail": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The classifier's engine, model, effort and served model for a\n`claude` actor; null otherwise.",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "id": {
             "type": [
               "string",
@@ -2359,7 +2374,8 @@
           "pairing_code",
           "setting",
           "audit",
-          "account"
+          "account",
+          "mail"
         ]
       },
       "TagCreateDto": {

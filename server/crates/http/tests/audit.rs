@@ -4,7 +4,7 @@ use chrono::{TimeZone, Utc};
 use common::{harness_with_audit, json, pair, send, send_auth};
 use domain::{
     AUDIT_QUERY_MAX_CHARS, Actor, ActorKind, AuditAction, AuditEntry, AuditRecord, Changes,
-    DeviceId, DeviceName, Resource,
+    ClassifierEngine, ClassifierIdentity, DeviceId, DeviceName, Resource,
 };
 use ports::AuditPage;
 
@@ -22,8 +22,8 @@ async fn invalid_parameters_answer_422() {
     let (_, token) = pair(&h, "Phone").await;
     for query in [
         "actor=user",
-        "resource=mail",
-        "action=moved",
+        "resource=message",
+        "action=obliterated",
         "since=yesterday",
         "until=2026-13-01",
         "limit=0",
@@ -140,6 +140,36 @@ async fn the_page_has_the_dto_shape() {
     assert_eq!(item["action"], "updated");
     assert_eq!(item["changes"]["name"], serde_json::json!(["A", "B"]));
     assert_eq!(item["details"], serde_json::Value::Null);
+    assert_eq!(item["actor"]["detail"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn a_claude_mail_entry_carries_the_actor_detail() {
+    let (h, audit) = harness_with_audit();
+    let (_, token) = pair(&h, "Phone").await;
+    let at = Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap();
+    let identity = ClassifierIdentity {
+        engine: ClassifierEngine::Api,
+        model: "model-a".to_owned(),
+        effort: None,
+    };
+    let actor = Actor::claude(&identity, Some("model-b"));
+    let entry = AuditEntry::new(at, &actor, Resource::Mail, AuditAction::Classified);
+    audit.set_page(AuditPage {
+        items: vec![AuditRecord { id: 3, entry }],
+        next_before: None,
+    });
+    let res = send_auth(&h.router, "GET", &format!("{URI}?resource=mail"), &token).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(audit.last_query().unwrap().resource, Some(Resource::Mail));
+    let item = &json(res).await["items"][0];
+    assert_eq!(item["resource"]["kind"], "mail");
+    assert_eq!(item["action"], "classified");
+    assert_eq!(item["actor"]["kind"], "claude");
+    assert_eq!(
+        item["actor"]["detail"],
+        serde_json::json!({"engine": "api", "model": "model-a", "effort": null, "served_model": "model-b"})
+    );
 }
 
 #[tokio::test]

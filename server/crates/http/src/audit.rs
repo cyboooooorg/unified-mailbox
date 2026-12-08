@@ -69,6 +69,7 @@ pub enum ResourceDto {
     Setting,
     Audit,
     Account,
+    Mail,
 }
 
 impl From<ResourceDto> for Resource {
@@ -81,6 +82,7 @@ impl From<ResourceDto> for Resource {
             ResourceDto::Setting => Resource::Setting,
             ResourceDto::Audit => Resource::Audit,
             ResourceDto::Account => Resource::Account,
+            ResourceDto::Mail => Resource::Mail,
         }
     }
 }
@@ -95,6 +97,7 @@ impl From<Resource> for ResourceDto {
             Resource::Setting => ResourceDto::Setting,
             Resource::Audit => ResourceDto::Audit,
             Resource::Account => ResourceDto::Account,
+            Resource::Mail => ResourceDto::Mail,
         }
     }
 }
@@ -113,6 +116,9 @@ pub enum AuditActionDto {
     Purged,
     Reconnected,
     Disconnected,
+    Classified,
+    Moved,
+    Rescued,
 }
 
 impl From<AuditActionDto> for AuditAction {
@@ -128,6 +134,9 @@ impl From<AuditActionDto> for AuditAction {
             AuditActionDto::Purged => AuditAction::Purged,
             AuditActionDto::Reconnected => AuditAction::Reconnected,
             AuditActionDto::Disconnected => AuditAction::Disconnected,
+            AuditActionDto::Classified => AuditAction::Classified,
+            AuditActionDto::Moved => AuditAction::Moved,
+            AuditActionDto::Rescued => AuditAction::Rescued,
         }
     }
 }
@@ -145,6 +154,9 @@ impl From<AuditAction> for AuditActionDto {
             AuditAction::Purged => AuditActionDto::Purged,
             AuditAction::Reconnected => AuditActionDto::Reconnected,
             AuditAction::Disconnected => AuditActionDto::Disconnected,
+            AuditAction::Classified => AuditActionDto::Classified,
+            AuditAction::Moved => AuditActionDto::Moved,
+            AuditAction::Rescued => AuditActionDto::Rescued,
         }
     }
 }
@@ -159,6 +171,10 @@ pub struct AuditActorDto {
     /// The actor's name at the time of the change.
     #[schema(required = true)]
     pub label: Option<String>,
+    /// The classifier's engine, model, effort and served model for a
+    /// `claude` actor; null otherwise.
+    #[schema(required = true, value_type = Option<BTreeMap<String, Value>>)]
+    pub detail: Option<serde_json::Map<String, Value>>,
 }
 
 /// What a change touched, as it was when the change was made.
@@ -211,6 +227,12 @@ impl From<AuditRecord> for AuditEntryDto {
                 kind: entry.actor.kind.into(),
                 id: entry.actor.id,
                 label: entry.actor.label,
+                detail: entry.actor.detail.map(|detail| {
+                    detail
+                        .iter()
+                        .map(|(field, value)| (field.clone(), json_value(value)))
+                        .collect()
+                }),
             },
             resource: AuditResourceDto {
                 kind: entry.resource.into(),

@@ -204,8 +204,8 @@ The month turns at 00:00 UTC.
 - At 80 % of the budget the server publishes one `classifier_budget`
   event with `level` `warning`, and at 100 % one with `reached`. Each goes
   out once per month, restarts included.
-- Over budget, the classifier is not called; once mail processing lands
-  (#22), such mails are indexed without AI. Raising `CLAUDE_BUDGET`
+- Over budget, the classifier is not called; such mails are
+  stored without AI (`over_budget`). Raising `CLAUDE_BUDGET`
   lifts the limit at the next start; the 80 % and 100 % events already
   sent this month are not sent again.
 - After a transient failure of the service, the classifier is paused:
@@ -216,6 +216,21 @@ The month turns at 00:00 UTC.
   (1 nanodollar is 1e-9 USD), `budget_nanodollars` (`null` when
   unlimited), `warned`, `reached` and `paused_until` (`null` unless
   paused). It needs the bearer token.
+
+### How a mail is sorted
+
+- A mail that already carries a live tag in the mailbox keeps it
+  (adopted, whatever its age): Claude is not asked.
+- Otherwise Claude classifies recent mails; older ones are stored
+  without a category.
+- The code decides the move from the classification, never the model:
+  junk at or above `SPAM_THRESHOLD`, archive for `ARCHIVE_CATEGORIES`,
+  and, while `PROTECT_KNOWN_SENDERS` is on, senders the mailbox already
+  knows (and whose mail passed DMARC) are spared junk.
+- The decision is stored first, then applied (tag, then move), and the
+  audit log records the classification and the move.
+- With `DRY_RUN=true` (the default) the decision is stored as
+  `simulated` and the mailbox is not touched.
 
 ### Classify on a Claude subscription
 

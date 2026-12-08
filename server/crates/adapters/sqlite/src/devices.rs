@@ -216,6 +216,7 @@ mod tests {
             kind: domain::ActorKind::Device,
             id: None,
             label: Some(new.name.as_str().to_owned()),
+            detail: None,
         };
         AuditEntry::new(
             new.created_at,
