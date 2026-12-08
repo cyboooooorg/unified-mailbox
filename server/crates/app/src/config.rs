@@ -593,6 +593,13 @@ mod tests {
     use claude_api::{ClaudeModel, Effort};
     use domain::Cost;
 
+    /// The redirect URI given to Google and the route the http crate
+    /// mounts name the same path.
+    #[test]
+    fn google_redirect_path_is_the_mounted_callback() {
+        assert_eq!(REDIRECT_PATH, http_api::GOOGLE_CALLBACK_PATH);
+    }
+
     // The check is a `debug_assert!`: a release build has none.
     #[cfg(debug_assertions)]
     #[test]

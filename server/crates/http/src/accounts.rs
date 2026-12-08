@@ -1,0 +1,288 @@
+//! Account routes: list the mailboxes, connect or reconnect one through
+//! the provider's OAuth consent, remove one, turn its history import on or
+//! off. The provider's callback is in [`crate::oauth`].
+
+use application::AuthorizeUrl;
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use chrono::{DateTime, Utc};
+use domain::{Account, AccountId, AccountStatus, ProviderKind};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
+
+use crate::auth::CurrentDevice;
+use crate::error::{ApiError, ErrorBody};
+use crate::extract::{ApiJson, ApiPath};
+use crate::state::AppState;
+
+/// A mail provider. The client holds the display names.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderDto {
+    Gmail,
+    Outlook,
+    /// Any IMAP mailbox, Proton Mail through Proton Mail Bridge included.
+    Imap,
+}
+
+impl From<ProviderKind> for ProviderDto {
+    fn from(kind: ProviderKind) -> ProviderDto {
+        match kind {
+            ProviderKind::Gmail => ProviderDto::Gmail,
+            ProviderKind::Outlook => ProviderDto::Outlook,
+            ProviderKind::Imap => ProviderDto::Imap,
+        }
+    }
+}
+
+impl From<ProviderDto> for ProviderKind {
+    fn from(dto: ProviderDto) -> ProviderKind {
+        match dto {
+            ProviderDto::Gmail => ProviderKind::Gmail,
+            ProviderDto::Outlook => ProviderKind::Outlook,
+            ProviderDto::Imap => ProviderKind::Imap,
+        }
+    }
+}
+
+/// Whether the server can use an account's credentials.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountStatusDto {
+    Connected,
+    /// The provider refused the stored credentials: offer a reconnect.
+    NeedsReconnect,
+}
+
+impl From<AccountStatus> for AccountStatusDto {
+    fn from(status: AccountStatus) -> AccountStatusDto {
+        match status {
+            AccountStatus::Connected => AccountStatusDto::Connected,
+            AccountStatus::NeedsReconnect => AccountStatusDto::NeedsReconnect,
+        }
+    }
+}
+
+/// A connected mailbox. An account being removed is not listed.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AccountDto {
+    pub id: i64,
+    pub provider: ProviderDto,
+    /// The address the provider granted, lowercased.
+    pub email: String,
+    pub status: AccountStatusDto,
+    /// Always present: `null`, or the snake_case code of the last failure,
+    /// never a provider message. An open set that grows with the
+    /// providers: `gmail_invalid_grant` (the grant was revoked or
+    /// expired), `secret_undecryptable` (the server's encryption key
+    /// changed); show a generic message for an unknown code. Cleared by
+    /// a successful connect.
+    #[schema(required = true, nullable)]
+    pub last_error: Option<String>,
+    /// Whether the mail received before the connection is imported too.
+    pub history_enabled: bool,
+    pub created_at: DateTime<Utc>,
+    /// Always present, `null` until the first sync.
+    #[schema(required = true, nullable)]
+    pub last_sync_at: Option<DateTime<Utc>>,
+}
+
+impl From<Account> for AccountDto {
+    fn from(account: Account) -> AccountDto {
+        AccountDto {
+            id: account.id.get(),
+            provider: account.provider.into(),
+            email: account.email.as_str().to_owned(),
+            status: account.status.into(),
+            last_error: account.last_error,
+            history_enabled: account.history_enabled,
+            created_at: account.created_at,
+            last_sync_at: account.last_sync_at,
+        }
+    }
+}
+
+/// The accounts, and the providers a new account may use.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AccountsDto {
+    /// Oldest first.
+    pub accounts: Vec<AccountDto>,
+    /// The providers configured with OAuth on the server, by code; empty
+    /// when none is: then no account can be connected.
+    pub connectable: Vec<ProviderDto>,
+}
+
+/// The provider to connect a new account of.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ConnectRequest {
+    pub provider: ProviderDto,
+}
+
+// Not `Debug`: the URL carries the `state`, which is never logged.
+/// Where to send the user to grant access.
+#[derive(Serialize, ToSchema)]
+pub struct AuthorizeDto {
+    /// The provider's consent page. Open it in the browser (the in-app
+    /// browser on mobile) within ten minutes; it is single use. The
+    /// provider then sends the browser back to the server, which
+    /// redirects it to the client's `/accounts/oauth?result=<outcome>`
+    /// and publishes `accounts_changed` on success. Never log it.
+    pub authorize_url: String,
+}
+
+impl From<AuthorizeUrl> for AuthorizeDto {
+    fn from(url: AuthorizeUrl) -> AuthorizeDto {
+        AuthorizeDto {
+            authorize_url: url.0,
+        }
+    }
+}
+
+/// Turns the import of an account's history on or off.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct HistoryRequest {
+    pub enabled: bool,
+}
+
+/// The first answer of a route that starts a job: follow it with the
+/// `job` events on SSE and with `GET /api/v1/jobs/{id}`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct JobStartedDto {
+    pub job_id: i64,
+}
+
+/// Lists the accounts and the providers a new account may use.
+#[utoipa::path(get, path = "/accounts", operation_id = "list_accounts",
+    responses(
+        (status = 200, description = "The accounts", body = AccountsDto),
+        (status = 401, description = "Missing or invalid token", body = ErrorBody),
+        (status = 500, description = "Internal error", body = ErrorBody),
+    ))]
+async fn list_accounts(
+    _: CurrentDevice,
+    State(state): State<AppState>,
+) -> Result<Json<AccountsDto>, ApiError> {
+    let list = state.list_accounts.execute().await?;
+    Ok(Json(AccountsDto {
+        accounts: list.accounts.into_iter().map(AccountDto::from).collect(),
+        connectable: list
+            .connectable
+            .into_iter()
+            .map(ProviderDto::from)
+            .collect(),
+    }))
+}
+
+/// Starts the connection of a new account: returns the provider's consent
+/// page. The account is created when the provider sends the browser back.
+#[utoipa::path(post, path = "/accounts/connect", operation_id = "connect_account",
+    request_body = ConnectRequest,
+    responses(
+        (status = 200, description = "The consent page to open", body = AuthorizeDto),
+        (status = 401, description = "Missing or invalid token", body = ErrorBody),
+        (status = 413, description = "Body too large", body = ErrorBody),
+        (status = 415, description = "Body is not JSON", body = ErrorBody),
+        (status = 422, description = "Unknown provider (`invalid_request`), or no OAuth client configured for it (`provider_not_configured`)", body = ErrorBody),
+        (status = 500, description = "Internal error", body = ErrorBody),
+    ))]
+async fn connect_account(
+    device: CurrentDevice,
+    State(state): State<AppState>,
+    ApiJson(body): ApiJson<ConnectRequest>,
+) -> Result<Json<AuthorizeDto>, ApiError> {
+    let url = state
+        .start_connect
+        .execute(body.provider.into(), &device.actor())
+        .await?;
+    Ok(Json(url.into()))
+}
+
+/// Starts a new authorization for an existing account, whatever its
+/// status; the provider must grant the same address.
+#[utoipa::path(post, path = "/accounts/{id}/reconnect", operation_id = "reconnect_account",
+    params(("id" = i64, Path, description = "Account id")),
+    responses(
+        (status = 200, description = "The consent page to open", body = AuthorizeDto),
+        (status = 401, description = "Missing or invalid token", body = ErrorBody),
+        (status = 404, description = "Unknown account, or one being removed", body = ErrorBody),
+        (status = 422, description = "No OAuth client configured for its provider (`provider_not_configured`)", body = ErrorBody),
+        (status = 500, description = "Internal error", body = ErrorBody),
+    ))]
+async fn reconnect_account(
+    device: CurrentDevice,
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<AuthorizeDto>, ApiError> {
+    let url = state
+        .start_reconnect
+        .execute(AccountId::new(id), &device.actor())
+        .await?;
+    Ok(Json(url.into()))
+}
+
+/// Removes an account: it disappears from the list at once; its mails are
+/// deleted from the server (never from the mailbox) and its grant revoked
+/// in an `account_removal` job.
+#[utoipa::path(delete, path = "/accounts/{id}", operation_id = "remove_account",
+    params(("id" = i64, Path, description = "Account id")),
+    responses(
+        (status = 202, description = "Removal started", body = JobStartedDto),
+        (status = 401, description = "Missing or invalid token", body = ErrorBody),
+        (status = 404, description = "Unknown account, or its removal already started", body = ErrorBody),
+        (status = 500, description = "Internal error", body = ErrorBody),
+    ))]
+async fn remove_account(
+    device: CurrentDevice,
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<(StatusCode, Json<JobStartedDto>), ApiError> {
+    let started = state
+        .remove_account
+        .execute(AccountId::new(id), &device.actor())
+        .await?;
+    tokio::spawn(started.work);
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(JobStartedDto {
+            job_id: started.job_id.get(),
+        }),
+    ))
+}
+
+/// Turns the import of an account's history on or off.
+#[utoipa::path(put, path = "/accounts/{id}/history", operation_id = "set_account_history",
+    params(("id" = i64, Path, description = "Account id")),
+    request_body = HistoryRequest,
+    responses(
+        (status = 200, description = "The account with the new value", body = AccountDto),
+        (status = 401, description = "Missing or invalid token", body = ErrorBody),
+        (status = 404, description = "Unknown account, or one being removed", body = ErrorBody),
+        (status = 413, description = "Body too large", body = ErrorBody),
+        (status = 415, description = "Body is not JSON", body = ErrorBody),
+        (status = 422, description = "Malformed body", body = ErrorBody),
+        (status = 500, description = "Internal error", body = ErrorBody),
+    ))]
+async fn set_account_history(
+    device: CurrentDevice,
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<HistoryRequest>,
+) -> Result<Json<AccountDto>, ApiError> {
+    let account = state
+        .set_history
+        .execute(AccountId::new(id), body.enabled, &device.actor())
+        .await?;
+    Ok(Json(account.into()))
+}
+
+pub fn routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(list_accounts))
+        .routes(routes!(connect_account))
+        .routes(routes!(reconnect_account))
+        .routes(routes!(remove_account))
+        .routes(routes!(set_account_history))
+}

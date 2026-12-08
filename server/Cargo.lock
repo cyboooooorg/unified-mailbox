@@ -1006,6 +1006,7 @@ dependencies = [
  "events-memory",
  "futures-util",
  "http-body-util",
+ "percent-encoding",
  "ports",
  "serde",
  "serde_json",

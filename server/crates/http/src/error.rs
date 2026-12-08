@@ -23,6 +23,8 @@ pub enum ErrorCode {
     TagInUse,
     TrustedSenderExists,
     TrustedSenderFromConfig,
+    /// The provider has no OAuth client configured on the server.
+    ProviderNotConfigured,
     Internal,
 }
 
@@ -35,7 +37,9 @@ impl ErrorCode {
             ErrorCode::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             ErrorCode::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ErrorCode::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            ErrorCode::InvalidRequest => StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::InvalidRequest | ErrorCode::ProviderNotConfigured => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             ErrorCode::TagNameTaken
             | ErrorCode::TagProtected
             | ErrorCode::TagInUse
@@ -127,6 +131,40 @@ impl From<application::SenderUseCaseError> for ApiError {
                 "trusted sender is set in the configuration",
             ),
             E::NotFound => ApiError::new(ErrorCode::NotFound, "trusted sender not found"),
+            E::Repository(e) => e.into(),
+        }
+    }
+}
+
+impl From<application::ConnectError> for ApiError {
+    fn from(err: application::ConnectError) -> ApiError {
+        use application::ConnectError as E;
+        match err {
+            E::ProviderNotConfigured => ApiError::new(
+                ErrorCode::ProviderNotConfigured,
+                "provider not configured on the server",
+            ),
+            E::NotFound => ApiError::new(ErrorCode::NotFound, "account not found"),
+            E::Repository(e) => e.into(),
+        }
+    }
+}
+
+impl From<application::RemoveError> for ApiError {
+    fn from(err: application::RemoveError) -> ApiError {
+        use application::RemoveError as E;
+        match err {
+            E::NotFound => ApiError::new(ErrorCode::NotFound, "account not found"),
+            E::Repository(e) => e.into(),
+        }
+    }
+}
+
+impl From<application::HistoryError> for ApiError {
+    fn from(err: application::HistoryError) -> ApiError {
+        use application::HistoryError as E;
+        match err {
+            E::NotFound => ApiError::new(ErrorCode::NotFound, "account not found"),
             E::Repository(e) => e.into(),
         }
     }
