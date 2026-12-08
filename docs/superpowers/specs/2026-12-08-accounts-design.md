@@ -226,20 +226,18 @@ For the browser's return after the callback:
   `UNIQUE (provider, email)`.
 - Trap: `mails`, `muted_threads` and `sync_state` reference `accounts`
   with `ON DELETE CASCADE`. Dropping the old table with foreign keys on
-  would empty them. Follow SQLite's documented rebuild procedure
-  (foreign keys off for the migration, which needs sqlx's
-  `-- no-transaction` since the pragma is ignored inside a
-  transaction; the file opens its own `BEGIN` … `COMMIT` around both
-  rebuilds so a failure leaves the database at 0007;
-  `PRAGMA foreign_key_check` before committing). Migrations run on the
-  single write connection (`store.rs:63-67`) before the read pool
-  opens, and that connection is kept: the file must end with
-  `PRAGMA foreign_keys = ON`, or every later write runs without
-  cascades. A test checks the pragma after `Store::open`. A
-  schema test inserts an account with a mail, a muted thread and a
-  sync state, runs the migration on a database built up to 0007, and
-  checks that all four rows survive and that ids are not reused after
-  a delete.
+  would empty them, and the pragma is ignored inside a transaction.
+  sqlx 0.8's SQLite driver runs every migration in a transaction and
+  ignores `-- no-transaction`, so the migration cannot turn foreign
+  keys off itself. `Store::open` therefore runs `PRAGMA foreign_keys =
+  OFF` on the write connection before the migrator, then `PRAGMA
+  foreign_key_check` (any row fails the start with an error), then
+  `PRAGMA foreign_keys = ON`, for every migration run. 0008 is a plain
+  rebuild following SQLite's documented procedure. A schema test
+  inserts an account with a mail, a muted thread and a sync state,
+  runs the migration on a database built up to 0007, and checks that
+  all four rows survive and that ids are not reused after a delete; a
+  test checks that foreign keys are on after `Store::open`.
 - Rebuild `audit` as 0006 did, adding `account` to the resource list
   and `reconnected`, `disconnected` to the action list.
 
