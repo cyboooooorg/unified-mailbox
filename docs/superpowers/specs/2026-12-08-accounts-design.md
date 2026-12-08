@@ -185,17 +185,20 @@ For the browser's return after the callback:
 - `removing() -> Vec<(AccountId, ProviderKind)>`: the accounts whose
   removal must be (re)started, with their provider: `get` hides them,
   and the resumed job needs the provider to revoke the grant.
-- `upsert_connected(provider, email, &ProviderCredentials, audit_for:
-  impl Fn(Upserted, AccountId) -> AuditEntry) -> (AccountId,
-  Upserted)` where `Upserted { Added, Reconnected, Removing }`. One transaction:
+- `find_by_email(provider, email) -> Option<AccountId>`, an account
+  being removed included: `FinishConnect` uses it to decide whether a
+  refused grant may be revoked.
+- `upsert_connected(provider, email, &ProviderCredentials, at, audit)
+  -> Upserted` where `Upserted { Added(id), Reconnected(id), Removing }`.
+  The caller passes the entry as for an addition; the repository sets
+  its `resource_id` and `account_id` and turns its action into
+  `Reconnected` when the row existed. One transaction:
   `INSERT … ON CONFLICT (provider, email) DO UPDATE SET last_error =
   NULL RETURNING id` (and whether the row existed, read before the
   insert in the same transaction; a row being removed is never
   revived: the call returns `Removing` and writes nothing), then `credentials =
   encrypt_secret(id, …)`, then the audit entry. Never `INSERT OR
-  REPLACE`. The exact shape of the audit argument is the builder's;
-  the entry must be written in the transaction and know whether the
-  account was added or reconnected.
+  REPLACE`.
 - `credentials(id) -> Result<Option<ProviderCredentials>,
   CredentialsError>`: `None` when the column is NULL,
   `Undecryptable` when decryption fails.
@@ -210,13 +213,19 @@ For the browser's return after the callback:
   the account in one transaction (FTS rows go through the trigger) and
   returns how many; `count_mails(id)` gives the job's total.
 - `delete(id)`: deletes the row (cascades: remaining mails,
-  `muted_threads`, `sync_state`). Only for an account being removed.
+  `muted_threads`, `sync_state`). Only for an account being removed; a
+  no-op for any other id.
 - `set_history(id, enabled, audit) -> Option<bool>` (previous value,
   `None` for an unknown id); writes the audit entry only when the value
   changes.
 
 `CredentialsError` is `Undecryptable` plus the shared
 `RepositoryError`.
+
+`Sleeper` (`sleep(Duration)`), a port too: `application` has no
+`tokio`, so a use case that bounds a call in time (the revocation)
+races it with `Deps.sleeper.sleep(..)`. `app` supplies the real timer
+(`TokioSleeper`); `application::testing` a `FakeSleeper`.
 
 ### `sqlite`: migration `0008_accounts`
 
@@ -262,16 +271,17 @@ Use cases (one per action, `Deps` in, own error enum):
 
 - `ListAccounts` → `Vec<Account>` and the connectable providers (the
   kinds whose `MailConnectorEntry.oauth` is `Some`).
-- `StartConnect { provider, device }` → `authorize_url`. Error
+- `StartConnect { provider, actor }` → `authorize_url`. Error
   `ProviderNotConfigured`.
-- `StartReconnect { account, device }` → `authorize_url`; the entry
+- `StartReconnect { account, actor }` → `authorize_url`; the entry
   remembers the account (an account being removed is `NotFound`, like
   in `SetHistory`). Allowed whatever the account's status (a
   user may refresh a grant before it breaks). Errors `NotFound`,
   `ProviderNotConfigured`.
-- `FinishConnect { provider, state, code: Option, error: Option }` →
-  `(ConnectOutcome, Option<AccountId>)`, never an `Err` the route
-  would turn into a 500, except a storage error:
+- `FinishConnect { provider, CallbackParams { state, code, error: all
+  Option } }` → `ConnectOutcome` only (the redirect carries no account
+  id; the client refetches the list), never an `Err` the route would
+  turn into a 500, except a storage error:
   1. `take(state)`; missing, expired or for another provider:
      `expired`.
   2. `error` present: `denied` for `access_denied`, `failed` for any
@@ -296,16 +306,18 @@ Use cases (one per action, `Deps` in, own error enum):
      (a device revoked since is still the actor; the entry records its
      id and label as known then); publish `AccountsChanged`;
      `connected` or `reconnected`.
-- `RemoveAccount { account, actor }` → the job id, or `NotFound`
-  (unknown id, or a removal already started):
+- `RemoveAccount { account, actor }` → `RemovalStarted { job_id, work }`,
+  or `NotFound` (unknown id, or a removal already started); `work` is
+  the job's future, which the route spawns (`application` spawns
+  nothing):
   1. `begin_removal(id, now, audit removed)`: from here the account is
      gone for the client, the sync (#18) and the other use cases;
      publish `AccountsChanged`.
-  2. Start a job of kind `account_removal` running
-     `run_removal(id)`, and return its id.
+  2. Create a job of kind `account_removal` running `run_removal(id)`,
+     and return its id with the future.
 - `run_removal(id)`, the job's work, safe to run again from the start:
-  1. `credentials(id)`: when present, `oauth.revoke` with a 10 s
-     timeout, best effort: an error or a timeout is logged as a code
+  1. `credentials(id)`: when present, `oauth.revoke` raced against
+     `Deps.sleeper.sleep(10 s)`, best effort: an error or a timeout is logged as a code
      and the removal goes on. NULL or `Undecryptable`: no revocation.
      A provider with no OAuth entry (not configured any more): no
      revocation, logged. Revoking an already revoked grant is `Ok`
@@ -316,9 +328,11 @@ Use cases (one per action, `Deps` in, own error enum):
   3. `delete(id)`; publish `AccountsChanged`.
   A storage error fails the job; the account stays hidden with
   `removing_at` set and the next start resumes it.
-- `ResumeRemovals`, run by `app` at start after `RecoverJobs`: starts
-  one `account_removal` job per account of `removing()`. No new audit
-  entry: the first one recorded the decision.
+- `ResumeRemovals`, run by `app` at start after `RecoverJobs`: creates
+  one `account_removal` job per account of `removing()` and returns
+  their futures, which `app` spawns. No new audit entry: the first one
+  recorded the decision. A job that cannot be stored is logged and
+  skipped.
 - `MarkForReconnect { account, code }`, called by #18 on
   `MailProviderError::Reconnect` (code: the error's `detail`, already a
   code such as `gmail_invalid_grant`) and on `Undecryptable` (code
@@ -329,7 +343,7 @@ Use cases (one per action, `Deps` in, own error enum):
   `NotFound`; audit `updated` with `changes {history_enabled: [old,
   new]}` only on change; publish `AccountsChanged` only on change.
 
-`application::testing` gains `FakeOAuthConnector` (scripted
+`application::testing` gains `FakeSleeper`, `FakeOAuthConnector` (scripted
 `exchange` and `revoke` results, recorded calls, an `authorize_url`
 that echoes `state` and `code_challenge`) and `InMemoryAccounts`.
 
@@ -372,8 +386,8 @@ client never calls it):
   server, which is `BASE_URL`), with `Referrer-Policy: no-referrer`
   and the usual `Cache-Control: no-store`. The account id is not in
   the URL; the client refetches the list.
-- Mounted before the client fallback; documented in the http crate
-  README and the root README.
+- Mounted before the client fallback; documented in the root README
+  (the `http` crate has no README).
 
 The browser's way back:
 
@@ -414,7 +428,9 @@ a removal of an unknown id.
   need it.
 - Build `PendingAuthorizations` and the accounts repository
   (`store.clone()`) into `Deps`.
-- Run `ResumeRemovals` at start, after `RecoverJobs`, before serving.
+- Supply the real `Sleeper` (`TokioSleeper`) in `Deps`.
+- Run `ResumeRemovals` at start, after `RecoverJobs`, before serving, and
+  spawn the futures it returns (`resume_removals` in `main.rs`).
 
 ## Tests
 

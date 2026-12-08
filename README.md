@@ -255,7 +255,8 @@ third party holds your mail or your tokens.
 3. Add the scope `https://www.googleapis.com/auth/gmail.modify` and no
    other: it reads, labels and moves mail, and cannot delete it for good.
 4. Create an OAuth client of type "Web application" and register the
-   redirect URI `$BASE_URL/oauth/google/callback`.
+   redirect URI `$BASE_URL/oauth/google/callback` (the exact URL to
+   register in Google Cloud).
 5. Expose the server over HTTPS on your tailnet with `tailscale serve`;
    `BASE_URL` is then `https://<machine>.<tailnet>.ts.net`. Google
    refuses plain-HTTP redirect URIs other than `localhost`.
@@ -291,7 +292,9 @@ the bearer token.
   Google must grant the same address.
 - `DELETE /accounts/{id}` answers `202 {"job_id": …}`: the account
   disappears at once, then an `account_removal` job revokes its grant
-  and deletes its mails from the server (never from the mailbox).
+  and deletes its mails from the server (never from the mailbox). The
+  job follows the usual `/jobs/{id}` and event stream; if the server
+  stops before it ends, the next start resumes the removal as a new job.
 - `PUT /accounts/{id}/history` with `{"enabled": true}` turns the
   import of the account's older mail on or off.
 
