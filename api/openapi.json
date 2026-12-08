@@ -1663,7 +1663,10 @@
           "revoked",
           "purged",
           "reconnected",
-          "disconnected"
+          "disconnected",
+          "classified",
+          "moved",
+          "rescued"
         ]
       },
       "AuditActorDto": {
@@ -2359,7 +2362,8 @@
           "pairing_code",
           "setting",
           "audit",
-          "account"
+          "account",
+          "mail"
         ]
       },
       "TagCreateDto": {

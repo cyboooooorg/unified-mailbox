@@ -163,6 +163,7 @@ fn record(row: Row) -> Result<AuditRecord, RepositoryError> {
                 kind: ActorKind::from_code(&actor).ok_or_else(|| corrupt("actor"))?,
                 id: actor_id,
                 label: actor_label,
+                detail: None,
             },
             resource: Resource::from_code(&resource).ok_or_else(|| corrupt("resource"))?,
             resource_id,

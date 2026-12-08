@@ -392,6 +392,7 @@ mod tests {
                 kind: ActorKind::Device,
                 id: Some(id.clone()),
                 label: Some("Phone".into()),
+                detail: None,
             },
             Resource::Device,
             AuditAction::Paired,

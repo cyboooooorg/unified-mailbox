@@ -5,6 +5,27 @@ use thiserror::Error;
 
 use crate::account::{AccountId, EmailAddress};
 
+/// The identifier Unified Mailbox gives a stored mail. Unlike
+/// [`ProviderMailId`] it never changes when the provider moves the mail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MailId(i64);
+
+impl MailId {
+    pub fn new(id: i64) -> Self {
+        Self(id)
+    }
+
+    pub fn get(&self) -> i64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for MailId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// The provider's own identifier of a mail. Outlook changes it on every
 /// move; Gmail and IMAP keep it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -101,6 +122,45 @@ pub enum Location {
     Folder(FolderPath),
 }
 
+impl Location {
+    /// The stable code stored and exposed; a folder's path is stored
+    /// apart (see [`Location::folder_path`]).
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Inbox => "inbox",
+            Self::Archive => "archive",
+            Self::Junk => "junk",
+            Self::Trash => "trash",
+            Self::Sent => "sent",
+            Self::Folder(_) => "folder",
+        }
+    }
+
+    /// The path of a user folder, `None` for the other locations.
+    pub fn folder_path(&self) -> Option<&FolderPath> {
+        match self {
+            Self::Folder(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Rebuilds a location from its stored code and folder path. A
+    /// `folder` without a path, or an unknown code, is an error: a
+    /// corrupt row must not silently become the inbox.
+    pub fn from_stored(code: &str, folder_path: Option<&str>) -> Result<Location, MailError> {
+        match (code, folder_path) {
+            ("inbox", _) => Ok(Self::Inbox),
+            ("archive", _) => Ok(Self::Archive),
+            ("junk", _) => Ok(Self::Junk),
+            ("trash", _) => Ok(Self::Trash),
+            ("sent", _) => Ok(Self::Sent),
+            ("folder", Some(path)) => FolderPath::parse(path).map(Self::Folder),
+            ("folder", None) => Err(MailError::EmptyFolderPath),
+            _ => Err(MailError::UnknownLocation),
+        }
+    }
+}
+
 /// What Unified Mailbox knows about a mail, without its body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MailMeta {
@@ -139,6 +199,8 @@ pub enum MailError {
     EmptyFolderPath,
     #[error("empty_folder_level")]
     EmptyFolderLevel,
+    #[error("unknown_location")]
+    UnknownLocation,
 }
 
 #[cfg(test)]
@@ -150,6 +212,41 @@ mod tests {
         let p = FolderPath::parse(" Clients / Acme ").unwrap();
         assert_eq!(p.levels(), ["Clients", "Acme"]);
         assert_eq!(p.to_path_string(), "Clients/Acme");
+    }
+
+    #[test]
+    fn location_codes() {
+        let folder = Location::Folder(FolderPath::parse("A/B").unwrap());
+        let all = [
+            (Location::Inbox, "inbox"),
+            (Location::Archive, "archive"),
+            (Location::Junk, "junk"),
+            (Location::Trash, "trash"),
+            (Location::Sent, "sent"),
+            (folder, "folder"),
+        ];
+        for (location, code) in all {
+            assert_eq!(location.code(), code);
+        }
+    }
+
+    #[test]
+    fn location_from_stored() {
+        let got = Location::from_stored("folder", Some("A/B")).unwrap();
+        assert_eq!(got.folder_path().unwrap().levels(), ["A", "B"]);
+        assert_eq!(Location::from_stored("junk", None), Ok(Location::Junk));
+        assert_eq!(Location::Inbox.folder_path(), None);
+        assert!(Location::from_stored("folder", None).is_err());
+        assert_eq!(
+            Location::from_stored("bogus", None),
+            Err(MailError::UnknownLocation)
+        );
+    }
+
+    #[test]
+    fn mail_id_round_trips() {
+        assert_eq!(MailId::new(42).get(), 42);
+        assert_eq!(MailId::new(42).to_string(), "42");
     }
 
     #[test]

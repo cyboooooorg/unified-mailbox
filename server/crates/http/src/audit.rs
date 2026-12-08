@@ -69,6 +69,7 @@ pub enum ResourceDto {
     Setting,
     Audit,
     Account,
+    Mail,
 }
 
 impl From<ResourceDto> for Resource {
@@ -81,6 +82,7 @@ impl From<ResourceDto> for Resource {
             ResourceDto::Setting => Resource::Setting,
             ResourceDto::Audit => Resource::Audit,
             ResourceDto::Account => Resource::Account,
+            ResourceDto::Mail => Resource::Mail,
         }
     }
 }
@@ -95,6 +97,7 @@ impl From<Resource> for ResourceDto {
             Resource::Setting => ResourceDto::Setting,
             Resource::Audit => ResourceDto::Audit,
             Resource::Account => ResourceDto::Account,
+            Resource::Mail => ResourceDto::Mail,
         }
     }
 }
@@ -113,6 +116,9 @@ pub enum AuditActionDto {
     Purged,
     Reconnected,
     Disconnected,
+    Classified,
+    Moved,
+    Rescued,
 }
 
 impl From<AuditActionDto> for AuditAction {
@@ -128,6 +134,9 @@ impl From<AuditActionDto> for AuditAction {
             AuditActionDto::Purged => AuditAction::Purged,
             AuditActionDto::Reconnected => AuditAction::Reconnected,
             AuditActionDto::Disconnected => AuditAction::Disconnected,
+            AuditActionDto::Classified => AuditAction::Classified,
+            AuditActionDto::Moved => AuditAction::Moved,
+            AuditActionDto::Rescued => AuditAction::Rescued,
         }
     }
 }
@@ -145,6 +154,9 @@ impl From<AuditAction> for AuditActionDto {
             AuditAction::Purged => AuditActionDto::Purged,
             AuditAction::Reconnected => AuditActionDto::Reconnected,
             AuditAction::Disconnected => AuditActionDto::Disconnected,
+            AuditAction::Classified => AuditActionDto::Classified,
+            AuditAction::Moved => AuditActionDto::Moved,
+            AuditAction::Rescued => AuditActionDto::Rescued,
         }
     }
 }

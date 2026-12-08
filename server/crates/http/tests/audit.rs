@@ -22,8 +22,8 @@ async fn invalid_parameters_answer_422() {
     let (_, token) = pair(&h, "Phone").await;
     for query in [
         "actor=user",
-        "resource=mail",
-        "action=moved",
+        "resource=message",
+        "action=obliterated",
         "since=yesterday",
         "until=2026-13-01",
         "limit=0",
