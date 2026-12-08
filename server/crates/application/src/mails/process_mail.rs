@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, ActionStatus, Actor, AiOutcome, AuditAction, AuditEntry, AuditValue, Category,
-    Changes, Classification, DecisionInput, Location, MailId, Move, PlannedAction, ProviderMailId,
-    Resource, Review, Tag, TagKey, decide,
+    AccountId, ActionOrigin, ActionStatus, Actor, AiOutcome, AuditAction, AuditEntry, AuditValue,
+    Category, Changes, Classification, DecisionInput, Location, MailId, Move, PlannedAction,
+    ProviderMailId, Resource, Review, Tag, TagKey, decide,
 };
 use ports::{
     ActionResult, ClassifierError, ClassifierOutcome, ClassifyRequest, Inserted, MailProvider,
@@ -208,7 +208,7 @@ impl ProcessMail {
                 &deps.spam_policy,
             );
             action = Some(PlannedAction::from_move(planned.as_ref()));
-            action_status = Some(if deps.mode.applies_automatic_actions() {
+            action_status = Some(if deps.mode.applies(ActionOrigin::ClaudeDecision) {
                 ActionStatus::Pending
             } else {
                 ActionStatus::Simulated
