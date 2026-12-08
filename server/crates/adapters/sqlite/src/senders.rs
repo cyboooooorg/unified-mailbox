@@ -102,17 +102,23 @@ impl TrustedSenderRepository for Store {
 /// provider id (NULL for none: `IS` then never matches a row; not applied
 /// to the sent clause, the judged mail is never a sent mail), `?4` the
 /// number of legitimate mails that makes a sender known.
+///
+/// The mails of an account being removed (`removing_at` set) never count:
+/// the account is gone for every reader while its mails are deleted.
 const IS_KNOWN: &str = "SELECT EXISTS (
     SELECT 1 FROM mails m, json_each(m.recipients) r
-    WHERE m.location = 'sent' AND lower(r.value) = ?1)
+    WHERE m.location = 'sent' AND lower(r.value) = ?1
+      AND m.account_id NOT IN (SELECT id FROM accounts WHERE removing_at IS NOT NULL))
   OR EXISTS (
     SELECT 1 FROM mails WHERE sender = ?1 COLLATE NOCASE AND review = 'rescued'
-      AND NOT (account_id IS ?2 AND provider_id IS ?3))
+      AND NOT (account_id IS ?2 AND provider_id IS ?3)
+      AND account_id NOT IN (SELECT id FROM accounts WHERE removing_at IS NOT NULL))
   OR (SELECT count(*) FROM mails WHERE sender = ?1 COLLATE NOCASE
       AND dmarc_passed = 1 AND category IS NOT NULL
       AND category NOT IN ('spam', 'unknown') AND is_phishing = 0
       AND location <> 'junk'
-      AND NOT (account_id IS ?2 AND provider_id IS ?3)) >= ?4";
+      AND NOT (account_id IS ?2 AND provider_id IS ?3)
+      AND account_id NOT IN (SELECT id FROM accounts WHERE removing_at IS NOT NULL)) >= ?4";
 
 #[async_trait::async_trait]
 impl KnownSenders for Store {
@@ -549,5 +555,46 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn mails_of_an_account_being_removed_do_not_count() {
+        let (store, _dir) = test_store().await;
+        let acc = one_account(&store).await;
+        mail(
+            store.write(),
+            acc,
+            &[
+                ("location", "'sent'"),
+                ("recipients", r#"'["sent@example.com"]'"#),
+            ],
+        )
+        .await
+        .unwrap();
+        mail(
+            store.write(),
+            acc,
+            &[
+                ("sender", "'rescued@example.com'"),
+                ("review", "'rescued'"),
+                ("review_at", crate::schema_tests::AT),
+                ("provider_id", "'r1'"),
+            ],
+        )
+        .await
+        .unwrap();
+        legit(&store, acc, &[("provider_id", "'l1'")]).await;
+        legit(&store, acc, &[("provider_id", "'l2'")]).await;
+        for sender in ["sent@example.com", "rescued@example.com", "papa@example.com"] {
+            assert!(known(&store, sender).await, "{sender} before the removal");
+        }
+        sqlx::query("UPDATE accounts SET removing_at = ?")
+            .bind("2026-11-25T08:30:00.000Z")
+            .execute(store.write())
+            .await
+            .unwrap();
+        for sender in ["sent@example.com", "rescued@example.com", "papa@example.com"] {
+            assert!(!known(&store, sender).await, "{sender} during the removal");
+        }
     }
 }

@@ -234,6 +234,10 @@ races it with `Deps.sleeper.sleep(..)`. `app` supplies the real timer
   (history_enabled IN (0, 1))` and a new `removing_at TEXT` (NULL
   unless a removal has started), keeping the other columns and
   `UNIQUE (provider, email)`.
+- Every read of `mails` for the client or for a decision (the known
+  sender rule included) ignores the accounts being removed
+  (`removing_at` set): their mails are being deleted and no longer
+  count.
 - Trap: `mails`, `muted_threads` and `sync_state` reference `accounts`
   with `ON DELETE CASCADE`. Dropping the old table with foreign keys on
   would empty them, and the pragma is ignored inside a transaction.

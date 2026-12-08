@@ -396,6 +396,16 @@ mod tests {
         let got = store.credentials(id).await.unwrap().unwrap();
         assert_eq!(got.expose(), "secret-2");
         assert_eq!(store.get(id).await.unwrap().unwrap().last_error, None);
+        // No audit column carries a credentials string.
+        let dump: Vec<String> = sqlx::query_scalar(
+            "SELECT coalesce(resource_id, '') || coalesce(resource_label, '') \
+             || coalesce(changes, '') || coalesce(details, '') FROM audit",
+        )
+        .fetch_all(store.write())
+        .await
+        .unwrap();
+        assert!(!dump.is_empty());
+        assert!(dump.iter().all(|row| !row.contains("secret-")));
         let rows = audit_rows(store.write()).await;
         let expect = |action: &str| {
             (
