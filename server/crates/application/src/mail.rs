@@ -28,4 +28,23 @@ impl MailConnectors {
     pub fn get(&self, kind: ProviderKind) -> Option<&MailConnectorEntry> {
         self.0.get(&kind)
     }
+
+    /// The OAuth connector of a kind, `None` when the kind is not wired or
+    /// connects without OAuth.
+    pub fn oauth(&self, kind: ProviderKind) -> Option<Arc<dyn OAuthConnector>> {
+        self.get(kind).and_then(|entry| entry.oauth.clone())
+    }
+
+    /// The kinds a new account can be connected to through OAuth, sorted
+    /// by code.
+    pub fn connectable(&self) -> Vec<ProviderKind> {
+        let mut kinds: Vec<ProviderKind> = self
+            .0
+            .iter()
+            .filter(|(_, entry)| entry.oauth.is_some())
+            .map(|(kind, _)| *kind)
+            .collect();
+        kinds.sort_by_key(|kind| kind.as_code());
+        kinds
+    }
 }

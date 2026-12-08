@@ -1,7 +1,8 @@
 //! Use cases of Unified Mailbox, one per action. Depends only on `domain`
 //! and `ports`: adapters are injected by `app`.
 //!
-//! - [`accounts`]: the in-memory store of OAuth authorizations in flight.
+//! - [`accounts`]: listing accounts and connecting or reconnecting one
+//!   through OAuth, with the in-memory store of authorizations in flight.
 //! - [`audit`]: reading and purging the audit log.
 //! - [`classifier`]: the gate in front of the classifier port: pause with
 //!   backoff and the monthly budget.
