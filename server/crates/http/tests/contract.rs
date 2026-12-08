@@ -128,6 +128,7 @@ fn event_schema_is_a_tagged_one_of() {
     assert_eq!(
         types,
         [
+            "accounts_changed",
             "classifier_budget",
             "device_revoked",
             "job",

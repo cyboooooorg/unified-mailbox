@@ -1230,7 +1230,9 @@
           "removed",
           "paired",
           "revoked",
-          "purged"
+          "purged",
+          "reconnected",
+          "disconnected"
         ]
       },
       "AuditActorDto": {
@@ -1590,6 +1592,21 @@
           },
           {
             "type": "object",
+            "description": "An account was added, reconnected, removed or needs reconnecting:\nclients reload the accounts.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "accounts_changed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "The trusted senders changed: reload them.",
             "required": [
               "type"
@@ -1850,7 +1867,8 @@
           "device",
           "pairing_code",
           "setting",
-          "audit"
+          "audit",
+          "account"
         ]
       },
       "TagCreateDto": {

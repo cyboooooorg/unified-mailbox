@@ -38,6 +38,9 @@ pub enum EventDto {
     SettingsChanged,
     /// The tags changed: reload them.
     TagsChanged,
+    /// An account was added, reconnected, removed or needs reconnecting:
+    /// clients reload the accounts.
+    AccountsChanged,
     /// The trusted senders changed: reload them.
     TrustedSendersChanged,
     /// The monthly classifier budget crossed a threshold: reload
@@ -112,6 +115,7 @@ fn forward(message: BusMessage, caller: DeviceId) -> Next {
         }),
         BusMessage::Event(Event::SettingsChanged) => Next::Send(EventDto::SettingsChanged),
         BusMessage::Event(Event::TagsChanged) => Next::Send(EventDto::TagsChanged),
+        BusMessage::Event(Event::AccountsChanged) => Next::Send(EventDto::AccountsChanged),
         BusMessage::Event(Event::TrustedSendersChanged) => {
             Next::Send(EventDto::TrustedSendersChanged)
         }

@@ -13,6 +13,9 @@ pub enum Event {
     SettingsChanged,
     /// A tag was created, edited or deleted: clients reload the tags.
     TagsChanged,
+    /// An account was added, reconnected, removed or needs reconnecting:
+    /// clients reload the accounts.
+    AccountsChanged,
     /// A trusted sender was added or removed: clients reload the list.
     TrustedSendersChanged,
     /// The monthly classifier budget crossed a threshold: clients reload

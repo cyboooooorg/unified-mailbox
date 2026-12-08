@@ -5,6 +5,7 @@
 //! fails if one of them enters its dependency graph.
 //!
 //! - [`account`]: accounts, their provider kind, mail addresses.
+//! - [`connect`]: [`ConnectOutcome`], how a connection attempt ended.
 //! - [`mail`]: mail metadata and where a mail sits ([`Location`]).
 //! - [`tag`]: tags with a stable key derived once from the name.
 //! - [`classification`]: what the classifier says about a mail.
@@ -32,6 +33,7 @@ pub mod audit;
 pub mod backoff;
 pub mod budget;
 pub mod classification;
+pub mod connect;
 pub mod decision;
 pub mod device;
 pub mod dmarc;
@@ -47,6 +49,7 @@ pub use account::*;
 pub use audit::*;
 pub use budget::*;
 pub use classification::*;
+pub use connect::*;
 pub use decision::*;
 pub use device::*;
 pub use event::*;

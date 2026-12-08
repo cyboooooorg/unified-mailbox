@@ -291,7 +291,7 @@ export interface components {
          * @description What was done.
          * @enum {string}
          */
-        AuditActionDto: "created" | "updated" | "deleted" | "added" | "removed" | "paired" | "revoked" | "purged";
+        AuditActionDto: "created" | "updated" | "deleted" | "added" | "removed" | "paired" | "revoked" | "purged" | "reconnected" | "disconnected";
         /** @description Who made a change, as it was when the change was made. */
         AuditActorDto: {
             /** @description A device id, a task code…; null when the kind says it all. */
@@ -422,6 +422,9 @@ export interface components {
             type: "tags_changed";
         } | {
             /** @enum {string} */
+            type: "accounts_changed";
+        } | {
+            /** @enum {string} */
             type: "trusted_senders_changed";
         } | {
             level: components["schemas"]["BudgetAlertDto"];
@@ -525,7 +528,7 @@ export interface components {
          * @description What a change touched.
          * @enum {string}
          */
-        ResourceDto: "tag" | "trusted_sender" | "device" | "pairing_code" | "setting" | "audit";
+        ResourceDto: "tag" | "trusted_sender" | "device" | "pairing_code" | "setting" | "audit" | "account";
         /** @description A new tag. */
         TagCreateDto: {
             /** @description `#rrggbb`; a grey when absent. */
