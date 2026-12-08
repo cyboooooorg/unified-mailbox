@@ -94,6 +94,65 @@ async fn callback_query_is_not_logged() {
     }
 }
 
+/// The exchange path (a rejected grant, then a good one) logs outcomes and
+/// codes, never the code, the state or the verifier.
+#[tokio::test]
+async fn callback_exchange_does_not_log_the_code_state_or_verifier() {
+    let (buffer, _guard) = capture();
+    let (h, _, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let bearer = format!("Bearer {token}");
+    let mut states = Vec::new();
+    for _ in 0..2 {
+        let res = send_with(
+            &h.router,
+            "POST",
+            "/api/v1/accounts/connect",
+            &[
+                ("authorization", &bearer),
+                ("content-type", "application/json"),
+            ],
+            r#"{"provider":"gmail"}"#.to_owned(),
+        )
+        .await;
+        assert_eq!(res.status(), 200);
+        let url = json(res).await["authorize_url"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let state = url.split("state=").nth(1).unwrap();
+        states.push(state.split('&').next().unwrap().to_owned());
+    }
+    oauth.push_exchange(Err(ports::MailProviderError::Rejected {
+        detail: "gmail_scope_missing".to_owned(),
+    }));
+    oauth.push_exchange(Ok(ports::ConnectedAccount {
+        email: domain::EmailAddress::parse("alice@example.com").unwrap(),
+        credentials: ports::ProviderCredentials::new(ports::Secret::new("TOKENSECRET".to_owned())),
+    }));
+    for (state, outcome) in states.iter().zip(["scope_missing", "connected"]) {
+        let res = send(
+            &h.router,
+            "GET",
+            &format!("/oauth/google/callback?code=SECRETCODE&state={state}"),
+        )
+        .await;
+        assert_eq!(res.status(), 303);
+        let location = res.headers()["location"].to_str().unwrap().to_owned();
+        assert!(location.ends_with(outcome), "{location}");
+    }
+
+    let logs = buffer.text();
+    assert!(logs.contains("scope_missing"), "{logs}");
+    let mut secrets = vec!["SECRETCODE".to_owned(), "TOKENSECRET".to_owned()];
+    secrets.extend(states);
+    secrets.extend(oauth.exchanges().into_iter().map(|(_, verifier)| verifier));
+    assert_eq!(secrets.len(), 6);
+    for secret in secrets {
+        assert!(!logs.contains(&secret), "{secret} in {logs}");
+    }
+}
+
 /// Starting a connection logs neither the authorize URL nor its state.
 #[tokio::test]
 async fn connect_does_not_log_the_authorize_url() {
