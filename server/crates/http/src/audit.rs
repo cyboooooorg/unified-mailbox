@@ -171,6 +171,10 @@ pub struct AuditActorDto {
     /// The actor's name at the time of the change.
     #[schema(required = true)]
     pub label: Option<String>,
+    /// The classifier's engine, model, effort and served model for a
+    /// `claude` actor; null otherwise.
+    #[schema(required = true, value_type = Option<BTreeMap<String, Value>>)]
+    pub detail: Option<serde_json::Map<String, Value>>,
 }
 
 /// What a change touched, as it was when the change was made.
@@ -223,6 +227,12 @@ impl From<AuditRecord> for AuditEntryDto {
                 kind: entry.actor.kind.into(),
                 id: entry.actor.id,
                 label: entry.actor.label,
+                detail: entry.actor.detail.map(|detail| {
+                    detail
+                        .iter()
+                        .map(|(field, value)| (field.clone(), json_value(value)))
+                        .collect()
+                }),
             },
             resource: AuditResourceDto {
                 kind: entry.resource.into(),
