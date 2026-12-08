@@ -62,8 +62,17 @@ type Entry = (String, DateTime<Utc>, PendingAuthorization);
 /// Authorizations in flight, in memory only: a restart abandons them, the
 /// user starts again. Entries live 10 minutes, at most 16 at a time; past
 /// that the oldest is evicted.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct PendingAuthorizations(Mutex<Vec<Entry>>);
+
+impl fmt::Debug for PendingAuthorizations {
+    /// Prints the entry count only: the keys are the plain `state`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingAuthorizations")
+            .field("entries", &self.0.lock().unwrap().len())
+            .finish()
+    }
+}
 
 impl PendingAuthorizations {
     /// How long an entry stays valid.
@@ -111,14 +120,15 @@ impl PendingAuthorizations {
     }
 
     /// Removes and returns the entry; `None` when unknown or expired.
+    /// Expired entries are purged too.
     pub fn take(&self, now: DateTime<Utc>, state: &str) -> Option<PendingAuthorization> {
         let mut entries = self.0.lock().unwrap();
+        entries.retain(|(_, created, _)| now - *created <= Self::TTL);
         // A plain comparison is enough: `state` is a lookup key, not a
         // secret checked against a known value, and 256 random bits cannot
         // be guessed from timing.
         let index = entries.iter().position(|(key, _, _)| key == state)?;
-        let (_, created, pending) = entries.remove(index);
-        (now - created <= Self::TTL).then_some(pending)
+        Some(entries.remove(index).2)
     }
 
     #[cfg(test)]
@@ -191,12 +201,12 @@ mod tests {
         let late = start(&store, t0(), &secrets);
         let edge = start(&store, t0(), &secrets);
         let ttl = PendingAuthorizations::TTL;
+        assert!(store.take(t0() + ttl, edge.state.expose()).is_some());
         assert!(
             store
                 .take(t0() + ttl + Duration::seconds(1), late.state.expose())
                 .is_none()
         );
-        assert!(store.take(t0() + ttl, edge.state.expose()).is_some());
     }
 
     #[test]
@@ -230,6 +240,17 @@ mod tests {
     }
 
     #[test]
+    fn expired_entries_are_purged_on_take() {
+        let store = PendingAuthorizations::new();
+        let secrets = SeqSecrets::new();
+        start(&store, t0(), &secrets);
+        start(&store, t0(), &secrets);
+        let late = t0() + PendingAuthorizations::TTL + Duration::seconds(1);
+        assert!(store.take(late, "unknown").is_none());
+        assert_eq!(store.len(), 0);
+    }
+
+    #[test]
     fn state_and_verifier_are_32_bytes_base64url() {
         let store = PendingAuthorizations::new();
         let secrets = SeqSecrets::new();
@@ -257,5 +278,14 @@ mod tests {
         let shown = format!("{pending:?} {started:?} {store:?}");
         assert!(!shown.contains(&state));
         assert!(!shown.contains(pending.code_verifier.expose()));
+    }
+
+    #[test]
+    fn store_debug_hides_a_stored_state() {
+        let store = PendingAuthorizations::new();
+        let secrets = SeqSecrets::new();
+        let started = start(&store, t0(), &secrets);
+        let shown = format!("{store:?}");
+        assert!(!shown.contains(started.state.expose()));
     }
 }
