@@ -42,6 +42,25 @@ impl ThreadId {
     }
 }
 
+/// The `Message-ID` header of a mail, as given: it identifies the same
+/// mail across providers and moves.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MessageKey(String);
+
+impl MessageKey {
+    pub fn new(key: impl Into<String>) -> Result<Self, MailError> {
+        let key = key.into();
+        if key.is_empty() {
+            return Err(MailError::EmptyMessageKey);
+        }
+        Ok(Self(key))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// A user folder, as levels: `Clients/Acme` is `["Clients", "Acme"]`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FolderPath(Vec<String>);
@@ -114,6 +133,8 @@ pub enum MailError {
     EmptyProviderId,
     #[error("empty_thread_id")]
     EmptyThreadId,
+    #[error("empty_message_key")]
+    EmptyMessageKey,
     #[error("empty_folder_path")]
     EmptyFolderPath,
     #[error("empty_folder_level")]
@@ -155,6 +176,15 @@ mod tests {
             location: Location::Inbox,
         };
         assert_eq!(mail.sender, None);
+    }
+
+    #[test]
+    fn message_key_rejects_empty_and_keeps_the_value() {
+        assert_eq!(MessageKey::new(""), Err(MailError::EmptyMessageKey));
+        assert_eq!(
+            MessageKey::new("<a@example.com>").unwrap().as_str(),
+            "<a@example.com>"
+        );
     }
 
     #[test]

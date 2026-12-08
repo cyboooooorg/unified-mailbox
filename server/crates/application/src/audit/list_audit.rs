@@ -67,6 +67,7 @@ mod tests {
             audit_retention: AuditRetention::DEFAULT,
             classifier: crate::testing::idle_gate(),
             classifier_spend: Arc::new(crate::testing::InMemoryClassifierSpend::new()),
+            mail: crate::mail::MailConnectors::default(),
         };
         let query = AuditQuery {
             actor: None,

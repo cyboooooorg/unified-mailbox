@@ -1,0 +1,253 @@
+//! [`MailProvider`]: one mailbox, whatever the provider.
+//!
+//! Gmail, Outlook and IMAP implement the same port. The application never
+//! sees a provider's labels, folders or ids: it passes [`Location`]s,
+//! [`Move`]s and [`ProviderMailId`]s, and each adapter maps them.
+//!
+//! No method deletes a mail: [`Move`] has no `Delete` variant, spam goes
+//! to the provider's spam folder and confirmed spam to its trash.
+//!
+//! Errors carry codes in `detail`, never mail content or a secret.
+
+use std::fmt;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use domain::{
+    AccountId, EmailAddress, FolderPath, Location, MailMeta, MessageKey, Move, ProviderMailId,
+    TagKey,
+};
+use thiserror::Error;
+
+use crate::secret::Secret;
+
+/// What an account needs to reach its mailbox, opaque to the application:
+/// the adapter that issued it knows how to read it (for Gmail, the refresh
+/// token). `Debug` never shows it.
+#[derive(Clone)]
+pub struct ProviderCredentials(Secret);
+
+impl ProviderCredentials {
+    pub fn new(secret: Secret) -> Self {
+        Self(secret)
+    }
+
+    /// The credentials' value. Never log or store the result outside the
+    /// credentials column.
+    pub fn expose(&self) -> &str {
+        self.0.expose()
+    }
+}
+
+impl fmt::Debug for ProviderCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProviderCredentials(***)")
+    }
+}
+
+/// Which part of the mailbox [`MailProvider::list`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListScope {
+    Inbox,
+    Junk,
+    Sent,
+}
+
+/// One mail of a listing: enough to decide whether to fetch it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub id: ProviderMailId,
+    /// The Message-ID, when the provider lists it without a fetch.
+    pub key: Option<MessageKey>,
+    pub is_read: bool,
+}
+
+/// A listing, newest first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listing {
+    pub items: Vec<Listed>,
+    /// `false` when the provider had more mail than `limit`: the caller
+    /// must not conclude that a mail missing from `items` is gone.
+    pub complete: bool,
+}
+
+/// A mail read in full.
+#[derive(Clone, Debug)]
+pub struct FetchedMail {
+    pub meta: MailMeta,
+    pub message_key: Option<MessageKey>,
+    /// Plain text, whole. Mail content is untrusted data.
+    pub body: String,
+    /// The key of the tag the mail carries in the mailbox, as stored by
+    /// the provider (`None` when it carries none). It may name a tag that
+    /// no longer exists: the caller checks it.
+    pub tag: Option<String>,
+}
+
+/// An account just connected through OAuth.
+#[derive(Clone, Debug)]
+pub struct ConnectedAccount {
+    pub email: EmailAddress,
+    pub credentials: ProviderCredentials,
+}
+
+/// Why a provider call failed. `detail` is a code for logs: it never
+/// holds mail content or a secret.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum MailProviderError {
+    /// The service's fault (network, rate limit, outage): try again
+    /// later, not before `retry_at` when the service says when.
+    #[error("mail provider unavailable: {detail}")]
+    Unavailable {
+        detail: String,
+        retry_at: Option<DateTime<Utc>>,
+    },
+    /// The credentials no longer work: the user must connect the account
+    /// again. The caller sets the account's credentials to `NULL`.
+    #[error("mail provider needs a reconnection: {detail}")]
+    Reconnect { detail: String },
+    /// The mail, or what a call names, does not exist (any more).
+    #[error("mail provider: not found")]
+    NotFound,
+    /// The provider refused the request as invalid: retrying will not
+    /// help.
+    #[error("mail provider rejected the request: {detail}")]
+    Rejected { detail: String },
+    /// Anything else.
+    #[error("mail provider failed: {detail}")]
+    Failed { detail: String },
+}
+
+/// Builds the [`MailProvider`] of an account from its credentials.
+#[async_trait]
+pub trait MailConnector: Send + Sync {
+    async fn open(
+        &self,
+        account: AccountId,
+        credentials: ProviderCredentials,
+    ) -> Result<Arc<dyn MailProvider>, MailProviderError>;
+}
+
+/// Connects an account through OAuth with PKCE.
+#[async_trait]
+pub trait OAuthConnector: Send + Sync {
+    /// The URL the user opens to grant access; `state` and
+    /// `code_challenge` come from the caller.
+    fn authorize_url(&self, state: &str, code_challenge: &str) -> String;
+
+    /// Trades the authorization code for the account's address and
+    /// credentials.
+    async fn exchange(
+        &self,
+        code: &str,
+        code_verifier: &str,
+    ) -> Result<ConnectedAccount, MailProviderError>;
+
+    /// Withdraws the grant at the provider.
+    async fn revoke(&self, credentials: &ProviderCredentials) -> Result<(), MailProviderError>;
+}
+
+/// One mailbox.
+#[async_trait]
+pub trait MailProvider: Send + Sync {
+    /// Lists the mail of `scope` received at or after `since`, newest
+    /// first, at most `limit` of it. `since` applies here only:
+    /// [`present`](Self::present) has none.
+    async fn list(
+        &self,
+        scope: ListScope,
+        since: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Listing, MailProviderError>;
+
+    /// Reads one mail in full.
+    async fn fetch(&self, id: &ProviderMailId) -> Result<FetchedMail, MailProviderError>;
+
+    /// Moves a mail. `from` is where the caller knows it sits (its stored
+    /// location); the adapter does not read the mail first.
+    ///
+    /// After the move, [`fetch`](Self::fetch) reports `to` as the mail's
+    /// location: the provider leaves the mail in the target place and in
+    /// none of the places a location is read from, whatever `from` was.
+    /// On a provider where a mail sits in one folder (Outlook, IMAP) it
+    /// moves there. On a label-based one (Gmail) the move adds the
+    /// target's label and removes the inbox, the spam and the label of
+    /// `from` when it is a folder; the mail's other user labels stay. A
+    /// move from the trash restores the mail first.
+    ///
+    /// Returns the mail's id after the move, which differs from `id` on
+    /// providers that change it (Outlook, IMAP).
+    async fn move_to(
+        &self,
+        id: &ProviderMailId,
+        from: &Location,
+        to: &Move,
+    ) -> Result<ProviderMailId, MailProviderError>;
+
+    /// Sets the mail's tag, replacing any other tag of the tool; `None`
+    /// removes it.
+    async fn set_tag(
+        &self,
+        id: &ProviderMailId,
+        tag: Option<&TagKey>,
+    ) -> Result<(), MailProviderError>;
+
+    /// Locks or unlocks a mail: a locked mail is never moved by a rule or
+    /// a classification.
+    async fn set_locked(&self, id: &ProviderMailId, locked: bool) -> Result<(), MailProviderError>;
+
+    /// Marks a mail read or unread.
+    async fn set_read(&self, id: &ProviderMailId, read: bool) -> Result<(), MailProviderError>;
+
+    /// The mails that carry a tag among `keys`, with the key each carries,
+    /// wherever they are: inbox, archive, spam and trash.
+    ///
+    /// A provider may cap the listing (Gmail: 100,000 ids per tag label);
+    /// a listing cut by its cap is returned as far as it goes and logged
+    /// as a warning, without mail ids.
+    async fn tagged(
+        &self,
+        keys: &[TagKey],
+    ) -> Result<Vec<(ProviderMailId, String)>, MailProviderError>;
+
+    /// The ids of the locked mails, wherever they are: inbox, archive,
+    /// spam and trash.
+    ///
+    /// A provider may cap the listing (Gmail: 100,000 ids); a listing cut
+    /// by its cap is returned as far as it goes and logged as a warning,
+    /// without mail ids.
+    async fn locked_ids(&self) -> Result<Vec<ProviderMailId>, MailProviderError>;
+
+    /// The ids of what is in the mailbox now, spam and trash included, at
+    /// most `limit`: the caller reconciles its own records with it, and
+    /// only trusts a missing mail when `complete` is `true`. Presence
+    /// only: `Listed::is_read` carries no meaning here.
+    async fn present(&self, limit: usize) -> Result<Listing, MailProviderError>;
+
+    /// The user's folders.
+    async fn folders(&self) -> Result<Vec<FolderPath>, MailProviderError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_debug_hides_the_value() {
+        let c = ProviderCredentials::new(Secret::new("r-test".into()));
+        let out = format!("{:?}", c);
+        assert_eq!(out, "ProviderCredentials(***)");
+        assert!(!out.contains("r-test"));
+        assert_eq!(c.clone().expose(), "r-test");
+    }
+
+    #[test]
+    fn unavailable_error_shows_its_code() {
+        let e = MailProviderError::Unavailable {
+            detail: "x".into(),
+            retry_at: None,
+        };
+        assert!(e.to_string().contains('x'));
+    }
+}

@@ -19,6 +19,7 @@
 //! - [`settings`]: [`Language`], the user's language.
 //! - [`audit`]: audit log entries: actor, resource, action and changes.
 //! - [`budget`]: [`Cost`], [`Month`] and the monthly classifier [`Budget`].
+//! - [`dmarc`]: [`dmarc::passed`], the DMARC rule behind "known sender".
 //! - [`backoff`]: the delays of the classifier gate after a failure.
 //!
 //! Types are validated when built, so an invalid value cannot travel
@@ -33,6 +34,7 @@ pub mod budget;
 pub mod classification;
 pub mod decision;
 pub mod device;
+pub mod dmarc;
 pub mod event;
 pub mod job;
 pub mod mail;

@@ -125,6 +125,7 @@ fn harness_parts(
             audit_retention: domain::AuditRetention::DEFAULT,
             classifier: gate.clone(),
             classifier_spend: spend.clone(),
+            mail: application::mail::MailConnectors::default(),
         },
         shutdown_rx,
     );

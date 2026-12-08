@@ -5,6 +5,7 @@ use domain::{AuditRetention, TagKey, TrustedPattern};
 
 use crate::classifier::ClassifierGate;
 use crate::jobs::UnsavedJobEnds;
+use crate::mail::MailConnectors;
 use ports::{
     AuditLog, ClassifierSpendRepository, Clock, DeviceRepository, EventBus, JobRepository,
     KnownSenders, SecretGenerator, SettingsRepository, TagRepository, TrustedSenderRepository,
@@ -35,4 +36,6 @@ pub struct Deps {
     pub classifier: Arc<ClassifierGate>,
     /// The classifier's spend per month, for the budget readings.
     pub classifier_spend: Arc<dyn ClassifierSpendRepository>,
+    /// The mail connectors, by provider kind.
+    pub mail: MailConnectors,
 }

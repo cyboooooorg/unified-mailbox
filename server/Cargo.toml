@@ -27,6 +27,7 @@ events-memory = { path = "crates/adapters/events" }
 classifier-prompt = { path = "crates/adapters/classifier-prompt" }
 claude-api = { path = "crates/adapters/claude-api" }
 claude-code = { path = "crates/adapters/claude-code" }
+gmail = { path = "crates/adapters/gmail" }
 http-api = { path = "crates/http" }
 axum = { version = "0.8", features = ["macros"] }
 tower-http = { version = "0.6", features = ["trace", "set-header", "fs"] }
@@ -38,6 +39,7 @@ async-trait = "0.1"
 futures-core = "0.3"
 futures-util = "0.3"
 base64 = "0.22"
+encoding_rs = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 thiserror = "2"
 unicode-normalization = "0.1"

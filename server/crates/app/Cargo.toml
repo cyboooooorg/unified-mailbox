@@ -22,6 +22,7 @@ domain.workspace = true
 dotenvy.workspace = true
 events-memory.workspace = true
 getrandom.workspace = true
+gmail.workspace = true
 http-api.workspace = true
 ports.workspace = true
 sqlite.workspace = true

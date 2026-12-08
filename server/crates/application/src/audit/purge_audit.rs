@@ -65,6 +65,7 @@ mod tests {
             audit_retention: AuditRetention::new(7).unwrap(),
             classifier: crate::testing::idle_gate(),
             classifier_spend: Arc::new(crate::testing::InMemoryClassifierSpend::new()),
+            mail: crate::mail::MailConnectors::default(),
         };
         let deleted = PurgeAudit::new(deps).execute().await.unwrap();
         assert_eq!(deleted, 0);

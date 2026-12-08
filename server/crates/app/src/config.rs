@@ -17,6 +17,7 @@ use domain::{
     AuditRetention, Budget, SpamConfidence, SpamPolicy, TagError, TagKey, TrustedPattern,
     TrustedPatternError,
 };
+use gmail::{GmailConfig, REDIRECT_PATH, Url};
 use ports::Secret;
 use sqlite::StoreConfig;
 use tracing_subscriber::EnvFilter;
@@ -32,7 +33,7 @@ const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8000";
 
 /// Every variable [`Config::from_vars`] reads. A process variable of one
 /// of these names whose value is not valid UTF-8 is an error, not skipped.
-pub const KNOWN_VARIABLES: [&str; 19] = [
+pub const KNOWN_VARIABLES: [&str; 22] = [
     "DATA_DIR",
     "KEY_FILE",
     "DRY_RUN",
@@ -52,6 +53,9 @@ pub const KNOWN_VARIABLES: [&str; 19] = [
     "ANTHROPIC_API_KEY",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "CLAUDE_CODE_PATH",
+    "GOOGLE_CLIENT_ID",
+    "GOOGLE_CLIENT_SECRET",
+    "BASE_URL",
 ];
 
 /// Everything the server reads from its configuration.
@@ -76,6 +80,8 @@ pub struct Config {
     pub classifier: ClassifierConfig,
     /// `CLAUDE_BUDGET`: what the classifier may spend per UTC month.
     pub budget: Budget,
+    /// The Gmail connector's settings; `None` when `GOOGLE_CLIENT_ID` is unset.
+    pub gmail: Option<GmailConfig>,
 }
 
 /// The classifier backend chosen by `CLASSIFIER_BACKEND`.
@@ -91,7 +97,8 @@ pub enum ClassifierConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigError {
     pub variable: &'static str,
-    /// Quotes the value and says what was expected.
+    /// Says what was expected, quoting the value except where it may
+    /// hold something to keep out of logs (secrets, `BASE_URL`).
     pub message: String,
 }
 
@@ -143,6 +150,7 @@ impl Config {
         let audit_retention = parser.audit_retention("AUDIT_RETENTION_DAYS");
         let classifier = parser.classifier(&data_dir);
         let budget = parser.budget("CLAUDE_BUDGET");
+        let gmail = parser.gmail();
 
         if !parser.errors.is_empty() {
             return Err(ConfigErrors(parser.errors));
@@ -166,6 +174,7 @@ impl Config {
             audit_retention,
             classifier,
             budget,
+            gmail,
         })
     }
 }
@@ -492,6 +501,75 @@ impl Parser<'_> {
             base_url: DEFAULT_BASE_URL.parse().expect("default base URL is valid"),
             timeout: DEFAULT_TIMEOUT,
         })
+    }
+
+    /// The Gmail settings. `BASE_URL` is checked whenever it is set (other
+    /// features will use it); the client secret is wrapped in a `Secret`
+    /// and never quoted in an error.
+    fn gmail(&mut self) -> Option<GmailConfig> {
+        let base_url = self.base_url("BASE_URL");
+        let client_id = self.get("GOOGLE_CLIENT_ID").map(str::to_owned)?;
+        let secret = match self.get("GOOGLE_CLIENT_SECRET").map(str::to_owned) {
+            None => {
+                self.errors.push(ConfigError {
+                    variable: "GOOGLE_CLIENT_SECRET",
+                    message: "is required when GOOGLE_CLIENT_ID is set".to_owned(),
+                });
+                None
+            }
+            Some(secret) if secret.bytes().all(|b| (0x21..=0x7E).contains(&b)) => {
+                Some(Secret::new(secret))
+            }
+            Some(_) => {
+                // Never quote the value: it is a secret.
+                self.errors.push(ConfigError {
+                    variable: "GOOGLE_CLIENT_SECRET",
+                    message: "is not a valid client secret (visible ASCII characters only)"
+                        .to_owned(),
+                });
+                None
+            }
+        };
+        let base_url = match base_url {
+            Some(url) => url,
+            None => {
+                if !self.errors.iter().any(|e| e.variable == "BASE_URL") {
+                    self.errors.push(ConfigError {
+                        variable: "BASE_URL",
+                        message: "is required when GOOGLE_CLIENT_ID is set".to_owned(),
+                    });
+                }
+                return None;
+            }
+        };
+        let redirect_uri = format!("{}{REDIRECT_PATH}", base_url.as_str().trim_end_matches('/'));
+        Some(GmailConfig::new(client_id, secret?, redirect_uri))
+    }
+
+    /// The server's public base URL: `https://`, or `http://` on
+    /// `localhost` or `127.0.0.1`; no path, query or fragment.
+    fn base_url(&mut self, name: &'static str) -> Option<Url> {
+        let value = self.get(name)?.to_owned();
+        let parsed = Url::parse(&value).ok().filter(|url| {
+            let scheme_ok = match url.scheme() {
+                "https" => url.host_str().is_some(),
+                "http" => matches!(url.host_str(), Some("localhost" | "127.0.0.1")),
+                _ => false,
+            };
+            scheme_ok && url.path() == "/" && url.query().is_none() && url.fragment().is_none()
+        });
+        if parsed.is_none() {
+            // The value is not quoted: a URL may carry a query or a path
+            // that should stay out of logs.
+            self.errors.push(ConfigError {
+                variable: name,
+                message: "is not a base URL: expected https://host, or \
+                          http://localhost or http://127.0.0.1, with no path, \
+                          query or fragment"
+                    .to_owned(),
+            });
+        }
+        parsed
     }
 
     fn log_filter(&mut self, name: &'static str) -> String {
@@ -1082,6 +1160,134 @@ mod tests {
 
         let config = Config::from_vars(&vars(&[("RUST_LOG", "sqlite=debug")])).unwrap();
         assert_eq!(config.log_filter, "sqlite=debug");
+    }
+
+    #[test]
+    fn gmail_disabled_without_client_id() {
+        let config = Config::from_vars(&vars(&[])).unwrap();
+        assert!(config.gmail.is_none());
+        // The secret is ignored, even when it would be invalid.
+        let config = Config::from_vars(&vars(&[
+            ("GOOGLE_CLIENT_ID", "   "),
+            ("GOOGLE_CLIENT_SECRET", "with space"),
+        ]))
+        .unwrap();
+        assert!(config.gmail.is_none());
+    }
+
+    #[test]
+    fn invalid_base_url_refused_without_gmail() {
+        let errs = errors(&[("BASE_URL", "http://box.example.ts.net")]);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].variable, "BASE_URL");
+        let config = Config::from_vars(&vars(&[("BASE_URL", "   ")])).unwrap();
+        assert!(config.gmail.is_none());
+    }
+
+    #[test]
+    fn gmail_parsed() {
+        for base in [
+            "https://box.example.ts.net",
+            " https://box.example.ts.net/ ",
+        ] {
+            let config = Config::from_vars(&vars(&[
+                ("GOOGLE_CLIENT_ID", " client-id-not-real "),
+                ("GOOGLE_CLIENT_SECRET", " secret-not-real "),
+                ("BASE_URL", base),
+            ]))
+            .unwrap();
+            let gmail = config.gmail.expect("gmail enabled");
+            assert_eq!(gmail.client_id, "client-id-not-real");
+            assert_eq!(gmail.client_secret.expose(), "secret-not-real");
+            assert_eq!(
+                gmail.redirect_uri,
+                "https://box.example.ts.net/oauth/google/callback"
+            );
+        }
+        let config = Config::from_vars(&vars(&[
+            ("GOOGLE_CLIENT_ID", "client-id-not-real"),
+            ("GOOGLE_CLIENT_SECRET", "secret-not-real"),
+            ("BASE_URL", "http://localhost:8000"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            config.gmail.unwrap().redirect_uri,
+            "http://localhost:8000/oauth/google/callback"
+        );
+    }
+
+    #[test]
+    fn gmail_requires_secret_and_base_url() {
+        let errs = errors(&[("GOOGLE_CLIENT_ID", "client-id-not-real")]);
+        let names: Vec<&str> = errs.iter().map(|e| e.variable).collect();
+        assert_eq!(names, ["GOOGLE_CLIENT_SECRET", "BASE_URL"]);
+        let errs = errors(&[
+            ("GOOGLE_CLIENT_ID", "client-id-not-real"),
+            ("GOOGLE_CLIENT_SECRET", "  "),
+            ("BASE_URL", "https://box.example.ts.net"),
+        ]);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].variable, "GOOGLE_CLIENT_SECRET");
+    }
+
+    #[test]
+    fn base_url_rules() {
+        for value in [
+            "http://box.example.ts.net",
+            "https://x.example/path",
+            "https://x.example/?q=1",
+            "https://x.example/#top",
+            "ftp://x.example",
+            "not a url",
+        ] {
+            let errs = errors(&[("BASE_URL", value)]);
+            assert_eq!(errs.len(), 1, "{value}");
+            assert_eq!(errs[0].variable, "BASE_URL");
+        }
+        for value in [
+            "http://localhost:8000",
+            "http://127.0.0.1:8000/",
+            "https://x.example",
+        ] {
+            assert!(
+                Config::from_vars(&vars(&[("BASE_URL", value)])).is_ok(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_base_url_error_names_the_variable_not_the_value() {
+        let value = "https://box.example.ts.net/cb?token=value-not-real";
+        let errs = errors(&[("BASE_URL", value)]);
+        assert_eq!(errs.len(), 1);
+        let shown = errs[0].to_string();
+        assert!(shown.starts_with("BASE_URL: "), "{shown}");
+        assert!(shown.contains("https://"), "says what is expected: {shown}");
+        assert!(!shown.contains("value-not-real"), "{shown}");
+        assert!(!shown.contains("box.example.ts.net"), "{shown}");
+    }
+
+    #[test]
+    fn google_secret_never_in_errors_or_debug() {
+        let secret = "secret-not-real-0001";
+        let pairs = [
+            ("GOOGLE_CLIENT_ID", "client-id-not-real"),
+            ("GOOGLE_CLIENT_SECRET", secret),
+            ("BASE_URL", "https://box.example.ts.net"),
+        ];
+        let config = Config::from_vars(&vars(&pairs)).unwrap();
+        assert!(!format!("{config:?}").contains(secret));
+
+        let bad = "with space";
+        let errs = errors(&[
+            ("GOOGLE_CLIENT_ID", "client-id-not-real"),
+            ("GOOGLE_CLIENT_SECRET", bad),
+            ("BASE_URL", "https://box.example.ts.net"),
+        ]);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].variable, "GOOGLE_CLIENT_SECRET");
+        assert!(!format!("{:?} {}", errs[0], errs[0]).contains(bad));
     }
 
     #[test]

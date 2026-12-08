@@ -101,6 +101,7 @@ mod tests {
             audit_retention: domain::AuditRetention::DEFAULT,
             classifier: gate.clone(),
             classifier_spend: spend.clone(),
+            mail: crate::mail::MailConnectors::default(),
         };
         Fixture {
             status: ClassifierStatus::new(deps),

@@ -1,0 +1,146 @@
+# gmail
+
+The mail adapter over the Gmail API. It implements `ports::MailConnector`
+(opens a mailbox for an account) and `ports::OAuthConnector` (builds the
+consent URL, exchanges the authorization code, revokes a token), and the
+`MailProvider` it opens: read, list, move, tag, lock and mark mails.
+
+## Prerequisites
+
+A Google Cloud project with the Gmail API enabled and an OAuth client of
+type "Web application" (see "Connect Gmail" in the root README). The
+crate reads no file and no environment variable: `app` passes the
+configuration down. The caller provides a Tokio runtime.
+
+## Usage
+
+```rust
+use gmail::REDIRECT_PATH;
+
+// let connector = GmailConnector::new(config, clock)?;
+// let provider = connector.open(account, credentials).await?;
+assert_eq!(REDIRECT_PATH, "/oauth/google/callback");
+```
+
+`app` builds one `GmailConnector`, wraps it in an `Arc` and registers it
+as both the `connector` and the `oauth` of `ProviderKind::Gmail`. The
+connector holds one HTTP client and the access token of every account it
+serves; a token is refreshed when it is about to expire, and served only
+for the refresh token it came from (an account id reused for another
+grant gets its own). `revoke` drops the cached tokens of the revoked
+grant.
+
+## Configuration
+
+`GmailConfig` is built once by `app` (variables `GOOGLE_CLIENT_ID`,
+`GOOGLE_CLIENT_SECRET` and `BASE_URL`) and passed down as values:
+
+| Field | Meaning | Default |
+| --- | --- | --- |
+| `client_id` | OAuth client of the Google Cloud project | none |
+| `client_secret` | `Secret`; `Debug` never shows it | none |
+| `redirect_uri` | `BASE_URL` plus `REDIRECT_PATH` | none |
+| `api_base` | Gmail API origin (`DEFAULT_API_BASE`) | `https://gmail.googleapis.com/` |
+| `auth_url` | consent screen (`DEFAULT_AUTH_URL`) | Google's |
+| `token_url` | code exchange and refresh (`DEFAULT_TOKEN_URL`) | Google's |
+| `revoke_url` | revocation (`DEFAULT_REVOKE_URL`) | Google's |
+| `timeout` | per request (`DEFAULT_TIMEOUT`) | 30 s |
+| `retry_delay` | first wait before a retry (`DEFAULT_RETRY_DELAY`) | 1 s |
+
+`GmailConfig::new` fills every field but the first three. The scope is
+`gmail.modify` only. The client secret, the tokens, the authorization
+code, the `state` and the PKCE verifier are never logged, never in an
+error `detail` and never in a `Debug` output.
+
+## OAuth flow
+
+1. A route (issue #17) builds the consent URL with `state` and a PKCE
+   challenge, and sends the user to Google.
+2. Google redirects to `{BASE_URL}/oauth/google/callback`; the route
+   checks `state` and calls `exchange`, which returns the account's
+   address and its credentials (a refresh token). Without the scope or
+   without a refresh token the exchange is `Rejected`
+   (`gmail_scope_missing`, `gmail_no_refresh_token`).
+3. Refresh is internal to the adapter.
+4. `Reconnect` tells the caller to clear the stored credentials.
+5. Removing an account calls `revoke` first, best effort.
+
+`BASE_URL` must be an `https://` URL (the server's tailnet name through
+`tailscale serve`), or `http://localhost`: Google refuses other
+plain-HTTP redirect URIs. Registering a `ts.net` URI is to be confirmed
+with a real Google project.
+
+## Labels and moves
+
+The adapter writes only these labels, creating them on first use:
+
+- `Mailbot/<key>`: the tag of a mail, one at a time. Setting a tag
+  removes every other `Mailbot/` tag label, and the tag is read back as
+  the first one in label-name order.
+- `Mailbot/Verrouillé`: the lock, which keeps a mail out of automatic
+  processing.
+
+Only names starting with `Mailbot/`, and `Mailbot` itself, are the
+tool's own: `folders()` lists every other user label.
+
+`tagged` and `locked_ids` read at most 100,000 ids per label. A label
+with more is cut there and logged as the warning
+`gmail_label_listing_cut`, with the account id and the cap, never a mail
+id.
+
+The adapter never deletes. It never calls `messages.delete`,
+`messages.batchDelete`, `drafts.delete` or `labels.delete`; `Move` has no
+`Delete` variant. Spam goes to `SPAM`, confirmed spam to the trash
+(`messages.trash`). A move out of the trash calls `messages.untrash`
+first. A move out of a folder (`from` is `Location::Folder`) removes that
+folder's label, unless it is the target, so that `fetch` reports the new
+place; the mail's other user labels stay.
+
+## Retries
+
+Idempotent calls (list, get, modify, trash, untrash, `labels.list`, token
+refresh) make at most 3 attempts. The wait is `Retry-After` (seconds or an
+HTTP date) when it is 30 s or less, else 1 s then 2 s. A wait over 30 s,
+or the last failure, gives `Unavailable { retry_at }`. `labels.create` is
+never retried: on failure the labels are listed again and the label looked
+up. The code exchange is not retried either: a code is
+single-use, so a transport error or a 5xx there is `Unavailable` at once. A 401 refreshes the access token once and retries once, outside the 3
+attempts.
+
+## Errors
+
+`detail` is always a code: never a message from Google, mail content or a
+secret. A body that is not JSON (an HTML page from a proxy) is mapped by
+its status alone.
+
+| Gmail answer | Error |
+| --- | --- |
+| 429; 403 `rateLimitExceeded`, `userRateLimitExceeded`, `RATE_LIMIT_EXCEEDED` | retried, then `Unavailable` (`gmail_rate_limited`) |
+| 403 `dailyLimitExceeded`, `quotaExceeded` | `Unavailable` (`gmail_quota_exceeded`), `retry_at` from `Retry-After`, not retried |
+| 500, 502, 503, 504 | retried (not on the code exchange), then `Unavailable` (`gmail_http_<status>`) |
+| other 5xx | `Unavailable` (`gmail_http_<status>`), not retried |
+| transport error, timeout | retried (not on the code exchange), then `Unavailable` (`gmail_unreachable`) |
+| 401 | one refresh and one retry, then `Reconnect` (`gmail_unauthorized`); right after the code exchange, `Reconnect` at once |
+| 403 `insufficientPermissions` or `ACCESS_TOKEN_SCOPE_INSUFFICIENT` | `Reconnect` (`gmail_insufficient_scope`) |
+| 404 | `NotFound` |
+| other 4xx | `Rejected` (`gmail_http_<status>` or `gmail_http_<status>_<reason>`) |
+| any other status (1xx, 3xx) | `Failed` (`gmail_http_<status>`) |
+| token endpoint `invalid_grant` | `Reconnect` (`gmail_invalid_grant`) |
+| token endpoint 401, `invalid_client` or `unauthorized_client` | `Failed` (`gmail_oauth_client_rejected`) |
+| unreadable 2xx body | `Failed` (`gmail_response_unreadable`) |
+| exchange without the `gmail.modify` scope | `Rejected` (`gmail_scope_missing`) |
+| exchange without a refresh token | `Rejected` (`gmail_no_refresh_token`) |
+| profile without a valid address | `Failed` (`gmail_profile_unreadable`) |
+| stored credentials that cannot be read, or of an unknown version | `Reconnect` (`gmail_credentials_unreadable`) |
+| `api_base` that cannot hold a path | `Failed` (`gmail_base_url_invalid`) |
+| mail id with characters other than letters, digits, `-` and `_` | `NotFound`, without a call |
+
+## Testing
+
+`tests/` runs the connector against a local `wiremock` server on
+`127.0.0.1` for every Google URL, with invented response bodies in
+`tests/fixtures/` (`example.com` addresses, no real mail or token) and a
+fixed clock with a retry delay of 1 ms, so retries barely sleep (the
+backoff test sets its own delay to measure it). No test reaches the
+network or a real Google account. A test mounts the delete routes with `expect(0)` to
+prove the adapter never calls them.

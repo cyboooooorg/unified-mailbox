@@ -7,6 +7,8 @@
 //! - [`classifier_spend`]: [`ClassifierSpendRepository`], the classifier's
 //!   monthly spend.
 //! - [`clock`]: [`Clock`], the current time.
+//! - [`mail_provider`]: [`MailProvider`], one mailbox, with its connectors
+//!   and errors.
 //! - [`secret`]: [`Secret`], a credential that never shows in `Debug`.
 //! - [`secrets`]: [`SecretGenerator`], random bytes for tokens and codes.
 //! - [`devices`]: [`DeviceRepository`], paired devices and pairing codes.
@@ -24,6 +26,7 @@ pub mod clock;
 pub mod devices;
 pub mod events;
 pub mod jobs;
+pub mod mail_provider;
 pub mod secret;
 pub mod secrets;
 pub mod senders;
@@ -37,6 +40,7 @@ pub use clock::*;
 pub use devices::*;
 pub use events::*;
 pub use jobs::*;
+pub use mail_provider::*;
 pub use secret::*;
 pub use secrets::*;
 pub use senders::*;

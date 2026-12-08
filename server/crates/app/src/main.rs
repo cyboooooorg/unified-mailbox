@@ -13,6 +13,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use application::mail::{MailConnectorEntry, MailConnectors};
 use application::{
     ClassifierGate, CreatePairingCode, Deps, FlushJobEnds, PurgeAudit, RecoverJobs, SeedTags,
     UnsavedJobEnds,
@@ -22,8 +23,8 @@ use claude_api::ClaudeApiClassifier;
 use claude_code::ClaudeCodeClassifier;
 use cli::Command;
 use config::{ClassifierConfig, Config};
-use domain::{Actor, SystemTask, Tag, TagKey};
-use ports::{Classifier, Clock};
+use domain::{Actor, ProviderKind, SystemTask, Tag, TagKey};
+use ports::{Classifier, Clock, MailConnector, OAuthConnector};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -77,6 +78,7 @@ async fn main() -> ExitCode {
         dry_run = config.dry_run,
         spam_threshold = config.spam.threshold.get(),
         protect_known_senders = config.spam.protect_known_senders,
+        gmail = config.gmail.is_some(),
         archive = ?config.spam.archive.iter().map(|key| key.as_str()).collect::<Vec<_>>(),
         "store ready"
     );
@@ -111,6 +113,25 @@ async fn main() -> ExitCode {
         events.clone(),
         config.budget,
     ));
+    let mut mail = MailConnectors::default();
+    if let Some(gmail) = &config.gmail {
+        match gmail::GmailConnector::new(gmail.clone(), clock.clone()) {
+            Ok(connector) => {
+                let connector = Arc::new(connector);
+                mail = mail.with(
+                    ProviderKind::Gmail,
+                    MailConnectorEntry {
+                        connector: connector.clone() as Arc<dyn MailConnector>,
+                        oauth: Some(connector as Arc<dyn OAuthConnector>),
+                    },
+                );
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let deps = Deps {
         repo: store.clone(),
         clock,
@@ -128,6 +149,7 @@ async fn main() -> ExitCode {
         audit_retention: config.audit_retention,
         classifier,
         classifier_spend: store.clone(),
+        mail,
     };
 
     let code = match command {
@@ -442,6 +464,7 @@ mod tests {
             audit_retention: domain::AuditRetention::DEFAULT,
             classifier: application::testing::idle_gate(),
             classifier_spend: Arc::new(application::testing::InMemoryClassifierSpend::new()),
+            mail: application::mail::MailConnectors::default(),
         };
         (deps, jobs)
     }

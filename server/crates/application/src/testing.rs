@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
     AccountId, AuditEntry, AuditValue, BudgetAlert, Changes, Cost, Details, Device, DeviceId,
-    EmailAddress, Event, Job, JobId, JobProgress, JobStatus, Language, Month, ProviderMailId, Tag,
-    TagDescription, TagKey, TagName, TrustedPattern, default_tags,
+    EmailAddress, Event, Job, JobId, JobProgress, JobStatus, Language, Location, Month,
+    ProviderMailId, Tag, TagDescription, TagKey, TagName, TrustedPattern, default_tags,
 };
 use futures_core::stream::BoxStream;
 use futures_util::StreamExt;
@@ -981,10 +981,151 @@ impl Classifier for ScriptedClassifier {
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
-    use domain::{Color, EmailAddress, NoAnswer, Tag, TagDescription, TagKey, TagName};
+    use domain::{Color, NoAnswer, Tag, TagDescription, TagName};
     use ports::{Billing, MailToClassify, Usage};
 
     use super::*;
+
+    fn fetched(id: &str, hour: u32, location: Location) -> ports::FetchedMail {
+        ports::FetchedMail {
+            meta: domain::MailMeta {
+                account: AccountId::new(1),
+                provider_id: ProviderMailId::new(id).unwrap(),
+                thread: None,
+                received_at: Utc.with_ymd_and_hms(2026, 1, 2, hour, 0, 0).unwrap(),
+                sender: Some(EmailAddress::parse("alice@example.com").unwrap()),
+                sender_name: None,
+                recipients: vec![],
+                subject: "Invented subject".to_owned(),
+                dmarc_passed: true,
+                is_read: None,
+                locked: false,
+                location,
+            },
+            message_key: None,
+            body: "Invented body.".to_owned(),
+            tag: None,
+        }
+    }
+
+    fn since() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
+    }
+
+    #[tokio::test]
+    async fn fake_mail_move_updates_the_location_and_records_the_call() {
+        use ports::MailProvider;
+        let fake = FakeMailProvider::new();
+        fake.insert(fetched("m1", 1, Location::Inbox));
+        let id = ProviderMailId::new("m1").unwrap();
+        let after = fake
+            .move_to(&id, &Location::Inbox, &domain::Move::Junk)
+            .await
+            .unwrap();
+        assert_eq!(after, id);
+        assert_eq!(fake.mail("m1").unwrap().meta.location, Location::Junk);
+        assert_eq!(fake.calls(), vec!["move_to m1 Inbox Junk".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn fake_mail_list_cuts_at_the_limit_newest_first() {
+        use ports::{ListScope, MailProvider};
+        let fake = FakeMailProvider::new();
+        fake.insert(fetched("old", 1, Location::Inbox));
+        fake.insert(fetched("new", 2, Location::Inbox));
+        fake.insert(fetched("junk", 3, Location::Junk));
+        let listing = fake.list(ListScope::Inbox, since(), 1).await.unwrap();
+        assert!(!listing.complete);
+        assert_eq!(listing.items.len(), 1);
+        assert_eq!(listing.items[0].id.as_str(), "new");
+        let all = fake.list(ListScope::Inbox, since(), 5).await.unwrap();
+        assert!(all.complete);
+        assert_eq!(all.items.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn fake_mail_fail_next_fails_only_the_next_call() {
+        use ports::{MailProvider, MailProviderError};
+        let fake = FakeMailProvider::new();
+        fake.insert(fetched("m1", 1, Location::Inbox));
+        fake.fail_next(MailProviderError::NotFound);
+        let id = ProviderMailId::new("m1").unwrap();
+        assert_eq!(
+            fake.fetch(&id).await.unwrap_err(),
+            MailProviderError::NotFound
+        );
+        assert!(fake.fetch(&id).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn fake_mail_writes_update_the_state() {
+        use ports::MailProvider;
+        let fake = FakeMailProvider::new();
+        fake.insert(fetched(
+            "m1",
+            1,
+            Location::Folder(domain::FolderPath::parse("B/A").unwrap()),
+        ));
+        fake.insert(fetched("m2", 2, Location::Inbox));
+        let id = ProviderMailId::new("m1").unwrap();
+        let key = TagKey::from_stored("work").unwrap();
+        fake.set_tag(&id, Some(&key)).await.unwrap();
+        fake.set_locked(&id, true).await.unwrap();
+        fake.set_read(&id, true).await.unwrap();
+        let m = fake.mail("m1").unwrap();
+        assert_eq!(m.tag.as_deref(), Some("work"));
+        assert!(m.meta.locked);
+        assert_eq!(m.meta.is_read, Some(true));
+        assert_eq!(
+            fake.tagged(&[key]).await.unwrap(),
+            vec![(id.clone(), "work".to_owned())]
+        );
+        assert_eq!(fake.locked_ids().await.unwrap(), vec![id]);
+        assert_eq!(fake.folders().await.unwrap().len(), 1);
+        let missing = ProviderMailId::new("zz").unwrap();
+        assert_eq!(
+            fake.set_read(&missing, true).await.unwrap_err(),
+            ports::MailProviderError::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_connector_opens_the_provider_and_records_the_account() {
+        use ports::{MailConnector, ProviderCredentials};
+        let fake = FakeMailProvider::new();
+        fake.insert(fetched("m1", 1, Location::Inbox));
+        let connector = FakeMailConnector::new(fake);
+        let provider = connector
+            .open(
+                AccountId::new(7),
+                ProviderCredentials::new(ports::Secret::new("r-test".into())),
+            )
+            .await
+            .unwrap();
+        assert!(
+            provider
+                .fetch(&ProviderMailId::new("m1").unwrap())
+                .await
+                .is_ok()
+        );
+        assert_eq!(connector.opened(), vec![AccountId::new(7)]);
+    }
+
+    #[test]
+    fn mail_connectors_start_empty_and_return_what_was_added() {
+        use crate::mail::{MailConnectorEntry, MailConnectors};
+        let empty = MailConnectors::default();
+        assert!(empty.get(domain::ProviderKind::Gmail).is_none());
+        let with = empty.with(
+            domain::ProviderKind::Gmail,
+            MailConnectorEntry {
+                connector: std::sync::Arc::new(FakeMailConnector::new(FakeMailProvider::new())),
+                oauth: None,
+            },
+        );
+        assert!(with.get(domain::ProviderKind::Gmail).is_some());
+        assert!(with.get(domain::ProviderKind::Outlook).is_none());
+    }
 
     fn request(language: Language) -> ClassifyRequest {
         ClassifyRequest {
@@ -1115,6 +1256,249 @@ impl AuditLog for InMemoryAudit {
         }
         self.entries.lock().unwrap().push(entry);
         Ok(0)
+    }
+}
+
+#[derive(Debug, Default)]
+struct MailState {
+    mails: Vec<ports::FetchedMail>,
+    calls: Vec<String>,
+    fail_next: Option<ports::MailProviderError>,
+}
+
+impl MailState {
+    /// Records the call, then fails it when `fail_next` is armed.
+    fn enter(&mut self, call: String) -> Result<(), ports::MailProviderError> {
+        self.calls.push(call);
+        match self.fail_next.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn find(
+        &mut self,
+        id: &ProviderMailId,
+    ) -> Result<&mut ports::FetchedMail, ports::MailProviderError> {
+        self.mails
+            .iter_mut()
+            .find(|m| &m.meta.provider_id == id)
+            .ok_or(ports::MailProviderError::NotFound)
+    }
+
+    fn listing(&self, mut kept: Vec<&ports::FetchedMail>, limit: usize) -> ports::Listing {
+        kept.sort_by_key(|a| std::cmp::Reverse(a.meta.received_at));
+        let complete = kept.len() <= limit;
+        let items = kept
+            .into_iter()
+            .take(limit)
+            .map(|m| ports::Listed {
+                id: m.meta.provider_id.clone(),
+                key: m.message_key.clone(),
+                is_read: m.meta.is_read.unwrap_or(false),
+            })
+            .collect();
+        ports::Listing { items, complete }
+    }
+}
+
+/// An in-memory mailbox. Every call is recorded in [`calls`](Self::calls);
+/// [`fail_next`](Self::fail_next) makes the next call fail once.
+#[derive(Debug, Default)]
+pub struct FakeMailProvider(Mutex<MailState>);
+
+impl FakeMailProvider {
+    pub fn new() -> std::sync::Arc<FakeMailProvider> {
+        std::sync::Arc::new(FakeMailProvider::default())
+    }
+
+    pub fn insert(&self, mail: ports::FetchedMail) {
+        self.0.lock().unwrap().mails.push(mail);
+    }
+
+    /// The mail as it stands now.
+    pub fn mail(&self, id: &str) -> Option<ports::FetchedMail> {
+        let state = self.0.lock().unwrap();
+        state
+            .mails
+            .iter()
+            .find(|m| m.meta.provider_id.as_str() == id)
+            .cloned()
+    }
+
+    /// One line per call, with the `Debug` of its arguments.
+    pub fn calls(&self) -> Vec<String> {
+        self.0.lock().unwrap().calls.clone()
+    }
+
+    pub fn fail_next(&self, error: ports::MailProviderError) {
+        self.0.lock().unwrap().fail_next = Some(error);
+    }
+}
+
+#[async_trait]
+impl ports::MailProvider for FakeMailProvider {
+    async fn list(
+        &self,
+        scope: ports::ListScope,
+        since: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<ports::Listing, ports::MailProviderError> {
+        let mut state = self.0.lock().unwrap();
+        state.enter(format!("list {scope:?} {since} {limit}"))?;
+        let wanted = match scope {
+            ports::ListScope::Inbox => Location::Inbox,
+            ports::ListScope::Junk => Location::Junk,
+            ports::ListScope::Sent => Location::Sent,
+        };
+        let kept = state
+            .mails
+            .iter()
+            .filter(|m| m.meta.location == wanted && m.meta.received_at >= since)
+            .collect();
+        Ok(state.listing(kept, limit))
+    }
+
+    async fn fetch(
+        &self,
+        id: &ProviderMailId,
+    ) -> Result<ports::FetchedMail, ports::MailProviderError> {
+        let mut state = self.0.lock().unwrap();
+        state.enter(format!("fetch {}", id.as_str()))?;
+        state.find(id).cloned()
+    }
+
+    async fn move_to(
+        &self,
+        id: &ProviderMailId,
+        from: &Location,
+        to: &domain::Move,
+    ) -> Result<ProviderMailId, ports::MailProviderError> {
+        let mut state = self.0.lock().unwrap();
+        state.enter(format!("move_to {} {from:?} {to:?}", id.as_str()))?;
+        let mail = state.find(id)?;
+        mail.meta.location = match to {
+            domain::Move::Inbox => Location::Inbox,
+            domain::Move::Archive => Location::Archive,
+            domain::Move::Junk => Location::Junk,
+            domain::Move::Trash => Location::Trash,
+            domain::Move::Folder(path) => Location::Folder(path.clone()),
+        };
+        Ok(id.clone())
+    }
+
+    async fn set_tag(
+        &self,
+        id: &ProviderMailId,
+        tag: Option<&TagKey>,
+    ) -> Result<(), ports::MailProviderError> {
+        let mut state = self.0.lock().unwrap();
+        let tag = tag.map(|t| t.as_str().to_owned());
+        state.enter(format!("set_tag {} {tag:?}", id.as_str()))?;
+        state.find(id)?.tag = tag;
+        Ok(())
+    }
+
+    async fn set_locked(
+        &self,
+        id: &ProviderMailId,
+        locked: bool,
+    ) -> Result<(), ports::MailProviderError> {
+        let mut state = self.0.lock().unwrap();
+        state.enter(format!("set_locked {} {locked}", id.as_str()))?;
+        state.find(id)?.meta.locked = locked;
+        Ok(())
+    }
+
+    async fn set_read(
+        &self,
+        id: &ProviderMailId,
+        read: bool,
+    ) -> Result<(), ports::MailProviderError> {
+        let mut state = self.0.lock().unwrap();
+        state.enter(format!("set_read {} {read}", id.as_str()))?;
+        state.find(id)?.meta.is_read = Some(read);
+        Ok(())
+    }
+
+    async fn tagged(
+        &self,
+        keys: &[TagKey],
+    ) -> Result<Vec<(ProviderMailId, String)>, ports::MailProviderError> {
+        let mut state = self.0.lock().unwrap();
+        state.enter(format!("tagged {}", keys.len()))?;
+        Ok(state
+            .mails
+            .iter()
+            .filter_map(|m| m.tag.clone().map(|t| (m.meta.provider_id.clone(), t)))
+            .collect())
+    }
+
+    async fn locked_ids(&self) -> Result<Vec<ProviderMailId>, ports::MailProviderError> {
+        let mut state = self.0.lock().unwrap();
+        state.enter("locked_ids".to_owned())?;
+        Ok(state
+            .mails
+            .iter()
+            .filter(|m| m.meta.locked)
+            .map(|m| m.meta.provider_id.clone())
+            .collect())
+    }
+
+    async fn present(&self, limit: usize) -> Result<ports::Listing, ports::MailProviderError> {
+        let mut state = self.0.lock().unwrap();
+        state.enter(format!("present {limit}"))?;
+        let kept = state.mails.iter().collect();
+        Ok(state.listing(kept, limit))
+    }
+
+    async fn folders(&self) -> Result<Vec<domain::FolderPath>, ports::MailProviderError> {
+        let mut state = self.0.lock().unwrap();
+        state.enter("folders".to_owned())?;
+        let mut paths: Vec<domain::FolderPath> = state
+            .mails
+            .iter()
+            .filter_map(|m| match &m.meta.location {
+                Location::Folder(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+        paths.sort_by_key(|p| p.to_path_string());
+        paths.dedup();
+        Ok(paths)
+    }
+}
+
+/// A connector whose `open` returns one given [`FakeMailProvider`] and
+/// records the account ids it was asked for.
+#[derive(Debug)]
+pub struct FakeMailConnector {
+    provider: std::sync::Arc<FakeMailProvider>,
+    opened: Mutex<Vec<AccountId>>,
+}
+
+impl FakeMailConnector {
+    pub fn new(provider: std::sync::Arc<FakeMailProvider>) -> FakeMailConnector {
+        FakeMailConnector {
+            provider,
+            opened: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn opened(&self) -> Vec<AccountId> {
+        self.opened.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ports::MailConnector for FakeMailConnector {
+    async fn open(
+        &self,
+        account: AccountId,
+        _credentials: ports::ProviderCredentials,
+    ) -> Result<std::sync::Arc<dyn ports::MailProvider>, ports::MailProviderError> {
+        self.opened.lock().unwrap().push(account);
+        Ok(self.provider.clone())
     }
 }
 
