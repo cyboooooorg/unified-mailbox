@@ -923,7 +923,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
-            /** @description Internal error */
+            /** @description Internal error. When the job could not be stored, the removal still started: the account is hidden and a retry answers 404; the next server start finishes the removal */
             500: {
                 headers: {
                     [name: string]: unknown;

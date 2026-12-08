@@ -232,7 +232,7 @@ async fn reconnect_account(
         (status = 202, description = "Removal started", body = JobStartedDto),
         (status = 401, description = "Missing or invalid token", body = ErrorBody),
         (status = 404, description = "Unknown account, or its removal already started", body = ErrorBody),
-        (status = 500, description = "Internal error", body = ErrorBody),
+        (status = 500, description = "Internal error. When the job could not be stored, the removal still started: the account is hidden and a retry answers 404; the next server start finishes the removal", body = ErrorBody),
     ))]
 async fn remove_account(
     device: CurrentDevice,
