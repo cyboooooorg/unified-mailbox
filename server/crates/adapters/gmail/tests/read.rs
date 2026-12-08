@@ -176,6 +176,101 @@ async fn list_paginates_to_limit() {
 }
 
 #[tokio::test]
+async fn unread_listing_has_the_same_limit() {
+    // Limit 2: the unread listing asks for 2 and stops there even when
+    // Gmail has more unread pages.
+    let env = env().await;
+    let provider = open(&env).await;
+    let q = format!("in:inbox after:{SINCE}");
+    let unread_q = format!("{q} is:unread");
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param("q", q.as_str()))
+        .and(query_param("maxResults", "2"))
+        .respond_with(json(200, &ids_with_token(&["a", "b"], "p2")))
+        .expect(1)
+        .mount(&env.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param("q", unread_q.as_str()))
+        .and(query_param("maxResults", "2"))
+        .and(query_param_is_missing("pageToken"))
+        .respond_with(json(200, &ids_with_token(&["a", "z"], "u2")))
+        .expect(1)
+        .mount(&env.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param("pageToken", "u2"))
+        .respond_with(json(200, &ids(&["b"])))
+        .expect(0)
+        .mount(&env.server)
+        .await;
+
+    let listing = provider.list(ListScope::Inbox, since(), 2).await.unwrap();
+
+    let read: Vec<(&str, bool)> = listing
+        .items
+        .iter()
+        .map(|i| (i.id.as_str(), i.is_read))
+        .collect();
+    assert_eq!(read, [("a", false), ("b", true)]);
+    assert!(!listing.complete);
+}
+
+#[tokio::test]
+async fn list_with_limit_zero_sends_nothing() {
+    let env = env().await;
+    let provider = open(&env).await;
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .respond_with(json(200, &ids(&["a"])))
+        .expect(0)
+        .mount(&env.server)
+        .await;
+
+    let listing = provider.list(ListScope::Inbox, since(), 0).await.unwrap();
+
+    assert!(listing.items.is_empty());
+    assert!(!listing.complete);
+}
+
+#[tokio::test]
+async fn a_page_larger_than_the_limit_is_cut() {
+    let env = env().await;
+    let provider = open(&env).await;
+    let q = format!("in:inbox after:{SINCE}");
+    mount_list(&env.server, Some(&q), ids(&["a", "b", "c"])).await;
+    mount_list(&env.server, Some(&format!("{q} is:unread")), "{}".into()).await;
+
+    let listing = provider.list(ListScope::Inbox, since(), 2).await.unwrap();
+
+    assert_eq!(item_ids(&listing), ["a", "b"]);
+    assert!(!listing.complete);
+}
+
+#[tokio::test]
+async fn an_empty_next_page_token_ends_the_listing() {
+    let env = env().await;
+    let provider = open(&env).await;
+    let q = format!("in:inbox after:{SINCE}");
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param("q", q.as_str()))
+        .respond_with(json(200, &ids_with_token(&["a"], "")))
+        .expect(1)
+        .mount(&env.server)
+        .await;
+    mount_list(&env.server, Some(&format!("{q} is:unread")), "{}".into()).await;
+
+    let listing = provider.list(ListScope::Inbox, since(), 10).await.unwrap();
+
+    assert_eq!(item_ids(&listing), ["a"]);
+    assert!(listing.complete);
+}
+
+#[tokio::test]
 async fn list_complete_when_all_fit() {
     let env = env().await;
     let provider = open(&env).await;

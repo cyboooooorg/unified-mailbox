@@ -65,6 +65,81 @@ async fn gives_up_after_three_attempts() {
     assert_eq!(calls(&env.server, PROFILE_PATH).await, 3);
 }
 
+/// Answers 503 and records when each request arrived.
+#[derive(Clone, Default)]
+struct Arrivals(std::sync::Arc<std::sync::Mutex<Vec<Instant>>>);
+
+impl wiremock::Respond for Arrivals {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        self.0.lock().unwrap().push(Instant::now());
+        ResponseTemplate::new(503)
+    }
+}
+
+#[tokio::test]
+async fn backoff_waits_the_delay_then_twice_it() {
+    let env = env().await;
+    mount_token(&env.server).await;
+    let delay = Duration::from_millis(150);
+    let mut config = config(&env.server);
+    config.retry_delay = delay;
+    let connector = gmail::GmailConnector::new(config, env.clock.clone()).unwrap();
+    let arrivals = Arrivals::default();
+    Mock::given(method("GET"))
+        .and(path(PROFILE_PATH))
+        .respond_with(arrivals.clone())
+        .mount(&env.server)
+        .await;
+
+    let result = connector.probe(account(), &credentials()).await;
+
+    assert_eq!(result, Err(unavailable("gmail_http_503")));
+    let at = arrivals.0.lock().unwrap().clone();
+    assert_eq!(at.len(), 3);
+    let (first, second) = (at[1] - at[0], at[2] - at[1]);
+    assert!(first >= delay, "first wait {first:?}");
+    assert!(second >= delay * 2, "second wait {second:?}");
+}
+
+#[tokio::test]
+async fn retry_after_in_the_past_retries_at_once() {
+    let env = env().await;
+    mount_token(&env.server).await;
+    mount_profile(
+        &env.server,
+        ResponseTemplate::new(503).insert_header("Retry-After", "Wed, 31 Dec 2025 23:00:00 GMT"),
+        1,
+    )
+    .await;
+    mount_profile(&env.server, json(200, PROFILE), 1).await;
+
+    let started = Instant::now();
+    probe(&env).await.unwrap();
+
+    assert_eq!(calls(&env.server, PROFILE_PATH).await, 2);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn retry_after_of_exactly_30s_is_waited() {
+    // The spec retries a `Retry-After` of at most 30 s: the call is still
+    // waiting, not returned with `retry_at`, half a second later.
+    let env = env().await;
+    mount_token(&env.server).await;
+    mount_profile(
+        &env.server,
+        ResponseTemplate::new(429).insert_header("Retry-After", "30"),
+        1,
+    )
+    .await;
+    mount_profile(&env.server, json(200, PROFILE), 1).await;
+
+    let waited = tokio::time::timeout(Duration::from_millis(500), probe(&env)).await;
+
+    assert!(waited.is_err(), "returned instead of waiting: {waited:?}");
+    assert_eq!(calls(&env.server, PROFILE_PATH).await, 1);
+}
+
 #[tokio::test]
 async fn retry_after_seconds_is_honoured() {
     let env = env().await;
@@ -476,6 +551,34 @@ async fn token_is_cached_and_refreshed_before_expiry() {
     env.clock.advance(TimeDelta::seconds(2));
     probe(&env).await.unwrap();
     assert_eq!(calls(&env.server, TOKEN_PATH).await, 2);
+}
+
+#[tokio::test]
+async fn a_huge_lifetime_is_cached_for_24_hours_at_most() {
+    for expires_in in ["1000000000000", "18446744073709551615"] {
+        let env = env().await;
+        Mock::given(method("POST"))
+            .and(path(TOKEN_PATH))
+            .respond_with(json(
+                200,
+                &format!(
+                    r#"{{"access_token":"at-1","expires_in":{expires_in},"token_type":"Bearer"}}"#
+                ),
+            ))
+            .mount(&env.server)
+            .await;
+        mount_profile(&env.server, json(200, PROFILE), 10).await;
+
+        probe(&env).await.unwrap();
+        // 24 h minus 61 s: still cached.
+        env.clock.advance(TimeDelta::seconds(24 * 3600 - 61));
+        probe(&env).await.unwrap();
+        assert_eq!(calls(&env.server, TOKEN_PATH).await, 1, "{expires_in}");
+        // Within the last 60 s of the 24 h.
+        env.clock.advance(TimeDelta::seconds(2));
+        probe(&env).await.unwrap();
+        assert_eq!(calls(&env.server, TOKEN_PATH).await, 2, "{expires_in}");
+    }
 }
 
 #[tokio::test]
