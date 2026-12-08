@@ -33,6 +33,13 @@ Used by the Claude API (#19), Claude Code (#20) and OpenAI-compatible
 - The body is cut to `MaxBodyChars` characters (200 to 20,000, default
   2,000) and `[…truncated]` is appended only when text was removed.
 
+## Models and effort
+
+`ClaudeModel` (Haiku, Sonnet, Opus 5.5) and `Effort` are the lists the
+Claude classifier adapters share. Both expose `ALL`, `DEFAULT`, `as_str`
+and a case-sensitive `from_str_exact`; `ClaudeModel::has_fallback` is
+used by the API adapter only. `claude-api` re-exports them.
+
 ## System prompt, schema and answer
 
 ```rust

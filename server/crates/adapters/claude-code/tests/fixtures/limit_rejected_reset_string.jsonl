@@ -1,0 +1,2 @@
+{"type":"system","subtype":"init","apiKeySource":"none","model":"claude-haiku-5-5","tools":[]}
+{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":"soon","rateLimitType":"five_hour"}}

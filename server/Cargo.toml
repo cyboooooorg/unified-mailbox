@@ -26,6 +26,7 @@ sqlite = { path = "crates/adapters/sqlite" }
 events-memory = { path = "crates/adapters/events" }
 classifier-prompt = { path = "crates/adapters/classifier-prompt" }
 claude-api = { path = "crates/adapters/claude-api" }
+claude-code = { path = "crates/adapters/claude-code" }
 http-api = { path = "crates/http" }
 axum = { version = "0.8", features = ["macros"] }
 tower-http = { version = "0.6", features = ["trace", "set-header", "fs"] }

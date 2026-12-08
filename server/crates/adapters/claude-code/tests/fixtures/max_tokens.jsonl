@@ -1,0 +1,2 @@
+{"type":"system","subtype":"init","apiKeySource":"none","model":"claude-haiku-5-5","tools":[]}
+{"type":"result","subtype":"success","is_error":false,"stop_reason":"max_tokens","usage":{"input_tokens":50,"cache_creation_input_tokens":0,"cache_read_input_tokens":900,"output_tokens":40},"modelUsage":{"claude-haiku-5-5":{"outputTokens":40},"claude-sonnet-5-5":{"outputTokens":5}},"total_cost_usd":0.0012}

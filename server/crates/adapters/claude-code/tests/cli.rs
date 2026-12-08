@@ -1,0 +1,319 @@
+//! The classifier against `tests/fake-claude`, a shell script standing in
+//! for the CLI: no test runs the real CLI or reaches the network.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use chrono::{TimeZone, Utc};
+use classifier_prompt::{MaxBodyChars, output_schema, render, system_prompt};
+use claude_code::{ClaudeCodeClassifier, ClaudeCodeConfig, ClaudeModel, Effort};
+use domain::{EmailAddress, Language, default_tags};
+use ports::{
+    Classifier, ClassifierError, ClassifierOutcome, ClassifyRequest, MailToClassify, Secret,
+};
+use tempfile::TempDir;
+
+const TOKEN: &str = "test-oauth-token-not-real";
+const MARKER: &str = "UNIQUE-BODY-MARKER";
+const PROGRAM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-claude");
+
+const CLASSIFICATION: &str = include_str!("fixtures/classification.jsonl");
+const API_KEY_SOURCE: &str = include_str!("fixtures/api_key_source.jsonl");
+
+fn request() -> ClassifyRequest {
+    ClassifyRequest {
+        mail: MailToClassify {
+            sender: Some(EmailAddress::parse("news@example.com").unwrap()),
+            sender_name: Some("Example News".into()),
+            recipients: vec![EmailAddress::parse("bob@example.com").unwrap()],
+            received_at: Utc.with_ymd_and_hms(2026, 3, 1, 7, 55, 0).unwrap(),
+            subject: "Invented weekly digest".into(),
+            has_unsubscribe: true,
+            body: format!("An invented body with {MARKER} inside."),
+        },
+        tags: default_tags(),
+        language: Language::En,
+    }
+}
+
+fn config(home: &Path) -> ClaudeCodeConfig {
+    ClaudeCodeConfig {
+        token: Some(Secret::new(TOKEN.into())),
+        program: PathBuf::from(PROGRAM),
+        model: ClaudeModel::Haiku55,
+        effort: Effort::Low,
+        max_body_chars: MaxBodyChars::DEFAULT,
+        home: home.to_path_buf(),
+        search_path: std::env::var("PATH").ok(),
+        timeout: Duration::from_secs(30),
+    }
+}
+
+/// A temporary home holding the given stream and marker files.
+fn home(stream: Option<&str>, files: &[(&str, &str)]) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    if let Some(stream) = stream {
+        std::fs::write(dir.path().join("stream.jsonl"), stream).unwrap();
+    }
+    for (name, content) in files {
+        std::fs::write(dir.path().join(name), content).unwrap();
+    }
+    dir
+}
+
+async fn classify(config: ClaudeCodeConfig) -> Result<ClassifierOutcome, ClassifierError> {
+    ClaudeCodeClassifier::new(config).classify(&request()).await
+}
+
+fn read(home: &Path, name: &str) -> String {
+    std::fs::read_to_string(home.join(name)).unwrap()
+}
+
+fn unavailable_detail(result: Result<ClassifierOutcome, ClassifierError>) -> String {
+    match result {
+        Err(ClassifierError::Unavailable { detail, .. }) => detail,
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+}
+
+/// Whether the process the fake wrote in `pid` is still alive.
+fn alive(home: &Path) -> bool {
+    let pid = read(home, "pid");
+    std::process::Command::new("kill")
+        .args(["-0", pid.trim()])
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[tokio::test]
+async fn arguments_and_stdin() {
+    let dir = home(Some(CLASSIFICATION), &[]);
+    let result = classify(config(dir.path())).await;
+    assert!(
+        matches!(result, Ok(ClassifierOutcome::Classified { .. })),
+        "{result:?}"
+    );
+
+    let request = request();
+    let system = system_prompt(&request.tags, request.language);
+    let schema = serde_json::to_string(&output_schema(&request.tags)).unwrap();
+    let expected = [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--input-format",
+        "text",
+        "--model",
+        "claude-haiku-5-5",
+        "--effort",
+        "low",
+        "--system-prompt",
+        &system,
+        "--json-schema",
+        &schema,
+        "--tools",
+        "",
+        "--setting-sources",
+        "",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--no-session-persistence",
+        "--max-turns",
+        "4",
+    ];
+    let args = read(dir.path(), "args");
+    let args: Vec<&str> = args.split_terminator('\0').collect();
+    assert_eq!(args, expected);
+    assert!(args.iter().all(|arg| !arg.contains(MARKER)));
+
+    assert_eq!(
+        read(dir.path(), "stdin"),
+        render(&request.mail, MaxBodyChars::DEFAULT)
+    );
+}
+
+#[tokio::test]
+async fn environment_is_cleared() {
+    let dir = home(Some(CLASSIFICATION), &[]);
+    classify(config(dir.path())).await.unwrap();
+
+    let allowed = [
+        "PATH",
+        "HOME",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "DISABLE_AUTOUPDATER",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        "PWD",
+        "SHLVL",
+        "_",
+        "OLDPWD",
+    ];
+    let env = read(dir.path(), "env");
+    let vars: Vec<(&str, &str)> = env
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    for (name, _) in &vars {
+        assert!(allowed.contains(name), "unexpected variable {name}");
+    }
+    let value = |name: &str| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
+    assert_eq!(value("CLAUDE_CODE_OAUTH_TOKEN"), Some(TOKEN));
+    assert_eq!(value("HOME"), dir.path().to_str());
+    let search_path = config(dir.path()).search_path;
+    assert_eq!(value("PATH"), search_path.as_deref());
+    assert_eq!(value("DISABLE_AUTOUPDATER"), Some("1"));
+    assert_eq!(value("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"), Some("1"));
+    assert_eq!(value("ANTHROPIC_API_KEY"), None);
+}
+
+#[tokio::test]
+async fn nonzero_exit_with_result() {
+    let dir = home(Some(CLASSIFICATION), &[("exit", "1")]);
+    let result = classify(config(dir.path())).await;
+    assert!(
+        matches!(result, Ok(ClassifierOutcome::Classified { .. })),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn nonzero_exit_without_result() {
+    let dir = home(None, &[("exit", "1")]);
+    let result = classify(config(dir.path())).await;
+    assert_eq!(unavailable_detail(result), "claude_code_no_result");
+}
+
+#[tokio::test]
+async fn timeout_kills_the_child() {
+    let dir = home(None, &[("sleep", "")]);
+    let mut config = config(dir.path());
+    config.timeout = Duration::from_millis(300);
+    let started = Instant::now();
+    let result = classify(config).await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(unavailable_detail(result), "claude_code_timeout");
+    assert!(!alive(dir.path()));
+}
+
+#[tokio::test]
+async fn api_key_source_stops_the_run() {
+    let dir = home(Some(API_KEY_SOURCE), &[("sleep", "")]);
+    let started = Instant::now();
+    let result = classify(config(dir.path())).await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(unavailable_detail(result), "claude_code_api_key_source");
+    assert!(!alive(dir.path()));
+}
+
+#[tokio::test]
+async fn missing_program() {
+    let dir = home(Some(CLASSIFICATION), &[]);
+    let mut config = config(dir.path());
+    config.program = dir.path().join("nope");
+    assert_eq!(
+        unavailable_detail(classify(config).await),
+        "claude_code_spawn"
+    );
+}
+
+#[tokio::test]
+async fn no_token_spawns_nothing() {
+    let dir = home(Some(CLASSIFICATION), &[]);
+    let mut config = config(dir.path());
+    config.token = None;
+    assert_eq!(
+        unavailable_detail(classify(config).await),
+        "claude_code_token_missing"
+    );
+    assert!(!dir.path().join("ran").exists());
+}
+
+#[tokio::test]
+async fn empty_tags_spawn_nothing() {
+    let dir = home(Some(CLASSIFICATION), &[]);
+    let mut request = request();
+    request.tags.clear();
+    let result = ClaudeCodeClassifier::new(config(dir.path()))
+        .classify(&request)
+        .await;
+    assert_eq!(
+        result,
+        Err(ClassifierError::Failed {
+            detail: "classifier_no_tags".into()
+        })
+    );
+    assert!(!dir.path().join("ran").exists());
+}
+
+#[test]
+fn classifier_debug_hides_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let classifier = ClaudeCodeClassifier::new(config(dir.path()));
+    let debug = format!("{classifier:?}");
+    assert!(!debug.contains(TOKEN));
+    assert!(debug.contains("claude-haiku-5-5"));
+}
+
+/// Polls for up to 2 s until the process the fake wrote in `pid` is gone.
+async fn gone(home: &Path) -> bool {
+    for _ in 0..40 {
+        if !alive(home) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn runs_in_home() {
+    let dir = home(Some(CLASSIFICATION), &[]);
+    classify(config(dir.path())).await.unwrap();
+    let expected = dir.path().canonicalize().unwrap();
+    assert_eq!(
+        read(dir.path(), "pwd").trim_end(),
+        expected.to_str().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn result_read_before_a_late_timeout_counts() {
+    let dir = home(Some(CLASSIFICATION), &[("close_stdout", ""), ("sleep", "")]);
+    let mut config = config(dir.path());
+    config.timeout = Duration::from_millis(300);
+    let result = classify(config).await;
+    assert!(
+        matches!(result, Ok(ClassifierOutcome::Classified { .. })),
+        "{result:?}"
+    );
+    assert!(!alive(dir.path()));
+}
+
+#[tokio::test]
+async fn dropped_call_kills_the_child() {
+    let dir = home(None, &[("sleep", "")]);
+    let outer =
+        tokio::time::timeout(Duration::from_millis(300), classify(config(dir.path()))).await;
+    assert!(outer.is_err(), "the call should still be running");
+    assert!(gone(dir.path()).await);
+}
+
+#[tokio::test]
+async fn child_that_never_reads_stdin_does_not_block() {
+    let dir = home(None, &[("noread", "")]);
+    let mut config = config(dir.path());
+    config.timeout = Duration::from_millis(300);
+    config.max_body_chars = MaxBodyChars::MAX;
+    let mut request = request();
+    // 4-byte characters: the rendered body is well past a 64 KiB pipe
+    // buffer even once cut to `MaxBodyChars::MAX` characters.
+    request.mail.body = "\u{1D538}".repeat(50_000);
+    assert_eq!(request.mail.body.len(), 200_000);
+    let started = Instant::now();
+    let result = ClaudeCodeClassifier::new(config).classify(&request).await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(unavailable_detail(result), "claude_code_timeout");
+    assert!(!alive(dir.path()));
+}

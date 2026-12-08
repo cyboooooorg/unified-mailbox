@@ -8,10 +8,11 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use classifier_prompt::MaxBodyChars;
 use claude_api::{ClaudeApiConfig, ClaudeModel, DEFAULT_BASE_URL, DEFAULT_TIMEOUT, Effort};
+use claude_code::ClaudeCodeConfig;
 use domain::{
     AuditRetention, Budget, SpamConfidence, SpamPolicy, TagError, TagKey, TrustedPattern,
     TrustedPatternError,
@@ -22,6 +23,8 @@ use tracing_subscriber::EnvFilter;
 
 const DEFAULT_DATA_DIR: &str = "./data";
 const DATABASE_FILE: &str = "unified-mailbox.db";
+/// The Claude Code CLI's home, under `DATA_DIR`.
+const CLAUDE_CODE_HOME: &str = "claude-code";
 const KEY_FILE_NAME: &str = "secret.key";
 const DEFAULT_SPAM_THRESHOLD: u8 = 90;
 const DEFAULT_LOG_FILTER: &str = "info";
@@ -29,7 +32,7 @@ const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8000";
 
 /// Every variable [`Config::from_vars`] reads. A process variable of one
 /// of these names whose value is not valid UTF-8 is an error, not skipped.
-pub const KNOWN_VARIABLES: [&str; 17] = [
+pub const KNOWN_VARIABLES: [&str; 19] = [
     "DATA_DIR",
     "KEY_FILE",
     "DRY_RUN",
@@ -47,6 +50,8 @@ pub const KNOWN_VARIABLES: [&str; 17] = [
     "CLAUDE_BUDGET",
     "MAX_BODY_CHARS",
     "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_PATH",
 ];
 
 /// Everything the server reads from its configuration.
@@ -78,6 +83,8 @@ pub struct Config {
 pub enum ClassifierConfig {
     /// Claude through the Messages API.
     AnthropicApi(ClaudeApiConfig),
+    /// Claude through the Claude Code CLI, on a subscription.
+    ClaudeCode(ClaudeCodeConfig),
 }
 
 /// One invalid variable.
@@ -134,7 +141,7 @@ impl Config {
         let listen_addr = parser.socket_addr("LISTEN_ADDR", DEFAULT_LISTEN_ADDR);
         let client_dir = parser.client_dir("CLIENT_DIR");
         let audit_retention = parser.audit_retention("AUDIT_RETENTION_DAYS");
-        let classifier = parser.classifier();
+        let classifier = parser.classifier(&data_dir);
         let budget = parser.budget("CLAUDE_BUDGET");
 
         if !parser.errors.is_empty() {
@@ -369,18 +376,20 @@ impl Parser<'_> {
 
     /// The classifier backend and its settings. The API key is wrapped in
     /// a `Secret` and never quoted in an error.
-    fn classifier(&mut self) -> ClassifierConfig {
-        match self.get("CLASSIFIER_BACKEND") {
-            None | Some("anthropic-api") => {}
+    fn classifier(&mut self, data_dir: &Path) -> ClassifierConfig {
+        let claude_code = match self.get("CLASSIFIER_BACKEND") {
+            None | Some("anthropic-api") => false,
+            Some("claude-code") => true,
             Some(value) => {
                 let value = value.to_owned();
                 self.fail(
                     "CLASSIFIER_BACKEND",
                     &value,
-                    "a classifier backend (anthropic-api)",
+                    "a classifier backend (anthropic-api, claude-code)",
                 );
+                false
             }
-        }
+        };
         let model = match self.get("CLAUDE_MODEL").map(str::to_owned) {
             None => ClaudeModel::DEFAULT,
             Some(value) => ClaudeModel::from_str_exact(&value).unwrap_or_else(|| {
@@ -433,6 +442,48 @@ impl Parser<'_> {
                     None
                 }
             });
+        let token = self
+            .get("CLAUDE_CODE_OAUTH_TOKEN")
+            .map(str::to_owned)
+            .and_then(|token| {
+                if token.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+                    Some(Secret::new(token))
+                } else {
+                    // Never quote the value: it is a secret.
+                    self.errors.push(ConfigError {
+                        variable: "CLAUDE_CODE_OAUTH_TOKEN",
+                        message: "is not a valid token (visible ASCII characters only)".to_owned(),
+                    });
+                    None
+                }
+            });
+        let program = self.get("CLAUDE_CODE_PATH").map_or_else(
+            || PathBuf::from(claude_code::DEFAULT_PROGRAM),
+            |value| {
+                let path = PathBuf::from(value);
+                // A bare name is looked up in `PATH`; a path is fixed now,
+                // the CLI runs from another directory.
+                if value.contains('/') {
+                    std::path::absolute(&path).unwrap_or(path)
+                } else {
+                    path
+                }
+            },
+        );
+        if claude_code {
+            return ClassifierConfig::ClaudeCode(ClaudeCodeConfig {
+                token,
+                program,
+                model,
+                effort,
+                max_body_chars,
+                home: std::path::absolute(data_dir.join(CLAUDE_CODE_HOME))
+                    .unwrap_or_else(|_| data_dir.join(CLAUDE_CODE_HOME)),
+                // Set by `main`, from the process environment.
+                search_path: None,
+                timeout: claude_code::DEFAULT_TIMEOUT,
+            });
+        }
         ClassifierConfig::AnthropicApi(ClaudeApiConfig {
             api_key,
             model,
@@ -506,7 +557,9 @@ mod tests {
         assert_eq!(config.listen_addr, "127.0.0.1:8000".parse().unwrap());
         assert_eq!(config.client_dir, None);
         assert_eq!(config.audit_retention.days(), 30);
-        let ClassifierConfig::AnthropicApi(classifier) = &config.classifier;
+        let ClassifierConfig::AnthropicApi(classifier) = &config.classifier else {
+            panic!("expected the anthropic-api backend");
+        };
         assert_eq!(classifier.model, ClaudeModel::Haiku55);
         assert_eq!(classifier.effort, Effort::Low);
         assert_eq!(classifier.max_body_chars.get(), 2_000);
@@ -514,8 +567,127 @@ mod tests {
     }
 
     fn classifier(config: &Config) -> &ClaudeApiConfig {
-        let ClassifierConfig::AnthropicApi(classifier) = &config.classifier;
+        let ClassifierConfig::AnthropicApi(classifier) = &config.classifier else {
+            panic!("expected the anthropic-api backend");
+        };
         classifier
+    }
+
+    fn claude_code(config: &Config) -> &claude_code::ClaudeCodeConfig {
+        let ClassifierConfig::ClaudeCode(classifier) = &config.classifier else {
+            panic!("expected the claude-code backend");
+        };
+        classifier
+    }
+
+    #[test]
+    fn claude_code_backend_parsed() {
+        let config = Config::from_vars(&vars(&[
+            ("CLASSIFIER_BACKEND", "claude-code"),
+            ("CLAUDE_MODEL", "claude-sonnet-5-5"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", " test-token-not-real "),
+            ("DATA_DIR", "/srv/um"),
+        ]))
+        .unwrap();
+        let classifier = claude_code(&config);
+        assert_eq!(classifier.model.as_str(), "claude-sonnet-5-5");
+        assert_eq!(
+            classifier.token.as_ref().unwrap().expose(),
+            "test-token-not-real"
+        );
+        assert_eq!(classifier.program, Path::new("claude"));
+        assert_eq!(classifier.home, Path::new("/srv/um/claude-code"));
+        assert_eq!(classifier.timeout, std::time::Duration::from_secs(120));
+        assert_eq!(classifier.search_path, None);
+
+        let config = Config::from_vars(&vars(&[
+            ("CLASSIFIER_BACKEND", "claude-code"),
+            ("CLAUDE_CODE_PATH", "/opt/claude/bin/claude"),
+            ("PATH", "/usr/local/bin:/usr/bin"),
+        ]))
+        .unwrap();
+        let classifier = claude_code(&config);
+        assert_eq!(classifier.program, Path::new("/opt/claude/bin/claude"));
+        // `PATH` is read by `main`, not by the parser.
+        assert_eq!(classifier.search_path, None);
+        assert!(classifier.token.is_none());
+    }
+
+    #[test]
+    fn claude_code_paths_are_absolute() {
+        let config = Config::from_vars(&vars(&[
+            ("CLASSIFIER_BACKEND", "claude-code"),
+            ("DATA_DIR", "./data"),
+            ("CLAUDE_CODE_PATH", "./bin/claude"),
+        ]))
+        .unwrap();
+        let classifier = claude_code(&config);
+        assert!(classifier.home.is_absolute(), "{:?}", classifier.home);
+        assert!(classifier.home.ends_with("data/claude-code"));
+        assert!(classifier.program.is_absolute(), "{:?}", classifier.program);
+        assert!(classifier.program.ends_with("bin/claude"));
+        for value in ["claude", "  "] {
+            let config = Config::from_vars(&vars(&[
+                ("CLASSIFIER_BACKEND", "claude-code"),
+                ("CLAUDE_CODE_PATH", value),
+            ]))
+            .unwrap();
+            assert_eq!(
+                claude_code(&config).program,
+                Path::new("claude"),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_api_key_is_refused_with_the_claude_code_backend() {
+        let errs = errors(&[
+            ("CLASSIFIER_BACKEND", "claude-code"),
+            ("ANTHROPIC_API_KEY", "with space"),
+        ]);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].variable, "ANTHROPIC_API_KEY");
+    }
+
+    #[test]
+    fn blank_token_is_none() {
+        let config = Config::from_vars(&vars(&[
+            ("CLASSIFIER_BACKEND", "claude-code"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "   "),
+        ]))
+        .unwrap();
+        assert!(claude_code(&config).token.is_none());
+    }
+
+    #[test]
+    fn token_with_invalid_characters_is_rejected_without_quoting_it() {
+        for token in ["abc\u{7f}def", "cl\u{e9}", "with space", "tab\ttoken"] {
+            let errs = errors(&[("CLAUDE_CODE_OAUTH_TOKEN", token)]);
+            assert_eq!(errs.len(), 1, "{token:?}");
+            assert_eq!(errs[0].variable, "CLAUDE_CODE_OAUTH_TOKEN");
+            assert_eq!(
+                errs[0].message,
+                "is not a valid token (visible ASCII characters only)"
+            );
+            assert!(!format!("{:?} {}", errs[0], errs[0]).contains(token.trim()));
+        }
+    }
+
+    #[test]
+    fn token_never_in_errors_or_debug() {
+        let token = "test-token-not-real-0001";
+        let pairs = [
+            ("CLASSIFIER_BACKEND", "claude-code"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", token),
+            ("CLAUDE_MODEL", "nope"),
+            ("MAX_BODY_CHARS", "1"),
+        ];
+        for error in errors(&pairs) {
+            assert!(!format!("{error:?} {error}").contains(token));
+        }
+        let config = Config::from_vars(&vars(&pairs[..2])).unwrap();
+        assert!(!format!("{config:?}").contains(token));
     }
 
     #[test]
@@ -559,7 +731,7 @@ mod tests {
         for (name, value, allowed) in [
             ("CLAUDE_MODEL", "claude-3-haiku", "claude-haiku-5-5"),
             ("CLAUDE_EFFORT", "max", "low"),
-            ("CLASSIFIER_BACKEND", "claude-code", "anthropic-api"),
+            ("CLASSIFIER_BACKEND", "claude-cli", "claude-code"),
         ] {
             let errs = errors(&[(name, value)]);
             assert_eq!(errs.len(), 1, "{name}");

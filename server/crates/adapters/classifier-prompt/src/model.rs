@@ -1,4 +1,4 @@
-//! The models and effort levels the adapter accepts.
+//! The models and effort levels the Claude classifier adapters accept.
 
 /// A Claude model the classifier can call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,8 +25,10 @@ impl ClaudeModel {
         Self::ALL.into_iter().find(|m| m.as_str() == s)
     }
 
-    /// Whether a stronger model exists to retry with: false for Haiku,
-    /// the default and cheapest model, which is the last resort itself.
+    /// Whether a stronger model exists to retry with: false for Haiku, the
+    /// default and cheapest model, which is the last resort itself.
+    ///
+    /// Used by the API adapter only.
     pub fn has_fallback(self) -> bool {
         self != Self::Haiku55
     }
