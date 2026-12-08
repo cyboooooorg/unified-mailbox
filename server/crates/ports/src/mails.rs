@@ -16,14 +16,6 @@ use domain::{
 use crate::classifier::Billing;
 use crate::devices::RepositoryError;
 
-/// The classifier's answer as stored, with the time it was given.
-/// `classified_at` is also set for a refusal (the time of the answer).
-#[derive(Clone, Debug, PartialEq)]
-pub struct StoredClassification {
-    pub classification: Classification,
-    pub classified_at: DateTime<Utc>,
-}
-
 /// What the classifier call used and how it was billed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredUsage {
@@ -45,7 +37,10 @@ pub struct NewMail {
     /// `Some(Unknown)` for a refusal, `Some(Tag)` for an adopted or
     /// classified mail, `None` otherwise.
     pub category: Option<Category>,
-    pub classification: Option<StoredClassification>,
+    pub classification: Option<Classification>,
+    /// When the classifier answered: set for a classified, refused or
+    /// truncated mail (a refusal has no `classification`), `None` otherwise.
+    pub classified_at: Option<DateTime<Utc>>,
     pub usage: Option<StoredUsage>,
     pub ai_outcome: AiOutcome,
     pub action: Option<PlannedAction>,

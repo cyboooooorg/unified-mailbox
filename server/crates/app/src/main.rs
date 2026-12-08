@@ -282,7 +282,6 @@ async fn resume_removals(deps: &Deps) -> Result<usize, ports::RepositoryError> {
     Ok(resumed)
 }
 
-/// The keys of `archive` that no tag has: archiving them would never match.
 /// The engine and model recorded with every classification.
 fn classifier_identity(config: &ClassifierConfig) -> domain::ClassifierIdentity {
     let (engine, model, effort) = match config {
@@ -304,6 +303,7 @@ fn classifier_identity(config: &ClassifierConfig) -> domain::ClassifierIdentity 
     }
 }
 
+/// The keys of `archive` that no tag has: archiving them would never match.
 fn missing_archive_tags(archive: &BTreeSet<TagKey>, tags: &[Tag]) -> Vec<TagKey> {
     archive
         .iter()

@@ -1551,11 +1551,12 @@ struct MailsState {
     fail_next: Option<RepositoryError>,
     gone: Vec<AccountId>,
     vanish_on_record: bool,
+    already_known_on_insert: bool,
 }
 
 /// A [`MailRepository`] in memory: rows in insertion order, with the audit
-/// entries completed as the SQLite adapter does (`resource_id` is the mail
-/// id).
+/// entries completed as the SQLite adapter does on `insert` (`resource_id`
+/// is the mail id); `record_action` keeps the entry as given.
 #[derive(Debug, Default)]
 pub struct InMemoryMails(Mutex<MailsState>);
 
@@ -1579,6 +1580,12 @@ impl InMemoryMails {
     /// the account is removed meanwhile: `record_action` returns `NotFound`.
     pub fn vanish_on_record(&self) {
         self.0.lock().unwrap().vanish_on_record = true;
+    }
+
+    /// `insert` reports `AlreadyKnown` while `exists` says no: a concurrent
+    /// run stored the mail between the two calls.
+    pub fn already_known_on_insert(&self) {
+        self.0.lock().unwrap().already_known_on_insert = true;
     }
 
     /// The stored mails with the result recorded for each, if any.
@@ -1621,6 +1628,9 @@ impl MailRepository for InMemoryMails {
         if state.gone.contains(&mail.meta.account) {
             return Ok(Inserted::AccountGone);
         }
+        if state.already_known_on_insert {
+            return Ok(Inserted::AlreadyKnown);
+        }
         if state.rows.iter().any(|(_, m, _)| {
             m.meta.account == mail.meta.account && m.meta.provider_id == mail.meta.provider_id
         }) {
@@ -1655,7 +1665,7 @@ impl MailRepository for InMemoryMails {
             .ok_or(RecordError::NotFound)?;
         row.2 = Some(result);
         if let Some(entry) = audit {
-            state.audit.push(entry.resource_id(id.to_string()));
+            state.audit.push(entry);
         }
         Ok(())
     }

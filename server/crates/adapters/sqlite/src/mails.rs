@@ -107,13 +107,13 @@ impl MailRepository for Store {
         .bind(meta.locked)
         .bind(meta.locked)
         .bind(mail.category.as_ref().map(category_code))
-        .bind(classification.map(|c| c.classification.priority.as_code()))
-        .bind(classification.is_some_and(|c| c.classification.needs_reply))
-        .bind(classification.is_some_and(|c| c.classification.is_phishing))
-        .bind(classification.map(|c| i64::from(c.classification.spam_confidence.get())))
-        .bind(classification.map(|c| c.classification.summary.as_str()))
-        .bind(classification.map(|c| c.classification.reason.as_str()))
-        .bind(classification.map(|c| to_db(c.classified_at)))
+        .bind(classification.map(|c| c.priority.as_code()))
+        .bind(classification.is_some_and(|c| c.needs_reply))
+        .bind(classification.is_some_and(|c| c.is_phishing))
+        .bind(classification.map(|c| i64::from(c.spam_confidence.get())))
+        .bind(classification.map(|c| c.summary.as_str()))
+        .bind(classification.map(|c| c.reason.as_str()))
+        .bind(mail.classified_at.map(to_db))
         .bind(usage.and_then(|u| u.model.as_deref()))
         .bind(usage.map_or(0, |u| u.input_tokens as i64))
         .bind(usage.map_or(0, |u| u.output_tokens as i64))
@@ -144,7 +144,8 @@ impl MailRepository for Store {
         let mut tx = self.write().begin().await.map_err(fail)?;
         let updated = sqlx::query(
             "UPDATE mails SET action_status = ?, location = ?, folder_path = ?, \
-             provider_id = ?, review = ?, \
+             provider_id = ?, \
+             review = CASE WHEN ? IS NULL THEN review ELSE ? END, \
              review_at = CASE WHEN ? IS NULL THEN review_at ELSE ? END \
              WHERE id = ?",
         )
@@ -152,6 +153,7 @@ impl MailRepository for Store {
         .bind(result.location.code())
         .bind(result.location.folder_path().map(|p| p.to_path_string()))
         .bind(result.provider_id.as_str())
+        .bind(result.review.map(|r| r.code()))
         .bind(result.review.map(|r| r.code()))
         .bind(result.review.map(|r| r.code()))
         .bind(to_db(result.at))
@@ -175,11 +177,11 @@ impl MailRepository for Store {
 mod tests {
     use chrono::{DateTime, TimeZone, Utc};
     use domain::{
-        ActionStatus, Actor, AiOutcome, AuditAction, Classification, ClassifierEngine,
-        ClassifierIdentity, Details, EmailAddress, FolderPath, Location, MailMeta, MessageKey,
-        PlannedAction, Priority, Resource, Review, SpamConfidence,
+        ActionStatus, Actor, AiOutcome, AuditAction, AuditValue, Changes, Classification,
+        ClassifierEngine, ClassifierIdentity, Details, EmailAddress, FolderPath, Location,
+        MailMeta, MessageKey, PlannedAction, Priority, Resource, Review, SpamConfidence,
     };
-    use ports::{AuditLog, AuditQuery, Billing, StoredClassification, StoredUsage};
+    use ports::{AuditLog, AuditQuery, Billing, StoredUsage};
     use serde_json::{Value, json};
 
     use super::*;
@@ -230,18 +232,16 @@ mod tests {
             body: "body".into(),
             source: Location::Inbox,
             category: Some(Category::Tag(TagKey::from_stored("spam").unwrap())),
-            classification: Some(StoredClassification {
-                classification: Classification {
-                    category: TagKey::from_stored("spam").unwrap(),
-                    priority: Priority::Low,
-                    needs_reply: false,
-                    is_phishing: true,
-                    spam_confidence: SpamConfidence::clamped(93),
-                    summary: "A summary".into(),
-                    reason: "A reason".into(),
-                },
-                classified_at: t0(),
+            classification: Some(Classification {
+                category: TagKey::from_stored("spam").unwrap(),
+                priority: Priority::Low,
+                needs_reply: false,
+                is_phishing: true,
+                spam_confidence: SpamConfidence::clamped(93),
+                summary: "A summary".into(),
+                reason: "A reason".into(),
             }),
+            classified_at: Some(t0()),
             usage: Some(StoredUsage {
                 model: Some("model-a".into()),
                 input_tokens: 120,
@@ -261,12 +261,13 @@ mod tests {
             Resource::Mail,
             AuditAction::Classified,
         )
-        .details(
-            Details::new()
-                .with("category", "spam")
-                .with("is_phishing", true)
-                .with("needs_reply", false),
-        )
+        .changes(Changes::created([
+            ("category", AuditValue::from("spam")),
+            ("priority", AuditValue::from("low")),
+            ("needs_reply", AuditValue::Bool(false)),
+            ("is_phishing", AuditValue::Bool(true)),
+            ("spam_confidence", AuditValue::Int(93)),
+        ]))
     }
 
     fn moved_entry(id: MailId) -> AuditEntry {
@@ -446,6 +447,7 @@ mod tests {
         let mut mail = classified(a, "m1");
         mail.category = Some(Category::Unknown);
         mail.classification = None;
+        mail.classified_at = Some(t0());
         mail.ai_outcome = AiOutcome::Refused;
         mail.action = Some(PlannedAction::None);
         mail.action_status = Some(ActionStatus::Applied);
@@ -456,6 +458,11 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(row, ("unknown".into(), "refused".into(), None));
+        let at: Option<String> = sqlx::query_scalar("SELECT classified_at FROM mails")
+            .fetch_one(store.read())
+            .await
+            .unwrap();
+        assert_eq!(at, Some(to_db(t0())));
         store.close().await;
     }
 
@@ -548,6 +555,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn record_action_without_review_keeps_the_review() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        store
+            .record_action(id, result(Location::Inbox, Some(Review::Rescued)), None)
+            .await
+            .unwrap();
+        store
+            .record_action(id, result(Location::Inbox, None), None)
+            .await
+            .unwrap();
+        let row: (String, String) = sqlx::query_as("SELECT review, review_at FROM mails")
+            .fetch_one(store.read())
+            .await
+            .unwrap();
+        assert_eq!(row, ("rescued".into(), to_db(t0())));
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn record_action_rescue_sets_review_at() {
         let (store, _dir, a) = store_with_account().await;
         let id = stored(&store, a, "m1").await;
@@ -616,6 +643,16 @@ mod tests {
         };
         let page = store.list(&query).await.unwrap();
         assert_eq!(page.items.len(), 1);
+        // Values that are not JSON text must not break the search.
+        for q in ["true", "1"] {
+            store
+                .list(&AuditQuery {
+                    q: Some(q.into()),
+                    ..query.clone()
+                })
+                .await
+                .unwrap();
+        }
         let entry = &page.items[0].entry;
         assert_eq!(entry.action, AuditAction::Classified);
         // The actor detail comes back through the reader.

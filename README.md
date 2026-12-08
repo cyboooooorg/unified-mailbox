@@ -225,7 +225,8 @@ The month turns at 00:00 UTC.
   without a category.
 - The code decides the move from the classification, never the model:
   junk at or above `SPAM_THRESHOLD`, archive for `ARCHIVE_CATEGORIES`,
-  and senders the mailbox already knows are spared junk.
+  and, while `PROTECT_KNOWN_SENDERS` is on, senders the mailbox already
+  knows (and whose mail passed DMARC) are spared junk.
 - The decision is stored first, then applied (tag, then move), and the
   audit log records the classification and the move.
 - With `DRY_RUN=true` (the default) the decision is stored as
