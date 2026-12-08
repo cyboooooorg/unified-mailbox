@@ -585,7 +585,11 @@ mod tests {
         .unwrap();
         legit(&store, acc, &[("provider_id", "'l1'")]).await;
         legit(&store, acc, &[("provider_id", "'l2'")]).await;
-        for sender in ["sent@example.com", "rescued@example.com", "papa@example.com"] {
+        for sender in [
+            "sent@example.com",
+            "rescued@example.com",
+            "papa@example.com",
+        ] {
             assert!(known(&store, sender).await, "{sender} before the removal");
         }
         sqlx::query("UPDATE accounts SET removing_at = ?")
@@ -593,7 +597,11 @@ mod tests {
             .execute(store.write())
             .await
             .unwrap();
-        for sender in ["sent@example.com", "rescued@example.com", "papa@example.com"] {
+        for sender in [
+            "sent@example.com",
+            "rescued@example.com",
+            "papa@example.com",
+        ] {
             assert!(!known(&store, sender).await, "{sender} during the removal");
         }
     }
