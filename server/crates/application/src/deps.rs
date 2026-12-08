@@ -1,16 +1,19 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use domain::{AuditRetention, TagKey, TrustedPattern};
+use domain::{
+    AccountId, AuditRetention, ClassifierIdentity, Mode, ProviderMailId, SpamPolicy, TagKey,
+    TrustedPattern,
+};
 
 use crate::accounts::PendingAuthorizations;
-use crate::classifier::ClassifierGate;
+use crate::classifier::{ClassifierGate, MailFailures};
 use crate::jobs::UnsavedJobEnds;
 use crate::mail::MailConnectors;
 use ports::{
     AccountRepository, AuditLog, ClassifierSpendRepository, Clock, DeviceRepository, EventBus,
-    JobRepository, KnownSenders, SecretGenerator, SettingsRepository, Sleeper, TagRepository,
-    TrustedSenderRepository,
+    JobRepository, KnownSenders, MailRepository, SecretGenerator, SettingsRepository, Sleeper,
+    TagRepository, TrustedSenderRepository,
 };
 
 /// What the use cases need, injected by `app`.
@@ -46,4 +49,16 @@ pub struct Deps {
     pub pending: Arc<PendingAuthorizations>,
     /// The timer the use cases race a call against.
     pub sleeper: Arc<dyn Sleeper>,
+    /// The mails processed, with the decision taken for each.
+    pub mails: Arc<dyn MailRepository>,
+    /// Whether automatic actions touch the mailbox (`DRY_RUN`).
+    pub mode: Mode,
+    /// `SPAM_THRESHOLD`, `ARCHIVE_CATEGORIES` and the known-sender
+    /// protection: what `decide` applies. Its `archive` is the same set as
+    /// `archive_tags`.
+    pub spam_policy: SpamPolicy,
+    /// Which engine and model classify, recorded in the audit log.
+    pub classifier_identity: ClassifierIdentity,
+    /// Classification failures per mail, in memory, shared by every run.
+    pub mail_failures: Arc<MailFailures<(AccountId, ProviderMailId)>>,
 }

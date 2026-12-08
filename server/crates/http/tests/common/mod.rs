@@ -169,6 +169,11 @@ fn harness_full(
             accounts: accounts.clone(),
             pending: std::sync::Arc::new(application::PendingAuthorizations::new()),
             sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
+            mails: application::testing::InMemoryMails::new(),
+            mode: domain::Mode::DryRun,
+            spam_policy: application::testing::spam_policy(),
+            classifier_identity: application::testing::classifier_identity(),
+            mail_failures: Default::default(),
         },
         shutdown_rx,
     );

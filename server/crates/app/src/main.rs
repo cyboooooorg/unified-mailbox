@@ -154,6 +154,15 @@ async fn main() -> ExitCode {
         accounts: store.clone(),
         pending: Arc::new(application::PendingAuthorizations::new()),
         sleeper: Arc::new(system::TokioSleeper),
+        mails: store.clone(),
+        mode: if config.dry_run {
+            domain::Mode::DryRun
+        } else {
+            domain::Mode::Active
+        },
+        spam_policy: config.spam.clone(),
+        classifier_identity: classifier_identity(&config.classifier),
+        mail_failures: Arc::new(application::MailFailures::new()),
     };
 
     let code = match command {
@@ -274,6 +283,27 @@ async fn resume_removals(deps: &Deps) -> Result<usize, ports::RepositoryError> {
 }
 
 /// The keys of `archive` that no tag has: archiving them would never match.
+/// The engine and model recorded with every classification.
+fn classifier_identity(config: &ClassifierConfig) -> domain::ClassifierIdentity {
+    let (engine, model, effort) = match config {
+        ClassifierConfig::AnthropicApi(c) => (
+            domain::ClassifierEngine::Api,
+            c.model.as_str(),
+            c.effort.as_str(),
+        ),
+        ClassifierConfig::ClaudeCode(c) => (
+            domain::ClassifierEngine::ClaudeCode,
+            c.model.as_str(),
+            c.effort.as_str(),
+        ),
+    };
+    domain::ClassifierIdentity {
+        engine,
+        model: model.to_owned(),
+        effort: Some(effort.to_owned()),
+    }
+}
+
 fn missing_archive_tags(archive: &BTreeSet<TagKey>, tags: &[Tag]) -> Vec<TagKey> {
     archive
         .iter()
@@ -494,6 +524,11 @@ mod tests {
             accounts: application::testing::InMemoryAccounts::new(),
             pending: std::sync::Arc::new(application::PendingAuthorizations::new()),
             sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
+            mails: application::testing::InMemoryMails::new(),
+            mode: domain::Mode::DryRun,
+            spam_policy: application::testing::spam_policy(),
+            classifier_identity: application::testing::classifier_identity(),
+            mail_failures: Default::default(),
         };
         (deps, jobs)
     }

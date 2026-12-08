@@ -1,0 +1,1310 @@
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use domain::{
+    AccountId, ActionStatus, Actor, AiOutcome, AuditAction, AuditEntry, AuditValue, Category,
+    Changes, Classification, DecisionInput, Location, MailId, Move, PlannedAction, ProviderMailId,
+    Resource, Review, Tag, TagKey, decide,
+};
+use ports::{
+    ActionResult, ClassifierError, ClassifierOutcome, ClassifyRequest, Inserted, MailProvider,
+    MailProviderError, MailToClassify, NewMail, RecordError, RepositoryError, StoredClassification,
+    StoredUsage, Usage,
+};
+use tracing::warn;
+
+use crate::Deps;
+use crate::classifier::{GateError, Verdict};
+use crate::senders::{SenderStanding, Standing};
+use crate::settings::EffectiveLanguage;
+
+/// Characters of a body kept: the classifier cuts it further, the
+/// database only needs enough to search and to show.
+const BODY_MAX_CHARS: usize = 50_000;
+
+/// One mail to process, as the sync found it.
+pub struct MailToProcess {
+    pub account: AccountId,
+    /// The account's mailbox.
+    pub provider: Arc<dyn MailProvider>,
+    pub id: ProviderMailId,
+    /// False for a mail older than the window the sync classifies: it is
+    /// stored, and adopted when it carries a live tag, but Claude is not
+    /// asked.
+    pub ask_classifier: bool,
+}
+
+/// Why a mail was not stored: the sync offers it again later.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeferReason {
+    /// The classifier is paused after a failure.
+    Paused { until: DateTime<Utc> },
+    /// The classifier is unavailable (not counted against the mail).
+    Unavailable,
+    /// The classifier's spend could not be read.
+    Storage,
+    /// The classifier failed on this mail, and has tries left.
+    FailedRetry,
+}
+
+/// What became of a mail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Processed {
+    /// Stored already: nothing was fetched.
+    AlreadyKnown,
+    /// The account was removed meanwhile: nothing was written.
+    AccountGone,
+    /// Not stored; the sync tries again later.
+    Deferred(DeferReason),
+    Stored {
+        mail: MailId,
+        outcome: AiOutcome,
+        /// What the code planned; `None` for a mail that was not decided.
+        action: Option<PlannedAction>,
+        /// How the action stands; `None` when there is no action.
+        status: Option<ActionStatus>,
+        /// The provider error that failed the action, so the sync can
+        /// react (`Reconnect` marks the account).
+        apply_error: Option<MailProviderError>,
+    },
+}
+
+/// Why a mail could not be processed at all.
+#[derive(Debug, thiserror::Error)]
+pub enum ProcessError {
+    /// The mail could not be read: the sync handles `Reconnect`,
+    /// `NotFound` and `Unavailable`.
+    #[error(transparent)]
+    Provider(MailProviderError),
+    #[error(transparent)]
+    Storage(RepositoryError),
+}
+
+/// What the classifier step settled, before anything is stored.
+struct Judgment {
+    category: Option<Category>,
+    outcome: AiOutcome,
+    /// Set for a classified mail only: the one `decide` runs on.
+    classification: Option<Classification>,
+    /// Set whenever the classifier answered, even to refuse.
+    usage: Option<Usage>,
+}
+
+impl Judgment {
+    fn without_ai(outcome: AiOutcome) -> Judgment {
+        Judgment {
+            category: None,
+            outcome,
+            classification: None,
+            usage: None,
+        }
+    }
+}
+
+enum Judged {
+    Done(Judgment),
+    Defer(DeferReason),
+}
+
+/// How the action ended.
+struct Applied {
+    status: ActionStatus,
+    location: Location,
+    provider_id: ProviderMailId,
+    review: Option<Review>,
+    error: Option<MailProviderError>,
+}
+
+/// Processes one new mail: reads it, adopts its tag or has Claude classify
+/// it, lets the code decide the move, stores the decision, then applies it
+/// unless the server is in dry-run mode.
+///
+/// The decision is stored before the mailbox is touched, so a crash
+/// between the two leaves a `pending` row to resume rather than a move
+/// that nobody recorded. The model never triggers an action: it answers,
+/// and `decide` picks the move.
+pub struct ProcessMail(Deps);
+
+impl ProcessMail {
+    pub fn new(deps: Deps) -> Self {
+        ProcessMail(deps)
+    }
+
+    pub async fn execute(&self, mail: MailToProcess) -> Result<Processed, ProcessError> {
+        let deps = &self.0;
+        if deps
+            .mails
+            .exists(mail.account, &mail.id)
+            .await
+            .map_err(ProcessError::Storage)?
+        {
+            return Ok(Processed::AlreadyKnown);
+        }
+        let fetched = mail
+            .provider
+            .fetch(&mail.id)
+            .await
+            .map_err(ProcessError::Provider)?;
+        let tags = deps.tags.list().await.map_err(ProcessError::Storage)?;
+        let language = EffectiveLanguage::new(deps.clone())
+            .execute()
+            .await
+            .map_err(ProcessError::Storage)?;
+        let body: String = fetched.body.chars().take(BODY_MAX_CHARS).collect();
+        let meta = &fetched.meta;
+
+        let judgment = match adopted(fetched.tag.as_deref(), &tags) {
+            Some(key) => Judgment {
+                category: Some(Category::Tag(key)),
+                outcome: AiOutcome::Adopted,
+                classification: None,
+                usage: None,
+            },
+            None if !mail.ask_classifier => Judgment::without_ai(AiOutcome::NotAsked),
+            None => {
+                let request = ClassifyRequest {
+                    mail: MailToClassify {
+                        sender: meta.sender.clone(),
+                        sender_name: meta.sender_name.clone(),
+                        recipients: meta.recipients.clone(),
+                        received_at: meta.received_at,
+                        subject: meta.subject.clone(),
+                        has_unsubscribe: fetched.has_unsubscribe,
+                        body: body.clone(),
+                    },
+                    tags,
+                    language,
+                };
+                match self.judge(&mail, &request).await {
+                    Judged::Done(judgment) => judgment,
+                    Judged::Defer(reason) => return Ok(Processed::Deferred(reason)),
+                }
+            }
+        };
+
+        let now = deps.clock.now();
+        let mut action = None;
+        let mut action_status = None;
+        if let Some(classification) = &judgment.classification {
+            let standing = match &meta.sender {
+                Some(sender) => SenderStanding::new(deps.clone())
+                    // The mail is not stored yet: nothing to leave out.
+                    .execute(sender, None)
+                    .await
+                    .map_err(ProcessError::Storage)?,
+                None => Standing {
+                    trusted: false,
+                    known: false,
+                },
+            };
+            let planned = decide(
+                &DecisionInput {
+                    classification,
+                    location: &meta.location,
+                    dmarc_passed: meta.dmarc_passed,
+                    locked: meta.locked,
+                    trusted: standing.trusted,
+                    known_sender: standing.known,
+                },
+                &deps.spam_policy,
+            );
+            action = Some(PlannedAction::from_move(planned.as_ref()));
+            action_status = Some(if deps.mode.applies_automatic_actions() {
+                ActionStatus::Pending
+            } else {
+                ActionStatus::Simulated
+            });
+        }
+
+        let served_model = judgment
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.served_model.clone());
+        let actor = Actor::claude(&deps.classifier_identity, served_model.as_deref());
+        let audit = match (&judgment.category, judgment.outcome) {
+            (Some(category), AiOutcome::Classified | AiOutcome::Refused | AiOutcome::Truncated) => {
+                Some(self.classified_entry(now, &actor, &fetched.meta, category, &judgment))
+            }
+            _ => None,
+        };
+        let new = NewMail {
+            meta: fetched.meta.clone(),
+            message_key: fetched.message_key.clone(),
+            body,
+            source: if meta.location == Location::Junk {
+                Location::Junk
+            } else {
+                Location::Inbox
+            },
+            category: judgment.category.clone(),
+            classification: judgment.classification.clone().map(|classification| {
+                StoredClassification {
+                    classification,
+                    classified_at: now,
+                }
+            }),
+            usage: judgment.usage.as_ref().map(|usage| StoredUsage {
+                model: usage
+                    .served_model
+                    .clone()
+                    .or_else(|| Some(deps.classifier_identity.model.clone())),
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                billing: usage.billing,
+            }),
+            ai_outcome: judgment.outcome,
+            action,
+            action_status,
+        };
+        let stored = match deps
+            .mails
+            .insert(new, audit)
+            .await
+            .map_err(ProcessError::Storage)?
+        {
+            Inserted::Stored(id) => id,
+            Inserted::AlreadyKnown => return Ok(Processed::AlreadyKnown),
+            Inserted::AccountGone => return Ok(Processed::AccountGone),
+        };
+
+        let (Some(classification), Some(ActionStatus::Pending)) =
+            (&judgment.classification, action_status)
+        else {
+            return Ok(Processed::Stored {
+                mail: stored,
+                outcome: judgment.outcome,
+                action,
+                status: action_status,
+                apply_error: None,
+            });
+        };
+
+        let applied = self
+            .apply(
+                &mail,
+                &fetched.meta.location,
+                &classification.category,
+                action.and_then(PlannedAction::as_move),
+            )
+            .await;
+        let moved = applied.status == ActionStatus::Applied && applied.location != meta.location;
+        let entry = moved.then(|| {
+            self.location_entry(
+                deps.clock.now(),
+                &actor,
+                meta,
+                &applied.location,
+                applied.review,
+            )
+        });
+        let result = ActionResult {
+            status: applied.status,
+            location: applied.location,
+            provider_id: applied.provider_id,
+            review: applied.review,
+            at: deps.clock.now(),
+        };
+        match deps.mails.record_action(stored, result, entry).await {
+            Ok(()) => {}
+            Err(RecordError::NotFound) => {
+                warn!(mail = %stored, "mail gone before its action was recorded");
+            }
+            Err(RecordError::Repository(error)) => return Err(ProcessError::Storage(error)),
+        }
+        Ok(Processed::Stored {
+            mail: stored,
+            outcome: judgment.outcome,
+            action,
+            status: Some(applied.status),
+            apply_error: applied.error,
+        })
+    }
+
+    /// Asks the classifier, through the gate, and maps its answer or its
+    /// failure to what is stored or deferred.
+    async fn judge(&self, mail: &MailToProcess, request: &ClassifyRequest) -> Judged {
+        let deps = &self.0;
+        let key = (mail.account, mail.id.clone());
+        match deps.classifier.classify(request).await {
+            Ok(ClassifierOutcome::Classified {
+                classification,
+                usage,
+            }) => {
+                deps.mail_failures.clear(&key);
+                Judged::Done(Judgment {
+                    category: Some(Category::Tag(classification.category.clone())),
+                    outcome: AiOutcome::Classified,
+                    classification: Some(classification),
+                    usage: Some(usage),
+                })
+            }
+            Ok(ClassifierOutcome::NoAnswer { kind, usage }) => {
+                deps.mail_failures.clear(&key);
+                Judged::Done(Judgment {
+                    category: Some(Category::Unknown),
+                    outcome: match kind {
+                        domain::NoAnswer::Refused => AiOutcome::Refused,
+                        domain::NoAnswer::Truncated => AiOutcome::Truncated,
+                    },
+                    classification: None,
+                    usage: Some(usage),
+                })
+            }
+            Err(GateError::Paused { until }) => Judged::Defer(DeferReason::Paused { until }),
+            Err(GateError::Storage(_)) => Judged::Defer(DeferReason::Storage),
+            Err(GateError::OverBudget) => Judged::Done(Judgment::without_ai(AiOutcome::OverBudget)),
+            Err(GateError::Classifier(error)) => match error {
+                ClassifierError::Unavailable { .. } => Judged::Defer(DeferReason::Unavailable),
+                ClassifierError::Rejected { usage, .. } => {
+                    deps.mail_failures.clear(&key);
+                    Judged::Done(Judgment {
+                        usage,
+                        ..Judgment::without_ai(AiOutcome::Rejected)
+                    })
+                }
+                ClassifierError::Failed { .. } => match deps.mail_failures.record(key) {
+                    Verdict::Retry => Judged::Defer(DeferReason::FailedRetry),
+                    Verdict::GiveUp => Judged::Done(Judgment::without_ai(AiOutcome::Failed)),
+                },
+            },
+        }
+    }
+
+    /// Writes the tag, then the move. A failed tag skips the move; a tag
+    /// written and a move that failed counts as failed too: the tag matches
+    /// the stored category, so only the move is missing.
+    async fn apply(
+        &self,
+        mail: &MailToProcess,
+        from: &Location,
+        category: &TagKey,
+        planned: Option<Move>,
+    ) -> Applied {
+        let failed = |error: MailProviderError| {
+            warn!(mail = mail.id.as_str(), %error, "mail action failed");
+            Applied {
+                status: ActionStatus::Failed,
+                location: from.clone(),
+                provider_id: mail.id.clone(),
+                review: None,
+                error: Some(error),
+            }
+        };
+        if let Err(error) = mail.provider.set_tag(&mail.id, Some(category)).await {
+            return failed(error);
+        }
+        let Some(target) = planned else {
+            return Applied {
+                status: ActionStatus::Applied,
+                location: from.clone(),
+                provider_id: mail.id.clone(),
+                review: None,
+                error: None,
+            };
+        };
+        match mail.provider.move_to(&mail.id, from, &target).await {
+            Ok(provider_id) => Applied {
+                status: ActionStatus::Applied,
+                review: (target == Move::Inbox && *from == Location::Junk)
+                    .then_some(Review::Rescued),
+                location: match target {
+                    Move::Inbox => Location::Inbox,
+                    Move::Archive => Location::Archive,
+                    Move::Junk => Location::Junk,
+                    Move::Trash => Location::Trash,
+                    Move::Folder(path) => Location::Folder(path),
+                },
+                provider_id,
+                error: None,
+            },
+            Err(error) => failed(error),
+        }
+    }
+
+    fn classified_entry(
+        &self,
+        at: DateTime<Utc>,
+        actor: &Actor,
+        meta: &domain::MailMeta,
+        category: &Category,
+        judgment: &Judgment,
+    ) -> AuditEntry {
+        let category_code = match category {
+            Category::Tag(key) => key.as_str(),
+            Category::Unknown => TagKey::RESERVED,
+        };
+        let mut fields = vec![("category", AuditValue::from(category_code))];
+        if let Some(c) = &judgment.classification {
+            fields.push(("priority", AuditValue::from(c.priority.as_code())));
+            fields.push(("needs_reply", AuditValue::from(c.needs_reply)));
+            fields.push(("is_phishing", AuditValue::from(c.is_phishing)));
+            fields.push((
+                "spam_confidence",
+                AuditValue::from(i64::from(c.spam_confidence.get())),
+            ));
+        }
+        AuditEntry::new(at, actor, Resource::Mail, AuditAction::Classified)
+            .resource_label(meta.subject.clone())
+            .account_id(meta.account)
+            .changes(Changes::created(fields))
+    }
+
+    fn location_entry(
+        &self,
+        at: DateTime<Utc>,
+        actor: &Actor,
+        meta: &domain::MailMeta,
+        after: &Location,
+        review: Option<Review>,
+    ) -> AuditEntry {
+        let before = &meta.location;
+        let path = |location: &Location| {
+            location
+                .folder_path()
+                .map(|path| path.to_path_string())
+                .map_or(AuditValue::Null, AuditValue::Text)
+        };
+        let action = if review == Some(Review::Rescued) {
+            AuditAction::Rescued
+        } else {
+            AuditAction::Moved
+        };
+        let review = review.map_or(AuditValue::Null, |r| AuditValue::from(r.code()));
+        AuditEntry::new(at, actor, Resource::Mail, action)
+            .resource_label(meta.subject.clone())
+            .account_id(meta.account)
+            .changes(Changes::diff([
+                (
+                    "location",
+                    AuditValue::from(before.code()),
+                    AuditValue::from(after.code()),
+                ),
+                ("folder_path", path(before), path(after)),
+                ("review", AuditValue::Null, review),
+            ]))
+    }
+}
+
+/// The live tag a mail already carries, whatever its case and however old
+/// the mail is: the user, or an earlier run, sorted it.
+fn adopted(carried: Option<&str>, live: &[Tag]) -> Option<TagKey> {
+    let carried = carried?.trim();
+    live.iter()
+        .find(|tag| tag.key.as_str().eq_ignore_ascii_case(carried))
+        .map(|tag| tag.key.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use chrono::{TimeDelta, TimeZone};
+    use domain::{
+        Budget, ClassifierEngine, Cost, EmailAddress, Mode, Month, NoAnswer, Priority,
+        SpamConfidence, SpamPolicy,
+    };
+    use ports::{Billing, FetchedMail, MailRepository, MonthSpend};
+
+    use crate::MailFailures;
+
+    use super::*;
+    use crate::testing::{
+        FakeMailProvider, FakeSleeper, FixedClock, InMemoryAccounts, InMemoryAudit,
+        InMemoryClassifierSpend, InMemoryDevices, InMemoryJobs, InMemoryKnownSenders,
+        InMemoryMails, InMemorySettings, InMemoryTags, InMemoryTrustedSenders, RecordingBus,
+        ScriptedClassifier, SeqSecrets, SleepMode,
+    };
+
+    fn t0() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 8, 10, 0, 0).unwrap()
+    }
+
+    fn key(raw: &str) -> TagKey {
+        TagKey::from_stored(raw).unwrap()
+    }
+
+    fn pid(raw: &str) -> ProviderMailId {
+        ProviderMailId::new(raw).unwrap()
+    }
+
+    fn fetched(id: &str, location: Location) -> FetchedMail {
+        FetchedMail {
+            meta: domain::MailMeta {
+                account: AccountId::new(1),
+                provider_id: pid(id),
+                thread: None,
+                received_at: t0(),
+                sender: Some(EmailAddress::parse("news@example.test").unwrap()),
+                sender_name: Some("News".to_owned()),
+                recipients: vec![EmailAddress::parse("me@example.test").unwrap()],
+                subject: "Invented subject".to_owned(),
+                dmarc_passed: true,
+                is_read: None,
+                locked: false,
+                location,
+            },
+            message_key: None,
+            body: "Invented body.".to_owned(),
+            tag: None,
+            has_unsubscribe: true,
+        }
+    }
+
+    fn usage(served_model: Option<&str>) -> Usage {
+        Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            served_model: served_model.map(str::to_owned),
+            billing: Billing::Api,
+            cost: None,
+        }
+    }
+
+    fn answer(tag: &str, spam: i64) -> Result<ClassifierOutcome, ClassifierError> {
+        answer_served(tag, spam, None)
+    }
+
+    fn answer_served(
+        tag: &str,
+        spam: i64,
+        served_model: Option<&str>,
+    ) -> Result<ClassifierOutcome, ClassifierError> {
+        Ok(ClassifierOutcome::Classified {
+            classification: Classification {
+                category: key(tag),
+                priority: Priority::Low,
+                needs_reply: false,
+                is_phishing: false,
+                spam_confidence: SpamConfidence::clamped(spam),
+                summary: "Invented summary.".to_owned(),
+                reason: "Invented reason.".to_owned(),
+            },
+            usage: usage(served_model),
+        })
+    }
+
+    fn unavailable() -> Result<ClassifierOutcome, ClassifierError> {
+        Err(ClassifierError::Unavailable {
+            detail: "overloaded".to_owned(),
+            retry_at: None,
+        })
+    }
+
+    fn failed() -> Result<ClassifierOutcome, ClassifierError> {
+        Err(ClassifierError::Failed {
+            detail: "boom".to_owned(),
+        })
+    }
+
+    struct Fixture {
+        provider: Arc<FakeMailProvider>,
+        classifier: Arc<ScriptedClassifier>,
+        mails: Arc<InMemoryMails>,
+        known: Arc<InMemoryKnownSenders>,
+        trusted: Arc<InMemoryTrustedSenders>,
+        clock: Arc<FixedClock>,
+        spend: Arc<InMemoryClassifierSpend>,
+        failures: Arc<MailFailures<(AccountId, ProviderMailId)>>,
+        deps: Deps,
+    }
+
+    fn fixture_with(mode: Mode, budget: Budget) -> Fixture {
+        fixture_for(fetched("m1", Location::Inbox), mode, budget)
+    }
+
+    fn fixture_for(mail: FetchedMail, mode: Mode, budget: Budget) -> Fixture {
+        let provider = FakeMailProvider::new();
+        provider.insert(mail);
+        let classifier = Arc::new(ScriptedClassifier::new());
+        let mails = InMemoryMails::new();
+        let known = Arc::new(InMemoryKnownSenders::with(&[]));
+        let trusted = Arc::new(InMemoryTrustedSenders::new());
+        let clock = Arc::new(FixedClock::new(t0()));
+        let spend = Arc::new(InMemoryClassifierSpend::new());
+        let failures = Arc::new(MailFailures::new());
+        let gate = Arc::new(crate::ClassifierGate::new(
+            classifier.clone(),
+            clock.clone(),
+            spend.clone(),
+            Arc::new(RecordingBus::new()),
+            budget,
+        ));
+        let archive: BTreeSet<TagKey> = [key("newsletter")].into();
+        let deps = Deps {
+            repo: Arc::new(InMemoryDevices::new()),
+            clock: clock.clone(),
+            secrets: Arc::new(SeqSecrets::new()),
+            jobs: Arc::new(InMemoryJobs::new()),
+            events: Arc::new(RecordingBus::new()),
+            settings: Arc::new(InMemorySettings::new()),
+            tags: Arc::new(InMemoryTags::with_defaults()),
+            archive_tags: archive.clone(),
+            job_ends: Arc::new(crate::UnsavedJobEnds::new()),
+            trusted_senders: trusted.clone(),
+            known_senders: known.clone(),
+            trusted_config: Default::default(),
+            audit: Arc::new(InMemoryAudit::new()),
+            audit_retention: domain::AuditRetention::DEFAULT,
+            classifier: gate,
+            classifier_spend: spend.clone(),
+            mail: crate::mail::MailConnectors::default(),
+            accounts: InMemoryAccounts::new(),
+            pending: Arc::new(crate::PendingAuthorizations::new()),
+            sleeper: FakeSleeper::new(SleepMode::Never),
+            mails: mails.clone(),
+            mode,
+            spam_policy: SpamPolicy {
+                threshold: SpamConfidence::new(90).unwrap(),
+                archive,
+                protect_known_senders: true,
+            },
+            classifier_identity: crate::testing::classifier_identity(),
+            mail_failures: failures.clone(),
+        };
+        Fixture {
+            provider,
+            classifier,
+            mails,
+            known,
+            trusted,
+            clock,
+            spend,
+            failures,
+            deps,
+        }
+    }
+
+    fn fixture() -> Fixture {
+        fixture_with(Mode::Active, Budget::Unlimited)
+    }
+
+    fn fixture_of(edit: impl FnOnce(&mut FetchedMail)) -> Fixture {
+        let mut mail = fetched("m1", Location::Inbox);
+        edit(&mut mail);
+        fixture_for(mail, Mode::Active, Budget::Unlimited)
+    }
+
+    impl Fixture {
+        async fn process(&self, id: &str, ask: bool) -> Result<Processed, ProcessError> {
+            ProcessMail::new(self.deps.clone())
+                .execute(MailToProcess {
+                    account: AccountId::new(1),
+                    provider: self.provider.clone(),
+                    id: pid(id),
+                    ask_classifier: ask,
+                })
+                .await
+        }
+
+        async fn run(&self) -> Processed {
+            self.process("m1", true).await.unwrap()
+        }
+    }
+
+    fn changes_of(entry: &AuditEntry) -> Vec<(String, AuditValue, AuditValue)> {
+        entry.changes.as_ref().unwrap().iter().cloned().collect()
+    }
+
+    fn text(raw: &str) -> AuditValue {
+        AuditValue::from(raw)
+    }
+
+    fn change(
+        field: &str,
+        before: AuditValue,
+        after: AuditValue,
+    ) -> (String, AuditValue, AuditValue) {
+        (field.to_owned(), before, after)
+    }
+
+    fn stored_of(
+        processed: &Processed,
+    ) -> (AiOutcome, Option<PlannedAction>, Option<ActionStatus>) {
+        match processed {
+            Processed::Stored {
+                outcome,
+                action,
+                status,
+                ..
+            } => (*outcome, *action, *status),
+            other => panic!("expected a stored mail, got {other:?}"),
+        }
+    }
+
+    fn unavailable_error() -> MailProviderError {
+        MailProviderError::Unavailable {
+            detail: "network".to_owned(),
+            retry_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn already_known_does_not_fetch() {
+        let f = fixture();
+        f.classifier.push(answer("work", 0));
+        f.run().await;
+        let calls = f.provider.calls().len();
+        assert_eq!(f.run().await, Processed::AlreadyKnown);
+        assert_eq!(f.provider.calls().len(), calls);
+        assert_eq!(f.classifier.requests().len(), 1);
+
+        let f = fixture();
+        assert_eq!(
+            f.mails
+                .insert(
+                    NewMail {
+                        meta: fetched("m1", Location::Inbox).meta,
+                        message_key: None,
+                        body: String::new(),
+                        source: Location::Inbox,
+                        category: None,
+                        classification: None,
+                        usage: None,
+                        ai_outcome: AiOutcome::NotAsked,
+                        action: None,
+                        action_status: None,
+                    },
+                    None
+                )
+                .await
+                .unwrap(),
+            Inserted::Stored(MailId::new(1))
+        );
+        assert_eq!(f.run().await, Processed::AlreadyKnown);
+        assert!(f.provider.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn adopts_a_live_tag_whatever_case_and_age() {
+        let f = fixture_of(|m| m.tag = Some(" Work ".to_owned()));
+        let processed = f.process("m1", false).await.unwrap();
+        let (outcome, action, status) = stored_of(&processed);
+        assert_eq!(outcome, AiOutcome::Adopted);
+        assert_eq!((action, status), (None, None));
+        let rows = f.mails.rows();
+        assert_eq!(rows[0].1.category, Some(Category::Tag(key("work"))));
+        assert!(rows[0].1.classification.is_none() && rows[0].1.usage.is_none());
+        assert!(f.classifier.requests().is_empty());
+        assert_eq!(f.provider.calls(), vec!["fetch m1".to_owned()]);
+        assert!(f.mails.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ignores_a_dead_tag() {
+        let f = fixture_of(|m| m.tag = Some("oldtag".to_owned()));
+        f.classifier.push(answer("work", 0));
+        let processed = f.run().await;
+        assert_eq!(stored_of(&processed).0, AiOutcome::Classified);
+        assert_eq!(f.classifier.requests().len(), 1);
+        assert_eq!(f.provider.mail("m1").unwrap().tag.as_deref(), Some("work"));
+    }
+
+    #[tokio::test]
+    async fn not_asked_without_tag() {
+        let f = fixture();
+        let processed = f.process("m1", false).await.unwrap();
+        let (outcome, action, status) = stored_of(&processed);
+        assert_eq!((outcome, action, status), (AiOutcome::NotAsked, None, None));
+        assert_eq!(f.mails.rows()[0].1.category, None);
+        assert!(f.classifier.requests().is_empty());
+        assert_eq!(f.provider.calls(), vec!["fetch m1".to_owned()]);
+        assert!(f.mails.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_request_carries_the_mail_the_tags_and_the_unsubscribe_hint() {
+        let f = fixture();
+        f.classifier.push(answer("work", 0));
+        f.run().await;
+        let request = &f.classifier.requests()[0];
+        assert!(request.mail.has_unsubscribe);
+        assert_eq!(request.mail.subject, "Invented subject");
+        assert_eq!(request.mail.body, "Invented body.");
+        assert_eq!(request.language, domain::Language::DEFAULT);
+        let keys: Vec<&str> = request.tags.iter().map(|t| t.key.as_str()).collect();
+        assert!(keys.contains(&"work") && keys.contains(&"newsletter") && keys.contains(&"spam"));
+    }
+
+    #[tokio::test]
+    async fn classified_and_archived() {
+        let f = fixture();
+        f.classifier
+            .push(answer_served("newsletter", 10, Some("served-model")));
+        let processed = f.run().await;
+        let Processed::Stored { mail, .. } = &processed else {
+            panic!("not stored: {processed:?}");
+        };
+        assert_eq!(
+            stored_of(&processed),
+            (
+                AiOutcome::Classified,
+                Some(PlannedAction::Archive),
+                Some(ActionStatus::Applied)
+            )
+        );
+        assert_eq!(
+            f.provider.calls(),
+            vec![
+                "fetch m1".to_owned(),
+                "set_tag m1 Some(\"newsletter\")".to_owned(),
+                "move_to m1 Inbox Archive".to_owned(),
+            ]
+        );
+        let rows = f.mails.rows();
+        assert_eq!(rows[0].0, *mail);
+        let new = &rows[0].1;
+        assert_eq!(new.category, Some(Category::Tag(key("newsletter"))));
+        assert_eq!(new.action, Some(PlannedAction::Archive));
+        assert_eq!(new.action_status, Some(ActionStatus::Pending));
+        assert_eq!(new.source, Location::Inbox);
+        let stored = new.classification.as_ref().unwrap();
+        assert_eq!(stored.classified_at, t0());
+        assert_eq!(stored.classification.spam_confidence.get(), 10);
+        let used = new.usage.as_ref().unwrap();
+        assert_eq!(used.model.as_deref(), Some("served-model"));
+        assert_eq!((used.input_tokens, used.output_tokens), (10, 5));
+        let result = rows[0].2.as_ref().unwrap();
+        assert_eq!(result.status, ActionStatus::Applied);
+        assert_eq!(result.location, Location::Archive);
+        assert_eq!(result.review, None);
+
+        let audit = f.mails.audit();
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[0].action, AuditAction::Classified);
+        assert_eq!(audit[0].resource, Resource::Mail);
+        assert_eq!(audit[0].resource_id.as_deref(), Some("1"));
+        assert_eq!(audit[0].resource_label.as_deref(), Some("Invented subject"));
+        assert_eq!(audit[0].account_id, Some(AccountId::new(1)));
+        assert_eq!(
+            changes_of(&audit[0]),
+            vec![
+                change("category", AuditValue::Null, text("newsletter")),
+                change("priority", AuditValue::Null, text("low")),
+                change("needs_reply", AuditValue::Null, AuditValue::Bool(false)),
+                change("is_phishing", AuditValue::Null, AuditValue::Bool(false)),
+                change("spam_confidence", AuditValue::Null, AuditValue::Int(10)),
+            ]
+        );
+        assert_eq!(audit[1].action, AuditAction::Moved);
+        assert_eq!(
+            changes_of(&audit[1]),
+            vec![change("location", text("inbox"), text("archive"))]
+        );
+        let detail: Vec<_> = audit[0]
+            .actor
+            .detail
+            .as_ref()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(audit[0].actor.kind, domain::ActorKind::Claude);
+        assert_eq!(
+            detail,
+            vec![
+                ("engine".to_owned(), text(ClassifierEngine::Api.code())),
+                ("model".to_owned(), text("invented-model")),
+                ("effort".to_owned(), text("low")),
+                ("served_model".to_owned(), text("served-model")),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_requested_model_is_stored_when_none_was_served() {
+        let f = fixture();
+        f.classifier.push(answer("work", 0));
+        f.run().await;
+        let rows = f.mails.rows();
+        let used = rows[0].1.usage.as_ref().unwrap();
+        assert_eq!(used.model.as_deref(), Some("invented-model"));
+    }
+
+    #[tokio::test]
+    async fn classified_without_move_still_tags() {
+        let f = fixture();
+        f.classifier.push(answer("work", 0));
+        let processed = f.run().await;
+        assert_eq!(
+            stored_of(&processed),
+            (
+                AiOutcome::Classified,
+                Some(PlannedAction::None),
+                Some(ActionStatus::Applied)
+            )
+        );
+        assert_eq!(
+            f.provider.calls(),
+            vec![
+                "fetch m1".to_owned(),
+                "set_tag m1 Some(\"work\")".to_owned()
+            ]
+        );
+        assert_eq!(f.mails.audit().len(), 1);
+        let rows = f.mails.rows();
+        assert_eq!(rows[0].2.as_ref().unwrap().location, Location::Inbox);
+    }
+
+    #[tokio::test]
+    async fn locked_mail_is_tagged_not_moved() {
+        let f = fixture_of(|m| m.meta.locked = true);
+        f.classifier.push(answer("spam", 99));
+        let processed = f.run().await;
+        assert_eq!(stored_of(&processed).1, Some(PlannedAction::None));
+        assert_eq!(
+            f.provider.calls(),
+            vec![
+                "fetch m1".to_owned(),
+                "set_tag m1 Some(\"spam\")".to_owned()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_dmarc_junk_mail_is_rescued() {
+        let f = fixture_of(|m| m.meta.location = Location::Junk);
+        f.trusted.insert_raw("example.test", t0());
+        f.classifier.push(answer("work", 0));
+        let processed = f.run().await;
+        assert_eq!(
+            stored_of(&processed),
+            (
+                AiOutcome::Classified,
+                Some(PlannedAction::Inbox),
+                Some(ActionStatus::Applied)
+            )
+        );
+        assert_eq!(
+            f.provider.calls(),
+            vec![
+                "fetch m1".to_owned(),
+                "set_tag m1 Some(\"work\")".to_owned(),
+                "move_to m1 Junk Inbox".to_owned(),
+            ]
+        );
+        let rows = f.mails.rows();
+        assert_eq!(rows[0].1.source, Location::Junk);
+        let result = rows[0].2.as_ref().unwrap();
+        assert_eq!(result.review, Some(Review::Rescued));
+        assert_eq!(result.location, Location::Inbox);
+        let audit = f.mails.audit();
+        assert_eq!(audit[1].action, AuditAction::Rescued);
+        assert_eq!(
+            changes_of(&audit[1]),
+            vec![
+                change("location", text("junk"), text("inbox")),
+                change("review", AuditValue::Null, text("rescued")),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mail_in_a_user_folder_is_only_tagged() {
+        let path = domain::FolderPath::parse("Clients/Acme").unwrap();
+        let f = fixture_of(|m| m.meta.location = Location::Folder(path.clone()));
+        f.classifier.push(answer("newsletter", 0));
+        f.run().await;
+        // `decide` leaves a mail the user filed in a folder where it is.
+        assert_eq!(f.mails.audit().len(), 1);
+        assert!(f.provider.calls().iter().all(|c| !c.starts_with("move_to")));
+        assert_eq!(
+            f.mails.rows()[0].1.source,
+            Location::Inbox,
+            "only junk is kept apart"
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_folder_mail_is_only_tagged() {
+        let f = fixture_of(|m| m.meta.location = Location::Archive);
+        f.classifier.push(answer("newsletter", 0));
+        let processed = f.run().await;
+        assert_eq!(stored_of(&processed).1, Some(PlannedAction::None));
+        assert_eq!(f.mails.rows()[0].1.source, Location::Inbox);
+        assert_eq!(
+            f.provider.calls(),
+            vec![
+                "fetch m1".to_owned(),
+                "set_tag m1 Some(\"newsletter\")".to_owned()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn refusal_and_truncation_store_unknown() {
+        for (kind, outcome) in [
+            (NoAnswer::Refused, AiOutcome::Refused),
+            (NoAnswer::Truncated, AiOutcome::Truncated),
+        ] {
+            let f = fixture();
+            f.classifier.push(Ok(ClassifierOutcome::NoAnswer {
+                kind,
+                usage: usage(None),
+            }));
+            let processed = f.run().await;
+            assert_eq!(stored_of(&processed), (outcome, None, None));
+            assert_eq!(f.provider.calls(), vec!["fetch m1".to_owned()]);
+            let rows = f.mails.rows();
+            assert_eq!(rows[0].1.category, Some(Category::Unknown));
+            assert!(rows[0].1.classification.is_none());
+            assert!(rows[0].1.usage.is_some());
+            assert!(rows[0].2.is_none());
+            let audit = f.mails.audit();
+            assert_eq!(audit.len(), 1);
+            assert_eq!(
+                changes_of(&audit[0]),
+                vec![change("category", AuditValue::Null, text("unknown"))]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_then_paused_defer_without_storing() {
+        let f = fixture();
+        f.provider.insert(fetched("m2", Location::Inbox));
+        f.classifier.push(unavailable());
+        assert_eq!(f.run().await, Processed::Deferred(DeferReason::Unavailable));
+        let second = f.process("m2", true).await.unwrap();
+        assert!(matches!(
+            second,
+            Processed::Deferred(DeferReason::Paused { until }) if until > t0()
+        ));
+        assert_eq!(f.classifier.requests().len(), 1);
+        assert!(f.mails.rows().is_empty());
+        assert!(f.mails.audit().is_empty());
+        assert!(f.provider.calls().iter().all(|c| c.starts_with("fetch")));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_spend_defers() {
+        let f = fixture_with(Mode::Active, Budget::from_dollars(1).unwrap());
+        f.spend.fail_reads();
+        assert_eq!(f.run().await, Processed::Deferred(DeferReason::Storage));
+        assert!(f.mails.rows().is_empty());
+        assert!(f.classifier.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn over_budget_is_stored_without_classification() {
+        let f = fixture_with(Mode::Active, Budget::from_dollars(1).unwrap());
+        f.spend.set(
+            Month::of(t0()),
+            MonthSpend {
+                spent: Cost::from_nanodollars(1_000_000_000),
+                ..MonthSpend::default()
+            },
+        );
+        let processed = f.run().await;
+        assert_eq!(stored_of(&processed), (AiOutcome::OverBudget, None, None));
+        assert!(f.classifier.requests().is_empty());
+        assert!(f.mails.audit().is_empty());
+        let rows = f.mails.rows();
+        assert_eq!(rows[0].1.category, None);
+        assert!(rows[0].1.usage.is_none());
+        assert_eq!(f.provider.calls(), vec!["fetch m1".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn rejected_is_stored_with_its_usage_and_clears_the_failures() {
+        let f = fixture();
+        let key = (AccountId::new(1), pid("m1"));
+        f.failures.record(key.clone());
+        f.failures.record(key.clone());
+        f.classifier.push(Err(ClassifierError::Rejected {
+            detail: "unreadable".to_owned(),
+            usage: Some(usage(None)),
+        }));
+        let processed = f.run().await;
+        assert_eq!(stored_of(&processed), (AiOutcome::Rejected, None, None));
+        assert!(f.mails.audit().is_empty());
+        assert!(f.mails.rows()[0].1.usage.is_some());
+        assert_eq!(f.failures.record(key), crate::Verdict::Retry);
+    }
+
+    #[tokio::test]
+    async fn failed_twice_retries_and_the_third_gives_up() {
+        let f = fixture();
+        for _ in 0..3 {
+            f.classifier.push(failed());
+        }
+        assert_eq!(f.run().await, Processed::Deferred(DeferReason::FailedRetry));
+        f.clock.advance(TimeDelta::days(1));
+        assert_eq!(f.run().await, Processed::Deferred(DeferReason::FailedRetry));
+        assert!(f.mails.rows().is_empty());
+        f.clock.advance(TimeDelta::days(1));
+        let processed = f.run().await;
+        assert_eq!(stored_of(&processed), (AiOutcome::Failed, None, None));
+        assert!(f.mails.audit().is_empty());
+        assert_eq!(f.mails.rows()[0].1.category, None);
+    }
+
+    #[tokio::test]
+    async fn dry_run_simulates() {
+        let f = fixture_with(Mode::DryRun, Budget::Unlimited);
+        f.classifier.push(answer("spam", 99));
+        let processed = f.run().await;
+        assert_eq!(
+            stored_of(&processed),
+            (
+                AiOutcome::Classified,
+                Some(PlannedAction::Junk),
+                Some(ActionStatus::Simulated)
+            )
+        );
+        assert_eq!(f.provider.calls(), vec!["fetch m1".to_owned()]);
+        assert_eq!(f.mails.audit().len(), 1);
+        let rows = f.mails.rows();
+        assert_eq!(rows[0].1.action_status, Some(ActionStatus::Simulated));
+        assert!(rows[0].2.is_none());
+        assert_eq!(
+            f.provider.mail("m1").unwrap().meta.location,
+            Location::Inbox
+        );
+    }
+
+    #[tokio::test]
+    async fn set_tag_failure_skips_move() {
+        let f = fixture();
+        f.provider.fail_on("set_tag", unavailable_error());
+        f.classifier.push(answer("spam", 99));
+        let processed = f.run().await;
+        let Processed::Stored {
+            status,
+            apply_error,
+            action,
+            ..
+        } = processed
+        else {
+            panic!("not stored");
+        };
+        assert_eq!(status, Some(ActionStatus::Failed));
+        assert_eq!(action, Some(PlannedAction::Junk));
+        assert_eq!(apply_error, Some(unavailable_error()));
+        assert!(f.provider.calls().iter().all(|c| !c.starts_with("move_to")));
+        assert_eq!(f.mails.audit().len(), 1);
+        let rows = f.mails.rows();
+        let result = rows[0].2.as_ref().unwrap();
+        assert_eq!(result.status, ActionStatus::Failed);
+        assert_eq!(result.location, Location::Inbox);
+        assert_eq!(result.provider_id, pid("m1"));
+    }
+
+    #[tokio::test]
+    async fn move_failure_returns_reconnect() {
+        let f = fixture();
+        let reconnect = MailProviderError::Reconnect {
+            detail: "revoked".to_owned(),
+        };
+        f.provider.fail_on("move_to", reconnect.clone());
+        f.classifier.push(answer("spam", 99));
+        let Processed::Stored {
+            status,
+            apply_error,
+            ..
+        } = f.run().await
+        else {
+            panic!("not stored");
+        };
+        assert_eq!(status, Some(ActionStatus::Failed));
+        assert_eq!(apply_error, Some(reconnect));
+        assert_eq!(f.mails.audit().len(), 1);
+        assert_eq!(
+            f.mails.rows()[0].2.as_ref().unwrap().location,
+            Location::Inbox
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mail_gone_before_its_action_is_recorded_still_reports_the_status() {
+        let f = fixture();
+        f.mails.vanish_on_record();
+        f.classifier.push(answer("newsletter", 0));
+        let processed = f.run().await;
+        assert_eq!(stored_of(&processed).2, Some(ActionStatus::Applied));
+    }
+
+    #[tokio::test]
+    async fn account_gone_on_insert() {
+        let f = fixture();
+        f.mails.gone(AccountId::new(1));
+        f.classifier.push(answer("newsletter", 0));
+        assert_eq!(f.run().await, Processed::AccountGone);
+        assert!(f.provider.calls().iter().all(|c| !c.starts_with("set_tag")));
+        assert!(f.mails.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn body_is_cut_on_a_char_boundary() {
+        let f = fixture_of(|m| m.body = format!("{}éé", "a".repeat(49_999)));
+        f.classifier.push(answer("work", 0));
+        f.run().await;
+        let rows = f.mails.rows();
+        let body = &rows[0].1.body;
+        assert_eq!(body.chars().count(), 50_000);
+        assert!(body.ends_with('é') && !body.ends_with("éé"));
+    }
+
+    #[tokio::test]
+    async fn standing_without_exclude() {
+        let f = fixture();
+        f.classifier.push(answer("work", 0));
+        f.run().await;
+        assert_eq!(f.known.excludes(), vec![None]);
+    }
+
+    #[tokio::test]
+    async fn a_known_sender_is_spared_junk() {
+        let f = fixture();
+        let known = Arc::new(InMemoryKnownSenders::with(&["news@example.test"]));
+        let mut deps = f.deps.clone();
+        deps.known_senders = known;
+        f.classifier.push(answer("spam", 99));
+        let processed = ProcessMail::new(deps)
+            .execute(MailToProcess {
+                account: AccountId::new(1),
+                provider: f.provider.clone(),
+                id: pid("m1"),
+                ask_classifier: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored_of(&processed).1, Some(PlannedAction::None));
+    }
+
+    #[tokio::test]
+    async fn no_sender_is_neither_trusted_nor_known() {
+        let f = fixture_of(|m| m.meta.sender = None);
+        f.classifier.push(answer("spam", 99));
+        let processed = f.run().await;
+        assert_eq!(stored_of(&processed).1, Some(PlannedAction::Junk));
+        assert_eq!(stored_of(&processed).2, Some(ActionStatus::Applied));
+        assert!(f.known.excludes().is_empty());
+        assert!(
+            f.provider
+                .calls()
+                .contains(&"move_to m1 Inbox Junk".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_error_is_returned() {
+        let f = fixture();
+        f.provider.fail_next(MailProviderError::NotFound);
+        let err = f.process("m1", true).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ProcessError::Provider(MailProviderError::NotFound)
+        ));
+        assert!(f.mails.rows().is_empty());
+        assert!(f.classifier.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_storage_failure_before_the_fetch_is_returned() {
+        let f = fixture();
+        f.mails.fail_next(RepositoryError("down".into()));
+        let err = f.process("m1", true).await.unwrap_err();
+        assert!(matches!(err, ProcessError::Storage(_)));
+        assert!(f.provider.calls().is_empty());
+    }
+}
