@@ -13,9 +13,11 @@ in-memory fakes; a new `adapters/gmail` crate implements the ports over
 the Gmail REST API with `reqwest`; `app` reads three variables and
 builds the connector.
 
-**Tech Stack:** Rust 2024, `async-trait`, `reqwest` 0.13 (rustls),
-`serde`/`serde_json`, `base64` (URL-safe), `sha2` (PKCE), `tokio`,
-`wiremock` 0.6 for tests.
+**Tech Stack:** Rust 2024, `async-trait`, `reqwest` 0.13 (rustls; the
+`form` and `query` features, optional since 0.13, enabled in the
+`gmail` crate), `serde`/`serde_json`, `base64` (URL-safe), `tokio`,
+`encoding_rs` (body charsets, new workspace dependency), `wiremock` 0.6
+for tests. The PKCE pair is computed by #17, not here: no `sha2`.
 
 **Spec:** `docs/superpowers/specs/2026-12-08-gmail-adapter-design.md`
 (read it first; section names below refer to it).
@@ -42,14 +44,16 @@ builds the connector.
   a wait over 30 s or the last failure → `Unavailable { retry_at }`.
   The 401 refresh-and-retry is once, outside the 3 attempts.
   `labels.create` never retried.
+- `cargo` commands run in `server/`; `mise run …` from anywhere.
 - Each task ends with `mise run ci:server` green before its commit;
   the last task runs `mise run ci`.
 
 ## Review Focus
 
 1. A From header with no parsable address (common in spam): `fetch`
-   still returns a mail with `sender: None` and `dmarc_passed` false
-   unless the header has no `header.from` → test in Task 6.
+   still returns a mail with `sender: None`; `dmarc_passed` is then true
+   only for `dmarc=pass` without `header.from` (Mailbot compares with
+   an empty domain) → test in Task 6.
 2. A `text/plain` part in a non-UTF-8 charset or with invalid bytes:
    body decoded with replacement, never an error → test in Task 6.
 3. A mail carrying two `Mailbot/` tag labels (left by Mailbot or by
@@ -118,9 +122,16 @@ fn addr(s: &str) -> EmailAddress { EmailAddress::parse(s).unwrap() }
 - [ ] **Step 2:** `cd server && cargo test -p domain dmarc` → FAIL (no
   module).
 - [ ] **Step 3: Implement** without the `regex` crate (not in the
-  workspace): find `dmarc=pass`, take the text up to the next `;`, look
-  for `header.from=` in it and read `[a-z0-9.-]+`. Module doc names the
-  Mailbot source and why only the first header counts.
+  workspace), with the regex's exact semantics on the lowercased
+  header: try each occurrence of `dmarc=pass` in order; in the text up
+  to the next `;`, take the *last* `header.from=` (the `[^;]*` is
+  greedy) followed by at least one `[a-z0-9.-]`; the first occurrence
+  that yields one decides (equal to the sender's domain, from
+  `EmailAddress::domain`, or `""` without sender). No occurrence
+  yields one: `true` (a `dmarc=pass` was found). Add a test for two
+  `dmarc=pass` clauses where only the second names `header.from`.
+  Module doc names the Mailbot source and why only the first header
+  counts.
 - [ ] **Step 4:** `cargo test -p domain` → PASS; `mise run ci:server`.
 - [ ] **Step 5: Commit** `feat(domain): add the DMARC rule and MessageKey`.
 
@@ -154,7 +165,7 @@ fn addr(s: &str) -> EmailAddress { EmailAddress::parse(s).unwrap() }
     (`thiserror`, `Clone, Debug, PartialEq, Eq`; `#[error]` messages
     are codes: `"mail provider unavailable: {detail}"` etc.).
   - Traits, `#[async_trait]`, `Send + Sync`, every method returning
-    `Result<_, MailProviderError>`:
+    `Result<_, MailProviderError>` (`_` below is shorthand for it):
 
 ```rust
 pub trait MailConnector: Send + Sync {
@@ -220,18 +231,24 @@ pub trait MailProvider: Send + Sync {
     `with(self, kind: ProviderKind, entry: MailConnectorEntry) -> Self`
     and `get(&self, kind: ProviderKind) -> Option<&MailConnectorEntry>`;
   - `Deps.mail: MailConnectors`;
-  - `application::testing::FakeMailbox` /
-    `FakeMailProvider` / `FakeMailConnector`:
+  - `application::testing::FakeMailProvider` and `FakeMailConnector`:
     - `FakeMailProvider::new() -> Arc<FakeMailProvider>`;
-      `insert(&self, mail: FetchedMail)`; `mail(&self, id) ->
+      `insert(&self, mail: FetchedMail)`; `mail(&self, id: &str) ->
       Option<FetchedMail>` (current state); `calls(&self) ->
-      Vec<String>` (`"move_to m1 junk"`, `"set_tag m1 work"`…);
+      Vec<String>`, one line per call with `Debug` of the arguments
+      (`"move_to m1 Inbox Junk"`, `"set_tag m1 Some(\"work\")"`);
       `fail_next(&self, error: MailProviderError)`;
-    - behaviour: `move_to` updates `meta.location` and keeps the id;
-      `set_tag`/`set_locked`/`set_read` update the stored mail;
-      `list` filters by scope (`Inbox`/`Junk`/`Sent` ↔ `Location`)
-      and `received_at >= since`, newest first, cut at `limit` with
-      `complete`; `fetch` of an unknown id is `NotFound`;
+    - behaviour: `move_to` updates `meta.location` (a `Move` maps to
+      the `Location` of the same name) and returns the same id;
+      `set_tag`/`set_locked`/`set_read` update `tag`, `meta.locked`,
+      `meta.is_read`; `list` keeps the mails whose location matches
+      the scope (`Inbox`, `Junk`, `Sent`) and `received_at >= since`,
+      newest first, cut at `limit` with `complete`, `is_read =
+      meta.is_read.unwrap_or(false)`, `key = message_key`; `present`
+      is every mail, cut at `limit`; `tagged` every `(id, tag)`;
+      `locked_ids` the locked ones; `folders` the distinct
+      `Location::Folder` paths, sorted; `fetch` or a write on an
+      unknown id is `NotFound`;
     - `FakeMailConnector::new(provider: Arc<FakeMailProvider>)`, whose
       `open` returns that provider and records the account id.
 
@@ -260,19 +277,30 @@ Hard task (retries, token refresh concurrency): run on opus.
   `tests/fixtures/`
 - Modify: `server/Cargo.toml` (`gmail = { path =
   "crates/adapters/gmail" }` in the internal block)
+- `gmail/Cargo.toml` on `claude-api`'s model: `async-trait`, `chrono`,
+  `domain`, `ports`, `reqwest` (`features = ["form", "query"]`),
+  `serde`, `serde_json`, `thiserror`, `tracing`, `tokio` (`sync`,
+  `time`); dev: `tokio`, `wiremock`, `application` (`testing`). Task 6
+  adds `base64` and `encoding_rs`.
 
 **Interfaces:**
 - Produces:
   - `gmail::GmailConfig { pub client_id: String, pub client_secret:
     Secret, pub redirect_uri: String, pub api_base: reqwest::Url, pub
     auth_url: reqwest::Url, pub token_url: reqwest::Url, pub
-    revoke_url: reqwest::Url, pub timeout: Duration }`, and
-    `GmailConfig::new(client_id, client_secret, redirect_uri) -> Self`
-    filling Google's URLs (`https://gmail.googleapis.com/`,
+    revoke_url: reqwest::Url, pub timeout: Duration, pub retry_delay:
+    Duration }` (`Clone, Debug`; the secret's `Debug` is already
+    hidden), and `GmailConfig::new(client_id: String, client_secret:
+    Secret, redirect_uri: String) -> Self` filling Google's URLs
+    (`https://gmail.googleapis.com/`,
     `https://accounts.google.com/o/oauth2/v2/auth`,
     `https://oauth2.googleapis.com/token`,
-    `https://oauth2.googleapis.com/revoke`) and `DEFAULT_TIMEOUT` 30 s;
-    `pub const REDIRECT_PATH: &str = "/oauth/google/callback";`
+    `https://oauth2.googleapis.com/revoke`), `DEFAULT_TIMEOUT` 30 s and
+    `DEFAULT_RETRY_DELAY` 1 s (the first wait without `Retry-After`;
+    the second is twice it; tests set 1 ms so they do not sleep);
+    `pub const REDIRECT_PATH: &str = "/oauth/google/callback";`;
+    `pub use reqwest::Url;` so `app` parses `BASE_URL` without its own
+    `reqwest` dependency.
   - `gmail::GmailConnector::new(config: GmailConfig, clock: Arc<dyn
     Clock>) -> Result<GmailConnector, ClientBuildError>`; manual
     `Debug` without secrets. `MailConnector` is implemented in Task 6,
@@ -287,11 +315,23 @@ Hard task (retries, token refresh concurrency): run on opus.
     `from_provider(&ProviderCredentials) -> Result<Self,
     MailProviderError>` (`Reconnect { "gmail_credentials_unreadable" }`
     on bad JSON or `v != 1`).
-  - `http::Api` (crate-private): `async fn send(&self, account:
-    AccountId, request: RequestSpec) -> Result<serde_json::Value,
-    MailProviderError>`, where `RequestSpec { method, path, query,
-    body: Option<Value>, idempotent: bool }`; it adds the bearer token,
-    applies the retry policy and the 401 rule, maps errors.
+  - `http::Api` (crate-private):
+    - `async fn send(&self, account: AccountId, refresh: &Secret,
+      request: RequestSpec) -> Result<serde_json::Value,
+      MailProviderError>`, where `RequestSpec { method, path, query,
+      body: Option<Value>, idempotent: bool }`; takes the token from
+      `TokenCache`, applies the retry policy and the 401 rule, maps
+      errors;
+    - `async fn send_with_token(&self, access: &Secret, request:
+      RequestSpec)`: same retries and mapping, no cache, a 401 is
+      `Reconnect { "gmail_unauthorized" }` (used by Task 5 for
+      `getProfile` right after the exchange);
+    - `async fn token_request(&self, form: &[(&str, &str)]) ->
+      Result<TokenResponse, MailProviderError>`, `TokenResponse {
+      access_token: Secret, expires_in: u64, refresh_token:
+      Option<Secret>, scope: Option<String> }`: POST to `token_url`,
+      retried as idempotent, token-endpoint error mapping; used by the
+      refresh and by Task 5's exchange.
   - `token::TokenCache`: per-`AccountId` `{ access: Secret, expires_at
     }`, `async fn access(&self, account, refresh: &Secret) ->
     Result<Secret, _>` refreshing when `now >= expires_at - 60 s`;
@@ -299,24 +339,28 @@ Hard task (retries, token refresh concurrency): run on opus.
     account in a `std::sync::Mutex<HashMap<…>>`); `invalidate(account)`
     after a 401.
 - Error mapping (spec "Errors and retries" table), `detail` codes:
-  `gmail_unreachable`, `gmail_http_<status>`,
-  `gmail_http_<status>_<reason>`, `gmail_rate_limited`,
-  `gmail_quota_exceeded`, `gmail_unauthorized`,
-  `gmail_insufficient_scope`, `gmail_invalid_grant`,
-  `gmail_oauth_client_rejected`, `gmail_response_unreadable`. Reason
-  read from `error.errors[0].reason` (Gmail) or `error` (token
-  endpoint) when the body is JSON; else status only.
+  transport error or timeout `gmail_unreachable`; 429 and 403
+  rate-limit reasons `gmail_rate_limited`; 403 daily or quota reasons
+  `gmail_quota_exceeded`; 5xx `gmail_http_<status>`; 401 after the
+  refresh `gmail_unauthorized`; 403 `insufficientPermissions` or
+  `ACCESS_TOKEN_SCOPE_INSUFFICIENT` `gmail_insufficient_scope`; other
+  4xx `gmail_http_<status>` or `gmail_http_<status>_<reason>`; token
+  endpoint `gmail_invalid_grant`, `gmail_oauth_client_rejected`;
+  unreadable 2xx `gmail_response_unreadable`. Reason read from
+  `error.errors[0].reason` (Gmail) or `error` (token endpoint) when the
+  body is JSON; else the status alone.
 
 - [ ] **Step 1: Write the failing tests** in `tests/core.rs` against
   `wiremock` through `GmailConnector::probe`, `FixedClock` at
   `2026-01-01T00:00:00Z`, token endpoint mocked returning
   `{"access_token":"at-1","expires_in":3600,"token_type":"Bearer"}`:
+  Config with `retry_delay` 1 ms. Do not use `tokio::time::pause`: it
+  would fire `reqwest`'s timeout at once.
   - `retries_503_then_succeeds`: 503, 503, 200 → Ok, 3 calls.
   - `gives_up_after_three_attempts`: 503 ×3 →
-    `Unavailable { retry_at: None, .. }`.
+    `Unavailable { detail: "gmail_http_503", retry_at: None }`, 3 calls.
   - `retry_after_seconds_is_honoured`: 429 with `Retry-After: 1` then
-    200 → Ok (real sleep of 1 s accepted; use `tokio::time::pause` if
-    the implementation sleeps with `tokio::time`).
+    200 → Ok, 2 calls, elapsed ≥ 1 s (one real sleep).
   - `retry_after_over_30s_returns_retry_at`: 429 `Retry-After: 120` →
     `Unavailable { retry_at: Some(clock + 120 s) }`, 1 call.
   - `retry_after_http_date`: `Retry-After: Thu, 01 Jan 2026 00:10:00
@@ -326,7 +370,8 @@ Hard task (retries, token refresh concurrency): run on opus.
     `Unavailable { detail: "gmail_rate_limited" }`.
   - `daily_limit_is_not_retried`: 403 `dailyLimitExceeded` →
     `Unavailable { detail: "gmail_quota_exceeded" }`, 1 call.
-  - `insufficient_permissions_is_reconnect`.
+  - `insufficient_permissions_is_reconnect`: 403
+    `insufficientPermissions` → `Reconnect { "gmail_insufficient_scope" }`.
   - `not_found_is_not_found`: 404 → `NotFound`.
   - `bad_request_is_rejected`: 400 `{"error":{"errors":[{"reason":
     "invalidArgument"}]}}` → `Rejected { "gmail_http_400_invalidArgument" }`.
@@ -335,10 +380,12 @@ Hard task (retries, token refresh concurrency): run on opus.
   - `unreadable_200_is_failed`.
   - `401_refreshes_once_then_succeeds`: 401 then 200 → Ok, token
     endpoint called twice (initial + after 401).
-  - `401_twice_is_reconnect`.
+  - `401_twice_is_reconnect`: → `Reconnect { "gmail_unauthorized" }`,
+    2 API calls.
   - `invalid_grant_is_reconnect`: token endpoint 400
     `{"error":"invalid_grant"}` → `Reconnect { "gmail_invalid_grant" }`.
-  - `invalid_client_is_failed`.
+  - `invalid_client_is_failed`: token endpoint 401
+    `{"error":"invalid_client"}` → `Failed { "gmail_oauth_client_rejected" }`.
   - `token_is_cached_and_refreshed_before_expiry`: two calls → 1
     refresh; advance clock 3541 s → second refresh.
   - `concurrent_calls_share_one_refresh`: `join!` of 5 calls → token
@@ -380,8 +427,10 @@ Hard task (retries, token refresh concurrency): run on opus.
     must contain `https://www.googleapis.com/auth/gmail.modify` else
     `Rejected { "gmail_scope_missing" }`; no `refresh_token` →
     `Rejected { "gmail_no_refresh_token" }`; then `GET
-    gmail/v1/users/me/profile` with the new access token, `emailAddress`
-    parsed with `EmailAddress::parse`.
+    gmail/v1/users/me/profile` through `Api::send_with_token` with the
+    new access token, `emailAddress` parsed with `EmailAddress::parse`
+    (unparsable → `Failed { "gmail_profile_unreadable" }`). Both calls
+    through Task 4's `token_request` / `send_with_token`.
   - `revoke(credentials)`: POST `revoke_url` form `token=<refresh
     token>`; 200 → Ok; 400 `invalid_token` → Ok (already revoked);
     other errors mapped as in Task 4.
@@ -442,8 +491,15 @@ Hard task (retries, token refresh concurrency): run on opus.
     INBOX, user label (first case-insensitive, parsed with
     `FolderPath::parse`), SENT, Archive; body: joined `text/plain`
     parts, else HTML stripped to text, else `snippet`; charset from
-    the part's `Content-Type`, UTF-8 and ISO-8859-1 decoded, anything
-    else read as UTF-8 lossy.
+    the part's `Content-Type` decoded with `encoding_rs`
+    (`Encoding::for_label`, as Python's codecs did in Mailbot), unknown
+    or missing charset read as UTF-8 with replacement.
+  - Header values: Gmail returns them decoded (Mailbot used them as
+    is). From and To are parsed for `Name <addr>`, bare `addr` and
+    quoted names containing commas; the parser is the builder's
+    (hand-written, or a crate such as `mailparse` added to the
+    workspace). An address `EmailAddress::parse` refuses is dropped
+    (From: `sender: None`, the display name kept).
   - `tagged(_keys)`: for each `Mailbot/<key>` label except the lock,
     `messages.list` with `labelIds=<id>`, `includeSpamTrash=true`, up
     to 100,000 ids.
@@ -505,8 +561,8 @@ Hard task (retries, token refresh concurrency): run on opus.
   - `move_to(id, from, to)`: if `from == Trash`, `POST
     …/{id}/untrash` first; then `Inbox` → add `INBOX`, remove `SPAM`;
     `Archive` → remove `INBOX`, `SPAM`; `Junk` → add `SPAM`, remove
-    `INBOX`; `Trash` → `POST …/{id}/trash` (no untrash before it even
-    if `from == Trash`: skip, return the id); `Folder(path)` → ensure
+    `INBOX`; `Trash` → `POST …/{id}/trash`, except `from == Trash`
+    where nothing is sent and the id is returned; `Folder(path)` → ensure
     each level (`A`, `A/B`, …), add the full path's label, remove
     `INBOX`, `SPAM`. Returns the same id.
   - `set_tag(id, Some(key))`: ensure `Mailbot/<key>`, add it, remove
@@ -526,6 +582,9 @@ Hard task (retries, token refresh concurrency): run on opus.
   `Clients/Acme` created once, then modify adds it),
   `label_create_is_not_retried` (create returns 503 → reload labels;
   label now listed → modify proceeds; create `expect(1)`),
+  `label_create_failure_is_returned` (create 503, label still absent
+  after the reload → `Unavailable { "gmail_http_503" }`, no modify),
+  `move_trash_from_trash_sends_nothing`,
   `set_tag_replaces_other_tags_and_keeps_lock` (Review Focus 3: mail
   with `Mailbot/news`, `Mailbot/work`, lock → remove both tags, add
   `Mailbot/personal`), `set_tag_none_removes_all_tags`,
@@ -556,12 +615,14 @@ Hard task (retries, token refresh concurrency): run on opus.
   grows to 22 with `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`,
   `BASE_URL`.
 - Rules (spec "`app` and configuration"):
-  - `GOOGLE_CLIENT_ID` unset or blank → `gmail: None`; the other two
-    are then ignored.
+  - `BASE_URL`, when set, is always checked (ntfy links will use it
+    too, #53): parsed with `gmail::Url`, scheme `https`, or `http` with
+    host `localhost` or `127.0.0.1`; no path other than `/`, no query,
+    no fragment.
+  - `GOOGLE_CLIENT_ID` unset or blank → `gmail: None`;
+    `GOOGLE_CLIENT_SECRET` is then ignored.
   - set → `GOOGLE_CLIENT_SECRET` required, visible ASCII, error never
-    quotes it; `BASE_URL` required, parsed as a URL, scheme `https`, or
-    `http` with host `localhost` or `127.0.0.1`; no path other than
-    `/`, no query, no fragment; `redirect_uri = BASE_URL without
+    quotes it; `BASE_URL` required; `redirect_uri = BASE_URL without
     trailing slash + REDIRECT_PATH`.
   - `main.rs`: when `config.gmail` is set, build `GmailConnector`
     (exit on `ClientBuildError`), `Arc` it once and register it as both
@@ -569,7 +630,7 @@ Hard task (retries, token refresh concurrency): run on opus.
     `gmail = true|false` in the "store ready" line.
 
 - [ ] **Step 1: Write the failing tests** in `config.rs`:
-  `gmail_disabled_without_client_id`, `gmail_parsed` (id, secret,
+  `gmail_disabled_without_client_id`, `invalid_base_url_refused_without_gmail`, `gmail_parsed` (id, secret,
   `https://box.example.ts.net` → redirect
   `https://box.example.ts.net/oauth/google/callback`),
   `gmail_requires_secret_and_base_url` (two errors, variables named),

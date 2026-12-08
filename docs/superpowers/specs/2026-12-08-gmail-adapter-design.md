@@ -228,8 +228,9 @@ calls, with a way to make the next call fail with a given error, for
 
 - `GmailConfig { client_id: String, client_secret: Secret,
   redirect_uri: String, api_base: Url, token_url: Url, auth_url: Url,
-  revoke_url: Url, timeout: Duration }`; the URLs default to Google's
-  and are overridden only by tests. Built in `app`.
+  revoke_url: Url, timeout: Duration, retry_delay: Duration }`; the
+  URLs default to Google's and `retry_delay` to 1 s (the first wait
+  without `Retry-After`), overridden only by tests. Built in `app`.
 - `GmailConnector::new(config, clock) -> Result<_, ClientBuildError>`
   builds one `reqwest::Client` (workspace features) and implements
   `MailConnector` and `OAuthConnector`.
@@ -246,7 +247,8 @@ calls, with a way to make the next call fail with a given error, for
   or a create reports a conflict.
 - Body: `text/plain` parts joined, else HTML reduced to text, else
   `snippet`; base64url decoded, unknown charsets read as UTF-8 with
-  replacement. Truncation to 50,000 characters stays with the writer
+  replacement (any charset `encoding_rs` knows is decoded). Truncation
+  to 50,000 characters stays with the writer
   (#18).
 - `Authorization` and token-endpoint form values are marked sensitive;
   `reqwest` errors are dropped, as in `claude-api`; the classifier's
@@ -354,7 +356,7 @@ Never logged: the client secret, tokens, the authorization code, the
 |---|---|---|---|
 | `GOOGLE_CLIENT_ID` | string | unset | Unset or blank: Gmail is disabled |
 | `GOOGLE_CLIENT_SECRET` | secret | unset | Required when the id is set; visible ASCII |
-| `BASE_URL` | URL | unset | Required when the id is set; `https://`, or `http://localhost`/`127.0.0.1`; no path, query or fragment |
+| `BASE_URL` | URL | unset | Checked whenever set; required when the id is set; `https://`, or `http://localhost`/`127.0.0.1`; no path, query or fragment |
 
 Added to `KNOWN_VARIABLES`, the root README Configuration table (with a
 "Connect Gmail" setup section: Google Cloud project, Gmail API enabled,
@@ -405,7 +407,9 @@ testing.
 ## Left to the builder
 
 - Module and file layout inside the crate.
-- The HTML-to-text crate or function for the body fallback.
+- The HTML-to-text crate or function for the body fallback, and the
+  address parser for From and To. Body charsets are decoded with
+  `encoding_rs` (Mailbot decoded any charset Python knows).
 - Whether `MessageKey` lives in `domain::mail` or `ports`.
 - The bound on pending entries is #17's; the 60 s refresh margin, the
   30 s cap and the 3 attempts may be tuned in the plan with a reason.
