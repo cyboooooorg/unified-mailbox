@@ -1,0 +1,634 @@
+//! `MailRepository` over SQLite: the mails the server has processed.
+//!
+//! Each write goes with its audit entry in one transaction, so the log
+//! never misses a change nor records one that was rolled back.
+
+use domain::{AccountId, AuditEntry, Category, MailId, ProviderMailId, TagKey};
+use ports::{ActionResult, Inserted, MailRepository, NewMail, RecordError, RepositoryError};
+use sqlx::SqliteConnection;
+
+use crate::Store;
+use crate::audit::insert_entry;
+use crate::time::to_db;
+
+fn fail(err: impl std::error::Error + Send + Sync + 'static) -> RepositoryError {
+    RepositoryError(Box::new(err))
+}
+
+/// The stored category: a tag key, `unknown` for a refusal.
+fn category_code(category: &Category) -> &str {
+    match category {
+        Category::Tag(key) => key.as_str(),
+        Category::Unknown => TagKey::RESERVED,
+    }
+}
+
+async fn account_is_live(
+    conn: &mut SqliteConnection,
+    account: AccountId,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT removing_at FROM accounts WHERE id = ?")
+            .bind(account.get())
+            .fetch_optional(conn)
+            .await?;
+    Ok(matches!(row, Some((None,))))
+}
+
+#[async_trait::async_trait]
+impl MailRepository for Store {
+    async fn exists(
+        &self,
+        account: AccountId,
+        id: &ProviderMailId,
+    ) -> Result<bool, RepositoryError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM mails WHERE account_id = ? AND provider_id = ?)",
+        )
+        .bind(account.get())
+        .bind(id.as_str())
+        .fetch_one(self.read())
+        .await
+        .map_err(fail)
+    }
+
+    async fn insert(
+        &self,
+        mail: NewMail,
+        audit: Option<AuditEntry>,
+    ) -> Result<Inserted, RepositoryError> {
+        // The pairing rule is not a CHECK (see migration 0009).
+        if mail.action.is_some() != mail.action_status.is_some() {
+            return Err(RepositoryError(
+                "mail action and action status must be set together".into(),
+            ));
+        }
+        let meta = &mail.meta;
+        let recipients = serde_json::to_string(
+            &meta
+                .recipients
+                .iter()
+                .map(|r| r.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(fail)?;
+        let classification = mail.classification.as_ref();
+        let usage = mail.usage.as_ref();
+
+        let mut tx = self.write().begin().await.map_err(fail)?;
+        if !account_is_live(&mut tx, meta.account).await.map_err(fail)? {
+            return Ok(Inserted::AccountGone);
+        }
+        let id: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO mails (account_id, provider_id, message_key, thread_id, received_at, \
+             sender, sender_name, recipients, subject, dmarc_passed, body, location, \
+             folder_path, source, is_read, locked, locked_remote, category, priority, \
+             needs_reply, is_phishing, spam_confidence, summary, reason, classified_at, \
+             model, input_tokens, output_tokens, billing, ai_outcome, action, action_status) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+             ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (account_id, provider_id) DO NOTHING RETURNING id",
+        )
+        .bind(meta.account.get())
+        .bind(meta.provider_id.as_str())
+        .bind(mail.message_key.as_ref().map(|k| k.as_str()))
+        .bind(meta.thread.as_ref().map(|t| t.as_str()))
+        .bind(to_db(meta.received_at))
+        .bind(meta.sender.as_ref().map(|s| s.as_str()))
+        .bind(&meta.sender_name)
+        .bind(recipients)
+        .bind(&meta.subject)
+        .bind(meta.dmarc_passed)
+        .bind(&mail.body)
+        .bind(meta.location.code())
+        .bind(meta.location.folder_path().map(|p| p.to_path_string()))
+        .bind(mail.source.code())
+        .bind(meta.is_read)
+        .bind(meta.locked)
+        .bind(meta.locked)
+        .bind(mail.category.as_ref().map(category_code))
+        .bind(classification.map(|c| c.classification.priority.as_code()))
+        .bind(classification.is_some_and(|c| c.classification.needs_reply))
+        .bind(classification.is_some_and(|c| c.classification.is_phishing))
+        .bind(classification.map(|c| i64::from(c.classification.spam_confidence.get())))
+        .bind(classification.map(|c| c.classification.summary.as_str()))
+        .bind(classification.map(|c| c.classification.reason.as_str()))
+        .bind(classification.map(|c| to_db(c.classified_at)))
+        .bind(usage.and_then(|u| u.model.as_deref()))
+        .bind(usage.map_or(0, |u| u.input_tokens as i64))
+        .bind(usage.map_or(0, |u| u.output_tokens as i64))
+        .bind(usage.map(|u| u.billing.as_code()))
+        .bind(mail.ai_outcome.code())
+        .bind(mail.action.map(|a| a.code()))
+        .bind(mail.action_status.map(|s| s.code()))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(fail)?;
+        let Some(id) = id else {
+            return Ok(Inserted::AlreadyKnown);
+        };
+        if let Some(mut entry) = audit {
+            entry.resource_id = Some(id.to_string());
+            insert_entry(&mut tx, &entry).await.map_err(fail)?;
+        }
+        tx.commit().await.map_err(fail)?;
+        Ok(Inserted::Stored(MailId::new(id)))
+    }
+
+    async fn record_action(
+        &self,
+        id: MailId,
+        result: ActionResult,
+        audit: Option<AuditEntry>,
+    ) -> Result<(), RecordError> {
+        let mut tx = self.write().begin().await.map_err(fail)?;
+        let updated = sqlx::query(
+            "UPDATE mails SET action_status = ?, location = ?, folder_path = ?, \
+             provider_id = ?, review = ?, \
+             review_at = CASE WHEN ? IS NULL THEN review_at ELSE ? END \
+             WHERE id = ?",
+        )
+        .bind(result.status.code())
+        .bind(result.location.code())
+        .bind(result.location.folder_path().map(|p| p.to_path_string()))
+        .bind(result.provider_id.as_str())
+        .bind(result.review.map(|r| r.code()))
+        .bind(result.review.map(|r| r.code()))
+        .bind(to_db(result.at))
+        .bind(id.get())
+        .execute(&mut *tx)
+        .await
+        .map_err(fail)?
+        .rows_affected();
+        if updated == 0 {
+            return Err(RecordError::NotFound);
+        }
+        if let Some(entry) = audit {
+            insert_entry(&mut tx, &entry).await.map_err(fail)?;
+        }
+        tx.commit().await.map_err(fail)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{DateTime, TimeZone, Utc};
+    use domain::{
+        ActionStatus, Actor, AiOutcome, AuditAction, Classification, ClassifierEngine,
+        ClassifierIdentity, Details, EmailAddress, FolderPath, Location, MailMeta, MessageKey,
+        PlannedAction, Priority, Resource, Review, SpamConfidence,
+    };
+    use ports::{AuditLog, AuditQuery, Billing, StoredClassification, StoredUsage};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::schema_tests::{AT, account};
+    use crate::store::test_store;
+
+    fn t0() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 8, 9, 0, 0).unwrap()
+    }
+
+    async fn store_with_account() -> (Store, tempfile::TempDir, AccountId) {
+        let (store, dir) = test_store().await;
+        let a = account(store.write(), "gmail", "alice@example.test")
+            .await
+            .unwrap();
+        (store, dir, AccountId::new(a))
+    }
+
+    fn meta(account: AccountId, id: &str) -> MailMeta {
+        MailMeta {
+            account,
+            provider_id: ProviderMailId::new(id).unwrap(),
+            thread: None,
+            received_at: t0(),
+            sender: Some(EmailAddress::parse("sender@example.test").unwrap()),
+            sender_name: Some("Sender".into()),
+            recipients: vec![EmailAddress::parse("alice@example.test").unwrap()],
+            subject: "Hello".into(),
+            dmarc_passed: true,
+            is_read: Some(false),
+            locked: false,
+            location: Location::Inbox,
+        }
+    }
+
+    fn identity() -> ClassifierIdentity {
+        ClassifierIdentity {
+            engine: ClassifierEngine::Api,
+            model: "model-a".into(),
+            effort: None,
+        }
+    }
+
+    fn classified(account: AccountId, id: &str) -> NewMail {
+        NewMail {
+            meta: meta(account, id),
+            message_key: Some(MessageKey::new("<k1@example.test>").unwrap()),
+            body: "body".into(),
+            source: Location::Inbox,
+            category: Some(Category::Tag(TagKey::from_stored("spam").unwrap())),
+            classification: Some(StoredClassification {
+                classification: Classification {
+                    category: TagKey::from_stored("spam").unwrap(),
+                    priority: Priority::Low,
+                    needs_reply: false,
+                    is_phishing: true,
+                    spam_confidence: SpamConfidence::clamped(93),
+                    summary: "A summary".into(),
+                    reason: "A reason".into(),
+                },
+                classified_at: t0(),
+            }),
+            usage: Some(StoredUsage {
+                model: Some("model-a".into()),
+                input_tokens: 120,
+                output_tokens: 30,
+                billing: Billing::Api,
+            }),
+            ai_outcome: AiOutcome::Classified,
+            action: Some(PlannedAction::Junk),
+            action_status: Some(ActionStatus::Pending),
+        }
+    }
+
+    fn classified_entry() -> AuditEntry {
+        AuditEntry::new(
+            t0(),
+            &Actor::claude(&identity(), Some("model-a")),
+            Resource::Mail,
+            AuditAction::Classified,
+        )
+        .details(
+            Details::new()
+                .with("category", "spam")
+                .with("is_phishing", true)
+                .with("needs_reply", false),
+        )
+    }
+
+    fn moved_entry(id: MailId) -> AuditEntry {
+        AuditEntry::new(
+            t0(),
+            &Actor::system(domain::SystemTask::Cli),
+            Resource::Mail,
+            AuditAction::Moved,
+        )
+        .resource_id(id.to_string())
+    }
+
+    async fn audit_count(store: &Store) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit")
+            .fetch_one(store.read())
+            .await
+            .unwrap()
+    }
+
+    async fn mail_count(store: &Store) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM mails")
+            .fetch_one(store.read())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn insert_stores_and_audits() {
+        let (store, _dir, a) = store_with_account().await;
+        let Inserted::Stored(id) = store
+            .insert(classified(a, "m1"), Some(classified_entry()))
+            .await
+            .unwrap()
+        else {
+            panic!("not stored");
+        };
+        let row: (String, String, i64, String, i64, i64, String, String) = sqlx::query_as(
+            "SELECT category, priority, spam_confidence, ai_outcome, is_phishing, \
+             input_tokens, action_status, billing FROM mails WHERE id = ?",
+        )
+        .bind(id.get())
+        .fetch_one(store.read())
+        .await
+        .unwrap();
+        assert_eq!(
+            row,
+            (
+                "spam".into(),
+                "low".into(),
+                93,
+                "classified".into(),
+                1,
+                120,
+                "pending".into(),
+                "api".into()
+            )
+        );
+        let audit: (String, String, String, String, String, Option<String>) = sqlx::query_as(
+            "SELECT resource, resource_id, action, actor, actor_detail, details FROM audit",
+        )
+        .fetch_one(store.read())
+        .await
+        .map(
+            |(a, b, c, d, e, f): (String, String, String, String, String, Option<String>)| {
+                (a, b, c, d, e, f)
+            },
+        )
+        .unwrap();
+        assert_eq!(audit.0, "mail");
+        assert_eq!(audit.1, id.to_string());
+        assert_eq!(audit.2, "classified");
+        assert_eq!(audit.3, "claude");
+        let detail: Value = serde_json::from_str(&audit.4).unwrap();
+        assert_eq!(
+            detail,
+            json!({"engine": "api", "model": "model-a", "effort": null, "served_model": "model-a"})
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn insert_twice_is_already_known() {
+        let (store, _dir, a) = store_with_account().await;
+        store
+            .insert(classified(a, "m1"), Some(classified_entry()))
+            .await
+            .unwrap();
+        let second = store
+            .insert(classified(a, "m1"), Some(classified_entry()))
+            .await
+            .unwrap();
+        assert_eq!(second, Inserted::AlreadyKnown);
+        assert_eq!(audit_count(&store).await, 1);
+        assert_eq!(mail_count(&store).await, 1);
+        assert!(
+            store
+                .exists(a, &ProviderMailId::new("m1").unwrap())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .exists(a, &ProviderMailId::new("m2").unwrap())
+                .await
+                .unwrap()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn insert_for_removing_account_is_gone() {
+        let (store, _dir, a) = store_with_account().await;
+        sqlx::query(&format!(
+            "UPDATE accounts SET removing_at = {AT} WHERE id = {}",
+            a.get()
+        ))
+        .execute(store.write())
+        .await
+        .unwrap();
+        let result = store
+            .insert(classified(a, "m1"), Some(classified_entry()))
+            .await
+            .unwrap();
+        assert_eq!(result, Inserted::AccountGone);
+        let unknown = store
+            .insert(
+                classified(AccountId::new(999), "m1"),
+                Some(classified_entry()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown, Inserted::AccountGone);
+        assert_eq!(mail_count(&store).await, 0);
+        assert_eq!(audit_count(&store).await, 0);
+        store.close().await;
+    }
+
+    async fn fail_audit(store: &Store) {
+        sqlx::query(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit \
+             BEGIN SELECT RAISE(ABORT, 'x'); END",
+        )
+        .execute(store.write())
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn insert_rolls_back_when_audit_fails() {
+        let (store, _dir, a) = store_with_account().await;
+        fail_audit(&store).await;
+        let result = store
+            .insert(classified(a, "m1"), Some(classified_entry()))
+            .await;
+        assert!(result.is_err());
+        assert_eq!(mail_count(&store).await, 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn insert_rejects_unpaired_action() {
+        let (store, _dir, a) = store_with_account().await;
+        let mut mail = classified(a, "m1");
+        mail.action_status = None;
+        assert!(store.insert(mail, Some(classified_entry())).await.is_err());
+        let mut mail = classified(a, "m2");
+        mail.action = None;
+        assert!(store.insert(mail, Some(classified_entry())).await.is_err());
+        assert_eq!(mail_count(&store).await, 0);
+        assert_eq!(audit_count(&store).await, 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn unknown_category_is_stored_as_unknown() {
+        let (store, _dir, a) = store_with_account().await;
+        let mut mail = classified(a, "m1");
+        mail.category = Some(Category::Unknown);
+        mail.classification = None;
+        mail.ai_outcome = AiOutcome::Refused;
+        mail.action = Some(PlannedAction::None);
+        mail.action_status = Some(ActionStatus::Applied);
+        store.insert(mail, None).await.unwrap();
+        let row: (String, String, Option<String>) =
+            sqlx::query_as("SELECT category, ai_outcome, priority FROM mails")
+                .fetch_one(store.read())
+                .await
+                .unwrap();
+        assert_eq!(row, ("unknown".into(), "refused".into(), None));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn mail_without_action_is_stored() {
+        let (store, _dir, a) = store_with_account().await;
+        let mut mail = classified(a, "m1");
+        mail.action = None;
+        mail.action_status = None;
+        store.insert(mail, None).await.unwrap();
+        let row: (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT action, action_status FROM mails")
+                .fetch_one(store.read())
+                .await
+                .unwrap();
+        assert_eq!(row, (None, None));
+        store.close().await;
+    }
+
+    async fn stored(store: &Store, a: AccountId, id: &str) -> MailId {
+        match store.insert(classified(a, id), None).await.unwrap() {
+            Inserted::Stored(id) => id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn result(location: Location, review: Option<Review>) -> ActionResult {
+        ActionResult {
+            status: ActionStatus::Applied,
+            location,
+            provider_id: ProviderMailId::new("moved-1").unwrap(),
+            review,
+            at: t0(),
+        }
+    }
+
+    #[tokio::test]
+    async fn record_action_moves_and_audits() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        store
+            .record_action(id, result(Location::Junk, None), Some(moved_entry(id)))
+            .await
+            .unwrap();
+        let row: (String, String, Option<String>, String, Option<String>) = sqlx::query_as(
+            "SELECT action_status, location, folder_path, provider_id, review FROM mails",
+        )
+        .fetch_one(store.read())
+        .await
+        .unwrap();
+        assert_eq!(
+            row,
+            (
+                "applied".into(),
+                "junk".into(),
+                None,
+                "moved-1".into(),
+                None
+            )
+        );
+        let moved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit WHERE action = 'moved'")
+            .fetch_one(store.read())
+            .await
+            .unwrap();
+        assert_eq!(moved, 1);
+        let review_at: Option<String> = sqlx::query_scalar("SELECT review_at FROM mails")
+            .fetch_one(store.read())
+            .await
+            .unwrap();
+        assert_eq!(review_at, None, "review_at stays unset without a review");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn record_action_stores_a_folder_path() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        let folder = Location::Folder(FolderPath::parse("Clients/Acme").unwrap());
+        store
+            .record_action(id, result(folder, None), None)
+            .await
+            .unwrap();
+        let row: (String, Option<String>) =
+            sqlx::query_as("SELECT location, folder_path FROM mails")
+                .fetch_one(store.read())
+                .await
+                .unwrap();
+        assert_eq!(row, ("folder".into(), Some("Clients/Acme".into())));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn record_action_rescue_sets_review_at() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        store
+            .record_action(id, result(Location::Inbox, Some(Review::Rescued)), None)
+            .await
+            .unwrap();
+        let row: (String, String) = sqlx::query_as("SELECT review, review_at FROM mails")
+            .fetch_one(store.read())
+            .await
+            .unwrap();
+        assert_eq!(row, ("rescued".into(), to_db(t0())));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn record_action_unknown_id_is_not_found() {
+        let (store, _dir, _a) = store_with_account().await;
+        let id = MailId::new(42);
+        let err = store
+            .record_action(id, result(Location::Junk, None), Some(moved_entry(id)))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RecordError::NotFound));
+        assert_eq!(audit_count(&store).await, 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn record_action_rolls_back_when_audit_fails() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        fail_audit(&store).await;
+        let err = store
+            .record_action(id, result(Location::Junk, None), Some(moved_entry(id)))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RecordError::Repository(_)));
+        let status: String = sqlx::query_scalar("SELECT action_status FROM mails")
+            .fetch_one(store.read())
+            .await
+            .unwrap();
+        assert_eq!(status, "pending");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn classified_entry_is_found_by_q() {
+        let (store, _dir, a) = store_with_account().await;
+        store
+            .insert(classified(a, "m1"), Some(classified_entry()))
+            .await
+            .unwrap();
+        let query = AuditQuery {
+            actor: None,
+            actor_id: None,
+            resource: None,
+            resource_id: None,
+            action: None,
+            account_id: None,
+            since: None,
+            until: None,
+            q: Some("spam".into()),
+            before: None,
+            limit: 10,
+        };
+        let page = store.list(&query).await.unwrap();
+        assert_eq!(page.items.len(), 1);
+        let entry = &page.items[0].entry;
+        assert_eq!(entry.action, AuditAction::Classified);
+        // The actor detail comes back through the reader.
+        // Stored JSON objects come back with sorted keys.
+        let sorted = |d: &Option<Details>| {
+            let mut fields: Vec<_> = d.as_ref().unwrap().iter().cloned().collect();
+            fields.sort_by(|a, b| a.0.cmp(&b.0));
+            fields
+        };
+        assert_eq!(
+            sorted(&entry.actor.detail),
+            sorted(&classified_entry().actor.detail)
+        );
+        store.close().await;
+    }
+}

@@ -12,6 +12,15 @@ use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 use crate::Store;
 use crate::time::{from_db, to_db};
 
+/// `{field: value}`, the stored form of `details` and `actor_detail`.
+fn details_json(details: &Details) -> String {
+    let map: Map<String, Value> = details
+        .iter()
+        .map(|(field, value)| (field.clone(), json_value(value)))
+        .collect();
+    Value::Object(map).to_string()
+}
+
 fn json_value(value: &AuditValue) -> Value {
     match value {
         AuditValue::Null => Value::Null,
@@ -40,22 +49,18 @@ pub(crate) async fn insert_entry(
             .collect();
         Value::Object(map).to_string()
     });
-    let details = entry.details.as_ref().map(|d| {
-        let map: Map<String, Value> = d
-            .iter()
-            .map(|(field, value)| (field.clone(), json_value(value)))
-            .collect();
-        Value::Object(map).to_string()
-    });
+    let details = entry.details.as_ref().map(details_json);
+    let actor_detail = entry.actor.detail.as_ref().map(details_json);
     sqlx::query(
-        "INSERT INTO audit (at, actor, actor_id, actor_label, resource, resource_id, \
-         resource_label, account_id, action, changes, details) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO audit (at, actor, actor_id, actor_label, actor_detail, resource, \
+         resource_id, resource_label, account_id, action, changes, details) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(to_db(entry.at))
     .bind(entry.actor.kind.code())
     .bind(&entry.actor.id)
     .bind(&entry.actor.label)
+    .bind(actor_detail)
     .bind(entry.resource.code())
     .bind(&entry.resource_id)
     .bind(&entry.resource_label)
@@ -96,6 +101,7 @@ type Row = (
     String,
     Option<String>,
     Option<String>,
+    Option<String>,
     String,
     Option<String>,
     Option<String>,
@@ -126,9 +132,10 @@ fn object(raw: &str) -> Result<Map<String, Value>, RepositoryError> {
 }
 
 fn record(row: Row) -> Result<AuditRecord, RepositoryError> {
-    let (id, at, actor, actor_id, actor_label, resource, resource_id, resource_label) =
-        (row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7);
-    let (account_id, action, changes, details) = (row.8, row.9, row.10, row.11);
+    let (id, at, actor, actor_id, actor_label, actor_detail) =
+        (row.0, row.1, row.2, row.3, row.4, row.5);
+    let (resource, resource_id, resource_label) = (row.6, row.7, row.8);
+    let (account_id, action, changes, details) = (row.9, row.10, row.11, row.12);
     let changes = changes
         .map(|raw| {
             let fields = object(&raw)?
@@ -146,15 +153,15 @@ fn record(row: Row) -> Result<AuditRecord, RepositoryError> {
             Ok::<_, RepositoryError>(Changes::from_fields(fields))
         })
         .transpose()?;
-    let details = details
-        .map(|raw| {
-            let fields = object(&raw)?
-                .into_iter()
-                .map(|(field, value)| Ok((field, json_audit(value)?)))
-                .collect::<Result<Vec<_>, RepositoryError>>()?;
-            Ok::<_, RepositoryError>(Details::from_fields(fields))
-        })
-        .transpose()?;
+    let parse_details = |raw: String| {
+        let fields = object(&raw)?
+            .into_iter()
+            .map(|(field, value)| Ok((field, json_audit(value)?)))
+            .collect::<Result<Vec<_>, RepositoryError>>()?;
+        Ok::<_, RepositoryError>(Details::from_fields(fields))
+    };
+    let details = details.map(parse_details).transpose()?;
+    let actor_detail = actor_detail.map(parse_details).transpose()?;
     Ok(AuditRecord {
         id,
         entry: AuditEntry {
@@ -163,7 +170,7 @@ fn record(row: Row) -> Result<AuditRecord, RepositoryError> {
                 kind: ActorKind::from_code(&actor).ok_or_else(|| corrupt("actor"))?,
                 id: actor_id,
                 label: actor_label,
-                detail: None,
+                detail: actor_detail,
             },
             resource: Resource::from_code(&resource).ok_or_else(|| corrupt("resource"))?,
             resource_id,
@@ -180,8 +187,9 @@ fn record(row: Row) -> Result<AuditRecord, RepositoryError> {
 impl AuditLog for Store {
     async fn list(&self, query: &AuditQuery) -> Result<AuditPage, RepositoryError> {
         let mut sql = QueryBuilder::<Sqlite>::new(
-            "SELECT id, at, actor, actor_id, actor_label, resource, resource_id, \
-             resource_label, account_id, action, changes, details FROM audit WHERE 1 = 1",
+            "SELECT id, at, actor, actor_id, actor_label, actor_detail, resource, \
+             resource_id, resource_label, account_id, action, changes, details \
+             FROM audit WHERE 1 = 1",
         );
         if let Some(actor) = query.actor {
             sql.push(" AND actor = ").push_bind(actor.code());

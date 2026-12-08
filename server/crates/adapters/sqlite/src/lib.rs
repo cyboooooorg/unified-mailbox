@@ -8,6 +8,7 @@ mod devices;
 #[cfg(test)]
 mod fts_tests;
 mod jobs;
+mod mails;
 #[cfg(test)]
 mod schema_tests;
 mod secret;
