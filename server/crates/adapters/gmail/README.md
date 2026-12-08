@@ -56,8 +56,8 @@ error `detail` and never in a `Debug` output.
 
 1. The account use cases (`StartConnect`, `StartReconnect` in
    `application`) build the consent URL with `authorize_url`, a random
-   `state` and a PKCE challenge, and the HTTP route sends the user to
-   Google.
+   `state` and a PKCE challenge, and the HTTP route returns it as
+   `authorize_url` for the client to open.
 2. Google redirects to `{BASE_URL}/oauth/google/callback`; `FinishConnect`
    checks `state` and calls `exchange`, which returns the account's
    address and its credentials (a refresh token). Without the scope or
