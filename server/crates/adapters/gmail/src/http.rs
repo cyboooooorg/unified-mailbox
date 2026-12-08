@@ -66,11 +66,9 @@ pub(crate) struct TokenResponse {
     pub access_token: Secret,
     /// Seconds from now.
     pub expires_in: u64,
-    /// Sent on the code exchange (Task 5), rarely on a refresh.
-    #[allow(dead_code)] // Read by the OAuth exchange (Task 5).
+    /// Sent on the code exchange, rarely on a refresh.
     pub refresh_token: Option<Secret>,
     /// The granted scopes, space-separated.
-    #[allow(dead_code)] // Read by the OAuth exchange (Task 5).
     pub scope: Option<String>,
 }
 
@@ -115,7 +113,11 @@ impl Core {
 
     /// Runs `once` up to [`MAX_ATTEMPTS`] times while it fails with a
     /// transient failure and `idempotent` allows it.
-    async fn retrying<T, F, Fut>(&self, idempotent: bool, mut once: F) -> Result<T, Failure>
+    pub(crate) async fn retrying<T, F, Fut>(
+        &self,
+        idempotent: bool,
+        mut once: F,
+    ) -> Result<T, Failure>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T, Failure>>,
@@ -220,6 +222,32 @@ impl Core {
         .await
         .map_err(Failure::into_error)
     }
+
+    /// POSTs `token` to the revocation endpoint, retried as idempotent.
+    /// A token Google no longer knows (`invalid_token`) is already revoked.
+    pub(crate) async fn revoke_request(&self, token: &Secret) -> Result<(), MailProviderError> {
+        self.retrying(true, || async {
+            let sent = self
+                .client
+                .post(self.config.revoke_url.clone())
+                .form(&[("token", token.expose())])
+                .send()
+                .await;
+            let (status, headers, body) = read(sent).await?;
+            if status.is_success() {
+                return Ok(());
+            }
+            let already_revoked = status == StatusCode::BAD_REQUEST
+                && serde_json::from_slice::<Value>(&body)
+                    .is_ok_and(|v| v.get("error").and_then(Value::as_str) == Some("invalid_token"));
+            if already_revoked {
+                return Ok(());
+            }
+            Err(token_failure(status, &headers, &body, self.now()))
+        })
+        .await
+        .map_err(Failure::into_error)
+    }
 }
 
 /// Status, headers and body of an answer; a transport error, a timeout or
@@ -289,7 +317,6 @@ impl Api {
 
     /// Calls the Gmail API with an access token just obtained, outside the
     /// cache: same retries and mapping, a 401 is `Reconnect`.
-    #[allow(dead_code)] // Used by the OAuth exchange (Task 5).
     pub(crate) async fn send_with_token(
         &self,
         access: &Secret,
@@ -302,12 +329,16 @@ impl Api {
     }
 
     /// POSTs `form` to the token endpoint (refresh, code exchange).
-    #[allow(dead_code)] // Used by the OAuth exchange (Task 5).
     pub(crate) async fn token_request(
         &self,
         form: &[(&str, &str)],
     ) -> Result<TokenResponse, MailProviderError> {
         self.core.token_request(form).await
+    }
+
+    /// Revokes the grant behind `token` at Google.
+    pub(crate) async fn revoke(&self, token: &Secret) -> Result<(), MailProviderError> {
+        self.core.revoke_request(token).await
     }
 }
 
