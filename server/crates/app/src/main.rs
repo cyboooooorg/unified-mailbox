@@ -23,8 +23,8 @@ use claude_api::ClaudeApiClassifier;
 use claude_code::ClaudeCodeClassifier;
 use cli::Command;
 use config::{ClassifierConfig, Config};
-use domain::{Actor, ProviderKind, SystemTask, Tag, TagKey};
-use ports::{Classifier, Clock, MailConnector, OAuthConnector};
+use domain::{Actor, Mode, ProviderKind, SystemTask, Tag, TagKey};
+use ports::{Classifier, Clock, MailConnector, OAuthConnector, SettingsRepository};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -73,9 +73,15 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let default_mode = default_mode(config.dry_run);
+    let startup = startup_mode(store.as_ref(), default_mode).await;
+    if let Some(warning) = &startup.warning {
+        tracing::warn!("{warning}");
+    }
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
-        dry_run = config.dry_run,
+        mode = startup.effective.map_or("unreadable", |mode| mode.code()),
+        dry_run_default = config.dry_run,
         spam_threshold = config.spam.threshold.get(),
         protect_known_senders = config.spam.protect_known_senders,
         gmail = config.gmail.is_some(),
@@ -155,11 +161,7 @@ async fn main() -> ExitCode {
         pending: Arc::new(application::PendingAuthorizations::new()),
         sleeper: Arc::new(system::TokioSleeper),
         mails: store.clone(),
-        default_mode: if config.dry_run {
-            domain::Mode::DryRun
-        } else {
-            domain::Mode::Active
-        },
+        default_mode,
         spam_policy: config.spam.clone(),
         classifier_identity: classifier_identity(&config.classifier),
         mail_failures: Arc::new(application::MailFailures::new()),
@@ -171,6 +173,48 @@ async fn main() -> ExitCode {
     };
     store.close().await;
     code
+}
+
+/// The mode in effect at startup and the warning to log, if any.
+#[derive(Debug, PartialEq, Eq)]
+struct StartupMode {
+    /// `None` when the stored mode cannot be read.
+    effective: Option<Mode>,
+    warning: Option<String>,
+}
+
+/// `DRY_RUN` gives the mode in effect until one is stored.
+fn default_mode(dry_run: bool) -> Mode {
+    if dry_run { Mode::DryRun } else { Mode::Active }
+}
+
+/// Reads the stored mode once, to tell the operator when it overrides
+/// `DRY_RUN` or cannot be read. The server starts in every case.
+async fn startup_mode(settings: &dyn SettingsRepository, default: Mode) -> StartupMode {
+    match settings.mode().await {
+        Err(err) => StartupMode {
+            effective: None,
+            warning: Some(format!(
+                "the stored mode cannot be read ({err}): mails will not be processed \
+                 until a PUT /api/v1/settings/mode replaces it"
+            )),
+        },
+        Ok(None) => StartupMode {
+            effective: Some(default),
+            warning: None,
+        },
+        Ok(Some(stored)) => StartupMode {
+            effective: Some(stored),
+            warning: (stored != default).then(|| {
+                format!(
+                    "the stored mode is {} but DRY_RUN gives {}: the stored mode wins, \
+                     change it through PUT /api/v1/settings/mode",
+                    stored.code(),
+                    default.code()
+                )
+            }),
+        },
+    }
 }
 
 async fn serve(config: &Config, deps: Deps) -> ExitCode {
@@ -485,6 +529,52 @@ mod tests {
             .iter()
             .map(|name| TagKey::from_stored(name).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn dry_run_maps_to_default_mode() {
+        assert_eq!(default_mode(true), Mode::DryRun);
+        assert_eq!(default_mode(false), Mode::Active);
+    }
+
+    #[tokio::test]
+    async fn startup_mode_is_the_default_when_none_stored() {
+        let settings = InMemorySettings::new();
+        let startup = startup_mode(&settings, Mode::DryRun).await;
+        assert_eq!(startup.effective, Some(Mode::DryRun));
+        assert_eq!(startup.warning, None);
+    }
+
+    #[tokio::test]
+    async fn startup_warns_when_stored_mode_differs() {
+        let settings = InMemorySettings::new();
+        settings.store_mode(Mode::Active);
+        let startup = startup_mode(&settings, Mode::DryRun).await;
+        assert_eq!(startup.effective, Some(Mode::Active));
+        let warning = startup.warning.unwrap();
+        assert!(warning.contains("active") && warning.contains("dry_run"));
+        assert!(warning.contains("stored mode wins"));
+        assert!(warning.contains("PUT /api/v1/settings/mode"));
+    }
+
+    #[tokio::test]
+    async fn startup_does_not_warn_when_stored_mode_equals_default() {
+        let settings = InMemorySettings::new();
+        settings.store_mode(Mode::DryRun);
+        let startup = startup_mode(&settings, Mode::DryRun).await;
+        assert_eq!(startup.effective, Some(Mode::DryRun));
+        assert_eq!(startup.warning, None);
+    }
+
+    #[tokio::test]
+    async fn startup_warns_when_stored_mode_is_unreadable() {
+        let settings = InMemorySettings::new();
+        settings.store_raw_mode("garbage");
+        let startup = startup_mode(&settings, Mode::DryRun).await;
+        assert_eq!(startup.effective, None);
+        let warning = startup.warning.unwrap();
+        assert!(warning.contains("cannot be read"));
+        assert!(warning.contains("PUT /api/v1/settings/mode"));
     }
 
     #[test]

@@ -329,8 +329,9 @@ Steps:
 
 Dry-run stores `simulated` and skips steps 8 and 9.
 
-`Deps` gains `mails: Arc<dyn MailRepository>`, `mode: Mode` (from
-`Config::dry_run`; #23 makes it live), `spam_policy: SpamPolicy` (its
+`Deps` gains `mails: Arc<dyn MailRepository>`, `default_mode: Mode` (from
+`Config::dry_run`; the mode in effect is read per mail through
+`EffectiveMode`, stored mode first), `spam_policy: SpamPolicy` (its
 `archive` replaces `archive_tags`, builder's choice), `classifier_identity:
 ClassifierIdentity`, `mail_failures: Arc<MailFailures<(AccountId,
 ProviderMailId)>>`.
