@@ -205,6 +205,22 @@ mod tests {
         assert_eq!(usage.cost, None);
     }
 
+    /// The shape the real CLI 2.1.334 produced on a subscription
+    /// (content invented): a `StructuredOutput` tool call, its tool
+    /// result, an `allowed` rate-limit event, then a result whose
+    /// `stop_reason` is `tool_use`, with nested usage objects.
+    #[test]
+    fn classification_in_the_real_cli_shape() {
+        let (classification, usage) = classified(fixture!("cli_2_1_334_classification"));
+        assert_eq!(classification.category.as_str(), "newsletter");
+        assert_eq!(classification.spam_confidence.get(), 3);
+        assert_eq!(usage.input_tokens, 1861);
+        assert_eq!(usage.output_tokens, 256);
+        assert_eq!(usage.served_model.as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(usage.billing, Billing::Subscription);
+        assert_eq!(usage.cost, None);
+    }
+
     #[test]
     fn refusal_and_truncation_keep_usage() {
         match result_of(fixture!("refusal")) {

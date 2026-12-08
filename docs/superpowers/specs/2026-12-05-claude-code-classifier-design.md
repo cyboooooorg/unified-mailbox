@@ -216,9 +216,15 @@ logged: it may echo input). A pure function folds the lines into a
 | anything else, or a line that is not JSON | ignored |
 
 Field names come from the CLI's stream-json output as the official
-Agent SDKs read it; the builder checks them against one real run on
-`develop` (with the user's token, asked first) and records it in the
-PR. Test fixtures are invented lines in that shape.
+Agent SDKs read it. One real run with CLI 2.1.334 on a subscription
+token (2026-12-08, an invented mail) confirmed them: `apiKeySource` is
+`none`, the only tool is `StructuredOutput`, the answer comes as a
+`StructuredOutput` tool call followed by its tool result, an `allowed`
+rate-limit event precedes the result, and the result has
+`stop_reason: "tool_use"` with `structured_output` set and nested
+objects inside `usage` and `modelUsage`. The CLI started no child
+process and stored no session. Test fixtures are invented lines in that
+shape; `cli_2_1_334_classification.jsonl` mirrors the whole run.
 
 ### Mapping to the port
 

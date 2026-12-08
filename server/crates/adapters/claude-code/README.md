@@ -131,7 +131,9 @@ tokens (the first on a tie), billing is `Subscription` and cost is
 
 ## Testing
 
-Unit tests read invented `stream-json` lines from `tests/fixtures/`.
+Unit tests read invented `stream-json` lines from `tests/fixtures/`;
+`cli_2_1_334_classification.jsonl` follows, line by line, the shape of a
+real run of CLI 2.1.334, with invented content.
 `tests/cli.rs` runs `tests/fake-claude`, a shell script standing in for
 the CLI: it records its arguments, environment, stdin and working
 directory in its `HOME`, replays `stream.jsonl`, and can skip reading
