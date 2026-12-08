@@ -8,6 +8,7 @@
 //!   listing and revocation of devices.
 //! - [`jobs`]: long operations tracked with their progress, and the event
 //!   stream that carries them to the clients.
+//! - [`mail`]: the mail connectors wired in the process, by provider kind.
 //! - [`senders`]: the trusted senders and the standing of a sender.
 //! - [`settings`]: the language setting, shared by all devices.
 //! - [`tags`]: the tags mail is sorted into.
@@ -19,6 +20,7 @@ pub mod classifier;
 mod deps;
 pub mod devices;
 pub mod jobs;
+pub mod mail;
 pub mod senders;
 pub mod settings;
 pub mod tags;
@@ -30,6 +32,7 @@ pub use classifier::*;
 pub use deps::Deps;
 pub use devices::*;
 pub use jobs::*;
+pub use mail::{MailConnectorEntry, MailConnectors};
 pub use senders::*;
 pub use settings::*;
 pub use tags::*;

@@ -128,6 +128,7 @@ async fn main() -> ExitCode {
         audit_retention: config.audit_retention,
         classifier,
         classifier_spend: store.clone(),
+        mail: application::mail::MailConnectors::default(),
     };
 
     let code = match command {
@@ -442,6 +443,7 @@ mod tests {
             audit_retention: domain::AuditRetention::DEFAULT,
             classifier: application::testing::idle_gate(),
             classifier_spend: Arc::new(application::testing::InMemoryClassifierSpend::new()),
+            mail: application::mail::MailConnectors::default(),
         };
         (deps, jobs)
     }

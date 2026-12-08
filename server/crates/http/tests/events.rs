@@ -214,6 +214,7 @@ fn deps_over(h: &Harness, devices: Arc<InMemoryDevices>) -> Deps {
         audit_retention: domain::AuditRetention::DEFAULT,
         classifier: h.gate.clone(),
         classifier_spend: h.spend.clone(),
+        mail: application::mail::MailConnectors::default(),
     }
 }
 

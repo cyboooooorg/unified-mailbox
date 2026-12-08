@@ -113,6 +113,7 @@ mod tests {
             audit_retention: domain::AuditRetention::DEFAULT,
             classifier: crate::testing::idle_gate(),
             classifier_spend: Arc::new(crate::testing::InMemoryClassifierSpend::new()),
+            mail: crate::mail::MailConnectors::default(),
         };
         Fixture { deps, tags, bus }
     }
