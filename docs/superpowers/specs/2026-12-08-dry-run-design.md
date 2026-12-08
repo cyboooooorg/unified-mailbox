@@ -241,9 +241,9 @@ three cases.
   - A stored value that cannot be read does not block the `PUT`: the
     write overwrites it, as for the language (see `sqlite`).
 - `ProcessMail` reads the mode once per mail through `EffectiveMode`,
-  at the start of `execute`, next to the effective language read and
-  before any classifier call, so a read failure spends no classifier
-  call. The status uses `mode.applies(ActionOrigin::ClaudeDecision)`.
+  at the start of `execute`, right after the "already known" check and
+  before the provider fetch and any classifier call, so a read failure
+  spends neither. The status uses `mode.applies(ActionOrigin::ClaudeDecision)`.
   A read error is returned through the existing repository error
   path: nothing is stored, no classifier call, no provider call (never
   a fallback to active). A switch during the classifier call applies
