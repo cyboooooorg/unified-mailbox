@@ -2,6 +2,8 @@
 //! `Classifier`, repositories, `Notifier`, `Clock`…), implemented by the
 //! adapters. Depends only on `domain`.
 //!
+//! - [`accounts`]: [`AccountRepository`], the connected mailboxes and their
+//!   credentials.
 //! - [`audit`]: [`AuditLog`], the audit log's reads and purge.
 //! - [`classifier`]: [`Classifier`], classifies one mail.
 //! - [`classifier_spend`]: [`ClassifierSpendRepository`], the classifier's
@@ -19,6 +21,7 @@
 //! - [`settings`]: [`SettingsRepository`], the user's settings.
 //! - [`tags`]: [`TagRepository`], the tags mail is sorted into.
 
+pub mod accounts;
 pub mod audit;
 pub mod classifier;
 pub mod classifier_spend;
@@ -33,6 +36,7 @@ pub mod senders;
 pub mod settings;
 pub mod tags;
 
+pub use accounts::*;
 pub use audit::*;
 pub use classifier::*;
 pub use classifier_spend::*;

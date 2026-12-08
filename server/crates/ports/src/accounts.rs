@@ -1,0 +1,104 @@
+//! `AccountRepository`: the connected mailboxes and their credentials.
+
+use chrono::{DateTime, Utc};
+use domain::{Account, AccountId, AuditEntry, EmailAddress, ProviderKind};
+
+use crate::devices::RepositoryError;
+use crate::mail_provider::ProviderCredentials;
+
+/// The outcome of [`AccountRepository::upsert_connected`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Upserted {
+    /// A new account was inserted.
+    Added(AccountId),
+    /// The account existed; its credentials were replaced.
+    Reconnected(AccountId),
+    /// The account is being removed; nothing was written.
+    Removing,
+}
+
+/// Why the credentials of an account could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum CredentialsError {
+    /// The stored secret cannot be decrypted with the current key.
+    #[error("secret_undecryptable")]
+    Undecryptable,
+    #[error(transparent)]
+    Repository(#[from] RepositoryError),
+}
+
+/// The accounts of the user.
+#[async_trait::async_trait]
+pub trait AccountRepository: Send + Sync {
+    /// Accounts not being removed, by id.
+    async fn list(&self) -> Result<Vec<Account>, RepositoryError>;
+
+    /// `None` for an unknown id or an account being removed.
+    async fn get(&self, id: AccountId) -> Result<Option<Account>, RepositoryError>;
+
+    /// Any account with that address, being removed or not.
+    async fn find_by_email(
+        &self,
+        provider: ProviderKind,
+        email: &EmailAddress,
+    ) -> Result<Option<AccountId>, RepositoryError>;
+
+    /// Ids of the accounts whose removal has started.
+    async fn removing(&self) -> Result<Vec<AccountId>, RepositoryError>;
+
+    /// One transaction: insert or update by (provider, email) keeping the
+    /// id, clear `last_error`, write the encrypted credentials, write
+    /// `audit` after setting its `resource_id` and `account_id` to the
+    /// id and its action to `Reconnected` when the row existed.
+    /// A row being removed: `Removing`, nothing written.
+    async fn upsert_connected(
+        &self,
+        provider: ProviderKind,
+        email: &EmailAddress,
+        credentials: &ProviderCredentials,
+        at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<Upserted, RepositoryError>;
+
+    /// Also for an account being removed (its job revokes the grant).
+    async fn credentials(
+        &self,
+        id: AccountId,
+    ) -> Result<Option<ProviderCredentials>, CredentialsError>;
+
+    /// NULL credentials and `last_error = code`, with `audit`, only when
+    /// credentials are not NULL and the account is not being removed.
+    async fn mark_for_reconnect(
+        &self,
+        id: AccountId,
+        code: &str,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError>;
+
+    /// Sets `removing_at` with `audit`; false for an unknown id or one
+    /// already being removed.
+    async fn begin_removal(
+        &self,
+        id: AccountId,
+        at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError>;
+
+    async fn count_mails(&self, id: AccountId) -> Result<u64, RepositoryError>;
+
+    /// Deletes at most `limit` mails of the account in one transaction.
+    async fn delete_mails(&self, id: AccountId, limit: u32) -> Result<u64, RepositoryError>;
+
+    /// Deletes an account being removed; a no-op for any other id.
+    async fn delete(&self, id: AccountId) -> Result<(), RepositoryError>;
+
+    /// Previous value, `None` for an unknown or removing account. Writes
+    /// `audit` with `changes {history_enabled: [old, new]}` only when the
+    /// value changes.
+    async fn set_history(
+        &self,
+        id: AccountId,
+        enabled: bool,
+        audit: AuditEntry,
+    ) -> Result<Option<bool>, RepositoryError>;
+}
