@@ -132,6 +132,11 @@ and the tests named below:
 - Calls for one account may run concurrently (`reqwest` is safe to
   share); #18's per-box concurrency bounds them. No per-account lock.
 - The DMARC rule moves to `domain`, shared with Outlook and IMAP.
+- A move out of a folder removes the folder's label. Mailbot kept the
+  source label (G:378-388), so a mail moved from one folder to another,
+  or archived, still showed in the old one; here the port's `from`
+  names the source, the move removes its label, and `fetch` reports the
+  new place.
 
 ### Dropped or moved
 
@@ -285,7 +290,10 @@ Mailbot's code unless said):
 - A move with `from: Trash` calls `messages.untrash` first, whatever
   the target. `Move::Junk` adds `SPAM` and removes `INBOX`;
   `Move::Folder(path)` adds the path's label and removes `INBOX` and
-  `SPAM`, other user labels stay (Mailbot, G:378-388). Skipping a move
+  `SPAM` (Mailbot, G:378-388). Every `messages.modify` move (Inbox,
+  Archive, Junk, Folder) whose `from` is `Folder(source)` also removes
+  the source's label when it exists and is not the target's; other
+  user labels stay. Skipping a move
   to where the mail already is stays with the caller, from the stored
   location (Mailbot's worker, W:1255-1293): the adapter does not read
   the mail first.

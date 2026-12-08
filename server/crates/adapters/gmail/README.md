@@ -87,7 +87,9 @@ The adapter never deletes. It never calls `messages.delete`,
 `messages.batchDelete`, `drafts.delete` or `labels.delete`; `Move` has no
 `Delete` variant. Spam goes to `SPAM`, confirmed spam to the trash
 (`messages.trash`). A move out of the trash calls `messages.untrash`
-first.
+first. A move out of a folder (`from` is `Location::Folder`) removes that
+folder's label, unless it is the target, so that `fetch` reports the new
+place; the mail's other user labels stay.
 
 ## Retries
 

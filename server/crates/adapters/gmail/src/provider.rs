@@ -268,7 +268,7 @@ impl MailProvider for GmailProvider {
         }
         let inbox = || "INBOX".to_owned();
         let spam = || "SPAM".to_owned();
-        let (add, remove) = match to {
+        let (add, mut remove) = match to {
             Move::Inbox => (vec![inbox()], vec![spam()]),
             Move::Archive => (Vec::new(), vec![inbox(), spam()]),
             Move::Junk => (vec![spam()], vec![inbox()]),
@@ -282,6 +282,14 @@ impl MailProvider for GmailProvider {
                 (vec![last], vec![inbox(), spam()])
             }
         };
+        // Leaving a folder removes its label, so that `fetch` reports the
+        // new place; the mail's other user labels stay.
+        if let Location::Folder(source) = from
+            && let Some(label) = self.labels.id_of(&source.levels().join("/")).await?
+            && !add.contains(&label)
+        {
+            remove.push(label);
+        }
         self.modify(id, add, remove).await?;
         Ok(id.clone())
     }

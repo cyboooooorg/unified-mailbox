@@ -268,6 +268,110 @@ async fn move_to_existing_folder_creates_nothing() {
         .unwrap();
 }
 
+fn folder(path: &str) -> Location {
+    Location::Folder(FolderPath::parse(path).unwrap())
+}
+
+#[tokio::test]
+async fn move_folder_to_folder_removes_the_source_label() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server, LABELS).await;
+    expect_modify(
+        &env.server,
+        json!({"addLabelIds": ["Label_15"], "removeLabelIds": ["INBOX", "SPAM", "Label_7"]}),
+    )
+    .await;
+
+    provider
+        .move_to(
+            &mail(),
+            &folder("Clients/Acme"),
+            &Move::Folder(FolderPath::parse("Clients").unwrap()),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn move_folder_to_archive_removes_the_source_label() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server, LABELS).await;
+    expect_modify(
+        &env.server,
+        json!({"addLabelIds": [], "removeLabelIds": ["INBOX", "SPAM", "Label_7"]}),
+    )
+    .await;
+
+    provider
+        .move_to(&mail(), &folder("clients/acme"), &Move::Archive)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn move_folder_to_inbox_and_junk_remove_the_source_label() {
+    for (to, body) in [
+        (
+            Move::Inbox,
+            json!({"addLabelIds": ["INBOX"], "removeLabelIds": ["SPAM", "Label_7"]}),
+        ),
+        (
+            Move::Junk,
+            json!({"addLabelIds": ["SPAM"], "removeLabelIds": ["INBOX", "Label_7"]}),
+        ),
+    ] {
+        let env = env().await;
+        let provider = open(&env).await;
+        mount_labels(&env.server, LABELS).await;
+        expect_modify(&env.server, body).await;
+
+        provider
+            .move_to(&mail(), &folder("Clients/Acme"), &to)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn move_to_the_same_folder_keeps_its_label() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server, LABELS).await;
+    expect_modify(
+        &env.server,
+        json!({"addLabelIds": ["Label_7"], "removeLabelIds": ["INBOX", "SPAM"]}),
+    )
+    .await;
+
+    provider
+        .move_to(
+            &mail(),
+            &folder("Clients/Acme"),
+            &Move::Folder(FolderPath::parse("Clients/Acme").unwrap()),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn move_from_a_folder_without_label_removes_nothing_more() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server, LABELS).await;
+    expect_modify(
+        &env.server,
+        json!({"addLabelIds": [], "removeLabelIds": ["INBOX", "SPAM"]}),
+    )
+    .await;
+
+    provider
+        .move_to(&mail(), &folder("Gone/Away"), &Move::Archive)
+        .await
+        .unwrap();
+}
+
 /// The label list answers `first` once, then `then`.
 async fn mount_label_sequence(server: &MockServer, first: &str, then: &str) {
     Mock::given(method("GET"))

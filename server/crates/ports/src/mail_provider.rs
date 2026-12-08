@@ -164,10 +164,20 @@ pub trait MailProvider: Send + Sync {
     /// Reads one mail in full.
     async fn fetch(&self, id: &ProviderMailId) -> Result<FetchedMail, MailProviderError>;
 
-    /// Moves a mail. `from` is where the caller knows it sits: the
-    /// adapter removes that place and adds the target's, so a mail that
-    /// carries other labels keeps them. Returns the mail's id after the
-    /// move, which differs from `id` on providers that change it (Outlook).
+    /// Moves a mail. `from` is where the caller knows it sits (its stored
+    /// location); the adapter does not read the mail first.
+    ///
+    /// After the move, [`fetch`](Self::fetch) reports `to` as the mail's
+    /// location: the provider leaves the mail in the target place and in
+    /// none of the places a location is read from, whatever `from` was.
+    /// On a provider where a mail sits in one folder (Outlook, IMAP) it
+    /// moves there. On a label-based one (Gmail) the move adds the
+    /// target's label and removes the inbox, the spam and the label of
+    /// `from` when it is a folder; the mail's other user labels stay. A
+    /// move from the trash restores the mail first.
+    ///
+    /// Returns the mail's id after the move, which differs from `id` on
+    /// providers that change it (Outlook, IMAP).
     async fn move_to(
         &self,
         id: &ProviderMailId,
