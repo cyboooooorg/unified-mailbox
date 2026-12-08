@@ -11,7 +11,7 @@ use chrono::{TimeDelta, TimeZone, Utc};
 use common::*;
 use domain::AccountId;
 use gmail::StoredCredentials;
-use ports::{MailProviderError, ProviderCredentials, Secret};
+use ports::{MailProviderError, OAuthConnector, ProviderCredentials, Secret};
 use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
@@ -494,6 +494,104 @@ async fn each_account_has_its_own_token() {
         .unwrap();
 
     assert_eq!(calls(&env.server, TOKEN_PATH).await, 2);
+}
+
+fn credentials_with(refresh: &str) -> ProviderCredentials {
+    StoredCredentials {
+        refresh_token: Secret::new(refresh.into()),
+        scope: SCOPE.into(),
+    }
+    .to_provider()
+}
+
+#[tokio::test]
+async fn a_token_cached_for_another_refresh_token_is_not_served() {
+    // SQLite may give a removed account's id to a new one: the cached
+    // access token belongs to the old refresh token, not to the id.
+    let env = env().await;
+    Mock::given(method("POST"))
+        .and(path(TOKEN_PATH))
+        .and(body_string_contains("refresh_token=rt-old-not-real"))
+        .respond_with(json(
+            200,
+            r#"{"access_token":"at-old","expires_in":3600,"token_type":"Bearer"}"#,
+        ))
+        .expect(1)
+        .mount(&env.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(TOKEN_PATH))
+        .and(body_string_contains("refresh_token=rt-new-not-real"))
+        .respond_with(json(
+            200,
+            r#"{"access_token":"at-new","expires_in":3600,"token_type":"Bearer"}"#,
+        ))
+        .expect(1)
+        .mount(&env.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(PROFILE_PATH))
+        .and(header("authorization", "Bearer at-old"))
+        .respond_with(json(200, PROFILE))
+        .expect(1)
+        .mount(&env.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(PROFILE_PATH))
+        .and(header("authorization", "Bearer at-new"))
+        .respond_with(json(200, PROFILE))
+        .expect(1)
+        .mount(&env.server)
+        .await;
+
+    env.connector
+        .probe(account(), &credentials_with("rt-old-not-real"))
+        .await
+        .unwrap();
+    env.connector
+        .probe(account(), &credentials_with("rt-new-not-real"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn revoke_drops_the_cached_token() {
+    let env = env().await;
+    mount_token(&env.server).await;
+    mount_profile(&env.server, json(200, PROFILE), 10).await;
+    Mock::given(method("POST"))
+        .and(path("/revoke"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&env.server)
+        .await;
+
+    probe(&env).await.unwrap();
+    assert_eq!(calls(&env.server, TOKEN_PATH).await, 1);
+    env.connector.revoke(&credentials()).await.unwrap();
+    probe(&env).await.unwrap();
+
+    assert_eq!(calls(&env.server, TOKEN_PATH).await, 2);
+}
+
+#[tokio::test]
+async fn revoke_keeps_the_tokens_of_other_refresh_tokens() {
+    let env = env().await;
+    mount_token(&env.server).await;
+    mount_profile(&env.server, json(200, PROFILE), 10).await;
+    Mock::given(method("POST"))
+        .and(path("/revoke"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&env.server)
+        .await;
+
+    probe(&env).await.unwrap();
+    env.connector
+        .revoke(&credentials_with("rt-other-not-real"))
+        .await
+        .unwrap();
+    probe(&env).await.unwrap();
+
+    assert_eq!(calls(&env.server, TOKEN_PATH).await, 1);
 }
 
 #[tokio::test]

@@ -25,7 +25,10 @@ assert_eq!(REDIRECT_PATH, "/oauth/google/callback");
 `app` builds one `GmailConnector`, wraps it in an `Arc` and registers it
 as both the `connector` and the `oauth` of `ProviderKind::Gmail`. The
 connector holds one HTTP client and the access token of every account it
-serves; a token is refreshed when it is about to expire.
+serves; a token is refreshed when it is about to expire, and served only
+for the refresh token it came from (an account id reused for another
+grant gets its own). `revoke` drops the cached tokens of the revoked
+grant.
 
 ## Configuration
 

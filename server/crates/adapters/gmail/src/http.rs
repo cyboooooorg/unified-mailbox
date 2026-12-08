@@ -336,8 +336,11 @@ impl Api {
         self.core.token_request(form).await
     }
 
-    /// Revokes the grant behind `token` at Google.
+    /// Revokes the grant behind `token` at Google. The access tokens
+    /// cached for it are dropped first, whatever Google answers: the
+    /// caller is removing the account.
     pub(crate) async fn revoke(&self, token: &Secret) -> Result<(), MailProviderError> {
+        self.tokens.forget(token).await;
         self.core.revoke_request(token).await
     }
 }

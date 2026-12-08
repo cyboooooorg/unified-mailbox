@@ -239,9 +239,13 @@ calls, with a way to make the next call fail with a given error, for
   "gmail_credentials_unreadable" }`. A granted scope without
   `gmail.modify` at exchange time: `Rejected { "gmail_scope_missing" }`.
 - Access tokens: cached in the connector per `AccountId` with their
-  expiry, shared by the providers it opened; refreshed 60 s before
-  expiry or on a 401, by one refresh at a time per account (concurrent
-  callers wait for it). A 401 after a fresh token: `Reconnect`.
+  expiry and a SHA-256 of the refresh token they came from, shared by
+  the providers it opened; refreshed 60 s before expiry, on a 401, or
+  when the refresh token differs (an account id reused by SQLite, new
+  credentials after a reconnection), by one refresh at a time per
+  account (concurrent callers wait for it). `revoke` drops every cached
+  token of the revoked refresh token. A 401 after a fresh token:
+  `Reconnect`.
 - Label cache in each `GmailProvider`: loaded on first need with
   `labels.list`, reloaded once when a mail carries an unknown label id
   or a create reports a conflict.
