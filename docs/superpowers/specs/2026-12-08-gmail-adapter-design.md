@@ -314,7 +314,10 @@ token refresh): at most 3 attempts, waiting `Retry-After` when given
 (seconds or HTTP date) if at most 30 s, else 1 s then 2 s. A wait over
 30 s, or the last failure, returns `Unavailable { retry_at }`.
 `labels.create` is never retried: on failure the label list is reloaded
-and the label looked up again.
+and the label looked up again. The code exchange is not retried either: a
+code is single-use, a replay after a lost answer would get
+`invalid_grant` (`Reconnect`); a transport error or a 5xx there is
+`Unavailable`, and the user starts the consent again.
 
 | Gmail answer | Error |
 |---|---|

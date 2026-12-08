@@ -98,7 +98,8 @@ refresh) make at most 3 attempts. The wait is `Retry-After` (seconds or an
 HTTP date) when it is 30 s or less, else 1 s then 2 s. A wait over 30 s,
 or the last failure, gives `Unavailable { retry_at }`. `labels.create` is
 never retried: on failure the labels are listed again and the label looked
-up. A 401 refreshes the access token once and retries once, outside the 3
+up. The code exchange is not retried either: a code is
+single-use, so a transport error or a 5xx there is `Unavailable` at once. A 401 refreshes the access token once and retries once, outside the 3
 attempts.
 
 ## Errors

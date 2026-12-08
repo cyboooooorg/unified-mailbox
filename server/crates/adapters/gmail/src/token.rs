@@ -78,12 +78,15 @@ impl TokenCache {
         let config = self.core.config();
         let response = self
             .core
-            .token_request(&[
-                ("grant_type", "refresh_token"),
-                ("refresh_token", refresh.expose()),
-                ("client_id", &config.client_id),
-                ("client_secret", config.client_secret.expose()),
-            ])
+            .token_request(
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", refresh.expose()),
+                    ("client_id", &config.client_id),
+                    ("client_secret", config.client_secret.expose()),
+                ],
+                true,
+            )
             .await?;
         let lifetime = TimeDelta::seconds(
             i64::try_from(response.expires_in.min(MAX_LIFETIME_SECS)).unwrap_or(0),

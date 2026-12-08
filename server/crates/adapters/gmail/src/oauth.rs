@@ -44,7 +44,7 @@ impl OAuthConnector for GmailConnector {
         let config = self.api.config();
         let token = self
             .api
-            .token_request(&[
+            .exchange_code(&[
                 ("grant_type", "authorization_code"),
                 ("code", code),
                 ("code_verifier", code_verifier),

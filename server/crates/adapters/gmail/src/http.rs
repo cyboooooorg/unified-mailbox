@@ -1,7 +1,8 @@
 //! The HTTP core shared by every Gmail call: one `reqwest::Client`, the
 //! retry policy, the 401 rule and the error mapping.
 //!
-//! Retries: idempotent calls only, at most [`MAX_ATTEMPTS`]; the wait is
+//! Retries: idempotent calls only (not `labels.create`, not the code
+//! exchange), at most [`MAX_ATTEMPTS`]; the wait is
 //! `Retry-After` when Google gives one and it is at most
 //! [`MAX_RETRY_AFTER`], else `retry_delay` then twice it. A longer
 //! `Retry-After`, or the last failure, returns `Unavailable { retry_at }`.
@@ -192,12 +193,16 @@ impl Core {
         .await
     }
 
-    /// POSTs `form` to the token endpoint, retried as idempotent.
+    /// POSTs `form` to the token endpoint. A refresh is retried as
+    /// idempotent; a code exchange is not (`idempotent: false`): the code
+    /// is single-use, and a replay after a lost answer would get
+    /// `invalid_grant`.
     pub(crate) async fn token_request(
         &self,
         form: &[(&str, &str)],
+        idempotent: bool,
     ) -> Result<TokenResponse, MailProviderError> {
-        self.retrying(true, || async {
+        self.retrying(idempotent, || async {
             // The form carries the client secret and a token or code:
             // neither the request nor a `reqwest` error is ever logged.
             let sent = self
@@ -328,12 +333,13 @@ impl Api {
             .map_err(Failure::into_error)
     }
 
-    /// POSTs `form` to the token endpoint (refresh, code exchange).
-    pub(crate) async fn token_request(
+    /// POSTs a code exchange to the token endpoint, once: a code is
+    /// single-use, so a failure is not retried.
+    pub(crate) async fn exchange_code(
         &self,
         form: &[(&str, &str)],
     ) -> Result<TokenResponse, MailProviderError> {
-        self.core.token_request(form).await
+        self.core.token_request(form, false).await
     }
 
     /// Revokes the grant behind `token` at Google. The access tokens
@@ -454,7 +460,7 @@ mod tests {
             .await;
 
         let token = api(&server)
-            .token_request(&[("grant_type", "authorization_code")])
+            .exchange_code(&[("grant_type", "authorization_code")])
             .await
             .unwrap();
 

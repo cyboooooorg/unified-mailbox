@@ -175,6 +175,55 @@ async fn exchange_invalid_grant_is_reconnect() {
 }
 
 #[tokio::test]
+async fn exchange_is_not_retried() {
+    // An authorization code is single-use: a replay after a lost answer
+    // would get `invalid_grant`, so a 5xx stays `Unavailable`.
+    let env = env().await;
+    Mock::given(method("POST"))
+        .and(path(TOKEN_PATH))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&env.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(TOKEN_PATH))
+        .respond_with(json(200, &exchange_body(SCOPE, true)))
+        .mount(&env.server)
+        .await;
+    mount_profile(&env.server, json(200, PROFILE), 1).await;
+
+    let result = env.connector.exchange("code-test", "v-test").await;
+
+    assert_eq!(
+        result.unwrap_err(),
+        MailProviderError::Unavailable {
+            detail: "gmail_http_503".into(),
+            retry_at: None
+        }
+    );
+    assert_eq!(calls(&env.server, TOKEN_PATH).await, 1);
+}
+
+#[tokio::test]
+async fn exchange_transport_error_is_unavailable_without_retry() {
+    let env = env().await;
+    let mut config = config(&env.server);
+    // Nothing listens on the loopback's port 9: refused at once.
+    config.token_url = "http://127.0.0.1:9/token".parse().unwrap();
+    let connector = gmail::GmailConnector::new(config, env.clock.clone()).unwrap();
+
+    let result = connector.exchange("code-test", "v-test").await;
+
+    assert_eq!(
+        result.unwrap_err(),
+        MailProviderError::Unavailable {
+            detail: "gmail_unreachable".into(),
+            retry_at: None
+        }
+    );
+}
+
+#[tokio::test]
 async fn revoke_posts_the_refresh_token() {
     let env = env().await;
     Mock::given(method("POST"))
