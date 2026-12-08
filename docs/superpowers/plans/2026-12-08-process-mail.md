@@ -39,7 +39,8 @@ the new audit codes and `actor.detail`; `app` wires it. No route calls
 - Logs: codes and ids only, never a subject, sender, body, summary or
   reason.
 - Test data invented (`example.test` addresses); no network.
-- `mise run ci` green at the end of every task.
+- `mise run ci:server` green at the end of Tasks 1–4 (the contract
+  does not change before Task 5), `mise run ci` at the end of Task 5.
 
 ## Review Focus
 
@@ -208,7 +209,9 @@ Expected: PASS, build OK.
 
     `classified_at` is also written for a refusal (the time of the
     answer); `category` is `Some(Category::Unknown)` for a refusal,
-    `Some(Tag)` for adopted and classified, `None` otherwise.
+    `Some(Tag)` for adopted and classified, `None` otherwise. Every
+    type above derives `Clone, Debug` (and `PartialEq` where its fields
+    allow): the fake returns copies.
 
 - [ ] **Step 1: Write the failing Gmail test**
 
@@ -258,8 +261,8 @@ Migration content:
   (`none`,`junk`,`archive`,`inbox`) and `action_status`
   (`pending`,`applied`,`simulated`,`failed`). The pairing rule
   `(action IS NULL) = (action_status IS NULL)` is enforced in
-  `insert`/`record_action`, with a comment in the migration saying so
-  (no rebuild of `mails`).
+  `insert` (an unpaired `NewMail` is a `RepositoryError`, with a test),
+  with a comment in the migration saying so (no rebuild of `mails`).
 - `CREATE INDEX mails_action_status ON mails (action_status) WHERE
   action_status = 'pending'`.
 - Rebuild `audit` as `0008` does, adding `'mail'` to `resource`,
@@ -302,6 +305,8 @@ Repository rules:
 - `record_action_rescue_sets_review_at`: `review: Some(Rescued)` →
   `review = 'rescued'`, `review_at = at`.
 - `record_action_unknown_id_is_not_found`.
+- `insert_rejects_unpaired_action`: `action: Some(None)`,
+  `action_status: None` → error, nothing written.
 - `unknown_category_is_stored_as_unknown`: a refusal → `category =
   'unknown'`, `ai_outcome = 'refused'`.
 - `classified_entry_is_found_by_q`: list the audit with `q = "spam"`
@@ -385,8 +390,10 @@ Behavior: the spec's Steps 1–9, with these exact rules:
 
 Fixture: `FakeMailProvider` holding one inbox mail `m1` from
 `news@example.test`, DMARC passed, subject `Invented subject`; live
-tags `work`, `newsletter`, `spam`; `ScriptedClassifier` through a gate
-built like `idle_gate()` but over that classifier; `Mode::Active`;
+tags `work`, `newsletter`, `spam`; `ScriptedClassifier` through
+`ClassifierGate::new(classifier, FixedClock, InMemoryClassifierSpend,
+RecordingBus, Budget::Unlimited)` (as `idle_gate()` does, but keeping
+the classifier); `Mode::Active`;
 policy threshold 90, archive `{newsletter}`, protection on.
 
 - `already_known_does_not_fetch`: `exists` true → `AlreadyKnown`,
@@ -414,9 +421,11 @@ policy threshold 90, archive `{newsletter}`, protection on.
 - `refusal_and_truncation_store_unknown`: `NoAnswer { Refused }` and
   `{ Truncated }` → category `Unknown`, outcomes `Refused`/`Truncated`,
   no provider write, one entry with `category: [null, "unknown"]`.
-- `gate_errors` (one test per row of #21's table): `Paused` (gate
-  paused by a previous `Unavailable`) → `Deferred(Paused)`, nothing
-  stored; `Unavailable` → `Deferred(Unavailable)`; `OverBudget` →
+- `gate_errors` (one test per row of #21's table): `Unavailable` →
+  `Deferred(Unavailable)`, nothing stored; then a second mail with the
+  same gate (now paused, clock unchanged) → `Deferred(Paused)` without
+  a classifier request; `OverBudget` (gate with a monthly budget and
+  `InMemoryClassifierSpend` already at it) →
   stored `OverBudget`, no entry; `Rejected` → stored `Rejected`, no
   entry, failures cleared; `Failed` twice → `Deferred(FailedRetry)`,
   third → stored `Failed`.
@@ -433,6 +442,8 @@ policy threshold 90, archive `{newsletter}`, protection on.
   stored body 50,000 chars ending in `é`.
 - `standing_without_exclude`: `InMemoryKnownSenders::excludes()` is
   `[None]`.
+- `no_sender_is_neither_trusted_nor_known`: `sender: None`, `spam` at
+  99 → `Junk` applied, no standing call.
 - `fetch_error_is_returned`: `fail_next(NotFound)` →
   `Err(ProcessError::Provider(NotFound))`, nothing stored.
 
