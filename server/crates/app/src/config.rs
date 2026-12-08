@@ -97,7 +97,8 @@ pub enum ClassifierConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigError {
     pub variable: &'static str,
-    /// Quotes the value and says what was expected.
+    /// Says what was expected, quoting the value except where it may
+    /// hold something to keep out of logs (secrets, `BASE_URL`).
     pub message: String,
 }
 
@@ -558,12 +559,15 @@ impl Parser<'_> {
             scheme_ok && url.path() == "/" && url.query().is_none() && url.fragment().is_none()
         });
         if parsed.is_none() {
-            self.fail(
-                name,
-                &value,
-                "a base URL: https://host, or http://localhost or http://127.0.0.1, \
-                 with no path, query or fragment",
-            );
+            // The value is not quoted: a URL may carry a query or a path
+            // that should stay out of logs.
+            self.errors.push(ConfigError {
+                variable: name,
+                message: "is not a base URL: expected https://host, or \
+                          http://localhost or http://127.0.0.1, with no path, \
+                          query or fragment"
+                    .to_owned(),
+            });
         }
         parsed
     }
@@ -1250,6 +1254,18 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn invalid_base_url_error_names_the_variable_not_the_value() {
+        let value = "https://box.example.ts.net/cb?token=value-not-real";
+        let errs = errors(&[("BASE_URL", value)]);
+        assert_eq!(errs.len(), 1);
+        let shown = errs[0].to_string();
+        assert!(shown.starts_with("BASE_URL: "), "{shown}");
+        assert!(shown.contains("https://"), "says what is expected: {shown}");
+        assert!(!shown.contains("value-not-real"), "{shown}");
+        assert!(!shown.contains("box.example.ts.net"), "{shown}");
     }
 
     #[test]
