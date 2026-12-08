@@ -14,7 +14,9 @@ mod tests {
     use std::sync::Arc;
 
     use chrono::{TimeZone, Utc};
-    use domain::{Actor, DeviceId, DeviceName, Event, Language};
+    use domain::{Actor, Changes, DeviceId, DeviceName, Event, Language, Mode};
+
+    use ports::SettingsRepository;
 
     use super::*;
     use crate::Deps;
@@ -151,5 +153,74 @@ mod tests {
         assert!(result.is_err());
         assert!(f.bus.events().is_empty());
         assert_eq!(f.settings.set_count(), 0);
+    }
+
+    fn mode_entry() -> domain::AuditEntry {
+        domain::AuditEntry::new(
+            Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            &actor(),
+            domain::Resource::Setting,
+            domain::AuditAction::Updated,
+        )
+        .resource_id("mode")
+    }
+
+    fn at() -> chrono::DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
+    }
+
+    #[tokio::test]
+    async fn fake_set_mode_equal_to_default_stores_without_entry() {
+        let settings = InMemorySettings::new();
+        let changed = settings
+            .set_mode(Mode::DryRun, Mode::DryRun, at(), mode_entry())
+            .await
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(settings.mode().await.unwrap(), Some(Mode::DryRun));
+        assert!(settings.audit_entries().is_empty());
+        assert_eq!(settings.mode_set_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn fake_set_mode_records_default_as_before() {
+        let settings = InMemorySettings::new();
+        let changed = settings
+            .set_mode(Mode::Active, Mode::DryRun, at(), mode_entry())
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_eq!(settings.mode().await.unwrap(), Some(Mode::Active));
+        let entries = settings.audit_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].changes,
+            Some(Changes::diff([("mode", "dry_run".into(), "active".into())]))
+        );
+        // The same mode again writes nothing.
+        assert!(
+            !settings
+                .set_mode(Mode::Active, Mode::DryRun, at(), mode_entry())
+                .await
+                .unwrap()
+        );
+        assert_eq!(settings.mode_set_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn fake_unreadable_mode_is_replaced() {
+        let settings = InMemorySettings::new();
+        settings.store_raw_mode("live");
+        assert!(settings.mode().await.is_err());
+        let changed = settings
+            .set_mode(Mode::DryRun, Mode::DryRun, at(), mode_entry())
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_eq!(settings.mode().await.unwrap(), Some(Mode::DryRun));
+        assert_eq!(
+            settings.audit_entries()[0].changes,
+            Some(Changes::diff([("mode", "live".into(), "dry_run".into())]))
+        );
     }
 }

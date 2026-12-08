@@ -1,7 +1,7 @@
 //! `SettingsRepository` over SQLite: key/value settings.
 
 use chrono::{DateTime, Utc};
-use domain::{AuditEntry, AuditValue, Changes, Language};
+use domain::{AuditEntry, AuditValue, Changes, Language, Mode};
 use ports::{RepositoryError, SettingsRepository};
 
 use crate::audit::insert_entry;
@@ -66,6 +66,54 @@ impl SettingsRepository for Store {
             .map_err(fail)?;
         tx.commit().await.map_err(fail)?;
         Ok(true)
+    }
+    async fn mode(&self) -> Result<Option<Mode>, RepositoryError> {
+        let value: Option<String> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'mode'")
+                .fetch_optional(self.read())
+                .await
+                .map_err(fail)?;
+        value
+            .map(|code| Mode::from_code(&code).ok_or_else(|| corrupt("mode")))
+            .transpose()
+    }
+
+    async fn set_mode(
+        &self,
+        mode: Mode,
+        default: Mode,
+        at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
+        let mut tx = self.write().begin().await.map_err(fail)?;
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'mode'")
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(fail)?;
+        if stored.as_deref() == Some(mode.code()) {
+            return Ok(false);
+        }
+        let silent = stored.is_none() && mode == default;
+        sqlx::query(
+            "INSERT INTO settings (key, value, updated_at) VALUES ('mode', ?, ?) \
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(mode.code())
+        .bind(to_db(at))
+        .execute(&mut *tx)
+        .await
+        .map_err(fail)?;
+        if !silent {
+            let before = stored.as_deref().unwrap_or(default.code());
+            let changes = Changes::diff([("mode", before.into(), mode.code().into())]);
+            insert_entry(&mut tx, &audit.changes(changes))
+                .await
+                .map_err(fail)?;
+        }
+        tx.commit().await.map_err(fail)?;
+        Ok(!silent)
     }
 }
 
@@ -240,5 +288,132 @@ mod tests {
                 .is_err()
         );
         assert_eq!(store.language().await.unwrap(), Some(Language::Fr));
+    }
+
+    fn mode_entry() -> AuditEntry {
+        entry().resource_id("mode")
+    }
+
+    async fn put_mode(store: &Store, mode: Mode, default: Mode, at: DateTime<Utc>) -> bool {
+        store
+            .set_mode(mode, default, at, mode_entry())
+            .await
+            .unwrap()
+    }
+
+    async fn raw_mode(store: &Store, value: &str) {
+        sqlx::query("INSERT INTO settings (key, value, updated_at) VALUES ('mode', ?, ?)")
+            .bind(value)
+            .bind(to_db(t0()))
+            .execute(store.write())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mode_is_none_until_set() {
+        let (store, _dir) = test_store().await;
+        assert_eq!(store.mode().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn first_mode_differing_from_default_records_the_default_as_before() {
+        let (store, _dir) = test_store().await;
+        assert!(put_mode(&store, Mode::Active, Mode::DryRun, t0()).await);
+        assert_eq!(store.mode().await.unwrap(), Some(Mode::Active));
+        let row: (String, String, Option<String>, String) =
+            sqlx::query_as("SELECT resource, resource_id, actor_id, action FROM audit")
+                .fetch_one(store.write())
+                .await
+                .unwrap();
+        assert_eq!(
+            row,
+            (
+                "setting".into(),
+                "mode".into(),
+                Some("7".into()),
+                "updated".into()
+            )
+        );
+        assert_eq!(
+            changes_rows(store.write()).await,
+            vec![serde_json::json!({"mode": ["dry_run", "active"]})]
+        );
+    }
+
+    #[tokio::test]
+    async fn first_mode_equal_to_default_stores_the_row_without_entry() {
+        let (store, _dir) = test_store().await;
+        assert!(!put_mode(&store, Mode::DryRun, Mode::DryRun, t0()).await);
+        assert_eq!(store.mode().await.unwrap(), Some(Mode::DryRun));
+        assert!(changes_rows(store.write()).await.is_empty());
+        // The stored choice wins over a new default.
+        assert!(!put_mode(&store, Mode::DryRun, Mode::Active, t0()).await);
+        assert!(changes_rows(store.write()).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn same_stored_mode_writes_nothing() {
+        let (store, _dir) = test_store().await;
+        put_mode(&store, Mode::Active, Mode::DryRun, t0()).await;
+        let later = t0() + Duration::minutes(5);
+        assert!(!put_mode(&store, Mode::Active, Mode::DryRun, later).await);
+        assert_eq!(changes_rows(store.write()).await.len(), 1);
+        let stored: String =
+            sqlx::query_scalar("SELECT updated_at FROM settings WHERE key = 'mode'")
+                .fetch_one(store.read())
+                .await
+                .unwrap();
+        assert_eq!(stored, to_db(t0()));
+    }
+
+    #[tokio::test]
+    async fn switching_back_records_both_codes() {
+        let (store, _dir) = test_store().await;
+        put_mode(&store, Mode::Active, Mode::DryRun, t0()).await;
+        assert!(put_mode(&store, Mode::DryRun, Mode::DryRun, t0()).await);
+        assert_eq!(
+            changes_rows(store.write()).await[1],
+            serde_json::json!({"mode": ["active", "dry_run"]})
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_stored_mode_is_an_error() {
+        let (store, _dir) = test_store().await;
+        raw_mode(&store, "live").await;
+        assert!(store.mode().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn unreadable_stored_mode_is_replaced_even_with_the_default() {
+        let (store, _dir) = test_store().await;
+        raw_mode(&store, "live").await;
+        assert!(put_mode(&store, Mode::DryRun, Mode::DryRun, t0()).await);
+        assert_eq!(
+            changes_rows(store.write()).await,
+            vec![serde_json::json!({"mode": ["live", "dry_run"]})]
+        );
+        assert_eq!(store.mode().await.unwrap(), Some(Mode::DryRun));
+    }
+
+    #[tokio::test]
+    async fn failed_audit_rolls_the_mode_back() {
+        let (store, _dir) = test_store().await;
+        put_mode(&store, Mode::Active, Mode::DryRun, t0()).await;
+        sqlx::query(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit \
+             BEGIN SELECT RAISE(ABORT, 'x'); END",
+        )
+        .execute(store.write())
+        .await
+        .unwrap();
+        assert!(
+            store
+                .set_mode(Mode::DryRun, Mode::DryRun, t0(), mode_entry())
+                .await
+                .is_err()
+        );
+        assert_eq!(store.mode().await.unwrap(), Some(Mode::Active));
     }
 }

@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
     AccountId, AuditEntry, AuditValue, BudgetAlert, Changes, Cost, Details, Device, DeviceId,
-    EmailAddress, Event, Job, JobId, JobProgress, JobStatus, Language, Location, MailId, Month,
-    ProviderMailId, Tag, TagDescription, TagKey, TagName, TrustedPattern, default_tags,
+    EmailAddress, Event, Job, JobId, JobProgress, JobStatus, Language, Location, MailId, Mode,
+    Month, ProviderMailId, Tag, TagDescription, TagKey, TagName, TrustedPattern, default_tags,
 };
 use futures_core::stream::BoxStream;
 use futures_util::StreamExt;
@@ -436,7 +436,10 @@ impl EventBus for RecordingBus {
 #[derive(Debug, Default)]
 struct SettingsState {
     language: Option<Language>,
+    /// The stored mode code; may hold a code that is not a mode.
+    mode: Option<String>,
     sets: usize,
+    mode_sets: usize,
     audit: Vec<AuditEntry>,
     fail_reads: bool,
     fail_writes: bool,
@@ -470,6 +473,21 @@ impl InMemorySettings {
     pub fn set_count(&self) -> usize {
         self.0.lock().unwrap().sets
     }
+
+    /// Stores an unreadable mode value.
+    pub fn store_raw_mode(&self, code: &str) {
+        self.0.lock().unwrap().mode = Some(code.to_owned());
+    }
+
+    /// Stores a mode directly: no audit entry, not counted.
+    pub fn store_mode(&self, mode: Mode) {
+        self.0.lock().unwrap().mode = Some(mode.code().to_owned());
+    }
+
+    /// How many rows `set_mode` wrote, with or without an audit entry.
+    pub fn mode_set_count(&self) -> usize {
+        self.0.lock().unwrap().mode_sets
+    }
 }
 
 #[async_trait]
@@ -501,6 +519,46 @@ impl SettingsRepository for InMemorySettings {
         state.language = Some(language);
         state.sets += 1;
         Ok(true)
+    }
+
+    async fn mode(&self) -> Result<Option<Mode>, RepositoryError> {
+        let state = self.0.lock().unwrap();
+        if state.fail_reads {
+            return Err(RepositoryError("settings read failed".into()));
+        }
+        state
+            .mode
+            .as_deref()
+            .map(|code| {
+                Mode::from_code(code)
+                    .ok_or_else(|| RepositoryError("stored mode is invalid".into()))
+            })
+            .transpose()
+    }
+
+    async fn set_mode(
+        &self,
+        mode: Mode,
+        default: Mode,
+        _at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if state.fail_writes {
+            return Err(RepositoryError("settings write failed".into()));
+        }
+        if state.mode.as_deref() == Some(mode.code()) {
+            return Ok(false);
+        }
+        let silent = state.mode.is_none() && mode == default;
+        if !silent {
+            let before = state.mode.as_deref().unwrap_or(default.code());
+            let changes = Changes::diff([("mode", before.into(), mode.code().into())]);
+            state.audit.push(audit.changes(changes));
+        }
+        state.mode = Some(mode.code().to_owned());
+        state.mode_sets += 1;
+        Ok(!silent)
     }
 }
 
