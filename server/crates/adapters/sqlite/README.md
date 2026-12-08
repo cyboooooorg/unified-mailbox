@@ -3,8 +3,8 @@
 The SQLite adapter of the server: it opens the database, runs the
 migrations and encrypts the account secrets. It implements the
 repositories of `ports`, added with the use cases that need them (so far
-devices, jobs, settings, tags, trusted senders, known senders and the
-audit log; accounts and mails follow). Only this crate and `app` know `sqlx`.
+devices, jobs, settings, tags, trusted senders, known senders, the
+audit log and accounts; mails follow). Only this crate and `app` know `sqlx`.
 
 ## Usage
 
@@ -102,6 +102,19 @@ environment variable.
 - `impl SettingsRepository for Store`: table `settings`, key/value. So
   far the language, set with the time it was chosen; a stored language
   that does not parse is a `RepositoryError`.
+
+## Accounts
+
+- `impl AccountRepository for Store`: table `accounts`. Credentials are
+  stored encrypted with the account id as context (`encrypt_secret`), so a
+  blob copied onto another row is `Undecryptable`; NULL credentials mean
+  the account must be reconnected. `removing_at` marks an account whose
+  removal has started: `list` and `get` skip it, `find_by_email` and
+  `removing` do not, and `upsert_connected` answers `Removing` without
+  writing. Each write and its audit entry share one transaction.
+  `delete_mails` deletes at most `limit` mails per call (the FTS index
+  follows through triggers); `delete` only removes an account being
+  removed, cascading to its muted threads and sync state.
 
 ## Tags
 

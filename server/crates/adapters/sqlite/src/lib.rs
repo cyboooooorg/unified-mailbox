@@ -1,6 +1,7 @@
 //! SQLite adapter: opens the database, runs the migrations and encrypts
 //! account secrets, and implements the repositories of the ports.
 
+mod accounts;
 mod audit;
 mod classifier_spend;
 mod devices;
