@@ -19,7 +19,8 @@ use crate::{GmailConnector, StoredCredentials, message};
 
 /// Gmail's page size limit for `messages.list`.
 const PAGE_SIZE: usize = 500;
-/// How many ids `tagged` and `locked_ids` read per label.
+/// How many ids `tagged` and `locked_ids` read per label; past it the
+/// listing is cut and a warning logged.
 const LABEL_LIMIT: usize = 100_000;
 const MESSAGES_PATH: &str = "gmail/v1/users/me/messages";
 
@@ -206,7 +207,15 @@ impl GmailProvider {
             label_id: Some(label_id.to_owned()),
             include_spam_trash: true,
         };
-        Ok(self.list_ids(&query, LABEL_LIMIT).await?.0)
+        let (ids, complete) = self.list_ids(&query, LABEL_LIMIT).await?;
+        if !complete {
+            tracing::warn!(
+                account = self.account.get(),
+                limit = LABEL_LIMIT,
+                "gmail_label_listing_cut"
+            );
+        }
+        Ok(ids)
     }
 }
 

@@ -202,6 +202,10 @@ pub trait MailProvider: Send + Sync {
 
     /// The mails that carry a tag among `keys`, with the key each carries,
     /// wherever they are: inbox, archive, spam and trash.
+    ///
+    /// A provider may cap the listing (Gmail: 100,000 ids per tag label);
+    /// a listing cut by its cap is returned as far as it goes and logged
+    /// as a warning, without mail ids.
     async fn tagged(
         &self,
         keys: &[TagKey],
@@ -209,6 +213,10 @@ pub trait MailProvider: Send + Sync {
 
     /// The ids of the locked mails, wherever they are: inbox, archive,
     /// spam and trash.
+    ///
+    /// A provider may cap the listing (Gmail: 100,000 ids); a listing cut
+    /// by its cap is returned as far as it goes and logged as a warning,
+    /// without mail ids.
     async fn locked_ids(&self) -> Result<Vec<ProviderMailId>, MailProviderError>;
 
     /// The ids of what is in the mailbox now, spam and trash included, at

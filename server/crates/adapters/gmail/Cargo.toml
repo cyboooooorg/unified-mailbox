@@ -24,6 +24,7 @@ tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
 tokio.workspace = true
+tracing-subscriber.workspace = true
 wiremock.workspace = true
 application = { workspace = true, features = ["testing"] }
 

@@ -282,7 +282,9 @@ Mailbot's code unless said):
   limit: every unread mail of the kept set is among the newest `limit`
   unread mails, so the read state is right even when cut. `since`
   applies to `list` only; `present`, `tagged` and `locked_ids` span the
-  whole mailbox. `present` costs one `messages.list` per 500 ids; #18
+  whole mailbox. `tagged` and `locked_ids` read at most 100,000 ids per
+  label; a label cut there logs the warning `gmail_label_listing_cut`
+  (account id and cap, no mail id). `present` costs one `messages.list` per 500 ids; #18
   sets the limit (Mailbot: 20,000).
 - `folders()` returns every user label not under `Mailbot/` (and not
   `Mailbot` itself), intermediate levels included, sorted

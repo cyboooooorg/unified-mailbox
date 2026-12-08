@@ -694,3 +694,79 @@ async fn open_rejects_unreadable_credentials() {
         }
     );
 }
+
+// --- label listings cap -------------------------------------------------
+
+/// Collects what the `tracing` subscriber writes.
+#[derive(Clone, Default)]
+struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = LogBuffer;
+
+    fn make_writer(&'a self) -> LogBuffer {
+        self.clone()
+    }
+}
+
+#[tokio::test]
+async fn locked_ids_cut_at_the_cap_is_logged() {
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+    // The lock label `Label_11` has more pages than the 100,000-id cap.
+    let page: Vec<String> = (0..500).map(|i| format!("lk{i:03x}")).collect();
+    let page: Vec<&str> = page.iter().map(String::as_str).collect();
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param("labelIds", "Label_11"))
+        .respond_with(json(200, &ids_with_token(&page, "next")))
+        .mount(&env.server)
+        .await;
+
+    let locked = provider.locked_ids().await.unwrap();
+
+    assert_eq!(locked.len(), 100_000);
+    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("gmail_label_listing_cut"), "{logs}");
+    assert!(!logs.contains("lk0"), "no mail id in the log: {logs}");
+}
+
+#[tokio::test]
+async fn locked_ids_complete_logs_nothing() {
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param("labelIds", "Label_11"))
+        .respond_with(json(200, &ids(&["lk1", "lk2"])))
+        .mount(&env.server)
+        .await;
+
+    assert_eq!(provider.locked_ids().await.unwrap().len(), 2);
+    assert!(logs.0.lock().unwrap().is_empty());
+}

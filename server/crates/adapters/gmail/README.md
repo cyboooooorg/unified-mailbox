@@ -83,6 +83,11 @@ The adapter writes only these labels, creating them on first use:
 Only names starting with `Mailbot/`, and `Mailbot` itself, are the
 tool's own: `folders()` lists every other user label.
 
+`tagged` and `locked_ids` read at most 100,000 ids per label. A label
+with more is cut there and logged as the warning
+`gmail_label_listing_cut`, with the account id and the cap, never a mail
+id.
+
 The adapter never deletes. It never calls `messages.delete`,
 `messages.batchDelete`, `drafts.delete` or `labels.delete`; `Move` has no
 `Delete` variant. Spam goes to `SPAM`, confirmed spam to the trash
