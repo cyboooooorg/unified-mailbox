@@ -15,7 +15,7 @@ use tracing::warn;
 use crate::Deps;
 use crate::classifier::{GateError, Verdict};
 use crate::senders::{SenderStanding, Standing};
-use crate::settings::EffectiveLanguage;
+use crate::settings::{EffectiveLanguage, EffectiveMode};
 
 /// Characters of a body kept: the classifier cuts it further, the
 /// database only needs enough to search and to show.
@@ -116,7 +116,9 @@ struct Applied {
 
 /// Processes one new mail: reads it, adopts its tag or has Claude classify
 /// it, lets the code decide the move, stores the decision, then applies it
-/// unless the server is in dry-run mode.
+/// unless the server is in dry-run mode. The mode is read for every mail
+/// (stored setting, else `Deps.default_mode`), so a switch applies to the
+/// next mail without a restart.
 ///
 /// The decision is stored before the mailbox is touched, so a crash
 /// between the two leaves a `pending` row to resume rather than a move
@@ -146,6 +148,10 @@ impl ProcessMail {
             .map_err(ProcessError::Provider)?;
         let tags = deps.tags.list().await.map_err(ProcessError::Storage)?;
         let language = EffectiveLanguage::new(deps.clone())
+            .execute()
+            .await
+            .map_err(ProcessError::Storage)?;
+        let mode = EffectiveMode::new(deps.clone())
             .execute()
             .await
             .map_err(ProcessError::Storage)?;
@@ -208,7 +214,7 @@ impl ProcessMail {
                 &deps.spam_policy,
             );
             action = Some(PlannedAction::from_move(planned.as_ref()));
-            action_status = Some(if deps.default_mode.applies(ActionOrigin::ClaudeDecision) {
+            action_status = Some(if mode.applies(ActionOrigin::ClaudeDecision) {
                 ActionStatus::Pending
             } else {
                 ActionStatus::Simulated
@@ -607,6 +613,7 @@ mod tests {
         clock: Arc<FixedClock>,
         spend: Arc<InMemoryClassifierSpend>,
         failures: Arc<MailFailures<(AccountId, ProviderMailId)>>,
+        settings: Arc<InMemorySettings>,
         deps: Deps,
     }
 
@@ -632,13 +639,14 @@ mod tests {
             budget,
         ));
         let archive: BTreeSet<TagKey> = [key("newsletter")].into();
+        let settings = Arc::new(InMemorySettings::new());
         let deps = Deps {
             repo: Arc::new(InMemoryDevices::new()),
             clock: clock.clone(),
             secrets: Arc::new(SeqSecrets::new()),
             jobs: Arc::new(InMemoryJobs::new()),
             events: Arc::new(RecordingBus::new()),
-            settings: Arc::new(InMemorySettings::new()),
+            settings: settings.clone(),
             tags: Arc::new(InMemoryTags::with_defaults()),
             archive_tags: archive.clone(),
             job_ends: Arc::new(crate::UnsavedJobEnds::new()),
@@ -672,6 +680,7 @@ mod tests {
             clock,
             spend,
             failures,
+            settings,
             deps,
         }
     }
@@ -1235,6 +1244,48 @@ mod tests {
             f.provider.mail("m1").unwrap().meta.location,
             Location::Inbox
         );
+    }
+
+    #[tokio::test]
+    async fn mode_switch_applies_without_rebuilding() {
+        let f = fixture_with(Mode::DryRun, Budget::Unlimited);
+        f.provider.insert(fetched("m2", Location::Inbox));
+        f.classifier.push(answer("spam", 99));
+        f.classifier.push(answer("spam", 99));
+        let first = f.process("m1", true).await.unwrap();
+        assert_eq!(stored_of(&first).2, Some(ActionStatus::Simulated));
+        assert_eq!(f.provider.calls(), vec!["fetch m1".to_owned()]);
+        f.settings.store_mode(Mode::Active);
+        let second = f.process("m2", true).await.unwrap();
+        assert_eq!(stored_of(&second).2, Some(ActionStatus::Applied));
+        assert!(
+            f.provider
+                .calls()
+                .iter()
+                .any(|c| c.starts_with("move_to") && c.contains("m2"))
+        );
+    }
+
+    #[tokio::test]
+    async fn stored_mode_wins_over_the_default() {
+        let f = fixture_with(Mode::Active, Budget::Unlimited);
+        f.settings.store_mode(Mode::DryRun);
+        f.classifier.push(answer("spam", 99));
+        let processed = f.run().await;
+        assert_eq!(stored_of(&processed).2, Some(ActionStatus::Simulated));
+        assert_eq!(f.provider.calls(), vec!["fetch m1".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn unreadable_mode_stores_nothing_and_asks_no_one() {
+        let f = fixture();
+        f.settings.store_raw_mode("live");
+        f.classifier.push(answer("spam", 99));
+        let result = f.process("m1", true).await;
+        assert!(matches!(result, Err(ProcessError::Storage(_))));
+        assert!(f.mails.rows().is_empty());
+        assert!(f.classifier.requests().is_empty());
+        assert_eq!(f.provider.calls(), vec!["fetch m1".to_owned()]);
     }
 
     #[tokio::test]

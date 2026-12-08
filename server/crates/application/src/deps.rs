@@ -51,7 +51,8 @@ pub struct Deps {
     pub sleeper: Arc<dyn Sleeper>,
     /// The mails processed, with the decision taken for each.
     pub mails: Arc<dyn MailRepository>,
-    /// The mode when none is stored, from `DRY_RUN`.
+    /// The mode when none is stored, from `DRY_RUN`. Use cases read the
+    /// current mode per call through `EffectiveMode`, not this field.
     pub default_mode: Mode,
     /// `SPAM_THRESHOLD`, `ARCHIVE_CATEGORIES` and the known-sender
     /// protection: what `decide` applies. Its `archive` is the same set as
