@@ -314,29 +314,48 @@ fn clean_text(text: &str) -> String {
 
 /// Mailbot's `html_to_text`: `script` and `style` blocks and tags become
 /// spaces, four entities are decoded, in that order.
+///
+/// Linear in the input: the text is lowercased once, and each search
+/// remembers its last answer, so a run of tags (or of `<script>` never
+/// closed) does not scan the rest of the document again at every `<`.
 fn html_to_text(html: &str) -> String {
+    // ASCII lowercasing keeps every byte offset and char boundary.
+    let lower = html.to_ascii_lowercase();
+    let mut gt = NextMatch::new(&lower, ">");
+    let mut closes = [
+        ("script", NextMatch::new(&lower, "</script>")),
+        ("style", NextMatch::new(&lower, "</style>")),
+    ];
     let mut out = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(open) = rest.find('<') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        if let Some(end) = block_end(after) {
+    let mut pos = 0;
+    while let Some(found) = html[pos..].find('<') {
+        let open = pos + found;
+        out.push_str(&html[pos..open]);
+        let after = open + 1;
+        let block_end = closes
+            .iter_mut()
+            .find(|(name, _)| lower[after..].starts_with(name))
+            .and_then(|(_, close)| {
+                let open_end = gt.at(after)? + 1;
+                close.at(open_end).map(|at| at + close.needle.len())
+            });
+        if let Some(end) = block_end {
             out.push(' ');
-            rest = &after[end..];
+            pos = end;
         } else {
-            match after.find('>') {
-                Some(0) | None => {
-                    out.push('<');
-                    rest = after;
-                }
-                Some(close) => {
+            match gt.at(after) {
+                Some(close) if close > after => {
                     out.push(' ');
-                    rest = &after[close + 1..];
+                    pos = close + 1;
+                }
+                _ => {
+                    out.push('<');
+                    pos = after;
                 }
             }
         }
     }
-    out.push_str(rest);
+    out.push_str(&html[pos..]);
     let text = out
         .replace("&nbsp;", " ")
         .replace("&amp;", "&")
@@ -345,18 +364,37 @@ fn html_to_text(html: &str) -> String {
     clean_text(&text)
 }
 
-/// Where a `<script ...>...</script>` or `<style ...>...</style>` block
-/// ends, `after` being the text after its `<`.
-fn block_end(after: &str) -> Option<usize> {
-    let lower = after.to_ascii_lowercase();
-    let name = ["script", "style"]
-        .into_iter()
-        .find(|name| lower.starts_with(name))?;
-    let close = format!("</{name}>");
-    let open_end = lower.find('>')? + 1;
-    lower[open_end..]
-        .find(&close)
-        .map(|at| open_end + at + close.len())
+/// The next occurrence of `needle` in `haystack` at or after a position,
+/// remembering the last answer: asked again from a position between the
+/// last search and its match (or anywhere after it when there was none),
+/// it answers without searching.
+struct NextMatch<'a> {
+    haystack: &'a str,
+    needle: &'static str,
+    /// The last search: where it started and what it found.
+    last: Option<(usize, Option<usize>)>,
+}
+
+impl<'a> NextMatch<'a> {
+    fn new(haystack: &'a str, needle: &'static str) -> Self {
+        Self {
+            haystack,
+            needle,
+            last: None,
+        }
+    }
+
+    fn at(&mut self, from: usize) -> Option<usize> {
+        if let Some((start, found)) = self.last
+            && from >= start
+            && found.is_none_or(|at| from <= at)
+        {
+            return found;
+        }
+        let found = self.haystack[from..].find(self.needle).map(|at| from + at);
+        self.last = Some((from, found));
+        found
+    }
 }
 
 #[cfg(test)]
@@ -382,6 +420,40 @@ mod tests {
         assert_eq!(html_to_text("a < b"), "a < b");
         assert_eq!(html_to_text("a <> b"), "a <> b");
         assert_eq!(html_to_text("<script>never closed"), "never closed");
+    }
+
+    #[test]
+    fn html_to_text_is_linear_on_large_input() {
+        // Each input is about 1 MB. A version that scans the rest of the
+        // document at every `<` takes minutes on these; the linear one a
+        // few hundred milliseconds in a debug build. The bound leaves room
+        // for a slow CI runner.
+        let tags = "<b>x".repeat(250_000);
+        let unclosed = "<script>x".repeat(110_000);
+        let open_tags = "a < b ".repeat(170_000);
+        for (name, html) in [
+            ("tags", &tags),
+            ("unclosed", &unclosed),
+            ("open", &open_tags),
+        ] {
+            let started = std::time::Instant::now();
+            let text = html_to_text(html);
+            let elapsed = started.elapsed();
+            assert!(!text.is_empty(), "{name}");
+            assert!(
+                elapsed < std::time::Duration::from_secs(3),
+                "{name}: {elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn html_to_text_reads_blocks_after_an_unclosed_one() {
+        // A `<style>` left open does not hide a later closed `<script>`,
+        // and a closed block after a `>`-less tail is still found.
+        assert_eq!(html_to_text("a<style>b<script>c</script>d"), "a b d");
+        assert_eq!(html_to_text("<script>x<b>y"), "x y");
+        assert_eq!(html_to_text("p<script>q</script>r<script>s"), "p r s");
     }
 
     #[test]
