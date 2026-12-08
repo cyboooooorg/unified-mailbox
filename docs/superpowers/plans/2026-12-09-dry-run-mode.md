@@ -57,9 +57,8 @@ client (generated types, paraglide messages).
 
 **Files:**
 - Modify: `server/crates/domain/src/processing.rs` (`Mode` at 10-25;
-  tests in the same file)
-- Modify: `server/crates/domain/src/lib.rs` (re-export, if `processing`
-  items are re-exported one by one)
+  tests in the same file). `lib.rs` already has `pub use
+  processing::*`: nothing to add there.
 - Modify: `server/crates/application/src/mails/process_mail.rs:211`
   (caller of the removed method)
 
@@ -114,8 +113,22 @@ fn dry_run_applies_the_user_and_rule_origins() {
 
 #[test]
 fn active_applies_every_origin() {
-    // Every variant, listed through the two tests above.
-    for origin in [/* the 14 variants */] {
+    for origin in [
+        ActionOrigin::ClaudeDecision,
+        ActionOrigin::LockMirror,
+        ActionOrigin::LabelCheck,
+        ActionOrigin::Reclassify,
+        ActionOrigin::Rule,
+        ActionOrigin::SpamPurge,
+        ActionOrigin::Mute,
+        ActionOrigin::Rescue,
+        ActionOrigin::TrustSender,
+        ActionOrigin::ConfirmSpam,
+        ActionOrigin::ClearPhishing,
+        ActionOrigin::LabelSync,
+        ActionOrigin::LockPush,
+        ActionOrigin::CategoryChange,
+    ] {
         assert!(Mode::Active.applies(origin), "{origin:?}");
     }
 }
@@ -128,8 +141,9 @@ fn origin_codes_round_trip() {
 }
 ```
 
-  Replace the existing tests of `applies_automatic_actions`
-  (`processing.rs` ~125, ~152, ~201) with these.
+  Delete `only_active_applies_automatic_actions` (`processing.rs:
+  199-203`); keep `codes_round_trip` and the `Mode::from_code("live")`
+  check, which test `Mode`'s codes.
 
 - [ ] **Step 2: Run** `cd server && cargo test -p domain processing`.
   Expected: FAIL (`ActionOrigin` not found).
@@ -178,8 +192,10 @@ async fn set_mode(
 - `InMemorySettings` gains the same behavior, its `fail_reads` and
   `fail_writes` apply to the mode too, plus
   `pub fn store_raw_mode(&self, code: &str)` (sets an unreadable value
-  for tests: the fake keeps the stored mode as `Option<String>` code)
-  and `pub fn mode_set_count(&self) -> usize` (rows written by
+  for tests: the fake keeps the stored mode as `Option<String>` code),
+  `pub fn store_mode(&self, mode: Mode)` (stores a mode directly, no
+  audit entry, not counted: a test setup helper) and
+  `pub fn mode_set_count(&self) -> usize` (rows written by
   `set_mode`).
 
 The three cases of `set_mode`, in one write transaction (sqlite) or
@@ -220,8 +236,9 @@ under the lock (fake), after reading the stored code:
   - `failed_audit_rolls_the_mode_back`: as
     `failed_audit_rolls_the_language_back`.
 
-- [ ] **Step 2: Write the failing fake tests** in `testing.rs` (or the
-  settings tests module), the same three cases on `InMemorySettings`:
+- [ ] **Step 2: Write the failing fake tests** in
+  `application/src/settings/mod.rs`'s test module, the same three
+  cases on `InMemorySettings`:
   `fake_set_mode_equal_to_default_stores_without_entry`,
   `fake_set_mode_records_default_as_before`,
   `fake_unreadable_mode_is_replaced` (via `store_raw_mode("live")`).
@@ -335,21 +352,29 @@ Resource::Setting, AuditAction::Updated).resource_id("mode")`, call
 
 The mode is read once, right after the language and before any
 classifier call; a read error is `ProcessError::Storage`. The status
-uses `mode.applies(ActionOrigin::ClaudeDecision)`. The fixtures set the
-mode by storing it in their `InMemorySettings` (or through
-`default_mode`), not by rebuilding `Deps`.
+uses `mode.applies(ActionOrigin::ClaudeDecision)`. In the tests,
+`fixture_with(mode, budget)` (~613) passes `mode` as `default_mode`,
+and the fixture keeps its `Arc<InMemorySettings>` in a `settings` field
+so a test can call `store_mode` / `store_raw_mode` on it. Existing
+helpers: `f.run()` processes `m1`, `f.provider.calls()` lists provider
+calls (`"fetch m1"`, `"move_to …"`), `f.classifier.push(answer(..))`
+queues a classifier answer, `stored_of(&processed)` returns `(outcome,
+action, status)`.
 
 - [ ] **Step 1: Write the failing tests:**
-  - `mode_switch_applies_without_rebuilding`: one `ProcessMail`, default
-    `DryRun`; first mail → `Processed::Stored { status:
-    Some(Simulated), .. }`, provider fake records no write; then
-    `settings.set_mode(Active, DryRun, …)` on the fake; second mail →
-    status `Applied`, the provider fake records the tag/move calls.
-  - `stored_mode_wins_over_the_default`: default `Active`, stored
-    `DryRun` → `Simulated`.
+  - `mode_switch_applies_without_rebuilding`: one fixture (one
+    `ProcessMail`), default `DryRun`, two mails in the provider fake
+    (`m1`, `m2`), two `answer("spam", 99)` queued; `m1` → status
+    `Simulated`, provider calls only `fetch m1`; then
+    `f.settings.store_mode(Mode::Active)`; `m2` → status `Applied`,
+    provider calls include a `move_to` for `m2`.
+  - `stored_mode_wins_over_the_default`: default `Active`,
+    `store_mode(DryRun)` → `Simulated`, provider calls only `fetch m1`.
   - `unreadable_mode_stores_nothing_and_asks_no_one`:
-    `store_raw_mode("live")` → `Err(ProcessError::Storage(_))`,
-    `mails` fake empty, classifier fake call count 0, provider writes 0.
+    `store_raw_mode("live")`, one answer queued →
+    `Err(ProcessError::Storage(_))`, `f.mails.rows()` empty, the queued
+    answer still unconsumed (the classifier was not called), provider
+    calls only `fetch m1`.
   - Adapt `dry_run_simulates` and
     `dry_run_without_a_move_is_simulated_too` to the new fixture.
 
@@ -459,14 +484,17 @@ SettingsRepository` and `Mode`, returning the effective mode and the
 warning (an enum or `Option<String>`), so it is unit-tested without
 `tracing` capture.
 
-- [ ] **Step 1: Write the failing tests** in `main.rs`'s tests:
-  `startup_mode_is_the_default_when_none_stored`,
+Also move the `DRY_RUN` mapping (`main.rs:158`) into
+`fn default_mode(dry_run: bool) -> Mode`.
+
+- [ ] **Step 1: Write the failing tests** in `main.rs`'s tests, using
+  `InMemorySettings` (`app`'s dev-dependency on `application` already
+  enables `testing`): `startup_mode_is_the_default_when_none_stored`,
   `startup_warns_when_stored_mode_differs`,
-  `startup_warns_when_stored_mode_is_unreadable`, using
-  `InMemorySettings` (dev-dependency on `application` with `testing`,
-  as the existing fixture at `main.rs:528` does). Also
-  `dry_run_maps_to_default_mode` for both `DRY_RUN` values if the
-  mapping moves to a function.
+  `startup_does_not_warn_when_stored_mode_equals_default`,
+  `startup_warns_when_stored_mode_is_unreadable`,
+  `dry_run_maps_to_default_mode` (`true` → `DryRun`, `false` →
+  `Active`).
 
 - [ ] **Step 2: Run** `cd server && cargo test -p app`. Expected: FAIL.
 
