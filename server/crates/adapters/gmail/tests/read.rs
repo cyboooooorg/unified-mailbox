@@ -376,6 +376,22 @@ async fn fetch_reads_headers_and_plain_body() {
     );
     assert_eq!(mail.body, "Hello Bob,\n\nLunch on Friday?");
     assert_eq!(mail.tag, None);
+    assert!(!mail.has_unsubscribe);
+}
+
+#[tokio::test]
+async fn fetch_reports_the_unsubscribe_header_in_any_case() {
+    for name in ["List-Unsubscribe", "list-unsubscribe", "LIST-UNSUBSCRIBE"] {
+        let (_env, mail) = fetch_edited(PLAIN, |m| {
+            m["payload"]["headers"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name": name, "value": "<mailto:unsubscribe@example.test>"}));
+        })
+        .await;
+
+        assert!(mail.has_unsubscribe, "{name}");
+    }
 }
 
 #[tokio::test]

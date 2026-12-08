@@ -83,6 +83,9 @@ pub struct FetchedMail {
     /// the provider (`None` when it carries none). It may name a tag that
     /// no longer exists: the caller checks it.
     pub tag: Option<String>,
+    /// Whether the mail carries a `List-Unsubscribe` header: a hint that
+    /// it is a newsletter, shown to the classifier.
+    pub has_unsubscribe: bool,
 }
 
 /// An account just connected through OAuth.

@@ -1011,6 +1011,7 @@ mod tests {
             message_key: None,
             body: "Invented body.".to_owned(),
             tag: None,
+            has_unsubscribe: false,
         }
     }
 
