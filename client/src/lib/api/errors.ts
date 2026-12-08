@@ -18,6 +18,7 @@ const MESSAGES: Record<ErrorCode, () => string> = {
 	trusted_sender_exists: () => m.error_trusted_sender_exists(),
 	trusted_sender_from_config: () => m.error_trusted_sender_from_config(),
 	provider_not_configured: () => m.error_provider_not_configured(),
+	confirmation_required: () => m.error_confirmation_required(),
 	internal: () => m.error_internal()
 };
 

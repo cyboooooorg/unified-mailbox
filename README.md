@@ -338,6 +338,22 @@ device. Two routes, under `/api/v1`, both need the bearer token:
   is a `422` `invalid_request`. Every connected client receives a
   `settings_changed` event and reloads the setting.
 
+### Mode
+
+The mode is `dry_run` (change nothing in the mailboxes, except actions the
+user confirmed) or `active`. `DRY_RUN` gives the default; a mode chosen
+through the API replaces it, for every device. Two routes, under
+`/api/v1`, both need the bearer token:
+
+- `GET /settings/mode` returns `{"mode": "dry_run"}`: the stored mode,
+  else the default.
+- `PUT /settings/mode` with `{"mode": "dry_run"}` or
+  `{"mode": "active", "confirm": true}` stores the choice and returns it.
+  Going active without `confirm: true` is a `409` `confirmation_required`;
+  any unknown mode is a `422` `invalid_request`. When the mode changes,
+  every connected client receives a `settings_changed` event and the
+  change is recorded in the audit log.
+
 ### Tags
 
 Tags are the categories mail is sorted into. The server creates eight
