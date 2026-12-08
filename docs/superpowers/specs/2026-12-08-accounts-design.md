@@ -242,7 +242,10 @@ races it with `Deps.sleeper.sleep(..)`. `app` supplies the real timer
   keys off itself. `Store::open` therefore runs `PRAGMA foreign_keys =
   OFF` on the write connection before the migrator, then `PRAGMA
   foreign_key_check` (any row fails the start with an error), then
-  `PRAGMA foreign_keys = ON`, for every migration run. 0008 is a plain
+  `PRAGMA foreign_keys = ON`. The check runs only when the migrator
+  applied at least one migration (the count of recorded migrations
+  changed): it scans every table, and only a migration can leave a
+  dangling reference. 0008 is a plain
   rebuild following SQLite's documented procedure. A schema test
   inserts an account with a mail, a muted thread and a sync state,
   runs the migration on a database built up to 0007, and checks that

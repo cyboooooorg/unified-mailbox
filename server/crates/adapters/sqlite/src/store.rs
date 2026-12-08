@@ -117,18 +117,39 @@ async fn migrate(write: &SqlitePool) -> Result<(), StoreError> {
     sqlx::query("PRAGMA foreign_keys = OFF")
         .execute(&mut *conn)
         .await?;
+    let before = applied_migrations(&mut conn).await?;
     sqlx::migrate!("./migrations").run(&mut *conn).await?;
-    let dangling: Option<String> =
-        sqlx::query_scalar("SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1")
-            .fetch_optional(&mut *conn)
-            .await?;
-    if let Some(table) = dangling {
-        return Err(StoreError::ForeignKeyViolation { table });
+    // The check scans every table: only a migration can have left a
+    // dangling reference, so a start that ran none skips it.
+    if applied_migrations(&mut conn).await? != before {
+        let dangling: Option<String> =
+            sqlx::query_scalar("SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1")
+                .fetch_optional(&mut *conn)
+                .await?;
+        if let Some(table) = dangling {
+            return Err(StoreError::ForeignKeyViolation { table });
+        }
     }
     sqlx::query("PRAGMA foreign_keys = ON")
         .execute(&mut *conn)
         .await?;
     Ok(())
+}
+
+/// How many migrations the database records as applied; 0 before the
+/// first start, when sqlx has not created its table yet.
+async fn applied_migrations(conn: &mut sqlx::SqliteConnection) -> Result<i64, StoreError> {
+    let table: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if table == 0 {
+        return Ok(0);
+    }
+    Ok(sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
+        .fetch_one(&mut *conn)
+        .await?)
 }
 
 /// Creates `path` with mode `0600` if it does not exist; an existing file
@@ -282,6 +303,14 @@ mod tests {
         .execute(&mut *conn)
         .await
         .unwrap();
+        // Forget the last migration so the next open runs it again: the
+        // check only follows a start that applied a migration.
+        sqlx::query(
+            "DELETE FROM _sqlx_migrations WHERE version = (SELECT max(version) FROM _sqlx_migrations)",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
         drop(conn);
         store.close().await;
         match Store::open(config(&dir)).await {
@@ -289,6 +318,27 @@ mod tests {
             Err(other) => panic!("{other:?}"),
             Ok(_) => panic!("opened"),
         }
+    }
+
+    #[tokio::test]
+    async fn dangling_reference_is_not_checked_without_a_migration() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(config(&dir)).await.unwrap();
+        let mut conn = store.write().acquire().await.unwrap();
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO mails (account_id, provider_id, received_at, location, source) \
+             VALUES (999, 'm1', '2026-11-25T08:30:00.000Z', 'inbox', 'inbox')",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        drop(conn);
+        store.close().await;
+        Store::open(config(&dir)).await.unwrap().close().await;
     }
 
     #[tokio::test]
