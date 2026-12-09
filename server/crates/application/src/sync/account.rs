@@ -1663,9 +1663,18 @@ pub(crate) mod tests {
     async fn junk_listing_error_skips_inbox_indexing() {
         let f = fixture();
         f.add("m1", Location::Inbox, t0() - days(10));
+        // Stored mails changed in the box: no reconciliation either.
+        let read = seed(&f, "s1", Location::Inbox, t0() - hours(1)).await;
+        let archived = seed(&f, "s2", Location::Inbox, t0() - hours(2)).await;
+        f.provider.set_box_read("s1", true);
+        f.provider.set_box_location("s2", Location::Archive);
         f.provider.fail_on("list Junk", unavailable(None));
         let report = f.pass().await;
         assert!(!f.calls().iter().any(|call| call.starts_with("fetch")));
+        assert!(locates(&f).is_empty());
+        assert_eq!(row(&f, read).is_read, Some(false));
+        assert_eq!(row(&f, archived).location, Location::Inbox);
+        assert_eq!(report.reconciled, ReconcileCounts::default());
         assert_eq!(report.processed, 0);
         assert_eq!(
             f.accounts.synced(f.id()),
@@ -2744,17 +2753,45 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn claude_move_after_listing_wins() {
+        // Mailbot `tests/test_stale_listings.py`: the touched row keeps
+        // the server's state, an untouched one of the same listing takes
+        // the box's.
         let f = reconciling().await;
         let id = seed(&f, "m1", Location::Inbox, t0() - hours(1)).await;
+        let untouched = seed(&f, "m2", Location::Inbox, t0() - hours(2)).await;
         f.provider.set_box_location("m1", Location::Junk);
+        f.provider.set_box_read("m1", true);
+        f.provider.set_box_read("m2", true);
         // `reconcile_from` is `t0`: the server archives the mail after the
         // listings, before the reconciliation writes.
         f.mails
             .touch_after_read(id, Location::Archive, t0() + TimeDelta::seconds(1));
         let report = f.pass().await;
         assert_eq!(row(&f, id).location, Location::Archive);
+        assert_eq!(row(&f, id).is_read, Some(false));
         assert!(moves(&f).is_empty());
-        assert_eq!(report.reconciled, ReconcileCounts::default());
+        assert_eq!(row(&f, untouched).is_read, Some(true));
+        assert_eq!(
+            report.reconciled,
+            ReconcileCounts {
+                read: 1,
+                ..ReconcileCounts::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn locked_mail_deleted_in_box_is_not_unlocked() {
+        let f = reconciling().await;
+        let id = seed(&f, "m1", Location::Inbox, t0() - hours(1)).await;
+        f.mails.set_lock(id, true, true);
+        f.provider.remove_from_box("m1");
+        f.pass().await;
+        // Marked gone by the reconciliation, then skipped by the mirror.
+        assert_eq!(row(&f, id).gone_since, Some(t0()));
+        assert_eq!(f.mails.lock(id), (true, true));
+        assert!(lock_entries(&f).is_empty());
+        assert!(f.calls().iter().any(|c| c == "locked_ids"));
     }
 
     #[tokio::test]
@@ -2926,19 +2963,19 @@ pub(crate) mod tests {
         f.provider.set_box_location("m1", Location::Junk);
         f.add("new", Location::Inbox, t0() - hours(2));
         f.classifier.push(answer("work", 0));
+        // What the stored row says when indexing fetches the new mail.
+        let at_fetch = Arc::new(Mutex::new(None));
+        let (mails, seen) = (f.mails.clone(), at_fetch.clone());
+        *f.hooked.on_fetch.lock().unwrap() = Some(Box::new(move || {
+            *seen.lock().unwrap() = mails.now(id).map(|now| now.location);
+        }));
         let report = f.pass().await;
         assert_eq!(row(&f, id).location, Location::Junk);
         assert_eq!(report.processed, 1);
         assert_eq!(f.fetches(), 1);
         assert_eq!(f.stored().iter().filter(|s| s.as_str() == "new").count(), 1);
         // The move was written before the new mail was taken.
-        let calls = f.calls();
-        let junk_listed = calls
-            .iter()
-            .position(|c| c.starts_with("list Junk"))
-            .unwrap();
-        let fetched = calls.iter().position(|c| c == "fetch new").unwrap();
-        assert!(junk_listed < fetched);
+        assert_eq!(*at_fetch.lock().unwrap(), Some(Location::Junk));
         assert_eq!(moves(&f).len(), 1);
     }
 
