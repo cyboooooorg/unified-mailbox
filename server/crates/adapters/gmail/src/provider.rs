@@ -259,6 +259,25 @@ impl MailProvider for GmailProvider {
         message::parse(self.account, id, &value, &labels)
     }
 
+    async fn locate(&self, id: &ProviderMailId) -> Result<Location, MailProviderError> {
+        let id_text = path_id(id)?;
+        let mut request = RequestSpec::get(format!("{MESSAGES_PATH}/{id_text}"));
+        request.query.push(("format".into(), "minimal".into()));
+        let value = self.send(request).await?;
+        let label_ids: Vec<&str> = value
+            .get("labelIds")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let user_ids: Vec<&str> = label_ids
+            .iter()
+            .copied()
+            .filter(|l| !is_system_id(l))
+            .collect();
+        let labels = self.labels.labels_of(&user_ids).await?;
+        Ok(message::location_of(&label_ids, &labels))
+    }
+
     async fn move_to(
         &self,
         id: &ProviderMailId,

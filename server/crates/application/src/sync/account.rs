@@ -802,6 +802,10 @@ pub(crate) mod tests {
             self.inner.tagged(keys).await
         }
 
+        async fn locate(&self, id: &ProviderMailId) -> Result<Location, MailProviderError> {
+            self.inner.locate(id).await
+        }
+
         async fn locked_ids(&self) -> Result<ports::LockedIds, MailProviderError> {
             self.inner.locked_ids().await
         }

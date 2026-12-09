@@ -319,6 +319,10 @@ mod tests {
             Ok(Vec::new())
         }
 
+        async fn locate(&self, _id: &ProviderMailId) -> Result<Location, MailProviderError> {
+            Err(MailProviderError::NotFound)
+        }
+
         async fn locked_ids(&self) -> Result<ports::LockedIds, MailProviderError> {
             Ok(ports::LockedIds {
                 ids: Vec::new(),

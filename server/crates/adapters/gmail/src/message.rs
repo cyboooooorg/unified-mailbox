@@ -97,7 +97,7 @@ fn tag_of(labels: &[Label]) -> Option<String> {
 
 /// TRASH, SPAM, INBOX, then the first user label (case-insensitive order,
 /// the tool's own labels excluded), SENT, else Archive.
-fn location_of(label_ids: &[&str], labels: &[Label]) -> Location {
+pub(crate) fn location_of(label_ids: &[&str], labels: &[Label]) -> Location {
     for (id, location) in [
         ("TRASH", Location::Trash),
         ("SPAM", Location::Junk),

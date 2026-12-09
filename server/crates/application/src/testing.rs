@@ -1233,6 +1233,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fake_locate_follows_the_box_and_records_the_call() {
+        use ports::MailProvider;
+        let fake = FakeMailProvider::new();
+        fake.insert(fetched("m1", 1, Location::Inbox));
+        fake.insert(fetched("m2", 2, Location::Inbox));
+        let id = ProviderMailId::new("m1").unwrap();
+        assert_eq!(fake.locate(&id).await.unwrap(), Location::Inbox);
+        assert_eq!(fake.calls(), vec!["locate m1".to_owned()]);
+        fake.set_box_location("m1", Location::Trash);
+        fake.set_box_read("m1", true);
+        assert_eq!(fake.locate(&id).await.unwrap(), Location::Trash);
+        assert_eq!(fake.mail("m1").unwrap().meta.is_read, Some(true));
+        fake.fail_on("locate", ports::MailProviderError::NotFound);
+        assert!(fake.locate(&id).await.is_err());
+        fake.remove_from_box("m2");
+        assert!(fake.mail("m2").is_none());
+        let gone = ProviderMailId::new("m2").unwrap();
+        assert_eq!(
+            fake.locate(&gone).await.unwrap_err(),
+            ports::MailProviderError::NotFound
+        );
+        assert_eq!(fake.calls().len(), 4, "the box helpers record nothing");
+    }
+
+    #[tokio::test]
     async fn fake_connector_opens_the_provider_and_records_the_account() {
         use ports::{MailConnector, ProviderCredentials};
         let fake = FakeMailProvider::new();
@@ -1512,6 +1537,40 @@ impl FakeMailProvider {
         mail.meta.locked = locked;
     }
 
+    /// Moves a stored mail without recording a call: a change made in
+    /// the webmail.
+    pub fn set_box_location(&self, id: &str, location: Location) {
+        let mut state = self.0.lock().unwrap();
+        let mail = state
+            .mails
+            .iter_mut()
+            .find(|m| m.meta.provider_id.as_str() == id)
+            .expect("set_box_location: unknown mail");
+        mail.meta.location = location;
+    }
+
+    /// Changes the read flag of a stored mail without recording a call:
+    /// a change made in the webmail.
+    pub fn set_box_read(&self, id: &str, read: bool) {
+        let mut state = self.0.lock().unwrap();
+        let mail = state
+            .mails
+            .iter_mut()
+            .find(|m| m.meta.provider_id.as_str() == id)
+            .expect("set_box_read: unknown mail");
+        mail.meta.is_read = Some(read);
+    }
+
+    /// Removes a stored mail without recording a call: deleted for good
+    /// in the webmail.
+    pub fn remove_from_box(&self, id: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .mails
+            .retain(|m| m.meta.provider_id.as_str() != id);
+    }
+
     pub fn fail_next(&self, error: ports::MailProviderError) {
         self.0.lock().unwrap().fail_next = Some(error);
     }
@@ -1559,6 +1618,12 @@ impl ports::MailProvider for FakeMailProvider {
         let mut state = self.0.lock().unwrap();
         state.enter(format!("fetch {}", id.as_str()))?;
         state.find(id).cloned()
+    }
+
+    async fn locate(&self, id: &ProviderMailId) -> Result<Location, ports::MailProviderError> {
+        let mut state = self.0.lock().unwrap();
+        state.enter(format!("locate {}", id.as_str()))?;
+        Ok(state.find(id)?.meta.location.clone())
     }
 
     async fn move_to(
