@@ -85,23 +85,17 @@ impl RequestSync {
     pub async fn execute(&self) -> Result<JobId, RepositoryError> {
         let deps = &self.0;
         let id = {
-            let waiting = deps.sync.waiting.lock().unwrap();
-            waiting.as_ref().map(|handle| handle.id())
-        };
-        let id = match id {
-            Some(id) => id,
-            None => {
-                let kind = JobKind::new(SYNC_JOB).map_err(|err| RepositoryError(Box::new(err)))?;
-                let handle = StartJob::new(deps.clone()).execute(kind, None).await?;
-                let id = handle.id();
-                let mut waiting = deps.sync.waiting.lock().unwrap();
-                match waiting.as_ref() {
-                    // A concurrent request stored its job first: share it.
-                    Some(other) => other.id(),
-                    None => {
-                        *waiting = Some(handle);
-                        id
-                    }
+            let _serial = deps.sync.request.lock().await;
+            let waiting = deps.sync.waiting.lock().unwrap().as_ref().map(|h| h.id());
+            match waiting {
+                Some(id) => id,
+                None => {
+                    let kind =
+                        JobKind::new(SYNC_JOB).map_err(|err| RepositoryError(Box::new(err)))?;
+                    let handle = StartJob::new(deps.clone()).execute(kind, None).await?;
+                    let id = handle.id();
+                    *deps.sync.waiting.lock().unwrap() = Some(handle);
+                    id
                 }
             }
         };
@@ -202,6 +196,15 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(f.jobs.list_running().await.unwrap().len(), 1);
         assert_eq!(waker.wakes(), 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_create_one_job() {
+        let (f, _, _) = setup();
+        let request = RequestSync::new(f.deps.clone());
+        let (a, b) = futures_util::join!(request.execute(), request.execute());
+        assert_eq!(a.unwrap(), b.unwrap());
+        assert_eq!(f.jobs.list_running().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

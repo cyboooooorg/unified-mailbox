@@ -30,6 +30,9 @@ pub struct SyncRuntime {
     pub next_sync_at: Mutex<Option<DateTime<Utc>>>,
     /// The job of a requested sync that no cycle has taken yet.
     pub waiting: Mutex<Option<JobHandle>>,
+    /// Held by `RequestSync` from the check of `waiting` to its store, so
+    /// that concurrent requests create one job.
+    pub request: async_lock::Mutex<()>,
 }
 
 impl SyncRuntime {
@@ -51,6 +54,7 @@ impl Default for SyncRuntime {
             running: AtomicBool::new(false),
             next_sync_at: Mutex::new(None),
             waiting: Mutex::new(None),
+            request: async_lock::Mutex::new(()),
         }
     }
 }
