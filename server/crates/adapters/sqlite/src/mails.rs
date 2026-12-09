@@ -3,13 +3,14 @@
 //! Each write goes with its audit entry in one transaction, so the log
 //! never misses a change nor records one that was rolled back.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use domain::{
     AccountId, AuditEntry, Category, Location, MailId, PlannedAction, ProviderMailId, TagKey,
 };
 use ports::{
-    ActionResult, Inserted, MailRepository, NewMail, PendingMail, RecordError, RepositoryError,
+    ActionResult, Inserted, LockState, MailRepository, NewMail, PendingMail, RecordError,
+    RepositoryError,
 };
 use sqlx::SqliteConnection;
 
@@ -245,6 +246,83 @@ impl MailRepository for Store {
         }
         tx.commit().await.map_err(fail)?;
         Ok(())
+    }
+
+    async fn lock_states(
+        &self,
+        account: AccountId,
+        box_ids: &[ProviderMailId],
+    ) -> Result<Vec<LockState>, RepositoryError> {
+        type Row = (i64, String, String, bool, bool);
+        let mut found: BTreeMap<i64, Row> = BTreeMap::new();
+        // An empty list still runs once, for the rows locked on their own.
+        let mut chunks: Vec<&[ProviderMailId]> = box_ids.chunks(KNOWN_CHUNK).collect();
+        if chunks.is_empty() {
+            chunks.push(&[]);
+        }
+        for chunk in chunks {
+            let in_box = if chunk.is_empty() {
+                String::new()
+            } else {
+                format!(" OR provider_id IN ({})", vec!["?"; chunk.len()].join(", "))
+            };
+            let sql = format!(
+                "SELECT id, provider_id, subject, locked, locked_remote FROM mails \
+                 WHERE account_id = ? AND location <> 'trash' \
+                 AND (locked = 1 OR locked_remote = 1{in_box})"
+            );
+            let mut query = sqlx::query_as::<_, Row>(&sql).bind(account.get());
+            for id in chunk {
+                query = query.bind(id.as_str());
+            }
+            for row in query.fetch_all(self.read()).await.map_err(fail)? {
+                found.insert(row.0, row);
+            }
+        }
+        found
+            .into_values()
+            .map(|(id, provider_id, subject, locked, locked_remote)| {
+                Ok(LockState {
+                    id: MailId::new(id),
+                    provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
+                    subject,
+                    locked,
+                    locked_remote,
+                })
+            })
+            .collect()
+    }
+
+    async fn mirror_lock(
+        &self,
+        id: MailId,
+        expected: (bool, bool),
+        locked: bool,
+        locked_remote: bool,
+        audit: Option<AuditEntry>,
+    ) -> Result<bool, RepositoryError> {
+        let mut tx = self.write().begin().await.map_err(fail)?;
+        let changed = sqlx::query(
+            "UPDATE mails SET locked = ?, locked_remote = ? \
+             WHERE id = ? AND locked = ? AND locked_remote = ?",
+        )
+        .bind(locked)
+        .bind(locked_remote)
+        .bind(id.get())
+        .bind(expected.0)
+        .bind(expected.1)
+        .execute(&mut *tx)
+        .await
+        .map_err(fail)?
+        .rows_affected();
+        if changed == 0 {
+            return Ok(false);
+        }
+        if let Some(entry) = audit {
+            insert_entry(&mut tx, &entry).await.map_err(fail)?;
+        }
+        tx.commit().await.map_err(fail)?;
+        Ok(true)
     }
 }
 
@@ -693,6 +771,141 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, "pending");
+        store.close().await;
+    }
+
+    async fn set_lock(store: &Store, id: MailId, locked: bool, remote: bool) {
+        sqlx::query("UPDATE mails SET locked = ?, locked_remote = ? WHERE id = ?")
+            .bind(locked)
+            .bind(remote)
+            .bind(id.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+    }
+
+    async fn lock_columns(store: &Store, id: MailId) -> (bool, bool) {
+        sqlx::query_as("SELECT locked, locked_remote FROM mails WHERE id = ?")
+            .bind(id.get())
+            .fetch_one(store.read())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn lock_states_spans_more_than_one_chunk() {
+        let (store, _dir, a) = store_with_account().await;
+        let mut wanted = None;
+        for i in 0..600 {
+            let id = stored(&store, a, &format!("m{i}")).await;
+            if i == 550 {
+                wanted = Some(id);
+            }
+        }
+        let box_ids: Vec<_> = (0..600).map(|i| pid(&format!("m{i}"))).collect();
+        let states = store.lock_states(a, &box_ids).await.unwrap();
+        assert_eq!(states.len(), 600);
+        let state = states.iter().find(|s| Some(s.id) == wanted).unwrap();
+        assert_eq!(state.provider_id, pid("m550"));
+        assert_eq!(state.subject, "Hello");
+        assert!(!state.locked && !state.locked_remote);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn lock_states_skips_trash() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        set_lock(&store, id, true, true).await;
+        store
+            .record_action(id, result(Location::Trash, None), None)
+            .await
+            .unwrap();
+        let states = store.lock_states(a, &[pid("moved-1")]).await.unwrap();
+        assert!(states.is_empty());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn lock_states_skips_rows_with_nothing_to_do() {
+        let (store, _dir, a) = store_with_account().await;
+        stored(&store, a, "m1").await;
+        let locked = stored(&store, a, "m2").await;
+        set_lock(&store, locked, true, false).await;
+        let states = store.lock_states(a, &[]).await.unwrap();
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].id, locked);
+        assert!(states[0].locked && !states[0].locked_remote);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn lock_states_other_account_ignored() {
+        let (store, _dir, a) = store_with_account().await;
+        let other = AccountId::new(
+            account(store.write(), "gmail", "bob@example.test")
+                .await
+                .unwrap(),
+        );
+        let id = stored(&store, a, "m1").await;
+        set_lock(&store, id, true, true).await;
+        let states = store.lock_states(other, &[pid("m1")]).await.unwrap();
+        assert!(states.is_empty());
+        store.close().await;
+    }
+
+    fn lock_entry() -> AuditEntry {
+        AuditEntry::new(
+            t0(),
+            &Actor::mailbox(
+                AccountId::new(1),
+                &EmailAddress::parse("alice@example.test").unwrap(),
+            ),
+            Resource::Mail,
+            AuditAction::Locked,
+        )
+        .resource_id("1")
+    }
+
+    #[tokio::test]
+    async fn mirror_lock_writes_and_audits() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        let done = store
+            .mirror_lock(id, (false, false), true, true, Some(lock_entry()))
+            .await
+            .unwrap();
+        assert!(done);
+        assert_eq!(lock_columns(&store, id).await, (true, true));
+        let row: (String, String, String, Option<String>) =
+            sqlx::query_as("SELECT action, actor, resource, resource_id FROM audit")
+                .fetch_one(store.read())
+                .await
+                .unwrap();
+        assert_eq!(
+            row,
+            (
+                "locked".into(),
+                "mailbox".into(),
+                "mail".into(),
+                Some("1".into())
+            )
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn mirror_lock_stale_expected_writes_nothing() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        set_lock(&store, id, true, false).await;
+        let done = store
+            .mirror_lock(id, (false, false), true, true, Some(lock_entry()))
+            .await
+            .unwrap();
+        assert!(!done);
+        assert_eq!(lock_columns(&store, id).await, (true, false));
+        assert_eq!(audit_count(&store).await, 0);
         store.close().await;
     }
 

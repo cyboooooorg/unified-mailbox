@@ -87,6 +87,18 @@ pub struct ActionResult {
     pub at: DateTime<Utc>,
 }
 
+/// A stored mail's lock, as the mirror reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockState {
+    pub id: MailId,
+    pub provider_id: ProviderMailId,
+    pub subject: String,
+    /// The lock the server holds.
+    pub locked: bool,
+    /// The lock last seen in the mailbox.
+    pub locked_remote: bool,
+}
+
 /// Why [`MailRepository::record_action`] failed.
 #[derive(Debug, thiserror::Error)]
 pub enum RecordError {
@@ -133,4 +145,25 @@ pub trait MailRepository: Send + Sync {
         result: ActionResult,
         audit: Option<AuditEntry>,
     ) -> Result<(), RecordError>;
+
+    /// The account's mails outside the trash that are locked here or in
+    /// the mailbox, or whose provider id is in `box_ids`.
+    async fn lock_states(
+        &self,
+        account: AccountId,
+        box_ids: &[ProviderMailId],
+    ) -> Result<Vec<LockState>, RepositoryError>;
+
+    /// Sets both lock columns when they still read `expected` (locked,
+    /// locked in the mailbox), and then writes `audit` in the same
+    /// transaction. Returns whether the row changed: a lock set meanwhile
+    /// leaves it alone.
+    async fn mirror_lock(
+        &self,
+        id: MailId,
+        expected: (bool, bool),
+        locked: bool,
+        locked_remote: bool,
+        audit: Option<AuditEntry>,
+    ) -> Result<bool, RepositoryError>;
 }

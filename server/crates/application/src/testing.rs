@@ -1751,6 +1751,20 @@ struct MailsState {
     pending: Vec<PendingMail>,
     /// Every `record_action` that was accepted, in order.
     recorded: Vec<(MailId, ActionResult, Option<AuditEntry>)>,
+    /// Locks set with `set_lock` or `mirror_lock`: (locked, locked_remote).
+    locks: std::collections::HashMap<MailId, (bool, bool)>,
+    /// Applied right after the next `lock_states` returns.
+    change_after_read: Option<(MailId, bool, bool)>,
+}
+
+impl MailsState {
+    /// The lock columns of a row: the stored ones, else the insert's.
+    fn lock_of(&self, id: MailId, mail: &NewMail) -> (bool, bool) {
+        self.locks
+            .get(&id)
+            .copied()
+            .unwrap_or((mail.meta.locked, mail.meta.locked))
+    }
 }
 
 /// A [`MailRepository`] in memory: rows in insertion order, with the audit
@@ -1794,6 +1808,30 @@ impl InMemoryMails {
         let mut state = self.0.lock().unwrap();
         state.pending.retain(|p| p.id != mail.id);
         state.pending.push(mail);
+    }
+
+    /// Sets both lock columns of a stored row, as a user lock would.
+    pub fn set_lock(&self, id: MailId, locked: bool, locked_remote: bool) {
+        self.0
+            .lock()
+            .unwrap()
+            .locks
+            .insert(id, (locked, locked_remote));
+    }
+
+    /// The row's lock columns: (locked, locked_remote). A row starts at
+    /// `(meta.locked, meta.locked)`.
+    pub fn lock(&self, id: MailId) -> (bool, bool) {
+        let state = self.0.lock().unwrap();
+        let row = state.rows.iter().find(|(row_id, _, _)| *row_id == id);
+        row.map(|(_, mail, _)| state.lock_of(id, mail))
+            .unwrap_or_default()
+    }
+
+    /// Sets the row's lock right after the next `lock_states` returns, as
+    /// a user lock racing the mirror.
+    pub fn change_lock_after_read(&self, id: MailId, locked: bool, locked_remote: bool) {
+        self.0.lock().unwrap().change_after_read = Some((id, locked, locked_remote));
     }
 
     /// The stored mails with the result recorded for each, if any.
@@ -1954,6 +1992,71 @@ impl MailRepository for InMemoryMails {
             state.audit.push(entry);
         }
         Ok(())
+    }
+
+    async fn lock_states(
+        &self,
+        account: AccountId,
+        box_ids: &[ProviderMailId],
+    ) -> Result<Vec<ports::LockState>, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let mut states = Vec::new();
+        for (id, mail, result) in &state.rows {
+            if mail.meta.account != account {
+                continue;
+            }
+            let location = result.as_ref().map_or(&mail.meta.location, |r| &r.location);
+            let provider_id = result
+                .as_ref()
+                .map_or(&mail.meta.provider_id, |r| &r.provider_id);
+            let (locked, locked_remote) = state.lock_of(*id, mail);
+            if *location == domain::Location::Trash
+                || !(locked || locked_remote || box_ids.contains(provider_id))
+            {
+                continue;
+            }
+            states.push(ports::LockState {
+                id: *id,
+                provider_id: provider_id.clone(),
+                subject: mail.meta.subject.clone(),
+                locked,
+                locked_remote,
+            });
+        }
+        if let Some((id, locked, locked_remote)) = state.change_after_read.take() {
+            state.locks.insert(id, (locked, locked_remote));
+        }
+        Ok(states)
+    }
+
+    async fn mirror_lock(
+        &self,
+        id: MailId,
+        expected: (bool, bool),
+        locked: bool,
+        locked_remote: bool,
+        audit: Option<AuditEntry>,
+    ) -> Result<bool, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let current = state
+            .rows
+            .iter()
+            .find(|(row_id, _, _)| *row_id == id)
+            .map(|(_, mail, _)| state.lock_of(id, mail));
+        if current != Some(expected) {
+            return Ok(false);
+        }
+        state.locks.insert(id, (locked, locked_remote));
+        if let Some(entry) = audit {
+            state.audit.push(entry);
+        }
+        Ok(true)
     }
 }
 
