@@ -86,8 +86,8 @@ pub struct Gone;
 /// The date from which a missing mail is conclusive: the most recent
 /// reach of the listings, plus [`ABSENCE_MARGIN`].
 ///
-/// `sinces` holds, per listing, the date of its oldest entry (or the
-/// start of the window when it was not cut). Must not be empty.
+/// `sinces` holds, per listing, the `since` it was requested with.
+/// Must not be empty.
 pub fn covered_since(sinces: &[DateTime<Utc>]) -> DateTime<Utc> {
     let latest = sinces
         .iter()

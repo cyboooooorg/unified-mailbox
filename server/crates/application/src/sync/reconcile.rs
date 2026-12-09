@@ -80,6 +80,36 @@ impl Reconcile {
         reconcile_from: DateTime<Utc>,
         stop: &dyn StopSignal,
     ) -> Result<ReconcileOutcome, RepositoryError> {
+        let outcome = self
+            .run(account, provider, listings, reconcile_from, stop)
+            .await?;
+        // Also when the pass was cut or ended: what was written stays.
+        let (ReconcileOutcome::Done(counts)
+        | ReconcileOutcome::Ended(_, counts)
+        | ReconcileOutcome::Cut(counts)) = &outcome;
+        if !counts.is_zero() {
+            info!(
+                account = account.id.get(),
+                moved = counts.moved,
+                read = counts.read,
+                gone = counts.gone,
+                back = counts.back,
+                locate_failed = counts.locate_failed,
+                locate_deferred = counts.locate_deferred,
+                "sync: reconciled"
+            );
+        }
+        Ok(outcome)
+    }
+
+    async fn run(
+        &self,
+        account: &Account,
+        provider: &dyn MailProvider,
+        listings: &[FolderListing],
+        reconcile_from: DateTime<Utc>,
+        stop: &dyn StopSignal,
+    ) -> Result<ReconcileOutcome, RepositoryError> {
         let deps = &self.0;
         let mut counts = ReconcileCounts::default();
         let Some(oldest) = listings.iter().map(|l| l.since).min() else {
@@ -147,18 +177,6 @@ impl Reconcile {
             }
         }
 
-        if !counts.is_zero() {
-            info!(
-                account = account.id.get(),
-                moved = counts.moved,
-                read = counts.read,
-                gone = counts.gone,
-                back = counts.back,
-                locate_failed = counts.locate_failed,
-                locate_deferred = counts.locate_deferred,
-                "sync: reconciled"
-            );
-        }
         Ok(ReconcileOutcome::Done(counts))
     }
 
