@@ -51,6 +51,7 @@ dependencies = [
  "domain",
  "dotenvy",
  "events-memory",
+ "futures-util",
  "getrandom 0.3.4",
  "gmail",
  "http-api",

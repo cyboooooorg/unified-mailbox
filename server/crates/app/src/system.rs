@@ -1,7 +1,11 @@
-//! The real clock and the operating system's randomness.
+//! The real clock, the operating system's randomness, and the Tokio
+//! primitives the sync loop is driven by.
+
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use ports::{Clock, SecretGenerator};
+use tokio::sync::{Notify, watch};
 
 pub struct SystemClock;
 
@@ -30,9 +34,44 @@ impl ports::Sleeper for TokioSleeper {
     }
 }
 
-/// A waker with nobody to wake, until the sync loop is wired.
-pub struct NoWaker;
+/// Wakes the sync loop through the `Notify` it waits on. A wake while
+/// the loop is not waiting (during a cycle) stores a permit, so the loop
+/// runs one more cycle right after the current one.
+pub struct NotifyWaker(pub Arc<Notify>);
 
-impl ports::SyncWaker for NoWaker {
-    fn wake(&self) {}
+impl ports::SyncWaker for NotifyWaker {
+    fn wake(&self) {
+        self.0.notify_one();
+    }
+}
+
+/// The server's shutdown channel seen as a [`ports::StopSignal`]: raised
+/// once `true` is sent, or once the sender is gone.
+pub struct WatchStop(pub watch::Receiver<bool>);
+
+impl ports::StopSignal for WatchStop {
+    fn stopped(&self) -> bool {
+        *self.0.borrow() || self.0.has_changed().is_err()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ports::StopSignal;
+
+    use super::*;
+
+    #[test]
+    fn watch_stop_raised_by_true_or_a_dropped_sender() {
+        let (tx, rx) = watch::channel(false);
+        let stop = WatchStop(rx);
+        assert!(!stop.stopped());
+        tx.send(true).unwrap();
+        assert!(stop.stopped());
+
+        let (tx, rx) = watch::channel(false);
+        let stop = WatchStop(rx);
+        drop(tx);
+        assert!(stop.stopped());
+    }
 }
