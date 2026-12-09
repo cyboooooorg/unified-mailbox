@@ -50,8 +50,9 @@ impl SetSyncPaused {
     }
 
     /// The adapter decides whether the value changes and writes the audit
-    /// entry. A change publishes [`Event::SyncChanged`]; lifting the pause
-    /// also wakes the loop. Returns the status after the change.
+    /// entry. A change publishes [`Event::SyncChanged`]; pausing clears
+    /// the next sync time (no cycle is due while paused), lifting the
+    /// pause wakes the loop. Returns the status after the change.
     pub async fn execute(
         &self,
         actor: &Actor,
@@ -62,10 +63,12 @@ impl SetSyncPaused {
         let audit = AuditEntry::new(now, actor, Resource::Setting, AuditAction::Updated)
             .resource_id("autosync_paused");
         if deps.settings.set_sync_paused(paused, now, audit).await? {
-            deps.events.publish(Event::SyncChanged);
-            if !paused {
+            if paused {
+                deps.sync.set_next_sync(None);
+            } else {
                 deps.waker.wake();
             }
+            deps.events.publish(Event::SyncChanged);
         }
         status(deps).await
     }
@@ -175,6 +178,18 @@ mod tests {
         // Resuming when not paused changes nothing and wakes nobody.
         set.execute(&actor(), false).await.unwrap();
         assert_eq!(waker.wakes(), 1);
+    }
+
+    #[tokio::test]
+    async fn pausing_clears_next_sync_at() {
+        let (f, _, _) = setup();
+        f.deps.sync.set_next_sync(Some(t0()));
+        let status = SetSyncPaused::new(f.deps.clone())
+            .execute(&actor(), true)
+            .await
+            .unwrap();
+        assert_eq!(status.next_sync_at, None);
+        assert_eq!(*f.deps.sync.next_sync_at.lock().unwrap(), None);
     }
 
     #[tokio::test]

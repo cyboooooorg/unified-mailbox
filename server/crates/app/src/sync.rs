@@ -32,9 +32,10 @@ pub const STOP_GRACE: Duration = Duration::from_secs(10);
 /// pause always wins: only a requested sync runs while paused.
 ///
 /// Once `true` is sent on `shutdown` (or its sender is gone) the loop ends
-/// its wait at once; a cycle under way takes no new mail and gets
-/// `STOP_GRACE` to finish the ones in flight before it is dropped. The
-/// returned task ends then: await it, do not abort it.
+/// its wait at once and starts no new cycle, even with a wake pending (a
+/// waiting manual job is left to `RecoverJobs`); a cycle under way takes
+/// no new mail and gets `STOP_GRACE` to finish the ones in flight before
+/// it is dropped. The returned task ends then: await it, do not abort it.
 pub fn spawn_sync(
     deps: Deps,
     notify: Arc<Notify>,
@@ -66,6 +67,8 @@ async fn run(deps: Deps, notify: Arc<Notify>, mut shutdown: watch::Receiver<bool
             break;
         }
         if wait_first {
+            // The pause may have been set during the cycle.
+            paused = read_paused(&deps, paused).await;
             let wait = if paused {
                 None
             } else if backlog {
@@ -76,11 +79,16 @@ async fn run(deps: Deps, notify: Arc<Notify>, mut shutdown: watch::Receiver<bool
             deps.sync
                 .set_next_sync(wait.map(|wait| deps.clock.now() + wait));
             deps.events.publish(Event::SyncChanged);
+            // The shutdown wins over a wake or the timer ready at once.
             let woken = tokio::select! {
+                biased;
+                () = shutdown_signaled(&mut shutdown) => break,
                 () = sleep_or_forever(wait) => Woken::Timer,
                 () = notify.notified() => Woken::Notified,
-                () = shutdown_signaled(&mut shutdown) => break,
             };
+            if stop.stopped() {
+                break;
+            }
             // The pause may have been set during the wait; only a
             // requested sync runs while paused.
             paused = read_paused(&deps, paused).await;
@@ -166,8 +174,9 @@ async fn shutdown_signaled(shutdown: &mut watch::Receiver<bool>) {
 }
 
 /// Wakes the loop on `AccountsChanged` (or a lag, which may have hidden
-/// one) when a connected account was never synced and never failed: a new
-/// account, not one whose first pass failed.
+/// one) when a connected account was never synced and never failed, and
+/// its provider is configured: a new account the cycle will sync, not one
+/// whose first pass failed nor one it would skip.
 async fn wake_on_new_accounts(
     deps: Deps,
     notify: Arc<Notify>,
@@ -186,6 +195,7 @@ async fn wake_on_new_accounts(
                     account.status == AccountStatus::Connected
                         && account.last_sync_at.is_none()
                         && account.last_error.is_none()
+                        && deps.mail.get(account.provider).is_some()
                 });
                 if new {
                     notify.notify_one();
@@ -681,6 +691,112 @@ mod tests {
         assert!(task.is_finished());
         assert_eq!(s.provider.fetched.load(Ordering::SeqCst), 0);
         assert!(!s.running());
+    }
+
+    #[test]
+    fn delays_are_the_spec_values() {
+        assert_eq!(BACKLOG_DELAY, Duration::from_secs(2));
+        assert_eq!(STOP_GRACE, Duration::from_secs(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_with_a_pending_wake_starts_no_cycle() {
+        // `select!` without `biased` picks a ready branch at random: try
+        // enough times that a cycle would start in one of them.
+        for _ in 0..20 {
+            let s = setup();
+            s.connect("first@example.test").await;
+            let task = s.spawn();
+            settle().await;
+            assert_eq!(s.cycles(), 1);
+
+            // A request and the shutdown land in the same wait.
+            let id = RequestSync::new(s.deps.clone()).execute().await.unwrap();
+            s.shutdown.send(true).unwrap();
+            settle().await;
+            assert!(task.is_finished());
+            assert_eq!(s.cycles(), 1);
+            // The job is left waiting, for `RecoverJobs` at the next start.
+            assert_eq!(s.job_status(id).await, JobStatus::Running);
+            assert_eq!(s.deps.sync.take_waiting().map(|job| job.id()), Some(id));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pause_during_a_cycle_leaves_no_next_sync() {
+        let s = setup();
+        *s.provider.inbox.lock().unwrap() = vec!["m1"];
+        *s.provider.fetch_delay.lock().unwrap() = Duration::from_secs(5);
+        s.connect("first@example.test").await;
+        let task = s.spawn();
+        settle().await;
+        assert!(s.running());
+        s.pause(true).await;
+        advance(Duration::from_secs(5)).await;
+        assert!(!s.running());
+        assert_eq!(*s.deps.sync.next_sync_at.lock().unwrap(), None);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pausing_while_waiting_clears_next_sync() {
+        let s = setup();
+        s.connect("first@example.test").await;
+        let task = s.spawn();
+        settle().await;
+        assert!(s.deps.sync.next_sync_at.lock().unwrap().is_some());
+        s.pause(true).await;
+        settle().await;
+        assert_eq!(*s.deps.sync.next_sync_at.lock().unwrap(), None);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unconfigured_new_account_does_not_wake() {
+        let s = setup();
+        let first = s.connect("first@example.test").await;
+        let task = s.spawn();
+        settle().await;
+        assert_eq!(s.cycles(), 1);
+        // Synced once: no longer new.
+        assert!(s.accounts.synced(first).0.is_some());
+
+        // A new account of a provider the server has no connector for.
+        s.accounts
+            .upsert_connected(
+                ProviderKind::Outlook,
+                &EmailAddress::parse("second@example.test").unwrap(),
+                &ProviderCredentials::new(Secret::new("token-b".to_owned())),
+                t0(),
+                AuditEntry::new(
+                    t0(),
+                    &Actor::system(SystemTask::Sync),
+                    Resource::Account,
+                    AuditAction::Added,
+                ),
+            )
+            .await
+            .unwrap();
+        s.deps.events.publish(Event::AccountsChanged);
+        settle().await;
+        assert_eq!(s.cycles(), 1);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_job_fails_when_the_cycle_fails() {
+        let s = setup();
+        s.connect("first@example.test").await;
+        s.pause(true).await;
+        let task = s.spawn();
+        settle().await;
+        s.accounts
+            .fail_next(ports::RepositoryError("disk full".into()));
+        let id = RequestSync::new(s.deps.clone()).execute().await.unwrap();
+        settle().await;
+        assert_eq!(s.job_status(id).await, JobStatus::Failed);
+        assert_eq!(s.cycles(), 0);
+        task.abort();
     }
 
     #[tokio::test]

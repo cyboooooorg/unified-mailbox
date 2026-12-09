@@ -401,7 +401,8 @@ a following job fails with it).
   with `AuditEntry::new(now, actor, Resource::Setting,
   AuditAction::Updated).resource_id("autosync_paused")`, changes
   `{"autosync_paused": [before, after]}`; publish `SyncChanged`; on
-  resume, `waker.wake()`. Returns the status.
+  resume, `waker.wake()`; on pause, `next_sync_at = None`. Returns the
+  status.
 - `RequestSync`: serialized by an async mutex held from the check to
   the store, so concurrent requests share one job. When `SyncRuntime`
   already holds a waiting manual job, returns its id; otherwise
@@ -420,13 +421,15 @@ a following job fails with it).
 
 ```text
 loop:
+  paused = read the pause again (it may have changed during the cycle)
   wait = if paused { forever } else if backlog { 2 s } else { poll_interval }
   next_sync_at = now + wait (None when paused); publish SyncChanged
-  select! {
+  select! { biased;
+    shutdown_rx.changed()  => break,
     sleep(wait)            => {},
     notify.notified()      => {},
-    shutdown_rx.changed()  => break,
   }
+  if shutdown { break }    (a pending wake starts no cycle at shutdown)
   paused = read the pause again; if paused and no manual job is
     waiting (or the wake was the timer) { continue }
   job = runtime.take_waiting_job()
@@ -439,8 +442,8 @@ loop:
 - A first cycle runs right after startup (unless paused).
 - An `AccountsChanged` subscriber wakes the loop when `accounts.list()`
   holds a connected account with `last_sync_at = None` and
-  `last_error = None` (a new account, not one whose first pass
-  failed). A lagged event bus wakes the loop for the same check, as an
+  `last_error = None` whose provider is configured (a new account the
+  cycle will sync, not one whose first pass failed nor one it skips). A lagged event bus wakes the loop for the same check, as an
   `AccountsChanged` may have been lost.
 - The waiting manual job lives in memory: a stop before its cycle
   starts leaves the row `running`, and `RecoverJobs` marks it
