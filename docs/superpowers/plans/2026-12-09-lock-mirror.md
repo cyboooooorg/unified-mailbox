@@ -117,9 +117,11 @@ wiremock for Gmail tests, tokio tests with the in-memory fakes of
   (create `audit_new`, copy all columns including `actor_detail`, drop,
   rename, the four indexes) with `action` list + `'locked', 'unlocked'`.
   `last_error` doc adds `locks_failed` (locks could not be read or
-  written).
-- [ ] **Step 4:** run the contract-checker agent (or `mise run` contract
-  task) to regenerate `api/openapi.json` and the client code; `mise run
+  written). README `### Audit log` action list (`README.md:520`) gains
+  `locked`, `unlocked`.
+- [ ] **Step 4:** regenerate `api/openapi.json` and the client's
+  generated types (`client/src/lib/api/schema.d.ts`, `AuditActionDto`
+  gains the two values) as the `contract-checker` agent does; `mise run
   ci` → PASS.
 - [ ] **Step 5: Commit** `feat(api): add the lock audit actions and the locks_failed code`.
 
@@ -136,19 +138,24 @@ wiremock for Gmail tests, tokio tests with the in-memory fakes of
 
 **Interfaces:**
 - Produces: `pub struct LockedIds { pub ids: Vec<ProviderMailId>, pub
-  complete: bool }` (`Clone, Debug, Default, PartialEq, Eq`) in
-  `ports`; `async fn locked_ids(&self) -> Result<LockedIds,
+  complete: bool }` (`Clone, Debug, PartialEq, Eq`, no `Default`: an
+  empty default would read as a cut listing) in `ports`; `async fn locked_ids(&self) -> Result<LockedIds,
   MailProviderError>`; `FakeMailProvider::cut_locked_ids(&self)` (next
   `locked_ids` answers `complete: false`, ids as stored) and
   `FakeMailProvider::duplicate_locked_ids(&self)` (each id returned
-  twice — Review Focus 3).
+  twice — Review Focus 3); `FakeMailProvider::set_box_lock(&self, id:
+  &str, locked: bool)` (changes `meta.locked` of the stored mail
+  without recording a call, to simulate a webmail change).
+  `CountingProvider` (`app/src/sync.rs:322`) answers `LockedIds { ids:
+  vec![], complete: true }`.
 
 - [ ] **Step 1: Update the tests:** `locked_ids_cut_at_the_cap_is_logged`
   asserts `locked.ids.len() == 100_000 && !locked.complete`;
   `locked_ids_complete_logs_nothing` asserts `complete`;
   `locked_ids_without_lock_label_is_empty` asserts `ids` empty and
-  `complete`; fake self-test at `testing.rs:1202` asserts the
-  `LockedIds` and the cut flag.
+  `complete`; `locked_ids_lists_the_lock_label` asserts on `.ids`; fake
+  self-test at `testing.rs:1202` asserts the `LockedIds`, the cut flag
+  and `set_box_lock` (no call recorded).
 - [ ] **Step 2:** `cargo test -p gmail -p application` → FAIL (type).
 - [ ] **Step 3: Implement.** `ids_of_label` returns `(Vec<String>,
   bool)`, keeping the warning; `tagged` ignores the flag (#111);
@@ -184,9 +191,14 @@ wiremock for Gmail tests, tokio tests with the in-memory fakes of
     given) only when one row changed; returns whether it did.
   - `InMemoryMails::set_lock(&self, id: MailId, locked: bool,
     locked_remote: bool)` and `InMemoryMails::lock(&self, id: MailId)
-    -> (bool, bool)`; inserted rows start at `(meta.locked,
-    meta.locked_remote = meta.locked)`; location is the recorded one
+    -> (bool, bool)`; inserted rows start at `(meta.locked, meta.locked)`
+    (`MailMeta` has no `locked_remote`; the sqlite insert binds
+    `meta.locked` twice, `mails.rs:182-183`); location is the recorded one
     when `record_action` changed it.
+  - `InMemoryMails::change_lock_after_read(&self, id: MailId, locked:
+    bool, locked_remote: bool)`: applied right after the next
+    `lock_states` returns, to simulate a user lock (#41) racing the
+    mirror.
 
 - [ ] **Step 1: Write the failing sqlite tests:**
   `lock_states_spans_more_than_one_chunk` (600 box ids, row 550
@@ -213,7 +225,8 @@ wiremock for Gmail tests, tokio tests with the in-memory fakes of
 - Modify: `server/crates/application/src/sync/mod.rs` (`pub mod
   locks;`), `server/crates/application/src/sync/account.rs`
   (`PassReport` `:30-42`, `execute` `:197-251`, `finish` `:509-550`,
-  tests from `:576`)
+  tests from `:576`), `server/crates/application/src/sync/all.rs:92-103`
+  (`total.locks_failed |= report.locks_failed`)
 
 **Interfaces:**
 - Consumes: `lock_step`, `LockStep`, `Actor::mailbox` (Task 1);
@@ -250,8 +263,8 @@ info log with `to_db`, `to_box`, `simulated` when non-zero. Called in
   `fixture()` already builds `SyncAccount` with `FakeMailProvider` and
   `InMemoryMails`; store rows with `f.add(..)` + a pass, then
   `set_lock`, then a second pass):
-  - `box_lock_is_taken_with_a_mailbox_entry`: fake mail `m1`
-    `meta.locked = true` after the row stored unlocked → `lock(id) ==
+  - `box_lock_is_taken_with_a_mailbox_entry`: `m1` stored unlocked by
+    a first pass, then `set_box_lock("m1", true)` → `lock(id) ==
     (true, true)`; one entry `Locked`, actor kind `Mailbox`, label the
     account address; no `set_locked` call.
   - `box_unlock_is_taken_with_an_unlocked_entry`.
@@ -260,8 +273,11 @@ info log with `to_db`, `to_box`, `simulated` when non-zero. Called in
   - `server_lock_is_pushed_to_the_box`: row `(true, false)`, box
     unlocked → call `set_locked m1 true`, row `(true, true)`, no entry;
     and `server_unlock_is_pushed_to_the_box`.
-  - `dry_run_skips_the_push_then_active_pushes_it`: mode `DryRun` → no
-    `set_locked`, row `(true, false)`; set mode `Active`, pass → pushed.
+  - `dry_run_skips_the_push_then_active_pushes_it`:
+    `settings.store_mode(Mode::DryRun)` on the fixture's
+    `InMemorySettings` (expose it on `Fixture` if needed) → no
+    `set_locked`, row `(true, false)`; `store_mode(Mode::Active)`, pass
+    → pushed.
   - `dry_run_still_takes_the_box_change`.
   - `cut_listing_never_unlocks`: row `(true, true)` absent from a cut
     listing → unchanged, no call; another row listed is handled.
@@ -272,9 +288,9 @@ info log with `to_db`, `to_box`, `simulated` when non-zero. Called in
   - `push_failure_continues_with_the_next_mail`: `fail_on("set_locked
     m1", Failed)` → `m2` pushed, `m1` stays `(true, false)`,
     `locks_failed`.
-  - `lost_compare_and_set_writes_nothing` (an `InMemoryMails` hook or a
-    `set_lock` between read and write via `HookedProvider` on
-    `locked_ids`).
+  - `lost_compare_and_set_writes_nothing`: row `(false, false)`, box
+    locked, `change_lock_after_read(id, true, false)` → row stays
+    `(true, false)`, no entry (the push happens on the next pass).
   - `trash_row_is_ignored`, `unknown_box_id_is_ignored` (Focus 1),
     `mail_stored_this_pass_needs_no_write` (Focus 2),
     `duplicate_box_ids_handled_once` (Focus 3),
@@ -294,16 +310,14 @@ info log with `to_db`, `to_box`, `simulated` when non-zero. Called in
 ### Task 6: Documentation and full check
 
 **Files:**
-- Modify: `README.md` (`### Sync`, `:242-288`; `### Accounts`
-  `last_error` codes; `### Audit log` actions if listed)
+- Modify: `README.md` (`### Sync`, `:242-288`)
 
 - [ ] **Step 1:** In `### Sync`, a paragraph: every pass ends with the
   lock mirror; the side that changed since the last agreement wins; a
   box change is logged by the `mailbox` actor (`locked`, `unlocked`);
   dry-run reads the box but does not write locks to it; a cut Gmail
   listing (over 100,000 locked mails) never unlocks. Add
-  `locks_failed` to the `last_error` lists (`:267-268` and
-  `### Accounts`).
+  `locks_failed` to the `last_error` list (`:267-268`).
 - [ ] **Step 2:** `npm ci` in `client/` if needed, then `mise run ci`
   → PASS.
 - [ ] **Step 3: Commit** `docs: document the lock mirror`.
