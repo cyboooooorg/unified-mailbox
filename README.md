@@ -518,7 +518,7 @@ Every parameter is optional and they combine with AND:
 - `resource` (`tag`, `trusted_sender`, `device`, `pairing_code`,
   `setting`, `audit`) and `resource_id` (a tag key, a pattern…).
 - `action` (`created`, `updated`, `deleted`, `added`, `removed`,
-  `paired`, `revoked`, `purged`) and `account_id`.
+  `paired`, `revoked`, `purged`, `locked`, `unlocked`) and `account_id`.
 - `since` and `until`, RFC 3339 times, both inclusive.
 - `q`, a text searched in the actor and resource labels, the resource id
   and the values of the changes and details, never in their field names.

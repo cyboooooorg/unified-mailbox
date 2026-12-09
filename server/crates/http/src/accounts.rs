@@ -86,6 +86,7 @@ pub struct AccountDto {
     /// With `status` `connected`, how the last sync pass ended:
     /// `provider_unavailable` (the provider could not be reached),
     /// `mails_failed` (some mails could not be processed),
+    /// `locks_failed` (locks could not be read or written),
     /// `classifier_paused` (mails wait for the classifier). Cleared by the
     /// next clean pass.
     #[schema(required = true, nullable)]

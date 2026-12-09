@@ -86,6 +86,8 @@ coded_enum! {
         Classified => "classified",
         Moved => "moved",
         Rescued => "rescued",
+        Locked => "locked",
+        Unlocked => "unlocked",
     }
 }
 
@@ -430,6 +432,8 @@ mod tests {
             "classified",
             "moved",
             "rescued",
+            "locked",
+            "unlocked",
             "created",
             "updated",
             "deleted",

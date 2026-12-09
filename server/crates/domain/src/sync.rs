@@ -33,6 +33,7 @@ coded_enum! {
     SyncError {
         ProviderUnavailable => "provider_unavailable",
         MailsFailed => "mails_failed",
+        LocksFailed => "locks_failed",
         ClassifierPaused => "classifier_paused",
     }
 }
@@ -107,7 +108,12 @@ mod tests {
 
     #[test]
     fn sync_error_codes_round_trip() {
-        for code in ["provider_unavailable", "mails_failed", "classifier_paused"] {
+        for code in [
+            "provider_unavailable",
+            "mails_failed",
+            "locks_failed",
+            "classifier_paused",
+        ] {
             assert_eq!(SyncError::from_code(code).unwrap().code(), code);
         }
         assert!(SyncError::from_code("nope").is_none());
