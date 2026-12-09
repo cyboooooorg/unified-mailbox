@@ -216,13 +216,9 @@ impl SyncAccount {
             }
             Err(CredentialsError::Repository(error)) => return Err(error),
         };
+        // `SyncAll` skips and reports the providers that are not wired,
+        // once per cycle: nothing to say here.
         let Some(entry) = deps.mail.get(account.provider) else {
-            warn!(
-                account = id.get(),
-                provider = account.provider.as_code(),
-                code = "provider_not_configured",
-                "sync: account skipped"
-            );
             return Ok(PassReport::default());
         };
 
@@ -554,7 +550,7 @@ fn error_code(error: &MailProviderError) -> &str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeSet;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
@@ -581,11 +577,11 @@ mod tests {
     };
     use crate::{ClassifierGate, MailConnectorEntry, MailConnectors, MailFailures, StartJob};
 
-    fn t0() -> DateTime<Utc> {
+    pub(crate) fn t0() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 8, 10, 0, 0).unwrap()
     }
 
-    fn days(n: i64) -> TimeDelta {
+    pub(crate) fn days(n: i64) -> TimeDelta {
         TimeDelta::days(n)
     }
 
@@ -593,7 +589,7 @@ mod tests {
         ProviderMailId::new(raw).unwrap()
     }
 
-    fn mail(id: &str, location: Location, received_at: DateTime<Utc>) -> FetchedMail {
+    pub(crate) fn mail(id: &str, location: Location, received_at: DateTime<Utc>) -> FetchedMail {
         FetchedMail {
             meta: MailMeta {
                 account: AccountId::new(1),
@@ -650,7 +646,7 @@ mod tests {
         }
     }
 
-    fn unavailable(retry_at: Option<DateTime<Utc>>) -> MailProviderError {
+    pub(crate) fn unavailable(retry_at: Option<DateTime<Utc>>) -> MailProviderError {
         MailProviderError::Unavailable {
             detail: "rate_limited".to_owned(),
             retry_at,
@@ -666,26 +662,32 @@ mod tests {
     /// A [`FakeMailProvider`] whose `fetch` runs a hook first and counts
     /// the calls in flight; once `slow` is set it yields a few times while
     /// it holds one, so that other mails start meanwhile.
-    struct HookedProvider {
-        inner: Arc<FakeMailProvider>,
-        slow: AtomicBool,
+    pub(crate) struct HookedProvider {
+        pub(crate) inner: Arc<FakeMailProvider>,
+        pub(crate) slow: AtomicBool,
         in_flight: AtomicUsize,
         max_in_flight: AtomicUsize,
-        on_fetch: Mutex<Option<Box<dyn Fn() + Send>>>,
+        pub(crate) on_fetch: Mutex<Option<Box<dyn Fn() + Send>>>,
+        /// Makes `list` wait, yielding, until it answers true (at most 200
+        /// yields), and records whether it did.
+        pub(crate) list_gate: Mutex<Option<Box<dyn Fn() -> bool + Send>>>,
+        pub(crate) list_released: AtomicBool,
     }
 
     impl HookedProvider {
-        fn new(inner: Arc<FakeMailProvider>) -> Arc<HookedProvider> {
+        pub(crate) fn new(inner: Arc<FakeMailProvider>) -> Arc<HookedProvider> {
             Arc::new(HookedProvider {
                 inner,
                 slow: AtomicBool::new(false),
                 in_flight: AtomicUsize::new(0),
                 max_in_flight: AtomicUsize::new(0),
                 on_fetch: Mutex::new(None),
+                list_gate: Mutex::new(None),
+                list_released: AtomicBool::new(false),
             })
         }
 
-        fn max(&self) -> usize {
+        pub(crate) fn max(&self) -> usize {
             self.max_in_flight.load(Ordering::SeqCst)
         }
     }
@@ -698,6 +700,16 @@ mod tests {
             since: DateTime<Utc>,
             limit: usize,
         ) -> Result<Listing, MailProviderError> {
+            if self.list_gate.lock().unwrap().is_some() {
+                for _ in 0..200 {
+                    let open = (self.list_gate.lock().unwrap().as_ref().unwrap())();
+                    if open {
+                        self.list_released.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
             self.inner.list(scope, since, limit).await
         }
 
@@ -765,22 +777,22 @@ mod tests {
         }
     }
 
-    struct Fixture {
-        provider: Arc<FakeMailProvider>,
-        hooked: Arc<HookedProvider>,
-        connector: Arc<FakeMailConnector>,
-        classifier: Arc<ScriptedClassifier>,
-        clock: Arc<FixedClock>,
-        mails: Arc<InMemoryMails>,
-        accounts: Arc<InMemoryAccounts>,
-        state: Arc<InMemorySyncState>,
-        bus: Arc<RecordingBus>,
-        jobs: Arc<InMemoryJobs>,
-        deps: Deps,
-        account: Account,
+    pub(crate) struct Fixture {
+        pub(crate) provider: Arc<FakeMailProvider>,
+        pub(crate) hooked: Arc<HookedProvider>,
+        pub(crate) connector: Arc<FakeMailConnector>,
+        pub(crate) classifier: Arc<ScriptedClassifier>,
+        pub(crate) clock: Arc<FixedClock>,
+        pub(crate) mails: Arc<InMemoryMails>,
+        pub(crate) accounts: Arc<InMemoryAccounts>,
+        pub(crate) state: Arc<InMemorySyncState>,
+        pub(crate) bus: Arc<RecordingBus>,
+        pub(crate) jobs: Arc<InMemoryJobs>,
+        pub(crate) deps: Deps,
+        pub(crate) account: Account,
     }
 
-    fn fixture() -> Fixture {
+    pub(crate) fn fixture() -> Fixture {
         fixture_with(crate::testing::sync_policy())
     }
 
@@ -858,7 +870,7 @@ mod tests {
         }
     }
 
-    async fn connect(accounts: &InMemoryAccounts, email: &str) -> Account {
+    pub(crate) async fn connect(accounts: &InMemoryAccounts, email: &str) -> Account {
         let upserted = accounts
             .upsert_connected(
                 ProviderKind::Gmail,
@@ -881,11 +893,11 @@ mod tests {
     }
 
     impl Fixture {
-        fn id(&self) -> AccountId {
+        pub(crate) fn id(&self) -> AccountId {
             self.account.id
         }
 
-        fn add(&self, id: &str, location: Location, received_at: DateTime<Utc>) {
+        pub(crate) fn add(&self, id: &str, location: Location, received_at: DateTime<Utc>) {
             self.provider.insert(mail(id, location, received_at));
         }
 
@@ -900,7 +912,7 @@ mod tests {
                 .unwrap()
         }
 
-        fn calls(&self) -> Vec<String> {
+        pub(crate) fn calls(&self) -> Vec<String> {
             self.provider.calls()
         }
 

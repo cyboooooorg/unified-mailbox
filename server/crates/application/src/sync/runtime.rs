@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 
 use async_lock::Semaphore;
 use chrono::{DateTime, Utc};
@@ -20,6 +21,8 @@ pub struct SyncRuntime {
     pub slots: Semaphore,
     /// Accounts whose provider asked to wait: no pass before that time.
     pub retry_at: Mutex<HashMap<AccountId, DateTime<Utc>>>,
+    /// A cycle is running: set by `SyncAll` for its whole duration.
+    pub running: AtomicBool,
 }
 
 impl Default for SyncRuntime {
@@ -27,6 +30,7 @@ impl Default for SyncRuntime {
         SyncRuntime {
             slots: Semaphore::new(MAX_MAILS_IN_FLIGHT),
             retry_at: Mutex::new(HashMap::new()),
+            running: AtomicBool::new(false),
         }
     }
 }
