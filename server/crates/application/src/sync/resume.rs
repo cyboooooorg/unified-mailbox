@@ -90,6 +90,10 @@ impl ResumePendingAction {
         } else {
             None
         };
+        // Junk to inbox, already done when a crash came after the move.
+        let rescued_before = row.location == Location::Junk
+            && current == Location::Inbox
+            && target == Some(Move::Inbox);
         let planned = if blocked.is_some() || target.as_ref().is_some_and(|t| is_at(&current, t)) {
             None
         } else {
@@ -102,6 +106,11 @@ impl ResumePendingAction {
         {
             warn!(mail = %row.id, code, "pending action not applied");
             applied.status = ActionStatus::Failed;
+        }
+        // The crash came after a rescue out of the junk folder: the move
+        // is done, its review is still owed.
+        if rescued_before && applied.status == ActionStatus::Applied {
+            applied.review = Some(domain::Review::Rescued);
         }
 
         let entry = (applied.status == ActionStatus::Applied && applied.location != row.location)
@@ -424,6 +433,19 @@ mod tests {
         let f = fixture(Location::Junk);
         let row = f.pending(Location::Junk, PlannedAction::Inbox);
         assert_eq!(f.resume(row).await.unwrap(), Resumed::Applied);
+        let result = recorded(&f);
+        assert_eq!(result.location, Location::Inbox);
+        assert_eq!(result.review, Some(Review::Rescued));
+        let entry = f.mails.recorded_entries().pop().unwrap().1.unwrap();
+        assert_eq!(entry.action, AuditAction::Rescued);
+    }
+
+    #[tokio::test]
+    async fn crash_after_the_rescue_records_rescued() {
+        let f = fixture(Location::Inbox);
+        let row = f.pending(Location::Junk, PlannedAction::Inbox);
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::Applied);
+        assert!(f.provider.calls().iter().all(|c| !c.starts_with("move_to")));
         let result = recorded(&f);
         assert_eq!(result.location, Location::Inbox);
         assert_eq!(result.review, Some(Review::Rescued));

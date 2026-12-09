@@ -259,14 +259,16 @@ once, without waiting for the next cycle.
   `BACKFILL_DAYS=0` never asks.
 - A mail the classifier could not answer for (paused, over its
   limit) is not stored: it is read again, however old it gets, until it
-  is. While the classifier is paused, nothing new is read.
+  is. While the classifier is paused, nothing new is read, except in
+  the inbox when `BACKFILL_DAYS=0` (no inbox mail is asked about).
 - A provider that is unavailable, or asks to wait, is left alone until
   its time; an account whose credentials no longer work is marked
   `needs_reconnect`. The pass is recorded in the account's `last_sync_at`
   and `last_error` (`provider_unavailable`, `mails_failed` or
   `classifier_paused`; see [Accounts](#accounts)).
 - The sync stops cleanly with the server: mails in flight get up to 10
-  seconds to finish, the others are picked up at the next start.
+  seconds to finish, the others are picked up at the next start. A pass
+  cut by the stop leaves `last_sync_at` and `last_error` as they were.
 
 Three routes, under `/api/v1`, all need the bearer token:
 

@@ -299,6 +299,9 @@ Output: `PassReport { processed, failed, deferred, backlog: bool }`.
       up to `INDEX_PER_CYCLE` fetches every cycle of the pause.
       Indexing resumes with the classifier; the pause lasts minutes
       (backoff capped at 30 min) or until a subscription limit ends.
+      A folder whose `ask_window` is zero (`BACKFILL_DAYS=0` for the
+      inbox) asks about no mail: it is processed as usual, with
+      `ask_since = now`, and nothing of it is deferred.
    5. Process the batch, 4 at a time (`futures::stream::iter(…)
       .buffer_unordered(4)`), checking `stop.stopped()` before taking
       each mail. The loop does not know `received_at` before the fetch,
@@ -341,7 +344,9 @@ Output: `PassReport { processed, failed, deferred, backlog: bool }`.
    ended on `Unavailable`), `mails_failed` (failed > 0),
    `classifier_paused` (deferred > 0), else `None`. When it returns
    `true`, publish `AccountsChanged`. Not called after
-   `MarkForReconnect` or `AccountGone`.
+   `MarkForReconnect` or `AccountGone`, nor after a pass the stop cut
+   short (a pending row, a folder or a mail left untaken): the stored
+   code stays until a pass ends.
 
 `Deferred` stores nothing and the loop does not know its
 `received_at`: `retry_from` takes the folder's `since` of this cycle
@@ -373,7 +378,8 @@ a following job fails with it).
 4. The mail is now locked → no move, `failed`, warn `pending_locked`
    (the user's lock came after Claude's decision and wins). The
    current location is the move's target → no call (the crash came
-   after the move). The current location differs from both the
+   after the move; a junk-to-inbox move still records review
+   `rescued`). The current location differs from both the
    stored one and the target → the user moved it in the webmail
    since: no move, `failed`, warn `pending_moved` (same rule as the
    lock). Otherwise `move_to(id, &current, &move)`.

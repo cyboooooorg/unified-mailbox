@@ -1,3 +1,3 @@
--- The sync loop (#27): when a folder's listing failed to cover its
--- window, the time the next listing starts from. NULL: nothing to retry.
+-- The sync loop (#18): the earliest `since` of a pass that deferred mails,
+-- so that the next listings reach back to them. NULL: nothing to retry.
 ALTER TABLE sync_state ADD COLUMN retry_from TEXT;

@@ -71,6 +71,8 @@ struct Pass {
     /// When the first listing succeeded.
     listed_at: Option<DateTime<Utc>>,
     end: Option<End>,
+    /// The stop left work undone: the pass is not recorded.
+    cut: bool,
 }
 
 impl Pass {
@@ -188,7 +190,8 @@ impl SyncAccount {
     }
 
     /// Runs one pass. `progress` gets one step per mail handled; once
-    /// `stop` is raised no new mail is taken. Fails only when the sync
+    /// `stop` is raised no new mail is taken, and a pass the stop cut
+    /// short is not recorded on the account. Fails only when the sync
     /// state, the stored mails or the account could not be read or
     /// written outside a single mail.
     pub async fn execute(
@@ -234,7 +237,11 @@ impl SyncAccount {
         self.resume_pending(id, provider.as_ref(), stop, &mut pass)
             .await?;
         for folder in SyncFolder::all() {
-            if pass.end.is_some() || stop.stopped() {
+            if pass.end.is_some() {
+                break;
+            }
+            if stop.stopped() {
+                pass.cut = true;
                 break;
             }
             self.folder(id, &provider, folder, progress, stop, &mut pass)
@@ -256,6 +263,7 @@ impl SyncAccount {
         let resume = ResumePendingAction::new(deps.clone());
         for row in rows {
             if stop.stopped() {
+                pass.cut = true;
                 break;
             }
             let permit = deps.sync.slots.acquire().await;
@@ -354,9 +362,12 @@ impl SyncAccount {
 
         let tally = if batch.is_empty() {
             Tally::default()
-        } else if deps.classifier.paused_until().is_some() {
+        } else if deps.classifier.paused_until().is_some()
+            && policy.ask_window(folder) > TimeDelta::zero()
+        {
             // Nothing is fetched while the classifier is paused: the
-            // listing does not tell an old mail from a recent one.
+            // listing does not tell an old mail from a recent one. A
+            // folder with no ask window asks about no mail: it goes on.
             Tally {
                 deferred: batch.len() as u64,
                 ..Tally::default()
@@ -370,6 +381,9 @@ impl SyncAccount {
         pass.report.processed += tally.processed;
         pass.report.failed += tally.failed;
         pass.report.deferred += tally.deferred;
+        if tally.skipped > 0 && stop.stopped() {
+            pass.cut = true;
+        }
         match pass.end {
             Some(End::Gone | End::Reconnect(_)) => return Ok(()),
             Some(End::Unavailable) | None => {}
@@ -511,6 +525,16 @@ impl SyncAccount {
                 return Ok(pass.report);
             }
             Some(End::Unavailable) => Some(SyncError::ProviderUnavailable),
+            // Cut by the stop: says nothing of the account, the stored
+            // code stays until a pass ends.
+            None if pass.cut => {
+                info!(
+                    account = id.get(),
+                    code = "sync_stopped",
+                    "sync: pass ended"
+                );
+                return Ok(pass.report);
+            }
             None if pass.report.failed > 0 => Some(SyncError::MailsFailed),
             None if pass.report.deferred > 0 => Some(SyncError::ClassifierPaused),
             None => None,
@@ -1266,6 +1290,65 @@ pub(crate) mod tests {
         assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).retry_from, None);
     }
 
+    #[tokio::test]
+    async fn retry_from_kept_when_stopped() {
+        let f = fixture();
+        f.complete().await;
+        let from = t0() - days(6);
+        f.state
+            .set_retry_from(f.id(), SyncFolder::Inbox, Some(from))
+            .await
+            .unwrap();
+        f.add("m1", Location::Inbox, t0() - days(4));
+        f.add("m2", Location::Inbox, t0() - days(5));
+        let stop = Arc::new(StopFlag::new());
+        let raised = stop.clone();
+        *f.hooked.on_fetch.lock().unwrap() = Some(Box::new(move || raised.stop()));
+        f.pass_with(&stop).await;
+        assert_eq!(f.fetches(), 1);
+        assert_eq!(
+            f.state.state(f.id(), SyncFolder::Inbox).retry_from,
+            Some(from)
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_from_kept_after_an_early_end() {
+        let f = fixture();
+        f.complete().await;
+        let from = t0() - days(6);
+        f.state
+            .set_retry_from(f.id(), SyncFolder::Inbox, Some(from))
+            .await
+            .unwrap();
+        // The only mail ends the pass: nothing skipped, nothing deferred.
+        f.add("m1", Location::Inbox, t0() - days(4));
+        f.provider.fail_on("fetch", unavailable(None));
+        f.pass().await;
+        assert_eq!(
+            f.state.state(f.id(), SyncFolder::Inbox).retry_from,
+            Some(from)
+        );
+    }
+
+    #[tokio::test]
+    async fn backfill_zero_inbox_is_indexed_while_paused() {
+        let f = fixture_with(SyncPolicy {
+            backfill_days: 0,
+            ..crate::testing::sync_policy()
+        });
+        f.add("m1", Location::Inbox, t0() - days(1));
+        f.add("j1", Location::Junk, t0() - days(1));
+        f.pause_classifier().await;
+        let report = f.pass().await;
+        // The inbox asks about no mail: stored without the classifier.
+        // The junk folder still asks, so it waits for the classifier.
+        assert_eq!((report.processed, report.deferred), (1, 1));
+        assert_eq!(f.stored(), ["m1"]);
+        assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).retry_from, None);
+        assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 90);
+    }
+
     // Opening the account.
 
     #[tokio::test]
@@ -1449,6 +1532,70 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn failed_at_list_ends_the_pass() {
+        let f = fixture();
+        f.deps
+            .sync
+            .retry_at
+            .lock()
+            .unwrap()
+            .insert(f.id(), t0() - TimeDelta::hours(1));
+        f.provider.fail_on("list Inbox", failed());
+        f.pass().await;
+        assert!(f.lists("Junk").is_empty());
+        assert!(f.deps.sync.retry_at.lock().unwrap().is_empty());
+        assert!(f.reconnect_entries().is_empty());
+        assert_eq!(
+            f.accounts.synced(f.id()),
+            (None, Some("provider_unavailable".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_at_open_ends_the_pass() {
+        let f = fixture();
+        f.connector.fail_next(MailProviderError::Rejected {
+            detail: "bad_request".to_owned(),
+        });
+        f.pass().await;
+        assert!(f.calls().is_empty());
+        assert!(f.deps.sync.retry_at.lock().unwrap().is_empty());
+        assert!(f.reconnect_entries().is_empty());
+        assert_eq!(
+            f.accounts.synced(f.id()),
+            (None, Some("provider_unavailable".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn already_known_counts_nothing() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        // A concurrent run stores the mail between the listing and the
+        // insert.
+        f.mails.already_known_on_insert();
+        let report = f.pass().await;
+        assert_eq!(f.fetches(), 1);
+        assert_eq!(report, PassReport::default());
+        assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 90);
+    }
+
+    #[tokio::test]
+    async fn mail_storage_error_counts_failed() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        let mails = f.mails.clone();
+        // The next repository call after the fetch is the insert.
+        *f.hooked.on_fetch.lock().unwrap() = Some(Box::new(move || {
+            mails.fail_next(RepositoryError("disk full".into()))
+        }));
+        let report = f.pass().await;
+        assert_eq!((report.processed, report.failed), (0, 1));
+        assert!(f.stored().is_empty());
+        assert_eq!(f.accounts.synced(f.id()).1.as_deref(), Some("mails_failed"));
+    }
+
+    #[tokio::test]
     async fn other_provider_error_at_fetch_counts_failed_and_goes_on() {
         let f = fixture();
         f.add("m1", Location::Inbox, t0() - days(10));
@@ -1499,6 +1646,28 @@ pub(crate) mod tests {
         f.add("m1", Location::Inbox, t0() - days(10));
         f.pass().await;
         assert_eq!(f.accounts.synced(f.id()), (Some(t0()), None));
+    }
+
+    #[tokio::test]
+    async fn stopped_pass_keeps_last_error() {
+        let f = fixture();
+        f.provider.fail_on("list Inbox", unavailable(None));
+        f.pass().await;
+        assert_eq!(f.accounts.record_sync_calls(), 1);
+
+        for i in 0..3 {
+            f.add(&format!("m{i}"), Location::Inbox, t0() - days(10 + i));
+        }
+        let stop = Arc::new(StopFlag::new());
+        let raised = stop.clone();
+        *f.hooked.on_fetch.lock().unwrap() = Some(Box::new(move || raised.stop()));
+        let report = f.pass_with(&stop).await;
+        assert_eq!(report.processed, 1);
+        assert_eq!(f.accounts.record_sync_calls(), 1);
+        assert_eq!(
+            f.accounts.synced(f.id()),
+            (None, Some("provider_unavailable".to_owned()))
+        );
     }
 
     #[tokio::test]
@@ -1583,6 +1752,31 @@ pub(crate) mod tests {
         f.pass().await;
         assert!(f.lists("Inbox").is_empty());
         assert_marked(&f, "token_expired").await;
+    }
+
+    #[tokio::test]
+    async fn resume_storage_error_counts_failed() {
+        let f = fixture();
+        f.add("p1", Location::Archive, t0() - days(10));
+        f.mails.set_pending(PendingMail {
+            id: MailId::new(99),
+            provider_id: pid("p1"),
+            location: Location::Archive,
+            category: TagKey::from_stored("work").unwrap(),
+            action: PlannedAction::Archive,
+            subject: "Invented subject".to_owned(),
+            model: None,
+        });
+        let mails = f.mails.clone();
+        // The next repository call after the fetch records the result.
+        *f.hooked.on_fetch.lock().unwrap() = Some(Box::new(move || {
+            mails.fail_next(RepositoryError("disk full".into()))
+        }));
+        let report = f.pass().await;
+        assert_eq!(report.failed, 1);
+        assert!(f.mails.recorded().is_empty());
+        // The pass went on to the folders.
+        assert_eq!(f.lists("Inbox").len(), 1);
     }
 
     #[tokio::test]

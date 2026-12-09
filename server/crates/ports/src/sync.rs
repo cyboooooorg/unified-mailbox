@@ -11,7 +11,8 @@ pub struct SyncState {
     /// The window already fully indexed, in days; 0 before the first
     /// full listing.
     pub days: u32,
-    /// Where the next listing starts when the last one was cut short.
+    /// The earliest `since` of a pass that deferred mails: the next
+    /// listings start no later, so that they reach back to them.
     pub retry_from: Option<DateTime<Utc>>,
 }
 
