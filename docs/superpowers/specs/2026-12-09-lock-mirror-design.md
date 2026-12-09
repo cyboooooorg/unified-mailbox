@@ -236,11 +236,12 @@ Known limits:
   account pass.
 - A locked mail deleted for good in the mailbox reads as unlocked in a
   complete listing and gets an `unlocked` entry by the `mailbox` actor
-  until it is marked gone. Since the reconciliation (#29, spec
-  `2026-12-09-reconcile-design.md`) marks a mail gone within the
-  incremental window (the last 2 days) and the mirror skips gone rows,
-  the limit holds only for mails older than that window, until the
-  prune (#32).
+  until it is marked gone. The reconciliation (#29, spec
+  `2026-12-09-reconcile-design.md`) marks a mail gone only when it saw
+  it: received in the incremental window (the last 2 days) and still
+  stored in the inbox or junk. The mirror skips gone rows, so the limit
+  now holds for the other mails: older ones, and ones archived, filed
+  or trashed before being deleted for good, until the prune (#32).
 
 `finish` picks `locks_failed` after `mails_failed` and before
 `classifier_paused`. `PassReport` carries a `locks_failed: bool`.

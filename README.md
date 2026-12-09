@@ -292,9 +292,12 @@ once, without waiting for the next cycle.
   is active); the webmail's changes are still taken. A Gmail listing
   cut at 100,000 locked mails never unlocks anything: a mail missing
   from it is left as it is. A mail the reconciliation marked gone is
-  skipped, so a locked mail deleted for good within the last 2 days is
-  not read as unlocked; an older one still is, until the prune (#32). A
-  listing or a write that fails shows as `locks_failed`.
+  skipped, so a locked mail deleted for good while it was stored in the
+  inbox or the junk folder and received in the last 2 days is not read
+  as unlocked. Any other locked mail deleted for good (an older one, or
+  one archived, filed or trashed first) still reads as unlocked, until
+  the prune (#32). A listing or a write that fails shows as
+  `locks_failed`.
 - The sync stops cleanly with the server: mails in flight get up to 10
   seconds to finish, the others are picked up at the next start. A pass
   cut by the stop leaves `last_sync_at` and `last_error` as they were.
@@ -313,8 +316,11 @@ Three routes, under `/api/v1`, all need the bearer token:
 
 Every change of the status sends a `sync_changed` event. Not yet
 synced: what changed in the webmail to mails older than the last 2 days
-(moved, read, gone), the Sent folder, removing gone mails from the
-index, push instead of polling.
+(moved, read, gone); what changed to mails stored outside the inbox and
+the junk folder (archived, in a folder, in the trash), whatever their
+age: a move elsewhere or a deletion for good of such a mail is not seen,
+only its return to the inbox or the junk folder; the Sent folder;
+removing gone mails from the index; push instead of polling.
 
 ### Classify on a Claude subscription
 
