@@ -173,7 +173,8 @@ bearer token.
 The stream starts with `retry: 3000`. Each event is one `data:` line
 holding JSON tagged by `type`: `job` (a job changed), `device_revoked`
 (reload the device list), `settings_changed` (reload the settings),
-`tags_changed` (reload the tags), `accounts_changed` (reload the
+`tags_changed` (reload the tags), `sync_changed` (reload
+`GET /api/v1/sync`), `accounts_changed` (reload the
 accounts), `trusted_senders_changed` (reload the
 trusted senders), `classifier_budget` (the monthly classifier budget
 crossed a threshold, `level` is `warning` or `reached`: reload
@@ -237,6 +238,51 @@ The month turns at 00:00 UTC.
 - In dry-run mode the decision is stored as `simulated` and the mailbox
   is not touched. `DRY_RUN=true` (the default) gives the mode until one
   is stored; see [Mode](#mode) to switch it at runtime.
+
+### Sync
+
+The server polls every connected account on its own, every
+`POLL_INTERVAL` seconds, from startup (the first cycle runs at once).
+Accounts sync side by side, at most 8 mails at once across them, and one
+account's failure never stops the others. A new account is synced at
+once, without waiting for the next cycle.
+
+- Each pass finishes the actions a crash left pending, then reads the
+  inbox and the junk folder and stores the mails it does not know yet,
+  newest first, `INDEX_PER_CYCLE` per folder at most. The inbox is read
+  over the larger of `INDEX_DAYS` and `BACKFILL_DAYS`, the junk folder
+  over `JUNK_DAYS`. Once a folder is fully read, later passes list only
+  its last 2 days. While mails remain over the cap, the next cycle
+  starts after 2 seconds instead of `POLL_INTERVAL`.
+- Claude is asked only about mails of the last `BACKFILL_DAYS` (inbox)
+  or `JUNK_DAYS` (junk); older ones are stored without a category.
+  `BACKFILL_DAYS=0` never asks.
+- A mail the classifier could not answer for (paused, over its
+  limit) is not stored: it is read again, however old it gets, until it
+  is. While the classifier is paused, nothing new is read.
+- A provider that is unavailable, or asks to wait, is left alone until
+  its time; an account whose credentials no longer work is marked
+  `needs_reconnect`. The pass is recorded in the account's `last_sync_at`
+  and `last_error` (`provider_unavailable`, `mails_failed` or
+  `classifier_paused`; see [Accounts](#accounts)).
+- The sync stops cleanly with the server: mails in flight get up to 10
+  seconds to finish, the others are picked up at the next start.
+
+Three routes, under `/api/v1`, all need the bearer token:
+
+- `GET /sync` returns `paused`, `running` (a cycle is under way) and
+  `next_sync_at` (`null` while paused or running).
+- `PUT /sync/paused` with `{"paused": true}` pauses the automatic sync
+  for every device, `false` resumes it and runs a cycle at once. The
+  pause is stored, survives a restart and is audited as a `setting`
+  entry.
+- `POST /sync` asks for a sync now, also while paused, and answers `202`
+  with `{"job_id": 42}`. Requests made before a cycle takes them share
+  one job; follow it through the `job` events and `GET /jobs/{id}`.
+
+Every change of the status sends a `sync_changed` event. Not yet
+synced: what changed in the webmail (moved, read, gone), the Sent
+folder, mails removed from the mailbox, push instead of polling.
 
 ### Classify on a Claude subscription
 

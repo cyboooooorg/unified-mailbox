@@ -266,8 +266,11 @@ Output: `PassReport { processed, failed, deferred, backlog: bool }`.
 1. **Open**: `accounts.credentials(id)`. `None` → skipped (needs a
    reconnect). `Undecryptable` → `MarkForReconnect(id,
    "secret_undecryptable")`, end. `mail.get(provider)` missing (not
-   configured) → skipped, logged once per cycle. `connector.open` →
-   `Reconnect` → `MarkForReconnect(id, detail)`, end.
+   configured) → skipped silently here; `SyncAll` logs it, once per
+   provider kind per cycle. `connector.open` → `Reconnect` →
+   `MarkForReconnect(id, detail)`, end. Any other error (`Unavailable`,
+   `Failed`, `Rejected`, `NotFound`) at open or list ends the pass
+   like `Unavailable`; only `Unavailable` can carry a `retry_at`.
 2. **Resume `pending`** (`ResumePendingAction`, below), each row in
    turn. A `Reconnect` ends the pass as in 1; an `Unavailable` ends
    the pass, leaving the row `pending`.
@@ -323,9 +326,15 @@ Output: `PassReport { processed, failed, deferred, backlog: bool }`.
       retried at the next normal cycle, never in the 2 s backlog loop
       (a `FailedRetry` would otherwise spend one of its three tries
       every 2 s).
-   8. End of folder: no deferral → `set_retry_from(None)`; deferral →
-      `set_retry_from(min)`. Not complete, no backlog, no failure, no
-      deferral → `set_days(window)`.
+   8. End of folder: deferral → `set_retry_from(min)`. `retry_from` is
+      cleared only after a pass on that folder with no deferral, no
+      backlog and no mail skipped because of a stop (`stop` raised, or
+      an earlier mail ended the pass), so mails left over the cap or
+      not taken stay reachable. A pass that ended early reports no
+      backlog; when mails in flight end a pass differently, the account
+      gone wins over a reconnect, which wins over unavailable. Not
+      complete, no backlog, no failure, no deferral →
+      `set_days(window)`.
 4. **Record**: `record_sync(id, at, code)` where `at` is the time of
    the first successful listing (none if no listing succeeded) and
    `code` the first that applies: `provider_unavailable` (the pass
@@ -372,7 +381,9 @@ a following job fails with it).
    with the new location and id; entry `moved` or `rescued` (actor
    `Actor::claude`, the decision is Claude's; detail from the stored
    `model`) only when the location changed from the stored one; a
-   failure → `failed`, no entry.
+   failure → `failed`, no entry. A failure from the lock or the user's
+   move records the mail's current location; `NotFound` keeps the
+   stored one.
 
 #### Pause and manual sync
 
@@ -385,9 +396,11 @@ a following job fails with it).
   AuditAction::Updated).resource_id("autosync_paused")`, changes
   `{"autosync_paused": [before, after]}`; publish `SyncChanged`; on
   resume, `waker.wake()`. Returns the status.
-- `RequestSync { actor }`: when `SyncRuntime` already holds a waiting
-  manual job, returns its id; otherwise `StartJob(sync, total: None)`,
-  stores the handle in `SyncRuntime`, `waker.wake()`, returns the id.
+- `RequestSync`: serialized by an async mutex held from the check to
+  the store, so concurrent requests share one job. When `SyncRuntime`
+  already holds a waiting manual job, returns its id; otherwise
+  `StartJob(sync, total: None)`, stores the handle in `SyncRuntime`,
+  `waker.wake()`, returns the id.
   No audit entry (the job is the trace). Works while paused.
 - The scheduler takes the waiting job at the start of the next cycle
   and runs that cycle inside `JobHandle::run` (one `step` per mail);
@@ -404,10 +417,12 @@ loop:
   wait = if paused { forever } else if backlog { 2 s } else { poll_interval }
   next_sync_at = now + wait (None when paused); publish SyncChanged
   select! {
-    sleep(wait)            => if paused (read again) { continue },
+    sleep(wait)            => {},
     notify.notified()      => {},
     shutdown_rx.changed()  => break,
   }
+  paused = read the pause again; if paused and no manual job is
+    waiting (or the wake was the timer) { continue }
   job = runtime.take_waiting_job()
   run SyncAll (inside job.run when job is some), within select! on shutdown:
     on shutdown: stop flag set, await the cycle up to 10 s, then drop it
@@ -419,7 +434,8 @@ loop:
 - An `AccountsChanged` subscriber wakes the loop when `accounts.list()`
   holds a connected account with `last_sync_at = None` and
   `last_error = None` (a new account, not one whose first pass
-  failed).
+  failed). A lagged event bus wakes the loop for the same check, as an
+  `AccountsChanged` may have been lost.
 - The waiting manual job lives in memory: a stop before its cycle
   starts leaves the row `running`, and `RecoverJobs` marks it
   `interrupted` at the next start (jobs spec). A request made during a
