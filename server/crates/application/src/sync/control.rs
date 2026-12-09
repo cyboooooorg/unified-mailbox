@@ -198,9 +198,70 @@ mod tests {
         assert_eq!(waker.wakes(), 2);
     }
 
+    /// Jobs whose `create` yields once before storing, so that two
+    /// requests overlap.
+    struct YieldingJobs(Arc<crate::testing::InMemoryJobs>);
+
+    #[async_trait::async_trait]
+    impl ports::JobRepository for YieldingJobs {
+        async fn create(&self, job: ports::NewJob) -> Result<domain::Job, ports::RepositoryError> {
+            let mut yielded = false;
+            std::future::poll_fn(|cx| {
+                if yielded {
+                    std::task::Poll::Ready(())
+                } else {
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+            self.0.create(job).await
+        }
+        async fn save_progress(
+            &self,
+            id: domain::JobId,
+            progress: domain::JobProgress,
+        ) -> Result<(), ports::RepositoryError> {
+            self.0.save_progress(id, progress).await
+        }
+        async fn finish(
+            &self,
+            id: domain::JobId,
+            status: domain::JobStatus,
+            progress: domain::JobProgress,
+            error: Option<String>,
+            at: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), ports::RepositoryError> {
+            self.0.finish(id, status, progress, error, at).await
+        }
+        async fn get(
+            &self,
+            id: domain::JobId,
+        ) -> Result<Option<domain::Job>, ports::RepositoryError> {
+            self.0.get(id).await
+        }
+        async fn list_running(&self) -> Result<Vec<domain::Job>, ports::RepositoryError> {
+            self.0.list_running().await
+        }
+        async fn interrupt_running(
+            &self,
+            at: chrono::DateTime<chrono::Utc>,
+        ) -> Result<u64, ports::RepositoryError> {
+            self.0.interrupt_running(at).await
+        }
+        async fn delete_finished_before(
+            &self,
+            before: chrono::DateTime<chrono::Utc>,
+        ) -> Result<u64, ports::RepositoryError> {
+            self.0.delete_finished_before(before).await
+        }
+    }
+
     #[tokio::test]
     async fn concurrent_requests_create_one_job() {
-        let (f, _, _) = setup();
+        let (mut f, _, _) = setup();
+        f.deps.jobs = Arc::new(YieldingJobs(f.jobs.clone()));
         let request = RequestSync::new(f.deps.clone());
         let (a, b) = futures_util::join!(request.execute(), request.execute());
         assert_eq!(a.unwrap(), b.unwrap());
