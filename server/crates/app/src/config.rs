@@ -93,8 +93,6 @@ pub struct Config {
     /// gets the redirect URI built from it; other features may use it.
     pub base_url: Option<Url>,
     /// What the sync loop reads, and how often.
-    // Read by the sync loop wired in a later task of the branch; drop this then.
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired by the sync loop task"))]
     pub sync: SyncPolicy,
 }
 

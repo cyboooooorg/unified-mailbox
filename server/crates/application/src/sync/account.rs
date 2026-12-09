@@ -1,0 +1,1634 @@
+//! `SyncAccount`: one sync pass on one account.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use chrono::{DateTime, TimeDelta, Utc};
+use domain::{Account, AccountId, ActionStatus, Event, SyncError, SyncFolder};
+use futures_util::{StreamExt, stream};
+use ports::{
+    CredentialsError, ListScope, MailProvider, MailProviderError, RepositoryError, StopSignal,
+};
+use tracing::{info, warn};
+
+use super::resume::{ResumeError, ResumePendingAction};
+use crate::Deps;
+use crate::accounts::MarkForReconnect;
+use crate::jobs::Progress;
+use crate::mails::{MailToProcess, ProcessError, ProcessMail, Processed};
+
+/// Days listed again on every pass once a folder is fully indexed.
+const INCREMENTAL_DAYS: i64 = 2;
+/// Most mails listed by an incremental pass: more means mail was missed.
+const INCREMENTAL_LIMIT: usize = 500;
+/// Most mails listed by a full pass over the folder's window.
+const FULL_LIMIT: usize = 20_000;
+/// Mails of one account processed at once.
+const MAILS_IN_FLIGHT_PER_ACCOUNT: usize = 4;
+
+/// What one pass did on one account.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PassReport {
+    /// Mails stored, a failed action included.
+    pub processed: u64,
+    /// Mails whose processing or action failed, and pending actions that
+    /// could not be resumed.
+    pub failed: u64,
+    /// Mails left for a later pass because the classifier could not
+    /// answer.
+    pub deferred: u64,
+    /// More unknown mails remain than one pass takes: run again soon.
+    pub backlog: bool,
+}
+
+/// Why a pass stopped before its end.
+#[derive(Debug)]
+enum End {
+    /// The provider was unavailable: recorded as `provider_unavailable`.
+    Unavailable,
+    /// The credentials no longer work: the account is marked with this
+    /// code.
+    Reconnect(String),
+    /// The account was removed meanwhile: nothing is recorded.
+    Gone,
+}
+
+impl End {
+    /// Which end wins when mails in flight end the pass differently.
+    fn rank(&self) -> u8 {
+        match self {
+            End::Unavailable => 0,
+            End::Reconnect(_) => 1,
+            End::Gone => 2,
+        }
+    }
+}
+
+/// The pass so far.
+#[derive(Default)]
+struct Pass {
+    report: PassReport,
+    /// When the first listing succeeded.
+    listed_at: Option<DateTime<Utc>>,
+    end: Option<End>,
+}
+
+impl Pass {
+    fn end_with(&mut self, end: End) {
+        if self
+            .end
+            .as_ref()
+            .is_none_or(|current| end.rank() > current.rank())
+        {
+            self.end = Some(end);
+        }
+    }
+}
+
+/// What became of one mail of a batch.
+enum Outcome {
+    /// Not taken: the pass was stopping.
+    Skipped,
+    /// Nothing to count (stored meanwhile, or gone from the mailbox).
+    Ignored,
+    Stored,
+    /// Stored, but its action failed.
+    StoredFailed,
+    /// Not stored: relisted on a later pass.
+    Failed,
+    Deferred,
+    /// Ends the pass.
+    Provider(MailProviderError),
+    Gone,
+}
+
+impl Outcome {
+    fn of(result: Result<Processed, ProcessError>, account: AccountId) -> Outcome {
+        match result {
+            Ok(Processed::AlreadyKnown) => Outcome::Ignored,
+            Ok(Processed::AccountGone) => Outcome::Gone,
+            Ok(Processed::Deferred(_)) => Outcome::Deferred,
+            Ok(Processed::Stored {
+                status: Some(ActionStatus::Failed),
+                apply_error,
+                ..
+            }) => match apply_error {
+                Some(error @ MailProviderError::Reconnect { .. }) => Outcome::Provider(error),
+                _ => Outcome::StoredFailed,
+            },
+            Ok(Processed::Stored { .. }) => Outcome::Stored,
+            Err(ProcessError::Provider(MailProviderError::NotFound)) => Outcome::Ignored,
+            Err(ProcessError::Provider(
+                error @ (MailProviderError::Reconnect { .. }
+                | MailProviderError::Unavailable { .. }),
+            )) => Outcome::Provider(error),
+            Err(ProcessError::Provider(error)) => {
+                warn!(
+                    account = account.get(),
+                    code = error_code(&error),
+                    "sync: mail not processed"
+                );
+                Outcome::Failed
+            }
+            Err(ProcessError::Storage(_)) => {
+                warn!(
+                    account = account.get(),
+                    code = "storage",
+                    "sync: mail not processed"
+                );
+                Outcome::Failed
+            }
+        }
+    }
+
+    /// Whether the pass must take no more mail after this one.
+    fn ends_pass(&self) -> bool {
+        matches!(self, Outcome::Provider(_) | Outcome::Gone)
+    }
+
+    /// The job step of this mail: `Some(ok)`, `None` when the mail was
+    /// not handled.
+    fn step(&self) -> Option<bool> {
+        match self {
+            Outcome::Ignored | Outcome::Stored | Outcome::Deferred => Some(true),
+            Outcome::StoredFailed | Outcome::Failed => Some(false),
+            Outcome::Skipped | Outcome::Provider(_) | Outcome::Gone => None,
+        }
+    }
+}
+
+/// The counts of one folder.
+#[derive(Default)]
+struct Tally {
+    processed: u64,
+    failed: u64,
+    deferred: u64,
+    skipped: u64,
+}
+
+/// One sync pass on one account: finishes the actions a crash left
+/// pending, then lists the inbox and the junk folder, stores the mails
+/// it does not know yet through [`ProcessMail`], and records the pass on
+/// the account.
+///
+/// A folder not fully indexed yet is listed over its whole window
+/// (`SyncPolicy::window`), a complete one over the last 2 days, from
+/// further back when mails were deferred. At most `INDEX_PER_CYCLE` new
+/// mails are taken per folder, newest first, 4 at a time, each holding a
+/// `SyncRuntime::slots` permit while it is processed.
+///
+/// A `Reconnect` from the provider marks the account and ends the pass;
+/// an `Unavailable` ends it and keeps its `retry_at` in
+/// `SyncRuntime::retry_at`. Logs carry codes, never a mail's content.
+pub struct SyncAccount(Deps);
+
+impl SyncAccount {
+    pub fn new(deps: Deps) -> Self {
+        SyncAccount(deps)
+    }
+
+    /// Runs one pass. `progress` gets one step per mail handled; once
+    /// `stop` is raised no new mail is taken. Fails only when the sync
+    /// state, the stored mails or the account could not be read or
+    /// written outside a single mail.
+    pub async fn execute(
+        &self,
+        account: &Account,
+        progress: Option<&Progress>,
+        stop: &dyn StopSignal,
+    ) -> Result<PassReport, RepositoryError> {
+        let deps = &self.0;
+        let id = account.id;
+        let credentials = match deps.accounts.credentials(id).await {
+            Ok(Some(credentials)) => credentials,
+            // Needs a reconnection: nothing to read.
+            Ok(None) => return Ok(PassReport::default()),
+            Err(CredentialsError::Undecryptable) => {
+                return self
+                    .finish(
+                        account,
+                        Pass {
+                            end: Some(End::Reconnect("secret_undecryptable".to_owned())),
+                            ..Pass::default()
+                        },
+                    )
+                    .await;
+            }
+            Err(CredentialsError::Repository(error)) => return Err(error),
+        };
+        let Some(entry) = deps.mail.get(account.provider) else {
+            warn!(
+                account = id.get(),
+                provider = account.provider.as_code(),
+                code = "provider_not_configured",
+                "sync: account skipped"
+            );
+            return Ok(PassReport::default());
+        };
+
+        let mut pass = Pass::default();
+        let provider = match entry.connector.open(id, credentials).await {
+            Ok(provider) => provider,
+            Err(error) => {
+                pass.end_with(self.ended_by(id, error));
+                return self.finish(account, pass).await;
+            }
+        };
+
+        self.resume_pending(id, provider.as_ref(), stop, &mut pass)
+            .await?;
+        for folder in SyncFolder::all() {
+            if pass.end.is_some() || stop.stopped() {
+                break;
+            }
+            self.folder(id, &provider, folder, progress, stop, &mut pass)
+                .await?;
+        }
+        self.finish(account, pass).await
+    }
+
+    /// Step 2: the actions a crash left pending, before any new mail.
+    async fn resume_pending(
+        &self,
+        id: AccountId,
+        provider: &dyn MailProvider,
+        stop: &dyn StopSignal,
+        pass: &mut Pass,
+    ) -> Result<(), RepositoryError> {
+        let deps = &self.0;
+        let rows = deps.mails.pending(id).await?;
+        let resume = ResumePendingAction::new(deps.clone());
+        for row in rows {
+            if stop.stopped() {
+                break;
+            }
+            let permit = deps.sync.slots.acquire().await;
+            let result = resume.execute(provider, id, row).await;
+            drop(permit);
+            match result {
+                Ok(_) => {}
+                Err(ResumeError::Provider(
+                    error @ (MailProviderError::Reconnect { .. }
+                    | MailProviderError::Unavailable { .. }),
+                )) => {
+                    pass.end_with(self.ended_by(id, error));
+                    return Ok(());
+                }
+                Err(ResumeError::Provider(error)) => {
+                    warn!(
+                        account = id.get(),
+                        code = error_code(&error),
+                        "sync: pending action not resumed"
+                    );
+                    pass.report.failed += 1;
+                }
+                Err(ResumeError::Storage(_)) => {
+                    warn!(
+                        account = id.get(),
+                        code = "storage",
+                        "sync: pending action not resumed"
+                    );
+                    pass.report.failed += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Step 3: one folder, from its listing to its sync state.
+    async fn folder(
+        &self,
+        id: AccountId,
+        provider: &Arc<dyn MailProvider>,
+        folder: SyncFolder,
+        progress: Option<&Progress>,
+        stop: &dyn StopSignal,
+        pass: &mut Pass,
+    ) -> Result<(), RepositoryError> {
+        let deps = &self.0;
+        let policy = deps.sync_policy;
+        let state = deps.sync_state.get(id, folder).await?;
+        let now = deps.clock.now();
+        let window_days = window_days(policy.window(folder));
+        let complete = state.days >= window_days;
+        let mut since = if complete {
+            now - TimeDelta::days(INCREMENTAL_DAYS)
+        } else {
+            now - policy.window(folder)
+        };
+        if let Some(retry_from) = state.retry_from {
+            since = since.min(retry_from);
+        }
+        let limit = if complete {
+            INCREMENTAL_LIMIT
+        } else {
+            FULL_LIMIT
+        };
+
+        let listing = match provider.list(scope(folder), since, limit).await {
+            Ok(listing) => listing,
+            Err(error) => {
+                pass.end_with(self.ended_by(id, error));
+                return Ok(());
+            }
+        };
+        if pass.listed_at.is_none() {
+            pass.listed_at = Some(deps.clock.now());
+        }
+        if !listing.complete {
+            if complete {
+                // More new mail than an incremental listing holds: list
+                // the whole window again from the next pass.
+                deps.sync_state.set_days(id, folder, 0).await?;
+            } else {
+                warn!(
+                    account = id.get(),
+                    code = "sync_listing_cut",
+                    "sync: listing cut at its limit"
+                );
+            }
+        }
+
+        let ids: Vec<_> = listing.items.into_iter().map(|listed| listed.id).collect();
+        let known = deps.mails.known(id, &ids).await?;
+        let mut unknown: Vec<_> = ids.into_iter().filter(|i| !known.contains(i)).collect();
+        let backlog = unknown.len() > policy.index_per_cycle;
+        unknown.truncate(policy.index_per_cycle);
+        let batch = unknown;
+
+        let tally = if batch.is_empty() {
+            Tally::default()
+        } else if deps.classifier.paused_until().is_some() {
+            // Nothing is fetched while the classifier is paused: the
+            // listing does not tell an old mail from a recent one.
+            Tally {
+                deferred: batch.len() as u64,
+                ..Tally::default()
+            }
+        } else {
+            let ask_since = now - policy.ask_window(folder);
+            self.batch(id, provider, batch, ask_since, progress, stop, pass)
+                .await
+        };
+
+        pass.report.processed += tally.processed;
+        pass.report.failed += tally.failed;
+        pass.report.deferred += tally.deferred;
+        match pass.end {
+            Some(End::Gone | End::Reconnect(_)) => return Ok(()),
+            Some(End::Unavailable) | None => {}
+        }
+        let ended = pass.end.is_some();
+        if tally.deferred > 0 {
+            // `since` is never later than a deferred mail: list from there
+            // until the mail is stored.
+            if state.retry_from != Some(since) {
+                deps.sync_state
+                    .set_retry_from(id, folder, Some(since))
+                    .await?;
+            }
+        } else if !ended && !backlog && tally.skipped == 0 && state.retry_from.is_some() {
+            deps.sync_state.set_retry_from(id, folder, None).await?;
+        }
+        let clean =
+            !ended && !backlog && tally.failed == 0 && tally.deferred == 0 && tally.skipped == 0;
+        if !complete && clean {
+            deps.sync_state.set_days(id, folder, window_days).await?;
+        }
+        // Deferred mails wait for the next normal pass, not the backlog
+        // loop: a retry every 2 s would spend their tries.
+        if backlog && !ended && tally.deferred == 0 {
+            pass.report.backlog = true;
+        }
+        Ok(())
+    }
+
+    /// Processes the batch, `MAILS_IN_FLIGHT_PER_ACCOUNT` at a time.
+    #[expect(clippy::too_many_arguments, reason = "one call site, all borrowed")]
+    async fn batch(
+        &self,
+        id: AccountId,
+        provider: &Arc<dyn MailProvider>,
+        batch: Vec<domain::ProviderMailId>,
+        ask_since: DateTime<Utc>,
+        progress: Option<&Progress>,
+        stop: &dyn StopSignal,
+        pass: &mut Pass,
+    ) -> Tally {
+        let deps = &self.0;
+        let process = ProcessMail::new(deps.clone());
+        let halt = AtomicBool::new(false);
+        let taking = || !stop.stopped() && !halt.load(Ordering::SeqCst);
+        let outcomes: Vec<Outcome> = stream::iter(batch)
+            .map(|mail| {
+                let (process, halt, taking) = (&process, &halt, &taking);
+                async move {
+                    if !taking() {
+                        return Outcome::Skipped;
+                    }
+                    let permit = deps.sync.slots.acquire().await;
+                    // The wait for a slot may have outlasted the pass.
+                    if !taking() {
+                        return Outcome::Skipped;
+                    }
+                    let result = process
+                        .execute(MailToProcess {
+                            account: id,
+                            provider: provider.clone(),
+                            id: mail,
+                            ask_since,
+                        })
+                        .await;
+                    drop(permit);
+                    let outcome = Outcome::of(result, id);
+                    if outcome.ends_pass() {
+                        halt.store(true, Ordering::SeqCst);
+                    }
+                    if let (Some(progress), Some(ok)) = (progress, outcome.step()) {
+                        progress.step(ok).await;
+                    }
+                    outcome
+                }
+            })
+            .buffer_unordered(MAILS_IN_FLIGHT_PER_ACCOUNT)
+            .collect()
+            .await;
+
+        let mut tally = Tally::default();
+        for outcome in outcomes {
+            match outcome {
+                Outcome::Skipped => tally.skipped += 1,
+                Outcome::Ignored => {}
+                Outcome::Stored => tally.processed += 1,
+                Outcome::StoredFailed => {
+                    tally.processed += 1;
+                    tally.failed += 1;
+                }
+                Outcome::Failed => tally.failed += 1,
+                Outcome::Deferred => tally.deferred += 1,
+                Outcome::Provider(error) => pass.end_with(self.ended_by(id, error)),
+                Outcome::Gone => pass.end_with(End::Gone),
+            }
+        }
+        tally
+    }
+
+    /// How a provider error at open, list or fetch ends the pass. An
+    /// `Unavailable` keeps its `retry_at` for `SyncAll`; any other error
+    /// than `Reconnect` ends it the same way, without a time.
+    fn ended_by(&self, id: AccountId, error: MailProviderError) -> End {
+        let (code, retry_at) = match error {
+            MailProviderError::Reconnect { detail } => return End::Reconnect(detail),
+            MailProviderError::Unavailable { detail, retry_at } => (detail, retry_at),
+            other => (error_code(&other).to_owned(), None),
+        };
+        warn!(account = id.get(), code, "sync: provider unavailable");
+        let mut waits = self.0.sync.retry_at.lock().unwrap();
+        match retry_at {
+            Some(at) => {
+                waits.insert(id, at);
+            }
+            None => {
+                waits.remove(&id);
+            }
+        }
+        End::Unavailable
+    }
+
+    /// Step 4: marks the account, or records the pass on it.
+    async fn finish(&self, account: &Account, pass: Pass) -> Result<PassReport, RepositoryError> {
+        let deps = &self.0;
+        let id = account.id;
+        let code = match &pass.end {
+            Some(End::Gone) => {
+                info!(
+                    account = id.get(),
+                    code = "account_gone",
+                    "sync: pass ended"
+                );
+                return Ok(pass.report);
+            }
+            Some(End::Reconnect(code)) => {
+                MarkForReconnect::new(deps.clone())
+                    .execute(id, code)
+                    .await?;
+                return Ok(pass.report);
+            }
+            Some(End::Unavailable) => Some(SyncError::ProviderUnavailable),
+            None if pass.report.failed > 0 => Some(SyncError::MailsFailed),
+            None if pass.report.deferred > 0 => Some(SyncError::ClassifierPaused),
+            None => None,
+        };
+        if deps
+            .accounts
+            .record_sync(id, pass.listed_at, code.as_ref().map(SyncError::code))
+            .await?
+        {
+            deps.events.publish(Event::AccountsChanged);
+        }
+        Ok(pass.report)
+    }
+}
+
+/// The days of a window built from a whole number of days.
+fn window_days(window: TimeDelta) -> u32 {
+    u32::try_from(window.num_days()).unwrap_or(u32::MAX)
+}
+
+fn scope(folder: SyncFolder) -> ListScope {
+    match folder {
+        SyncFolder::Inbox => ListScope::Inbox,
+        SyncFolder::Junk => ListScope::Junk,
+    }
+}
+
+/// A provider error's code for the logs: its `detail`, never content.
+fn error_code(error: &MailProviderError) -> &str {
+    match error {
+        MailProviderError::Unavailable { detail, .. }
+        | MailProviderError::Reconnect { detail }
+        | MailProviderError::Rejected { detail }
+        | MailProviderError::Failed { detail } => detail,
+        MailProviderError::NotFound => "not_found",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    use chrono::TimeZone;
+    use domain::{
+        AccountStatus, Actor, AiOutcome, AuditAction, AuditEntry, Budget, Classification,
+        EmailAddress, FolderPath, JobKind, Language, Location, MailId, MailMeta, Mode, Move,
+        PlannedAction, Priority, ProviderKind, ProviderMailId, Resource, SpamConfidence,
+        SyncPolicy, SystemTask, TagKey,
+    };
+    use ports::{
+        AccountRepository, Billing, ClassifierError, ClassifierOutcome, ClassifyRequest,
+        FetchedMail, JobRepository, Listing, MailToClassify, PendingMail, ProviderCredentials,
+        Secret, SyncStateRepository, Usage,
+    };
+
+    use super::*;
+    use crate::testing::{
+        FakeMailConnector, FakeMailProvider, FakeSleeper, FixedClock, InMemoryAccounts,
+        InMemoryAudit, InMemoryClassifierSpend, InMemoryDevices, InMemoryJobs,
+        InMemoryKnownSenders, InMemoryMails, InMemorySettings, InMemorySyncState, InMemoryTags,
+        InMemoryTrustedSenders, RecordingBus, ScriptedClassifier, SeqSecrets, SleepMode, StopFlag,
+    };
+    use crate::{ClassifierGate, MailConnectorEntry, MailConnectors, MailFailures, StartJob};
+
+    fn t0() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 8, 10, 0, 0).unwrap()
+    }
+
+    fn days(n: i64) -> TimeDelta {
+        TimeDelta::days(n)
+    }
+
+    fn pid(raw: &str) -> ProviderMailId {
+        ProviderMailId::new(raw).unwrap()
+    }
+
+    fn mail(id: &str, location: Location, received_at: DateTime<Utc>) -> FetchedMail {
+        FetchedMail {
+            meta: MailMeta {
+                account: AccountId::new(1),
+                provider_id: pid(id),
+                thread: None,
+                received_at,
+                sender: Some(EmailAddress::parse("news@example.test").unwrap()),
+                sender_name: None,
+                recipients: vec![],
+                subject: "Invented subject".to_owned(),
+                dmarc_passed: true,
+                is_read: None,
+                locked: false,
+                location,
+            },
+            message_key: None,
+            body: "Invented body.".to_owned(),
+            tag: None,
+            has_unsubscribe: false,
+        }
+    }
+
+    fn answer(tag: &str, spam: i64) -> Result<ClassifierOutcome, ClassifierError> {
+        Ok(ClassifierOutcome::Classified {
+            classification: Classification {
+                category: TagKey::from_stored(tag).unwrap(),
+                priority: Priority::Low,
+                needs_reply: false,
+                is_phishing: false,
+                spam_confidence: SpamConfidence::clamped(spam),
+                summary: "Invented summary.".to_owned(),
+                reason: "Invented reason.".to_owned(),
+            },
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                served_model: None,
+                billing: Billing::Api,
+                cost: None,
+            },
+        })
+    }
+
+    fn classifier_unavailable() -> Result<ClassifierOutcome, ClassifierError> {
+        Err(ClassifierError::Unavailable {
+            detail: "overloaded".to_owned(),
+            retry_at: None,
+        })
+    }
+
+    fn reconnect() -> MailProviderError {
+        MailProviderError::Reconnect {
+            detail: "token_expired".to_owned(),
+        }
+    }
+
+    fn unavailable(retry_at: Option<DateTime<Utc>>) -> MailProviderError {
+        MailProviderError::Unavailable {
+            detail: "rate_limited".to_owned(),
+            retry_at,
+        }
+    }
+
+    fn failed() -> MailProviderError {
+        MailProviderError::Failed {
+            detail: "boom".to_owned(),
+        }
+    }
+
+    /// A [`FakeMailProvider`] whose `fetch` runs a hook first and counts
+    /// the calls in flight; once `slow` is set it yields a few times while
+    /// it holds one, so that other mails start meanwhile.
+    struct HookedProvider {
+        inner: Arc<FakeMailProvider>,
+        slow: AtomicBool,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+        on_fetch: Mutex<Option<Box<dyn Fn() + Send>>>,
+    }
+
+    impl HookedProvider {
+        fn new(inner: Arc<FakeMailProvider>) -> Arc<HookedProvider> {
+            Arc::new(HookedProvider {
+                inner,
+                slow: AtomicBool::new(false),
+                in_flight: AtomicUsize::new(0),
+                max_in_flight: AtomicUsize::new(0),
+                on_fetch: Mutex::new(None),
+            })
+        }
+
+        fn max(&self) -> usize {
+            self.max_in_flight.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MailProvider for HookedProvider {
+        async fn list(
+            &self,
+            scope: ListScope,
+            since: DateTime<Utc>,
+            limit: usize,
+        ) -> Result<Listing, MailProviderError> {
+            self.inner.list(scope, since, limit).await
+        }
+
+        async fn fetch(&self, id: &ProviderMailId) -> Result<FetchedMail, MailProviderError> {
+            if let Some(hook) = self.on_fetch.lock().unwrap().as_ref() {
+                hook();
+            }
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+            if self.slow.load(Ordering::SeqCst) {
+                for _ in 0..5 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            self.inner.fetch(id).await
+        }
+
+        async fn move_to(
+            &self,
+            id: &ProviderMailId,
+            from: &Location,
+            to: &Move,
+        ) -> Result<ProviderMailId, MailProviderError> {
+            self.inner.move_to(id, from, to).await
+        }
+
+        async fn set_tag(
+            &self,
+            id: &ProviderMailId,
+            tag: Option<&TagKey>,
+        ) -> Result<(), MailProviderError> {
+            self.inner.set_tag(id, tag).await
+        }
+
+        async fn set_locked(
+            &self,
+            id: &ProviderMailId,
+            locked: bool,
+        ) -> Result<(), MailProviderError> {
+            self.inner.set_locked(id, locked).await
+        }
+
+        async fn set_read(&self, id: &ProviderMailId, read: bool) -> Result<(), MailProviderError> {
+            self.inner.set_read(id, read).await
+        }
+
+        async fn tagged(
+            &self,
+            keys: &[TagKey],
+        ) -> Result<Vec<(ProviderMailId, String)>, MailProviderError> {
+            self.inner.tagged(keys).await
+        }
+
+        async fn locked_ids(&self) -> Result<Vec<ProviderMailId>, MailProviderError> {
+            self.inner.locked_ids().await
+        }
+
+        async fn present(&self, limit: usize) -> Result<Listing, MailProviderError> {
+            self.inner.present(limit).await
+        }
+
+        async fn folders(&self) -> Result<Vec<FolderPath>, MailProviderError> {
+            self.inner.folders().await
+        }
+    }
+
+    struct Fixture {
+        provider: Arc<FakeMailProvider>,
+        hooked: Arc<HookedProvider>,
+        connector: Arc<FakeMailConnector>,
+        classifier: Arc<ScriptedClassifier>,
+        clock: Arc<FixedClock>,
+        mails: Arc<InMemoryMails>,
+        accounts: Arc<InMemoryAccounts>,
+        state: Arc<InMemorySyncState>,
+        bus: Arc<RecordingBus>,
+        jobs: Arc<InMemoryJobs>,
+        deps: Deps,
+        account: Account,
+    }
+
+    fn fixture() -> Fixture {
+        fixture_with(crate::testing::sync_policy())
+    }
+
+    fn fixture_with(policy: SyncPolicy) -> Fixture {
+        let provider = FakeMailProvider::new();
+        let hooked = HookedProvider::new(provider.clone());
+        let connector = Arc::new(FakeMailConnector::over(hooked.clone()));
+        let classifier = Arc::new(ScriptedClassifier::new());
+        let clock = Arc::new(FixedClock::new(t0()));
+        let spend = Arc::new(InMemoryClassifierSpend::new());
+        let bus = Arc::new(RecordingBus::new());
+        let gate = Arc::new(ClassifierGate::new(
+            classifier.clone(),
+            clock.clone(),
+            spend.clone(),
+            bus.clone(),
+            Budget::Unlimited,
+        ));
+        let mails = InMemoryMails::new();
+        let accounts = InMemoryAccounts::new();
+        let state = InMemorySyncState::new();
+        let jobs = Arc::new(InMemoryJobs::new());
+        let archive: BTreeSet<TagKey> = BTreeSet::new();
+        let deps = Deps {
+            repo: Arc::new(InMemoryDevices::new()),
+            clock: clock.clone(),
+            secrets: Arc::new(SeqSecrets::new()),
+            jobs: jobs.clone(),
+            events: bus.clone(),
+            settings: Arc::new(InMemorySettings::new()),
+            tags: Arc::new(InMemoryTags::with_defaults()),
+            archive_tags: archive,
+            job_ends: Arc::new(crate::UnsavedJobEnds::new()),
+            trusted_senders: Arc::new(InMemoryTrustedSenders::new()),
+            known_senders: Arc::new(InMemoryKnownSenders::with(&[])),
+            trusted_config: Default::default(),
+            audit: Arc::new(InMemoryAudit::new()),
+            audit_retention: domain::AuditRetention::DEFAULT,
+            classifier: gate,
+            classifier_spend: spend,
+            mail: MailConnectors::default().with(
+                ProviderKind::Gmail,
+                MailConnectorEntry {
+                    connector: connector.clone(),
+                    oauth: None,
+                },
+            ),
+            accounts: accounts.clone(),
+            pending: Arc::new(crate::PendingAuthorizations::new()),
+            sleeper: FakeSleeper::new(SleepMode::Never),
+            mails: mails.clone(),
+            default_mode: Mode::Active,
+            spam_policy: crate::testing::spam_policy(),
+            classifier_identity: crate::testing::classifier_identity(),
+            mail_failures: Arc::new(MailFailures::new()),
+            sync_state: state.clone(),
+            sync_policy: policy,
+            sync: Arc::default(),
+        };
+        let account = futures_util::FutureExt::now_or_never(connect(&accounts, "me@example.test"))
+            .expect("the in-memory repository answers at once");
+        Fixture {
+            provider,
+            hooked,
+            connector,
+            classifier,
+            clock,
+            mails,
+            accounts,
+            state,
+            bus,
+            jobs,
+            deps,
+            account,
+        }
+    }
+
+    async fn connect(accounts: &InMemoryAccounts, email: &str) -> Account {
+        let upserted = accounts
+            .upsert_connected(
+                ProviderKind::Gmail,
+                &EmailAddress::parse(email).unwrap(),
+                &ProviderCredentials::new(Secret::new("r-test".into())),
+                t0(),
+                AuditEntry::new(
+                    t0(),
+                    &Actor::system(SystemTask::Sync),
+                    Resource::Account,
+                    AuditAction::Added,
+                ),
+            )
+            .await
+            .unwrap();
+        let ports::Upserted::Added(id) = upserted else {
+            panic!("not added");
+        };
+        accounts.get(id).await.unwrap().unwrap()
+    }
+
+    impl Fixture {
+        fn id(&self) -> AccountId {
+            self.account.id
+        }
+
+        fn add(&self, id: &str, location: Location, received_at: DateTime<Utc>) {
+            self.provider.insert(mail(id, location, received_at));
+        }
+
+        async fn pass(&self) -> PassReport {
+            self.pass_with(&StopFlag::new()).await
+        }
+
+        async fn pass_with(&self, stop: &StopFlag) -> PassReport {
+            SyncAccount::new(self.deps.clone())
+                .execute(&self.account, None, stop)
+                .await
+                .unwrap()
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.provider.calls()
+        }
+
+        fn fetches(&self) -> usize {
+            self.calls()
+                .iter()
+                .filter(|c| c.starts_with("fetch"))
+                .count()
+        }
+
+        fn lists(&self, folder: &str) -> Vec<String> {
+            self.calls()
+                .into_iter()
+                .filter(|c| c.starts_with(&format!("list {folder}")))
+                .collect()
+        }
+
+        fn stored(&self) -> Vec<String> {
+            self.mails
+                .rows()
+                .iter()
+                .map(|(_, mail, _)| mail.meta.provider_id.as_str().to_owned())
+                .collect()
+        }
+
+        async fn complete(&self) {
+            self.state
+                .set_days(self.id(), SyncFolder::Inbox, 90)
+                .await
+                .unwrap();
+            self.state
+                .set_days(self.id(), SyncFolder::Junk, 30)
+                .await
+                .unwrap();
+        }
+
+        /// Pauses the gate the way a failed call does.
+        async fn pause_classifier(&self) {
+            let request = ClassifyRequest {
+                mail: MailToClassify {
+                    sender: None,
+                    sender_name: None,
+                    recipients: vec![],
+                    received_at: t0(),
+                    subject: "Invented subject".to_owned(),
+                    has_unsubscribe: false,
+                    body: "Invented body.".to_owned(),
+                },
+                tags: vec![],
+                language: Language::En,
+            };
+            // Nothing scripted: the classifier fails and the gate pauses.
+            let _ = self.deps.classifier.classify(&request).await;
+            assert!(self.deps.classifier.paused_until().is_some());
+        }
+
+        fn reconnect_entries(&self) -> Vec<AuditEntry> {
+            self.accounts
+                .audit()
+                .into_iter()
+                .filter(|e| e.action == AuditAction::Disconnected)
+                .collect()
+        }
+
+        fn accounts_changed(&self) -> usize {
+            self.bus
+                .events()
+                .iter()
+                .filter(|e| matches!(e, Event::AccountsChanged))
+                .count()
+        }
+    }
+
+    // Listing windows and limits.
+
+    #[tokio::test]
+    async fn first_pass_lists_the_whole_window_with_20000() {
+        let f = fixture();
+        f.pass().await;
+        let calls = f.calls();
+        assert!(calls.contains(&format!("list Inbox {} 20000", t0() - days(90))));
+        assert!(calls.contains(&format!("list Junk {} 20000", t0() - days(30))));
+    }
+
+    #[tokio::test]
+    async fn complete_folder_lists_two_days_with_500() {
+        let f = fixture();
+        f.complete().await;
+        f.pass().await;
+        assert_eq!(
+            f.lists("Inbox"),
+            [format!("list Inbox {} 500", t0() - days(2))]
+        );
+        assert_eq!(
+            f.lists("Junk"),
+            [format!("list Junk {} 500", t0() - days(2))]
+        );
+    }
+
+    #[tokio::test]
+    async fn set_days_once_clean() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        let report = f.pass().await;
+        assert_eq!(report.processed, 1);
+        assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 90);
+        assert_eq!(f.state.state(f.id(), SyncFolder::Junk).days, 30);
+    }
+
+    #[tokio::test]
+    async fn set_days_not_after_a_backlog() {
+        let f = fixture_with(SyncPolicy {
+            index_per_cycle: 1,
+            ..crate::testing::sync_policy()
+        });
+        f.add("m1", Location::Inbox, t0() - days(10));
+        f.add("m2", Location::Inbox, t0() - days(11));
+        assert!(f.pass().await.backlog);
+        assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 0);
+        assert_eq!(f.state.state(f.id(), SyncFolder::Junk).days, 30);
+    }
+
+    #[tokio::test]
+    async fn set_days_not_after_a_failed_mail() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        f.provider.fail_on("fetch", failed());
+        let report = f.pass().await;
+        assert_eq!((report.processed, report.failed), (0, 1));
+        assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 0);
+    }
+
+    #[tokio::test]
+    async fn set_days_not_after_a_failed_action() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(1));
+        f.classifier.push(answer("spam", 99));
+        f.provider.fail_on("move_to", failed());
+        let report = f.pass().await;
+        assert_eq!((report.processed, report.failed), (1, 1));
+        assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 0);
+    }
+
+    #[tokio::test]
+    async fn set_days_not_after_a_deferred_mail() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(1));
+        f.classifier.push(classifier_unavailable());
+        let report = f.pass().await;
+        assert_eq!(report.deferred, 1);
+        assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 0);
+        assert!(f.stored().is_empty());
+    }
+
+    #[tokio::test]
+    async fn incomplete_incremental_listing_resets_days() {
+        let f = fixture_with(SyncPolicy {
+            backfill_days: 0,
+            index_per_cycle: 1,
+            ..crate::testing::sync_policy()
+        });
+        f.complete().await;
+        for i in 0..501 {
+            f.add(
+                &format!("m{i}"),
+                Location::Inbox,
+                t0() - TimeDelta::minutes(i + 1),
+            );
+        }
+        f.pass().await;
+        assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 0);
+        assert_eq!(f.state.state(f.id(), SyncFolder::Junk).days, 30);
+        f.pass().await;
+        assert_eq!(
+            f.lists("Inbox").last().unwrap(),
+            &format!("list Inbox {} 20000", t0() - days(90))
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_full_listing_is_accepted() {
+        let f = fixture_with(SyncPolicy {
+            index_days: 1,
+            backfill_days: 0,
+            index_per_cycle: 5000,
+            ..crate::testing::sync_policy()
+        });
+        // One mail over the full limit, all in the window.
+        for i in 0..=20_000 {
+            f.add(
+                &format!("m{i}"),
+                Location::Inbox,
+                t0() - TimeDelta::seconds(i + 1),
+            );
+        }
+        let report = f.pass().await;
+        assert_eq!(report.processed, 5000);
+        assert!(report.backlog);
+        assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 0);
+    }
+
+    // The cap per pass.
+
+    #[tokio::test]
+    async fn cap_takes_the_newest_and_reports_backlog() {
+        let f = fixture_with(SyncPolicy {
+            index_per_cycle: 2,
+            ..crate::testing::sync_policy()
+        });
+        f.add("old", Location::Inbox, t0() - days(12));
+        f.add("new", Location::Inbox, t0() - days(10));
+        f.add("mid", Location::Inbox, t0() - days(11));
+        let report = f.pass().await;
+        assert_eq!(report.processed, 2);
+        assert!(report.backlog);
+        let mut stored = f.stored();
+        stored.sort();
+        assert_eq!(stored, ["mid", "new"]);
+
+        let report = f.pass().await;
+        assert_eq!(report.processed, 1);
+        assert!(!report.backlog);
+        assert!(f.stored().contains(&"old".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn asks_only_inside_the_ask_window_per_folder() {
+        let f = fixture();
+        // The inbox asks over 3 days, the junk over 30.
+        f.add("edge", Location::Inbox, t0() - days(3));
+        f.add(
+            "past",
+            Location::Inbox,
+            t0() - days(3) - TimeDelta::seconds(1),
+        );
+        f.add("junk", Location::Junk, t0() - days(20));
+        f.classifier.push(answer("work", 0));
+        f.classifier.push(answer("work", 0));
+        let report = f.pass().await;
+        assert_eq!(report.processed, 3);
+        assert_eq!(f.classifier.requests().len(), 2);
+        let outcome = |id: &str| {
+            f.mails
+                .rows()
+                .into_iter()
+                .find(|(_, m, _)| m.meta.provider_id.as_str() == id)
+                .unwrap()
+                .1
+                .ai_outcome
+        };
+        assert_eq!(outcome("edge"), AiOutcome::Classified);
+        assert_eq!(outcome("past"), AiOutcome::NotAsked);
+        assert_eq!(outcome("junk"), AiOutcome::Classified);
+    }
+
+    // The classifier's pause.
+
+    #[tokio::test]
+    async fn paused_classifier_fetches_nothing_and_defers() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(1));
+        f.add("m2", Location::Inbox, t0() - days(40));
+        f.pause_classifier().await;
+        let report = f.pass().await;
+        assert_eq!(f.fetches(), 0);
+        assert_eq!(report.deferred, 2);
+        assert!(!report.backlog);
+        assert_eq!(
+            f.state.state(f.id(), SyncFolder::Inbox).retry_from,
+            Some(t0() - days(90))
+        );
+        assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 0);
+        assert_eq!(f.state.state(f.id(), SyncFolder::Junk).retry_from, None);
+    }
+
+    #[tokio::test]
+    async fn deferred_folder_reports_no_backlog() {
+        let f = fixture_with(SyncPolicy {
+            index_per_cycle: 1,
+            ..crate::testing::sync_policy()
+        });
+        f.add("m1", Location::Inbox, t0() - days(1));
+        f.add("m2", Location::Inbox, t0() - days(2));
+        f.pause_classifier().await;
+        let report = f.pass().await;
+        assert_eq!(report.deferred, 1);
+        assert!(!report.backlog);
+    }
+
+    #[tokio::test]
+    async fn deferred_mail_is_listed_again_after_the_two_day_window() {
+        let f = fixture();
+        f.complete().await;
+        let received = t0() - TimeDelta::hours(1);
+        f.add("m1", Location::Inbox, received);
+        f.pause_classifier().await;
+        assert_eq!(f.pass().await.deferred, 1);
+        assert_eq!(
+            f.state.state(f.id(), SyncFolder::Inbox).retry_from,
+            Some(t0() - days(2))
+        );
+
+        // Five days on the pause is over and the mail is out of the
+        // incremental window.
+        f.clock.advance(days(5));
+        assert!(f.deps.classifier.paused_until().is_none());
+        let report = f.pass().await;
+        let listed = f.lists("Inbox").last().unwrap().clone();
+        assert_eq!(listed, format!("list Inbox {} 500", t0() - days(2)));
+        assert!(t0() - days(2) <= received);
+        assert_eq!(report.processed, 1);
+        assert_eq!(f.stored(), ["m1"]);
+    }
+
+    #[tokio::test]
+    async fn retry_from_cleared_after_a_clean_pass() {
+        let f = fixture();
+        f.complete().await;
+        let from = t0() - days(6);
+        f.state
+            .set_retry_from(f.id(), SyncFolder::Inbox, Some(from))
+            .await
+            .unwrap();
+        f.pass().await;
+        assert_eq!(f.lists("Inbox"), [format!("list Inbox {from} 500")]);
+        assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).retry_from, None);
+    }
+
+    #[tokio::test]
+    async fn retry_from_kept_while_a_backlog_remains() {
+        let f = fixture_with(SyncPolicy {
+            index_per_cycle: 1,
+            ..crate::testing::sync_policy()
+        });
+        f.complete().await;
+        let from = t0() - days(6);
+        f.state
+            .set_retry_from(f.id(), SyncFolder::Inbox, Some(from))
+            .await
+            .unwrap();
+        f.add("m1", Location::Inbox, t0() - days(4));
+        f.add("m2", Location::Inbox, t0() - days(5));
+        assert!(f.pass().await.backlog);
+        assert_eq!(
+            f.state.state(f.id(), SyncFolder::Inbox).retry_from,
+            Some(from)
+        );
+        f.pass().await;
+        assert_eq!(f.stored().len(), 2);
+        assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).retry_from, None);
+    }
+
+    // Opening the account.
+
+    #[tokio::test]
+    async fn no_credentials_skips_without_open() {
+        let f = fixture();
+        f.accounts
+            .mark_for_reconnect(
+                f.id(),
+                "token_expired",
+                AuditEntry::new(
+                    t0(),
+                    &Actor::system(SystemTask::Sync),
+                    Resource::Account,
+                    AuditAction::Disconnected,
+                ),
+            )
+            .await
+            .unwrap();
+        let report = f.pass().await;
+        assert_eq!(report, PassReport::default());
+        assert!(f.connector.opened().is_empty());
+        assert_eq!(f.accounts.record_sync_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn unconfigured_provider_skips_without_open() {
+        let mut f = fixture();
+        f.deps.mail = MailConnectors::default();
+        assert_eq!(f.pass().await, PassReport::default());
+        assert!(f.connector.opened().is_empty());
+        assert_eq!(f.accounts.record_sync_calls(), 0);
+    }
+
+    async fn assert_marked(f: &Fixture, code: &str) {
+        let entries = f.reconnect_entries();
+        assert_eq!(entries.len(), 1);
+        let account = f.accounts.get(f.id()).await.unwrap().unwrap();
+        assert_eq!(account.status, AccountStatus::NeedsReconnect);
+        assert_eq!(account.last_error.as_deref(), Some(code));
+        assert_eq!(f.accounts.record_sync_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn undecryptable_marks_for_reconnect() {
+        let f = fixture();
+        f.accounts.set_undecryptable(f.id());
+        f.pass().await;
+        assert!(f.connector.opened().is_empty());
+        assert_marked(&f, "secret_undecryptable").await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_at_open() {
+        let f = fixture();
+        f.connector.fail_next(reconnect());
+        f.pass().await;
+        assert!(f.calls().is_empty());
+        assert_marked(&f, "token_expired").await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_at_list() {
+        let f = fixture();
+        f.provider.fail_on("list Inbox", reconnect());
+        f.pass().await;
+        assert!(f.lists("Junk").is_empty());
+        assert_marked(&f, "token_expired").await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_at_fetch() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        f.provider.fail_on("fetch", reconnect());
+        f.pass().await;
+        assert!(f.lists("Junk").is_empty());
+        assert_marked(&f, "token_expired").await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_in_apply_error() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(1));
+        f.classifier.push(answer("spam", 99));
+        f.provider.fail_on("move_to", reconnect());
+        f.pass().await;
+        assert_eq!(f.stored(), ["m1"]);
+        assert!(f.lists("Junk").is_empty());
+        assert_marked(&f, "token_expired").await;
+    }
+
+    // What ends a pass.
+
+    #[tokio::test]
+    async fn account_gone_ends_the_pass_without_record_sync() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        f.add("m2", Location::Inbox, t0() - days(11));
+        f.mails.gone(f.id());
+        f.pass().await;
+        assert_eq!(f.fetches(), 1);
+        assert!(f.lists("Junk").is_empty());
+        assert_eq!(f.accounts.record_sync_calls(), 0);
+        assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 0);
+    }
+
+    #[tokio::test]
+    async fn account_gone_wins_over_unavailable_in_flight() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        f.add("m2", Location::Inbox, t0() - days(11));
+        f.mails.gone(f.id());
+        // Both mails are in flight when the first ends the pass.
+        f.hooked.slow.store(true, Ordering::SeqCst);
+        f.provider.fail_on("fetch m1", unavailable(None));
+        f.pass().await;
+        assert_eq!(f.fetches(), 2);
+        assert_eq!(f.accounts.record_sync_calls(), 0);
+    }
+
+    #[test]
+    fn end_with_keeps_the_strongest_end() {
+        let mut pass = Pass::default();
+        pass.end_with(End::Unavailable);
+        pass.end_with(End::Reconnect("token_expired".to_owned()));
+        assert!(matches!(pass.end, Some(End::Reconnect(_))));
+        pass.end_with(End::Gone);
+        pass.end_with(End::Unavailable);
+        pass.end_with(End::Reconnect("token_expired".to_owned()));
+        assert!(matches!(pass.end, Some(End::Gone)));
+    }
+
+    #[tokio::test]
+    async fn not_found_at_fetch_is_ignored() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        f.provider.fail_on("fetch", MailProviderError::NotFound);
+        let report = f.pass().await;
+        assert_eq!(report, PassReport::default());
+        assert_eq!(f.accounts.synced(f.id()), (Some(t0()), None));
+        assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 90);
+    }
+
+    #[tokio::test]
+    async fn unavailable_ends_the_pass_and_stores_retry_at() {
+        let f = fixture();
+        let retry_at = t0() + TimeDelta::hours(1);
+        f.provider
+            .fail_on("list Inbox", unavailable(Some(retry_at)));
+        f.pass().await;
+        assert!(f.lists("Junk").is_empty());
+        assert_eq!(
+            f.deps.sync.retry_at.lock().unwrap().get(&f.id()),
+            Some(&retry_at)
+        );
+        assert_eq!(
+            f.accounts.synced(f.id()),
+            (None, Some("provider_unavailable".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_without_a_time_clears_the_stored_one() {
+        let f = fixture();
+        f.deps
+            .sync
+            .retry_at
+            .lock()
+            .unwrap()
+            .insert(f.id(), t0() - TimeDelta::hours(1));
+        f.add("m1", Location::Inbox, t0() - days(10));
+        f.provider.fail_on("fetch", unavailable(None));
+        let report = f.pass().await;
+        assert_eq!(report.failed, 0);
+        assert!(f.deps.sync.retry_at.lock().unwrap().is_empty());
+        assert!(f.lists("Junk").is_empty());
+        assert_eq!(
+            f.accounts.synced(f.id()),
+            (Some(t0()), Some("provider_unavailable".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn other_provider_error_at_fetch_counts_failed_and_goes_on() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        f.add("m2", Location::Inbox, t0() - days(11));
+        f.provider.fail_on("fetch", failed());
+        let report = f.pass().await;
+        assert_eq!((report.processed, report.failed), (1, 1));
+        assert_eq!(f.lists("Junk").len(), 1);
+    }
+
+    // Recording the pass.
+
+    #[tokio::test]
+    async fn record_sync_code_priority() {
+        // Unavailable over failed.
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        f.provider.fail_on("fetch", failed());
+        f.provider.fail_on("list Junk", unavailable(None));
+        f.pass().await;
+        assert_eq!(
+            f.accounts.synced(f.id()).1.as_deref(),
+            Some("provider_unavailable")
+        );
+
+        // Failed over paused.
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        f.add("m2", Location::Inbox, t0() - days(1));
+        f.provider.fail_on("fetch m1", failed());
+        f.classifier.push(classifier_unavailable());
+        let report = f.pass().await;
+        assert_eq!((report.failed, report.deferred), (1, 1));
+        assert_eq!(f.accounts.synced(f.id()).1.as_deref(), Some("mails_failed"));
+
+        // Paused alone.
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(1));
+        f.pause_classifier().await;
+        f.pass().await;
+        assert_eq!(
+            f.accounts.synced(f.id()).1.as_deref(),
+            Some("classifier_paused")
+        );
+
+        // None.
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        f.pass().await;
+        assert_eq!(f.accounts.synced(f.id()), (Some(t0()), None));
+    }
+
+    #[tokio::test]
+    async fn accounts_changed_only_when_last_error_changes() {
+        let f = fixture();
+        f.pass().await;
+        assert_eq!(f.accounts_changed(), 0);
+        f.provider.fail_on("list Inbox", unavailable(None));
+        f.pass().await;
+        assert_eq!(f.accounts_changed(), 1);
+        f.provider.fail_on("list Inbox", unavailable(None));
+        f.pass().await;
+        assert_eq!(f.accounts_changed(), 1);
+        f.pass().await;
+        assert_eq!(f.accounts_changed(), 2);
+        assert_eq!(f.accounts.synced(f.id()), (Some(t0()), None));
+    }
+
+    // Stop, pending rows, concurrency, progress.
+
+    #[tokio::test]
+    async fn stop_takes_no_new_mail() {
+        let f = fixture();
+        for i in 0..6 {
+            f.add(&format!("m{i}"), Location::Inbox, t0() - days(10 + i));
+        }
+        let stop = Arc::new(StopFlag::new());
+        let raised = stop.clone();
+        *f.hooked.on_fetch.lock().unwrap() = Some(Box::new(move || raised.stop()));
+        let report = f.pass_with(&stop).await;
+        // The first mail raised the stop; the others in flight had not
+        // started, and no further mail was taken.
+        assert_eq!(f.fetches(), 1);
+        assert_eq!(report.processed, 1);
+        assert!(f.lists("Junk").is_empty());
+        assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 0);
+    }
+
+    #[tokio::test]
+    async fn pending_rows_resumed_before_new_mails() {
+        let f = fixture();
+        f.add("p1", Location::Inbox, t0() - days(10));
+        f.add("n1", Location::Inbox, t0() - days(9));
+        f.mails.set_pending(PendingMail {
+            id: MailId::new(99),
+            provider_id: pid("p1"),
+            location: Location::Inbox,
+            category: TagKey::from_stored("work").unwrap(),
+            action: PlannedAction::Archive,
+            subject: "Invented subject".to_owned(),
+            model: None,
+        });
+        f.pass().await;
+        let calls = f.calls();
+        let resumed = calls.iter().position(|c| c == "fetch p1").unwrap();
+        let listed = calls
+            .iter()
+            .position(|c| c.starts_with("list Inbox"))
+            .unwrap();
+        assert!(resumed < listed);
+        assert_eq!(f.mails.recorded()[0].0, MailId::new(99));
+        assert_eq!(
+            f.provider.mail("p1").unwrap().meta.location,
+            Location::Archive
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnect_while_resuming_ends_the_pass() {
+        let f = fixture();
+        f.add("p1", Location::Inbox, t0() - days(10));
+        f.mails.set_pending(PendingMail {
+            id: MailId::new(99),
+            provider_id: pid("p1"),
+            location: Location::Inbox,
+            category: TagKey::from_stored("work").unwrap(),
+            action: PlannedAction::Archive,
+            subject: "Invented subject".to_owned(),
+            model: None,
+        });
+        f.provider.fail_on("fetch p1", reconnect());
+        f.pass().await;
+        assert!(f.lists("Inbox").is_empty());
+        assert_marked(&f, "token_expired").await;
+    }
+
+    #[tokio::test]
+    async fn at_most_four_in_flight_per_account() {
+        let f = fixture();
+        for i in 0..10 {
+            f.add(&format!("m{i}"), Location::Inbox, t0() - days(10 + i));
+        }
+        f.hooked.slow.store(true, Ordering::SeqCst);
+        let report = f.pass().await;
+        assert_eq!(report.processed, 10);
+        assert_eq!(f.hooked.max(), 4);
+    }
+
+    #[tokio::test]
+    async fn at_most_eight_in_flight_across_accounts() {
+        let f = fixture();
+        for i in 0..6 {
+            f.add(&format!("m{i}"), Location::Inbox, t0() - days(10 + i));
+        }
+        let second = connect(&f.accounts, "second@example.test").await;
+        let third = connect(&f.accounts, "third@example.test").await;
+        f.hooked.slow.store(true, Ordering::SeqCst);
+        let sync = SyncAccount::new(f.deps.clone());
+        let stop = StopFlag::new();
+        let (a, b, c) = futures_util::join!(
+            sync.execute(&f.account, None, &stop),
+            sync.execute(&second, None, &stop),
+            sync.execute(&third, None, &stop),
+        );
+        a.unwrap();
+        b.unwrap();
+        c.unwrap();
+        assert_eq!(f.hooked.max(), 8);
+    }
+
+    #[tokio::test]
+    async fn steps_the_job_once_per_mail() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        f.add("m2", Location::Inbox, t0() - days(11));
+        f.provider.fail_on("fetch m2", failed());
+        let handle = StartJob::new(f.deps.clone())
+            .execute(JobKind::new("sync").unwrap(), None)
+            .await
+            .unwrap();
+        let job = handle.id();
+        let deps = f.deps.clone();
+        let account = f.account.clone();
+        handle
+            .run(|progress| async move {
+                SyncAccount::new(deps)
+                    .execute(&account, Some(&progress), &StopFlag::new())
+                    .await
+                    .unwrap();
+                Ok(())
+            })
+            .await;
+        let progress = f.jobs.get(job).await.unwrap().unwrap().progress;
+        assert_eq!((progress.done, progress.failed), (2, 1));
+    }
+}

@@ -1362,21 +1362,22 @@ struct MailState {
     mails: Vec<ports::FetchedMail>,
     calls: Vec<String>,
     fail_next: Option<ports::MailProviderError>,
-    /// Fails the next call whose line starts with the prefix.
-    fail_on: Option<(String, ports::MailProviderError)>,
+    /// Fails the next call whose line starts with the prefix, each entry
+    /// once, in order.
+    fail_on: Vec<(String, ports::MailProviderError)>,
 }
 
 impl MailState {
     /// Records the call, then fails it when `fail_next` is armed, or when
     /// `fail_on` names it.
     fn enter(&mut self, call: String) -> Result<(), ports::MailProviderError> {
-        if self
+        if let Some(at) = self
             .fail_on
-            .as_ref()
-            .is_some_and(|(prefix, _)| call.starts_with(prefix.as_str()))
+            .iter()
+            .position(|(prefix, _)| call.starts_with(prefix.as_str()))
         {
             self.calls.push(call);
-            return Err(self.fail_on.take().map(|(_, error)| error).unwrap());
+            return Err(self.fail_on.remove(at).1);
         }
         self.calls.push(call);
         match self.fail_next.take() {
@@ -1446,9 +1447,14 @@ impl FakeMailProvider {
 
     /// Fails the next call whose [`calls`](Self::calls) line starts with
     /// `prefix` (`"move_to"`), once, and lets the others through: to fail a
-    /// write that follows a fetch inside one use case.
+    /// write that follows a fetch inside one use case. Each call arms one
+    /// more failure; the first armed prefix that matches is used.
     pub fn fail_on(&self, prefix: &str, error: ports::MailProviderError) {
-        self.0.lock().unwrap().fail_on = Some((prefix.to_owned(), error));
+        self.0
+            .lock()
+            .unwrap()
+            .fail_on
+            .push((prefix.to_owned(), error));
     }
 }
 
@@ -1587,22 +1593,42 @@ impl ports::MailProvider for FakeMailProvider {
 
 /// A connector whose `open` returns one given [`FakeMailProvider`] and
 /// records the account ids it was asked for.
-#[derive(Debug)]
 pub struct FakeMailConnector {
-    provider: std::sync::Arc<FakeMailProvider>,
+    provider: std::sync::Arc<dyn ports::MailProvider>,
     opened: Mutex<Vec<AccountId>>,
+    fail_next: Mutex<Option<ports::MailProviderError>>,
 }
 
 impl FakeMailConnector {
     pub fn new(provider: std::sync::Arc<FakeMailProvider>) -> FakeMailConnector {
+        FakeMailConnector::over(provider)
+    }
+
+    /// A connector that opens any provider, such as a wrapper around a
+    /// [`FakeMailProvider`].
+    pub fn over(provider: std::sync::Arc<dyn ports::MailProvider>) -> FakeMailConnector {
         FakeMailConnector {
             provider,
             opened: Mutex::new(Vec::new()),
+            fail_next: Mutex::new(None),
         }
     }
 
     pub fn opened(&self) -> Vec<AccountId> {
         self.opened.lock().unwrap().clone()
+    }
+
+    /// Makes the next `open` fail with `error`, once.
+    pub fn fail_next(&self, error: ports::MailProviderError) {
+        *self.fail_next.lock().unwrap() = Some(error);
+    }
+}
+
+impl std::fmt::Debug for FakeMailConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeMailConnector")
+            .field("opened", &self.opened)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1614,6 +1640,9 @@ impl ports::MailConnector for FakeMailConnector {
         _credentials: ports::ProviderCredentials,
     ) -> Result<std::sync::Arc<dyn ports::MailProvider>, ports::MailProviderError> {
         self.opened.lock().unwrap().push(account);
+        if let Some(error) = self.fail_next.lock().unwrap().take() {
+            return Err(error);
+        }
         Ok(self.provider.clone())
     }
 }
@@ -1890,6 +1919,8 @@ struct AccountsState {
     fail_next: Option<RepositoryError>,
     /// `(limit, deleted)` of each `delete_mails`, in order.
     deletions: Vec<(u32, u64)>,
+    /// How many times `record_sync` was called.
+    record_syncs: usize,
 }
 
 impl AccountsState {
@@ -1948,6 +1979,11 @@ impl InMemoryAccounts {
     /// The `(limit, deleted)` of each `delete_mails` call, in order.
     pub fn deletions(&self) -> Vec<(u32, u64)> {
         self.0.lock().unwrap().deletions.clone()
+    }
+
+    /// How many times `record_sync` was called, whatever it changed.
+    pub fn record_sync_calls(&self) -> usize {
+        self.0.lock().unwrap().record_syncs
     }
 }
 
@@ -2102,6 +2138,7 @@ impl ports::AccountRepository for InMemoryAccounts {
     ) -> Result<bool, RepositoryError> {
         let mut s = self.0.lock().unwrap();
         s.take_failure()?;
+        s.record_syncs += 1;
         let Some(row) = s.row(id) else {
             return Ok(false);
         };
@@ -2457,5 +2494,37 @@ impl ports::SyncStateRepository for InMemorySyncState {
             .or_default()
             .retry_from = retry_from;
         Ok(())
+    }
+}
+
+/// The sync settings of the tests: the defaults of the configuration
+/// (poll 60 s, backfill 3 days, junk 30, index 90, 200 mails per cycle).
+pub fn sync_policy() -> domain::SyncPolicy {
+    domain::SyncPolicy {
+        poll_interval: std::time::Duration::from_secs(60),
+        backfill_days: 3,
+        junk_days: 30,
+        index_days: 90,
+        index_per_cycle: 200,
+    }
+}
+
+/// A [`ports::StopSignal`] the test raises with [`stop`](Self::stop).
+#[derive(Debug, Default)]
+pub struct StopFlag(std::sync::atomic::AtomicBool);
+
+impl StopFlag {
+    pub fn new() -> StopFlag {
+        StopFlag::default()
+    }
+
+    pub fn stop(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl ports::StopSignal for StopFlag {
+    fn stopped(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
     }
 }

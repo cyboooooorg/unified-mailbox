@@ -21,7 +21,8 @@
 //!   trusted patterns and the senders the mailbox vouches for.
 //! - [`settings`]: [`SettingsRepository`], the user's settings.
 //! - [`sleeper`]: [`Sleeper`], a timer to race a call against.
-//! - [`sync`]: [`SyncStateRepository`], how far each folder is indexed.
+//! - [`sync`]: [`SyncStateRepository`], how far each folder is indexed, and
+//!   [`StopSignal`], the shutdown a sync pass watches.
 //! - [`tags`]: [`TagRepository`], the tags mail is sorted into.
 
 pub mod accounts;

@@ -142,6 +142,8 @@ mod tests {
             classifier_identity: crate::testing::classifier_identity(),
             mail_failures: Default::default(),
             sync_state: crate::testing::InMemorySyncState::new(),
+            sync_policy: crate::testing::sync_policy(),
+            sync: Default::default(),
         };
         Fixture {
             deps,

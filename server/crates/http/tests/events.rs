@@ -244,6 +244,8 @@ fn deps_over(h: &Harness, devices: Arc<InMemoryDevices>) -> Deps {
         classifier_identity: application::testing::classifier_identity(),
         mail_failures: Default::default(),
         sync_state: application::testing::InMemorySyncState::new(),
+        sync_policy: application::testing::sync_policy(),
+        sync: Default::default(),
     }
 }
 

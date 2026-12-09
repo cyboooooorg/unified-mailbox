@@ -43,3 +43,10 @@ pub trait SyncStateRepository: Send + Sync {
         retry_from: Option<DateTime<Utc>>,
     ) -> Result<(), RepositoryError>;
 }
+
+/// Tells a long run that the server is stopping: it takes no new work
+/// once [`stopped`](Self::stopped) is true, and finishes what is in
+/// flight.
+pub trait StopSignal: Send + Sync {
+    fn stopped(&self) -> bool;
+}
