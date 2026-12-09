@@ -766,7 +766,9 @@ mod tests {
             .unwrap();
         }
         tx.commit().await.unwrap();
-        let ids: Vec<_> = (0..502).map(|n| pid(&format!("m{n}"))).collect();
+        // More ids than SQLite binds in one statement (32,766 by default):
+        // only chunked queries answer.
+        let ids: Vec<_> = (0..33_000).map(|n| pid(&format!("m{n}"))).collect();
         let known = store.known(a, &ids).await.unwrap();
         assert_eq!(known.len(), 501);
         assert!(known.contains(&pid("m500")));
