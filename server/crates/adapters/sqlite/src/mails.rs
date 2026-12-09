@@ -843,6 +843,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lock_states_returns_a_row_the_box_no_longer_lists() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        set_lock(&store, id, false, true).await;
+        let states = store.lock_states(a, &[]).await.unwrap();
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].id, id);
+        assert!(!states[0].locked && states[0].locked_remote);
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn lock_states_other_account_ignored() {
         let (store, _dir, a) = store_with_account().await;
         let other = AccountId::new(
@@ -868,6 +880,11 @@ mod tests {
             AuditAction::Locked,
         )
         .resource_id("1")
+        .changes(Changes::diff([(
+            "locked",
+            AuditValue::Bool(false),
+            AuditValue::Bool(true),
+        )]))
     }
 
     #[tokio::test]
@@ -880,8 +897,8 @@ mod tests {
             .unwrap();
         assert!(done);
         assert_eq!(lock_columns(&store, id).await, (true, true));
-        let row: (String, String, String, Option<String>) =
-            sqlx::query_as("SELECT action, actor, resource, resource_id FROM audit")
+        let row: (String, String, String, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT action, actor, resource, resource_id, changes FROM audit")
                 .fetch_one(store.read())
                 .await
                 .unwrap();
@@ -891,9 +908,30 @@ mod tests {
                 "locked".into(),
                 "mailbox".into(),
                 "mail".into(),
-                Some("1".into())
+                Some("1".into()),
+                Some(r#"{"locked":[false,true]}"#.into())
             )
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn mirror_lock_rolls_back_when_the_audit_fails() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        sqlx::query(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit \
+             BEGIN SELECT RAISE(ABORT, 'x'); END",
+        )
+        .execute(store.write())
+        .await
+        .unwrap();
+        let done = store
+            .mirror_lock(id, (false, false), true, true, Some(lock_entry()))
+            .await;
+        assert!(done.is_err());
+        assert_eq!(lock_columns(&store, id).await, (false, false));
+        assert_eq!(audit_count(&store).await, 0);
         store.close().await;
     }
 

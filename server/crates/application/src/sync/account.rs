@@ -1913,6 +1913,18 @@ pub(crate) mod tests {
             Some("Invented subject")
         );
         assert_eq!(entries[0].account_id, Some(f.id()));
+        assert_eq!(
+            entries[0].resource_id.as_deref(),
+            Some(id.to_string().as_str())
+        );
+        assert_eq!(
+            entries[0].changes,
+            Some(domain::Changes::diff([(
+                "locked",
+                domain::AuditValue::Bool(false),
+                domain::AuditValue::Bool(true)
+            )]))
+        );
         assert!(pushes(&f).is_empty());
     }
 
@@ -1927,6 +1939,14 @@ pub(crate) mod tests {
         let entries = lock_entries(&f);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].action, AuditAction::Unlocked);
+        assert_eq!(
+            entries[0].changes,
+            Some(domain::Changes::diff([(
+                "locked",
+                domain::AuditValue::Bool(true),
+                domain::AuditValue::Bool(false)
+            )]))
+        );
         assert!(pushes(&f).is_empty());
     }
 
@@ -2007,6 +2027,66 @@ pub(crate) mod tests {
         assert!(pushes(&f).is_empty());
     }
 
+    thread_local! {
+        static LOGS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Writes the log lines of the current thread into `LOGS`, so that a
+    /// test reads only its own, whatever runs in parallel.
+    #[derive(Clone, Copy)]
+    struct ThreadLogs;
+
+    impl std::io::Write for ThreadLogs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            LOGS.with(|logs| logs.borrow_mut().extend_from_slice(bytes));
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ThreadLogs {
+        type Writer = ThreadLogs;
+
+        fn make_writer(&'a self) -> ThreadLogs {
+            *self
+        }
+    }
+
+    /// Installs, once, a global subscriber that keeps warnings per thread:
+    /// a scoped one would lose the callsites other tests cached while no
+    /// subscriber was set.
+    fn capture_warnings() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(ThreadLogs)
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber).unwrap();
+        });
+        LOGS.with(|logs| logs.borrow_mut().clear());
+    }
+
+    #[tokio::test]
+    async fn cut_listing_is_logged_by_code_only() {
+        capture_warnings();
+        let f = with_stored(&["lockmail7"]).await;
+        f.provider.set_box_lock("lockmail7", true);
+        f.provider.cut_locked_ids();
+        f.pass().await;
+        let logs = LOGS.with(|logs| String::from_utf8(logs.borrow().clone()).unwrap());
+        assert!(logs.contains("lock_listing_cut"), "{logs}");
+        assert!(!logs.contains("lockmail7"), "no mail id in the log: {logs}");
+        assert!(
+            !logs.contains("example.test"),
+            "no address in the log: {logs}"
+        );
+    }
+
     #[tokio::test]
     async fn locked_ids_failure_records_locks_failed() {
         let f = with_stored(&["m1"]).await;
@@ -2034,6 +2114,17 @@ pub(crate) mod tests {
     async fn locked_ids_reconnect_marks_the_account() {
         let f = with_stored(&["m1"]).await;
         f.provider.fail_on("locked_ids", reconnect());
+        f.pass().await;
+        let account = f.accounts.get(f.id()).await.unwrap().unwrap();
+        assert_eq!(account.status, AccountStatus::NeedsReconnect);
+        assert_eq!(f.reconnect_entries().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn push_reconnect_marks_the_account() {
+        let f = with_stored(&["m1"]).await;
+        f.mails.set_lock(mail_id(&f, "m1"), true, false);
+        f.provider.fail_on("set_locked", reconnect());
         f.pass().await;
         let account = f.accounts.get(f.id()).await.unwrap().unwrap();
         assert_eq!(account.status, AccountStatus::NeedsReconnect);
@@ -2122,6 +2213,19 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn lost_compare_and_set_on_push_keeps_the_row() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.mails.set_lock(id, true, false);
+        // The user unlocks the mail after the mirror read the row.
+        f.mails.change_lock_after_read(id, false, false);
+        f.pass().await;
+        assert_eq!(pushes(&f), ["set_locked m1 true"]);
+        assert_eq!(f.mails.lock(id), (false, false));
+        assert!(lock_entries(&f).is_empty());
+    }
+
+    #[tokio::test]
     async fn trash_row_is_ignored() {
         let f = with_stored(&["m1"]).await;
         let id = mail_id(&f, "m1");
@@ -2148,6 +2252,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn unknown_box_id_is_ignored() {
         let f = with_stored(&["m1"]).await;
+        // In the box's lock listing but not stored (not indexed yet).
         f.add("zz", Location::Archive, t0() - days(10));
         f.provider.set_box_lock("zz", true);
         let report = f.pass().await;
@@ -2216,6 +2321,7 @@ pub(crate) mod tests {
         f.provider.fail_on("fetch", failed());
         f.provider.fail_on("locked_ids", failed());
         f.pass().await;
+        assert!(f.calls().iter().any(|c| c == "locked_ids"));
         assert_eq!(last_error(&f).as_deref(), Some("mails_failed"));
     }
 
