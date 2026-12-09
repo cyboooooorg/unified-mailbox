@@ -17,6 +17,7 @@ mod oauth;
 mod senders;
 mod settings;
 mod state;
+mod sync;
 mod tags;
 
 use axum::Router;
@@ -80,7 +81,9 @@ pub use state::AppState;
         accounts::ConnectRequest,
         accounts::AuthorizeDto,
         accounts::HistoryRequest,
-        accounts::JobStartedDto
+        accounts::JobStartedDto,
+        sync::SyncStatusDto,
+        sync::SyncPausedDto
     ))
 )]
 struct ApiDoc;
@@ -120,6 +123,7 @@ fn api() -> OpenApiRouter<AppState> {
             .merge(senders::routes())
             .merge(audit::routes())
             .merge(accounts::routes())
+            .merge(sync::routes())
             .merge(events::routes()),
     )
 }
