@@ -13,6 +13,7 @@ use ports::{
 use tracing::{info, warn};
 
 use super::locks::{LockOutcome, MirrorLocks};
+use super::reconcile::{Reconcile, ReconcileCounts, ReconcileOutcome};
 use super::resume::{ResumeError, ResumePendingAction};
 use crate::Deps;
 use crate::accounts::MarkForReconnect;
@@ -43,6 +44,8 @@ pub struct PassReport {
     pub backlog: bool,
     /// The lock mirror could not list the mailbox's locks or push one.
     pub locks_failed: bool,
+    /// What the reconciliation took from the mailbox.
+    pub reconciled: ReconcileCounts,
 }
 
 /// Why a pass stopped before its end.
@@ -164,7 +167,7 @@ impl Outcome {
 }
 
 /// One folder's listing and what indexing needs from it.
-pub(super) struct FolderListing {
+pub(crate) struct FolderListing {
     pub folder: SyncFolder,
     pub state: SyncState,
     /// When the listing was asked for.
@@ -186,9 +189,10 @@ struct Tally {
 }
 
 /// One sync pass on one account: finishes the actions a crash left
-/// pending, then lists the inbox and the junk folder, stores the mails
-/// it does not know yet through [`ProcessMail`] once both are listed (a
-/// listing error ends the pass before any indexing), mirrors the locks
+/// pending, then lists the inbox and the junk folder, reconciles the
+/// stored mails with both listings ([`Reconcile`]), stores the mails it
+/// does not know yet through [`ProcessMail`] (a listing error ends the
+/// pass before any reconciliation or indexing), mirrors the locks
 /// ([`MirrorLocks`]), and records the pass on the account.
 ///
 /// A folder not fully indexed yet is listed over its whole window
@@ -254,9 +258,9 @@ impl SyncAccount {
 
         self.resume_pending(id, provider.as_ref(), stop, &mut pass)
             .await?;
-        // Used by the reconciliation step, which runs between the
-        // listings and the indexing.
-        let _reconcile_from = deps.clock.now();
+        // The stale-listing guard: a row the server touches from now on
+        // keeps the server's state.
+        let reconcile_from = deps.clock.now();
         let mut listed = Vec::new();
         for folder in SyncFolder::all() {
             if pass.end.is_some() {
@@ -269,6 +273,22 @@ impl SyncAccount {
             if let Some(folder_listing) = self.list_folder(id, &provider, folder, &mut pass).await?
             {
                 listed.push(folder_listing);
+            }
+        }
+        if pass.end.is_none() && !pass.cut {
+            let outcome = Reconcile::new(deps.clone())
+                .execute(account, provider.as_ref(), &listed, reconcile_from, stop)
+                .await?;
+            match outcome {
+                ReconcileOutcome::Done(counts) => pass.report.reconciled = counts,
+                ReconcileOutcome::Ended(error, counts) => {
+                    pass.report.reconciled = counts;
+                    pass.end_with(self.ended_by(id, error));
+                }
+                ReconcileOutcome::Cut(counts) => {
+                    pass.report.reconciled = counts;
+                    pass.cut = true;
+                }
             }
         }
         for folder_listing in listed {
@@ -2420,5 +2440,568 @@ pub(crate) mod tests {
         let report = f.pass().await;
         assert_eq!(report.deferred, 1);
         assert_eq!(last_error(&f).as_deref(), Some("locks_failed"));
+    }
+
+    // Reconciliation.
+
+    use crate::testing::MailNow;
+
+    fn hours(n: i64) -> TimeDelta {
+        TimeDelta::hours(n)
+    }
+
+    /// Both folders fully indexed: incremental listings over the last 2
+    /// days, absence concluded from `t0 - 2 days + 1 h`.
+    async fn reconciling() -> Fixture {
+        let f = fixture();
+        f.complete().await;
+        f
+    }
+
+    /// Stores `id` as already indexed and unread, and puts it unread in
+    /// the box at the same place.
+    async fn seed(f: &Fixture, id: &str, location: Location, received_at: DateTime<Utc>) -> MailId {
+        seed_with(f, id, location, received_at, Some(false), None).await
+    }
+
+    async fn seed_with(
+        f: &Fixture,
+        id: &str,
+        location: Location,
+        received_at: DateTime<Utc>,
+        is_read: Option<bool>,
+        status: Option<ActionStatus>,
+    ) -> MailId {
+        let mut fetched = mail(id, location.clone(), received_at);
+        fetched.meta.is_read = Some(false);
+        fetched.meta.account = f.id();
+        f.provider.insert(fetched.clone());
+        fetched.meta.is_read = is_read;
+        let new = ports::NewMail {
+            meta: fetched.meta,
+            message_key: None,
+            body: fetched.body,
+            source: location.clone(),
+            category: None,
+            classification: None,
+            classified_at: None,
+            usage: None,
+            ai_outcome: AiOutcome::NotAsked,
+            action: status.map(|_| PlannedAction::Archive),
+            action_status: status,
+        };
+        let ports::Inserted::Stored(id) = f.mails.insert(new, None).await.unwrap() else {
+            panic!("not stored");
+        };
+        id
+    }
+
+    fn row(f: &Fixture, id: MailId) -> MailNow {
+        f.mails.now(id).expect("stored")
+    }
+
+    /// The `moved` and `rescued` entries.
+    fn moves(f: &Fixture) -> Vec<AuditEntry> {
+        f.mails
+            .audit()
+            .into_iter()
+            .filter(|e| matches!(e.action, AuditAction::Moved | AuditAction::Rescued))
+            .collect()
+    }
+
+    fn locates(f: &Fixture) -> Vec<String> {
+        f.calls()
+            .into_iter()
+            .filter(|c| c.starts_with("locate"))
+            .collect()
+    }
+
+    fn location_change(from: &str, to: &str) -> Option<domain::Changes> {
+        Some(domain::Changes::diff([(
+            "location",
+            domain::AuditValue::from(from),
+            domain::AuditValue::from(to),
+        )]))
+    }
+
+    #[tokio::test]
+    async fn box_move_to_junk_is_audited_as_mailbox() {
+        let f = reconciling().await;
+        let id = seed(&f, "m1", Location::Inbox, t0() - hours(1)).await;
+        f.provider.set_box_location("m1", Location::Junk);
+        let report = f.pass().await;
+        assert_eq!(row(&f, id).location, Location::Junk);
+        assert_eq!(row(&f, id).review, None);
+        assert_eq!(
+            report.reconciled,
+            ReconcileCounts {
+                moved: 1,
+                ..ReconcileCounts::default()
+            }
+        );
+        let entries = moves(&f);
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.action, AuditAction::Moved);
+        assert_eq!(entry.actor.kind, domain::ActorKind::Mailbox);
+        assert_eq!(entry.actor.id, Some(f.id().get().to_string()));
+        assert_eq!(entry.actor.label.as_deref(), Some("me@example.test"));
+        assert_eq!(entry.resource, Resource::Mail);
+        assert_eq!(entry.resource_id, Some(id.to_string()));
+        assert_eq!(entry.resource_label.as_deref(), Some("Invented subject"));
+        assert_eq!(entry.account_id, Some(f.id()));
+        assert_eq!(entry.changes, location_change("inbox", "junk"));
+        assert!(locates(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn box_rescue_sets_rescued() {
+        let f = reconciling().await;
+        let rescued = seed(&f, "m1", Location::Junk, t0() - hours(1)).await;
+        let control = seed(&f, "m2", Location::Junk, t0() - hours(2)).await;
+        f.provider.set_box_location("m1", Location::Inbox);
+        f.pass().await;
+        assert_eq!(row(&f, rescued).location, Location::Inbox);
+        assert_eq!(row(&f, rescued).review, Some(domain::Review::Rescued));
+        assert_eq!(row(&f, control).location, Location::Junk);
+        assert_eq!(row(&f, control).review, None);
+        let entries = moves(&f);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action, AuditAction::Rescued);
+        assert_eq!(entries[0].resource_id, Some(rescued.to_string()));
+        assert_eq!(entries[0].changes, location_change("junk", "inbox"));
+    }
+
+    #[tokio::test]
+    async fn box_read_updates_without_audit() {
+        let f = reconciling().await;
+        let id = seed(&f, "m1", Location::Inbox, t0() - hours(1)).await;
+        f.provider.set_box_read("m1", true);
+        let report = f.pass().await;
+        assert_eq!(row(&f, id).is_read, Some(true));
+        assert!(f.mails.audit().is_empty());
+        assert_eq!(
+            report.reconciled,
+            ReconcileCounts {
+                read: 1,
+                ..ReconcileCounts::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_read_state_is_written_not_counted() {
+        let f = reconciling().await;
+        let id = seed_with(&f, "m1", Location::Inbox, t0() - hours(1), None, None).await;
+        let report = f.pass().await;
+        assert_eq!(row(&f, id).is_read, Some(false));
+        assert_eq!(report.reconciled, ReconcileCounts::default());
+        assert!(f.mails.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn archived_in_box_is_located() {
+        let f = reconciling().await;
+        let id = seed(&f, "m1", Location::Inbox, t0() - hours(1)).await;
+        f.provider.set_box_location("m1", Location::Archive);
+        let report = f.pass().await;
+        assert_eq!(locates(&f), ["locate m1"]);
+        assert_eq!(row(&f, id).location, Location::Archive);
+        assert_eq!(row(&f, id).gone_since, None);
+        let entries = moves(&f);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action, AuditAction::Moved);
+        assert_eq!(entries[0].actor.kind, domain::ActorKind::Mailbox);
+        assert_eq!(entries[0].changes, location_change("inbox", "archive"));
+        assert_eq!(report.reconciled.moved, 1);
+    }
+
+    #[tokio::test]
+    async fn filed_in_box_is_a_folder() {
+        let f = reconciling().await;
+        let id = seed(&f, "m1", Location::Junk, t0() - hours(1)).await;
+        let folder = Location::Folder(FolderPath::parse("Work/2026").unwrap());
+        f.provider.set_box_location("m1", folder.clone());
+        f.pass().await;
+        assert_eq!(locates(&f), ["locate m1"]);
+        assert_eq!(row(&f, id).location, folder);
+        let entries = moves(&f);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action, AuditAction::Moved);
+        assert_eq!(
+            entries[0].changes,
+            Some(domain::Changes::diff([
+                (
+                    "location",
+                    domain::AuditValue::from("junk"),
+                    domain::AuditValue::from("folder"),
+                ),
+                (
+                    "folder_path",
+                    domain::AuditValue::Null,
+                    domain::AuditValue::from("Work/2026"),
+                ),
+            ]))
+        );
+    }
+
+    #[tokio::test]
+    async fn back_from_a_folder_is_audited_with_its_path() {
+        let f = reconciling().await;
+        let folder = Location::Folder(FolderPath::parse("Work").unwrap());
+        // Stored in a folder, listed in the inbox again.
+        let id = seed(&f, "m1", folder, t0() - days(20)).await;
+        let mut moved = mail("m1", Location::Inbox, t0() - hours(1));
+        moved.meta.is_read = Some(false);
+        f.provider.remove_from_box("m1");
+        f.provider.insert(moved);
+        f.pass().await;
+        assert_eq!(row(&f, id).location, Location::Inbox);
+        let entries = moves(&f);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].changes,
+            Some(domain::Changes::diff([
+                (
+                    "location",
+                    domain::AuditValue::from("folder"),
+                    domain::AuditValue::from("inbox"),
+                ),
+                (
+                    "folder_path",
+                    domain::AuditValue::from("Work"),
+                    domain::AuditValue::Null,
+                ),
+            ]))
+        );
+    }
+
+    #[tokio::test]
+    async fn deleted_in_box_marks_gone_once() {
+        let f = reconciling().await;
+        let id = seed(&f, "m1", Location::Inbox, t0() - hours(1)).await;
+        f.provider.remove_from_box("m1");
+        let report = f.pass().await;
+        assert_eq!(locates(&f), ["locate m1"]);
+        assert_eq!(row(&f, id).gone_since, Some(t0()));
+        assert_eq!(row(&f, id).location, Location::Inbox);
+        assert!(f.mails.audit().is_empty());
+        assert_eq!(
+            report.reconciled,
+            ReconcileCounts {
+                gone: 1,
+                ..ReconcileCounts::default()
+            }
+        );
+
+        let report = f.pass().await;
+        assert_eq!(locates(&f).len(), 1);
+        assert_eq!(row(&f, id).gone_since, Some(t0()));
+        assert_eq!(report.reconciled, ReconcileCounts::default());
+    }
+
+    #[tokio::test]
+    async fn gone_mail_listed_again_comes_back() {
+        let f = reconciling().await;
+        let id = seed(&f, "m1", Location::Inbox, t0() - hours(1)).await;
+        f.provider.remove_from_box("m1");
+        f.pass().await;
+        assert!(row(&f, id).gone_since.is_some());
+
+        f.provider
+            .insert(mail("m1", Location::Inbox, t0() - hours(1)));
+        let report = f.pass().await;
+        assert_eq!(row(&f, id).gone_since, None);
+        assert_eq!(row(&f, id).location, Location::Inbox);
+        assert!(f.mails.audit().is_empty());
+        assert_eq!(
+            report.reconciled,
+            ReconcileCounts {
+                back: 1,
+                ..ReconcileCounts::default()
+            }
+        );
+        // Listed, not located again.
+        assert_eq!(locates(&f).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_locate_answer_changes_nothing() {
+        let f = reconciling().await;
+        let id = seed(&f, "m1", Location::Inbox, t0() - hours(1)).await;
+        // The listing misses the mail, `locate` finds it in the inbox:
+        // the box's copy carries an older date than the listing reaches.
+        f.provider.remove_from_box("m1");
+        f.provider
+            .insert(mail("m1", Location::Inbox, t0() - days(5)));
+        let report = f.pass().await;
+        assert_eq!(locates(&f), ["locate m1"]);
+        assert_eq!(row(&f, id).location, Location::Inbox);
+        assert_eq!(row(&f, id).gone_since, None);
+        assert!(f.mails.audit().is_empty());
+        assert_eq!(report.reconciled, ReconcileCounts::default());
+    }
+
+    #[tokio::test]
+    async fn claude_move_after_listing_wins() {
+        let f = reconciling().await;
+        let id = seed(&f, "m1", Location::Inbox, t0() - hours(1)).await;
+        f.provider.set_box_location("m1", Location::Junk);
+        // `reconcile_from` is `t0`: the server archives the mail after the
+        // listings, before the reconciliation writes.
+        f.mails
+            .touch_after_read(id, Location::Archive, t0() + TimeDelta::seconds(1));
+        let report = f.pass().await;
+        assert_eq!(row(&f, id).location, Location::Archive);
+        assert!(moves(&f).is_empty());
+        assert_eq!(report.reconciled, ReconcileCounts::default());
+    }
+
+    #[tokio::test]
+    async fn pending_row_is_untouched() {
+        let f = reconciling().await;
+        let moved = seed_with(
+            &f,
+            "p1",
+            Location::Inbox,
+            t0() - hours(1),
+            Some(false),
+            Some(ActionStatus::Pending),
+        )
+        .await;
+        let deleted = seed_with(
+            &f,
+            "p2",
+            Location::Inbox,
+            t0() - hours(2),
+            Some(false),
+            Some(ActionStatus::Pending),
+        )
+        .await;
+        f.provider.set_box_location("p1", Location::Junk);
+        f.provider.set_box_read("p1", true);
+        f.provider.remove_from_box("p2");
+        let report = f.pass().await;
+        assert_eq!(row(&f, moved).location, Location::Inbox);
+        assert_eq!(row(&f, moved).is_read, Some(false));
+        assert_eq!(row(&f, deleted).gone_since, None);
+        assert!(locates(&f).is_empty());
+        assert!(f.mails.audit().is_empty());
+        assert_eq!(report.reconciled, ReconcileCounts::default());
+    }
+
+    #[tokio::test]
+    async fn cut_listing_locates_nothing_but_updates_listed() {
+        let f = reconciling().await;
+        let mut ids = Vec::new();
+        // One more than an incremental listing holds once `c0` is gone.
+        for i in 0..502 {
+            let id = seed(
+                &f,
+                &format!("c{i}"),
+                Location::Inbox,
+                t0() - TimeDelta::minutes(i + 1),
+            )
+            .await;
+            ids.push(id);
+        }
+        f.provider.remove_from_box("c0");
+        f.provider.set_box_read("c1", true);
+        let report = f.pass().await;
+        assert!(locates(&f).is_empty());
+        assert_eq!(row(&f, ids[0]).gone_since, None);
+        assert_eq!(row(&f, ids[1]).is_read, Some(true));
+        assert_eq!(report.reconciled.read, 1);
+        assert_eq!(report.reconciled.gone, 0);
+    }
+
+    #[tokio::test]
+    async fn old_absent_row_is_not_located() {
+        let f = reconciling().await;
+        // `covered_since` is `t0 - 2 days + 1 h`.
+        let covered = t0() - days(2) + hours(1);
+        let old = seed(&f, "old", Location::Inbox, covered - TimeDelta::minutes(1)).await;
+        let edge = seed(&f, "edge", Location::Inbox, covered).await;
+        f.provider.remove_from_box("old");
+        f.provider.remove_from_box("edge");
+        f.pass().await;
+        assert_eq!(locates(&f), ["locate edge"]);
+        assert_eq!(row(&f, old).gone_since, None);
+        assert_eq!(row(&f, edge).gone_since, Some(t0()));
+    }
+
+    #[tokio::test]
+    async fn locate_is_capped_per_pass() {
+        let f = reconciling().await;
+        let mut ids = Vec::new();
+        for i in 0..105 {
+            let name = format!("a{i}");
+            ids.push(seed(&f, &name, Location::Inbox, t0() - TimeDelta::minutes(i + 1)).await);
+            f.provider.set_box_location(&name, Location::Archive);
+        }
+        let report = f.pass().await;
+        assert_eq!(locates(&f).len(), 100);
+        assert_eq!(report.reconciled.moved, 100);
+        assert_eq!(report.reconciled.locate_deferred, 5);
+        // The newest first.
+        assert!(
+            ids[..100]
+                .iter()
+                .all(|id| row(&f, *id).location == Location::Archive)
+        );
+        assert!(
+            ids[100..]
+                .iter()
+                .all(|id| row(&f, *id).location == Location::Inbox)
+        );
+
+        let report = f.pass().await;
+        assert_eq!(locates(&f).len(), 105);
+        assert_eq!(report.reconciled.moved, 5);
+        assert_eq!(report.reconciled.locate_deferred, 0);
+        assert!(
+            ids.iter()
+                .all(|id| row(&f, *id).location == Location::Archive)
+        );
+    }
+
+    #[tokio::test]
+    async fn locate_unavailable_ends_the_pass() {
+        let f = reconciling().await;
+        let id = seed(&f, "m1", Location::Inbox, t0() - hours(1)).await;
+        f.provider.set_box_location("m1", Location::Archive);
+        f.add("new", Location::Inbox, t0() - hours(2));
+        f.provider.fail_on("locate", unavailable(None));
+        f.pass().await;
+        assert_eq!(row(&f, id).location, Location::Inbox);
+        assert_eq!(last_error(&f).as_deref(), Some("provider_unavailable"));
+        // Nothing indexed after the end.
+        assert_eq!(f.fetches(), 0);
+    }
+
+    #[tokio::test]
+    async fn locate_reconnect_marks_the_account() {
+        let f = reconciling().await;
+        seed(&f, "m1", Location::Inbox, t0() - hours(1)).await;
+        f.provider.remove_from_box("m1");
+        f.provider.fail_on("locate", reconnect());
+        f.pass().await;
+        let account = f.accounts.get(f.id()).await.unwrap().unwrap();
+        assert_eq!(account.status, AccountStatus::NeedsReconnect);
+        assert_eq!(f.reconnect_entries().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn locate_failure_goes_on_without_last_error() {
+        capture_warnings();
+        let f = reconciling().await;
+        let failing = seed(&f, "lostmail3", Location::Inbox, t0() - hours(1)).await;
+        let next = seed(&f, "m2", Location::Inbox, t0() - hours(2)).await;
+        f.provider.set_box_location("lostmail3", Location::Archive);
+        f.provider.set_box_location("m2", Location::Archive);
+        f.provider.fail_on("locate lostmail3", failed());
+        let report = f.pass().await;
+        assert_eq!(row(&f, failing).location, Location::Inbox);
+        assert_eq!(row(&f, next).location, Location::Archive);
+        assert_eq!(report.reconciled.locate_failed, 1);
+        assert_eq!(report.reconciled.moved, 1);
+        assert_eq!(last_error(&f), None);
+        let logs = LOGS.with(|logs| String::from_utf8(logs.borrow().clone()).unwrap());
+        assert!(logs.contains("reconcile_locate_failed"), "{logs}");
+        assert!(!logs.contains("lostmail3"), "no mail id in the log: {logs}");
+        assert!(
+            !logs.contains("example.test"),
+            "no address in the log: {logs}"
+        );
+
+        // Still a candidate on the next pass.
+        f.pass().await;
+        assert_eq!(row(&f, failing).location, Location::Archive);
+    }
+
+    #[tokio::test]
+    async fn reconciliation_runs_before_indexing() {
+        let f = reconciling().await;
+        let id = seed(&f, "m1", Location::Inbox, t0() - hours(1)).await;
+        f.provider.set_box_location("m1", Location::Junk);
+        f.add("new", Location::Inbox, t0() - hours(2));
+        f.classifier.push(answer("work", 0));
+        let report = f.pass().await;
+        assert_eq!(row(&f, id).location, Location::Junk);
+        assert_eq!(report.processed, 1);
+        assert_eq!(f.fetches(), 1);
+        assert_eq!(f.stored().iter().filter(|s| s.as_str() == "new").count(), 1);
+        // The move was written before the new mail was taken.
+        let calls = f.calls();
+        let junk_listed = calls
+            .iter()
+            .position(|c| c.starts_with("list Junk"))
+            .unwrap();
+        let fetched = calls.iter().position(|c| c == "fetch new").unwrap();
+        assert!(junk_listed < fetched);
+        assert_eq!(moves(&f).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dry_run_reconciles_the_same() {
+        let f = reconciling().await;
+        f.settings.store_mode(Mode::DryRun);
+        let junk = seed(&f, "m1", Location::Inbox, t0() - hours(1)).await;
+        let archived = seed(&f, "m2", Location::Inbox, t0() - hours(2)).await;
+        let read = seed(&f, "m3", Location::Inbox, t0() - hours(3)).await;
+        let deleted = seed(&f, "m4", Location::Inbox, t0() - hours(4)).await;
+        f.provider.set_box_location("m1", Location::Junk);
+        f.provider.set_box_location("m2", Location::Archive);
+        f.provider.set_box_read("m3", true);
+        f.provider.remove_from_box("m4");
+        let report = f.pass().await;
+        assert_eq!(row(&f, junk).location, Location::Junk);
+        assert_eq!(row(&f, archived).location, Location::Archive);
+        assert_eq!(row(&f, read).is_read, Some(true));
+        assert_eq!(row(&f, deleted).gone_since, Some(t0()));
+        assert_eq!(moves(&f).len(), 2);
+        assert_eq!(
+            report.reconciled,
+            ReconcileCounts {
+                moved: 2,
+                read: 1,
+                gone: 1,
+                ..ReconcileCounts::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_during_reconciliation_cuts_the_pass() {
+        /// Raised once the first `locate` went out.
+        struct StopAfterLocate(Arc<FakeMailProvider>);
+        impl StopSignal for StopAfterLocate {
+            fn stopped(&self) -> bool {
+                self.0.calls().iter().any(|c| c.starts_with("locate"))
+            }
+        }
+
+        let f = reconciling().await;
+        let first = seed(&f, "m1", Location::Inbox, t0() - hours(1)).await;
+        let second = seed(&f, "m2", Location::Inbox, t0() - hours(2)).await;
+        f.provider.set_box_location("m1", Location::Archive);
+        f.provider.set_box_location("m2", Location::Archive);
+        f.add("new", Location::Inbox, t0() - hours(3));
+        f.classifier.push(answer("work", 0));
+        let before = f.accounts.synced(f.id());
+        f.clock.set(t0() + TimeDelta::hours(1));
+        let stop = StopAfterLocate(f.provider.clone());
+        let report = SyncAccount::new(f.deps.clone())
+            .execute(&f.account, None, &stop)
+            .await
+            .unwrap();
+        assert_eq!(locates(&f), ["locate m1"]);
+        assert_eq!(row(&f, first).location, Location::Archive);
+        assert_eq!(row(&f, second).location, Location::Inbox);
+        assert_eq!(report.reconciled.moved, 1);
+        // Nothing indexed, no lock mirror, not recorded.
+        assert_eq!(f.fetches(), 0);
+        assert!(!f.calls().iter().any(|c| c == "locked_ids"));
+        assert_eq!(f.accounts.synced(f.id()), before);
     }
 }

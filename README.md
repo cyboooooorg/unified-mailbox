@@ -254,6 +254,22 @@ once, without waiting for the next cycle.
   over `JUNK_DAYS`. Once a folder is fully read, later passes list only
   its last 2 days. While mails remain over the cap, the next cycle
   starts after 2 seconds instead of `POLL_INTERVAL`.
+- Between reading and storing, every pass reconciles the database with
+  the mailbox over what it just listed (the last 2 days once a folder
+  is fully read): the mailbox wins. A stored mail read, unread or moved
+  between the inbox and the junk folder in the webmail (or any other
+  mail client) takes that state; one moved back from junk to the inbox
+  is marked `rescued`. A mail that left both folders, when neither
+  listing was cut, is looked up in the mailbox: it takes its real place
+  (archive, a folder, trash), or is marked gone when the mailbox no
+  longer has it (deleted for good; it is not looked up again, and comes
+  back if it is listed again). A move is logged in the audit log by the
+  `mailbox` actor (`moved`, `rescued`); a read state is not. A change
+  the server made itself since the pass started (a Claude action) is
+  never overwritten. Reconciliation writes nothing to the mailbox, so it
+  runs the same in dry-run mode. A Gmail lookup costs 5 quota units, at
+  most 100 lookups per pass and account; the others wait for the next
+  pass.
 - Claude is asked only about mails of the last `BACKFILL_DAYS` (inbox)
   or `JUNK_DAYS` (junk); older ones are stored without a category.
   `BACKFILL_DAYS=0` never asks.
@@ -275,8 +291,10 @@ once, without waiting for the next cycle.
   read but no lock is written to it (the change goes out once the mode
   is active); the webmail's changes are still taken. A Gmail listing
   cut at 100,000 locked mails never unlocks anything: a mail missing
-  from it is left as it is. A listing or a write that fails shows as
-  `locks_failed`.
+  from it is left as it is. A mail the reconciliation marked gone is
+  skipped, so a locked mail deleted for good within the last 2 days is
+  not read as unlocked; an older one still is, until the prune (#32). A
+  listing or a write that fails shows as `locks_failed`.
 - The sync stops cleanly with the server: mails in flight get up to 10
   seconds to finish, the others are picked up at the next start. A pass
   cut by the stop leaves `last_sync_at` and `last_error` as they were.
@@ -294,8 +312,9 @@ Three routes, under `/api/v1`, all need the bearer token:
   one job; follow it through the `job` events and `GET /jobs/{id}`.
 
 Every change of the status sends a `sync_changed` event. Not yet
-synced: what changed in the webmail (moved, read, gone), the Sent
-folder, mails removed from the mailbox, push instead of polling.
+synced: what changed in the webmail to mails older than the last 2 days
+(moved, read, gone), the Sent folder, removing gone mails from the
+index, push instead of polling.
 
 ### Classify on a Claude subscription
 
