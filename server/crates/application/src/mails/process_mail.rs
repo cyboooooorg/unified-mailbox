@@ -3,8 +3,8 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use domain::{
     AccountId, ActionOrigin, ActionStatus, Actor, AiOutcome, AuditAction, AuditEntry, AuditValue,
-    Category, Changes, Classification, DecisionInput, Location, MailId, Move, PlannedAction,
-    ProviderMailId, Resource, Review, Tag, TagKey, decide,
+    Category, Changes, Classification, DecisionInput, Location, MailId, PlannedAction,
+    ProviderMailId, Resource, Tag, TagKey, decide,
 };
 use ports::{
     ActionResult, ClassifierError, ClassifierOutcome, ClassifyRequest, Inserted, MailProvider,
@@ -12,6 +12,7 @@ use ports::{
 };
 use tracing::warn;
 
+use super::apply::{apply_action, location_entry};
 use crate::Deps;
 use crate::classifier::{GateError, Verdict};
 use crate::senders::{SenderStanding, Standing};
@@ -27,10 +28,10 @@ pub struct MailToProcess {
     /// The account's mailbox.
     pub provider: Arc<dyn MailProvider>,
     pub id: ProviderMailId,
-    /// False for a mail older than the window the sync classifies: it is
-    /// stored, and adopted when it carries a live tag, but Claude is not
-    /// asked.
-    pub ask_classifier: bool,
+    /// Start of the window the sync classifies: a mail received before it
+    /// is stored, and adopted when it carries a live tag, but Claude is
+    /// not asked.
+    pub ask_since: DateTime<Utc>,
 }
 
 /// Why a mail was not stored: the sync offers it again later.
@@ -105,15 +106,6 @@ enum Judged {
     Defer(DeferReason),
 }
 
-/// How the action ended.
-struct Applied {
-    status: ActionStatus,
-    location: Location,
-    provider_id: ProviderMailId,
-    review: Option<Review>,
-    error: Option<MailProviderError>,
-}
-
 /// Processes one new mail: reads it, adopts its tag or has Claude classify
 /// it, lets the code decide the move, stores the decision, then applies it
 /// unless the server is in dry-run mode. The mode is read for every mail
@@ -167,7 +159,7 @@ impl ProcessMail {
                 classification: None,
                 usage: None,
             },
-            None if !mail.ask_classifier => Judgment::without_ai(AiOutcome::NotAsked),
+            None if meta.received_at < mail.ask_since => Judgment::without_ai(AiOutcome::NotAsked),
             None => {
                 let request = ClassifyRequest {
                     mail: MailToClassify {
@@ -286,21 +278,23 @@ impl ProcessMail {
             });
         };
 
-        let applied = self
-            .apply(
-                &mail,
-                &fetched.meta.location,
-                &classification.category,
-                action.and_then(PlannedAction::as_move),
-            )
-            .await;
+        let applied = apply_action(
+            mail.provider.as_ref(),
+            &mail.id,
+            &fetched.meta.location,
+            &classification.category,
+            action.and_then(PlannedAction::as_move),
+        )
+        .await;
         let moved = applied.status == ActionStatus::Applied && applied.location != meta.location;
         let entry = moved.then(|| {
-            self.location_entry(
+            location_entry(
                 deps.clock.now(),
                 &actor,
                 stored,
-                meta,
+                meta.account,
+                &meta.subject,
+                &meta.location,
                 &applied.location,
                 applied.review,
             )
@@ -378,57 +372,6 @@ impl ProcessMail {
         }
     }
 
-    /// Writes the tag, then the move. A failed tag skips the move; a tag
-    /// written and a move that failed counts as failed too: the tag matches
-    /// the stored category, so only the move is missing.
-    async fn apply(
-        &self,
-        mail: &MailToProcess,
-        from: &Location,
-        category: &TagKey,
-        planned: Option<Move>,
-    ) -> Applied {
-        let failed = |error: MailProviderError| {
-            warn!(mail = mail.id.as_str(), %error, "mail action failed");
-            Applied {
-                status: ActionStatus::Failed,
-                location: from.clone(),
-                provider_id: mail.id.clone(),
-                review: None,
-                error: Some(error),
-            }
-        };
-        if let Err(error) = mail.provider.set_tag(&mail.id, Some(category)).await {
-            return failed(error);
-        }
-        let Some(target) = planned else {
-            return Applied {
-                status: ActionStatus::Applied,
-                location: from.clone(),
-                provider_id: mail.id.clone(),
-                review: None,
-                error: None,
-            };
-        };
-        match mail.provider.move_to(&mail.id, from, &target).await {
-            Ok(provider_id) => Applied {
-                status: ActionStatus::Applied,
-                review: (target == Move::Inbox && *from == Location::Junk)
-                    .then_some(Review::Rescued),
-                location: match target {
-                    Move::Inbox => Location::Inbox,
-                    Move::Archive => Location::Archive,
-                    Move::Junk => Location::Junk,
-                    Move::Trash => Location::Trash,
-                    Move::Folder(path) => Location::Folder(path),
-                },
-                provider_id,
-                error: None,
-            },
-            Err(error) => failed(error),
-        }
-    }
-
     fn classified_entry(
         &self,
         at: DateTime<Utc>,
@@ -456,43 +399,6 @@ impl ProcessMail {
             .account_id(meta.account)
             .changes(Changes::created(fields))
     }
-
-    fn location_entry(
-        &self,
-        at: DateTime<Utc>,
-        actor: &Actor,
-        stored: MailId,
-        meta: &domain::MailMeta,
-        after: &Location,
-        review: Option<Review>,
-    ) -> AuditEntry {
-        let before = &meta.location;
-        let path = |location: &Location| {
-            location
-                .folder_path()
-                .map(|path| path.to_path_string())
-                .map_or(AuditValue::Null, AuditValue::Text)
-        };
-        let action = if review == Some(Review::Rescued) {
-            AuditAction::Rescued
-        } else {
-            AuditAction::Moved
-        };
-        let review = review.map_or(AuditValue::Null, |r| AuditValue::from(r.code()));
-        AuditEntry::new(at, actor, Resource::Mail, action)
-            .resource_id(stored.to_string())
-            .resource_label(meta.subject.clone())
-            .account_id(meta.account)
-            .changes(Changes::diff([
-                (
-                    "location",
-                    AuditValue::from(before.code()),
-                    AuditValue::from(after.code()),
-                ),
-                ("folder_path", path(before), path(after)),
-                ("review", AuditValue::Null, review),
-            ]))
-    }
 }
 
 /// The live tag a mail already carries, whatever its case and however old
@@ -510,7 +416,7 @@ mod tests {
 
     use chrono::{TimeDelta, TimeZone};
     use domain::{
-        Budget, ClassifierEngine, Cost, EmailAddress, Mode, Month, NoAnswer, Priority,
+        Budget, ClassifierEngine, Cost, EmailAddress, Mode, Month, NoAnswer, Priority, Review,
         SpamConfidence, SpamPolicy,
     };
     use ports::{Billing, FetchedMail, MailRepository, MonthSpend};
@@ -700,12 +606,27 @@ mod tests {
 
     impl Fixture {
         async fn process(&self, id: &str, ask: bool) -> Result<Processed, ProcessError> {
+            // Mails are received at `t0()`: a window opening a second later
+            // leaves them out.
+            let ask_since = if ask {
+                t0() - TimeDelta::days(3)
+            } else {
+                t0() + TimeDelta::seconds(1)
+            };
+            self.process_since(id, ask_since).await
+        }
+
+        async fn process_since(
+            &self,
+            id: &str,
+            ask_since: DateTime<Utc>,
+        ) -> Result<Processed, ProcessError> {
             ProcessMail::new(self.deps.clone())
                 .execute(MailToProcess {
                     account: AccountId::new(1),
                     provider: self.provider.clone(),
                     id: pid(id),
-                    ask_classifier: ask,
+                    ask_since,
                 })
                 .await
         }
@@ -834,15 +755,16 @@ mod tests {
 
     #[test]
     fn a_folder_location_shows_in_the_folder_path_change() {
-        let f = fixture();
         let path = domain::FolderPath::parse("Clients/Acme").unwrap();
         let meta = fetched("m1", Location::Inbox).meta;
         let actor = Actor::claude(&crate::testing::classifier_identity(), None);
-        let entry = ProcessMail::new(f.deps.clone()).location_entry(
+        let entry = location_entry(
             t0(),
             &actor,
             MailId::new(7),
-            &meta,
+            meta.account,
+            &meta.subject,
+            &meta.location,
             &Location::Folder(path),
             None,
         );
@@ -879,6 +801,24 @@ mod tests {
         assert_eq!(stored_of(&processed).0, AiOutcome::Classified);
         assert_eq!(f.classifier.requests().len(), 1);
         assert_eq!(f.provider.mail("m1").unwrap().tag.as_deref(), Some("work"));
+    }
+
+    #[tokio::test]
+    async fn asks_at_the_window_edge() {
+        let f = fixture();
+        f.classifier.push(answer("work", 0));
+        let processed = f.process_since("m1", t0()).await.unwrap();
+        assert_eq!(stored_of(&processed).0, AiOutcome::Classified);
+        assert_eq!(f.classifier.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn does_not_ask_just_past_the_edge() {
+        let f = fixture();
+        let since = t0() + TimeDelta::seconds(1);
+        let processed = f.process_since("m1", since).await.unwrap();
+        assert_eq!(stored_of(&processed).0, AiOutcome::NotAsked);
+        assert!(f.classifier.requests().is_empty());
     }
 
     #[tokio::test]
@@ -1260,7 +1200,7 @@ mod tests {
             account: AccountId::new(1),
             provider: f.provider.clone(),
             id: pid(id),
-            ask_classifier: true,
+            ask_since: t0() - TimeDelta::days(3),
         };
         let first = process.execute(mail("m1")).await.unwrap();
         assert_eq!(stored_of(&first).2, Some(ActionStatus::Simulated));
@@ -1416,7 +1356,7 @@ mod tests {
                 account: AccountId::new(1),
                 provider: f.provider.clone(),
                 id: pid("m1"),
-                ask_classifier: true,
+                ask_since: t0() - TimeDelta::days(3),
             })
             .await
             .unwrap();
