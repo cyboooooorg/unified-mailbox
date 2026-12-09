@@ -25,6 +25,8 @@
 //! - [`backoff`]: the delays of the classifier gate after a failure.
 //! - [`lock`]: [`lock_step`], the rule that mirrors a mail's lock
 //!   between the mailbox and the server.
+//! - [`reconcile`]: the rules that bring stored mails back in line with
+//!   the mailbox after a change made in the webmail.
 //! - [`sync`]: [`SyncPolicy`], what the sync loop reads and how far back.
 //!
 //! Types are validated when built, so an invalid value cannot travel
@@ -47,6 +49,7 @@ pub mod lock;
 pub mod mail;
 pub mod moves;
 pub mod processing;
+pub mod reconcile;
 pub mod sender;
 pub mod settings;
 pub mod sync;
@@ -65,6 +68,7 @@ pub use lock::*;
 pub use mail::*;
 pub use moves::*;
 pub use processing::*;
+pub use reconcile::*;
 pub use sender::*;
 pub use settings::*;
 pub use sync::*;
