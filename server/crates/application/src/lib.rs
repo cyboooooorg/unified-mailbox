@@ -14,6 +14,8 @@
 //! - [`mails`]: processing a new mail, from fetch to stored decision.
 //! - [`senders`]: the trusted senders and the standing of a sender.
 //! - [`settings`]: the language setting, shared by all devices.
+//! - [`sync`]: the sync loop: one pass on one account, the resumption of
+//!   actions a crash left pending, and the loop's in-memory state.
 //! - [`tags`]: the tags mail is sorted into.
 //! - `testing` (tests, or the `testing` feature): in-memory doubles of the
 //!   ports, for tests only.
@@ -28,6 +30,7 @@ pub mod mail;
 pub mod mails;
 pub mod senders;
 pub mod settings;
+pub mod sync;
 pub mod tags;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

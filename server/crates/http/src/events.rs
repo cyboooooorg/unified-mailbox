@@ -46,6 +46,8 @@ pub enum EventDto {
     /// The monthly classifier budget crossed a threshold: reload
     /// `GET /api/v1/classifier/status`.
     ClassifierBudget { level: BudgetAlertDto },
+    /// The sync state changed: reload the accounts and the sync status.
+    SyncChanged,
     /// The subscriber missed events: reload what is shown. The stream ends
     /// right after it; reconnect.
     Resync,
@@ -115,6 +117,7 @@ fn forward(message: BusMessage, caller: DeviceId) -> Next {
         }),
         BusMessage::Event(Event::SettingsChanged) => Next::Send(EventDto::SettingsChanged),
         BusMessage::Event(Event::TagsChanged) => Next::Send(EventDto::TagsChanged),
+        BusMessage::Event(Event::SyncChanged) => Next::Send(EventDto::SyncChanged),
         BusMessage::Event(Event::AccountsChanged) => Next::Send(EventDto::AccountsChanged),
         BusMessage::Event(Event::TrustedSendersChanged) => {
             Next::Send(EventDto::TrustedSendersChanged)

@@ -320,6 +320,47 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Returns the state of the sync loop. */
+        get: operations["get_sync"];
+        put?: never;
+        /**
+         * Asks for a sync now. Requests made before a cycle takes them share one
+         *     job: follow it with the `job` events and `GET /api/v1/jobs/{id}`.
+         */
+        post: operations["request_sync"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sync/paused": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Pauses or resumes the automatic sync; every client is told through the
+         *     event stream. A manual sync still works while paused.
+         */
+        put: operations["set_sync_paused"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/tags": {
         parameters: {
             query?: never;
@@ -410,11 +451,19 @@ export interface components {
             id: number;
             /**
              * @description Always present: `null`, or the snake_case code of the last failure,
-             *     never a provider message. An open set that grows with the
-             *     providers: `gmail_invalid_grant` (the grant was revoked or
-             *     expired), `secret_undecryptable` (the server's encryption key
-             *     changed); show a generic message for an unknown code. Cleared by
-             *     a successful connect.
+             *     never a provider message. Two kinds, both an open set that grows
+             *     with the providers; show a generic message for an unknown code.
+             *
+             *     With `status` `needs_reconnect`, why the account must be connected
+             *     again: a provider detail such as `gmail_invalid_grant` (the grant
+             *     was revoked or expired), or `secret_undecryptable` (the server's
+             *     encryption key changed). Cleared by a successful connect.
+             *
+             *     With `status` `connected`, how the last sync pass ended:
+             *     `provider_unavailable` (the provider could not be reached),
+             *     `mails_failed` (some mails could not be processed),
+             *     `classifier_paused` (mails wait for the classifier). Cleared by the
+             *     next clean pass.
              */
             last_error: string | null;
             /**
@@ -612,6 +661,9 @@ export interface components {
             type: "classifier_budget";
         } | {
             /** @enum {string} */
+            type: "sync_changed";
+        } | {
+            /** @enum {string} */
             type: "resync";
         };
         HealthDto: {
@@ -742,6 +794,23 @@ export interface components {
          * @enum {string}
          */
         ResourceDto: "tag" | "trusted_sender" | "device" | "pairing_code" | "setting" | "audit" | "account" | "mail";
+        /** @description The pause to set. */
+        SyncPausedDto: {
+            paused: boolean;
+        };
+        /** @description What the sync loop is doing. */
+        SyncStatusDto: {
+            /**
+             * Format: date-time
+             * @description When the next cycle starts; `null` when unknown (paused, or the
+             *     loop has not started a wait yet).
+             */
+            next_sync_at: string | null;
+            /** @description The automatic sync is paused, for every device. */
+            paused: boolean;
+            /** @description A cycle is running. */
+            running: boolean;
+        };
         /** @description A new tag. */
         TagCreateDto: {
             /** @description `#rrggbb`; a grey when absent. */
@@ -1769,6 +1838,151 @@ export interface operations {
                 };
             };
             /** @description Malformed body or unknown mode */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_sync: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The sync status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SyncStatusDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    request_sync: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sync requested */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobStartedDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    set_sync_paused: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SyncPausedDto"];
+            };
+        };
+        responses: {
+            /** @description The status after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SyncStatusDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body is not JSON */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Malformed body */
             422: {
                 headers: {
                     [name: string]: unknown;

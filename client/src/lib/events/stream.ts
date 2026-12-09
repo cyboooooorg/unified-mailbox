@@ -33,7 +33,8 @@ const KNOWN_TYPES: ReadonlySet<string> = new Set<EventDto['type']>([
 	'device_revoked',
 	'resync',
 	'settings_changed',
-	'tags_changed'
+	'tags_changed',
+	'sync_changed'
 ]);
 
 /** How one connection ended. */

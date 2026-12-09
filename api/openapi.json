@@ -1158,6 +1158,158 @@
         }
       }
     },
+    "/api/v1/sync": {
+      "get": {
+        "summary": "Returns the state of the sync loop.",
+        "operationId": "get_sync",
+        "responses": {
+          "200": {
+            "description": "The sync status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncStatusDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Asks for a sync now. Requests made before a cycle takes them share one\njob: follow it with the `job` events and `GET /api/v1/jobs/{id}`.",
+        "operationId": "request_sync",
+        "responses": {
+          "202": {
+            "description": "Sync requested",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobStartedDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sync/paused": {
+      "put": {
+        "summary": "Pauses or resumes the automatic sync; every client is told through the\nevent stream. A manual sync still works while paused.",
+        "operationId": "set_sync_paused",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SyncPausedDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The status after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncStatusDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Body is not JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/tags": {
       "get": {
         "summary": "Lists the tags in display order, with their mail counts.",
@@ -1713,7 +1865,7 @@
               "string",
               "null"
             ],
-            "description": "Always present: `null`, or the snake_case code of the last failure,\nnever a provider message. An open set that grows with the\nproviders: `gmail_invalid_grant` (the grant was revoked or\nexpired), `secret_undecryptable` (the server's encryption key\nchanged); show a generic message for an unknown code. Cleared by\na successful connect."
+            "description": "Always present: `null`, or the snake_case code of the last failure,\nnever a provider message. Two kinds, both an open set that grows\nwith the providers; show a generic message for an unknown code.\n\nWith `status` `needs_reconnect`, why the account must be connected\nagain: a provider detail such as `gmail_invalid_grant` (the grant\nwas revoked or expired), or `secret_undecryptable` (the server's\nencryption key changed). Cleared by a successful connect.\n\nWith `status` `connected`, how the last sync pass ended:\n`provider_unavailable` (the provider could not be reached),\n`mails_failed` (some mails could not be processed),\n`classifier_paused` (mails wait for the classifier). Cleared by the\nnext clean pass."
           },
           "last_sync_at": {
             "type": [
@@ -2238,6 +2390,21 @@
           },
           {
             "type": "object",
+            "description": "The sync state changed: reload the accounts and the sync status.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "sync_changed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "The subscriber missed events: reload what is shown. The stream ends\nright after it; reconnect.",
             "required": [
               "type"
@@ -2538,6 +2705,45 @@
           "account",
           "mail"
         ]
+      },
+      "SyncPausedDto": {
+        "type": "object",
+        "description": "The pause to set.",
+        "required": [
+          "paused"
+        ],
+        "properties": {
+          "paused": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SyncStatusDto": {
+        "type": "object",
+        "description": "What the sync loop is doing.",
+        "required": [
+          "paused",
+          "running",
+          "next_sync_at"
+        ],
+        "properties": {
+          "next_sync_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the next cycle starts; `null` when unknown (paused, or the\nloop has not started a wait yet)."
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "The automatic sync is paused, for every device."
+          },
+          "running": {
+            "type": "boolean",
+            "description": "A cycle is running."
+          }
+        }
       },
       "TagCreateDto": {
         "type": "object",

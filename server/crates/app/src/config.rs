@@ -8,14 +8,16 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::net::SocketAddr;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use classifier_prompt::MaxBodyChars;
 use claude_api::{ClaudeApiConfig, ClaudeModel, DEFAULT_BASE_URL, DEFAULT_TIMEOUT, Effort};
 use claude_code::ClaudeCodeConfig;
 use domain::{
-    AuditRetention, Budget, SpamConfidence, SpamPolicy, TagError, TagKey, TrustedPattern,
-    TrustedPatternError,
+    AuditRetention, Budget, SpamConfidence, SpamPolicy, SyncPolicy, TagError, TagKey,
+    TrustedPattern, TrustedPatternError,
 };
 use gmail::{GmailConfig, REDIRECT_PATH, Url};
 use ports::Secret;
@@ -33,7 +35,7 @@ const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8000";
 
 /// Every variable [`Config::from_vars`] reads. A process variable of one
 /// of these names whose value is not valid UTF-8 is an error, not skipped.
-pub const KNOWN_VARIABLES: [&str; 22] = [
+pub const KNOWN_VARIABLES: [&str; 27] = [
     "DATA_DIR",
     "KEY_FILE",
     "DRY_RUN",
@@ -56,6 +58,11 @@ pub const KNOWN_VARIABLES: [&str; 22] = [
     "GOOGLE_CLIENT_ID",
     "GOOGLE_CLIENT_SECRET",
     "BASE_URL",
+    "POLL_INTERVAL",
+    "BACKFILL_DAYS",
+    "JUNK_DAYS",
+    "INDEX_DAYS",
+    "INDEX_PER_CYCLE",
 ];
 
 /// Everything the server reads from its configuration.
@@ -85,6 +92,8 @@ pub struct Config {
     /// `BASE_URL`, the server's public address; `None` when unset. Gmail
     /// gets the redirect URI built from it; other features may use it.
     pub base_url: Option<Url>,
+    /// What the sync loop reads, and how often.
+    pub sync: SyncPolicy,
 }
 
 /// The classifier backend chosen by `CLASSIFIER_BACKEND`.
@@ -156,6 +165,17 @@ impl Config {
         // Checked whenever it is set, even without a feature that needs it.
         let base_url = parser.base_url("BASE_URL");
         let gmail = parser.gmail(base_url.clone());
+        let sync = SyncPolicy {
+            poll_interval: Duration::from_secs(u64::from(parser.bounded(
+                "POLL_INTERVAL",
+                60,
+                15..=3600,
+            ))),
+            backfill_days: parser.bounded("BACKFILL_DAYS", 3, 0..=90),
+            junk_days: parser.bounded("JUNK_DAYS", 30, 1..=90),
+            index_days: parser.bounded("INDEX_DAYS", 90, 1..=3650),
+            index_per_cycle: parser.bounded("INDEX_PER_CYCLE", 200, 1..=5000) as usize,
+        };
 
         if !parser.errors.is_empty() {
             return Err(ConfigErrors(parser.errors));
@@ -181,6 +201,7 @@ impl Config {
             budget,
             gmail,
             base_url,
+            sync,
         })
     }
 }
@@ -246,6 +267,23 @@ impl Parser<'_> {
             None => {
                 let value = value.to_owned();
                 self.fail(name, &value, "an integer from 0 to 100");
+                default
+            }
+        }
+    }
+
+    /// An integer within `range`; invalid values report an error and
+    /// fall back to `default`.
+    fn bounded(&mut self, name: &'static str, default: u32, range: RangeInclusive<u32>) -> u32 {
+        let Some(value) = self.get(name) else {
+            return default;
+        };
+        match value.parse::<u32>().ok().filter(|n| range.contains(n)) {
+            Some(n) => n,
+            None => {
+                let value = value.to_owned();
+                let expected = format!("an integer from {} to {}", range.start(), range.end());
+                self.fail(name, &value, &expected);
                 default
             }
         }
@@ -1016,6 +1054,48 @@ mod tests {
             assert_eq!(errs.len(), 1, "{value}");
             assert_eq!(errs[0].variable, "SPAM_THRESHOLD");
             assert!(errs[0].to_string().contains(value), "{}", errs[0]);
+        }
+    }
+
+    #[test]
+    fn sync_defaults() {
+        let config = Config::from_vars(&vars(&[])).unwrap();
+        assert_eq!(config.sync.poll_interval, Duration::from_secs(60));
+        assert_eq!(config.sync.backfill_days, 3);
+        assert_eq!(config.sync.junk_days, 30);
+        assert_eq!(config.sync.index_days, 90);
+        assert_eq!(config.sync.index_per_cycle, 200);
+    }
+
+    #[test]
+    fn sync_variables_accept_their_bounds_and_refuse_beyond() {
+        // (variable, lowest, highest, below, above)
+        let cases = [
+            ("POLL_INTERVAL", "15", "3600", "14", "3601"),
+            ("BACKFILL_DAYS", "0", "90", "-1", "91"),
+            ("JUNK_DAYS", "1", "90", "0", "91"),
+            ("INDEX_DAYS", "1", "3650", "0", "3651"),
+            ("INDEX_PER_CYCLE", "1", "5000", "0", "5001"),
+        ];
+        for (name, low, high, below, above) in cases {
+            for value in [low, high] {
+                let config = Config::from_vars(&vars(&[(name, value)])).unwrap();
+                let got = match name {
+                    "POLL_INTERVAL" => config.sync.poll_interval.as_secs(),
+                    "BACKFILL_DAYS" => u64::from(config.sync.backfill_days),
+                    "JUNK_DAYS" => u64::from(config.sync.junk_days),
+                    "INDEX_DAYS" => u64::from(config.sync.index_days),
+                    _ => config.sync.index_per_cycle as u64,
+                };
+                assert_eq!(got, value.parse::<u64>().unwrap(), "{name}={value}");
+            }
+            for value in [below, above] {
+                let errs = errors(&[(name, value)]);
+                assert_eq!(errs.len(), 1, "{name}={value}");
+                assert_eq!(errs[0].variable, name);
+                let range = format!("from {low} to {high}");
+                assert!(errs[0].to_string().contains(&range), "{}", errs[0]);
+            }
         }
     }
 

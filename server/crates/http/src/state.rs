@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use application::sync::{GetSyncStatus, RequestSync, SetSyncPaused};
 use application::{
     AddTrustedSender, AuthenticateDevice, ClassifierStatus, CreatePairingCode, CreateTag,
     DeleteTag, Deps, DeviceIsActive, EffectiveMode, FinishConnect, GetJob, GetLanguage,
@@ -40,6 +41,9 @@ pub struct AppState {
     pub finish_connect: Arc<FinishConnect>,
     pub remove_account: Arc<RemoveAccount>,
     pub set_history: Arc<SetHistory>,
+    pub get_sync_status: Arc<GetSyncStatus>,
+    pub set_sync_paused: Arc<SetSyncPaused>,
+    pub request_sync: Arc<RequestSync>,
     /// Turns `true` when the server starts shutting down.
     pub shutdown: tokio::sync::watch::Receiver<bool>,
     /// How often an idle event stream sends a ping.
@@ -76,6 +80,9 @@ impl AppState {
             finish_connect: Arc::new(FinishConnect::new(deps.clone())),
             remove_account: Arc::new(RemoveAccount::new(deps.clone())),
             set_history: Arc::new(SetHistory::new(deps.clone())),
+            get_sync_status: Arc::new(GetSyncStatus::new(deps.clone())),
+            set_sync_paused: Arc::new(SetSyncPaused::new(deps.clone())),
+            request_sync: Arc::new(RequestSync::new(deps.clone())),
             classifier_status: Arc::new(ClassifierStatus::new(deps)),
             shutdown,
             ping_interval: Duration::from_secs(15),

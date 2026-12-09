@@ -1,0 +1,123 @@
+//! The sync loop's settings: how often it polls and how far back it reads.
+
+use std::time::Duration;
+
+use chrono::TimeDelta;
+
+use crate::audit::coded_enum;
+use crate::mail::Location;
+
+/// A folder the sync loop reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SyncFolder {
+    Inbox,
+    Junk,
+}
+
+impl SyncFolder {
+    /// The folders in sync order: inbox, then junk.
+    pub fn all() -> [SyncFolder; 2] {
+        [SyncFolder::Inbox, SyncFolder::Junk]
+    }
+
+    pub fn location(self) -> Location {
+        match self {
+            Self::Inbox => Location::Inbox,
+            Self::Junk => Location::Junk,
+        }
+    }
+}
+
+coded_enum! {
+    /// Why an account's last sync did not fully succeed.
+    SyncError {
+        ProviderUnavailable => "provider_unavailable",
+        MailsFailed => "mails_failed",
+        ClassifierPaused => "classifier_paused",
+    }
+}
+
+/// What the sync loop reads, read once from the configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncPolicy {
+    /// Time between two sync cycles.
+    pub poll_interval: Duration,
+    /// Days of inbox mail the classifier is asked about.
+    pub backfill_days: u32,
+    /// Days of junk mail read.
+    pub junk_days: u32,
+    /// Days of inbox mail indexed without classification.
+    pub index_days: u32,
+    /// Mails indexed per cycle at most.
+    pub index_per_cycle: usize,
+}
+
+impl SyncPolicy {
+    /// How far back the folder is listed: the inbox reads whichever of
+    /// the index and backfill windows is larger.
+    pub fn window(&self, folder: SyncFolder) -> TimeDelta {
+        let days = match folder {
+            SyncFolder::Inbox => self.index_days.max(self.backfill_days),
+            SyncFolder::Junk => self.junk_days,
+        };
+        TimeDelta::days(i64::from(days))
+    }
+
+    /// How far back the classifier is asked about a mail.
+    pub fn ask_window(&self, folder: SyncFolder) -> TimeDelta {
+        let days = match folder {
+            SyncFolder::Inbox => self.backfill_days,
+            SyncFolder::Junk => self.junk_days,
+        };
+        TimeDelta::days(i64::from(days))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy(index_days: u32, backfill_days: u32) -> SyncPolicy {
+        SyncPolicy {
+            poll_interval: Duration::from_secs(60),
+            backfill_days,
+            junk_days: 30,
+            index_days,
+            index_per_cycle: 200,
+        }
+    }
+
+    #[test]
+    fn window_inbox_is_the_larger_of_index_and_backfill() {
+        assert_eq!(policy(90, 3).window(SyncFolder::Inbox), TimeDelta::days(90));
+        assert_eq!(policy(2, 3).window(SyncFolder::Inbox), TimeDelta::days(3));
+    }
+
+    #[test]
+    fn window_junk_is_junk_days() {
+        assert_eq!(policy(90, 3).window(SyncFolder::Junk), TimeDelta::days(30));
+    }
+
+    #[test]
+    fn ask_window_per_folder() {
+        let p = policy(90, 3);
+        assert_eq!(p.ask_window(SyncFolder::Inbox), TimeDelta::days(3));
+        assert_eq!(p.ask_window(SyncFolder::Junk), TimeDelta::days(30));
+    }
+
+    #[test]
+    fn sync_error_codes_round_trip() {
+        for code in ["provider_unavailable", "mails_failed", "classifier_paused"] {
+            assert_eq!(SyncError::from_code(code).unwrap().code(), code);
+        }
+        assert!(SyncError::from_code("nope").is_none());
+    }
+
+    #[test]
+    fn folders_map_to_locations_in_order() {
+        assert_eq!(
+            SyncFolder::all().map(SyncFolder::location),
+            [Location::Inbox, Location::Junk]
+        );
+    }
+}

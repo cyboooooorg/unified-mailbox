@@ -23,6 +23,7 @@
 //! - [`budget`]: [`Cost`], [`Month`] and the monthly classifier [`Budget`].
 //! - [`dmarc`]: [`dmarc::passed`], the DMARC rule behind "known sender".
 //! - [`backoff`]: the delays of the classifier gate after a failure.
+//! - [`sync`]: [`SyncPolicy`], what the sync loop reads and how far back.
 //!
 //! Types are validated when built, so an invalid value cannot travel
 //! further. Values are stable English codes and errors are codes with
@@ -45,6 +46,7 @@ pub mod moves;
 pub mod processing;
 pub mod sender;
 pub mod settings;
+pub mod sync;
 pub mod tag;
 
 pub use account::*;
@@ -61,4 +63,5 @@ pub use moves::*;
 pub use processing::*;
 pub use sender::*;
 pub use settings::*;
+pub use sync::*;
 pub use tag::*;

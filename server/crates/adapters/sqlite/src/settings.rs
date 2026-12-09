@@ -116,6 +116,59 @@ impl SettingsRepository for Store {
         tx.commit().await.map_err(fail)?;
         Ok(!silent)
     }
+
+    async fn sync_paused(&self) -> Result<bool, RepositoryError> {
+        let value: Option<String> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'autosync_paused'")
+                .fetch_optional(self.read())
+                .await
+                .map_err(fail)?;
+        match value.as_deref() {
+            None | Some("false") => Ok(false),
+            Some("true") => Ok(true),
+            Some(_) => Err(corrupt("autosync_paused")),
+        }
+    }
+
+    async fn set_sync_paused(
+        &self,
+        paused: bool,
+        at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
+        let mut tx = self.write().begin().await.map_err(fail)?;
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'autosync_paused'")
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(fail)?;
+        let code = if paused { "true" } else { "false" };
+        // No row counts as `false`.
+        let before = stored.as_deref().unwrap_or("false");
+        if before == code {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO settings (key, value, updated_at) VALUES ('autosync_paused', ?, ?) \
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value, \
+             updated_at = excluded.updated_at",
+        )
+        .bind(code)
+        .bind(to_db(at))
+        .execute(&mut *tx)
+        .await
+        .map_err(fail)?;
+        let changes = Changes::diff([(
+            "autosync_paused",
+            AuditValue::Bool(before == "true"),
+            AuditValue::Bool(paused),
+        )]);
+        insert_entry(&mut tx, &audit.changes(changes))
+            .await
+            .map_err(fail)?;
+        tx.commit().await.map_err(fail)?;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -416,5 +469,64 @@ mod tests {
                 .is_err()
         );
         assert_eq!(store.mode().await.unwrap(), Some(Mode::Active));
+    }
+
+    fn pause_entry() -> AuditEntry {
+        entry().resource_id("autosync_paused")
+    }
+
+    #[tokio::test]
+    async fn sync_paused_round_trip_audited_once() {
+        let (store, _dir) = test_store().await;
+        assert!(!store.sync_paused().await.unwrap());
+        // Absent counts as false: setting false writes nothing.
+        assert!(
+            !store
+                .set_sync_paused(false, t0(), pause_entry())
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .set_sync_paused(true, t0(), pause_entry())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .set_sync_paused(true, t0(), pause_entry())
+                .await
+                .unwrap()
+        );
+        assert!(store.sync_paused().await.unwrap());
+        assert_eq!(
+            changes_rows(store.read()).await,
+            vec![serde_json::json!({"autosync_paused": [false, true]})]
+        );
+        assert!(
+            store
+                .set_sync_paused(false, t0(), pause_entry())
+                .await
+                .unwrap()
+        );
+        assert!(!store.sync_paused().await.unwrap());
+        let rows = changes_rows(store.read()).await;
+        assert_eq!(
+            rows[1],
+            serde_json::json!({"autosync_paused": [true, false]})
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_stored_pause_is_an_error() {
+        let (store, _dir) = test_store().await;
+        sqlx::query(
+            "INSERT INTO settings (key, value, updated_at) VALUES ('autosync_paused', 'maybe', ?)",
+        )
+        .bind(to_db(t0()))
+        .execute(store.write())
+        .await
+        .unwrap();
+        assert!(store.sync_paused().await.is_err());
     }
 }

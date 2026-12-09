@@ -18,9 +18,9 @@ use ports::{
     ActionResult, AuditLog, AuditPage, AuditQuery, BusMessage, Classifier, ClassifierError,
     ClassifierOutcome, ClassifierSpendRepository, ClassifyRequest, Clock, DeviceRepository,
     EventBus, Inserted, JobRepository, KnownSenders, MailRepository, MonthSpend, NewDevice, NewJob,
-    NewMail, NewPairingCode, RecordError, RepositoryError, SecretGenerator, SettingsRepository,
-    StoredPattern, TagDeleted, TagRepository, TagUpdate, TagWriteError, TrustedSenderRepository,
-    TrustedSenderWriteError,
+    NewMail, NewPairingCode, PendingMail, RecordError, RepositoryError, SecretGenerator,
+    SettingsRepository, StoredPattern, TagDeleted, TagRepository, TagUpdate, TagWriteError,
+    TrustedSenderRepository, TrustedSenderWriteError,
 };
 
 /// A clock that stays at the instant it is given until moved.
@@ -433,6 +433,27 @@ impl EventBus for RecordingBus {
     }
 }
 
+/// A [`SyncWaker`](ports::SyncWaker) that counts its wakes.
+#[derive(Debug, Default)]
+pub struct RecordingWaker(std::sync::atomic::AtomicUsize);
+
+impl RecordingWaker {
+    pub fn new() -> RecordingWaker {
+        RecordingWaker::default()
+    }
+
+    /// How many times the loop was woken.
+    pub fn wakes(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl ports::SyncWaker for RecordingWaker {
+    fn wake(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[derive(Debug, Default)]
 struct SettingsState {
     language: Option<Language>,
@@ -440,6 +461,7 @@ struct SettingsState {
     mode: Option<String>,
     sets: usize,
     mode_sets: usize,
+    sync_paused: bool,
     audit: Vec<AuditEntry>,
     fail_reads: bool,
     fail_writes: bool,
@@ -518,6 +540,37 @@ impl SettingsRepository for InMemorySettings {
         state.audit.push(audit.changes(changes));
         state.language = Some(language);
         state.sets += 1;
+        Ok(true)
+    }
+
+    async fn sync_paused(&self) -> Result<bool, RepositoryError> {
+        let state = self.0.lock().unwrap();
+        if state.fail_reads {
+            return Err(RepositoryError("settings read failed".into()));
+        }
+        Ok(state.sync_paused)
+    }
+
+    async fn set_sync_paused(
+        &self,
+        paused: bool,
+        _at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if state.fail_writes {
+            return Err(RepositoryError("settings write failed".into()));
+        }
+        if state.sync_paused == paused {
+            return Ok(false);
+        }
+        let changes = Changes::diff([(
+            "autosync_paused",
+            AuditValue::Bool(state.sync_paused),
+            AuditValue::Bool(paused),
+        )]);
+        state.audit.push(audit.changes(changes));
+        state.sync_paused = paused;
         Ok(true)
     }
 
@@ -1330,21 +1383,22 @@ struct MailState {
     mails: Vec<ports::FetchedMail>,
     calls: Vec<String>,
     fail_next: Option<ports::MailProviderError>,
-    /// Fails the next call whose line starts with the prefix.
-    fail_on: Option<(String, ports::MailProviderError)>,
+    /// Fails the next call whose line starts with the prefix, each entry
+    /// once, in order.
+    fail_on: Vec<(String, ports::MailProviderError)>,
 }
 
 impl MailState {
     /// Records the call, then fails it when `fail_next` is armed, or when
     /// `fail_on` names it.
     fn enter(&mut self, call: String) -> Result<(), ports::MailProviderError> {
-        if self
+        if let Some(at) = self
             .fail_on
-            .as_ref()
-            .is_some_and(|(prefix, _)| call.starts_with(prefix.as_str()))
+            .iter()
+            .position(|(prefix, _)| call.starts_with(prefix.as_str()))
         {
             self.calls.push(call);
-            return Err(self.fail_on.take().map(|(_, error)| error).unwrap());
+            return Err(self.fail_on.remove(at).1);
         }
         self.calls.push(call);
         match self.fail_next.take() {
@@ -1414,9 +1468,14 @@ impl FakeMailProvider {
 
     /// Fails the next call whose [`calls`](Self::calls) line starts with
     /// `prefix` (`"move_to"`), once, and lets the others through: to fail a
-    /// write that follows a fetch inside one use case.
+    /// write that follows a fetch inside one use case. Each call arms one
+    /// more failure; the first armed prefix that matches is used.
     pub fn fail_on(&self, prefix: &str, error: ports::MailProviderError) {
-        self.0.lock().unwrap().fail_on = Some((prefix.to_owned(), error));
+        self.0
+            .lock()
+            .unwrap()
+            .fail_on
+            .push((prefix.to_owned(), error));
     }
 }
 
@@ -1555,22 +1614,42 @@ impl ports::MailProvider for FakeMailProvider {
 
 /// A connector whose `open` returns one given [`FakeMailProvider`] and
 /// records the account ids it was asked for.
-#[derive(Debug)]
 pub struct FakeMailConnector {
-    provider: std::sync::Arc<FakeMailProvider>,
+    provider: std::sync::Arc<dyn ports::MailProvider>,
     opened: Mutex<Vec<AccountId>>,
+    fail_next: Mutex<Option<ports::MailProviderError>>,
 }
 
 impl FakeMailConnector {
     pub fn new(provider: std::sync::Arc<FakeMailProvider>) -> FakeMailConnector {
+        FakeMailConnector::over(provider)
+    }
+
+    /// A connector that opens any provider, such as a wrapper around a
+    /// [`FakeMailProvider`].
+    pub fn over(provider: std::sync::Arc<dyn ports::MailProvider>) -> FakeMailConnector {
         FakeMailConnector {
             provider,
             opened: Mutex::new(Vec::new()),
+            fail_next: Mutex::new(None),
         }
     }
 
     pub fn opened(&self) -> Vec<AccountId> {
         self.opened.lock().unwrap().clone()
+    }
+
+    /// Makes the next `open` fail with `error`, once.
+    pub fn fail_next(&self, error: ports::MailProviderError) {
+        *self.fail_next.lock().unwrap() = Some(error);
+    }
+}
+
+impl std::fmt::Debug for FakeMailConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeMailConnector")
+            .field("opened", &self.opened)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1582,6 +1661,9 @@ impl ports::MailConnector for FakeMailConnector {
         _credentials: ports::ProviderCredentials,
     ) -> Result<std::sync::Arc<dyn ports::MailProvider>, ports::MailProviderError> {
         self.opened.lock().unwrap().push(account);
+        if let Some(error) = self.fail_next.lock().unwrap().take() {
+            return Err(error);
+        }
         Ok(self.provider.clone())
     }
 }
@@ -1610,6 +1692,10 @@ struct MailsState {
     gone: Vec<AccountId>,
     vanish_on_record: bool,
     already_known_on_insert: bool,
+    /// Rows set with `set_pending`, replacing the derived ones by id.
+    pending: Vec<PendingMail>,
+    /// Every `record_action` that was accepted, in order.
+    recorded: Vec<(MailId, ActionResult, Option<AuditEntry>)>,
 }
 
 /// A [`MailRepository`] in memory: rows in insertion order, with the audit
@@ -1646,6 +1732,15 @@ impl InMemoryMails {
         self.0.lock().unwrap().already_known_on_insert = true;
     }
 
+    /// Makes `mail` the pending mail with its id, replacing the one
+    /// derived from the stored row; an id not stored is listed for every
+    /// account.
+    pub fn set_pending(&self, mail: PendingMail) {
+        let mut state = self.0.lock().unwrap();
+        state.pending.retain(|p| p.id != mail.id);
+        state.pending.push(mail);
+    }
+
     /// The stored mails with the result recorded for each, if any.
     pub fn rows(&self) -> Vec<(MailId, NewMail, Option<ActionResult>)> {
         self.0.lock().unwrap().rows.clone()
@@ -1654,6 +1749,26 @@ impl InMemoryMails {
     /// The audit entries written with the mails, oldest first.
     pub fn audit(&self) -> Vec<AuditEntry> {
         self.0.lock().unwrap().audit.clone()
+    }
+
+    /// Every result recorded, also for a row set with `set_pending`.
+    pub fn recorded(&self) -> Vec<(MailId, ActionResult)> {
+        let state = self.0.lock().unwrap();
+        state
+            .recorded
+            .iter()
+            .map(|(id, result, _)| (*id, result.clone()))
+            .collect()
+    }
+
+    /// The audit entry (or its absence) of every recorded result.
+    pub fn recorded_entries(&self) -> Vec<(MailId, Option<AuditEntry>)> {
+        let state = self.0.lock().unwrap();
+        state
+            .recorded
+            .iter()
+            .map(|(id, _, entry)| (*id, entry.clone()))
+            .collect()
     }
 }
 
@@ -1672,6 +1787,62 @@ impl MailRepository for InMemoryMails {
             .rows
             .iter()
             .any(|(_, mail, _)| mail.meta.account == account && &mail.meta.provider_id == id))
+    }
+
+    async fn known(
+        &self,
+        account: AccountId,
+        ids: &[ProviderMailId],
+    ) -> Result<std::collections::HashSet<ProviderMailId>, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        Ok(state
+            .rows
+            .iter()
+            .filter(|(_, mail, _)| mail.meta.account == account)
+            .map(|(_, mail, _)| &mail.meta.provider_id)
+            .filter(|id| ids.contains(id))
+            .cloned()
+            .collect())
+    }
+
+    async fn pending(&self, account: AccountId) -> Result<Vec<PendingMail>, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let mut pending = Vec::new();
+        for (id, mail, result) in &state.rows {
+            if mail.meta.account != account
+                || result.is_some()
+                || mail.action_status != Some(domain::ActionStatus::Pending)
+            {
+                continue;
+            }
+            let (Some(domain::Category::Tag(category)), Some(action)) =
+                (&mail.category, mail.action)
+            else {
+                continue;
+            };
+            pending.push(PendingMail {
+                id: *id,
+                provider_id: mail.meta.provider_id.clone(),
+                location: mail.meta.location.clone(),
+                category: category.clone(),
+                action,
+                subject: mail.meta.subject.clone(),
+                model: mail.usage.as_ref().and_then(|u| u.model.clone()),
+            });
+        }
+        for set in &state.pending {
+            match pending.iter_mut().find(|p| p.id == set.id) {
+                Some(slot) => *slot = set.clone(),
+                None => pending.push(set.clone()),
+            }
+        }
+        Ok(pending)
     }
 
     async fn insert(
@@ -1716,12 +1887,14 @@ impl MailRepository for InMemoryMails {
         if state.vanish_on_record {
             return Err(RecordError::NotFound);
         }
-        let row = state
-            .rows
-            .iter_mut()
-            .find(|(row_id, _, _)| *row_id == id)
-            .ok_or(RecordError::NotFound)?;
-        row.2 = Some(result);
+        let listed = state.pending.iter().any(|p| p.id == id);
+        state.pending.retain(|p| p.id != id);
+        match state.rows.iter_mut().find(|(row_id, _, _)| *row_id == id) {
+            Some(row) => row.2 = Some(result.clone()),
+            None if listed => {}
+            None => return Err(RecordError::NotFound),
+        }
+        state.recorded.push((id, result, audit.clone()));
         if let Some(entry) = audit {
             state.audit.push(entry);
         }
@@ -1767,6 +1940,8 @@ struct AccountsState {
     fail_next: Option<RepositoryError>,
     /// `(limit, deleted)` of each `delete_mails`, in order.
     deletions: Vec<(u32, u64)>,
+    /// How many times `record_sync` was called.
+    record_syncs: usize,
 }
 
 impl AccountsState {
@@ -1814,9 +1989,22 @@ impl InMemoryAccounts {
         self.0.lock().unwrap().audit.clone()
     }
 
+    /// The `last_sync_at` and `last_error` of an account, `(None, None)`
+    /// for an unknown id.
+    pub fn synced(&self, id: AccountId) -> (Option<DateTime<Utc>>, Option<String>) {
+        self.0.lock().unwrap().row(id).map_or((None, None), |r| {
+            (r.account.last_sync_at, r.account.last_error.clone())
+        })
+    }
+
     /// The `(limit, deleted)` of each `delete_mails` call, in order.
     pub fn deletions(&self) -> Vec<(u32, u64)> {
         self.0.lock().unwrap().deletions.clone()
+    }
+
+    /// How many times `record_sync` was called, whatever it changed.
+    pub fn record_sync_calls(&self) -> usize {
+        self.0.lock().unwrap().record_syncs
     }
 }
 
@@ -1961,6 +2149,29 @@ impl ports::AccountRepository for InMemoryAccounts {
         row.account.last_error = Some(code.to_owned());
         s.audit.push(audit);
         Ok(true)
+    }
+
+    async fn record_sync(
+        &self,
+        id: AccountId,
+        at: Option<DateTime<Utc>>,
+        last_error: Option<&str>,
+    ) -> Result<bool, RepositoryError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        s.record_syncs += 1;
+        let Some(row) = s.row(id) else {
+            return Ok(false);
+        };
+        if row.removing || row.credentials.is_none() {
+            return Ok(false);
+        }
+        if at.is_some() {
+            row.account.last_sync_at = at;
+        }
+        let changed = row.account.last_error.as_deref() != last_error;
+        row.account.last_error = last_error.map(str::to_owned);
+        Ok(changed)
     }
 
     async fn begin_removal(
@@ -2242,5 +2453,99 @@ mod account_fakes_tests {
         )
         .await;
         assert!(matches!(raced, futures_util::future::Either::Right(_)));
+    }
+}
+
+/// A [`ports::SyncStateRepository`] in memory: the default state until
+/// written, one entry per account and folder.
+#[derive(Debug, Default)]
+pub struct InMemorySyncState(Mutex<HashMap<(AccountId, domain::SyncFolder), ports::SyncState>>);
+
+impl InMemorySyncState {
+    pub fn new() -> std::sync::Arc<InMemorySyncState> {
+        std::sync::Arc::new(InMemorySyncState::default())
+    }
+
+    /// The stored state, the default one when nothing was written.
+    pub fn state(&self, account: AccountId, folder: domain::SyncFolder) -> ports::SyncState {
+        self.0
+            .lock()
+            .unwrap()
+            .get(&(account, folder))
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl ports::SyncStateRepository for InMemorySyncState {
+    async fn get(
+        &self,
+        account: AccountId,
+        folder: domain::SyncFolder,
+    ) -> Result<ports::SyncState, RepositoryError> {
+        Ok(self.state(account, folder))
+    }
+
+    async fn set_days(
+        &self,
+        account: AccountId,
+        folder: domain::SyncFolder,
+        days: u32,
+    ) -> Result<(), RepositoryError> {
+        self.0
+            .lock()
+            .unwrap()
+            .entry((account, folder))
+            .or_default()
+            .days = days;
+        Ok(())
+    }
+
+    async fn set_retry_from(
+        &self,
+        account: AccountId,
+        folder: domain::SyncFolder,
+        retry_from: Option<DateTime<Utc>>,
+    ) -> Result<(), RepositoryError> {
+        self.0
+            .lock()
+            .unwrap()
+            .entry((account, folder))
+            .or_default()
+            .retry_from = retry_from;
+        Ok(())
+    }
+}
+
+/// The sync settings of the tests: the defaults of the configuration
+/// (poll 60 s, backfill 3 days, junk 30, index 90, 200 mails per cycle).
+pub fn sync_policy() -> domain::SyncPolicy {
+    domain::SyncPolicy {
+        poll_interval: std::time::Duration::from_secs(60),
+        backfill_days: 3,
+        junk_days: 30,
+        index_days: 90,
+        index_per_cycle: 200,
+    }
+}
+
+/// A [`ports::StopSignal`] the test raises with [`stop`](Self::stop).
+#[derive(Debug, Default)]
+pub struct StopFlag(std::sync::atomic::AtomicBool);
+
+impl StopFlag {
+    pub fn new() -> StopFlag {
+        StopFlag::default()
+    }
+
+    pub fn stop(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl ports::StopSignal for StopFlag {
+    fn stopped(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
     }
 }

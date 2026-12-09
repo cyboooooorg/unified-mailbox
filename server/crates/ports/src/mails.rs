@@ -6,11 +6,13 @@
 //! take the audit entry of the change so the adapter writes it in the
 //! same transaction.
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
     AccountId, ActionStatus, AiOutcome, AuditEntry, Category, Classification, Location, MailId,
-    MailMeta, MessageKey, PlannedAction, ProviderMailId, Review,
+    MailMeta, MessageKey, PlannedAction, ProviderMailId, Review, TagKey,
 };
 
 use crate::classifier::Billing;
@@ -58,6 +60,21 @@ pub enum Inserted {
     AccountGone,
 }
 
+/// A stored mail whose planned move was not applied yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingMail {
+    pub id: MailId,
+    pub provider_id: ProviderMailId,
+    /// Where the mail was stored, to look it up again.
+    pub location: Location,
+    /// The tag it was sorted into: a pending row always has a live one.
+    pub category: TagKey,
+    pub action: PlannedAction,
+    pub subject: String,
+    /// The model that classified it, when one did.
+    pub model: Option<String>,
+}
+
 /// How a planned move ended, to record on the stored mail.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActionResult {
@@ -88,6 +105,17 @@ pub trait MailRepository: Send + Sync {
         account: AccountId,
         id: &ProviderMailId,
     ) -> Result<bool, RepositoryError>;
+
+    /// The ids among `ids` the account already stores.
+    async fn known(
+        &self,
+        account: AccountId,
+        ids: &[ProviderMailId],
+    ) -> Result<HashSet<ProviderMailId>, RepositoryError>;
+
+    /// The account's mails whose planned move is still pending, oldest
+    /// first.
+    async fn pending(&self, account: AccountId) -> Result<Vec<PendingMail>, RepositoryError>;
 
     /// Stores the mail and, in the same transaction, `audit`, whose
     /// `resource_id` the adapter sets to the new id.

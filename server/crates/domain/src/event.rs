@@ -21,4 +21,7 @@ pub enum Event {
     /// The monthly classifier budget crossed a threshold: clients reload
     /// the classifier status.
     ClassifierBudget(BudgetAlert),
+    /// The sync state changed (a cycle ended, pause toggled): clients
+    /// reload what the sync shows.
+    SyncChanged,
 }

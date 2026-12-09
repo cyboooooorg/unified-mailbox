@@ -76,6 +76,17 @@ pub trait AccountRepository: Send + Sync {
         audit: AuditEntry,
     ) -> Result<bool, RepositoryError>;
 
+    /// Records a sync cycle's end: sets `last_sync_at` when `at` is
+    /// `Some` and `last_error` to `last_error`, in one statement that
+    /// leaves an account without credentials (a reconnect code stays)
+    /// or being removed untouched. Returns whether `last_error` changed.
+    async fn record_sync(
+        &self,
+        id: AccountId,
+        at: Option<DateTime<Utc>>,
+        last_error: Option<&str>,
+    ) -> Result<bool, RepositoryError>;
+
     /// Sets `removing_at` with `audit`; false for an unknown id or one
     /// already being removed.
     async fn begin_removal(

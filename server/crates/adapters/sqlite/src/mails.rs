@@ -3,13 +3,22 @@
 //! Each write goes with its audit entry in one transaction, so the log
 //! never misses a change nor records one that was rolled back.
 
-use domain::{AccountId, AuditEntry, Category, MailId, ProviderMailId, TagKey};
-use ports::{ActionResult, Inserted, MailRepository, NewMail, RecordError, RepositoryError};
+use std::collections::HashSet;
+
+use domain::{
+    AccountId, AuditEntry, Category, Location, MailId, PlannedAction, ProviderMailId, TagKey,
+};
+use ports::{
+    ActionResult, Inserted, MailRepository, NewMail, PendingMail, RecordError, RepositoryError,
+};
 use sqlx::SqliteConnection;
 
 use crate::Store;
 use crate::audit::insert_entry;
 use crate::time::to_db;
+
+/// Ids per `IN (…)` query, far under SQLite's bound-variable limit.
+const KNOWN_CHUNK: usize = 500;
 
 fn fail(err: impl std::error::Error + Send + Sync + 'static) -> RepositoryError {
     RepositoryError(Box::new(err))
@@ -50,6 +59,72 @@ impl MailRepository for Store {
         .fetch_one(self.read())
         .await
         .map_err(fail)
+    }
+
+    async fn known(
+        &self,
+        account: AccountId,
+        ids: &[ProviderMailId],
+    ) -> Result<HashSet<ProviderMailId>, RepositoryError> {
+        let mut known = HashSet::new();
+        for chunk in ids.chunks(KNOWN_CHUNK) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT provider_id FROM mails WHERE account_id = ? AND provider_id IN ({marks})"
+            );
+            let mut query = sqlx::query_scalar::<_, String>(&sql).bind(account.get());
+            for id in chunk {
+                query = query.bind(id.as_str());
+            }
+            for found in query.fetch_all(self.read()).await.map_err(fail)? {
+                known.insert(ProviderMailId::new(found).map_err(fail)?);
+            }
+        }
+        Ok(known)
+    }
+
+    async fn pending(&self, account: AccountId) -> Result<Vec<PendingMail>, RepositoryError> {
+        type Row = (
+            i64,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT id, provider_id, location, folder_path, category, action, subject, model \
+             FROM mails WHERE account_id = ? AND action_status = 'pending' ORDER BY id",
+        )
+        .bind(account.get())
+        .fetch_all(self.read())
+        .await
+        .map_err(fail)?;
+        rows.into_iter()
+            .map(
+                |(id, provider_id, location, path, category, action, subject, model)| {
+                    let corrupt = || RepositoryError("stored pending mail is invalid".into());
+                    Ok(PendingMail {
+                        id: MailId::new(id),
+                        provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
+                        location: Location::from_stored(&location, path.as_deref())
+                            .map_err(fail)?,
+                        category: category
+                            .as_deref()
+                            .and_then(|c| TagKey::from_stored(c).ok())
+                            .ok_or_else(corrupt)?,
+                        action: action
+                            .as_deref()
+                            .and_then(PlannedAction::from_code)
+                            .ok_or_else(corrupt)?,
+                        subject,
+                        model,
+                    })
+                },
+            )
+            .collect()
     }
 
     async fn insert(
@@ -666,6 +741,106 @@ mod tests {
             sorted(&entry.actor.detail),
             sorted(&classified_entry().actor.detail)
         );
+        store.close().await;
+    }
+
+    fn pid(raw: &str) -> ProviderMailId {
+        ProviderMailId::new(raw).unwrap()
+    }
+
+    #[tokio::test]
+    async fn known_spans_more_than_one_chunk() {
+        let (store, _dir, a) = store_with_account().await;
+        let mut tx = store.write().begin().await.unwrap();
+        for n in 0..501 {
+            sqlx::query(
+                "INSERT INTO mails (account_id, provider_id, received_at, subject, \
+                 recipients, dmarc_passed, body, location, source, locked, locked_remote) \
+                 VALUES (?, ?, ?, 's', '[]', 0, '', 'inbox', 'inbox', 0, 0)",
+            )
+            .bind(a.get())
+            .bind(format!("m{n}"))
+            .bind(to_db(t0()))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        // More ids than SQLite binds in one statement (32,766 by default):
+        // only chunked queries answer.
+        let ids: Vec<_> = (0..33_000).map(|n| pid(&format!("m{n}"))).collect();
+        let known = store.known(a, &ids).await.unwrap();
+        assert_eq!(known.len(), 501);
+        assert!(known.contains(&pid("m500")));
+        assert!(!known.contains(&pid("m501")));
+        // Another account's mails are not known.
+        assert!(
+            store
+                .known(AccountId::new(999), &ids)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.known(a, &[]).await.unwrap().is_empty());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn pending_lists_only_pending_rows() {
+        let (store, _dir, a) = store_with_account().await;
+        let first = stored(&store, a, "m1").await;
+        let done = stored(&store, a, "m2").await;
+        store
+            .record_action(done, result(Location::Junk, None), None)
+            .await
+            .unwrap();
+        let mut unplanned = classified(a, "m3");
+        unplanned.action = None;
+        unplanned.action_status = None;
+        store.insert(unplanned, None).await.unwrap();
+        // Another account's pending mail stays out.
+        let other = AccountId::new(
+            account(store.write(), "gmail", "bob@example.test")
+                .await
+                .unwrap(),
+        );
+        stored(&store, other, "m4").await;
+
+        let pending = store.pending(a).await.unwrap();
+        assert_eq!(
+            pending,
+            vec![PendingMail {
+                id: first,
+                provider_id: pid("m1"),
+                location: Location::Inbox,
+                category: TagKey::from_stored("spam").unwrap(),
+                action: PlannedAction::Junk,
+                subject: "Hello".into(),
+                model: Some("model-a".into()),
+            }]
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn pending_rejects_a_row_without_a_live_tag() {
+        let (store, _dir, a) = store_with_account().await;
+        let mut refused = classified(a, "m1");
+        refused.category = Some(Category::Unknown);
+        store.insert(refused, None).await.unwrap();
+        assert!(store.pending(a).await.is_err());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn record_action_turns_pending_into_simulated() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        assert_eq!(store.pending(a).await.unwrap().len(), 1);
+        let mut simulated = result(Location::Inbox, None);
+        simulated.status = ActionStatus::Simulated;
+        store.record_action(id, simulated, None).await.unwrap();
+        assert!(store.pending(a).await.unwrap().is_empty());
         store.close().await;
     }
 }

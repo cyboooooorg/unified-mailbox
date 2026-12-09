@@ -871,3 +871,19 @@ async fn mail_processing_columns_are_checked() {
     // NULL stays valid: a mail not processed yet.
     mail(w, a, &[]).await.unwrap();
 }
+
+#[tokio::test]
+async fn migration_keeps_existing_sync_state_rows() {
+    let dir = tempfile::TempDir::new().unwrap();
+    database_at_version(&dir, 9).await;
+    let store = crate::store::Store::open(crate::store::config(&dir))
+        .await
+        .unwrap();
+    let row: (i64, i64, Option<String>) =
+        sqlx::query_as("SELECT count(*), min(days), min(retry_from) FROM sync_state")
+            .fetch_one(store.write())
+            .await
+            .unwrap();
+    assert_eq!(row, (1, 90, None));
+    store.close().await;
+}

@@ -2,18 +2,19 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use domain::{
-    AccountId, AuditRetention, ClassifierIdentity, Mode, ProviderMailId, SpamPolicy, TagKey,
-    TrustedPattern,
+    AccountId, AuditRetention, ClassifierIdentity, Mode, ProviderMailId, SpamPolicy, SyncPolicy,
+    TagKey, TrustedPattern,
 };
 
 use crate::accounts::PendingAuthorizations;
 use crate::classifier::{ClassifierGate, MailFailures};
 use crate::jobs::UnsavedJobEnds;
 use crate::mail::MailConnectors;
+use crate::sync::SyncRuntime;
 use ports::{
     AccountRepository, AuditLog, ClassifierSpendRepository, Clock, DeviceRepository, EventBus,
     JobRepository, KnownSenders, MailRepository, SecretGenerator, SettingsRepository, Sleeper,
-    TagRepository, TrustedSenderRepository,
+    SyncStateRepository, SyncWaker, TagRepository, TrustedSenderRepository,
 };
 
 /// What the use cases need, injected by `app`.
@@ -62,4 +63,13 @@ pub struct Deps {
     pub classifier_identity: ClassifierIdentity,
     /// Classification failures per mail, in memory, shared by every run.
     pub mail_failures: Arc<MailFailures<(AccountId, ProviderMailId)>>,
+    /// How far each folder of each account is indexed.
+    pub sync_state: Arc<dyn SyncStateRepository>,
+    /// `POLL_INTERVAL`, `BACKFILL_DAYS`, `JUNK_DAYS`, `INDEX_DAYS` and
+    /// `INDEX_PER_CYCLE`: what the sync loop reads.
+    pub sync_policy: SyncPolicy,
+    /// The sync loop's in-memory state, shared by every pass.
+    pub sync: Arc<SyncRuntime>,
+    /// Wakes the sync loop out of its wait.
+    pub waker: Arc<dyn SyncWaker>,
 }

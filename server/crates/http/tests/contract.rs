@@ -88,17 +88,20 @@ fn contract_is_user_facing() {
             r#"get /api/v1/jobs/{id} "get_job""#,
             r#"get /api/v1/settings/language "get_language""#,
             r#"get /api/v1/settings/mode "get_mode""#,
+            r#"get /api/v1/sync "get_sync""#,
             r#"get /api/v1/tags "list_tags""#,
             r#"get /api/v1/trusted-senders "list_trusted_senders""#,
             r#"post /api/v1/accounts/connect "connect_account""#,
             r#"post /api/v1/accounts/{id}/reconnect "reconnect_account""#,
             r#"post /api/v1/devices/pairing-codes "create_pairing_code""#,
             r#"post /api/v1/pairing "pair_device""#,
+            r#"post /api/v1/sync "request_sync""#,
             r#"post /api/v1/tags "create_tag""#,
             r#"post /api/v1/trusted-senders "add_trusted_sender""#,
             r#"put /api/v1/accounts/{id}/history "set_account_history""#,
             r#"put /api/v1/settings/language "set_language""#,
             r#"put /api/v1/settings/mode "set_mode""#,
+            r#"put /api/v1/sync/paused "set_sync_paused""#,
             r#"put /api/v1/tags/{key} "update_tag""#,
         ]
     );
@@ -149,6 +152,7 @@ fn event_schema_is_a_tagged_one_of() {
             "job",
             "resync",
             "settings_changed",
+            "sync_changed",
             "tags_changed",
             "trusted_senders_changed"
         ]

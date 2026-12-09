@@ -174,6 +174,10 @@ fn harness_full(
             spam_policy: application::testing::spam_policy(),
             classifier_identity: application::testing::classifier_identity(),
             mail_failures: Default::default(),
+            sync_state: application::testing::InMemorySyncState::new(),
+            sync_policy: application::testing::sync_policy(),
+            sync: Default::default(),
+            waker: std::sync::Arc::new(application::testing::RecordingWaker::new()),
         },
         shutdown_rx,
     );
