@@ -1865,7 +1865,7 @@
               "string",
               "null"
             ],
-            "description": "Always present: `null`, or the snake_case code of the last failure,\nnever a provider message. An open set that grows with the\nproviders: `gmail_invalid_grant` (the grant was revoked or\nexpired), `secret_undecryptable` (the server's encryption key\nchanged); show a generic message for an unknown code. Cleared by\na successful connect."
+            "description": "Always present: `null`, or the snake_case code of the last failure,\nnever a provider message. Two kinds, both an open set that grows\nwith the providers; show a generic message for an unknown code.\n\nWith `status` `needs_reconnect`, why the account must be connected\nagain: a provider detail such as `gmail_invalid_grant` (the grant\nwas revoked or expired), or `secret_undecryptable` (the server's\nencryption key changed). Cleared by a successful connect.\n\nWith `status` `connected`, how the last sync pass ended:\n`provider_unavailable` (the provider could not be reached),\n`mails_failed` (some mails could not be processed),\n`classifier_paused` (mails wait for the classifier). Cleared by the\nnext clean pass."
           },
           "last_sync_at": {
             "type": [

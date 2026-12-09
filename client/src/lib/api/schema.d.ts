@@ -451,11 +451,19 @@ export interface components {
             id: number;
             /**
              * @description Always present: `null`, or the snake_case code of the last failure,
-             *     never a provider message. An open set that grows with the
-             *     providers: `gmail_invalid_grant` (the grant was revoked or
-             *     expired), `secret_undecryptable` (the server's encryption key
-             *     changed); show a generic message for an unknown code. Cleared by
-             *     a successful connect.
+             *     never a provider message. Two kinds, both an open set that grows
+             *     with the providers; show a generic message for an unknown code.
+             *
+             *     With `status` `needs_reconnect`, why the account must be connected
+             *     again: a provider detail such as `gmail_invalid_grant` (the grant
+             *     was revoked or expired), or `secret_undecryptable` (the server's
+             *     encryption key changed). Cleared by a successful connect.
+             *
+             *     With `status` `connected`, how the last sync pass ended:
+             *     `provider_unavailable` (the provider could not be reached),
+             *     `mails_failed` (some mails could not be processed),
+             *     `classifier_paused` (mails wait for the classifier). Cleared by the
+             *     next clean pass.
              */
             last_error: string | null;
             /**
