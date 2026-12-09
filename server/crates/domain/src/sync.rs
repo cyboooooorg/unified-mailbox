@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use chrono::TimeDelta;
 
+use crate::audit::coded_enum;
 use crate::mail::Location;
 
 /// A folder the sync loop reads.
@@ -24,6 +25,15 @@ impl SyncFolder {
             Self::Inbox => Location::Inbox,
             Self::Junk => Location::Junk,
         }
+    }
+}
+
+coded_enum! {
+    /// Why an account's last sync did not fully succeed.
+    SyncError {
+        ProviderUnavailable => "provider_unavailable",
+        MailsFailed => "mails_failed",
+        ClassifierPaused => "classifier_paused",
     }
 }
 
@@ -93,6 +103,14 @@ mod tests {
         let p = policy(90, 3);
         assert_eq!(p.ask_window(SyncFolder::Inbox), TimeDelta::days(3));
         assert_eq!(p.ask_window(SyncFolder::Junk), TimeDelta::days(30));
+    }
+
+    #[test]
+    fn sync_error_codes_round_trip() {
+        for code in ["provider_unavailable", "mails_failed", "classifier_paused"] {
+            assert_eq!(SyncError::from_code(code).unwrap().code(), code);
+        }
+        assert!(SyncError::from_code("nope").is_none());
     }
 
     #[test]

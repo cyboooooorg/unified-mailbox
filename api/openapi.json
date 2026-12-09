@@ -2238,6 +2238,21 @@
           },
           {
             "type": "object",
+            "description": "The sync state changed: reload the accounts and the sync status.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "sync_changed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "The subscriber missed events: reload what is shown. The stream ends\nright after it; reconnect.",
             "required": [
               "type"

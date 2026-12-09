@@ -149,6 +149,7 @@ fn event_schema_is_a_tagged_one_of() {
             "job",
             "resync",
             "settings_changed",
+            "sync_changed",
             "tags_changed",
             "trusted_senders_changed"
         ]

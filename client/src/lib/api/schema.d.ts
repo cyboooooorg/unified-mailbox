@@ -612,6 +612,9 @@ export interface components {
             type: "classifier_budget";
         } | {
             /** @enum {string} */
+            type: "sync_changed";
+        } | {
+            /** @enum {string} */
             type: "resync";
         };
         HealthDto: {
