@@ -1644,6 +1644,8 @@ struct MailsState {
     already_known_on_insert: bool,
     /// Rows set with `set_pending`, replacing the derived ones by id.
     pending: Vec<PendingMail>,
+    /// Every `record_action` that was accepted, in order.
+    recorded: Vec<(MailId, ActionResult, Option<AuditEntry>)>,
 }
 
 /// A [`MailRepository`] in memory: rows in insertion order, with the audit
@@ -1697,6 +1699,26 @@ impl InMemoryMails {
     /// The audit entries written with the mails, oldest first.
     pub fn audit(&self) -> Vec<AuditEntry> {
         self.0.lock().unwrap().audit.clone()
+    }
+
+    /// Every result recorded, also for a row set with `set_pending`.
+    pub fn recorded(&self) -> Vec<(MailId, ActionResult)> {
+        let state = self.0.lock().unwrap();
+        state
+            .recorded
+            .iter()
+            .map(|(id, result, _)| (*id, result.clone()))
+            .collect()
+    }
+
+    /// The audit entry (or its absence) of every recorded result.
+    pub fn recorded_entries(&self) -> Vec<(MailId, Option<AuditEntry>)> {
+        let state = self.0.lock().unwrap();
+        state
+            .recorded
+            .iter()
+            .map(|(id, _, entry)| (*id, entry.clone()))
+            .collect()
     }
 }
 
@@ -1815,12 +1837,14 @@ impl MailRepository for InMemoryMails {
         if state.vanish_on_record {
             return Err(RecordError::NotFound);
         }
-        let row = state
-            .rows
-            .iter_mut()
-            .find(|(row_id, _, _)| *row_id == id)
-            .ok_or(RecordError::NotFound)?;
-        row.2 = Some(result);
+        let listed = state.pending.iter().any(|p| p.id == id);
+        state.pending.retain(|p| p.id != id);
+        match state.rows.iter_mut().find(|(row_id, _, _)| *row_id == id) {
+            Some(row) => row.2 = Some(result.clone()),
+            None if listed => {}
+            None => return Err(RecordError::NotFound),
+        }
+        state.recorded.push((id, result, audit.clone()));
         if let Some(entry) = audit {
             state.audit.push(entry);
         }
