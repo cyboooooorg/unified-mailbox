@@ -5,6 +5,8 @@
 //! the use case lists the mailbox, matches the listing to the stored
 //! mails ([`match_listed`]), asks for a step, and applies it.
 
+use std::collections::{HashMap, HashSet};
+
 use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::mail::{Location, MessageKey, ProviderMailId};
@@ -168,18 +170,24 @@ pub fn located_step(stored: &Stored, located: Result<Location, Gone>) -> Reconci
 /// else by message key, unless that entry's id is another stored mail's
 /// (the entry then belongs to that mail).
 pub fn match_listed(stored: &[Stored], seen: &[Seen]) -> Vec<Option<usize>> {
+    // Hash indexes keep this linear; the first entry wins, as a scan would.
+    let stored_ids: HashSet<&ProviderMailId> = stored.iter().map(|m| &m.provider_id).collect();
+    let mut by_id: HashMap<&ProviderMailId, usize> = HashMap::new();
+    let mut by_key: HashMap<&MessageKey, usize> = HashMap::new();
+    for (i, s) in seen.iter().enumerate() {
+        by_id.entry(&s.provider_id).or_insert(i);
+        if let Some(key) = &s.key
+            && !stored_ids.contains(&s.provider_id)
+        {
+            by_key.entry(key).or_insert(i);
+        }
+    }
     stored
         .iter()
         .map(|mail| {
-            if let Some(i) = seen.iter().position(|s| s.provider_id == mail.provider_id) {
-                return Some(i);
-            }
-            let key = mail.message_key.as_ref()?;
-            seen.iter().position(|s| {
-                s.key.as_ref() == Some(key)
-                    && !stored
-                        .iter()
-                        .any(|other| other.provider_id == s.provider_id)
+            by_id.get(&mail.provider_id).copied().or_else(|| {
+                let key = mail.message_key.as_ref()?;
+                by_key.get(key).copied()
             })
         })
         .collect()
@@ -476,5 +484,20 @@ mod tests {
         ];
         let seen = [listed("b", Some("<k@example.test>"))];
         assert_eq!(match_listed(&stored, &seen), vec![None, Some(0)]);
+    }
+
+    #[test]
+    fn key_match_skips_stored_id_among_several_rows() {
+        // The first entry with the key is another row's; the second is free.
+        let stored = [
+            mail("a", Some("<k@example.test>")),
+            mail("b", None),
+            mail("c", None),
+        ];
+        let seen = [
+            listed("b", Some("<k@example.test>")),
+            listed("new", Some("<k@example.test>")),
+        ];
+        assert_eq!(match_listed(&stored, &seen), vec![Some(1), Some(0), None]);
     }
 }
