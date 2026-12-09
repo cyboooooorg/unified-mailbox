@@ -208,6 +208,40 @@ impl AccountRepository for Store {
         Ok(done)
     }
 
+    async fn record_sync(
+        &self,
+        id: AccountId,
+        at: Option<DateTime<Utc>>,
+        last_error: Option<&str>,
+    ) -> Result<bool, RepositoryError> {
+        // The write pool has one connection: nothing changes the row
+        // between the read of the previous error and the update.
+        let mut tx = self.write().begin().await.map_err(fail)?;
+        let before: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT last_error FROM accounts \
+             WHERE id = ? AND credentials IS NOT NULL AND removing_at IS NULL",
+        )
+        .bind(id.get())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(fail)?;
+        let Some(before) = before else {
+            return Ok(false);
+        };
+        sqlx::query(
+            "UPDATE accounts SET last_sync_at = COALESCE(?, last_sync_at), last_error = ? \
+             WHERE id = ? AND credentials IS NOT NULL AND removing_at IS NULL",
+        )
+        .bind(at.map(to_db))
+        .bind(last_error)
+        .bind(id.get())
+        .execute(&mut *tx)
+        .await
+        .map_err(fail)?;
+        tx.commit().await.map_err(fail)?;
+        Ok(before.as_deref() != last_error)
+    }
+
     async fn begin_removal(
         &self,
         id: AccountId,
@@ -618,5 +652,89 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    async fn sync_row(store: &Store, id: AccountId) -> (Option<String>, Option<String>) {
+        sqlx::query_as("SELECT last_sync_at, last_error FROM accounts WHERE id = ?")
+            .bind(id.get())
+            .fetch_one(store.read())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn record_sync_sets_the_time_and_reports_error_changes() {
+        let (store, _dir) = test_store().await;
+        let id = added(&store, "alice@example.com").await;
+        // No error before, none now: unchanged.
+        assert!(!store.record_sync(id, Some(t0()), None).await.unwrap());
+        assert_eq!(sync_row(&store, id).await, (Some(to_db(t0())), None));
+        assert!(
+            store
+                .record_sync(id, Some(t0()), Some("provider_unavailable"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .record_sync(id, Some(t0()), Some("provider_unavailable"))
+                .await
+                .unwrap()
+        );
+        // Clearing the error is a change too.
+        assert!(store.record_sync(id, Some(t0()), None).await.unwrap());
+        assert_eq!(sync_row(&store, id).await.1, None);
+        // An unknown account changes nothing.
+        assert!(
+            !store
+                .record_sync(AccountId::new(999), None, Some("x"))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn record_sync_without_at_keeps_last_sync_at() {
+        let (store, _dir) = test_store().await;
+        let id = added(&store, "alice@example.com").await;
+        store.record_sync(id, Some(t0()), None).await.unwrap();
+        assert!(
+            store
+                .record_sync(id, None, Some("mails_failed"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            sync_row(&store, id).await,
+            (Some(to_db(t0())), Some("mails_failed".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn record_sync_keeps_a_reconnect_code() {
+        let (store, _dir) = test_store().await;
+        let id = added(&store, "alice@example.com").await;
+        let e = entry(AuditAction::Disconnected).resource_id(id.get().to_string());
+        assert!(
+            store
+                .mark_for_reconnect(id, "invalid_grant", e)
+                .await
+                .unwrap()
+        );
+        assert!(!store.record_sync(id, None, None).await.unwrap());
+        assert!(!store.record_sync(id, Some(t0()), Some("x")).await.unwrap());
+        assert_eq!(
+            sync_row(&store, id).await,
+            (None, Some("invalid_grant".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn record_sync_skips_a_removing_account() {
+        let (store, _dir) = test_store().await;
+        let id = added(&store, "alice@example.com").await;
+        assert!(begin(&store, id).await);
+        assert!(!store.record_sync(id, Some(t0()), Some("x")).await.unwrap());
+        assert_eq!(sync_row(&store, id).await, (None, None));
     }
 }

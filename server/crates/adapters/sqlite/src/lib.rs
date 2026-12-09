@@ -15,6 +15,7 @@ mod secret;
 mod senders;
 mod settings;
 mod store;
+mod sync_state;
 mod tags;
 pub mod time;
 

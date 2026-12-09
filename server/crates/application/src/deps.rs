@@ -13,7 +13,7 @@ use crate::mail::MailConnectors;
 use ports::{
     AccountRepository, AuditLog, ClassifierSpendRepository, Clock, DeviceRepository, EventBus,
     JobRepository, KnownSenders, MailRepository, SecretGenerator, SettingsRepository, Sleeper,
-    TagRepository, TrustedSenderRepository,
+    SyncStateRepository, TagRepository, TrustedSenderRepository,
 };
 
 /// What the use cases need, injected by `app`.
@@ -62,4 +62,6 @@ pub struct Deps {
     pub classifier_identity: ClassifierIdentity,
     /// Classification failures per mail, in memory, shared by every run.
     pub mail_failures: Arc<MailFailures<(AccountId, ProviderMailId)>>,
+    /// How far each folder of each account is indexed.
+    pub sync_state: Arc<dyn SyncStateRepository>,
 }

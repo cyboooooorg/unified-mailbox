@@ -18,9 +18,9 @@ use ports::{
     ActionResult, AuditLog, AuditPage, AuditQuery, BusMessage, Classifier, ClassifierError,
     ClassifierOutcome, ClassifierSpendRepository, ClassifyRequest, Clock, DeviceRepository,
     EventBus, Inserted, JobRepository, KnownSenders, MailRepository, MonthSpend, NewDevice, NewJob,
-    NewMail, NewPairingCode, RecordError, RepositoryError, SecretGenerator, SettingsRepository,
-    StoredPattern, TagDeleted, TagRepository, TagUpdate, TagWriteError, TrustedSenderRepository,
-    TrustedSenderWriteError,
+    NewMail, NewPairingCode, PendingMail, RecordError, RepositoryError, SecretGenerator,
+    SettingsRepository, StoredPattern, TagDeleted, TagRepository, TagUpdate, TagWriteError,
+    TrustedSenderRepository, TrustedSenderWriteError,
 };
 
 /// A clock that stays at the instant it is given until moved.
@@ -440,6 +440,7 @@ struct SettingsState {
     mode: Option<String>,
     sets: usize,
     mode_sets: usize,
+    sync_paused: bool,
     audit: Vec<AuditEntry>,
     fail_reads: bool,
     fail_writes: bool,
@@ -518,6 +519,37 @@ impl SettingsRepository for InMemorySettings {
         state.audit.push(audit.changes(changes));
         state.language = Some(language);
         state.sets += 1;
+        Ok(true)
+    }
+
+    async fn sync_paused(&self) -> Result<bool, RepositoryError> {
+        let state = self.0.lock().unwrap();
+        if state.fail_reads {
+            return Err(RepositoryError("settings read failed".into()));
+        }
+        Ok(state.sync_paused)
+    }
+
+    async fn set_sync_paused(
+        &self,
+        paused: bool,
+        _at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if state.fail_writes {
+            return Err(RepositoryError("settings write failed".into()));
+        }
+        if state.sync_paused == paused {
+            return Ok(false);
+        }
+        let changes = Changes::diff([(
+            "autosync_paused",
+            AuditValue::Bool(state.sync_paused),
+            AuditValue::Bool(paused),
+        )]);
+        state.audit.push(audit.changes(changes));
+        state.sync_paused = paused;
         Ok(true)
     }
 
@@ -1610,6 +1642,8 @@ struct MailsState {
     gone: Vec<AccountId>,
     vanish_on_record: bool,
     already_known_on_insert: bool,
+    /// Rows set with `set_pending`, replacing the derived ones by id.
+    pending: Vec<PendingMail>,
 }
 
 /// A [`MailRepository`] in memory: rows in insertion order, with the audit
@@ -1646,6 +1680,15 @@ impl InMemoryMails {
         self.0.lock().unwrap().already_known_on_insert = true;
     }
 
+    /// Makes `mail` the pending mail with its id, replacing the one
+    /// derived from the stored row; an id not stored is listed for every
+    /// account.
+    pub fn set_pending(&self, mail: PendingMail) {
+        let mut state = self.0.lock().unwrap();
+        state.pending.retain(|p| p.id != mail.id);
+        state.pending.push(mail);
+    }
+
     /// The stored mails with the result recorded for each, if any.
     pub fn rows(&self) -> Vec<(MailId, NewMail, Option<ActionResult>)> {
         self.0.lock().unwrap().rows.clone()
@@ -1672,6 +1715,62 @@ impl MailRepository for InMemoryMails {
             .rows
             .iter()
             .any(|(_, mail, _)| mail.meta.account == account && &mail.meta.provider_id == id))
+    }
+
+    async fn known(
+        &self,
+        account: AccountId,
+        ids: &[ProviderMailId],
+    ) -> Result<std::collections::HashSet<ProviderMailId>, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        Ok(state
+            .rows
+            .iter()
+            .filter(|(_, mail, _)| mail.meta.account == account)
+            .map(|(_, mail, _)| &mail.meta.provider_id)
+            .filter(|id| ids.contains(id))
+            .cloned()
+            .collect())
+    }
+
+    async fn pending(&self, account: AccountId) -> Result<Vec<PendingMail>, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let mut pending = Vec::new();
+        for (id, mail, result) in &state.rows {
+            if mail.meta.account != account
+                || result.is_some()
+                || mail.action_status != Some(domain::ActionStatus::Pending)
+            {
+                continue;
+            }
+            let (Some(domain::Category::Tag(category)), Some(action)) =
+                (&mail.category, mail.action)
+            else {
+                continue;
+            };
+            pending.push(PendingMail {
+                id: *id,
+                provider_id: mail.meta.provider_id.clone(),
+                location: mail.meta.location.clone(),
+                category: category.clone(),
+                action,
+                subject: mail.meta.subject.clone(),
+                model: mail.usage.as_ref().and_then(|u| u.model.clone()),
+            });
+        }
+        for set in &state.pending {
+            match pending.iter_mut().find(|p| p.id == set.id) {
+                Some(slot) => *slot = set.clone(),
+                None => pending.push(set.clone()),
+            }
+        }
+        Ok(pending)
     }
 
     async fn insert(
@@ -1812,6 +1911,14 @@ impl InMemoryAccounts {
     /// The audit entries written, in order, as the repository stored them.
     pub fn audit(&self) -> Vec<AuditEntry> {
         self.0.lock().unwrap().audit.clone()
+    }
+
+    /// The `last_sync_at` and `last_error` of an account, `(None, None)`
+    /// for an unknown id.
+    pub fn synced(&self, id: AccountId) -> (Option<DateTime<Utc>>, Option<String>) {
+        self.0.lock().unwrap().row(id).map_or((None, None), |r| {
+            (r.account.last_sync_at, r.account.last_error.clone())
+        })
     }
 
     /// The `(limit, deleted)` of each `delete_mails` call, in order.
@@ -1961,6 +2068,28 @@ impl ports::AccountRepository for InMemoryAccounts {
         row.account.last_error = Some(code.to_owned());
         s.audit.push(audit);
         Ok(true)
+    }
+
+    async fn record_sync(
+        &self,
+        id: AccountId,
+        at: Option<DateTime<Utc>>,
+        last_error: Option<&str>,
+    ) -> Result<bool, RepositoryError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        let Some(row) = s.row(id) else {
+            return Ok(false);
+        };
+        if row.removing || row.credentials.is_none() {
+            return Ok(false);
+        }
+        if at.is_some() {
+            row.account.last_sync_at = at;
+        }
+        let changed = row.account.last_error.as_deref() != last_error;
+        row.account.last_error = last_error.map(str::to_owned);
+        Ok(changed)
     }
 
     async fn begin_removal(
@@ -2242,5 +2371,67 @@ mod account_fakes_tests {
         )
         .await;
         assert!(matches!(raced, futures_util::future::Either::Right(_)));
+    }
+}
+
+/// A [`ports::SyncStateRepository`] in memory: the default state until
+/// written, one entry per account and folder.
+#[derive(Debug, Default)]
+pub struct InMemorySyncState(Mutex<HashMap<(AccountId, domain::SyncFolder), ports::SyncState>>);
+
+impl InMemorySyncState {
+    pub fn new() -> std::sync::Arc<InMemorySyncState> {
+        std::sync::Arc::new(InMemorySyncState::default())
+    }
+
+    /// The stored state, the default one when nothing was written.
+    pub fn state(&self, account: AccountId, folder: domain::SyncFolder) -> ports::SyncState {
+        self.0
+            .lock()
+            .unwrap()
+            .get(&(account, folder))
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl ports::SyncStateRepository for InMemorySyncState {
+    async fn get(
+        &self,
+        account: AccountId,
+        folder: domain::SyncFolder,
+    ) -> Result<ports::SyncState, RepositoryError> {
+        Ok(self.state(account, folder))
+    }
+
+    async fn set_days(
+        &self,
+        account: AccountId,
+        folder: domain::SyncFolder,
+        days: u32,
+    ) -> Result<(), RepositoryError> {
+        self.0
+            .lock()
+            .unwrap()
+            .entry((account, folder))
+            .or_default()
+            .days = days;
+        Ok(())
+    }
+
+    async fn set_retry_from(
+        &self,
+        account: AccountId,
+        folder: domain::SyncFolder,
+        retry_from: Option<DateTime<Utc>>,
+    ) -> Result<(), RepositoryError> {
+        self.0
+            .lock()
+            .unwrap()
+            .entry((account, folder))
+            .or_default()
+            .retry_from = retry_from;
+        Ok(())
     }
 }

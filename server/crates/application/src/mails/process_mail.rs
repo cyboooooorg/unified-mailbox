@@ -672,6 +672,7 @@ mod tests {
             },
             classifier_identity: crate::testing::classifier_identity(),
             mail_failures: failures.clone(),
+            sync_state: crate::testing::InMemorySyncState::new(),
         };
         Fixture {
             provider,

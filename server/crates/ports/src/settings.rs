@@ -47,4 +47,19 @@ pub trait SettingsRepository: Send + Sync {
         at: DateTime<Utc>,
         audit: AuditEntry,
     ) -> Result<bool, RepositoryError>;
+
+    /// Whether the automatic sync is paused; `false` until stored.
+    async fn sync_paused(&self) -> Result<bool, RepositoryError>;
+
+    /// Same contract as [`set_language`](Self::set_language): nothing is
+    /// written and `false` returned when the stored value (`false` when
+    /// absent) equals `paused`; otherwise the row and `audit` (completed
+    /// with `autosync_paused: [before, after]`) are written together and
+    /// the result is `true`.
+    async fn set_sync_paused(
+        &self,
+        paused: bool,
+        at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError>;
 }

@@ -165,6 +165,7 @@ async fn main() -> ExitCode {
         spam_policy: config.spam.clone(),
         classifier_identity: classifier_identity(&config.classifier),
         mail_failures: Arc::new(application::MailFailures::new()),
+        sync_state: store.clone(),
     };
 
     let code = match command {
@@ -619,6 +620,7 @@ mod tests {
             spam_policy: application::testing::spam_policy(),
             classifier_identity: application::testing::classifier_identity(),
             mail_failures: Default::default(),
+            sync_state: application::testing::InMemorySyncState::new(),
         };
         (deps, jobs)
     }
