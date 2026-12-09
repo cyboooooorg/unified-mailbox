@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
     AccountId, ActionStatus, AiOutcome, AuditEntry, Category, Classification, Location, MailId,
-    MailMeta, MessageKey, PlannedAction, ProviderMailId, Review, TagKey,
+    MailMeta, MailUpdate, MessageKey, PlannedAction, ProviderMailId, Review, Stored, TagKey,
 };
 
 use crate::classifier::Billing;
@@ -99,6 +99,16 @@ pub struct LockState {
     pub locked_remote: bool,
 }
 
+/// A stored mail as reconciliation reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReconcileRow {
+    pub id: MailId,
+    pub stored: Stored,
+    pub subject: String,
+    /// When the server last moved the mail itself (`record_action`).
+    pub touched_at: Option<DateTime<Utc>>,
+}
+
 /// Why [`MailRepository::record_action`] failed.
 #[derive(Debug, thiserror::Error)]
 pub enum RecordError {
@@ -164,6 +174,34 @@ pub trait MailRepository: Send + Sync {
         expected: (bool, bool),
         locked: bool,
         locked_remote: bool,
+        audit: Option<AuditEntry>,
+    ) -> Result<bool, RepositoryError>;
+
+    /// The account's rows reconciliation looks at, newest first: not
+    /// pending, and either listed in `listed` (queried in chunks of 500)
+    /// or in `inbox` or `junk`, received at or after `since`, and not
+    /// gone.
+    async fn reconcile_rows(
+        &self,
+        account: AccountId,
+        since: DateTime<Utc>,
+        listed: &[ProviderMailId],
+    ) -> Result<Vec<ReconcileRow>, RepositoryError>;
+
+    /// Writes `update` in one statement when the row still matches
+    /// `expected` (location with folder path, provider id, read state),
+    /// is not pending, and was not touched by the server at or after
+    /// `reconcile_from`. A review sets `review_at` to `at`; `gone` sets
+    /// `gone_since` to `at` or clears it. It never sets `touched_at`.
+    /// `audit` goes in the same transaction, only when a row changed.
+    /// Returns whether it did.
+    async fn reconcile(
+        &self,
+        id: MailId,
+        expected: &Stored,
+        update: &MailUpdate,
+        reconcile_from: DateTime<Utc>,
+        at: DateTime<Utc>,
         audit: Option<AuditEntry>,
     ) -> Result<bool, RepositoryError>;
 }

@@ -972,3 +972,31 @@ async fn migration_keeps_existing_sync_state_rows() {
     assert_eq!(row, (1, 90, None));
     store.close().await;
 }
+
+#[tokio::test]
+async fn migration_0012_keeps_rows() {
+    let dir = tempfile::TempDir::new().unwrap();
+    database_at_version(&dir, 11).await;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(crate::store::config(&dir).database)
+        .foreign_keys(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let a = account(&pool, "gmail", "alice@example.test").await.unwrap();
+    mail(&pool, a, &[]).await.unwrap();
+    pool.close().await;
+
+    let store = crate::store::Store::open(crate::store::config(&dir))
+        .await
+        .unwrap();
+    let kept: Vec<Option<String>> = sqlx::query_scalar("SELECT touched_at FROM mails")
+        .fetch_all(store.read())
+        .await
+        .unwrap();
+    // The one inserted here and the one the helper seeds.
+    assert_eq!(kept, vec![None, None]);
+    store.close().await;
+}

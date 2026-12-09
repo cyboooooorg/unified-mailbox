@@ -64,6 +64,7 @@ environment variable.
   `classified`, `moved` and `rescued` actions and the `actor_detail`
   column. The rule that `action` and `action_status` are set together is
   checked by `MailRepository::insert`, not by a `CHECK`.
+- 0012 adds `mails.touched_at` (see Processed mails).
 - `build.rs` makes cargo rebuild the crate when a migration file is
   added, since `sqlx::migrate!` does not watch the directory on stable.
 
@@ -176,6 +177,23 @@ environment variable.
   list (queried in chunks of 500). `mirror_lock` is a compare-and-set on
   `(locked, locked_remote)`: it writes the audit entry only when a row
   changed, and returns whether it did.
+- `touched_at` (0012) is when the server last moved the mail itself:
+  `record_action` writes it from the result's time, `reconcile` never
+  does. It lets reconciliation tell a server write that raced its
+  listing from a change made in the mailbox.
+- `lock_states` skips rows with `gone_since` set: the provider no longer
+  has them.
+- `reconcile_rows` lists, newest first, the account's mails that are not
+  pending and either have a provider id in the given listing (chunks of
+  500) or sit in `inbox` or `junk`, were received at or after `since`
+  and are not gone.
+- `reconcile` is one guarded `UPDATE`: the row must still hold the
+  expected location (with its folder path), provider id and read state,
+  must not be pending, and `touched_at` must be unset or before
+  `reconcile_from` (when the listing began). It writes only the fields
+  of the update; a review sets `review_at` to `at`, `gone` sets
+  `gone_since` to `at` or clears it. The audit entry goes in the same
+  transaction, only when a row changed; it returns whether it did.
 - The audit entry's `actor.detail` is stored in `actor_detail` as a JSON
   object and read back (keys come back sorted).
 

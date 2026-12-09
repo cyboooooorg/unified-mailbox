@@ -18,9 +18,9 @@ use ports::{
     ActionResult, AuditLog, AuditPage, AuditQuery, BusMessage, Classifier, ClassifierError,
     ClassifierOutcome, ClassifierSpendRepository, ClassifyRequest, Clock, DeviceRepository,
     EventBus, Inserted, JobRepository, KnownSenders, MailRepository, MonthSpend, NewDevice, NewJob,
-    NewMail, NewPairingCode, PendingMail, RecordError, RepositoryError, SecretGenerator,
-    SettingsRepository, StoredPattern, TagDeleted, TagRepository, TagUpdate, TagWriteError,
-    TrustedSenderRepository, TrustedSenderWriteError,
+    NewMail, NewPairingCode, PendingMail, ReconcileRow, RecordError, RepositoryError,
+    SecretGenerator, SettingsRepository, StoredPattern, TagDeleted, TagRepository, TagUpdate,
+    TagWriteError, TrustedSenderRepository, TrustedSenderWriteError,
 };
 
 /// A clock that stays at the instant it is given until moved.
@@ -1755,6 +1755,26 @@ struct MailsState {
     locks: std::collections::HashMap<MailId, (bool, bool)>,
     /// Applied right after the next `lock_states` returns.
     change_after_read: Option<(MailId, bool, bool)>,
+    /// The current state of each row, written by `insert`, `record_action`
+    /// and `reconcile`: a later write of either kind wins.
+    current: std::collections::HashMap<MailId, MailNow>,
+    /// Applied right after the next `reconcile_rows` returns, as a
+    /// `record_action` would.
+    touch_after_read: Option<(MailId, Location, DateTime<Utc>)>,
+}
+
+/// What `InMemoryMails` holds of a row beyond the insert: the columns the
+/// server and reconciliation both write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailNow {
+    pub location: Location,
+    pub is_read: Option<bool>,
+    pub provider_id: ProviderMailId,
+    pub message_key: Option<domain::MessageKey>,
+    pub review: Option<domain::Review>,
+    pub gone_since: Option<DateTime<Utc>>,
+    /// Set by `record_action`, never by `reconcile`.
+    pub touched_at: Option<DateTime<Utc>>,
 }
 
 impl MailsState {
@@ -1832,6 +1852,18 @@ impl InMemoryMails {
     /// a user lock racing the mirror.
     pub fn change_lock_after_read(&self, id: MailId, locked: bool, locked_remote: bool) {
         self.0.lock().unwrap().change_after_read = Some((id, locked, locked_remote));
+    }
+
+    /// Moves the row and stamps it touched right after the next
+    /// `reconcile_rows` returns, as a server write racing the
+    /// reconciliation.
+    pub fn touch_after_read(&self, id: MailId, location: Location, at: DateTime<Utc>) {
+        self.0.lock().unwrap().touch_after_read = Some((id, location, at));
+    }
+
+    /// The row's current state, `None` when it is not stored.
+    pub fn now(&self, id: MailId) -> Option<MailNow> {
+        self.0.lock().unwrap().current.get(&id).cloned()
     }
 
     /// The stored mails with the result recorded for each, if any.
@@ -1963,6 +1995,18 @@ impl MailRepository for InMemoryMails {
         if let Some(entry) = audit {
             state.audit.push(entry.resource_id(id.to_string()));
         }
+        state.current.insert(
+            id,
+            MailNow {
+                location: mail.meta.location.clone(),
+                is_read: mail.meta.is_read,
+                provider_id: mail.meta.provider_id.clone(),
+                message_key: mail.message_key.clone(),
+                review: None,
+                gone_since: None,
+                touched_at: None,
+            },
+        );
         state.rows.push((id, mail, None));
         Ok(Inserted::Stored(id))
     }
@@ -1987,6 +2031,12 @@ impl MailRepository for InMemoryMails {
             None if listed => {}
             None => return Err(RecordError::NotFound),
         }
+        if let Some(now) = state.current.get_mut(&id) {
+            now.location = result.location.clone();
+            now.provider_id = result.provider_id.clone();
+            now.review = result.review.or(now.review);
+            now.touched_at = Some(result.at);
+        }
         state.recorded.push((id, result, audit.clone()));
         if let Some(entry) = audit {
             state.audit.push(entry);
@@ -2004,16 +2054,15 @@ impl MailRepository for InMemoryMails {
             return Err(error);
         }
         let mut states = Vec::new();
-        for (id, mail, result) in &state.rows {
+        for (id, mail, _) in &state.rows {
             if mail.meta.account != account {
                 continue;
             }
-            let location = result.as_ref().map_or(&mail.meta.location, |r| &r.location);
-            let provider_id = result
-                .as_ref()
-                .map_or(&mail.meta.provider_id, |r| &r.provider_id);
+            let now = &state.current[id];
+            let (location, provider_id) = (&now.location, &now.provider_id);
             let (locked, locked_remote) = state.lock_of(*id, mail);
-            if *location == domain::Location::Trash
+            if now.gone_since.is_some()
+                || *location == domain::Location::Trash
                 || !(locked || locked_remote || box_ids.contains(provider_id))
             {
                 continue;
@@ -2053,6 +2102,109 @@ impl MailRepository for InMemoryMails {
             return Ok(false);
         }
         state.locks.insert(id, (locked, locked_remote));
+        if let Some(entry) = audit {
+            state.audit.push(entry);
+        }
+        Ok(true)
+    }
+
+    async fn reconcile_rows(
+        &self,
+        account: AccountId,
+        since: DateTime<Utc>,
+        listed: &[ProviderMailId],
+    ) -> Result<Vec<ReconcileRow>, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let mut rows = Vec::new();
+        for (id, mail, result) in &state.rows {
+            let now = &state.current[id];
+            let pending =
+                result.is_none() && mail.action_status == Some(domain::ActionStatus::Pending);
+            let in_window = matches!(now.location, Location::Inbox | Location::Junk)
+                && mail.meta.received_at >= since
+                && now.gone_since.is_none();
+            if mail.meta.account != account
+                || pending
+                || !(in_window || listed.contains(&now.provider_id))
+            {
+                continue;
+            }
+            rows.push(ReconcileRow {
+                id: *id,
+                stored: domain::Stored {
+                    provider_id: now.provider_id.clone(),
+                    message_key: now.message_key.clone(),
+                    location: now.location.clone(),
+                    is_read: now.is_read,
+                    received_at: mail.meta.received_at,
+                    gone: now.gone_since.is_some(),
+                },
+                subject: mail.meta.subject.clone(),
+                touched_at: now.touched_at,
+            });
+        }
+        rows.sort_by_key(|r| std::cmp::Reverse((r.stored.received_at, r.id.get())));
+        if let Some((id, location, at)) = state.touch_after_read.take()
+            && let Some(now) = state.current.get_mut(&id)
+        {
+            now.location = location;
+            now.touched_at = Some(at);
+        }
+        Ok(rows)
+    }
+
+    async fn reconcile(
+        &self,
+        id: MailId,
+        expected: &domain::Stored,
+        update: &domain::MailUpdate,
+        reconcile_from: DateTime<Utc>,
+        at: DateTime<Utc>,
+        audit: Option<AuditEntry>,
+    ) -> Result<bool, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let pending = state.rows.iter().any(|(row_id, mail, result)| {
+            *row_id == id
+                && result.is_none()
+                && mail.action_status == Some(domain::ActionStatus::Pending)
+        });
+        let Some(now) = state.current.get_mut(&id) else {
+            return Ok(false);
+        };
+        if pending
+            || now.location != expected.location
+            || now.provider_id != expected.provider_id
+            || now.is_read != expected.is_read
+            || now.touched_at.is_some_and(|t| t >= reconcile_from)
+        {
+            return Ok(false);
+        }
+        if let Some(location) = &update.location {
+            now.location = location.clone();
+        }
+        if let Some(is_read) = update.is_read {
+            now.is_read = Some(is_read);
+        }
+        if let Some(provider_id) = &update.provider_id {
+            now.provider_id = provider_id.clone();
+        }
+        if let Some(key) = &update.message_key {
+            now.message_key = Some(key.clone());
+        }
+        if let Some(review) = update.review {
+            now.review = Some(review);
+        }
+        match update.gone {
+            Some(true) => now.gone_since = Some(at),
+            Some(false) => now.gone_since = None,
+            None => {}
+        }
         if let Some(entry) = audit {
             state.audit.push(entry);
         }
