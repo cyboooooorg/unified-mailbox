@@ -11,6 +11,7 @@ use ports::{
 };
 use tracing::{info, warn};
 
+use super::locks::{LockOutcome, MirrorLocks};
 use super::resume::{ResumeError, ResumePendingAction};
 use crate::Deps;
 use crate::accounts::MarkForReconnect;
@@ -39,6 +40,8 @@ pub struct PassReport {
     pub deferred: u64,
     /// More unknown mails remain than one pass takes: run again soon.
     pub backlog: bool,
+    /// The lock mirror could not list the mailbox's locks or push one.
+    pub locks_failed: bool,
 }
 
 /// Why a pass stopped before its end.
@@ -170,8 +173,8 @@ struct Tally {
 
 /// One sync pass on one account: finishes the actions a crash left
 /// pending, then lists the inbox and the junk folder, stores the mails
-/// it does not know yet through [`ProcessMail`], and records the pass on
-/// the account.
+/// it does not know yet through [`ProcessMail`], mirrors the locks
+/// ([`MirrorLocks`]), and records the pass on the account.
 ///
 /// A folder not fully indexed yet is listed over its whole window
 /// (`SyncPolicy::window`), a complete one over the last 2 days, from
@@ -246,6 +249,16 @@ impl SyncAccount {
             }
             self.folder(id, &provider, folder, progress, stop, &mut pass)
                 .await?;
+        }
+        if pass.end.is_none() && !pass.cut {
+            match MirrorLocks::new(deps.clone())
+                .execute(account, provider.as_ref(), stop)
+                .await?
+            {
+                LockOutcome::Done { failed } => pass.report.locks_failed = failed,
+                LockOutcome::Ended(error) => pass.end_with(self.ended_by(id, error)),
+                LockOutcome::Cut => pass.cut = true,
+            }
         }
         self.finish(account, pass).await
     }
@@ -536,6 +549,7 @@ impl SyncAccount {
                 return Ok(pass.report);
             }
             None if pass.report.failed > 0 => Some(SyncError::MailsFailed),
+            None if pass.report.locks_failed => Some(SyncError::LocksFailed),
             None if pass.report.deferred > 0 => Some(SyncError::ClassifierPaused),
             None => None,
         };
@@ -588,8 +602,8 @@ pub(crate) mod tests {
     };
     use ports::{
         AccountRepository, Billing, ClassifierError, ClassifierOutcome, ClassifyRequest,
-        FetchedMail, JobRepository, Listing, MailToClassify, PendingMail, ProviderCredentials,
-        Secret, SyncStateRepository, Usage,
+        FetchedMail, JobRepository, Listing, MailRepository, MailToClassify, PendingMail,
+        ProviderCredentials, Secret, SyncStateRepository, Usage,
     };
 
     use super::*;
@@ -788,7 +802,7 @@ pub(crate) mod tests {
             self.inner.tagged(keys).await
         }
 
-        async fn locked_ids(&self) -> Result<Vec<ProviderMailId>, MailProviderError> {
+        async fn locked_ids(&self) -> Result<ports::LockedIds, MailProviderError> {
             self.inner.locked_ids().await
         }
 
@@ -812,6 +826,7 @@ pub(crate) mod tests {
         pub(crate) state: Arc<InMemorySyncState>,
         pub(crate) bus: Arc<RecordingBus>,
         pub(crate) jobs: Arc<InMemoryJobs>,
+        pub(crate) settings: Arc<InMemorySettings>,
         pub(crate) deps: Deps,
         pub(crate) account: Account,
     }
@@ -840,13 +855,14 @@ pub(crate) mod tests {
         let state = InMemorySyncState::new();
         let jobs = Arc::new(InMemoryJobs::new());
         let archive: BTreeSet<TagKey> = BTreeSet::new();
+        let settings = Arc::new(InMemorySettings::new());
         let deps = Deps {
             repo: Arc::new(InMemoryDevices::new()),
             clock: clock.clone(),
             secrets: Arc::new(SeqSecrets::new()),
             jobs: jobs.clone(),
             events: bus.clone(),
-            settings: Arc::new(InMemorySettings::new()),
+            settings: settings.clone(),
             tags: Arc::new(InMemoryTags::with_defaults()),
             archive_tags: archive,
             job_ends: Arc::new(crate::UnsavedJobEnds::new()),
@@ -890,6 +906,7 @@ pub(crate) mod tests {
             state,
             bus,
             jobs,
+            settings,
             deps,
             account,
         }
@@ -1837,5 +1854,485 @@ pub(crate) mod tests {
             .await;
         let progress = f.jobs.get(job).await.unwrap().unwrap().progress;
         assert_eq!((progress.done, progress.failed), (2, 1));
+    }
+
+    // Lock mirror.
+
+    /// Stores `ids` unlocked in the mailbox with a first pass.
+    async fn with_stored(ids: &[&str]) -> Fixture {
+        let f = fixture();
+        for (i, id) in ids.iter().enumerate() {
+            f.add(id, Location::Inbox, t0() - days(10 + i as i64));
+        }
+        assert_eq!(f.pass().await.processed, ids.len() as u64);
+        f
+    }
+
+    fn mail_id(f: &Fixture, provider_id: &str) -> MailId {
+        f.mails
+            .rows()
+            .iter()
+            .find(|(_, m, _)| m.meta.provider_id.as_str() == provider_id)
+            .map(|(id, _, _)| *id)
+            .expect("stored")
+    }
+
+    fn lock_entries(f: &Fixture) -> Vec<AuditEntry> {
+        f.mails
+            .audit()
+            .into_iter()
+            .filter(|e| matches!(e.action, AuditAction::Locked | AuditAction::Unlocked))
+            .collect()
+    }
+
+    fn pushes(f: &Fixture) -> Vec<String> {
+        f.calls()
+            .into_iter()
+            .filter(|c| c.starts_with("set_locked"))
+            .collect()
+    }
+
+    fn last_error(f: &Fixture) -> Option<String> {
+        f.accounts.synced(f.id()).1
+    }
+
+    #[tokio::test]
+    async fn box_lock_is_taken_with_a_mailbox_entry() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.provider.set_box_lock("m1", true);
+        f.pass().await;
+        assert_eq!(f.mails.lock(id), (true, true));
+        let entries = lock_entries(&f);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action, AuditAction::Locked);
+        assert_eq!(entries[0].actor.kind, domain::ActorKind::Mailbox);
+        assert_eq!(entries[0].actor.label.as_deref(), Some("me@example.test"));
+        assert_eq!(
+            entries[0].resource_label.as_deref(),
+            Some("Invented subject")
+        );
+        assert_eq!(entries[0].account_id, Some(f.id()));
+        assert_eq!(
+            entries[0].resource_id.as_deref(),
+            Some(id.to_string().as_str())
+        );
+        assert_eq!(
+            entries[0].changes,
+            Some(domain::Changes::diff([(
+                "locked",
+                domain::AuditValue::Bool(false),
+                domain::AuditValue::Bool(true)
+            )]))
+        );
+        assert!(pushes(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn box_unlock_is_taken_with_an_unlocked_entry() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.mails.set_lock(id, true, true);
+        f.provider.set_box_lock("m1", false);
+        f.pass().await;
+        assert_eq!(f.mails.lock(id), (false, false));
+        let entries = lock_entries(&f);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action, AuditAction::Unlocked);
+        assert_eq!(
+            entries[0].changes,
+            Some(domain::Changes::diff([(
+                "locked",
+                domain::AuditValue::Bool(true),
+                domain::AuditValue::Bool(false)
+            )]))
+        );
+        assert!(pushes(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_locked_remote_is_refreshed_without_entry() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.mails.set_lock(id, true, false);
+        f.provider.set_box_lock("m1", true);
+        f.pass().await;
+        assert_eq!(f.mails.lock(id), (true, true));
+        assert!(lock_entries(&f).is_empty());
+        assert!(pushes(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn server_lock_is_pushed_to_the_box() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.mails.set_lock(id, true, false);
+        f.pass().await;
+        assert_eq!(pushes(&f), ["set_locked m1 true"]);
+        assert_eq!(f.mails.lock(id), (true, true));
+        assert!(lock_entries(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn server_unlock_is_pushed_to_the_box() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.provider.set_box_lock("m1", true);
+        f.mails.set_lock(id, false, true);
+        f.pass().await;
+        assert_eq!(pushes(&f), ["set_locked m1 false"]);
+        assert_eq!(f.mails.lock(id), (false, false));
+        assert!(lock_entries(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn dry_run_skips_the_push_then_active_pushes_it() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.mails.set_lock(id, true, false);
+        f.settings.store_mode(Mode::DryRun);
+        f.pass().await;
+        assert!(pushes(&f).is_empty());
+        assert_eq!(f.mails.lock(id), (true, false));
+        f.settings.store_mode(Mode::Active);
+        f.pass().await;
+        assert_eq!(pushes(&f), ["set_locked m1 true"]);
+        assert_eq!(f.mails.lock(id), (true, true));
+    }
+
+    #[tokio::test]
+    async fn dry_run_still_takes_the_box_change() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.settings.store_mode(Mode::DryRun);
+        f.provider.set_box_lock("m1", true);
+        f.pass().await;
+        assert_eq!(f.mails.lock(id), (true, true));
+        assert_eq!(lock_entries(&f).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cut_listing_never_unlocks() {
+        let f = with_stored(&["m1", "m2"]).await;
+        let (m1, m2) = (mail_id(&f, "m1"), mail_id(&f, "m2"));
+        f.mails.set_lock(m1, true, true);
+        f.provider.set_box_lock("m2", true);
+        f.provider.cut_locked_ids();
+        f.pass().await;
+        // Absent from the cut listing: untouched.
+        assert_eq!(f.mails.lock(m1), (true, true));
+        // Listed: still handled.
+        assert_eq!(f.mails.lock(m2), (true, true));
+        assert_eq!(lock_entries(&f).len(), 1);
+        assert!(pushes(&f).is_empty());
+    }
+
+    thread_local! {
+        static LOGS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Writes the log lines of the current thread into `LOGS`, so that a
+    /// test reads only its own, whatever runs in parallel.
+    #[derive(Clone, Copy)]
+    struct ThreadLogs;
+
+    impl std::io::Write for ThreadLogs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            LOGS.with(|logs| logs.borrow_mut().extend_from_slice(bytes));
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ThreadLogs {
+        type Writer = ThreadLogs;
+
+        fn make_writer(&'a self) -> ThreadLogs {
+            *self
+        }
+    }
+
+    /// Installs, once, a global subscriber that keeps warnings per thread:
+    /// a scoped one would lose the callsites other tests cached while no
+    /// subscriber was set.
+    fn capture_warnings() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(ThreadLogs)
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber).unwrap();
+        });
+        LOGS.with(|logs| logs.borrow_mut().clear());
+    }
+
+    #[tokio::test]
+    async fn cut_listing_is_logged_by_code_only() {
+        capture_warnings();
+        let f = with_stored(&["lockmail7"]).await;
+        f.provider.set_box_lock("lockmail7", true);
+        f.provider.cut_locked_ids();
+        f.pass().await;
+        let logs = LOGS.with(|logs| String::from_utf8(logs.borrow().clone()).unwrap());
+        assert!(logs.contains("lock_listing_cut"), "{logs}");
+        assert!(!logs.contains("lockmail7"), "no mail id in the log: {logs}");
+        assert!(
+            !logs.contains("example.test"),
+            "no address in the log: {logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn locked_ids_failure_records_locks_failed() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.mails.set_lock(id, true, false);
+        f.provider.fail_on("locked_ids", failed());
+        let report = f.pass().await;
+        assert!(report.locks_failed);
+        assert_eq!(f.mails.lock(id), (true, false));
+        assert_eq!(last_error(&f).as_deref(), Some("locks_failed"));
+    }
+
+    #[tokio::test]
+    async fn locked_ids_unavailable_ends_the_pass() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.mails.set_lock(id, true, false);
+        f.provider.fail_on("locked_ids", unavailable(None));
+        f.pass().await;
+        assert_eq!(f.mails.lock(id), (true, false));
+        assert_eq!(last_error(&f).as_deref(), Some("provider_unavailable"));
+    }
+
+    #[tokio::test]
+    async fn locked_ids_reconnect_marks_the_account() {
+        let f = with_stored(&["m1"]).await;
+        f.provider.fail_on("locked_ids", reconnect());
+        f.pass().await;
+        let account = f.accounts.get(f.id()).await.unwrap().unwrap();
+        assert_eq!(account.status, AccountStatus::NeedsReconnect);
+        assert_eq!(f.reconnect_entries().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn push_reconnect_marks_the_account() {
+        let f = with_stored(&["m1"]).await;
+        f.mails.set_lock(mail_id(&f, "m1"), true, false);
+        f.provider.fail_on("set_locked", reconnect());
+        f.pass().await;
+        let account = f.accounts.get(f.id()).await.unwrap().unwrap();
+        assert_eq!(account.status, AccountStatus::NeedsReconnect);
+        assert_eq!(f.reconnect_entries().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn push_failure_continues_with_the_next_mail() {
+        let f = with_stored(&["m1", "m2"]).await;
+        let (m1, m2) = (mail_id(&f, "m1"), mail_id(&f, "m2"));
+        f.mails.set_lock(m1, true, false);
+        f.mails.set_lock(m2, true, false);
+        f.provider.fail_on("set_locked m1", failed());
+        let report = f.pass().await;
+        assert!(report.locks_failed);
+        assert_eq!(f.mails.lock(m1), (true, false));
+        assert_eq!(f.mails.lock(m2), (true, true));
+        assert_eq!(last_error(&f).as_deref(), Some("locks_failed"));
+    }
+
+    #[tokio::test]
+    async fn push_not_found_is_not_a_failure() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.mails.set_lock(id, true, false);
+        f.provider
+            .fail_on("set_locked", MailProviderError::NotFound);
+        let report = f.pass().await;
+        assert!(!report.locks_failed);
+        assert_ne!(last_error(&f).as_deref(), Some("locks_failed"));
+        assert_eq!(f.mails.lock(id), (true, false));
+        assert!(lock_entries(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_during_the_mirror_cuts_the_pass() {
+        /// Raised once the first push went out.
+        struct StopAfterPush(Arc<FakeMailProvider>);
+        impl StopSignal for StopAfterPush {
+            fn stopped(&self) -> bool {
+                self.0.calls().iter().any(|c| c.starts_with("set_locked"))
+            }
+        }
+
+        let f = with_stored(&["m1", "m2"]).await;
+        f.mails.set_lock(mail_id(&f, "m1"), true, false);
+        f.mails.set_lock(mail_id(&f, "m2"), true, false);
+        let before = f.accounts.synced(f.id());
+        f.clock.set(t0() + TimeDelta::hours(1));
+        let stop = StopAfterPush(f.provider.clone());
+        let report = SyncAccount::new(f.deps.clone())
+            .execute(&f.account, None, &stop)
+            .await
+            .unwrap();
+        assert!(!report.locks_failed);
+        assert_eq!(pushes(&f).len(), 1);
+        // A cut pass is not recorded.
+        assert_eq!(f.accounts.synced(f.id()), before);
+    }
+
+    #[tokio::test]
+    async fn push_unavailable_ends_the_pass() {
+        let f = with_stored(&["m1", "m2"]).await;
+        f.mails.set_lock(mail_id(&f, "m1"), true, false);
+        f.mails.set_lock(mail_id(&f, "m2"), true, false);
+        f.provider.fail_on("set_locked", unavailable(None));
+        f.pass().await;
+        assert_eq!(pushes(&f).len(), 1);
+        assert_eq!(last_error(&f).as_deref(), Some("provider_unavailable"));
+    }
+
+    #[tokio::test]
+    async fn lost_compare_and_set_writes_nothing() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.provider.set_box_lock("m1", true);
+        // The user locks the mail after the mirror read the row.
+        f.mails.change_lock_after_read(id, true, false);
+        f.pass().await;
+        assert_eq!(f.mails.lock(id), (true, false));
+        assert!(lock_entries(&f).is_empty());
+        // The next pass sees the user's lock agree with the box.
+        f.pass().await;
+        assert_eq!(f.mails.lock(id), (true, true));
+        assert!(lock_entries(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn lost_compare_and_set_on_push_keeps_the_row() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.mails.set_lock(id, true, false);
+        // The user unlocks the mail after the mirror read the row.
+        f.mails.change_lock_after_read(id, false, false);
+        f.pass().await;
+        assert_eq!(pushes(&f), ["set_locked m1 true"]);
+        assert_eq!(f.mails.lock(id), (false, false));
+        assert!(lock_entries(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn trash_row_is_ignored() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.mails
+            .record_action(
+                id,
+                ports::ActionResult {
+                    status: ActionStatus::Applied,
+                    location: Location::Trash,
+                    provider_id: pid("m1"),
+                    review: None,
+                    at: t0(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        f.provider.set_box_lock("m1", true);
+        f.pass().await;
+        assert_eq!(f.mails.lock(id), (false, false));
+        assert!(lock_entries(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn unknown_box_id_is_ignored() {
+        let f = with_stored(&["m1"]).await;
+        // In the box's lock listing but not stored (not indexed yet).
+        f.add("zz", Location::Archive, t0() - days(10));
+        f.provider.set_box_lock("zz", true);
+        let report = f.pass().await;
+        assert!(!report.locks_failed);
+        assert!(lock_entries(&f).is_empty());
+        assert!(pushes(&f).is_empty());
+        assert_eq!(f.mails.rows().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mail_stored_this_pass_needs_no_write() {
+        let f = fixture();
+        let mut locked = mail("m1", Location::Inbox, t0() - days(10));
+        locked.meta.locked = true;
+        f.provider.insert(locked);
+        f.pass().await;
+        assert_eq!(f.mails.lock(mail_id(&f, "m1")), (true, true));
+        assert!(lock_entries(&f).is_empty());
+        assert!(pushes(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn duplicate_box_ids_handled_once() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.provider.set_box_lock("m1", true);
+        f.provider.duplicate_locked_ids();
+        f.pass().await;
+        assert_eq!(f.mails.lock(id), (true, true));
+        assert_eq!(lock_entries(&f).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn deleted_lock_label_unlocks_from_the_box() {
+        let f = with_stored(&["m1", "m2"]).await;
+        let (m1, m2) = (mail_id(&f, "m1"), mail_id(&f, "m2"));
+        f.mails.set_lock(m1, true, true);
+        f.mails.set_lock(m2, true, true);
+        // The label is gone: the complete listing is empty.
+        f.pass().await;
+        assert_eq!(f.mails.lock(m1), (false, false));
+        assert_eq!(f.mails.lock(m2), (false, false));
+        let entries = lock_entries(&f);
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.action == AuditAction::Unlocked));
+    }
+
+    #[tokio::test]
+    async fn ended_or_cut_pass_skips_the_mirror() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        f.provider.fail_on("list Inbox", unavailable(None));
+        f.pass().await;
+        assert!(!f.calls().iter().any(|c| c == "locked_ids"));
+
+        let stop = StopFlag::new();
+        stop.stop();
+        f.pass_with(&stop).await;
+        assert!(!f.calls().iter().any(|c| c == "locked_ids"));
+    }
+
+    #[tokio::test]
+    async fn mails_failed_wins_over_locks_failed() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        f.provider.fail_on("fetch", failed());
+        f.provider.fail_on("locked_ids", failed());
+        f.pass().await;
+        assert!(f.calls().iter().any(|c| c == "locked_ids"));
+        assert_eq!(last_error(&f).as_deref(), Some("mails_failed"));
+    }
+
+    #[tokio::test]
+    async fn locks_failed_wins_over_classifier_paused() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(1));
+        f.classifier.push(classifier_unavailable());
+        f.provider.fail_on("locked_ids", failed());
+        let report = f.pass().await;
+        assert_eq!(report.deferred, 1);
+        assert_eq!(last_error(&f).as_deref(), Some("locks_failed"));
     }
 }

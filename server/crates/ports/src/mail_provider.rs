@@ -72,6 +72,17 @@ pub struct Listing {
     pub complete: bool,
 }
 
+/// The ids of the locked mails.
+///
+/// No `Default`: an empty default would read as a cut listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockedIds {
+    pub ids: Vec<ProviderMailId>,
+    /// `false` when the provider cut the listing: a caller must not treat
+    /// an id absent from `ids` as unlocked.
+    pub complete: bool,
+}
+
 /// A mail read in full.
 #[derive(Clone, Debug)]
 pub struct FetchedMail {
@@ -218,9 +229,10 @@ pub trait MailProvider: Send + Sync {
     /// spam and trash.
     ///
     /// A provider may cap the listing (Gmail: 100,000 ids); a listing cut
-    /// by its cap is returned as far as it goes and logged as a warning,
-    /// without mail ids.
-    async fn locked_ids(&self) -> Result<Vec<ProviderMailId>, MailProviderError>;
+    /// by its cap is returned as far as it goes with `complete: false`
+    /// and logged as a warning, without mail ids. A caller must not treat
+    /// an absent id as unlocked when the listing is not complete.
+    async fn locked_ids(&self) -> Result<LockedIds, MailProviderError>;
 
     /// The ids of what is in the mailbox now, spam and trash included, at
     /// most `limit`: the caller reconciles its own records with it, and

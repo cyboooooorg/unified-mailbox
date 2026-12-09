@@ -264,8 +264,19 @@ once, without waiting for the next cycle.
 - A provider that is unavailable, or asks to wait, is left alone until
   its time; an account whose credentials no longer work is marked
   `needs_reconnect`. The pass is recorded in the account's `last_sync_at`
-  and `last_error` (`provider_unavailable`, `mails_failed` or
-  `classifier_paused`; see [Accounts](#accounts)).
+  and `last_error` (`provider_unavailable`, `mails_failed`,
+  `locks_failed` or `classifier_paused`; see [Accounts](#accounts)).
+- Every pass ends with the lock mirror, over the whole account. The
+  mailbox's locks are compared with the server's, and the side that
+  changed since the last agreement wins: a lock set or removed in the
+  webmail is taken into the database and logged in the audit log by
+  the `mailbox` actor (`locked`, `unlocked`); a lock changed on the
+  server is written to the mailbox. In dry-run mode the mailbox is
+  read but no lock is written to it (the change goes out once the mode
+  is active); the webmail's changes are still taken. A Gmail listing
+  cut at 100,000 locked mails never unlocks anything: a mail missing
+  from it is left as it is. A listing or a write that fails shows as
+  `locks_failed`.
 - The sync stops cleanly with the server: mails in flight get up to 10
   seconds to finish, the others are picked up at the next start. A pass
   cut by the stop leaves `last_sync_at` and `last_error` as they were.
@@ -514,11 +525,11 @@ failed purge is logged and retried at the next run.
 Every parameter is optional and they combine with AND:
 
 - `actor` (`device`, `system`, `claude`, `rule`, `mailbox`) and
-  `actor_id` (a device id, a task code).
+  `actor_id` (a device id, a task code; for `mailbox`, an account id).
 - `resource` (`tag`, `trusted_sender`, `device`, `pairing_code`,
-  `setting`, `audit`) and `resource_id` (a tag key, a pattern…).
+  `setting`, `audit`, `mail`) and `resource_id` (a tag key, a pattern…).
 - `action` (`created`, `updated`, `deleted`, `added`, `removed`,
-  `paired`, `revoked`, `purged`) and `account_id`.
+  `paired`, `revoked`, `purged`, `locked`, `unlocked`) and `account_id`.
 - `since` and `until`, RFC 3339 times, both inclusive.
 - `q`, a text searched in the actor and resource labels, the resource id
   and the values of the changes and details, never in their field names.

@@ -119,6 +119,8 @@ pub enum AuditActionDto {
     Classified,
     Moved,
     Rescued,
+    Locked,
+    Unlocked,
 }
 
 impl From<AuditActionDto> for AuditAction {
@@ -137,6 +139,8 @@ impl From<AuditActionDto> for AuditAction {
             AuditActionDto::Classified => AuditAction::Classified,
             AuditActionDto::Moved => AuditAction::Moved,
             AuditActionDto::Rescued => AuditAction::Rescued,
+            AuditActionDto::Locked => AuditAction::Locked,
+            AuditActionDto::Unlocked => AuditAction::Unlocked,
         }
     }
 }
@@ -157,6 +161,8 @@ impl From<AuditAction> for AuditActionDto {
             AuditAction::Classified => AuditActionDto::Classified,
             AuditAction::Moved => AuditActionDto::Moved,
             AuditAction::Rescued => AuditActionDto::Rescued,
+            AuditAction::Locked => AuditActionDto::Locked,
+            AuditAction::Unlocked => AuditActionDto::Unlocked,
         }
     }
 }
@@ -358,4 +364,22 @@ async fn list_audit(
 
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new().routes(routes!(list_audit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_actions_round_trip_through_the_dto() {
+        for (code, action) in [
+            ("locked", AuditAction::Locked),
+            ("unlocked", AuditAction::Unlocked),
+        ] {
+            let dto: AuditActionDto = serde_json::from_value(Value::from(code)).unwrap();
+            assert_eq!(AuditAction::from(dto), action);
+            let back = serde_json::to_value(AuditActionDto::from(action)).unwrap();
+            assert_eq!(back, Value::from(code));
+        }
+    }
 }

@@ -13,6 +13,7 @@ pub const SYNC_JOB: &str = "sync";
 pub mod account;
 pub mod all;
 pub mod control;
+pub(crate) mod locks;
 pub mod resume;
 pub mod runtime;
 

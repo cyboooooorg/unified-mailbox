@@ -835,6 +835,91 @@ async fn migration_0009_keeps_audit_rows() {
 }
 
 #[tokio::test]
+async fn audit_accepts_lock_codes() {
+    let (store, _dir) = test_store().await;
+    let w = store.write();
+    let insert = |action: &str| {
+        format!(
+            "INSERT INTO audit (at, actor, resource, action) VALUES ({AT}, 'mailbox', 'mail', '{action}')"
+        )
+    };
+    for action in ["locked", "unlocked"] {
+        exec(w, &insert(action)).await.unwrap();
+    }
+    assert!(exec(w, &insert("teleported")).await.is_err());
+    store.close().await;
+}
+
+#[tokio::test]
+async fn migration_0011_keeps_audit_rows() {
+    let dir = tempfile::TempDir::new().unwrap();
+    database_at_version(&dir, 10).await;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(crate::store::config(&dir).database)
+        .foreign_keys(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let resources = [
+        "tag",
+        "trusted_sender",
+        "device",
+        "pairing_code",
+        "setting",
+        "audit",
+        "account",
+        "mail",
+    ];
+    for resource in resources {
+        exec(
+            &pool,
+            &format!(
+                "INSERT INTO audit (at, actor, resource, action, details, actor_detail) \
+                 VALUES ({AT}, 'claude', '{resource}', 'updated', '{{\"k\":1}}', '{{\"model\":\"m\"}}')"
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    pool.close().await;
+
+    let store = crate::store::Store::open(crate::store::config(&dir))
+        .await
+        .unwrap();
+    let w = store.write();
+    let kept: Vec<(String, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT resource, details, actor_detail FROM audit ORDER BY id")
+            .fetch_all(w)
+            .await
+            .unwrap();
+    assert_eq!(kept.len(), resources.len());
+    for (row, resource) in kept.iter().zip(resources) {
+        assert_eq!(row.0, resource);
+        assert_eq!(row.1.as_deref(), Some("{\"k\":1}"));
+        assert_eq!(row.2.as_deref(), Some("{\"model\":\"m\"}"));
+    }
+    let index_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'audit' \
+         AND name LIKE 'audit\\_%' ESCAPE '\\'",
+    )
+    .fetch_one(w)
+    .await
+    .unwrap();
+    assert_eq!(index_count, 4);
+    exec(
+        w,
+        &format!(
+            "INSERT INTO audit (at, actor, resource, action) VALUES ({AT}, 'mailbox', 'mail', 'locked')"
+        ),
+    )
+    .await
+    .unwrap();
+    store.close().await;
+}
+
+#[tokio::test]
 async fn mail_processing_columns_are_checked() {
     let (store, _dir) = test_store().await;
     let w = store.write();

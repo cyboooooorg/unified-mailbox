@@ -319,8 +319,11 @@ mod tests {
             Ok(Vec::new())
         }
 
-        async fn locked_ids(&self) -> Result<Vec<ProviderMailId>, MailProviderError> {
-            Ok(Vec::new())
+        async fn locked_ids(&self) -> Result<ports::LockedIds, MailProviderError> {
+            Ok(ports::LockedIds {
+                ids: Vec::new(),
+                complete: true,
+            })
         }
 
         async fn present(&self, _limit: usize) -> Result<Listing, MailProviderError> {

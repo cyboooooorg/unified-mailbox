@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{AccountId, FolderPath, Location, Move, ProviderMailId, TagKey};
 use ports::{
-    FetchedMail, ListScope, Listed, Listing, MailConnector, MailProvider, MailProviderError,
-    ProviderCredentials, Secret,
+    FetchedMail, ListScope, Listed, Listing, LockedIds, MailConnector, MailProvider,
+    MailProviderError, ProviderCredentials, Secret,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -201,7 +201,7 @@ impl GmailProvider {
         self.send(request).await.map(|_| ())
     }
 
-    async fn ids_of_label(&self, label_id: &str) -> Result<Vec<String>, MailProviderError> {
+    async fn ids_of_label(&self, label_id: &str) -> Result<(Vec<String>, bool), MailProviderError> {
         let query = ListQuery {
             q: None,
             label_id: Some(label_id.to_owned()),
@@ -215,7 +215,7 @@ impl GmailProvider {
                 "gmail_label_listing_cut"
             );
         }
-        Ok(ids)
+        Ok((ids, complete))
     }
 }
 
@@ -356,7 +356,7 @@ impl MailProvider for GmailProvider {
         let mut seen = HashSet::new();
         let mut tagged = Vec::new();
         for (label, key) in self.labels.tag_labels().await? {
-            for id in self.ids_of_label(&label.id).await? {
+            for id in self.ids_of_label(&label.id).await?.0 {
                 if let Ok(mail_id) = ProviderMailId::new(id.as_str())
                     && seen.insert(id)
                 {
@@ -367,16 +367,21 @@ impl MailProvider for GmailProvider {
         Ok(tagged)
     }
 
-    async fn locked_ids(&self) -> Result<Vec<ProviderMailId>, MailProviderError> {
+    async fn locked_ids(&self) -> Result<LockedIds, MailProviderError> {
         let Some(lock) = self.labels.id_of(LOCK_LABEL).await? else {
-            return Ok(Vec::new());
+            return Ok(LockedIds {
+                ids: Vec::new(),
+                complete: true,
+            });
         };
-        Ok(self
-            .ids_of_label(&lock)
-            .await?
-            .into_iter()
-            .filter_map(|id| ProviderMailId::new(id).ok())
-            .collect())
+        let (ids, complete) = self.ids_of_label(&lock).await?;
+        Ok(LockedIds {
+            ids: ids
+                .into_iter()
+                .filter_map(|id| ProviderMailId::new(id).ok())
+                .collect(),
+            complete,
+        })
     }
 
     async fn present(&self, limit: usize) -> Result<Listing, MailProviderError> {

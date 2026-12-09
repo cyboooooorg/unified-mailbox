@@ -171,6 +171,11 @@ environment variable.
   a `RepositoryError`.
 - `record_action` sets `review_at` only when it sets a review; an unknown
   id is `RecordError::NotFound`.
+- `lock_states` lists the account's mails outside the trash that are
+  locked here or in the mailbox, or whose provider id is in the given
+  list (queried in chunks of 500). `mirror_lock` is a compare-and-set on
+  `(locked, locked_remote)`: it writes the audit entry only when a row
+  changed, and returns whether it did.
 - The audit entry's `actor.detail` is stored in `actor_detail` as a JSON
   object and read back (keys come back sorted).
 
