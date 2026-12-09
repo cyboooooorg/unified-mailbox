@@ -55,6 +55,7 @@ fn error_codes_are_an_enum_in_the_contract() {
             "trusted_sender_exists",
             "trusted_sender_from_config",
             "provider_not_configured",
+            "confirmation_required",
             "internal"
         ])
     );
@@ -86,6 +87,7 @@ fn contract_is_user_facing() {
             r#"get /api/v1/jobs "list_jobs""#,
             r#"get /api/v1/jobs/{id} "get_job""#,
             r#"get /api/v1/settings/language "get_language""#,
+            r#"get /api/v1/settings/mode "get_mode""#,
             r#"get /api/v1/tags "list_tags""#,
             r#"get /api/v1/trusted-senders "list_trusted_senders""#,
             r#"post /api/v1/accounts/connect "connect_account""#,
@@ -96,6 +98,7 @@ fn contract_is_user_facing() {
             r#"post /api/v1/trusted-senders "add_trusted_sender""#,
             r#"put /api/v1/accounts/{id}/history "set_account_history""#,
             r#"put /api/v1/settings/language "set_language""#,
+            r#"put /api/v1/settings/mode "set_mode""#,
             r#"put /api/v1/tags/{key} "update_tag""#,
         ]
     );

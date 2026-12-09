@@ -155,9 +155,9 @@ From `app/worker.py` (W), `app/db.py` (DB) and their tests:
 
 ### `domain`
 
-- `Mode { DryRun, Active }` (`domain/src/mode.rs`), codes `dry_run`,
-  `active`. `Mode::applies_automatic_actions(self) -> bool`. #23
-  extends this module with the origin list.
+- `Mode { DryRun, Active }` (`domain/src/processing.rs`), codes
+  `dry_run`, `active`. `Mode::applies(self, origin: ActionOrigin) -> bool`
+  (the origin list is in the dry-run spec).
 - `AiOutcome` (`domain/src/mail.rs` or a new `processing.rs`), stored
   codes: `classified`, `adopted`, `refused`, `truncated`,
   `over_budget`, `rejected`, `failed`, `not_asked`. `not_asked` is a
@@ -329,8 +329,9 @@ Steps:
 
 Dry-run stores `simulated` and skips steps 8 and 9.
 
-`Deps` gains `mails: Arc<dyn MailRepository>`, `mode: Mode` (from
-`Config::dry_run`; #23 makes it live), `spam_policy: SpamPolicy` (its
+`Deps` gains `mails: Arc<dyn MailRepository>`, `default_mode: Mode` (from
+`Config::dry_run`; the mode in effect is read per mail through
+`EffectiveMode`, stored mode first), `spam_policy: SpamPolicy` (its
 `archive` replaces `archive_tags`, builder's choice), `classifier_identity:
 ClassifierIdentity`, `mail_failures: Arc<MailFailures<(AccountId,
 ProviderMailId)>>`.

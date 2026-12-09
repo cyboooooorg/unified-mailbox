@@ -15,12 +15,72 @@ coded_enum! {
     }
 }
 
+coded_enum! {
+    /// Where an action on the mailbox comes from. Dry-run mode skips the
+    /// automatic origins and applies the ones the user or a rule asked
+    /// for. The `W:` and `M:` references are Mailbot's `worker.py` and
+    /// `main.py` lines.
+    ActionOrigin {
+        /// The move decided from Claude's classification (`W:720`, `W:742`).
+        ClaudeDecision => "claude_decision",
+        /// The mirror of a lock to the mailbox (`W:443`).
+        LockMirror => "lock_mirror",
+        /// The writes of the 90-day check label (`W:1023`).
+        LabelCheck => "label_check",
+        /// The label write after a re-classification (`W:978`).
+        Reclassify => "reclassify",
+        /// A user rule matched the mail (`W:666`).
+        Rule => "rule",
+        /// The purge of old spam (`W:607`).
+        SpamPurge => "spam_purge",
+        /// A muted thread or sender (`W:639`).
+        Mute => "mute",
+        /// The user rescued a mail from spam (`W:888`).
+        Rescue => "rescue",
+        /// The user trusted a sender (`W:905`).
+        TrustSender => "trust_sender",
+        /// The user confirmed a mail as spam (`M:2183`).
+        ConfirmSpam => "confirm_spam",
+        /// The user cleared a phishing flag (`M:2183`).
+        ClearPhishing => "clear_phishing",
+        /// A manual label sync (`W:1115`).
+        LabelSync => "label_sync",
+        /// A manual push of the locks (`W:1218`).
+        LockPush => "lock_push",
+        /// A manual category change; Mailbot skips it in dry-run, this
+        /// rewrite applies it (`W:926`).
+        CategoryChange => "category_change",
+    }
+}
+
+impl ActionOrigin {
+    /// Whether dry-run mode lets this origin change the mailbox. The
+    /// `match` has no wildcard arm: a new origin must be decided here.
+    pub fn applies_in_dry_run(self) -> bool {
+        match self {
+            ActionOrigin::ClaudeDecision
+            | ActionOrigin::LockMirror
+            | ActionOrigin::LabelCheck
+            | ActionOrigin::Reclassify => false,
+            ActionOrigin::Rule
+            | ActionOrigin::SpamPurge
+            | ActionOrigin::Mute
+            | ActionOrigin::Rescue
+            | ActionOrigin::TrustSender
+            | ActionOrigin::ConfirmSpam
+            | ActionOrigin::ClearPhishing
+            | ActionOrigin::LabelSync
+            | ActionOrigin::LockPush
+            | ActionOrigin::CategoryChange => true,
+        }
+    }
+}
+
 impl Mode {
-    /// Only `Active` lets the code move a mail on its own; in dry-run
-    /// mode the plan is recorded and only the actions the user confirmed
-    /// are applied.
-    pub fn applies_automatic_actions(self) -> bool {
-        self == Mode::Active
+    /// Whether an action of this origin changes the mailbox: always when
+    /// `Active`, only the user and rule origins in dry-run.
+    pub fn applies(self, origin: ActionOrigin) -> bool {
+        self == Mode::Active || origin.applies_in_dry_run()
     }
 }
 
@@ -197,8 +257,39 @@ mod tests {
     }
 
     #[test]
-    fn only_active_applies_automatic_actions() {
-        assert!(Mode::Active.applies_automatic_actions());
-        assert!(!Mode::DryRun.applies_automatic_actions());
+    fn dry_run_applies_only_the_user_and_rule_origins() {
+        use ActionOrigin::*;
+        // (origin, applies in dry-run)
+        let table: [(ActionOrigin, bool); 14] = [
+            (ClaudeDecision, false),
+            (LockMirror, false),
+            (LabelCheck, false),
+            (Reclassify, false),
+            (Rule, true),
+            (SpamPurge, true),
+            (Mute, true),
+            (Rescue, true),
+            (TrustSender, true),
+            (ConfirmSpam, true),
+            (ClearPhishing, true),
+            (LabelSync, true),
+            (LockPush, true),
+            (CategoryChange, true),
+        ];
+        for (origin, in_dry_run) in table {
+            assert_eq!(origin.applies_in_dry_run(), in_dry_run, "{origin:?}");
+            assert_eq!(Mode::DryRun.applies(origin), in_dry_run, "{origin:?}");
+            assert!(Mode::Active.applies(origin), "{origin:?}");
+        }
+    }
+
+    #[test]
+    fn origin_codes_round_trip() {
+        assert_eq!(ActionOrigin::ClaudeDecision.code(), "claude_decision");
+        assert_eq!(ActionOrigin::CategoryChange.code(), "category_change");
+        assert_eq!(
+            ActionOrigin::from_code("lock_push"),
+            Some(ActionOrigin::LockPush)
+        );
     }
 }

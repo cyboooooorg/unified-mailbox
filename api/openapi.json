@@ -1034,6 +1034,130 @@
         }
       }
     },
+    "/api/v1/settings/mode": {
+      "get": {
+        "summary": "Returns the mode in effect: the one stored, else `DRY_RUN`.",
+        "operationId": "get_mode",
+        "responses": {
+          "200": {
+            "description": "The mode in effect",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModeSettingDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Sets the mode. Going active needs `confirm: true`; otherwise\n`409 confirmation_required`.",
+        "operationId": "set_mode",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModeUpdateDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The mode now in effect",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModeSettingDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Going active was not confirmed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Body is not JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed body or unknown mode",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/tags": {
       "get": {
         "summary": "Lists the tags in display order, with their mail counts.",
@@ -1972,6 +2096,7 @@
           "trusted_sender_exists",
           "trusted_sender_from_config",
           "provider_not_configured",
+          "confirmation_required",
           "internal"
         ]
       },
@@ -2298,6 +2423,42 @@
         "properties": {
           "language": {
             "$ref": "#/components/schemas/LanguageDto"
+          }
+        }
+      },
+      "ModeDto": {
+        "type": "string",
+        "description": "How the server treats mail: `dry_run` changes nothing in the mailboxes\nexcept actions the user asked for, `active` applies the decided actions.",
+        "enum": [
+          "dry_run",
+          "active"
+        ]
+      },
+      "ModeSettingDto": {
+        "type": "object",
+        "description": "The mode in effect.",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/ModeDto"
+          }
+        }
+      },
+      "ModeUpdateDto": {
+        "type": "object",
+        "description": "The mode to set.",
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "description": "Must be `true` to go active; ignored for `dry_run`."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ModeDto"
           }
         }
       },

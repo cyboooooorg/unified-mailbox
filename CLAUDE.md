@@ -73,8 +73,10 @@ Rules:
 - Mail HTML is sanitized on the server (`ammonia`) and shown in a
   sandboxed iframe with a strict CSP; remote images go through the server.
 - A sender is "known" only when the address passed DMARC.
-- Dry-run mode changes nothing in the mailbox, except actions the user
-  confirmed.
+- Dry-run mode skips Claude's automatic actions; actions the user asked
+  for or configured (rules, mute, spam purge, manual actions) still
+  apply. `Mode::applies(ActionOrigin)` in `domain` decides, from one
+  closed list.
 
 When porting a feature, the Mailbot code and its tests (`app/`, `tests/`)
 are the reference for behavior and edge cases: `legacy-reader` extracts

@@ -103,7 +103,7 @@ case-insensitive lookup is dropped.
 |---|---|---|---|---|
 | `DATA_DIR` | path | `./data` | Created at startup if missing (`0700`) | `StoreConfig::database` = `DATA_DIR/unified-mailbox.db` |
 | `KEY_FILE` | path | `DATA_DIR/secret.key` | Its parent must exist | `StoreConfig::key_file` |
-| `DRY_RUN` | bool | `true` | | `Config::dry_run` |
+| `DRY_RUN` | bool | `true` | Default mode only: a mode stored through the API wins (#23) | `Config::dry_run`, then `Deps::default_mode` |
 | `SPAM_THRESHOLD` | int | `90` | 0..100 | `SpamPolicy::threshold` |
 | `PROTECT_KNOWN_SENDERS` | bool | `true` | | `SpamPolicy::protect_known_senders` |
 | `ARCHIVE_CATEGORIES` | list | empty | Each item a well-formed tag key (`TagKey::from_stored`) | `SpamPolicy::archive` |

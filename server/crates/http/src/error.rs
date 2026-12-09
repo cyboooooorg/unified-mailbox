@@ -25,6 +25,8 @@ pub enum ErrorCode {
     TrustedSenderFromConfig,
     /// The provider has no OAuth client configured on the server.
     ProviderNotConfigured,
+    /// Going active needs `confirm: true`.
+    ConfirmationRequired,
     Internal,
 }
 
@@ -44,7 +46,8 @@ impl ErrorCode {
             | ErrorCode::TagProtected
             | ErrorCode::TagInUse
             | ErrorCode::TrustedSenderExists
-            | ErrorCode::TrustedSenderFromConfig => StatusCode::CONFLICT,
+            | ErrorCode::TrustedSenderFromConfig
+            | ErrorCode::ConfirmationRequired => StatusCode::CONFLICT,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -115,6 +118,19 @@ impl From<application::TagUseCaseError> for ApiError {
             E::InUse => ApiError::new(ErrorCode::TagInUse, "tag is in use"),
             E::Invalid(e) => ApiError::new(ErrorCode::InvalidRequest, e.to_string()),
             E::InvalidMoveTo => ApiError::new(ErrorCode::InvalidRequest, "invalid move_to"),
+            E::Repository(e) => e.into(),
+        }
+    }
+}
+
+impl From<application::SetModeError> for ApiError {
+    fn from(err: application::SetModeError) -> ApiError {
+        use application::SetModeError as E;
+        match err {
+            E::ConfirmationRequired => ApiError::new(
+                ErrorCode::ConfirmationRequired,
+                "switching to active mode needs a confirmation",
+            ),
             E::Repository(e) => e.into(),
         }
     }

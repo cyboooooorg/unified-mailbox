@@ -99,7 +99,7 @@ from (`server/.env` with the command above) to start.
 | --- | --- | --- |
 | `DATA_DIR` | `./data` | Directory of the database (`unified-mailbox.db`) and, by default, of the key file. Created with mode `0700` when missing. |
 | `KEY_FILE` | `$DATA_DIR/secret.key` | The secret key file (see below). Its directory must exist. |
-| `DRY_RUN` | `true` | Change nothing in the mailboxes, except actions the user confirmed. |
+| `DRY_RUN` | `true` | Mode until one is set through the API: change nothing in the mailboxes, except actions the user asked for. Once a mode is stored, it wins. |
 | `SPAM_THRESHOLD` | `90` | Spam or phishing confidence, from 0 to 100, at or above which a mail goes to the junk folder. |
 | `PROTECT_KNOWN_SENDERS` | `true` | Never send to junk a mail from a sender the user knows and that passed DMARC. |
 | `ARCHIVE_CATEGORIES` | empty | Comma-separated tag keys (such as `newsletter,promotion`) whose mails are archived once classified. `unknown` is reserved (mails the classifier refused) and rejected. Each key must be an existing tag, or the server refuses to start; to archive a user tag, create it through the API, then add its key here and restart. A listed tag cannot be deleted (`409` `tag_in_use`). |
@@ -229,8 +229,9 @@ The month turns at 00:00 UTC.
   knows (and whose mail passed DMARC) are spared junk.
 - The decision is stored first, then applied (tag, then move), and the
   audit log records the classification and the move.
-- With `DRY_RUN=true` (the default) the decision is stored as
-  `simulated` and the mailbox is not touched.
+- In dry-run mode the decision is stored as `simulated` and the mailbox
+  is not touched. `DRY_RUN=true` (the default) gives the mode until one
+  is stored; see [Mode](#mode) to switch it at runtime.
 
 ### Classify on a Claude subscription
 
@@ -337,6 +338,29 @@ device. Two routes, under `/api/v1`, both need the bearer token:
   `{"language": "fr"}` stores the choice and returns it. Any other value
   is a `422` `invalid_request`. Every connected client receives a
   `settings_changed` event and reloads the setting.
+
+### Mode
+
+The mode is `dry_run` (change nothing in the mailboxes, except actions the
+user asked for) or `active`. `DRY_RUN` gives the default; a mode chosen
+through the API replaces it, for every device. Two routes, under
+`/api/v1`, both need the bearer token:
+
+- `GET /settings/mode` returns `{"mode": "dry_run"}`: the stored mode,
+  else the default.
+- `PUT /settings/mode` with `{"mode": "dry_run"}` or
+  `{"mode": "active", "confirm": true}` stores the choice and returns it.
+  Going active without `confirm: true` is a `409` `confirmation_required`;
+  any unknown mode is a `422` `invalid_request`. When the mode changes,
+  every connected client receives a `settings_changed` event and the
+  change is recorded in the audit log.
+
+The stored mode wins over `DRY_RUN`: at startup the server logs a warning
+when the two differ. Simulated decisions are not replayed when the mode
+goes active (see [#109](https://github.com/cyboooooorg/unified-mailbox/issues/109)).
+In dry-run, rules, the confirmed-spam purge, muted threads and the user's
+own actions still apply as their features land: they are actions the user
+asked for.
 
 ### Tags
 

@@ -1,7 +1,7 @@
 //! Storage of the server-wide settings.
 
 use chrono::{DateTime, Utc};
-use domain::{AuditEntry, Language};
+use domain::{AuditEntry, Language, Mode};
 
 use crate::devices::RepositoryError;
 
@@ -21,6 +21,29 @@ pub trait SettingsRepository: Send + Sync {
     async fn set_language(
         &self,
         language: Language,
+        at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError>;
+
+    /// `None` until a mode was stored.
+    async fn mode(&self) -> Result<Option<Mode>, RepositoryError>;
+
+    /// Stores `mode`; `default` is the mode in effect when none is
+    /// stored. In one transaction, after reading the stored code:
+    ///
+    /// 1. it equals `mode.code()`: nothing is written, returns `false`;
+    /// 2. nothing is stored and `mode == default`: the row alone is
+    ///    written (no audit entry), returns `false`;
+    /// 3. otherwise the row and `audit` (completed with
+    ///    `mode: [before, after]`, `before` being the stored text, an
+    ///    unreadable one included, or `default.code()`) are written
+    ///    together, returns `true`.
+    ///
+    /// The returned flag tells whether the effective mode changed.
+    async fn set_mode(
+        &self,
+        mode: Mode,
+        default: Mode,
         at: DateTime<Utc>,
         audit: AuditEntry,
     ) -> Result<bool, RepositoryError>;

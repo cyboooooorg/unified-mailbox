@@ -118,7 +118,7 @@ mod tests {
             pending: std::sync::Arc::new(crate::PendingAuthorizations::new()),
             sleeper: crate::testing::FakeSleeper::new(crate::testing::SleepMode::Never),
             mails: crate::testing::InMemoryMails::new(),
-            mode: domain::Mode::DryRun,
+            default_mode: domain::Mode::DryRun,
             spam_policy: crate::testing::spam_policy(),
             classifier_identity: crate::testing::classifier_identity(),
             mail_failures: Default::default(),

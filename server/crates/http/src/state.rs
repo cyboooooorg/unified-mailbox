@@ -3,10 +3,10 @@ use std::time::Duration;
 
 use application::{
     AddTrustedSender, AuthenticateDevice, ClassifierStatus, CreatePairingCode, CreateTag,
-    DeleteTag, Deps, DeviceIsActive, FinishConnect, GetJob, GetLanguage, ListAccounts,
-    ListActiveJobs, ListAudit, ListDevices, ListTags, ListTrustedSenders, PairDevice,
-    RemoveAccount, RemoveTrustedSender, RevokeDevice, SetHistory, SetLanguage, StartConnect,
-    StartReconnect, SubscribeEvents, UpdateTag,
+    DeleteTag, Deps, DeviceIsActive, EffectiveMode, FinishConnect, GetJob, GetLanguage,
+    ListAccounts, ListActiveJobs, ListAudit, ListDevices, ListTags, ListTrustedSenders, PairDevice,
+    RemoveAccount, RemoveTrustedSender, RevokeDevice, SetHistory, SetLanguage, SetMode,
+    StartConnect, StartReconnect, SubscribeEvents, UpdateTag,
 };
 
 /// The use cases the routes call, built once in `app`.
@@ -23,6 +23,8 @@ pub struct AppState {
     pub subscribe_events: Arc<SubscribeEvents>,
     pub get_language: Arc<GetLanguage>,
     pub set_language: Arc<SetLanguage>,
+    pub effective_mode: Arc<EffectiveMode>,
+    pub set_mode: Arc<SetMode>,
     pub list_tags: Arc<ListTags>,
     pub create_tag: Arc<CreateTag>,
     pub update_tag: Arc<UpdateTag>,
@@ -58,6 +60,8 @@ impl AppState {
             subscribe_events: Arc::new(SubscribeEvents::new(deps.clone())),
             get_language: Arc::new(GetLanguage::new(deps.clone())),
             set_language: Arc::new(SetLanguage::new(deps.clone())),
+            effective_mode: Arc::new(EffectiveMode::new(deps.clone())),
+            set_mode: Arc::new(SetMode::new(deps.clone())),
             list_tags: Arc::new(ListTags::new(deps.clone())),
             create_tag: Arc::new(CreateTag::new(deps.clone())),
             update_tag: Arc::new(UpdateTag::new(deps.clone())),
