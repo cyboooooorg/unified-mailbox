@@ -23,6 +23,8 @@
 //! - [`budget`]: [`Cost`], [`Month`] and the monthly classifier [`Budget`].
 //! - [`dmarc`]: [`dmarc::passed`], the DMARC rule behind "known sender".
 //! - [`backoff`]: the delays of the classifier gate after a failure.
+//! - [`lock`]: [`lock_step`], the rule that mirrors a mail's lock
+//!   between the mailbox and the server.
 //! - [`sync`]: [`SyncPolicy`], what the sync loop reads and how far back.
 //!
 //! Types are validated when built, so an invalid value cannot travel
@@ -41,6 +43,7 @@ pub mod device;
 pub mod dmarc;
 pub mod event;
 pub mod job;
+pub mod lock;
 pub mod mail;
 pub mod moves;
 pub mod processing;
@@ -58,6 +61,7 @@ pub use decision::*;
 pub use device::*;
 pub use event::*;
 pub use job::*;
+pub use lock::*;
 pub use mail::*;
 pub use moves::*;
 pub use processing::*;

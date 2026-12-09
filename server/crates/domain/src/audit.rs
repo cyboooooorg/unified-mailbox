@@ -6,7 +6,7 @@
 use chrono::{DateTime, Utc};
 use thiserror::Error;
 
-use crate::{AccountId, ClassifierIdentity, DeviceId, DeviceName};
+use crate::{AccountId, ClassifierIdentity, DeviceId, DeviceName, EmailAddress};
 
 /// Default page size of the audit list.
 pub const AUDIT_PAGE_DEFAULT: u16 = 50;
@@ -126,6 +126,17 @@ impl Actor {
             kind: ActorKind::Device,
             id: Some(id.get().to_string()),
             label: Some(name.as_str().to_owned()),
+            detail: None,
+        }
+    }
+
+    /// A mailbox, as the author of a change it made itself, such as a
+    /// lock set from the mail client: its account id and its address.
+    pub fn mailbox(account: AccountId, email: &EmailAddress) -> Actor {
+        Actor {
+            kind: ActorKind::Mailbox,
+            id: Some(account.get().to_string()),
+            label: Some(email.as_str().to_owned()),
             detail: None,
         }
     }
@@ -455,6 +466,16 @@ mod tests {
         assert_eq!(actor.kind, ActorKind::Device);
         assert_eq!(actor.id.as_deref(), Some("7"));
         assert_eq!(actor.label.as_deref(), Some("Test phone"));
+    }
+
+    #[test]
+    fn mailbox_actor_carries_account_and_address() {
+        let email = EmailAddress::parse("someone@example.test").unwrap();
+        let actor = Actor::mailbox(AccountId::new(7), &email);
+        assert_eq!(actor.kind, ActorKind::Mailbox);
+        assert_eq!(actor.id.as_deref(), Some("7"));
+        assert_eq!(actor.label.as_deref(), Some("someone@example.test"));
+        assert_eq!(actor.detail, None);
     }
 
     #[test]
