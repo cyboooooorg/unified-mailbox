@@ -36,6 +36,11 @@ archived one.
 
 ## Non-goals
 
+- A mail moved between two places outside the inbox and junk (folder to
+  folder, archive to a folder, to or from the trash) in the webmail:
+  only the inbox and junk are listed, and only rows that leave them are
+  located, so such a move is not seen (as in Mailbot). Found while
+  building: the test planned for it could not be written.
 - Mails older than the incremental window (2 days): the full resync
   (#111) reconciles over the whole index window with the same code.
 - Removing rows from the index: the prune (#32). This step only sets and
@@ -354,8 +359,6 @@ they exist, from this spec otherwise.
   - deleted for good → `gone_since` set, no entry, location unchanged;
     next pass → not located again; then listed again → `gone_since`
     cleared;
-  - moved between two folders in the box → `Folder(new path)`, one
-    `moved` entry;
   - a Junk listing error → no reconciliation, inbox not indexed;
   - a row with `touched_at >= reconcile_from` (a Claude move during the pass,
     Mailbot `test_stale_listings.py`) → not overwritten;
