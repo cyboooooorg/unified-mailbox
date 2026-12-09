@@ -255,21 +255,24 @@ impl MailRepository for Store {
     ) -> Result<Vec<LockState>, RepositoryError> {
         type Row = (i64, String, String, bool, bool);
         let mut found: BTreeMap<i64, Row> = BTreeMap::new();
-        // An empty list still runs once, for the rows locked on their own.
-        let mut chunks: Vec<&[ProviderMailId]> = box_ids.chunks(KNOWN_CHUNK).collect();
-        if chunks.is_empty() {
-            chunks.push(&[]);
-        }
-        for chunk in chunks {
-            let in_box = if chunk.is_empty() {
-                String::new()
-            } else {
-                format!(" OR provider_id IN ({})", vec!["?"; chunk.len()].join(", "))
-            };
+        // The rows locked on either side, once, whatever the box says.
+        let flagged = sqlx::query_as::<_, Row>(
+            "SELECT id, provider_id, subject, locked, locked_remote FROM mails \
+             WHERE account_id = ? AND location <> 'trash' \
+             AND (locked = 1 OR locked_remote = 1)",
+        )
+        .bind(account.get())
+        .fetch_all(self.read())
+        .await
+        .map_err(fail)?;
+        found.extend(flagged.into_iter().map(|row| (row.0, row)));
+        // The rows the box lists, by chunk.
+        for chunk in box_ids.chunks(KNOWN_CHUNK) {
             let sql = format!(
                 "SELECT id, provider_id, subject, locked, locked_remote FROM mails \
                  WHERE account_id = ? AND location <> 'trash' \
-                 AND (locked = 1 OR locked_remote = 1{in_box})"
+                 AND provider_id IN ({})",
+                vec!["?"; chunk.len()].join(", ")
             );
             let mut query = sqlx::query_as::<_, Row>(&sql).bind(account.get());
             for id in chunk {
