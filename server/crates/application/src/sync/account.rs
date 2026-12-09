@@ -788,7 +788,7 @@ pub(crate) mod tests {
             self.inner.tagged(keys).await
         }
 
-        async fn locked_ids(&self) -> Result<Vec<ProviderMailId>, MailProviderError> {
+        async fn locked_ids(&self) -> Result<ports::LockedIds, MailProviderError> {
             self.inner.locked_ids().await
         }
 

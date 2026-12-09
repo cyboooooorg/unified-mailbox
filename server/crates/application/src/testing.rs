@@ -1199,7 +1199,31 @@ mod tests {
             fake.tagged(&[key]).await.unwrap(),
             vec![(id.clone(), "work".to_owned())]
         );
-        assert_eq!(fake.locked_ids().await.unwrap(), vec![id]);
+        assert_eq!(
+            fake.locked_ids().await.unwrap(),
+            ports::LockedIds {
+                ids: vec![id.clone()],
+                complete: true
+            }
+        );
+        fake.cut_locked_ids();
+        let cut = fake.locked_ids().await.unwrap();
+        assert_eq!(cut.ids, vec![id.clone()]);
+        assert!(!cut.complete);
+        assert!(
+            fake.locked_ids().await.unwrap().complete,
+            "the cut is for one call"
+        );
+        fake.duplicate_locked_ids();
+        assert_eq!(
+            fake.locked_ids().await.unwrap().ids,
+            vec![id.clone(), id.clone()]
+        );
+        let calls = fake.calls().len();
+        fake.set_box_lock("m1", false);
+        assert!(!fake.mail("m1").unwrap().meta.locked);
+        assert_eq!(fake.calls().len(), calls, "no call recorded");
+        assert!(fake.locked_ids().await.unwrap().ids.is_empty());
         assert_eq!(fake.folders().await.unwrap().len(), 1);
         let missing = ProviderMailId::new("zz").unwrap();
         assert_eq!(
@@ -1386,6 +1410,10 @@ struct MailState {
     /// Fails the next call whose line starts with the prefix, each entry
     /// once, in order.
     fail_on: Vec<(String, ports::MailProviderError)>,
+    /// The next `locked_ids` answers `complete: false`.
+    cut_locked: bool,
+    /// Every `locked_ids` returns each id twice.
+    duplicate_locked: bool,
 }
 
 impl MailState {
@@ -1460,6 +1488,28 @@ impl FakeMailProvider {
     /// One line per call, with the `Debug` of its arguments.
     pub fn calls(&self) -> Vec<String> {
         self.0.lock().unwrap().calls.clone()
+    }
+
+    /// The next `locked_ids` answers `complete: false`, ids as stored.
+    pub fn cut_locked_ids(&self) {
+        self.0.lock().unwrap().cut_locked = true;
+    }
+
+    /// From now on `locked_ids` returns each id twice.
+    pub fn duplicate_locked_ids(&self) {
+        self.0.lock().unwrap().duplicate_locked = true;
+    }
+
+    /// Changes the lock of a stored mail without recording a call: a
+    /// change made in the webmail.
+    pub fn set_box_lock(&self, id: &str, locked: bool) {
+        let mut state = self.0.lock().unwrap();
+        let mail = state
+            .mails
+            .iter_mut()
+            .find(|m| m.meta.provider_id.as_str() == id)
+            .expect("set_box_lock: unknown mail");
+        mail.meta.locked = locked;
     }
 
     pub fn fail_next(&self, error: ports::MailProviderError) {
@@ -1577,15 +1627,20 @@ impl ports::MailProvider for FakeMailProvider {
             .collect())
     }
 
-    async fn locked_ids(&self) -> Result<Vec<ProviderMailId>, ports::MailProviderError> {
+    async fn locked_ids(&self) -> Result<ports::LockedIds, ports::MailProviderError> {
         let mut state = self.0.lock().unwrap();
         state.enter("locked_ids".to_owned())?;
-        Ok(state
+        let mut ids: Vec<ProviderMailId> = state
             .mails
             .iter()
             .filter(|m| m.meta.locked)
             .map(|m| m.meta.provider_id.clone())
-            .collect())
+            .collect();
+        if state.duplicate_locked {
+            ids = ids.iter().flat_map(|id| [id.clone(), id.clone()]).collect();
+        }
+        let complete = !std::mem::take(&mut state.cut_locked);
+        Ok(ports::LockedIds { ids, complete })
     }
 
     async fn present(&self, limit: usize) -> Result<ports::Listing, ports::MailProviderError> {

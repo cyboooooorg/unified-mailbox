@@ -709,8 +709,8 @@ async fn locked_ids_lists_the_lock_label() {
 
     let locked = provider.locked_ids().await.unwrap();
 
-    let locked: Vec<&str> = locked.iter().map(|i| i.as_str()).collect();
-    assert_eq!(locked, ["x", "y"]);
+    let ids: Vec<&str> = locked.ids.iter().map(|i| i.as_str()).collect();
+    assert_eq!(ids, ["x", "y"]);
 }
 
 #[tokio::test]
@@ -726,7 +726,9 @@ async fn locked_ids_without_lock_label_is_empty() {
         .mount(&env.server)
         .await;
 
-    assert!(provider.locked_ids().await.unwrap().is_empty());
+    let locked = provider.locked_ids().await.unwrap();
+    assert!(locked.ids.is_empty());
+    assert!(locked.complete);
     assert_eq!(calls(&env.server, LIST_PATH).await, 0);
 }
 
@@ -854,7 +856,8 @@ async fn locked_ids_cut_at_the_cap_is_logged() {
 
     let locked = provider.locked_ids().await.unwrap();
 
-    assert_eq!(locked.len(), 100_000);
+    assert_eq!(locked.ids.len(), 100_000);
+    assert!(!locked.complete);
     let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("gmail_label_listing_cut"), "{logs}");
     assert!(!logs.contains("lk0"), "no mail id in the log: {logs}");
@@ -878,6 +881,8 @@ async fn locked_ids_complete_logs_nothing() {
         .mount(&env.server)
         .await;
 
-    assert_eq!(provider.locked_ids().await.unwrap().len(), 2);
+    let locked = provider.locked_ids().await.unwrap();
+    assert_eq!(locked.ids.len(), 2);
+    assert!(locked.complete);
     assert!(logs.0.lock().unwrap().is_empty());
 }
