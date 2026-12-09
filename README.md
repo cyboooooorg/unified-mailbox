@@ -107,6 +107,11 @@ from (`server/.env` with the command above) to start.
 | `LISTEN_ADDR` | `127.0.0.1:8000` | Socket address (`host:port`, IPv6 as `[::1]:8000`) the API listens on. Behind Tailscale, keep the loopback address and expose it with `tailscale serve`, or use the tailnet address. In Docker, use `0.0.0.0:8000` and publish the port on the tailnet interface only. |
 | `CLIENT_DIR` | empty | Directory of the built web client, served on every path outside `/api`. It must hold an `index.html`, or the server refuses to start. Unset: the API only. See [Web client](#web-client). |
 | `AUDIT_RETENTION_DAYS` | `30` | Days the audit log keeps an entry (1 to 3650). See [Audit log](#audit-log). |
+| `POLL_INTERVAL` | `60` | Seconds between two sync cycles (15 to 3600). |
+| `BACKFILL_DAYS` | `3` | Days of inbox mail the classifier is asked about (0 to 90, 0 = none). |
+| `JUNK_DAYS` | `30` | Days of junk mail the sync loop reads (1 to 90). |
+| `INDEX_DAYS` | `90` | Days of inbox mail indexed without classification (1 to 3650). The inbox is read over the larger of `INDEX_DAYS` and `BACKFILL_DAYS`. |
+| `INDEX_PER_CYCLE` | `200` | Mails indexed per sync cycle at most (1 to 5000). |
 | `CLAUDE_BUDGET` | `0` | Whole US dollars per UTC month the classifier may spend through the API (0 to 1000, 0 = unlimited). Counted from the price table of the adapter; calls made on a Claude subscription (`claude-code`) are not counted. |
 | `CLASSIFIER_BACKEND` | `anthropic-api` | Which classifier runs: `anthropic-api` (Claude through the Messages API) or `claude-code` (the Claude Code CLI, on a subscription; see [Classify on a Claude subscription](#classify-on-a-claude-subscription)). |
 | `CLAUDE_MODEL` | `claude-haiku-5-5` | Model that classifies: `claude-haiku-5-5`, `claude-sonnet-5-5` or `claude-opus-5-5`. |
