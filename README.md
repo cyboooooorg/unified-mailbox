@@ -525,9 +525,9 @@ failed purge is logged and retried at the next run.
 Every parameter is optional and they combine with AND:
 
 - `actor` (`device`, `system`, `claude`, `rule`, `mailbox`) and
-  `actor_id` (a device id, a task code).
+  `actor_id` (a device id, a task code; for `mailbox`, an account id).
 - `resource` (`tag`, `trusted_sender`, `device`, `pairing_code`,
-  `setting`, `audit`) and `resource_id` (a tag key, a pattern…).
+  `setting`, `audit`, `mail`) and `resource_id` (a tag key, a pattern…).
 - `action` (`created`, `updated`, `deleted`, `added`, `removed`,
   `paired`, `revoked`, `purged`, `locked`, `unlocked`) and `account_id`.
 - `since` and `until`, RFC 3339 times, both inclusive.

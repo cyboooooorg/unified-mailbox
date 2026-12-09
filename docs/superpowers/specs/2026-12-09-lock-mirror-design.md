@@ -205,7 +205,9 @@ has no `end` and is not `cut`.
    error: warn `lock_listing_failed`, `locks_failed = true`, return.
    `complete == false`: warn `lock_listing_cut`.
 3. `rows = mails.lock_states(account, &ids)`.
-4. Per row, `box = ids.contains(provider_id) ? Some(true) : complete ?
+4. Per row, first `stop.stopped()`: when raised, return `Cut` and
+   `SyncAccount` marks the pass `cut` (not recorded, as for a stop
+   elsewhere). Then `box = ids.contains(provider_id) ? Some(true) : complete ?
    Some(false) : None`, then `lock_step`:
    - `Refresh(b)`: `mirror_lock(id, (ours, last), ours, b, None)`.
    - `TakeFromBox(b)`: `mirror_lock(id, (ours, last), b, b,
@@ -217,12 +219,24 @@ has no `end` and is not `cut`.
      Otherwise `set_locked(provider_id, v)`; `Ok` →
      `mirror_lock(id, (ours, last), ours, v, None)`, counter `to_box`;
      `Reconnect` or `Unavailable` → end the pass as above, stop;
-     other error → warn `lock_push_failed`, `locks_failed = true`,
-     next row.
+     `NotFound` → the mail is gone from the mailbox: warn
+     `lock_push_not_found`, no `locks_failed`, no write, next row (the
+     prune, #32, deals with the row); other error → warn
+     `lock_push_failed`, `locks_failed = true`, next row.
    - A `mirror_lock` that returns `false` (changed meanwhile) is left
      to the next cycle, no counter.
 5. One info log per account when a counter is non-zero: `to_db`,
    `to_box`, `simulated`.
+
+Known limits:
+
+- A push uses the value read at the start of the mirror, so a user
+  lock (#41) changed between the read and `set_locked` can briefly be
+  overwritten in the mailbox. #41 must serialize its push with the
+  account pass.
+- A locked mail deleted for good in the mailbox reads as unlocked in a
+  complete listing and gets an `unlocked` entry by the `mailbox` actor
+  until the prune (#32) marks it gone.
 
 `finish` picks `locks_failed` after `mails_failed` and before
 `classifier_paused`. `PassReport` carries a `locks_failed: bool`.
