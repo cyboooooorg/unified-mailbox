@@ -42,12 +42,22 @@ Gmail tests, tokio tests with the fakes of `application/src/testing.rs`.
 - No API change: `api/openapi.json` must not change (`mise run ci`
   checks it).
 - `mise run ci` green at the end of every task.
+- Names: the spec sketches `RowVersion`, `MarkGone`, `clear_gone` and a
+  `listed_at` argument; this plan's names win (`&Stored` as the
+  expected version, `MailUpdate.gone`, `reconcile_from`).
+- Time guard: `touched_at` is stored with millisecond precision and
+  compared strictly (`touched_at < reconcile_from`); a row touched in
+  the same millisecond is skipped until the next pass (conservative).
+  `FixedClock` does not move by itself: a test that needs a write after
+  `reconcile_from` sets its time explicitly (`FixedClock::advance`).
 
 ## Review Focus
 
 1. A mail listed in both the inbox and junk listings (Gmail can carry
    `INBOX` and `SPAM` at once): it must count as junk, as Gmail's
-   `location_of` does (`SPAM` before `INBOX`). Test in Task 5.
+   `location_of` does (`SPAM` before `INBOX`). `FakeMailProvider` keeps
+   one location per mail, so the test is a unit test of `seen_of` in
+   Task 5.
 2. A stale listing: `locate` answers `Inbox` for a stored inbox mail the
    listing missed: nothing written, no audit entry. Test in Task 1
    (`located_step`) and Task 5.
@@ -84,7 +94,6 @@ pub struct Stored {
     pub is_read: Option<bool>,
     pub received_at: DateTime<Utc>,
     pub gone: bool,                  // gone_since is set
-    pub pending: bool,               // action_status = 'pending'
 }
 /// A mail as a listing shows it.
 pub struct Seen {
@@ -120,7 +129,9 @@ Rules (spec "Design", `domain`):
 
 - `covered_since`: `max(sinces) + ABSENCE_MARGIN`.
 - `absence`: `Conclusive` iff `listings_complete`, location is `Inbox`
-  or `Junk`, `received_at >= covered`, `!gone`, `!pending`.
+  or `Junk`, `received_at >= covered`, `!gone`. Pending rows never get
+  here: `reconcile_rows` leaves them out and `reconcile` refuses them
+  (Task 2).
 - `reconcile_step` with `Some(seen)`: an update of what differs:
   `location` when it differs (`Folder` compared with its path);
   `review = Some(Rescued)` when stored `Junk` and seen `Inbox`;
@@ -141,7 +152,7 @@ Rules (spec "Design", `domain`):
   (`review == Some(Review::Rescued)`), `back_from_archive`,
   `back_from_folder`, `back_from_trash`, `listed_again_clears_gone`,
   `same_state_is_nothing`, `absent_cut_listing_is_nothing`,
-  `absent_before_covered_is_nothing`, `absent_pending_is_nothing`,
+  `absent_before_covered_is_nothing`,
   `absent_gone_is_nothing`, `absent_conclusive_locates`,
   `located_same_is_nothing`, `located_folder_moves`
   (`Folder(["Work","2026"])` vs `Folder(["Work"])` differ),
@@ -198,8 +209,16 @@ async fn reconcile(&self, id: MailId, expected: &Stored, update: &MailUpdate,
 - `0012_reconcile.sql`: `ALTER TABLE mails ADD COLUMN touched_at TEXT;`
 - `record_action` also sets `touched_at = result.at`.
 - `lock_states` adds `AND gone_since IS NULL`.
-- `InMemoryMails` gets the same semantics (store `touched_at`,
-  `gone_since`, `message_key`, `is_read` per row).
+- `InMemoryMails` gets the same semantics. Its rows are `(MailId,
+  NewMail, Option<ActionResult>)` today: keep a per-row current state
+  (location, read state, provider id, key, review, `gone_since`,
+  `touched_at`) set at insert and updated by both `record_action` and
+  `reconcile`, so a later write of either kind wins.
+- Test helper, on the model of `change_after_read` for locks:
+  `InMemoryMails::touch_after_read(id: MailId, location: Location, at:
+  DateTime<Utc>)`: applied right after the next `reconcile_rows`
+  returns, as a `record_action` would (location and `touched_at`), to
+  simulate a server write racing the reconciliation.
 
 - [ ] **Step 1: Write the failing SQLite tests** in
   `adapters/sqlite/src/mails.rs` tests:
@@ -233,16 +252,16 @@ async fn reconcile(&self, id: MailId, expected: &Stored, update: &MailUpdate,
 ### Task 3: `MailProvider::locate` and Gmail
 
 **Files:**
-- Modify: `server/crates/ports/src/mail_provider.rs`,
+- Modify: `server/crates/ports/src/mail_provider.rs` (trait method,
+  no default),
   `server/crates/adapters/gmail/src/provider.rs`,
   `server/crates/adapters/gmail/src/message.rs` (make `location_of`
   reachable from `provider.rs`),
   `server/crates/adapters/gmail/tests/read.rs`,
   `server/crates/adapters/gmail/README.md`,
   `server/crates/application/src/testing.rs` (`FakeMailProvider`),
-  `server/crates/application/src/sync/account.rs` (`HookedProvider`
-  delegates), `server/crates/app/src/sync.rs` (`CountingProvider`
-  delegates)
+  `server/crates/application/src/sync/account.rs` (`HookedProvider`),
+  `server/crates/app/src/sync.rs` (`CountingProvider`)
 
 **Interfaces:**
 - Produces:
@@ -257,10 +276,11 @@ pub fn set_box_read(&self, id: &str, read: bool);             // no call recorde
 pub fn remove_from_box(&self, id: &str);                      // deleted for good
 ```
 
-`FakeMailProvider::list` must honour each mail's current location
-(Inbox scope lists `Inbox` mails only, Junk lists `Junk`); check it
-already does, else fix it. `locate` records `locate <id>` in `calls()`
-and honours `fail_next` / `fail_on("locate", …)`.
+`FakeMailProvider::list` already lists by each mail's current location
+and `received_at`. `locate` records `locate <id>` in `calls()` and
+honours `fail_next` / `fail_on("locate", …)`. `HookedProvider`
+delegates `locate` to `inner`; `CountingProvider` (`app/src/sync.rs`)
+is a provider of its own: its `locate` answers `NotFound`.
 
 Gmail: `GET {MESSAGES_PATH}/{id}?format=minimal`, retried like
 `fetch`; user labels through `self.labels.labels_of`; mapped by
@@ -316,8 +336,9 @@ checks as today), then indexes each listed folder.
   `junk_listing_error_skips_inbox_indexing` in `account.rs` tests: an
   unknown inbox mail, `fail_on("list Junk", Unavailable)` → no `fetch`
   call, report `processed == 0`, `last_error ==
-  provider_unavailable`. (Check the exact `calls()` line format of
-  `list` first.)
+  provider_unavailable`. `calls()` lines of `list` read
+  `list {scope:?} {since} {limit}`, so the prefix `"list Junk"`
+  matches.
 - [ ] **Step 2:** `cargo test -p application sync::account` → the new
   test FAILS, the others pass.
 - [ ] **Step 3: Implement** the split.
@@ -338,8 +359,9 @@ checks as today), then indexes each listed folder.
   limits")
 
 **Interfaces:**
-- Consumes: Task 1 rules, Task 2 repository methods, Task 3 `locate`,
-  Task 4 `FolderListing` and `reconcile_from`.
+- Consumes: Task 1 rules, Task 2 repository methods and
+  `touch_after_read`, Task 3 `locate` and the `FakeMailProvider`
+  helpers, Task 4 `FolderListing` and `reconcile_from`.
 - Produces:
 
 ```rust
@@ -349,6 +371,8 @@ pub struct ReconcileCounts { pub moved: u64, pub read: u64, pub gone: u64,
     pub back: u64, pub locate_failed: u64, pub locate_deferred: u64 }
 pub(crate) enum ReconcileOutcome { Done(ReconcileCounts),
     Ended(MailProviderError, ReconcileCounts), Cut(ReconcileCounts) }
+/// The listed mails of both folders; an id in both is `Junk`.
+fn seen_of(listings: &[FolderListing]) -> Vec<Seen>;
 pub(crate) struct Reconcile(Deps);
 impl Reconcile {
     pub(crate) fn new(deps: Deps) -> Self;
@@ -360,8 +384,7 @@ impl Reconcile {
 // PassReport gains: pub reconciled: ReconcileCounts
 ```
 
-Flow (spec "`application`: `Reconcile`"): build `Seen` from both
-listings (Junk inserted after Inbox, so an id in both is `Junk`);
+Flow (spec "`application`: `Reconcile`"): `seen_of(listings)`;
 `reconcile_rows(account, min(since), all listed ids)`; `match_listed`;
 `absence(…, inbox.complete && junk.complete, covered_since(sinces))`;
 per row `stop.stopped()` → `Cut`; `Update` → `mails.reconcile(…, at =
@@ -402,10 +425,12 @@ and is not `cut`. A locate failure sets no `last_error`.
     entry; pass 2: no `locate` call);
   - `gone_mail_listed_again_comes_back`;
   - `stale_locate_answer_changes_nothing` (Review Focus 2);
-  - `mail_in_both_listings_is_junk` (Review Focus 1);
+  - `seen_of_puts_a_mail_in_both_listings_in_junk` (unit test of
+    `seen_of` in `reconcile.rs`; Review Focus 1);
   - `claude_move_after_listing_wins` (Mailbot
-    `test_stale_listings.py`; a `HookedProvider` hook records a move
-    after the listings; Review Focus 5);
+    `test_stale_listings.py`; box moved inbox → junk, and
+    `InMemoryMails::touch_after_read(id, Archive, reconcile_from + 1 s)`:
+    the row stays `Archive`, no entry; Review Focus 5);
   - `pending_row_is_untouched`;
   - `cut_listing_locates_nothing_but_updates_listed`;
   - `old_absent_row_is_not_located` (received before
