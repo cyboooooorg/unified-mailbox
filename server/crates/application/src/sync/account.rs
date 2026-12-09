@@ -7,7 +7,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use domain::{Account, AccountId, ActionStatus, Event, SyncError, SyncFolder};
 use futures_util::{StreamExt, stream};
 use ports::{
-    CredentialsError, ListScope, MailProvider, MailProviderError, RepositoryError, StopSignal,
+    CredentialsError, ListScope, Listing, MailProvider, MailProviderError, RepositoryError,
+    StopSignal, SyncState,
 };
 use tracing::{info, warn};
 
@@ -162,6 +163,19 @@ impl Outcome {
     }
 }
 
+/// One folder's listing and what indexing needs from it.
+pub(super) struct FolderListing {
+    pub folder: SyncFolder,
+    pub state: SyncState,
+    /// When the listing was asked for.
+    pub now: DateTime<Utc>,
+    pub since: DateTime<Utc>,
+    /// The folder was already fully indexed.
+    pub complete: bool,
+    pub window_days: u32,
+    pub listing: Listing,
+}
+
 /// The counts of one folder.
 #[derive(Default)]
 struct Tally {
@@ -173,7 +187,8 @@ struct Tally {
 
 /// One sync pass on one account: finishes the actions a crash left
 /// pending, then lists the inbox and the junk folder, stores the mails
-/// it does not know yet through [`ProcessMail`], mirrors the locks
+/// it does not know yet through [`ProcessMail`] once both are listed (a
+/// listing error ends the pass before any indexing), mirrors the locks
 /// ([`MirrorLocks`]), and records the pass on the account.
 ///
 /// A folder not fully indexed yet is listed over its whole window
@@ -239,6 +254,10 @@ impl SyncAccount {
 
         self.resume_pending(id, provider.as_ref(), stop, &mut pass)
             .await?;
+        // Used by the reconciliation step, which runs between the
+        // listings and the indexing.
+        let _reconcile_from = deps.clock.now();
+        let mut listed = Vec::new();
         for folder in SyncFolder::all() {
             if pass.end.is_some() {
                 break;
@@ -247,7 +266,20 @@ impl SyncAccount {
                 pass.cut = true;
                 break;
             }
-            self.folder(id, &provider, folder, progress, stop, &mut pass)
+            if let Some(folder_listing) = self.list_folder(id, &provider, folder, &mut pass).await?
+            {
+                listed.push(folder_listing);
+            }
+        }
+        for folder_listing in listed {
+            if pass.end.is_some() || pass.cut {
+                break;
+            }
+            if stop.stopped() {
+                pass.cut = true;
+                break;
+            }
+            self.index_folder(id, &provider, folder_listing, progress, stop, &mut pass)
                 .await?;
         }
         if pass.end.is_none() && !pass.cut {
@@ -312,16 +344,15 @@ impl SyncAccount {
         Ok(())
     }
 
-    /// Step 3: one folder, from its listing to its sync state.
-    async fn folder(
+    /// Step 3: lists one folder. `None`: the listing failed and ended the
+    /// pass.
+    async fn list_folder(
         &self,
         id: AccountId,
         provider: &Arc<dyn MailProvider>,
         folder: SyncFolder,
-        progress: Option<&Progress>,
-        stop: &dyn StopSignal,
         pass: &mut Pass,
-    ) -> Result<(), RepositoryError> {
+    ) -> Result<Option<FolderListing>, RepositoryError> {
         let deps = &self.0;
         let policy = deps.sync_policy;
         let state = deps.sync_state.get(id, folder).await?;
@@ -346,7 +377,7 @@ impl SyncAccount {
             Ok(listing) => listing,
             Err(error) => {
                 pass.end_with(self.ended_by(id, error));
-                return Ok(());
+                return Ok(None);
             }
         };
         if pass.listed_at.is_none() {
@@ -365,7 +396,39 @@ impl SyncAccount {
                 );
             }
         }
+        Ok(Some(FolderListing {
+            folder,
+            state,
+            now,
+            since,
+            complete,
+            window_days,
+            listing,
+        }))
+    }
 
+    /// Step 5: stores the unknown mails of one listed folder and updates
+    /// its sync state.
+    async fn index_folder(
+        &self,
+        id: AccountId,
+        provider: &Arc<dyn MailProvider>,
+        listed: FolderListing,
+        progress: Option<&Progress>,
+        stop: &dyn StopSignal,
+        pass: &mut Pass,
+    ) -> Result<(), RepositoryError> {
+        let deps = &self.0;
+        let policy = deps.sync_policy;
+        let FolderListing {
+            folder,
+            state,
+            now,
+            since,
+            complete,
+            window_days,
+            listing,
+        } = listed;
         let ids: Vec<_> = listing.items.into_iter().map(|listed| listed.id).collect();
         let known = deps.mails.known(id, &ids).await?;
         let mut unknown: Vec<_> = ids.into_iter().filter(|i| !known.contains(i)).collect();
@@ -1445,7 +1508,8 @@ pub(crate) mod tests {
         f.add("m1", Location::Inbox, t0() - days(10));
         f.provider.fail_on("fetch", reconnect());
         f.pass().await;
-        assert!(f.lists("Junk").is_empty());
+        // Both folders are listed before any mail is indexed.
+        assert_eq!(f.lists("Junk").len(), 1);
         assert_marked(&f, "token_expired").await;
     }
 
@@ -1457,7 +1521,8 @@ pub(crate) mod tests {
         f.provider.fail_on("move_to", reconnect());
         f.pass().await;
         assert_eq!(f.stored(), ["m1"]);
-        assert!(f.lists("Junk").is_empty());
+        // Both folders are listed before any mail is indexed.
+        assert_eq!(f.lists("Junk").len(), 1);
         assert_marked(&f, "token_expired").await;
     }
 
@@ -1471,7 +1536,8 @@ pub(crate) mod tests {
         f.mails.gone(f.id());
         f.pass().await;
         assert_eq!(f.fetches(), 1);
-        assert!(f.lists("Junk").is_empty());
+        // Both folders are listed before any mail is indexed.
+        assert_eq!(f.lists("Junk").len(), 1);
         assert_eq!(f.accounts.record_sync_calls(), 0);
         assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 0);
     }
@@ -1545,7 +1611,8 @@ pub(crate) mod tests {
         let report = f.pass().await;
         assert_eq!(report.failed, 0);
         assert!(f.deps.sync.retry_at.lock().unwrap().is_empty());
-        assert!(f.lists("Junk").is_empty());
+        // Both folders are listed before any mail is indexed.
+        assert_eq!(f.lists("Junk").len(), 1);
         assert_eq!(
             f.accounts.synced(f.id()),
             (Some(t0()), Some("provider_unavailable".to_owned()))
@@ -1569,6 +1636,20 @@ pub(crate) mod tests {
         assert_eq!(
             f.accounts.synced(f.id()),
             (None, Some("provider_unavailable".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn junk_listing_error_skips_inbox_indexing() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        f.provider.fail_on("list Junk", unavailable(None));
+        let report = f.pass().await;
+        assert!(!f.calls().iter().any(|call| call.starts_with("fetch")));
+        assert_eq!(report.processed, 0);
+        assert_eq!(
+            f.accounts.synced(f.id()),
+            (Some(t0()), Some("provider_unavailable".to_owned()))
         );
     }
 
@@ -1723,7 +1804,8 @@ pub(crate) mod tests {
         // started, and no further mail was taken.
         assert_eq!(f.fetches(), 1);
         assert_eq!(report.processed, 1);
-        assert!(f.lists("Junk").is_empty());
+        // Both folders are listed before any mail is indexed.
+        assert_eq!(f.lists("Junk").len(), 1);
         assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 0);
     }
 
