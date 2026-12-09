@@ -29,6 +29,14 @@ pub struct JobHandle {
     job: Job,
 }
 
+impl std::fmt::Debug for JobHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobHandle")
+            .field("id", &self.job.id)
+            .finish()
+    }
+}
+
 impl JobHandle {
     pub(super) fn new(deps: Deps, job: Job) -> JobHandle {
         JobHandle { deps, job }

@@ -1,0 +1,253 @@
+//! Pause, manual sync and status: what the client drives the loop with.
+
+use std::sync::atomic::Ordering;
+
+use chrono::{DateTime, Utc};
+use domain::{Actor, AuditAction, AuditEntry, Event, JobId, JobKind, Resource};
+use ports::RepositoryError;
+
+use super::SYNC_JOB;
+use crate::Deps;
+use crate::jobs::StartJob;
+
+/// What the loop is doing, for the client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncStatus {
+    pub paused: bool,
+    /// A cycle is running.
+    pub running: bool,
+    /// When the next cycle starts, when known.
+    pub next_sync_at: Option<DateTime<Utc>>,
+}
+
+/// Reads the pause and the loop's in-memory state.
+pub struct GetSyncStatus(Deps);
+
+impl GetSyncStatus {
+    pub fn new(deps: Deps) -> Self {
+        GetSyncStatus(deps)
+    }
+
+    pub async fn execute(&self) -> Result<SyncStatus, RepositoryError> {
+        status(&self.0).await
+    }
+}
+
+async fn status(deps: &Deps) -> Result<SyncStatus, RepositoryError> {
+    Ok(SyncStatus {
+        paused: deps.settings.sync_paused().await?,
+        running: deps.sync.running.load(Ordering::SeqCst),
+        next_sync_at: *deps.sync.next_sync_at.lock().unwrap(),
+    })
+}
+
+/// Pauses or resumes the automatic sync, for all devices.
+pub struct SetSyncPaused(Deps);
+
+impl SetSyncPaused {
+    pub fn new(deps: Deps) -> Self {
+        SetSyncPaused(deps)
+    }
+
+    /// The adapter decides whether the value changes and writes the audit
+    /// entry. A change publishes [`Event::SyncChanged`]; lifting the pause
+    /// also wakes the loop. Returns the status after the change.
+    pub async fn execute(
+        &self,
+        actor: &Actor,
+        paused: bool,
+    ) -> Result<SyncStatus, RepositoryError> {
+        let deps = &self.0;
+        let now = deps.clock.now();
+        let audit = AuditEntry::new(now, actor, Resource::Setting, AuditAction::Updated)
+            .resource_id("autosync_paused");
+        if deps.settings.set_sync_paused(paused, now, audit).await? {
+            deps.events.publish(Event::SyncChanged);
+            if !paused {
+                deps.waker.wake();
+            }
+        }
+        status(deps).await
+    }
+}
+
+/// Asks for a sync now, as a job the client can follow.
+pub struct RequestSync(Deps);
+
+impl RequestSync {
+    pub fn new(deps: Deps) -> Self {
+        RequestSync(deps)
+    }
+
+    /// Requests share one job until a cycle takes it
+    /// ([`SyncRuntime::take_waiting`](super::SyncRuntime::take_waiting)):
+    /// the waiting job's id, or a new job's. Wakes the loop either way.
+    pub async fn execute(&self) -> Result<JobId, RepositoryError> {
+        let deps = &self.0;
+        let id = {
+            let waiting = deps.sync.waiting.lock().unwrap();
+            waiting.as_ref().map(|handle| handle.id())
+        };
+        let id = match id {
+            Some(id) => id,
+            None => {
+                let kind = JobKind::new(SYNC_JOB).map_err(|err| RepositoryError(Box::new(err)))?;
+                let handle = StartJob::new(deps.clone()).execute(kind, None).await?;
+                let id = handle.id();
+                let mut waiting = deps.sync.waiting.lock().unwrap();
+                match waiting.as_ref() {
+                    // A concurrent request stored its job first: share it.
+                    Some(other) => other.id(),
+                    None => {
+                        *waiting = Some(handle);
+                        id
+                    }
+                }
+            }
+        };
+        deps.waker.wake();
+        Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use chrono::TimeZone;
+    use domain::SystemTask;
+    use ports::JobRepository;
+
+    use super::*;
+    use crate::sync::account::tests::{Fixture, fixture, t0};
+    use crate::testing::{InMemorySettings, RecordingWaker};
+
+    fn setup() -> (Fixture, Arc<RecordingWaker>, Arc<InMemorySettings>) {
+        let mut f = fixture();
+        let waker = Arc::new(RecordingWaker::new());
+        let settings = Arc::new(InMemorySettings::new());
+        f.deps.waker = waker.clone();
+        f.deps.settings = settings.clone();
+        (f, waker, settings)
+    }
+
+    fn actor() -> Actor {
+        Actor::system(SystemTask::Sync)
+    }
+
+    fn changed(f: &Fixture) -> usize {
+        f.bus
+            .events()
+            .iter()
+            .filter(|e| matches!(e, Event::SyncChanged))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn pause_is_stored_audited_and_announced() {
+        let (f, _, settings) = setup();
+        let status = SetSyncPaused::new(f.deps.clone())
+            .execute(&actor(), true)
+            .await
+            .unwrap();
+        assert!(status.paused);
+        assert!(f.deps.settings.sync_paused().await.unwrap());
+        assert_eq!(changed(&f), 1);
+        let entries = settings.audit_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].resource, Resource::Setting);
+        assert_eq!(entries[0].action, AuditAction::Updated);
+        assert_eq!(entries[0].resource_id.as_deref(), Some("autosync_paused"));
+    }
+
+    #[tokio::test]
+    async fn same_pause_twice_writes_once() {
+        let (f, _, settings) = setup();
+        let set = SetSyncPaused::new(f.deps.clone());
+        set.execute(&actor(), true).await.unwrap();
+        set.execute(&actor(), true).await.unwrap();
+        assert_eq!(changed(&f), 1);
+        assert_eq!(settings.audit_entries().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn resume_wakes() {
+        let (f, waker, _) = setup();
+        let set = SetSyncPaused::new(f.deps.clone());
+        set.execute(&actor(), true).await.unwrap();
+        let status = set.execute(&actor(), false).await.unwrap();
+        assert!(!status.paused);
+        assert_eq!(waker.wakes(), 1);
+        // Resuming when not paused changes nothing and wakes nobody.
+        set.execute(&actor(), false).await.unwrap();
+        assert_eq!(waker.wakes(), 1);
+    }
+
+    #[tokio::test]
+    async fn pause_does_not_wake() {
+        let (f, waker, _) = setup();
+        SetSyncPaused::new(f.deps.clone())
+            .execute(&actor(), true)
+            .await
+            .unwrap();
+        assert_eq!(waker.wakes(), 0);
+    }
+
+    #[tokio::test]
+    async fn two_requests_share_one_job() {
+        let (f, waker, _) = setup();
+        let request = RequestSync::new(f.deps.clone());
+        let first = request.execute().await.unwrap();
+        let second = request.execute().await.unwrap();
+        assert_eq!(first, second);
+        assert_eq!(f.jobs.list_running().await.unwrap().len(), 1);
+        assert_eq!(waker.wakes(), 2);
+    }
+
+    #[tokio::test]
+    async fn request_after_take_starts_a_new_job() {
+        let (f, _, _) = setup();
+        let request = RequestSync::new(f.deps.clone());
+        let first = request.execute().await.unwrap();
+        let taken = f.deps.sync.take_waiting().unwrap();
+        assert_eq!(taken.id(), first);
+        assert!(f.deps.sync.take_waiting().is_none());
+        let second = request.execute().await.unwrap();
+        assert_ne!(first, second);
+        assert_eq!(f.jobs.list_running().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn status_reads_pause_running_and_next_sync() {
+        let (f, _, _) = setup();
+        let get = GetSyncStatus::new(f.deps.clone());
+        assert_eq!(
+            get.execute().await.unwrap(),
+            SyncStatus {
+                paused: false,
+                running: false,
+                next_sync_at: None
+            }
+        );
+        let at = chrono::Utc.with_ymd_and_hms(2026, 12, 9, 10, 0, 0).unwrap();
+        f.deps.sync.set_next_sync(Some(at));
+        f.deps.sync.running.store(true, Ordering::SeqCst);
+        f.deps
+            .settings
+            .set_sync_paused(
+                true,
+                t0(),
+                AuditEntry::new(t0(), &actor(), Resource::Setting, AuditAction::Updated),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            get.execute().await.unwrap(),
+            SyncStatus {
+                paused: true,
+                running: true,
+                next_sync_at: Some(at)
+            }
+        );
+    }
+}

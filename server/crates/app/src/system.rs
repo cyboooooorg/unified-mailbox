@@ -29,3 +29,10 @@ impl ports::Sleeper for TokioSleeper {
         tokio::time::sleep(duration).await;
     }
 }
+
+/// A waker with nobody to wake, until the sync loop is wired.
+pub struct NoWaker;
+
+impl ports::SyncWaker for NoWaker {
+    fn wake(&self) {}
+}

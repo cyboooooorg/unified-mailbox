@@ -77,6 +77,7 @@ mod tests {
             sync_state: crate::testing::InMemorySyncState::new(),
             sync_policy: crate::testing::sync_policy(),
             sync: Default::default(),
+            waker: std::sync::Arc::new(crate::testing::RecordingWaker::new()),
         };
         let deleted = PurgeAudit::new(deps).execute().await.unwrap();
         assert_eq!(deleted, 0);

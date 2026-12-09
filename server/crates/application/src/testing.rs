@@ -433,6 +433,27 @@ impl EventBus for RecordingBus {
     }
 }
 
+/// A [`SyncWaker`](ports::SyncWaker) that counts its wakes.
+#[derive(Debug, Default)]
+pub struct RecordingWaker(std::sync::atomic::AtomicUsize);
+
+impl RecordingWaker {
+    pub fn new() -> RecordingWaker {
+        RecordingWaker::default()
+    }
+
+    /// How many times the loop was woken.
+    pub fn wakes(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl ports::SyncWaker for RecordingWaker {
+    fn wake(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[derive(Debug, Default)]
 struct SettingsState {
     language: Option<Language>,

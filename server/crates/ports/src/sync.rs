@@ -50,3 +50,9 @@ pub trait SyncStateRepository: Send + Sync {
 pub trait StopSignal: Send + Sync {
     fn stopped(&self) -> bool;
 }
+
+/// Wakes the sync loop before its next scheduled cycle: a manual sync was
+/// requested, or the pause was lifted.
+pub trait SyncWaker: Send + Sync {
+    fn wake(&self);
+}

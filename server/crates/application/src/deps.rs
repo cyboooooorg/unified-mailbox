@@ -14,7 +14,7 @@ use crate::sync::SyncRuntime;
 use ports::{
     AccountRepository, AuditLog, ClassifierSpendRepository, Clock, DeviceRepository, EventBus,
     JobRepository, KnownSenders, MailRepository, SecretGenerator, SettingsRepository, Sleeper,
-    SyncStateRepository, TagRepository, TrustedSenderRepository,
+    SyncStateRepository, SyncWaker, TagRepository, TrustedSenderRepository,
 };
 
 /// What the use cases need, injected by `app`.
@@ -70,4 +70,6 @@ pub struct Deps {
     pub sync_policy: SyncPolicy,
     /// The sync loop's in-memory state, shared by every pass.
     pub sync: Arc<SyncRuntime>,
+    /// Wakes the sync loop out of its wait.
+    pub waker: Arc<dyn SyncWaker>,
 }

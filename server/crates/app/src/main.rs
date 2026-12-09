@@ -168,6 +168,7 @@ async fn main() -> ExitCode {
         sync_state: store.clone(),
         sync_policy: config.sync,
         sync: Arc::default(),
+        waker: Arc::new(crate::system::NoWaker),
     };
 
     let code = match command {
@@ -625,6 +626,7 @@ mod tests {
             sync_state: application::testing::InMemorySyncState::new(),
             sync_policy: application::testing::sync_policy(),
             sync: Default::default(),
+            waker: Arc::new(application::testing::RecordingWaker::new()),
         };
         (deps, jobs)
     }
