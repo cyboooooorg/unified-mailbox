@@ -252,11 +252,12 @@ impl SyncAccount {
         }
         if pass.end.is_none() && !pass.cut {
             match MirrorLocks::new(deps.clone())
-                .execute(account, provider.as_ref())
+                .execute(account, provider.as_ref(), stop)
                 .await?
             {
                 LockOutcome::Done { failed } => pass.report.locks_failed = failed,
                 LockOutcome::Ended(error) => pass.end_with(self.ended_by(id, error)),
+                LockOutcome::Cut => pass.cut = true,
             }
         }
         self.finish(account, pass).await
@@ -2051,6 +2052,46 @@ pub(crate) mod tests {
         assert_eq!(f.mails.lock(m1), (true, false));
         assert_eq!(f.mails.lock(m2), (true, true));
         assert_eq!(last_error(&f).as_deref(), Some("locks_failed"));
+    }
+
+    #[tokio::test]
+    async fn push_not_found_is_not_a_failure() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.mails.set_lock(id, true, false);
+        f.provider
+            .fail_on("set_locked", MailProviderError::NotFound);
+        let report = f.pass().await;
+        assert!(!report.locks_failed);
+        assert_ne!(last_error(&f).as_deref(), Some("locks_failed"));
+        assert_eq!(f.mails.lock(id), (true, false));
+        assert!(lock_entries(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_during_the_mirror_cuts_the_pass() {
+        /// Raised once the first push went out.
+        struct StopAfterPush(Arc<FakeMailProvider>);
+        impl StopSignal for StopAfterPush {
+            fn stopped(&self) -> bool {
+                self.0.calls().iter().any(|c| c.starts_with("set_locked"))
+            }
+        }
+
+        let f = with_stored(&["m1", "m2"]).await;
+        f.mails.set_lock(mail_id(&f, "m1"), true, false);
+        f.mails.set_lock(mail_id(&f, "m2"), true, false);
+        let before = f.accounts.synced(f.id());
+        f.clock.set(t0() + TimeDelta::hours(1));
+        let stop = StopAfterPush(f.provider.clone());
+        let report = SyncAccount::new(f.deps.clone())
+            .execute(&f.account, None, &stop)
+            .await
+            .unwrap();
+        assert!(!report.locks_failed);
+        assert_eq!(pushes(&f).len(), 1);
+        // A cut pass is not recorded.
+        assert_eq!(f.accounts.synced(f.id()), before);
     }
 
     #[tokio::test]

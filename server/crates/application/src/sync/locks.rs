@@ -7,7 +7,7 @@ use domain::{
     Account, ActionOrigin, Actor, AuditAction, AuditEntry, AuditValue, Changes, LockStep, Resource,
     lock_step,
 };
-use ports::{LockState, MailProvider, MailProviderError, RepositoryError};
+use ports::{LockState, MailProvider, MailProviderError, RepositoryError, StopSignal};
 use tracing::{info, warn};
 
 use crate::Deps;
@@ -19,6 +19,8 @@ pub(crate) enum LockOutcome {
     Done { failed: bool },
     /// The provider ended the pass (`Reconnect` or `Unavailable`).
     Ended(MailProviderError),
+    /// The stop was raised before the mirror was done.
+    Cut,
 }
 
 /// Mirrors the locks of one account, once per pass, after the folders.
@@ -43,6 +45,7 @@ impl MirrorLocks {
         &self,
         account: &Account,
         provider: &dyn MailProvider,
+        stop: &dyn StopSignal,
     ) -> Result<LockOutcome, RepositoryError> {
         let deps = &self.0;
         let push = EffectiveMode::new(deps.clone())
@@ -78,6 +81,9 @@ impl MirrorLocks {
         let (mut to_db, mut to_box, mut simulated) = (0u64, 0u64, 0u64);
         let mut failed = false;
         for row in rows {
+            if stop.stopped() {
+                return Ok(LockOutcome::Cut);
+            }
             let seen = if in_box.contains(&row.provider_id) {
                 Some(true)
             } else if listed.complete {
@@ -139,6 +145,15 @@ impl MirrorLocks {
                             error @ (MailProviderError::Reconnect { .. }
                             | MailProviderError::Unavailable { .. }),
                         ) => return Ok(LockOutcome::Ended(error)),
+                        // The mail is gone from the mailbox: the prune
+                        // (#32) deals with the row.
+                        Err(MailProviderError::NotFound) => {
+                            warn!(
+                                account = account.id.get(),
+                                code = "lock_push_not_found",
+                                "sync: lock not pushed"
+                            );
+                        }
                         Err(_) => {
                             warn!(
                                 account = account.id.get(),

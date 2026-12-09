@@ -97,7 +97,6 @@ impl SyncAll {
                     total.failed += report.failed;
                     total.deferred += report.deferred;
                     total.backlog |= report.backlog;
-                    total.locks_failed |= report.locks_failed;
                 }
                 Err(_) => warn!(account = id.get(), code = "storage", "sync: pass failed"),
             }
@@ -108,7 +107,6 @@ impl SyncAll {
             deferred = total.deferred,
             failed = total.failed,
             backlog = total.backlog,
-            locks_failed = total.locks_failed,
             duration_ms = (deps.clock.now() - started).num_milliseconds(),
             "sync: cycle ended"
         );
