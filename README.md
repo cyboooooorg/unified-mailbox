@@ -394,8 +394,12 @@ Four routes, under `/api/v1`, all need the bearer token:
   `classified` (mails classified by Claude), `unclassified` (mails left
   without a category because the budget is spent), `simulated` (labels
   that dry-run mode did not write) and `label_failed` (failed writes,
-  fetches or label listings); they count mails over the whole run, each
-  mail once, whatever the number of cycles the check takes. A request
+  fetches or label listings, and mails the classifier rejected or gave
+  up on). They add up over the whole run, whatever the number of cycles
+  the check takes, and the check handles each mail once per run. One
+  exception: a mail classified in a pass whose label write then ends
+  the pass (the mailbox asks to reconnect or is unavailable) is counted
+  `classified` in that pass and `labeled` in the next one. A request
   made while a resync runs starts another one after it.
 
 Every change of the status sends a `sync_changed` event. Not yet

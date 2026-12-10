@@ -1773,6 +1773,36 @@ mod tests {
         assert_eq!(f.resync.state(f.id()).label_after, Some(first));
     }
 
+    /// Raises the stop once a mail was adopted: after the check's first
+    /// page.
+    struct StopOnAdopted(Arc<crate::testing::InMemoryMails>);
+
+    impl StopSignal for StopOnAdopted {
+        fn stopped(&self) -> bool {
+            self.0
+                .rows()
+                .iter()
+                .any(|(_, mail, _)| mail.category.is_some())
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_after_a_page_keeps_the_cursor_at_the_last_mail_handled() {
+        let f = checking().await;
+        // One page of 1,000 mails, then one more.
+        let mut ids = Vec::new();
+        for i in 0..1_001 {
+            ids.push(stored(&f, &format!("m{i}"), None, Some("news")).await);
+        }
+        let stop = StopOnAdopted(f.mails.clone());
+        let report = pass_with(&f, due(), &stop).await;
+        assert_ne!(report.resync.unwrap().status, ResyncStatus::Done);
+        assert_run_kept(&f);
+        assert_eq!(f.resync.state(f.id()).label_after, Some(ids[999]));
+        assert_eq!(category(&f, ids[999]), tagged("news"));
+        assert_eq!(category(&f, ids[1_000]), None);
+    }
+
     #[tokio::test]
     async fn stop_during_the_check_keeps_the_run() {
         let f = checking().await;
