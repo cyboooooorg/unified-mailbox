@@ -445,10 +445,18 @@ units per `messages.list` page of 500:
 | Lock label | 1 | 5 |
 | **Total** | **about 650** | **about 3,200** |
 
-About one to two minutes sequentially, under the per-user rate limit
-of 15,000 units a minute, once a day. Re-applied labels add 5 units
-each (`messages.modify`). Quota figures are Google's published ones,
-checked again when building.
+About one to two minutes sequentially, once a day. Re-applied labels
+add 5 units each (`messages.modify`): a pass that also re-applies its
+500 labels adds 2,500 units, about 5,700 for the whole pass.
+
+Measured on 2026-12-10 in the Google Cloud console of a real project
+(#132): 1,200,000 units a minute per project and 6,000 units a minute
+per user (previously 15,000, the figure this spec first used). A full
+pass with relabelling on a large mailbox stays under the per-user
+limit, with little margin; past it, Gmail answers 429, the adapter
+retries, and a pass that still fails ends as `Unavailable` and resumes
+at the next cycle. The test account's own passes peaked at about 90
+units a minute.
 
 ## Tests
 
