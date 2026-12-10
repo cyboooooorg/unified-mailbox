@@ -96,6 +96,9 @@ id.
 label was cut at the cap, so a caller does not read an absent id as
 unlocked.
 
+`tagged` returns the same flag: `false` when any tag label was cut at the
+cap, so a caller does not read a mail absent from the listing as untagged.
+
 `inventory(limit)` lists every message id of the mailbox with its place
 and read state, without fetching a mail: one `messages.list` per
 location label (inbox, spam, trash, sent, each user label, the label

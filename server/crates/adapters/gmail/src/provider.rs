@@ -10,7 +10,7 @@ use domain::{
 };
 use ports::{
     FetchedMail, Inventory, ListScope, Listed, Listing, LockedIds, MailConnector, MailProvider,
-    MailProviderError, ProviderCredentials, Secret,
+    MailProviderError, ProviderCredentials, Secret, Tagged,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -384,14 +384,14 @@ impl MailProvider for GmailProvider {
         }
     }
 
-    async fn tagged(
-        &self,
-        _keys: &[TagKey],
-    ) -> Result<Vec<(ProviderMailId, String)>, MailProviderError> {
+    async fn tagged(&self, _keys: &[TagKey]) -> Result<Tagged, MailProviderError> {
         let mut seen = HashSet::new();
         let mut tagged = Vec::new();
+        let mut complete = true;
         for (label, key) in self.labels.tag_labels().await? {
-            for id in self.ids_of_label(&label.id).await?.0 {
+            let (ids, label_complete) = self.ids_of_label(&label.id).await?;
+            complete &= label_complete;
+            for id in ids {
                 if let Ok(mail_id) = ProviderMailId::new(id.as_str())
                     && seen.insert(id)
                 {
@@ -399,7 +399,10 @@ impl MailProvider for GmailProvider {
                 }
             }
         }
-        Ok(tagged)
+        Ok(Tagged {
+            items: tagged,
+            complete,
+        })
     }
 
     async fn locked_ids(&self) -> Result<LockedIds, MailProviderError> {

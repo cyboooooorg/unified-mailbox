@@ -1093,10 +1093,7 @@ pub(crate) mod tests {
             self.inner.set_read(id, read).await
         }
 
-        async fn tagged(
-            &self,
-            keys: &[TagKey],
-        ) -> Result<Vec<(ProviderMailId, String)>, MailProviderError> {
+        async fn tagged(&self, keys: &[TagKey]) -> Result<ports::Tagged, MailProviderError> {
             self.inner.tagged(keys).await
         }
 

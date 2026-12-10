@@ -1233,9 +1233,16 @@ mod tests {
         assert!(m.meta.locked);
         assert_eq!(m.meta.is_read, Some(true));
         assert_eq!(
-            fake.tagged(&[key]).await.unwrap(),
-            vec![(id.clone(), "work".to_owned())]
+            fake.tagged(std::slice::from_ref(&key)).await.unwrap(),
+            ports::Tagged {
+                items: vec![(id.clone(), "work".to_owned())],
+                complete: true
+            }
         );
+        fake.cut_tagged();
+        let cut = fake.tagged(&[key]).await.unwrap();
+        assert_eq!(cut.items, vec![(id.clone(), "work".to_owned())]);
+        assert!(!cut.complete);
         assert_eq!(
             fake.locked_ids().await.unwrap(),
             ports::LockedIds {
@@ -1621,6 +1628,7 @@ struct MailState {
     fail_on: Vec<(String, ports::MailProviderError)>,
     /// The next `locked_ids` answers `complete: false`.
     cut_locked: bool,
+    cut_tagged: bool,
     /// Every `locked_ids` returns each id twice.
     duplicate_locked: bool,
     /// The flags `inventory` answers; `None` means everything covered.
@@ -1706,6 +1714,11 @@ impl FakeMailProvider {
     /// The next `locked_ids` answers `complete: false`, ids as stored.
     pub fn cut_locked_ids(&self) {
         self.0.lock().unwrap().cut_locked = true;
+    }
+
+    /// The next `tagged` answers `complete: false`, items as stored.
+    pub fn cut_tagged(&self) {
+        self.0.lock().unwrap().cut_tagged = true;
     }
 
     /// From now on every `list` answers `complete: false`, as a listing
@@ -1878,17 +1891,16 @@ impl ports::MailProvider for FakeMailProvider {
         Ok(())
     }
 
-    async fn tagged(
-        &self,
-        keys: &[TagKey],
-    ) -> Result<Vec<(ProviderMailId, String)>, ports::MailProviderError> {
+    async fn tagged(&self, keys: &[TagKey]) -> Result<ports::Tagged, ports::MailProviderError> {
         let mut state = self.0.lock().unwrap();
         state.enter(format!("tagged {}", keys.len()))?;
-        Ok(state
+        let items = state
             .mails
             .iter()
             .filter_map(|m| m.tag.clone().map(|t| (m.meta.provider_id.clone(), t)))
-            .collect())
+            .collect();
+        let complete = !std::mem::take(&mut state.cut_tagged);
+        Ok(ports::Tagged { items, complete })
     }
 
     async fn locked_ids(&self) -> Result<ports::LockedIds, ports::MailProviderError> {

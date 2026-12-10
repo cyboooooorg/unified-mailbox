@@ -970,7 +970,9 @@ async fn tagged_lists_each_mailbot_label() {
 
     let tagged = provider.tagged(&[]).await.unwrap();
 
+    assert!(tagged.complete);
     let tagged: Vec<(&str, &str)> = tagged
+        .items
         .iter()
         .map(|(id, key)| (id.as_str(), key.as_str()))
         .collect();
@@ -980,6 +982,43 @@ async fn tagged_lists_each_mailbot_label() {
         tagged,
         [("a", "news"), ("b", "news"), ("c", "news"), ("d", "work")]
     );
+}
+
+#[tokio::test]
+async fn tagged_reports_a_cut_label() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+    // The tag label `Label_9` has more pages than the 100,000-id cap.
+    let page: Vec<String> = (0..500).map(|i| format!("tg{i:03x}")).collect();
+    let page: Vec<&str> = page.iter().map(String::as_str).collect();
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param("labelIds", "Label_9"))
+        .respond_with(json(200, &ids_with_token(&page, "next")))
+        .mount(&env.server)
+        .await;
+    mount_empty_label_listings(&env.server).await;
+
+    let tagged = provider.tagged(&[]).await.unwrap();
+
+    // The mock repeats its page: `tagged` keeps each id once.
+    assert_eq!(tagged.items.len(), 500);
+    assert!(!tagged.complete);
+}
+
+#[tokio::test]
+async fn tagged_under_the_cap_is_complete() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+    mount_label_listing(&env.server, "Label_9", &["t1", "t2"], false).await;
+    mount_empty_label_listings(&env.server).await;
+
+    let tagged = provider.tagged(&[]).await.unwrap();
+
+    assert_eq!(tagged.items.len(), 2);
+    assert!(tagged.complete);
 }
 
 #[tokio::test]
