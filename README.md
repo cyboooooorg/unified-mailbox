@@ -303,8 +303,9 @@ once, without waiting for the next cycle.
   incremental pass above only sees the last 2 days of the inbox and the
   junk folder; the full resync covers every mail, whatever its age or
   place. It runs once per account every `RESYNC_INTERVAL_HOURS` (24 by
-  default; `0` turns the schedule off), when the account is due at the
-  end of a sync cycle, and on request (`POST /api/v1/sync/resync`, below).
+  default; `0` turns the schedule off) and on request
+  (`POST /api/v1/sync/resync`, below): the next sync cycle gives a due
+  account a full pass instead of the incremental one.
   It relists the whole index window (`INDEX_DAYS` and `BACKFILL_DAYS`,
   `JUNK_DAYS`) and reconciles and indexes it like a normal pass. Then it
   takes an inventory of the whole mailbox, every mail id with its place
@@ -313,8 +314,10 @@ once, without waiting for the next cycle.
   to another, trashed, read or unread anywhere takes that state, and a
   mail the mailbox no longer has (deleted for good) is marked gone
   (`gone_since`; it comes back if the inventory lists it again). Moves
-  are audited by the `mailbox` actor, as above. If the inventory is
-  cut, or fails, nothing is marked gone; the job reports it. Gmail
+  are audited by the `mailbox` actor, as above. A cut or failed
+  inventory concludes nothing it could not see: no mail is marked gone
+  from a cut list of ids, no place changes from a cut label listing,
+  and the job reports it. Gmail
   inventories the mailbox from label-filtered listings, without
   fetching a single mail: about 3,200 quota units, one to two minutes,
   for 100,000 mails. The resync writes nothing to the mailbox and runs
