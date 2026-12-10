@@ -1312,8 +1312,26 @@
     },
     "/api/v1/sync/resync": {
       "post": {
-        "summary": "Asks for a full resync of every account: each re-reads its mailbox's\ninventory on its next cycle, even while the sync is paused, then\nchecks its labels, classifying the mails stored without a category.\nRequests made before a cycle starts share one job, which takes one\nstep per account and sums the accounts' counters (`new`, `moved`,\n`read`, `gone`, `back`, `inventory_cut`, `inventory_failed`,\n`labeled`, `adopted`, `classified`, `unclassified`, `simulated`,\n`label_failed`): follow it with the `job` events and\n`GET /api/v1/jobs/{id}`.",
+        "summary": "Asks for a full resync of every account: each re-reads its mailbox's\ninventory on its next cycle, even while the sync is paused, then\nchecks its labels, classifying the mails stored without a category.\nRequests made before a cycle starts share one job, which takes one\nstep per account and sums the accounts' counters (`new`, `moved`,\n`read`, `gone`, `back`, `inventory_cut`, `inventory_failed`,\n`labeled`, `adopted`, `classified`, `unclassified`, `simulated`,\n`label_failed`, then the prune's: `pruned` (rows removed from the\nindex), `prune_waiting` (gone rows still within the 12 hour delay) and\n`prune_suspended` (accounts whose prune the breaker suspended)):\nfollow it with the `job` events and `GET /api/v1/jobs/{id}`.",
+        "description": "The optional body `{\"confirm_prune\": true}` accepts, before the\nrequest, the missing mails of every account whose last prune is\n`suspended` (see `prune` of an account): one audited confirmation per\nsuch account, by this device. The 12 hour delay and the inventory\nchecks still apply, and a run that finds more missing mails than were\naccepted suspends again. Without a body, or with `false`, nothing is\naccepted.",
         "operationId": "request_resync",
+        "requestBody": {
+          "description": "Optional",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ResyncRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
         "responses": {
           "202": {
             "description": "Resync requested",
@@ -1879,7 +1897,8 @@
           "last_error",
           "history_enabled",
           "created_at",
-          "last_sync_at"
+          "last_sync_at",
+          "prune"
         ],
         "properties": {
           "created_at": {
@@ -1915,6 +1934,77 @@
           },
           "provider": {
             "$ref": "#/components/schemas/ProviderDto"
+          },
+          "prune": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "description": "What the last prune of an account did.",
+                "required": [
+                  "status",
+                  "at",
+                  "kept",
+                  "missing",
+                  "removed",
+                  "waiting",
+                  "accepted",
+                  "total"
+                ],
+                "properties": {
+                  "accepted": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "int64",
+                    "description": "Always present: the missing mails the user confirmed, or `null`.",
+                    "minimum": 0
+                  },
+                  "at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "When the run ended."
+                  },
+                  "kept": {
+                    "type": "integer",
+                    "format": "int64",
+                    "description": "Mails the inventory found, within the prune's scope (trash and\njunk excluded).",
+                    "minimum": 0
+                  },
+                  "missing": {
+                    "type": "integer",
+                    "format": "int64",
+                    "description": "Mails the inventory did not find, same scope.",
+                    "minimum": 0
+                  },
+                  "removed": {
+                    "type": "integer",
+                    "format": "int64",
+                    "description": "Rows removed by this run.",
+                    "minimum": 0
+                  },
+                  "status": {
+                    "$ref": "#/components/schemas/PruneStatusDto"
+                  },
+                  "total": {
+                    "type": "integer",
+                    "format": "int64",
+                    "description": "Rows removed over the account's life.",
+                    "minimum": 0
+                  },
+                  "waiting": {
+                    "type": "integer",
+                    "format": "int64",
+                    "description": "Gone mails still within the 12 hour delay.",
+                    "minimum": 0
+                  }
+                }
+              }
+            ],
+            "description": "Always present, `null` until the first full resync that reached\nthe prune. The prune removes from the index the mails the mailbox\nno longer has (never from the mailbox itself), once they have been\ngone for 12 hours and a complete inventory still lacks them.\n`status`: `done` (the prune ran), `suspended` (more than 10 % of\nthe account's mails, 20 at least, are missing: nothing was\nremoved; confirm with `POST /api/v1/sync/resync`) or `skipped`\n(the inventory was not complete: nothing was decided).\n`accepted` is the number of missing mails the user confirmed, or\n`null`; the prune stays suspended while more are missing than\nthat."
           },
           "status": {
             "$ref": "#/components/schemas/AccountStatusDto"
@@ -2519,7 +2609,7 @@
               "object",
               "null"
             ],
-            "description": "Named totals of the job; absent when it has none. Per kind:\n`resync`, summed over its accounts: `new` (mails stored), `moved`,\n`read`, `gone`, `back` (mail state taken from the mailbox),\n`inventory_cut` and `inventory_failed` (accounts whose inventory\nwas cut or failed, per pass), then the label check's: `labeled`\n(labels written again or after a classification), `adopted`\n(mailbox labels taken as the category), `classified`,\n`unclassified` (mails left without a classification), `simulated`\n(labels dry-run did not write) and `label_failed`.",
+            "description": "Named totals of the job; absent when it has none. Per kind:\n`resync`, summed over its accounts: `new` (mails stored), `moved`,\n`read`, `gone`, `back` (mail state taken from the mailbox),\n`inventory_cut` and `inventory_failed` (accounts whose inventory\nwas cut or failed, per pass), then the label check's: `labeled`\n(labels written again or after a classification), `adopted`\n(mailbox labels taken as the category), `classified`,\n`unclassified` (mails left without a classification), `simulated`\n(labels dry-run did not write) and `label_failed`, then the\nprune's: `pruned` (rows removed from the index), `prune_waiting`\n(gone rows still within the delay) and `prune_suspended`\n(accounts whose prune the breaker suspended).",
             "additionalProperties": {
               "type": "integer",
               "format": "int64",
@@ -2748,6 +2838,78 @@
           "imap"
         ]
       },
+      "PruneStateDto": {
+        "type": "object",
+        "description": "What the last prune of an account did.",
+        "required": [
+          "status",
+          "at",
+          "kept",
+          "missing",
+          "removed",
+          "waiting",
+          "accepted",
+          "total"
+        ],
+        "properties": {
+          "accepted": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Always present: the missing mails the user confirmed, or `null`.",
+            "minimum": 0
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the run ended."
+          },
+          "kept": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Mails the inventory found, within the prune's scope (trash and\njunk excluded).",
+            "minimum": 0
+          },
+          "missing": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Mails the inventory did not find, same scope.",
+            "minimum": 0
+          },
+          "removed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rows removed by this run.",
+            "minimum": 0
+          },
+          "status": {
+            "$ref": "#/components/schemas/PruneStatusDto"
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rows removed over the account's life.",
+            "minimum": 0
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Gone mails still within the 12 hour delay.",
+            "minimum": 0
+          }
+        }
+      },
+      "PruneStatusDto": {
+        "type": "string",
+        "description": "How the last prune of an account ended.",
+        "enum": [
+          "done",
+          "suspended",
+          "skipped"
+        ]
+      },
       "ResourceDto": {
         "type": "string",
         "description": "What a change touched.",
@@ -2761,6 +2923,16 @@
           "account",
           "mail"
         ]
+      },
+      "ResyncRequest": {
+        "type": "object",
+        "description": "Options of a resync request.",
+        "properties": {
+          "confirm_prune": {
+            "type": "boolean",
+            "description": "Accept the missing mails of every suspended prune. Defaults to\n`false`."
+          }
+        }
       },
       "SyncPausedDto": {
         "type": "object",

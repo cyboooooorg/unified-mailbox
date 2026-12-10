@@ -33,6 +33,7 @@ pub struct Harness {
     pub classifier: Arc<ScriptedClassifier>,
     pub gate: Arc<ClassifierGate>,
     pub accounts: Arc<InMemoryAccounts>,
+    pub resync: Arc<application::testing::InMemoryResync>,
     pub shutdown: tokio::sync::watch::Sender<bool>,
 }
 
@@ -143,6 +144,7 @@ fn harness_full(
         bus.clone(),
         budget,
     ));
+    let resync = application::testing::InMemoryResync::new();
     let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
     let state = AppState::new(
         Deps {
@@ -175,7 +177,7 @@ fn harness_full(
             classifier_identity: application::testing::classifier_identity(),
             mail_failures: Default::default(),
             sync_state: application::testing::InMemorySyncState::new(),
-            resync: application::testing::InMemoryResync::new(),
+            resync: resync.clone(),
             sync_policy: application::testing::sync_policy(),
             sync: Default::default(),
             waker: std::sync::Arc::new(application::testing::RecordingWaker::new()),
@@ -195,6 +197,7 @@ fn harness_full(
         classifier,
         gate,
         accounts,
+        resync,
         shutdown,
     };
     (harness, repo)

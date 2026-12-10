@@ -103,6 +103,15 @@ async fn request_sync(
     ))
 }
 
+/// Options of a resync request.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct ResyncRequest {
+    /// Accept the missing mails of every suspended prune. Defaults to
+    /// `false`.
+    #[serde(default)]
+    pub confirm_prune: bool,
+}
+
 /// Asks for a full resync of every account: each re-reads its mailbox's
 /// inventory on its next cycle, even while the sync is paused, then
 /// checks its labels, classifying the mails stored without a category.
@@ -110,19 +119,35 @@ async fn request_sync(
 /// step per account and sums the accounts' counters (`new`, `moved`,
 /// `read`, `gone`, `back`, `inventory_cut`, `inventory_failed`,
 /// `labeled`, `adopted`, `classified`, `unclassified`, `simulated`,
-/// `label_failed`): follow it with the `job` events and
-/// `GET /api/v1/jobs/{id}`.
+/// `label_failed`, then the prune's: `pruned` (rows removed from the
+/// index), `prune_waiting` (gone rows still within the 12 hour delay) and
+/// `prune_suspended` (accounts whose prune the breaker suspended)):
+/// follow it with the `job` events and `GET /api/v1/jobs/{id}`.
+///
+/// The optional body `{"confirm_prune": true}` accepts, before the
+/// request, the missing mails of every account whose last prune is
+/// `suspended` (see `prune` of an account): one audited confirmation per
+/// such account, by this device. The 12 hour delay and the inventory
+/// checks still apply, and a run that finds more missing mails than were
+/// accepted suspends again. Without a body, or with `false`, nothing is
+/// accepted.
 #[utoipa::path(post, path = "/sync/resync", operation_id = "request_resync",
+    request_body(content = Option<ResyncRequest>, description = "Optional"),
     responses(
         (status = 202, description = "Resync requested", body = JobStartedDto),
         (status = 401, description = "Missing or invalid token", body = ErrorBody),
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn request_resync(
-    _: CurrentDevice,
+    device: CurrentDevice,
     State(state): State<AppState>,
+    body: Option<ApiJson<ResyncRequest>>,
 ) -> Result<(StatusCode, Json<JobStartedDto>), ApiError> {
-    let id = state.request_resync.execute().await?;
+    let confirm_prune = body.is_some_and(|ApiJson(body)| body.confirm_prune);
+    let id = state
+        .request_resync
+        .execute(&device.actor(), confirm_prune)
+        .await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(JobStartedDto { job_id: id.get() }),

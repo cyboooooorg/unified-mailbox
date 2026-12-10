@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use chrono::{DateTime, Utc};
-use domain::{AccountId, Actor, AuditAction, AuditEntry, Event, JobId, JobKind, Resource};
+use domain::{
+    AccountId, Actor, AuditAction, AuditEntry, AuditValue, Changes, Event, JobId, JobKind,
+    PruneStatus, Resource,
+};
 use ports::RepositoryError;
 use tracing::warn;
 
@@ -132,13 +135,28 @@ impl RequestResync {
     /// request cannot be recorded counts as failed in the job (and is
     /// logged); the job's id is returned all the same, so the caller can
     /// follow it.
-    pub async fn execute(&self) -> Result<JobId, RepositoryError> {
+    ///
+    /// With `confirm_prune`, each listed account whose last prune is
+    /// `Suspended` first accepts the number of missing mails it shows
+    /// ([`ResyncRepository::accept_prune`](ports::ResyncRepository::accept_prune)),
+    /// audited as `actor`'s; the other accounts are untouched. A failure
+    /// there is logged and the request goes on.
+    pub async fn execute(
+        &self,
+        actor: &Actor,
+        confirm_prune: bool,
+    ) -> Result<JobId, RepositoryError> {
         let deps = &self.0;
         let result = {
             let _serial = deps.sync.request.lock().await;
             let now = deps.clock.now();
-            let accounts: Vec<AccountId> =
-                deps.accounts.list().await?.iter().map(|a| a.id).collect();
+            let listed = deps.accounts.list().await?;
+            if confirm_prune {
+                for account in &listed {
+                    self.accept_prune(account, actor, now).await;
+                }
+            }
+            let accounts: Vec<AccountId> = listed.iter().map(|a| a.id).collect();
             let (id, progress) = self.register(&accounts, now).await?;
             let mut failed = Vec::new();
             for &account in &accounts {
@@ -168,6 +186,39 @@ impl RequestResync {
         };
         deps.waker.wake();
         result
+    }
+
+    /// Accepts the missing mails of a suspended prune, when the account
+    /// has one. Never fails the request: a storage error is logged.
+    async fn accept_prune(&self, account: &domain::Account, actor: &Actor, now: DateTime<Utc>) {
+        let deps = &self.0;
+        let state = match deps.resync.get(account.id).await {
+            Ok(state) => state,
+            Err(_) => {
+                warn!(code = "storage", "sync: prune state not read");
+                return;
+            }
+        };
+        let Some(prune) = state.prune.filter(|p| p.status == PruneStatus::Suspended) else {
+            return;
+        };
+        let before = prune
+            .accepted
+            .map_or(AuditValue::Null, |n| AuditValue::Int(n as i64));
+        let after = AuditValue::Int(prune.missing as i64);
+        let audit = AuditEntry::new(now, actor, Resource::Account, AuditAction::Updated)
+            .resource_id(account.id.get().to_string())
+            .resource_label(account.email.as_str())
+            .account_id(account.id)
+            .changes(Changes::diff([("prune_accepted", before, after)]));
+        if deps
+            .resync
+            .accept_prune(account.id, prune.missing, audit)
+            .await
+            .is_err()
+        {
+            warn!(code = "storage", "sync: prune confirmation not recorded");
+        }
     }
 
     /// Adds `accounts` to the last job when no cycle started since it was
@@ -406,10 +457,108 @@ mod tests {
     #[tokio::test]
     async fn resync_request_wakes_without_audit() {
         let (f, waker, settings) = setup();
-        RequestResync::new(f.deps.clone()).execute().await.unwrap();
+        RequestResync::new(f.deps.clone())
+            .execute(&actor(), false)
+            .await
+            .unwrap();
         assert_eq!(waker.wakes(), 1);
         assert!(settings.audit_entries().is_empty());
         assert!(f.mails.audit().is_empty());
+    }
+
+    fn prune_state(status: domain::PruneStatus, missing: u64) -> domain::PruneState {
+        domain::PruneState {
+            status,
+            at: t0(),
+            kept: 200,
+            missing,
+            removed: 0,
+            waiting: 0,
+            accepted: None,
+            total: 0,
+        }
+    }
+
+    fn device_actor() -> Actor {
+        Actor::device(
+            domain::DeviceId::new(7),
+            &domain::DeviceName::new("Phone").unwrap(),
+        )
+    }
+
+    /// A second account, so that one is suspended and the other done.
+    async fn two_accounts(f: &Fixture) -> (AccountId, AccountId) {
+        let other = crate::sync::account::tests::connect(&f.accounts, "other@example.test").await;
+        f.resync.set(
+            f.id(),
+            domain::ResyncState {
+                prune: Some(prune_state(domain::PruneStatus::Suspended, 25)),
+                ..Default::default()
+            },
+        );
+        f.resync.set(
+            other.id,
+            domain::ResyncState {
+                prune: Some(prune_state(domain::PruneStatus::Done, 3)),
+                ..Default::default()
+            },
+        );
+        (f.id(), other.id)
+    }
+
+    #[tokio::test]
+    async fn confirm_accepts_only_suspended_accounts() {
+        let (f, _, _) = setup();
+        let (suspended, done) = two_accounts(&f).await;
+        let id = RequestResync::new(f.deps.clone())
+            .execute(&device_actor(), true)
+            .await
+            .unwrap();
+        assert_eq!(f.resync.state(suspended).prune.unwrap().accepted, Some(25));
+        assert_eq!(f.resync.state(done).prune.unwrap().accepted, None);
+        let entries = f.resync.audit();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].resource, Resource::Account);
+        assert_eq!(entries[0].action, AuditAction::Updated);
+        assert_eq!(entries[0].actor.id, Some("7".to_owned()));
+        assert_eq!(
+            entries[0].resource_id.as_deref(),
+            Some(suspended.get().to_string().as_str())
+        );
+        let changes: Vec<_> = entries[0]
+            .changes
+            .as_ref()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(
+            changes,
+            vec![(
+                "prune_accepted".to_owned(),
+                AuditValue::Null,
+                AuditValue::Int(25)
+            )]
+        );
+        // Both accounts are requested, in the one job.
+        assert!(f.resync.state(suspended).requested_at.is_some());
+        assert!(f.resync.state(done).requested_at.is_some());
+        assert_eq!(
+            f.jobs.get(id).await.unwrap().unwrap().progress.total,
+            Some(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn no_confirm_accepts_nothing() {
+        let (f, _, _) = setup();
+        let (suspended, _) = two_accounts(&f).await;
+        RequestResync::new(f.deps.clone())
+            .execute(&device_actor(), false)
+            .await
+            .unwrap();
+        assert_eq!(f.resync.state(suspended).prune.unwrap().accepted, None);
+        assert!(f.resync.audit().is_empty());
     }
 
     #[tokio::test]

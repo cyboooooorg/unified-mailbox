@@ -378,8 +378,17 @@ export interface paths {
          *     step per account and sums the accounts' counters (`new`, `moved`,
          *     `read`, `gone`, `back`, `inventory_cut`, `inventory_failed`,
          *     `labeled`, `adopted`, `classified`, `unclassified`, `simulated`,
-         *     `label_failed`): follow it with the `job` events and
-         *     `GET /api/v1/jobs/{id}`.
+         *     `label_failed`, then the prune's: `pruned` (rows removed from the
+         *     index), `prune_waiting` (gone rows still within the 12 hour delay) and
+         *     `prune_suspended` (accounts whose prune the breaker suspended)):
+         *     follow it with the `job` events and `GET /api/v1/jobs/{id}`.
+         * @description The optional body `{"confirm_prune": true}` accepts, before the
+         *     request, the missing mails of every account whose last prune is
+         *     `suspended` (see `prune` of an account): one audited confirmation per
+         *     such account, by this device. The 12 hour delay and the inventory
+         *     checks still apply, and a run that finds more missing mails than were
+         *     accepted suspends again. Without a body, or with `false`, nothing is
+         *     accepted.
          */
         post: operations["request_resync"];
         delete?: never;
@@ -500,6 +509,58 @@ export interface components {
              */
             last_sync_at: string | null;
             provider: components["schemas"]["ProviderDto"];
+            /**
+             * @description Always present, `null` until the first full resync that reached
+             *     the prune. The prune removes from the index the mails the mailbox
+             *     no longer has (never from the mailbox itself), once they have been
+             *     gone for 12 hours and a complete inventory still lacks them.
+             *     `status`: `done` (the prune ran), `suspended` (more than 10 % of
+             *     the account's mails, 20 at least, are missing: nothing was
+             *     removed; confirm with `POST /api/v1/sync/resync`) or `skipped`
+             *     (the inventory was not complete: nothing was decided).
+             *     `accepted` is the number of missing mails the user confirmed, or
+             *     `null`; the prune stays suspended while more are missing than
+             *     that.
+             */
+            prune: null | {
+                /**
+                 * Format: int64
+                 * @description Always present: the missing mails the user confirmed, or `null`.
+                 */
+                accepted: number | null;
+                /**
+                 * Format: date-time
+                 * @description When the run ended.
+                 */
+                at: string;
+                /**
+                 * Format: int64
+                 * @description Mails the inventory found, within the prune's scope (trash and
+                 *     junk excluded).
+                 */
+                kept: number;
+                /**
+                 * Format: int64
+                 * @description Mails the inventory did not find, same scope.
+                 */
+                missing: number;
+                /**
+                 * Format: int64
+                 * @description Rows removed by this run.
+                 */
+                removed: number;
+                status: components["schemas"]["PruneStatusDto"];
+                /**
+                 * Format: int64
+                 * @description Rows removed over the account's life.
+                 */
+                total: number;
+                /**
+                 * Format: int64
+                 * @description Gone mails still within the 12 hour delay.
+                 */
+                waiting: number;
+            };
             status: components["schemas"]["AccountStatusDto"];
         };
         /**
@@ -716,7 +777,10 @@ export interface components {
              *     (labels written again or after a classification), `adopted`
              *     (mailbox labels taken as the category), `classified`,
              *     `unclassified` (mails left without a classification), `simulated`
-             *     (labels dry-run did not write) and `label_failed`.
+             *     (labels dry-run did not write) and `label_failed`, then the
+             *     prune's: `pruned` (rows removed from the index), `prune_waiting`
+             *     (gone rows still within the delay) and `prune_suspended`
+             *     (accounts whose prune the breaker suspended).
              */
             counters?: {
                 [key: string]: number;
@@ -831,11 +895,64 @@ export interface components {
          * @enum {string}
          */
         ProviderDto: "gmail" | "outlook" | "imap";
+        /** @description What the last prune of an account did. */
+        PruneStateDto: {
+            /**
+             * Format: int64
+             * @description Always present: the missing mails the user confirmed, or `null`.
+             */
+            accepted: number | null;
+            /**
+             * Format: date-time
+             * @description When the run ended.
+             */
+            at: string;
+            /**
+             * Format: int64
+             * @description Mails the inventory found, within the prune's scope (trash and
+             *     junk excluded).
+             */
+            kept: number;
+            /**
+             * Format: int64
+             * @description Mails the inventory did not find, same scope.
+             */
+            missing: number;
+            /**
+             * Format: int64
+             * @description Rows removed by this run.
+             */
+            removed: number;
+            status: components["schemas"]["PruneStatusDto"];
+            /**
+             * Format: int64
+             * @description Rows removed over the account's life.
+             */
+            total: number;
+            /**
+             * Format: int64
+             * @description Gone mails still within the 12 hour delay.
+             */
+            waiting: number;
+        };
+        /**
+         * @description How the last prune of an account ended.
+         * @enum {string}
+         */
+        PruneStatusDto: "done" | "suspended" | "skipped";
         /**
          * @description What a change touched.
          * @enum {string}
          */
         ResourceDto: "tag" | "trusted_sender" | "device" | "pairing_code" | "setting" | "audit" | "account" | "mail";
+        /** @description Options of a resync request. */
+        ResyncRequest: {
+            /**
+             * @description Accept the missing mails of every suspended prune. Defaults to
+             *     `false`.
+             */
+            confirm_prune?: boolean;
+        };
         /** @description The pause to set. */
         SyncPausedDto: {
             paused: boolean;
@@ -2051,7 +2168,12 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        /** @description Optional */
+        requestBody?: {
+            content: {
+                "application/json": null | components["schemas"]["ResyncRequest"];
+            };
+        };
         responses: {
             /** @description Resync requested */
             202: {

@@ -397,7 +397,14 @@ Four routes, under `/api/v1`, all need the bearer token:
   dry-run mode did not re-apply; a mail classified in dry-run counts
   `classified` only) and `label_failed` (failed writes,
   fetches or label listings, and mails the classifier rejected or gave
-  up on). They add up over the whole run, whatever the number of cycles
+  up on). The prune adds `pruned` (rows removed from the index),
+  `prune_waiting` (gone rows still within the 12 hour delay) and
+  `prune_suspended` (accounts whose prune the breaker suspended). The
+  request takes an optional body `{"confirm_prune": true}`, which
+  accepts the missing mails of every account whose prune is suspended
+  (`prune` of `GET /accounts`) before the resync starts; each
+  confirmation is audited by the device, and the delay and inventory
+  checks still apply. They add up over the whole run, whatever the number of cycles
   the check takes, and the check handles each mail once per run. One
   exception: a mail classified in a pass whose label write then ends
   the pass (the mailbox asks to reconnect or is unavailable) is counted

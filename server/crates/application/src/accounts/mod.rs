@@ -1122,10 +1122,10 @@ mod tests {
         let before = changed(&f);
         let set = SetHistory::new(f.deps.clone());
 
-        let account = set.execute(id, true, &actor()).await.unwrap();
+        let (account, _) = set.execute(id, true, &actor()).await.unwrap();
         assert!(account.history_enabled);
         assert_eq!(account.id, id);
-        let account = set.execute(id, true, &actor()).await.unwrap();
+        let (account, _) = set.execute(id, true, &actor()).await.unwrap();
         assert!(account.history_enabled);
 
         let entries = f.accounts.audit();
@@ -1137,7 +1137,7 @@ mod tests {
         assert_eq!(changed(&f) - before, 1);
         assert!(f.accounts.get(id).await.unwrap().unwrap().history_enabled);
 
-        let account = set.execute(id, false, &actor()).await.unwrap();
+        let (account, _) = set.execute(id, false, &actor()).await.unwrap();
         assert!(!account.history_enabled);
         assert_eq!(f.accounts.audit().len(), audit + 2);
         assert_eq!(changed(&f) - before, 2);

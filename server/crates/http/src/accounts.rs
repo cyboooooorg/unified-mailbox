@@ -7,7 +7,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
-use domain::{Account, AccountId, AccountStatus, ProviderKind};
+use domain::{Account, AccountId, AccountStatus, ProviderKind, PruneState, PruneStatus};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
@@ -97,10 +97,80 @@ pub struct AccountDto {
     /// Always present, `null` until the first sync.
     #[schema(required = true, nullable)]
     pub last_sync_at: Option<DateTime<Utc>>,
+    /// Always present, `null` until the first full resync that reached
+    /// the prune. The prune removes from the index the mails the mailbox
+    /// no longer has (never from the mailbox itself), once they have been
+    /// gone for 12 hours and a complete inventory still lacks them.
+    /// `status`: `done` (the prune ran), `suspended` (more than 10 % of
+    /// the account's mails, 20 at least, are missing: nothing was
+    /// removed; confirm with `POST /api/v1/sync/resync`) or `skipped`
+    /// (the inventory was not complete: nothing was decided).
+    /// `accepted` is the number of missing mails the user confirmed, or
+    /// `null`; the prune stays suspended while more are missing than
+    /// that.
+    #[schema(required = true, nullable, inline)]
+    pub prune: Option<PruneStateDto>,
 }
 
-impl From<Account> for AccountDto {
-    fn from(account: Account) -> AccountDto {
+/// How the last prune of an account ended.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PruneStatusDto {
+    Done,
+    Suspended,
+    Skipped,
+}
+
+impl From<PruneStatus> for PruneStatusDto {
+    fn from(status: PruneStatus) -> PruneStatusDto {
+        match status {
+            PruneStatus::Done => PruneStatusDto::Done,
+            PruneStatus::Suspended => PruneStatusDto::Suspended,
+            PruneStatus::Skipped => PruneStatusDto::Skipped,
+        }
+    }
+}
+
+/// What the last prune of an account did.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PruneStateDto {
+    pub status: PruneStatusDto,
+    /// When the run ended.
+    pub at: DateTime<Utc>,
+    /// Mails the inventory found, within the prune's scope (trash and
+    /// junk excluded).
+    pub kept: u64,
+    /// Mails the inventory did not find, same scope.
+    pub missing: u64,
+    /// Rows removed by this run.
+    pub removed: u64,
+    /// Gone mails still within the 12 hour delay.
+    pub waiting: u64,
+    /// Always present: the missing mails the user confirmed, or `null`.
+    #[schema(required = true, nullable)]
+    pub accepted: Option<u64>,
+    /// Rows removed over the account's life.
+    pub total: u64,
+}
+
+impl From<PruneState> for PruneStateDto {
+    fn from(state: PruneState) -> PruneStateDto {
+        PruneStateDto {
+            status: state.status.into(),
+            at: state.at,
+            kept: state.kept,
+            missing: state.missing,
+            removed: state.removed,
+            waiting: state.waiting,
+            accepted: state.accepted,
+            total: state.total,
+        }
+    }
+}
+
+impl AccountDto {
+    /// The account with its last prune state.
+    pub fn new(account: Account, prune: Option<PruneState>) -> AccountDto {
         AccountDto {
             id: account.id.get(),
             provider: account.provider.into(),
@@ -110,6 +180,7 @@ impl From<Account> for AccountDto {
             history_enabled: account.history_enabled,
             created_at: account.created_at,
             last_sync_at: account.last_sync_at,
+            prune: prune.map(PruneStateDto::from),
         }
     }
 }
@@ -175,8 +246,16 @@ async fn list_accounts(
     State(state): State<AppState>,
 ) -> Result<Json<AccountsDto>, ApiError> {
     let list = state.list_accounts.execute().await?;
+    let mut prune = list.prune;
     Ok(Json(AccountsDto {
-        accounts: list.accounts.into_iter().map(AccountDto::from).collect(),
+        accounts: list
+            .accounts
+            .into_iter()
+            .map(|account| {
+                let state = prune.remove(&account.id);
+                AccountDto::new(account, state)
+            })
+            .collect(),
         connectable: list
             .connectable
             .into_iter()
@@ -280,11 +359,11 @@ async fn set_account_history(
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<HistoryRequest>,
 ) -> Result<Json<AccountDto>, ApiError> {
-    let account = state
+    let (account, prune) = state
         .set_history
         .execute(AccountId::new(id), body.enabled, &device.actor())
         .await?;
-    Ok(Json(account.into()))
+    Ok(Json(AccountDto::new(account, prune)))
 }
 
 pub fn routes() -> OpenApiRouter<AppState> {

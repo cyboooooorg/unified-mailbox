@@ -1261,7 +1261,10 @@ mod tests {
     use crate::sync::control::RequestResync;
 
     async fn request(f: &Fixture) -> JobId {
-        RequestResync::new(f.deps.clone()).execute().await.unwrap()
+        RequestResync::new(f.deps.clone())
+            .execute(&Actor::system(domain::SystemTask::Sync), false)
+            .await
+            .unwrap()
     }
 
     async fn job(f: &Fixture, id: JobId) -> Job {
@@ -1599,7 +1602,10 @@ mod tests {
     async fn unrecorded_request_fails_the_account_in_the_job() {
         let f = fixture();
         f.resync.fail_next_request(RepositoryError("disk".into()));
-        let id = RequestResync::new(f.deps.clone()).execute().await.unwrap();
+        let id = RequestResync::new(f.deps.clone())
+            .execute(&Actor::system(domain::SystemTask::Sync), false)
+            .await
+            .unwrap();
         assert_eq!(f.jobs.list_running().await.unwrap()[0].id, id);
         assert!(
             f.deps.sync.resync_jobs.lock().unwrap()[0]

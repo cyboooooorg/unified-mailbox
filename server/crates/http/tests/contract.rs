@@ -114,7 +114,7 @@ fn contract_is_user_facing() {
     let required = doc["components"]["schemas"]["AccountDto"]["required"]
         .as_array()
         .unwrap();
-    for field in ["last_error", "last_sync_at"] {
+    for field in ["last_error", "last_sync_at", "prune"] {
         assert!(required.iter().any(|f| f == field), "{field}");
     }
 }
