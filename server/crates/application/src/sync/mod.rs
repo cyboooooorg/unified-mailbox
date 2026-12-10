@@ -12,8 +12,11 @@
 pub const SYNC_JOB: &str = "sync";
 
 pub mod account;
+// Until the full sync pass calls it.
 pub mod all;
 pub mod control;
+#[allow(dead_code)]
+pub(crate) mod inventory;
 pub(crate) mod locks;
 pub mod reconcile;
 pub mod resume;

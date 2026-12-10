@@ -277,7 +277,14 @@ impl SyncAccount {
         }
         if pass.end.is_none() && !pass.cut {
             let outcome = Reconcile::new(deps.clone())
-                .execute(account, provider.as_ref(), &listed, reconcile_from, stop)
+                .execute(
+                    account,
+                    provider.as_ref(),
+                    &listed,
+                    reconcile_from,
+                    stop,
+                    true,
+                )
                 .await?;
             match outcome {
                 ReconcileOutcome::Done(counts) => pass.report.reconciled = counts,
@@ -2144,7 +2151,7 @@ pub(crate) mod tests {
     }
 
     thread_local! {
-        static LOGS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        pub(crate) static LOGS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// Writes the log lines of the current thread into `LOGS`, so that a
@@ -2174,7 +2181,7 @@ pub(crate) mod tests {
     /// Installs, once, a global subscriber that keeps warnings per thread:
     /// a scoped one would lose the callsites other tests cached while no
     /// subscriber was set.
-    fn capture_warnings() {
+    pub(crate) fn capture_warnings() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             let subscriber = tracing_subscriber::fmt()
@@ -2456,13 +2463,13 @@ pub(crate) mod tests {
 
     use crate::testing::MailNow;
 
-    fn hours(n: i64) -> TimeDelta {
+    pub(crate) fn hours(n: i64) -> TimeDelta {
         TimeDelta::hours(n)
     }
 
     /// Both folders fully indexed: incremental listings over the last 2
     /// days, absence concluded from `t0 - 2 days + 1 h`.
-    async fn reconciling() -> Fixture {
+    pub(crate) async fn reconciling() -> Fixture {
         let f = fixture();
         f.complete().await;
         f
@@ -2470,11 +2477,16 @@ pub(crate) mod tests {
 
     /// Stores `id` as already indexed and unread, and puts it unread in
     /// the box at the same place.
-    async fn seed(f: &Fixture, id: &str, location: Location, received_at: DateTime<Utc>) -> MailId {
+    pub(crate) async fn seed(
+        f: &Fixture,
+        id: &str,
+        location: Location,
+        received_at: DateTime<Utc>,
+    ) -> MailId {
         seed_with(f, id, location, received_at, Some(false), None).await
     }
 
-    async fn seed_with(
+    pub(crate) async fn seed_with(
         f: &Fixture,
         id: &str,
         location: Location,
@@ -2482,14 +2494,28 @@ pub(crate) mod tests {
         is_read: Option<bool>,
         status: Option<ActionStatus>,
     ) -> MailId {
+        seed_keyed(f, id, location, received_at, is_read, status, None).await
+    }
+
+    /// [`seed_with`] with a message key, stored and in the box.
+    pub(crate) async fn seed_keyed(
+        f: &Fixture,
+        id: &str,
+        location: Location,
+        received_at: DateTime<Utc>,
+        is_read: Option<bool>,
+        status: Option<ActionStatus>,
+        key: Option<domain::MessageKey>,
+    ) -> MailId {
         let mut fetched = mail(id, location.clone(), received_at);
+        fetched.message_key = key;
         fetched.meta.is_read = Some(false);
         fetched.meta.account = f.id();
         f.provider.insert(fetched.clone());
         fetched.meta.is_read = is_read;
         let new = ports::NewMail {
             meta: fetched.meta,
-            message_key: None,
+            message_key: fetched.message_key,
             body: fetched.body,
             source: location.clone(),
             category: None,
@@ -2506,12 +2532,12 @@ pub(crate) mod tests {
         id
     }
 
-    fn row(f: &Fixture, id: MailId) -> MailNow {
+    pub(crate) fn row(f: &Fixture, id: MailId) -> MailNow {
         f.mails.now(id).expect("stored")
     }
 
     /// The `moved` and `rescued` entries.
-    fn moves(f: &Fixture) -> Vec<AuditEntry> {
+    pub(crate) fn moves(f: &Fixture) -> Vec<AuditEntry> {
         f.mails
             .audit()
             .into_iter()
@@ -2526,7 +2552,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    fn location_change(from: &str, to: &str) -> Option<domain::Changes> {
+    pub(crate) fn location_change(from: &str, to: &str) -> Option<domain::Changes> {
         Some(domain::Changes::diff([(
             "location",
             domain::AuditValue::from(from),
