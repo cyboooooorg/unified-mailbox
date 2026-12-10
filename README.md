@@ -392,8 +392,10 @@ Four routes, under `/api/v1`, all need the bearer token:
   (accounts whose inventory failed). The label check adds `labeled`
   (labels re-applied), `adopted` (categories taken from a label),
   `classified` (mails classified by Claude), `unclassified` (mails left
-  without a category because the budget is spent), `simulated` (labels
-  that dry-run mode did not write) and `label_failed` (failed writes,
+  without a category: by an automatic resync, which never asks Claude,
+  or because the budget is spent), `simulated` (lost labels that
+  dry-run mode did not re-apply; a mail classified in dry-run counts
+  `classified` only) and `label_failed` (failed writes,
   fetches or label listings, and mails the classifier rejected or gave
   up on). They add up over the whole run, whatever the number of cycles
   the check takes, and the check handles each mail once per run. One
