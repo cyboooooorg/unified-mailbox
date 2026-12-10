@@ -55,7 +55,11 @@ pub struct JobDto {
     /// `resync`, summed over its accounts: `new` (mails stored), `moved`,
     /// `read`, `gone`, `back` (mail state taken from the mailbox),
     /// `inventory_cut` and `inventory_failed` (accounts whose inventory
-    /// was cut or failed, per pass).
+    /// was cut or failed, per pass), then the label check's: `labeled`
+    /// (labels written again or after a classification), `adopted`
+    /// (mailbox labels taken as the category), `classified`,
+    /// `unclassified` (mails left without a classification), `simulated`
+    /// (labels dry-run did not write) and `label_failed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counters: Option<BTreeMap<String, u64>>,
     /// Always present, `null` unless the job failed.

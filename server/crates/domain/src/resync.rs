@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 
+use crate::MailId;
+
 /// What is stored about an account's full resync.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResyncState {
@@ -17,6 +19,9 @@ pub struct ResyncState {
     pub inventoried_at: Option<DateTime<Utc>>,
     /// The last run that finished.
     pub last_done_at: Option<DateTime<Utc>>,
+    /// The last mail the label check of the run in progress handled:
+    /// the next pass resumes after it.
+    pub label_after: Option<MailId>,
 }
 
 /// What the sync loop does about the resync now.
@@ -31,6 +36,10 @@ pub enum ResyncPhase {
     Inventory {
         started_at: DateTime<Utc>,
     },
+    /// The inventory ended; the label check of the run is in progress.
+    LabelCheck {
+        started_at: DateTime<Utc>,
+    },
 }
 
 impl ResyncState {
@@ -38,7 +47,11 @@ impl ResyncState {
     /// the interval since the last run (`None`: only on request).
     pub fn phase(&self, now: DateTime<Utc>, interval: Option<Duration>) -> ResyncPhase {
         if let Some(started_at) = self.started_at {
-            return ResyncPhase::Inventory { started_at };
+            return if self.inventoried_at.is_some() {
+                ResyncPhase::LabelCheck { started_at }
+            } else {
+                ResyncPhase::Inventory { started_at }
+            };
         }
         if self.requested_at.is_some() {
             return ResyncPhase::Due {
@@ -144,6 +157,34 @@ mod tests {
             ResyncPhase::Inventory {
                 started_at: at(2, 0)
             }
+        );
+    }
+
+    #[test]
+    fn phase_label_check_when_inventoried() {
+        let s = ResyncState {
+            started_at: Some(at(2, 0)),
+            inventoried_at: Some(at(2, 1)),
+            ..ResyncState::default()
+        };
+        assert_eq!(
+            s.phase(at(2, 2), Some(DAY)),
+            ResyncPhase::LabelCheck {
+                started_at: at(2, 0)
+            }
+        );
+    }
+
+    #[test]
+    fn inventoried_without_start_is_not_label_check() {
+        let s = ResyncState {
+            inventoried_at: Some(at(2, 1)),
+            requested_at: Some(at(2, 0)),
+            ..ResyncState::default()
+        };
+        assert_eq!(
+            s.phase(at(2, 2), Some(DAY)),
+            ResyncPhase::Due { classify: false }
         );
     }
 }

@@ -1,0 +1,1391 @@
+//! `LabelCheck`: the mailbox labels of the window follow the stored
+//! classifications (the second phase of a full resync).
+
+use std::collections::HashMap;
+
+use domain::{
+    Account, ActionOrigin, Actor, AiOutcome, AuditAction, AuditEntry, AuditValue, Category,
+    Changes, LabelStep, Location, MailId, ProviderMailId, Resource, SyncFolder, TagKey, box_tag,
+    label_check_step,
+};
+use ports::{
+    LabelRow, MailProvider, MailProviderError, RepositoryError, StopSignal, StoredClassification,
+};
+use tracing::{info, warn};
+
+use crate::Deps;
+use crate::mails::BODY_MAX_CHARS;
+use crate::mails::judge::{Judged, classified_entry, classify_request, judge, stored_usage};
+use crate::settings::{EffectiveLanguage, EffectiveMode};
+
+/// Most labels applied again per pass and account.
+pub(crate) const RELABEL_PER_PASS: usize = 500;
+
+/// Stored rows read and checked at a time.
+const PAGE: usize = 1_000;
+
+/// What one label check did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LabelCounts {
+    /// Labels applied again, or written after a classification.
+    pub labeled: u64,
+    /// Mailbox labels taken as the stored category.
+    pub adopted: u64,
+    /// Mails classified by Claude, refusals included.
+    pub classified: u64,
+    /// Mails left without a classification: none asked for, or the
+    /// budget spent.
+    pub unclassified: u64,
+    /// Labels dry-run did not write.
+    pub simulated: u64,
+    /// Listings, fetches, classifications or label writes that failed.
+    pub label_failed: u64,
+}
+
+impl LabelCounts {
+    pub fn is_zero(&self) -> bool {
+        *self == LabelCounts::default()
+    }
+}
+
+/// How the label check ended. `after`, in every outcome but `Done`: the
+/// last mail handled, where the next pass resumes (the cursor given
+/// when no mail was).
+#[derive(Debug)]
+pub(crate) enum LabelOutcome {
+    /// Every mail of the window was handled: the run can end.
+    Done(LabelCounts),
+    /// A cap was reached, or the classifier is paused, unavailable or
+    /// failing on a mail with tries left: the phase resumes next cycle,
+    /// after `after`.
+    Continue(LabelCounts, Option<MailId>),
+    /// The provider ended the pass (`Reconnect` or `Unavailable`).
+    Ended(MailProviderError, LabelCounts, Option<MailId>),
+    /// The stop was raised before the check was done.
+    Cut(LabelCounts, Option<MailId>),
+}
+
+impl LabelOutcome {
+    pub(crate) fn counts(&self) -> &LabelCounts {
+        match self {
+            LabelOutcome::Done(counts)
+            | LabelOutcome::Continue(counts, _)
+            | LabelOutcome::Ended(_, counts, _)
+            | LabelOutcome::Cut(counts, _) => counts,
+        }
+    }
+}
+
+/// What became of one mail.
+enum Step {
+    /// Handled: the walk moves past it.
+    Next,
+    /// Not handled, and none after it this pass: a cap reached or the
+    /// classifier unable to answer now.
+    Stop,
+    Ended(MailProviderError),
+}
+
+/// Checks the mailbox labels of an account's mails received in the
+/// window (the larger of the inbox and junk ones), from one listing of
+/// the live tags' labels ([`MailProvider::tagged`]) and the stored rows
+/// ([`ports::MailRepository::label_rows`]) after the run's cursor, with
+/// [`label_check_step`]:
+///
+/// - a live label on a mail without a category, or with `Unknown`, is
+///   adopted (an `Unknown` one audited by the `mailbox` actor);
+/// - a stored category whose label is missing is applied again, unless
+///   dry-run ([`ActionOrigin::LabelCheck`]), at most
+///   [`RELABEL_PER_PASS`] written per pass; no audit entry, the
+///   database does not change;
+/// - a mail without a category, when `classify`, is fetched and
+///   classified through the gate, at most `index_per_cycle` classifier
+///   calls per pass, one sync slot held per mail; the classification is
+///   stored in dry-run too, its label written only when
+///   [`ActionOrigin::Reclassify`] applies and the mail is not in the
+///   trash. A spent budget counts the rest `unclassified`; a rejected
+///   mail, or one the classifier gave up on, counts `label_failed`.
+///
+/// The walk stops at a cap, or when the classifier cannot answer now
+/// (paused, unavailable, its spend unreadable, or failing on a mail with
+/// tries left), and returns the last mail handled: the next pass resumes
+/// after it, so each mail is handled, and counted, once per run. A
+/// classifier paused when a classifying check starts skips the pass
+/// without listing the labels.
+///
+/// Nothing is ever moved. Writes are compare-and-set on the stored
+/// category: a change made meanwhile wins. A cut listing concludes
+/// nothing for a mail it does not list. Logs carry codes and counters,
+/// never a mail id, a subject or an address.
+pub(crate) struct LabelCheck(Deps);
+
+impl LabelCheck {
+    pub(crate) fn new(deps: Deps) -> Self {
+        LabelCheck(deps)
+    }
+
+    /// Checks the mails after `after` (`None`: from the first one).
+    pub(crate) async fn execute(
+        &self,
+        account: &Account,
+        provider: &dyn MailProvider,
+        classify: bool,
+        after: Option<MailId>,
+        stop: &dyn StopSignal,
+    ) -> Result<LabelOutcome, RepositoryError> {
+        let deps = &self.0;
+        if classify && deps.classifier.paused_until().is_some() {
+            // Nothing past the first mail to classify could be done:
+            // not even the listing is worth its cost.
+            return Ok(LabelOutcome::Continue(LabelCounts::default(), after));
+        }
+        let outcome = Run::start(deps, account, provider, classify, after)
+            .await?
+            .finish(stop)
+            .await?;
+        let counts = outcome.counts();
+        if !counts.is_zero() {
+            info!(
+                account = account.id.get(),
+                labeled = counts.labeled,
+                adopted = counts.adopted,
+                classified = counts.classified,
+                unclassified = counts.unclassified,
+                simulated = counts.simulated,
+                label_failed = counts.label_failed,
+                "sync: labels checked"
+            );
+        }
+        Ok(outcome)
+    }
+}
+
+/// One label check in progress.
+struct Run<'a> {
+    deps: &'a Deps,
+    account: &'a Account,
+    provider: &'a dyn MailProvider,
+    classify: bool,
+    mode: domain::Mode,
+    tags: Vec<domain::Tag>,
+    language: domain::Language,
+    counts: LabelCounts,
+    relabels: usize,
+    classifications: usize,
+    /// The budget is spent: the mails left are counted `unclassified`.
+    spent: bool,
+    /// The last mail handled.
+    after: Option<MailId>,
+    /// Set when the listing was read; `None` when it failed.
+    carried: Option<(HashMap<ProviderMailId, String>, bool)>,
+    ended: Option<MailProviderError>,
+}
+
+impl<'a> Run<'a> {
+    async fn start(
+        deps: &'a Deps,
+        account: &'a Account,
+        provider: &'a dyn MailProvider,
+        classify: bool,
+        after: Option<MailId>,
+    ) -> Result<Run<'a>, RepositoryError> {
+        let mode = EffectiveMode::new(deps.clone()).execute().await?;
+        let tags = deps.tags.list().await?;
+        let language = EffectiveLanguage::new(deps.clone()).execute().await?;
+        let mut run = Run {
+            deps,
+            account,
+            provider,
+            classify,
+            mode,
+            tags,
+            language,
+            counts: LabelCounts::default(),
+            relabels: 0,
+            classifications: 0,
+            spent: false,
+            after,
+            carried: None,
+            ended: None,
+        };
+        let keys: Vec<TagKey> = run.tags.iter().map(|tag| tag.key.clone()).collect();
+        match provider.tagged(&keys).await {
+            Ok(tagged) => {
+                run.carried = Some((tagged.items.into_iter().collect(), tagged.complete));
+            }
+            Err(
+                error @ (MailProviderError::Reconnect { .. }
+                | MailProviderError::Unavailable { .. }),
+            ) => run.ended = Some(error),
+            Err(_) => {
+                warn!(
+                    account = account.id.get(),
+                    code = "label_listing_failed",
+                    "sync: label listing failed"
+                );
+                run.counts.label_failed = 1;
+            }
+        }
+        Ok(run)
+    }
+
+    async fn finish(mut self, stop: &dyn StopSignal) -> Result<LabelOutcome, RepositoryError> {
+        if let Some(error) = self.ended.take() {
+            return Ok(LabelOutcome::Ended(error, self.counts, self.after));
+        }
+        let Some((carried, complete)) = self.carried.take() else {
+            return Ok(LabelOutcome::Done(self.counts));
+        };
+        let policy = &self.deps.sync_policy;
+        let window = policy
+            .window(SyncFolder::Inbox)
+            .max(policy.window(SyncFolder::Junk));
+        let since = self.deps.clock.now() - window;
+        loop {
+            if stop.stopped() {
+                return Ok(LabelOutcome::Cut(self.counts, self.after));
+            }
+            let rows = self
+                .deps
+                .mails
+                .label_rows(self.account.id, since, self.after, PAGE)
+                .await?;
+            for row in &rows {
+                let found = box_tag(
+                    carried.get(&row.provider_id).map(String::as_str),
+                    &self.tags,
+                    complete,
+                );
+                let step = label_check_step(row.category.as_ref(), &found, self.classify);
+                match self.step(row, step).await? {
+                    Step::Next => self.after = Some(row.id),
+                    Step::Stop => return Ok(LabelOutcome::Continue(self.counts, self.after)),
+                    Step::Ended(error) => {
+                        return Ok(LabelOutcome::Ended(error, self.counts, self.after));
+                    }
+                }
+            }
+            if rows.len() < PAGE {
+                break;
+            }
+        }
+        Ok(LabelOutcome::Done(self.counts))
+    }
+
+    async fn step(&mut self, row: &LabelRow, step: LabelStep) -> Result<Step, RepositoryError> {
+        match step {
+            LabelStep::Nothing => Ok(Step::Next),
+            LabelStep::Unclassified => {
+                self.counts.unclassified += 1;
+                Ok(Step::Next)
+            }
+            LabelStep::Adopt(key) => {
+                self.adopt(row, key).await?;
+                Ok(Step::Next)
+            }
+            LabelStep::Relabel(key) => Ok(self.relabel(row, &key).await),
+            LabelStep::Classify => self.classify(row).await,
+        }
+    }
+
+    async fn adopt(&mut self, row: &LabelRow, key: TagKey) -> Result<(), RepositoryError> {
+        let entry = (row.category == Some(Category::Unknown)).then(|| {
+            AuditEntry::new(
+                self.deps.clock.now(),
+                &Actor::mailbox(self.account.id, &self.account.email),
+                Resource::Mail,
+                AuditAction::Classified,
+            )
+            .resource_id(row.id.to_string())
+            .resource_label(row.subject.clone())
+            .account_id(self.account.id)
+            .changes(Changes::diff([(
+                "category",
+                AuditValue::from(TagKey::RESERVED),
+                AuditValue::from(key.as_str()),
+            )]))
+        });
+        if self
+            .deps
+            .mails
+            .adopt_category(row.id, row.category.clone(), key, entry)
+            .await?
+        {
+            self.counts.adopted += 1;
+        }
+        Ok(())
+    }
+
+    async fn relabel(&mut self, row: &LabelRow, key: &TagKey) -> Step {
+        if !self.tags.iter().any(|tag| &tag.key == key) {
+            return Step::Next;
+        }
+        if !self.mode.applies(ActionOrigin::LabelCheck) {
+            self.counts.simulated += 1;
+            return Step::Next;
+        }
+        if self.relabels >= RELABEL_PER_PASS {
+            return Step::Stop;
+        }
+        // Only a written label counts toward the cap: a failed write is
+        // counted `label_failed` and the walk moves on.
+        let labeled = self.counts.labeled;
+        let step = self.label(&row.provider_id, key).await;
+        if self.counts.labeled > labeled {
+            self.relabels += 1;
+        }
+        step
+    }
+
+    /// Writes the label of `key`: counted `labeled`, or `label_failed`.
+    async fn label(&mut self, id: &ProviderMailId, key: &TagKey) -> Step {
+        match self.provider.set_tag(id, Some(key)).await {
+            Ok(()) => self.counts.labeled += 1,
+            Err(
+                error @ (MailProviderError::Reconnect { .. }
+                | MailProviderError::Unavailable { .. }),
+            ) => return Step::Ended(error),
+            Err(_) => self.counts.label_failed += 1,
+        }
+        Step::Next
+    }
+
+    async fn classify(&mut self, row: &LabelRow) -> Result<Step, RepositoryError> {
+        if self.spent {
+            self.counts.unclassified += 1;
+            return Ok(Step::Next);
+        }
+        if self.classifications >= self.deps.sync_policy.index_per_cycle {
+            return Ok(Step::Stop);
+        }
+        // One sync slot per mail, as indexing takes, from the fetch to
+        // the label.
+        let _slot = self.deps.sync.slots.acquire().await;
+        let fetched = match self.provider.fetch(&row.provider_id).await {
+            Ok(fetched) => fetched,
+            Err(MailProviderError::NotFound) => return Ok(Step::Next),
+            Err(
+                error @ (MailProviderError::Reconnect { .. }
+                | MailProviderError::Unavailable { .. }),
+            ) => return Ok(Step::Ended(error)),
+            Err(_) => {
+                self.counts.label_failed += 1;
+                return Ok(Step::Next);
+            }
+        };
+        let body: String = fetched.body.chars().take(BODY_MAX_CHARS).collect();
+        let request = classify_request(&fetched, body, self.tags.clone(), self.language);
+        let judgment = match judge(
+            self.deps,
+            (self.account.id, row.provider_id.clone()),
+            &request,
+        )
+        .await
+        {
+            Judged::Done(judgment) => judgment,
+            // Paused, unavailable, spend unreadable, or failing with
+            // tries left: this mail and the rest wait for the next pass.
+            Judged::Defer(_) => return Ok(Step::Stop),
+        };
+        let category = match (judgment.outcome, &judgment.category) {
+            (AiOutcome::Classified | AiOutcome::Refused | AiOutcome::Truncated, Some(category)) => {
+                self.classifications += 1;
+                category.clone()
+            }
+            (AiOutcome::OverBudget, _) => {
+                self.spent = true;
+                self.counts.unclassified += 1;
+                return Ok(Step::Next);
+            }
+            (outcome, _) => {
+                // Rejected, or given up on: asked, counted, not again
+                // this run.
+                if matches!(outcome, AiOutcome::Rejected | AiOutcome::Failed) {
+                    self.classifications += 1;
+                }
+                self.counts.label_failed += 1;
+                return Ok(Step::Next);
+            }
+        };
+
+        let now = self.deps.clock.now();
+        let served_model = judgment
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.served_model.clone());
+        let actor = Actor::claude(&self.deps.classifier_identity, served_model.as_deref());
+        let entry = classified_entry(now, &actor, &fetched.meta, &category, &judgment)
+            .resource_id(row.id.to_string())
+            .account_id(self.account.id);
+        let answer = StoredClassification {
+            category: category.clone(),
+            classification: judgment.classification.clone(),
+            classified_at: now,
+            usage: judgment
+                .usage
+                .as_ref()
+                .map(|usage| stored_usage(&self.deps.classifier_identity, usage)),
+            ai_outcome: judgment.outcome,
+        };
+        if !self
+            .deps
+            .mails
+            .store_classification(row.id, answer, Some(entry))
+            .await?
+        {
+            return Ok(Step::Next);
+        }
+        self.counts.classified += 1;
+        match category {
+            Category::Tag(key)
+                if fetched.meta.location != Location::Trash
+                    && self.mode.applies(ActionOrigin::Reclassify) =>
+            {
+                Ok(self.label(&row.provider_id, &key).await)
+            }
+            _ => Ok(Step::Next),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::Arc;
+
+    use chrono::{DateTime, TimeDelta, Utc};
+    use domain::{
+        ActorKind, AiOutcome, AuditAction, AuditValue, Budget, Changes, Classification, Color,
+        Cost, Location, MailId, Mode, Month, NoAnswer, Priority, SpamConfidence, Tag, TagKey,
+    };
+    use ports::{
+        Billing, ClassifierError, ClassifierOutcome, MailRepository, MonthSpend, TagRepository,
+        Usage,
+    };
+
+    use super::*;
+    use crate::ClassifierGate;
+    use crate::sync::account::tests::{
+        Fixture, LOGS, capture_warnings, fixture, mail, t0, unavailable,
+    };
+    use crate::testing::{InMemoryClassifierSpend, InMemoryTags, StopFlag};
+
+    fn key(raw: &str) -> TagKey {
+        TagKey::from_stored(raw).unwrap()
+    }
+
+    pub(crate) fn tagged(raw: &str) -> Option<Category> {
+        Some(Category::Tag(key(raw)))
+    }
+
+    fn received() -> DateTime<Utc> {
+        t0() - TimeDelta::days(1)
+    }
+
+    /// A fixture whose live tags are `news` and `work`.
+    pub(crate) async fn checking() -> Fixture {
+        let mut f = fixture();
+        let tags = Arc::new(InMemoryTags::new());
+        let live: Vec<Tag> = ["news", "work"]
+            .into_iter()
+            .map(|k| Tag {
+                key: key(k),
+                name: None,
+                description: None,
+                color: Color::default_color(),
+            })
+            .collect();
+        tags.seed_if_empty(&live, t0()).await.unwrap();
+        f.deps.tags = tags;
+        f
+    }
+
+    /// Stores `id` with `category`, and puts it in the box carrying
+    /// `label`.
+    pub(crate) async fn stored(
+        f: &Fixture,
+        id: &str,
+        category: Option<Category>,
+        label: Option<&str>,
+    ) -> MailId {
+        stored_at(f, id, category, label, received()).await
+    }
+
+    async fn stored_at(
+        f: &Fixture,
+        id: &str,
+        category: Option<Category>,
+        label: Option<&str>,
+        received_at: DateTime<Utc>,
+    ) -> MailId {
+        let mut fetched = mail(id, Location::Inbox, received_at);
+        fetched.meta.account = f.id();
+        fetched.tag = label.map(str::to_owned);
+        f.provider.insert(fetched.clone());
+        let new = ports::NewMail {
+            meta: fetched.meta,
+            message_key: None,
+            body: fetched.body,
+            source: Location::Inbox,
+            category,
+            classification: None,
+            classified_at: None,
+            usage: None,
+            ai_outcome: AiOutcome::NotAsked,
+            action: None,
+            action_status: None,
+        };
+        let ports::Inserted::Stored(id) = f.mails.insert(new, None).await.unwrap() else {
+            panic!("not stored");
+        };
+        id
+    }
+
+    pub(crate) fn category(f: &Fixture, id: MailId) -> Option<Category> {
+        f.mails
+            .rows()
+            .into_iter()
+            .find(|(row, _, _)| *row == id)
+            .map(|(_, mail, _)| mail.category)
+            .expect("stored")
+    }
+
+    pub(crate) fn set_tags(f: &Fixture) -> Vec<String> {
+        f.calls()
+            .into_iter()
+            .filter(|c| c.starts_with("set_tag"))
+            .collect()
+    }
+
+    pub(crate) fn answer(tag: &str) -> Result<ClassifierOutcome, ClassifierError> {
+        Ok(ClassifierOutcome::Classified {
+            classification: Classification {
+                category: key(tag),
+                priority: Priority::Low,
+                needs_reply: false,
+                is_phishing: false,
+                spam_confidence: SpamConfidence::clamped(0),
+                summary: "Invented summary.".to_owned(),
+                reason: "Invented reason.".to_owned(),
+            },
+            usage: usage(),
+        })
+    }
+
+    fn usage() -> Usage {
+        Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            served_model: None,
+            billing: Billing::Api,
+            cost: None,
+        }
+    }
+
+    fn failed() -> MailProviderError {
+        MailProviderError::Failed {
+            detail: "boom".to_owned(),
+        }
+    }
+
+    async fn run(f: &Fixture, classify: bool) -> LabelOutcome {
+        run_with(f, classify, &StopFlag::new()).await
+    }
+
+    async fn run_with(f: &Fixture, classify: bool, stop: &StopFlag) -> LabelOutcome {
+        run_after(f, classify, None, stop).await
+    }
+
+    async fn run_after(
+        f: &Fixture,
+        classify: bool,
+        after: Option<MailId>,
+        stop: &StopFlag,
+    ) -> LabelOutcome {
+        LabelCheck::new(f.deps.clone())
+            .execute(&f.account, f.hooked.as_ref(), classify, after, stop)
+            .await
+            .unwrap()
+    }
+
+    async fn done(f: &Fixture, classify: bool) -> LabelCounts {
+        match run(f, classify).await {
+            LabelOutcome::Done(counts) => counts,
+            other => panic!("not done: {other:?}"),
+        }
+    }
+
+    fn logs() -> String {
+        LOGS.with(|logs| String::from_utf8(logs.borrow().clone()).unwrap())
+    }
+
+    // Adoption (Mailbot `test_audit_worker.py:226-236`).
+
+    #[tokio::test]
+    async fn adopts_an_unknown_category_with_a_mailbox_entry() {
+        let f = checking().await;
+        let id = stored(&f, "m1", Some(Category::Unknown), Some("news")).await;
+        let counts = done(&f, false).await;
+        assert_eq!(category(&f, id), tagged("news"));
+        assert_eq!(
+            counts,
+            LabelCounts {
+                adopted: 1,
+                ..LabelCounts::default()
+            }
+        );
+        let entries = f.mails.audit();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action, AuditAction::Classified);
+        assert_eq!(entries[0].actor.kind, ActorKind::Mailbox);
+        assert_eq!(entries[0].resource_id, Some(id.to_string()));
+        assert_eq!(
+            entries[0].resource_label.as_deref(),
+            Some("Invented subject")
+        );
+        assert_eq!(
+            entries[0].changes,
+            Some(Changes::diff([(
+                "category",
+                AuditValue::from("unknown"),
+                AuditValue::from("news"),
+            )]))
+        );
+        assert!(set_tags(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn adopts_without_entry_when_uncategorised() {
+        let f = checking().await;
+        let id = stored(&f, "m1", None, Some("news")).await;
+        let counts = done(&f, false).await;
+        assert_eq!(category(&f, id), tagged("news"));
+        assert_eq!(counts.adopted, 1);
+        assert!(f.mails.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn adopts_the_live_key_whatever_the_case() {
+        let f = checking().await;
+        let id = stored(&f, "m1", None, Some("NEWS")).await;
+        let counts = done(&f, false).await;
+        assert_eq!(category(&f, id), tagged("news"));
+        assert_eq!(counts.adopted, 1);
+    }
+
+    // Labels applied again.
+
+    #[tokio::test]
+    async fn relabels_in_active_mode() {
+        let f = checking().await;
+        let id = stored(&f, "m1", tagged("work"), None).await;
+        let counts = done(&f, false).await;
+        assert_eq!(set_tags(&f), ["set_tag m1 Some(\"work\")"]);
+        assert_eq!(
+            counts,
+            LabelCounts {
+                labeled: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert_eq!(category(&f, id), tagged("work"));
+        assert!(f.mails.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn simulates_in_dry_run() {
+        let f = checking().await;
+        f.settings.store_mode(Mode::DryRun);
+        stored(&f, "m1", tagged("work"), None).await;
+        let counts = done(&f, false).await;
+        assert!(set_tags(&f).is_empty());
+        assert_eq!(
+            counts,
+            LabelCounts {
+                simulated: 1,
+                ..LabelCounts::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn relabels_over_a_deleted_tag_label() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), Some("old")).await;
+        let counts = done(&f, false).await;
+        assert_eq!(set_tags(&f), ["set_tag m1 Some(\"work\")"]);
+        assert_eq!(counts.labeled, 1);
+    }
+
+    #[tokio::test]
+    async fn never_relabels_a_deleted_category() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("old"), None).await;
+        let counts = done(&f, false).await;
+        assert!(set_tags(&f).is_empty());
+        assert_eq!(counts, LabelCounts::default());
+    }
+
+    #[tokio::test]
+    async fn leaves_a_tagged_mail_with_another_category() {
+        let f = checking().await;
+        let id = stored(&f, "m1", tagged("work"), Some("news")).await;
+        let counts = done(&f, true).await;
+        assert!(set_tags(&f).is_empty());
+        assert_eq!(counts, LabelCounts::default());
+        assert_eq!(category(&f, id), tagged("work"));
+        assert!(f.classifier.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn never_relabels_unknown() {
+        let f = checking().await;
+        let id = stored(&f, "m1", Some(Category::Unknown), None).await;
+        let counts = done(&f, true).await;
+        assert!(set_tags(&f).is_empty());
+        assert_eq!(counts, LabelCounts::default());
+        assert_eq!(category(&f, id), Some(Category::Unknown));
+        assert!(f.classifier.requests().is_empty());
+    }
+
+    // Classification.
+
+    #[tokio::test]
+    async fn classifies_only_on_request() {
+        let f = checking().await;
+        let id = stored(&f, "m1", None, None).await;
+        let counts = done(&f, false).await;
+        assert_eq!(
+            counts,
+            LabelCounts {
+                unclassified: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert!(f.classifier.requests().is_empty());
+        assert_eq!(category(&f, id), None);
+
+        f.classifier.push(answer("work"));
+        let counts = done(&f, true).await;
+        assert_eq!(
+            counts,
+            LabelCounts {
+                classified: 1,
+                labeled: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert_eq!(f.classifier.requests().len(), 1);
+        assert_eq!(category(&f, id), tagged("work"));
+        let row = f.mails.rows().into_iter().next().unwrap().1;
+        assert_eq!(row.ai_outcome, AiOutcome::Classified);
+        assert_eq!(row.classified_at, Some(t0()));
+        assert!(row.classification.is_some());
+        assert_eq!(
+            row.usage,
+            Some(ports::StoredUsage {
+                // The configured model: the answer named none.
+                model: Some(crate::testing::classifier_identity().model),
+                input_tokens: 10,
+                output_tokens: 5,
+                billing: Billing::Api,
+            })
+        );
+        assert_eq!(set_tags(&f), ["set_tag m1 Some(\"work\")"]);
+        let entries = f.mails.audit();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action, AuditAction::Classified);
+        assert_eq!(entries[0].actor.kind, ActorKind::Claude);
+        assert_eq!(entries[0].resource_id, Some(id.to_string()));
+    }
+
+    #[tokio::test]
+    async fn classifies_in_dry_run_without_label() {
+        let f = checking().await;
+        f.settings.store_mode(Mode::DryRun);
+        let id = stored(&f, "m1", None, None).await;
+        f.classifier.push(answer("work"));
+        let counts = done(&f, true).await;
+        assert_eq!(category(&f, id), tagged("work"));
+        assert_eq!(counts.classified, 1);
+        assert_eq!(counts.labeled, 0);
+        assert!(set_tags(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn trashed_mail_is_classified_without_label() {
+        let f = checking().await;
+        let id = stored(&f, "m1", None, None).await;
+        // Trashed in the mailbox since the inventory.
+        f.provider.set_box_location("m1", Location::Trash);
+        f.classifier.push(answer("work"));
+        let counts = done(&f, true).await;
+        assert_eq!(category(&f, id), tagged("work"));
+        assert_eq!(counts.classified, 1);
+        assert!(set_tags(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn refusal_stores_unknown() {
+        let f = checking().await;
+        let id = stored(&f, "m1", None, None).await;
+        f.classifier.push(Ok(ClassifierOutcome::NoAnswer {
+            kind: NoAnswer::Refused,
+            usage: usage(),
+        }));
+        let counts = done(&f, true).await;
+        assert_eq!(category(&f, id), Some(Category::Unknown));
+        let row = f.mails.rows().into_iter().next().unwrap().1;
+        assert_eq!(row.ai_outcome, AiOutcome::Refused);
+        assert_eq!(row.classification, None);
+        assert_eq!(counts.classified, 1);
+        assert!(set_tags(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejected_counts_label_failed() {
+        let f = checking().await;
+        let id = stored(&f, "m1", None, None).await;
+        f.classifier.push(Err(ClassifierError::Rejected {
+            detail: "bad".to_owned(),
+            usage: None,
+        }));
+        let counts = done(&f, true).await;
+        assert_eq!(category(&f, id), None);
+        assert_eq!(
+            counts,
+            LabelCounts {
+                label_failed: 1,
+                ..LabelCounts::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn over_budget_counts_unclassified_and_ends() {
+        let mut f = checking().await;
+        let spend = Arc::new(InMemoryClassifierSpend::new());
+        spend.set(
+            Month::of(t0()),
+            MonthSpend {
+                spent: Cost::from_nanodollars(1_000_000_000),
+                ..MonthSpend::default()
+            },
+        );
+        f.deps.classifier = Arc::new(ClassifierGate::new(
+            f.classifier.clone(),
+            f.clock.clone(),
+            spend,
+            f.bus.clone(),
+            Budget::from_dollars(1).unwrap(),
+        ));
+        let one = stored(&f, "m1", None, None).await;
+        let two = stored(&f, "m2", None, None).await;
+        let counts = done(&f, true).await;
+        assert_eq!(
+            counts,
+            LabelCounts {
+                unclassified: 2,
+                ..LabelCounts::default()
+            }
+        );
+        assert!(f.classifier.requests().is_empty());
+        assert_eq!((category(&f, one), category(&f, two)), (None, None));
+        // The budget is read once: the second mail is not fetched.
+        assert_eq!(
+            f.calls().iter().filter(|c| c.starts_with("fetch")).count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn paused_classifier_continues_next_cycle() {
+        let f = checking().await;
+        let first = stored(&f, "m1", None, Some("news")).await;
+        let id = stored(&f, "m2", None, None).await;
+        f.pause_classifier().await;
+        let before = f.classifier.requests().len();
+        let outcome = run_after(&f, true, Some(first), &StopFlag::new()).await;
+        assert!(
+            matches!(
+                outcome,
+                LabelOutcome::Continue(counts, after)
+                    if counts == LabelCounts::default() && after == Some(first)
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(category(&f, id), None);
+        assert_eq!(f.classifier.requests().len(), before);
+        // Nothing could progress: the labels are not even listed.
+        assert!(f.calls().iter().all(|c| !c.starts_with("tagged")));
+    }
+
+    #[tokio::test]
+    async fn paused_classifier_does_not_stop_a_check_without_classification() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        f.pause_classifier().await;
+        let counts = done(&f, false).await;
+        assert_eq!(counts.labeled, 1);
+    }
+
+    #[tokio::test]
+    async fn unavailable_classifier_continues_next_cycle() {
+        let f = checking().await;
+        let one = stored(&f, "m1", None, None).await;
+        let two = stored(&f, "m2", None, None).await;
+        f.classifier.push(Err(ClassifierError::Unavailable {
+            detail: "overloaded".to_owned(),
+            retry_at: None,
+        }));
+        let outcome = run(&f, true).await;
+        assert!(
+            matches!(outcome, LabelOutcome::Continue(counts, _) if counts == LabelCounts::default()),
+            "{outcome:?}"
+        );
+        assert_eq!((category(&f, one), category(&f, two)), (None, None));
+        // No more classifier calls once it is unavailable.
+        assert_eq!(f.classifier.requests().len(), 1);
+    }
+
+    // Listing.
+
+    #[tokio::test]
+    async fn cut_tag_listing_touches_no_untagged_mail() {
+        let f = checking().await;
+        let absent = stored(&f, "m1", tagged("work"), None).await;
+        let seen = stored(&f, "m2", None, Some("news")).await;
+        let unclassified = stored(&f, "m3", None, None).await;
+        f.provider.cut_tagged();
+        let counts = done(&f, true).await;
+        assert!(set_tags(&f).is_empty());
+        assert!(f.classifier.requests().is_empty());
+        assert_eq!(category(&f, absent), tagged("work"));
+        assert_eq!(category(&f, unclassified), None);
+        assert_eq!(category(&f, seen), tagged("news"));
+        assert_eq!(
+            counts,
+            LabelCounts {
+                adopted: 1,
+                ..LabelCounts::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn tag_listing_failure_counts_label_failed_and_ends() {
+        capture_warnings();
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        f.provider.fail_on("tagged", failed());
+        let counts = done(&f, false).await;
+        assert_eq!(
+            counts,
+            LabelCounts {
+                label_failed: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert!(set_tags(&f).is_empty());
+        assert!(logs().contains("label_listing_failed"), "{}", logs());
+        assert!(!logs().contains("m1"), "no mail id in the log: {}", logs());
+    }
+
+    #[tokio::test]
+    async fn tag_listing_unavailable_ends_the_pass() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        f.provider.fail_on("tagged", unavailable(None));
+        let outcome = run(&f, false).await;
+        assert!(
+            matches!(
+                outcome,
+                LabelOutcome::Ended(MailProviderError::Unavailable { .. }, _, _)
+            ),
+            "{outcome:?}"
+        );
+        assert!(set_tags(&f).is_empty());
+    }
+
+    // Failures.
+
+    #[tokio::test]
+    async fn failed_set_tag_counts_and_goes_on() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("news"), None).await;
+        f.provider.fail_on("set_tag", failed());
+        let counts = done(&f, false).await;
+        assert_eq!(
+            counts,
+            LabelCounts {
+                labeled: 1,
+                label_failed: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert_eq!(set_tags(&f).len(), 2);
+        assert_eq!(f.provider.mail("m2").unwrap().tag.as_deref(), Some("news"));
+    }
+
+    #[tokio::test]
+    async fn set_tag_unavailable_ends_the_pass() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("news"), None).await;
+        f.provider.fail_on("set_tag", unavailable(None));
+        let outcome = run(&f, false).await;
+        assert!(
+            matches!(
+                outcome,
+                LabelOutcome::Ended(MailProviderError::Unavailable { .. }, _, _)
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(set_tags(&f).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_label_after_a_classification_counts_label_failed() {
+        let f = checking().await;
+        let id = stored(&f, "m1", None, None).await;
+        f.classifier.push(answer("work"));
+        f.provider.fail_on("set_tag", failed());
+        let counts = done(&f, true).await;
+        assert_eq!(category(&f, id), tagged("work"));
+        assert_eq!(
+            counts,
+            LabelCounts {
+                classified: 1,
+                label_failed: 1,
+                ..LabelCounts::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_fetch_counts_label_failed_and_goes_on() {
+        let f = checking().await;
+        let one = stored(&f, "m1", None, None).await;
+        let two = stored(&f, "m2", None, None).await;
+        f.provider.fail_on("fetch", failed());
+        f.classifier.push(answer("work"));
+        let counts = done(&f, true).await;
+        assert_eq!(category(&f, one), None);
+        assert_eq!(category(&f, two), tagged("work"));
+        assert_eq!(counts.label_failed, 1);
+        assert_eq!(counts.classified, 1);
+    }
+
+    #[tokio::test]
+    async fn mail_gone_from_the_box_is_skipped() {
+        let f = checking().await;
+        let id = stored(&f, "m1", None, None).await;
+        f.provider.fail_on("fetch", MailProviderError::NotFound);
+        let counts = done(&f, true).await;
+        assert_eq!(category(&f, id), None);
+        assert_eq!(counts, LabelCounts::default());
+        assert!(f.classifier.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetch_reconnect_ends_the_pass() {
+        let f = checking().await;
+        stored(&f, "m1", None, None).await;
+        f.provider.fail_on(
+            "fetch",
+            MailProviderError::Reconnect {
+                detail: "token_expired".to_owned(),
+            },
+        );
+        let outcome = run(&f, true).await;
+        assert!(
+            matches!(
+                outcome,
+                LabelOutcome::Ended(MailProviderError::Reconnect { .. }, _, _)
+            ),
+            "{outcome:?}"
+        );
+        assert!(f.classifier.requests().is_empty());
+    }
+
+    // Caps.
+
+    #[tokio::test]
+    async fn relabel_cap_continues() {
+        let f = checking().await;
+        for i in 0..=RELABEL_PER_PASS {
+            stored(&f, &format!("m{i}"), tagged("work"), None).await;
+        }
+        let outcome = run(&f, false).await;
+        let LabelOutcome::Continue(counts, after) = outcome else {
+            panic!("not continued: {outcome:?}");
+        };
+        assert_eq!(counts.labeled, RELABEL_PER_PASS as u64);
+        assert_eq!(set_tags(&f).len(), RELABEL_PER_PASS);
+        // The last mail labelled: the next pass resumes after it.
+        assert_eq!(after, Some(MailId::new(RELABEL_PER_PASS as i64)));
+    }
+
+    #[tokio::test]
+    async fn resumes_after_the_cursor() {
+        let f = checking().await;
+        let done_before = stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("work"), None).await;
+        let outcome = run_after(&f, false, Some(done_before), &StopFlag::new()).await;
+        assert!(matches!(outcome, LabelOutcome::Done(counts) if counts.labeled == 1));
+        assert_eq!(set_tags(&f), ["set_tag m2 Some(\"work\")"]);
+    }
+
+    #[tokio::test]
+    async fn stop_at_a_cap_leaves_the_rest_unvisited() {
+        let mut f = checking().await;
+        f.deps.sync_policy.index_per_cycle = 1;
+        let classified = stored(&f, "m1", None, None).await;
+        stored(&f, "m2", None, None).await;
+        // After the mail the cap stops at: not adopted in this pass.
+        let later = stored(&f, "m3", None, Some("news")).await;
+        f.classifier.push(answer("work"));
+        let outcome = run(&f, true).await;
+        assert!(
+            matches!(outcome, LabelOutcome::Continue(_, after) if after == Some(classified)),
+            "{outcome:?}"
+        );
+        assert_eq!(category(&f, later), None);
+    }
+
+    #[tokio::test]
+    async fn dry_run_simulates_past_the_relabel_cap() {
+        let f = checking().await;
+        f.settings.store_mode(Mode::DryRun);
+        for i in 0..=RELABEL_PER_PASS {
+            stored(&f, &format!("m{i}"), tagged("work"), None).await;
+        }
+        let counts = done(&f, false).await;
+        assert_eq!(counts.simulated, RELABEL_PER_PASS as u64 + 1);
+    }
+
+    #[tokio::test]
+    async fn failed_labels_stay_out_of_the_relabel_cap() {
+        let f = checking().await;
+        // Three rows past the cap; the first two writes fail.
+        for i in 0..RELABEL_PER_PASS + 3 {
+            stored(&f, &format!("m{i}"), tagged("work"), None).await;
+        }
+        f.provider.fail_on("set_tag", failed());
+        f.provider.fail_on("set_tag", failed());
+        let outcome = run(&f, false).await;
+        let LabelOutcome::Continue(counts, _) = outcome else {
+            panic!("not continued: {outcome:?}");
+        };
+        // A cap spent by the failures would stop at 498 labels.
+        assert_eq!(counts.labeled, RELABEL_PER_PASS as u64);
+        assert_eq!(counts.label_failed, 2);
+        assert_eq!(set_tags(&f).len(), RELABEL_PER_PASS + 2);
+        assert_eq!(
+            f.provider
+                .mail(&format!("m{}", RELABEL_PER_PASS + 2))
+                .unwrap()
+                .tag,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_fetches_stay_out_of_the_classify_cap() {
+        let mut f = checking().await;
+        f.deps.sync_policy.index_per_cycle = 1;
+        let failing = stored(&f, "m1", None, None).await;
+        let gone = stored(&f, "m2", None, None).await;
+        let classified = stored(&f, "m3", None, None).await;
+        let left = stored(&f, "m4", None, None).await;
+        f.provider.fail_on("fetch", failed());
+        f.provider.fail_on("fetch", MailProviderError::NotFound);
+        f.classifier.push(answer("work"));
+        let outcome = run(&f, true).await;
+        let LabelOutcome::Continue(counts, _) = outcome else {
+            panic!("not continued: {outcome:?}");
+        };
+        assert_eq!(
+            counts,
+            LabelCounts {
+                classified: 1,
+                labeled: 1,
+                label_failed: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert_eq!(category(&f, failing), None);
+        assert_eq!(category(&f, gone), None);
+        assert_eq!(category(&f, classified), tagged("work"));
+        assert_eq!(category(&f, left), None);
+        assert_eq!(f.classifier.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rejected_or_given_up_counts_toward_the_classify_cap() {
+        for given_up in [false, true] {
+            let mut f = checking().await;
+            f.deps.sync_policy.index_per_cycle = 1;
+            stored(&f, "m1", None, None).await;
+            let left = stored(&f, "m2", None, None).await;
+            if given_up {
+                // Two tries failed already: the third gives up.
+                for _ in 0..2 {
+                    f.deps
+                        .mail_failures
+                        .record((f.id(), ProviderMailId::new("m1").unwrap()));
+                }
+                f.classifier.push(Err(ClassifierError::Failed {
+                    detail: "boom".to_owned(),
+                }));
+            } else {
+                f.classifier.push(Err(ClassifierError::Rejected {
+                    detail: "bad".to_owned(),
+                    usage: None,
+                }));
+            }
+            f.classifier.push(answer("work"));
+            // The failure pauses the classifier: a second fetch, which
+            // the cap must prevent, would find the pause over.
+            let clock = f.clock.clone();
+            let fetches = std::sync::atomic::AtomicUsize::new(0);
+            *f.hooked.on_fetch.lock().unwrap() = Some(Box::new(move || {
+                if fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                    clock.set(t0() + TimeDelta::days(1));
+                }
+            }));
+            let outcome = run(&f, true).await;
+            assert!(
+                matches!(outcome, LabelOutcome::Continue(counts, _) if counts.label_failed == 1),
+                "given up {given_up}: {outcome:?}"
+            );
+            assert_eq!(category(&f, left), None, "given up {given_up}");
+            assert_eq!(f.classifier.requests().len(), 1, "given up {given_up}");
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_answer_stores_unknown_and_counts_toward_the_cap() {
+        let mut f = checking().await;
+        f.deps.sync_policy.index_per_cycle = 1;
+        let id = stored(&f, "m1", None, None).await;
+        let left = stored(&f, "m2", None, None).await;
+        f.classifier.push(Ok(ClassifierOutcome::NoAnswer {
+            kind: NoAnswer::Truncated,
+            usage: usage(),
+        }));
+        let outcome = run(&f, true).await;
+        let LabelOutcome::Continue(counts, _) = outcome else {
+            panic!("not continued: {outcome:?}");
+        };
+        assert_eq!(
+            counts,
+            LabelCounts {
+                classified: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert_eq!(category(&f, id), Some(Category::Unknown));
+        let row = f.mails.rows().into_iter().next().unwrap().1;
+        assert_eq!(row.ai_outcome, AiOutcome::Truncated);
+        assert_eq!(row.classification, None);
+        assert_eq!(category(&f, left), None);
+        assert!(set_tags(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn long_body_is_cut_in_the_request() {
+        let f = checking().await;
+        stored(&f, "m1", None, None).await;
+        let mut long = f.provider.mail("m1").unwrap();
+        long.body = "a".repeat(BODY_MAX_CHARS + 10);
+        f.provider.remove_from_box("m1");
+        f.provider.insert(long);
+        f.classifier.push(answer("work"));
+        done(&f, true).await;
+        let requests = f.classifier.requests();
+        assert_eq!(requests[0].mail.body.chars().count(), BODY_MAX_CHARS);
+    }
+
+    #[tokio::test]
+    async fn classify_cap_continues() {
+        let mut f = checking().await;
+        f.deps.sync_policy.index_per_cycle = 1;
+        let one = stored(&f, "m1", None, None).await;
+        let two = stored(&f, "m2", None, None).await;
+        f.classifier.push(answer("work"));
+        let outcome = run(&f, true).await;
+        let LabelOutcome::Continue(counts, _) = outcome else {
+            panic!("not continued: {outcome:?}");
+        };
+        assert_eq!(counts.classified, 1);
+        assert_eq!(category(&f, one), tagged("work"));
+        assert_eq!(category(&f, two), None);
+        assert_eq!(f.classifier.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rows_are_walked_in_pages() {
+        let f = checking().await;
+        let n = 1_005;
+        for i in 0..n {
+            stored(&f, &format!("m{i}"), None, None).await;
+        }
+        let counts = done(&f, false).await;
+        assert_eq!(counts.unclassified, n);
+    }
+
+    // Races and stops.
+
+    #[tokio::test]
+    async fn user_change_wins() {
+        let f = checking().await;
+        // Classified by the check, adopted by the check: both rows are
+        // categorised by the user while the first one is fetched.
+        let classified = stored(&f, "m1", None, None).await;
+        let adopted = stored(&f, "m2", None, Some("news")).await;
+        let mails = f.mails.clone();
+        *f.hooked.on_fetch.lock().unwrap() = Some(Box::new(move || {
+            for id in [classified, adopted] {
+                let changed = futures_util::FutureExt::now_or_never(mails.adopt_category(
+                    id,
+                    None,
+                    key("work"),
+                    None,
+                ))
+                .expect("the in-memory repository answers at once")
+                .unwrap();
+                assert!(changed);
+            }
+        }));
+        f.classifier.push(answer("news"));
+        let counts = done(&f, true).await;
+        assert_eq!(counts, LabelCounts::default());
+        assert_eq!(category(&f, classified), tagged("work"));
+        assert_eq!(category(&f, adopted), tagged("work"));
+        assert!(f.mails.audit().is_empty());
+        assert!(set_tags(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stop_cuts() {
+        let f = checking().await;
+        let id = stored(&f, "m1", None, Some("news")).await;
+        let stop = StopFlag::new();
+        stop.stop();
+        let outcome = run_with(&f, false, &stop).await;
+        assert!(matches!(outcome, LabelOutcome::Cut(..)), "{outcome:?}");
+        assert_eq!(category(&f, id), None);
+    }
+
+    #[tokio::test]
+    async fn old_mails_are_left_out() {
+        let f = checking().await;
+        // Past the inbox window (90 days), the larger of the two.
+        stored_at(&f, "m1", tagged("work"), None, t0() - TimeDelta::days(91)).await;
+        stored_at(&f, "m2", tagged("work"), None, t0() - TimeDelta::days(89)).await;
+        let counts = done(&f, false).await;
+        assert_eq!(set_tags(&f), ["set_tag m2 Some(\"work\")"]);
+        assert_eq!(counts.labeled, 1);
+    }
+}

@@ -83,6 +83,17 @@ pub struct LockedIds {
     pub complete: bool,
 }
 
+/// The mails that carry a tag, with the key each carries.
+///
+/// No `Default`: an empty default would read as a complete listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tagged {
+    pub items: Vec<(ProviderMailId, String)>,
+    /// `false` when the provider cut the listing: a mail absent from
+    /// `items` may carry a tag, so the caller concludes nothing for it.
+    pub complete: bool,
+}
+
 /// Every mail of a mailbox, with what the provider could say of each.
 ///
 /// No `Default`: an empty default would read as a complete inventory.
@@ -230,15 +241,17 @@ pub trait MailProvider: Send + Sync {
     async fn set_read(&self, id: &ProviderMailId, read: bool) -> Result<(), MailProviderError>;
 
     /// The mails that carry a tag among `keys`, with the key each carries,
-    /// wherever they are: inbox, archive, spam and trash.
+    /// wherever they are: inbox, archive, spam and trash. Each mail
+    /// appears once; a mail carrying several tags gets one of `keys`
+    /// (case-insensitive) when it carries one, so the label of a deleted
+    /// tag never hides a live one.
     ///
     /// A provider may cap the listing (Gmail: 100,000 ids per tag label);
     /// a listing cut by its cap is returned as far as it goes and logged
-    /// as a warning, without mail ids.
-    async fn tagged(
-        &self,
-        keys: &[TagKey],
-    ) -> Result<Vec<(ProviderMailId, String)>, MailProviderError>;
+    /// as a warning, without mail ids, and `complete` is `false`: a mail
+    /// absent from such a listing may carry a tag, and the caller
+    /// concludes nothing for it.
+    async fn tagged(&self, keys: &[TagKey]) -> Result<Tagged, MailProviderError>;
 
     /// The ids of the locked mails, wherever they are: inbox, archive,
     /// spam and trash.

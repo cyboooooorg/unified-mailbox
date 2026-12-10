@@ -104,11 +104,14 @@ async fn request_sync(
 }
 
 /// Asks for a full resync of every account: each re-reads its mailbox's
-/// inventory on its next cycle, even while the sync is paused. Requests
-/// made before a cycle starts share one job, which takes one step per
-/// account and sums the accounts' counters (`new`, `moved`, `read`,
-/// `gone`, `back`, `inventory_cut`, `inventory_failed`): follow it with
-/// the `job` events and `GET /api/v1/jobs/{id}`.
+/// inventory on its next cycle, even while the sync is paused, then
+/// checks its labels, classifying the mails stored without a category.
+/// Requests made before a cycle starts share one job, which takes one
+/// step per account and sums the accounts' counters (`new`, `moved`,
+/// `read`, `gone`, `back`, `inventory_cut`, `inventory_failed`,
+/// `labeled`, `adopted`, `classified`, `unclassified`, `simulated`,
+/// `label_failed`): follow it with the `job` events and
+/// `GET /api/v1/jobs/{id}`.
 #[utoipa::path(post, path = "/sync/resync", operation_id = "request_resync",
     responses(
         (status = 202, description = "Resync requested", body = JobStartedDto),

@@ -372,11 +372,14 @@ export interface paths {
         put?: never;
         /**
          * Asks for a full resync of every account: each re-reads its mailbox's
-         *     inventory on its next cycle, even while the sync is paused. Requests
-         *     made before a cycle starts share one job, which takes one step per
-         *     account and sums the accounts' counters (`new`, `moved`, `read`,
-         *     `gone`, `back`, `inventory_cut`, `inventory_failed`): follow it with
-         *     the `job` events and `GET /api/v1/jobs/{id}`.
+         *     inventory on its next cycle, even while the sync is paused, then
+         *     checks its labels, classifying the mails stored without a category.
+         *     Requests made before a cycle starts share one job, which takes one
+         *     step per account and sums the accounts' counters (`new`, `moved`,
+         *     `read`, `gone`, `back`, `inventory_cut`, `inventory_failed`,
+         *     `labeled`, `adopted`, `classified`, `unclassified`, `simulated`,
+         *     `label_failed`): follow it with the `job` events and
+         *     `GET /api/v1/jobs/{id}`.
          */
         post: operations["request_resync"];
         delete?: never;
@@ -709,7 +712,11 @@ export interface components {
              *     `resync`, summed over its accounts: `new` (mails stored), `moved`,
              *     `read`, `gone`, `back` (mail state taken from the mailbox),
              *     `inventory_cut` and `inventory_failed` (accounts whose inventory
-             *     was cut or failed, per pass).
+             *     was cut or failed, per pass), then the label check's: `labeled`
+             *     (labels written again or after a classification), `adopted`
+             *     (mailbox labels taken as the category), `classified`,
+             *     `unclassified` (mails left without a classification), `simulated`
+             *     (labels dry-run did not write) and `label_failed`.
              */
             counters?: {
                 [key: string]: number;

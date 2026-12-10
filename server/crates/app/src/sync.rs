@@ -322,11 +322,11 @@ mod tests {
             Err(MailProviderError::NotFound)
         }
 
-        async fn tagged(
-            &self,
-            _keys: &[TagKey],
-        ) -> Result<Vec<(ProviderMailId, String)>, MailProviderError> {
-            Ok(Vec::new())
+        async fn tagged(&self, _keys: &[TagKey]) -> Result<ports::Tagged, MailProviderError> {
+            Ok(ports::Tagged {
+                items: Vec::new(),
+                complete: true,
+            })
         }
 
         async fn locate(&self, _id: &ProviderMailId) -> Result<Location, MailProviderError> {

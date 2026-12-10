@@ -1312,7 +1312,7 @@
     },
     "/api/v1/sync/resync": {
       "post": {
-        "summary": "Asks for a full resync of every account: each re-reads its mailbox's\ninventory on its next cycle, even while the sync is paused. Requests\nmade before a cycle starts share one job, which takes one step per\naccount and sums the accounts' counters (`new`, `moved`, `read`,\n`gone`, `back`, `inventory_cut`, `inventory_failed`): follow it with\nthe `job` events and `GET /api/v1/jobs/{id}`.",
+        "summary": "Asks for a full resync of every account: each re-reads its mailbox's\ninventory on its next cycle, even while the sync is paused, then\nchecks its labels, classifying the mails stored without a category.\nRequests made before a cycle starts share one job, which takes one\nstep per account and sums the accounts' counters (`new`, `moved`,\n`read`, `gone`, `back`, `inventory_cut`, `inventory_failed`,\n`labeled`, `adopted`, `classified`, `unclassified`, `simulated`,\n`label_failed`): follow it with the `job` events and\n`GET /api/v1/jobs/{id}`.",
         "operationId": "request_resync",
         "responses": {
           "202": {
@@ -2518,7 +2518,7 @@
               "object",
               "null"
             ],
-            "description": "Named totals of the job; absent when it has none. Per kind:\n`resync`, summed over its accounts: `new` (mails stored), `moved`,\n`read`, `gone`, `back` (mail state taken from the mailbox),\n`inventory_cut` and `inventory_failed` (accounts whose inventory\nwas cut or failed, per pass).",
+            "description": "Named totals of the job; absent when it has none. Per kind:\n`resync`, summed over its accounts: `new` (mails stored), `moved`,\n`read`, `gone`, `back` (mail state taken from the mailbox),\n`inventory_cut` and `inventory_failed` (accounts whose inventory\nwas cut or failed, per pass), then the label check's: `labeled`\n(labels written again or after a classification), `adopted`\n(mailbox labels taken as the category), `classified`,\n`unclassified` (mails left without a classification), `simulated`\n(labels dry-run did not write) and `label_failed`.",
             "additionalProperties": {
               "type": "integer",
               "format": "int64",

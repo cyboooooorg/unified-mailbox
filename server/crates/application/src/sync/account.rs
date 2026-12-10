@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use domain::{Account, AccountId, ActionStatus, Event, SyncError, SyncFolder};
+use domain::{Account, AccountId, ActionStatus, Event, MailId, SyncError, SyncFolder};
 use futures_util::{StreamExt, stream};
 use ports::{
     CredentialsError, ListScope, Listing, MailProvider, MailProviderError, RepositoryError,
@@ -13,6 +13,7 @@ use ports::{
 use tracing::{info, warn};
 
 use super::inventory::{InventoryOutcome, InventoryReconcile};
+use super::label_check::{LabelCheck, LabelCounts, LabelOutcome};
 use super::locks::{LockOutcome, MirrorLocks};
 use super::reconcile::{Reconcile, ReconcileCounts, ReconcileOutcome};
 use super::resume::{ResumeError, ResumePendingAction};
@@ -58,11 +59,30 @@ pub enum PassKind {
     /// The usual pass: the folders' recent mail, or their whole window
     /// until they are indexed.
     Incremental,
-    /// The full resync: both folders over the larger window, then the
-    /// mailbox's inventory. `started_at`: `None` when the run is due and
-    /// starts in this pass, `Some(t)` when the run started at `t`
-    /// resumes.
-    Full { started_at: Option<DateTime<Utc>> },
+    /// The full resync. In [`FullPhase::Inventory`]: both folders over
+    /// the larger window, then the mailbox's inventory, then the label
+    /// check in the same pass; in [`FullPhase::LabelCheck`]: the
+    /// incremental listings, then the label check. The run ends with the
+    /// label check. `started_at`: `None` when the run is due and starts
+    /// in this pass, `Some(t)` when the run started at `t` resumes.
+    /// `classify`: the label check classifies the mails stored without a
+    /// category (a requested run). `label_after`: the last mail the run's
+    /// label check handled, where it resumes.
+    Full {
+        started_at: Option<DateTime<Utc>>,
+        phase: FullPhase,
+        classify: bool,
+        label_after: Option<MailId>,
+    },
+}
+
+/// Where a full resync run stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullPhase {
+    /// The inventory is still to do.
+    Inventory,
+    /// The inventory is done: only the label check is left.
+    LabelCheck,
 }
 
 /// What a full pass did about the resync run.
@@ -99,6 +119,8 @@ pub struct ResyncCounts {
     pub inventory_cut: bool,
     /// The provider refused or failed the inventory.
     pub inventory_failed: bool,
+    /// What the label check did.
+    pub labels: LabelCounts,
 }
 
 /// Why a pass stopped before its end.
@@ -138,17 +160,34 @@ struct Pass {
 }
 
 /// The full resync run of a pass.
-#[derive(Default)]
 struct FullRun {
     /// When the run started: `None` until this pass starts it.
     started_at: Option<DateTime<Utc>>,
+    /// The run's phase: [`FullPhase::LabelCheck`] once the inventory is
+    /// recorded, in this pass or an earlier one.
+    phase: FullPhase,
+    /// The label check classifies the mails without a category.
+    classify: bool,
+    /// Where the run's label check resumes.
+    label_after: Option<MailId>,
     /// The inventory's counts (the listings' are in the report).
     inventory: super::inventory::InventoryCounts,
+    /// The label check's counts.
+    labels: LabelCounts,
     /// The run ended and was recorded.
     done: bool,
 }
 
 impl Pass {
+    /// Whether the folders are listed as the full pass does: over the
+    /// larger window, without locating the mails they miss. A run past
+    /// its inventory lists as the incremental pass.
+    fn full_listing(&self) -> bool {
+        self.full
+            .as_ref()
+            .is_some_and(|full| full.phase == FullPhase::Inventory)
+    }
+
     /// The resync's report: `skipped` when the account could not be
     /// opened at all.
     fn resync(&self, skipped: bool, now: DateTime<Utc>) -> Option<ResyncReport> {
@@ -173,6 +212,7 @@ impl Pass {
                 reconciled,
                 inventory_cut: full.inventory.cut,
                 inventory_failed: full.inventory.failed,
+                labels: full.labels,
             },
         })
     }
@@ -312,13 +352,19 @@ impl SyncAccount {
     /// could not be read or written outside a single mail.
     ///
     /// A full pass ([`PassKind::Full`]) starts the run when it is due
-    /// (`ResyncRepository::start`), lists both folders over the larger of
-    /// their windows (from `retry_from` when earlier, at most 20,000
-    /// mails), reconciles them without locating the mails they miss,
-    /// indexes as the incremental pass does, then reconciles every stored
-    /// mail with the mailbox's inventory ([`InventoryReconcile`]) and
-    /// ends the run (`ResyncRepository::done`). A cut or an unavailable
-    /// provider leaves the run to resume on a later cycle; its outcome is
+    /// (`ResyncRepository::start`). In [`FullPhase::Inventory`] it lists
+    /// both folders over the larger of their windows (from `retry_from`
+    /// when earlier, at most 20,000 mails), reconciles them without
+    /// locating the mails they miss, indexes as the incremental pass
+    /// does, then reconciles every stored mail with the mailbox's
+    /// inventory ([`InventoryReconcile`]) and records it
+    /// (`ResyncRepository::inventoried`), also when the inventory was cut
+    /// or failed. In [`FullPhase::LabelCheck`] it lists, reconciles and
+    /// indexes as the incremental pass. Then, once inventoried and when
+    /// indexing left no backlog, it checks the labels ([`LabelCheck`]) and
+    /// ends the run (`ResyncRepository::done`); a cap reached leaves the
+    /// check to the next cycle. A cut or an unavailable provider leaves
+    /// the run to resume on a later cycle, at its phase; its outcome is
     /// in [`PassReport::resync`].
     pub async fn execute(
         &self,
@@ -330,9 +376,19 @@ impl SyncAccount {
         let mut pass = Pass {
             full: match kind {
                 PassKind::Incremental => None,
-                PassKind::Full { started_at } => Some(FullRun {
+                PassKind::Full {
                     started_at,
-                    ..FullRun::default()
+                    phase,
+                    classify,
+                    label_after,
+                } => Some(FullRun {
+                    started_at,
+                    phase,
+                    classify,
+                    label_after,
+                    inventory: Default::default(),
+                    labels: LabelCounts::default(),
+                    done: false,
                 }),
             },
             ..Pass::default()
@@ -412,9 +468,9 @@ impl SyncAccount {
             }
         }
         if pass.end.is_none() && !pass.cut {
-            // A full pass leaves the mails its listings miss to the
-            // inventory: no `locate`.
-            let locate = pass.full.is_none();
+            // A full listing leaves the mails it misses to the inventory:
+            // no `locate`.
+            let locate = !pass.full_listing();
             let outcome = Reconcile::new(deps.clone())
                 .execute(
                     account,
@@ -448,8 +504,19 @@ impl SyncAccount {
             self.index_folder(id, &provider, folder_listing, progress, stop, pass)
                 .await?;
         }
-        if pass.end.is_none() && !pass.cut && pass.full.is_some() {
+        if pass.end.is_none() && !pass.cut && pass.full_listing() {
             self.inventory(account, provider.as_ref(), stop, pass)
+                .await?;
+        }
+        if pass.end.is_none()
+            && !pass.cut
+            && !pass.report.backlog
+            && pass
+                .full
+                .as_ref()
+                .is_some_and(|full| full.phase == FullPhase::LabelCheck)
+        {
+            self.label_check(account, provider.as_ref(), stop, pass)
                 .await?;
         }
         if pass.end.is_none() && !pass.cut {
@@ -466,8 +533,9 @@ impl SyncAccount {
     }
 
     /// The full pass's inventory: every stored mail follows the mailbox,
-    /// then the run ends, also when the inventory was cut or failed (what
-    /// it could not conclude waits for the next run).
+    /// then the run moves on to the label check
+    /// (`ResyncRepository::inventoried`), also when the inventory was cut
+    /// or failed (what it could not conclude waits for the next run).
     async fn inventory(
         &self,
         account: &Account,
@@ -499,17 +567,64 @@ impl SyncAccount {
         if pass.cut {
             return Ok(());
         }
+        deps.resync.inventoried(id, deps.clock.now()).await?;
+        full.phase = FullPhase::LabelCheck;
+        Ok(())
+    }
+
+    /// The full pass's label check: the labels of the window follow the
+    /// stored classifications, then the run ends. A cap reached, a
+    /// classifier that cannot answer, a provider end or a stop leaves
+    /// the run in this phase, its cursor stored
+    /// (`ResyncRepository::label_progress`) so the next pass resumes
+    /// after the last mail handled.
+    async fn label_check(
+        &self,
+        account: &Account,
+        provider: &dyn MailProvider,
+        stop: &dyn StopSignal,
+        pass: &mut Pass,
+    ) -> Result<(), RepositoryError> {
+        let deps = &self.0;
+        let id = account.id;
+        let Some(full) = &pass.full else {
+            return Ok(());
+        };
+        let outcome = LabelCheck::new(deps.clone())
+            .execute(account, provider, full.classify, full.label_after, stop)
+            .await?;
+        let given = full.label_after;
+        let (counts, ended, after, done) = match outcome {
+            LabelOutcome::Done(counts) => (counts, None, None, true),
+            LabelOutcome::Continue(counts, after) => (counts, None, after, false),
+            LabelOutcome::Ended(error, counts, after) => {
+                (counts, Some(self.ended_by(id, error)), after, false)
+            }
+            LabelOutcome::Cut(counts, after) => {
+                pass.cut = true;
+                (counts, None, after, false)
+            }
+        };
+        if let Some(after) = after.filter(|&after| Some(after) != given) {
+            deps.resync.label_progress(id, after).await?;
+        }
+        if let Some(end) = ended {
+            pass.end_with(end);
+        }
+        let new = pass.report.processed;
+        let Some(full) = &mut pass.full else {
+            return Ok(());
+        };
+        full.labels = counts;
+        if !done {
+            return Ok(());
+        }
         // Set when the pass started the run, or given when it resumes.
         let started_at = full.started_at.unwrap_or_else(|| deps.clock.now());
         deps.resync.done(id, started_at).await?;
         full.done = true;
-        info!(
-            account = id.get(),
-            new = pass.report.processed,
-            inventory_cut = counts.cut,
-            inventory_failed = counts.failed,
-            "sync: resync done"
-        );
+        // The inventory and the label check log their own counters.
+        info!(account = id.get(), new, "sync: resync done");
         Ok(())
     }
 
@@ -563,8 +678,9 @@ impl SyncAccount {
     }
 
     /// Step 3: lists one folder. `None`: the listing failed and ended the
-    /// pass. A full pass lists over the larger of both folders' windows,
-    /// at most `FULL_LIMIT` mails, whatever the folder's state.
+    /// pass. A full listing ([`Pass::full_listing`]) is over the larger of
+    /// both folders' windows, at most `FULL_LIMIT` mails, whatever the
+    /// folder's state.
     async fn list_folder(
         &self,
         id: AccountId,
@@ -578,7 +694,7 @@ impl SyncAccount {
         let now = deps.clock.now();
         let window_days = window_days(policy.window(folder));
         let complete = state.days >= window_days;
-        let full = pass.full.is_some();
+        let full = pass.full_listing();
         let (mut since, limit) = if full {
             let window = policy
                 .window(SyncFolder::Inbox)
@@ -693,7 +809,7 @@ impl SyncAccount {
             // so a complete folder is not listed over 90 days (and cut)
             // by the next incremental pass. Older unknown mails are found
             // again by the next resync.
-            let retry = if pass.full.is_some() {
+            let retry = if pass.full_listing() {
                 let own = if complete {
                     now - TimeDelta::days(INCREMENTAL_DAYS)
                 } else {
@@ -1093,10 +1209,7 @@ pub(crate) mod tests {
             self.inner.set_read(id, read).await
         }
 
-        async fn tagged(
-            &self,
-            keys: &[TagKey],
-        ) -> Result<Vec<(ProviderMailId, String)>, MailProviderError> {
+        async fn tagged(&self, keys: &[TagKey]) -> Result<ports::Tagged, MailProviderError> {
             self.inner.tagged(keys).await
         }
 

@@ -1233,9 +1233,16 @@ mod tests {
         assert!(m.meta.locked);
         assert_eq!(m.meta.is_read, Some(true));
         assert_eq!(
-            fake.tagged(&[key]).await.unwrap(),
-            vec![(id.clone(), "work".to_owned())]
+            fake.tagged(std::slice::from_ref(&key)).await.unwrap(),
+            ports::Tagged {
+                items: vec![(id.clone(), "work".to_owned())],
+                complete: true
+            }
         );
+        fake.cut_tagged();
+        let cut = fake.tagged(&[key]).await.unwrap();
+        assert_eq!(cut.items, vec![(id.clone(), "work".to_owned())]);
+        assert!(!cut.complete);
         assert_eq!(
             fake.locked_ids().await.unwrap(),
             ports::LockedIds {
@@ -1394,6 +1401,31 @@ mod tests {
                 ..domain::ResyncState::default()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn in_memory_resync_label_progress_follows_the_run() {
+        use ports::ResyncRepository;
+        let repo = InMemoryResync::new();
+        let a = AccountId::new(1);
+        repo.label_progress(a, MailId::new(3)).await.unwrap();
+        assert_eq!(repo.state(a).label_after, None);
+        repo.start(a, at(1)).await.unwrap();
+        repo.label_progress(a, MailId::new(3)).await.unwrap();
+        repo.start(a, at(2)).await.unwrap();
+        assert_eq!(repo.state(a).label_after, Some(MailId::new(3)));
+        repo.done(a, at(1)).await.unwrap();
+        assert_eq!(repo.state(a).label_after, None);
+        // A new run starts without the cursor of a run left unfinished.
+        repo.set(
+            a,
+            domain::ResyncState {
+                label_after: Some(MailId::new(3)),
+                ..domain::ResyncState::default()
+            },
+        );
+        repo.start(a, at(3)).await.unwrap();
+        assert_eq!(repo.state(a).label_after, None);
     }
 
     #[tokio::test]
@@ -1621,6 +1653,7 @@ struct MailState {
     fail_on: Vec<(String, ports::MailProviderError)>,
     /// The next `locked_ids` answers `complete: false`.
     cut_locked: bool,
+    cut_tagged: bool,
     /// Every `locked_ids` returns each id twice.
     duplicate_locked: bool,
     /// The flags `inventory` answers; `None` means everything covered.
@@ -1706,6 +1739,11 @@ impl FakeMailProvider {
     /// The next `locked_ids` answers `complete: false`, ids as stored.
     pub fn cut_locked_ids(&self) {
         self.0.lock().unwrap().cut_locked = true;
+    }
+
+    /// The next `tagged` answers `complete: false`, items as stored.
+    pub fn cut_tagged(&self) {
+        self.0.lock().unwrap().cut_tagged = true;
     }
 
     /// From now on every `list` answers `complete: false`, as a listing
@@ -1878,17 +1916,16 @@ impl ports::MailProvider for FakeMailProvider {
         Ok(())
     }
 
-    async fn tagged(
-        &self,
-        keys: &[TagKey],
-    ) -> Result<Vec<(ProviderMailId, String)>, ports::MailProviderError> {
+    async fn tagged(&self, keys: &[TagKey]) -> Result<ports::Tagged, ports::MailProviderError> {
         let mut state = self.0.lock().unwrap();
         state.enter(format!("tagged {}", keys.len()))?;
-        Ok(state
+        let items = state
             .mails
             .iter()
             .filter_map(|m| m.tag.clone().map(|t| (m.meta.provider_id.clone(), t)))
-            .collect())
+            .collect();
+        let complete = !std::mem::take(&mut state.cut_tagged);
+        Ok(ports::Tagged { items, complete })
     }
 
     async fn locked_ids(&self) -> Result<ports::LockedIds, ports::MailProviderError> {
@@ -2472,6 +2509,107 @@ impl MailRepository for InMemoryMails {
         rows.sort_by_key(|r| r.id.get());
         rows.truncate(limit);
         Ok(rows)
+    }
+
+    async fn label_rows(
+        &self,
+        account: AccountId,
+        since: DateTime<Utc>,
+        after: Option<MailId>,
+        limit: usize,
+    ) -> Result<Vec<ports::LabelRow>, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let mut rows = Vec::new();
+        for (id, mail, result) in &state.rows {
+            let now = &state.current[id];
+            let pending =
+                result.is_none() && mail.action_status == Some(domain::ActionStatus::Pending);
+            if mail.meta.account != account
+                || pending
+                || now.gone_since.is_some()
+                || now.location == Location::Trash
+                || mail.meta.received_at < since
+                || after.is_some_and(|after| id.get() <= after.get())
+            {
+                continue;
+            }
+            rows.push(ports::LabelRow {
+                id: *id,
+                provider_id: now.provider_id.clone(),
+                message_key: now.message_key.clone(),
+                location: now.location.clone(),
+                category: mail.category.clone(),
+                subject: mail.meta.subject.clone(),
+            });
+        }
+        rows.sort_by_key(|r| r.id.get());
+        rows.truncate(limit);
+        Ok(rows)
+    }
+
+    async fn adopt_category(
+        &self,
+        id: MailId,
+        expected: Option<domain::Category>,
+        key: domain::TagKey,
+        audit: Option<AuditEntry>,
+    ) -> Result<bool, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let Some((_, mail, _)) = state.rows.iter_mut().find(|(row_id, _, _)| *row_id == id) else {
+            return Ok(false);
+        };
+        if mail.category != expected {
+            return Ok(false);
+        }
+        if expected.is_none() {
+            mail.ai_outcome = domain::AiOutcome::Adopted;
+        }
+        mail.category = Some(domain::Category::Tag(key));
+        if let Some(entry) = audit {
+            state.audit.push(entry);
+        }
+        Ok(true)
+    }
+
+    async fn store_classification(
+        &self,
+        id: MailId,
+        answer: ports::StoredClassification,
+        audit: Option<AuditEntry>,
+    ) -> Result<bool, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let Some((_, mail, _)) = state.rows.iter_mut().find(|(row_id, _, _)| *row_id == id) else {
+            return Ok(false);
+        };
+        if mail.category.is_some() {
+            return Ok(false);
+        }
+        let (input, output) = mail
+            .usage
+            .as_ref()
+            .map_or((0, 0), |u| (u.input_tokens, u.output_tokens));
+        mail.category = Some(answer.category);
+        mail.classification = answer.classification;
+        mail.classified_at = Some(answer.classified_at);
+        mail.usage = answer.usage.map(|mut usage| {
+            usage.input_tokens += input;
+            usage.output_tokens += output;
+            usage
+        });
+        mail.ai_outcome = answer.ai_outcome;
+        if let Some(entry) = audit {
+            state.audit.push(entry);
+        }
+        Ok(true)
     }
 
     async fn reconcile(
@@ -3215,7 +3353,38 @@ impl ports::ResyncRepository for InMemoryResync {
     async fn start(&self, account: AccountId, at: DateTime<Utc>) -> Result<(), RepositoryError> {
         let mut map = self.states.lock().unwrap();
         let state = map.entry(account).or_default();
-        state.started_at.get_or_insert(at);
+        if state.started_at.is_none() {
+            state.started_at = Some(at);
+            state.label_after = None;
+        }
+        Ok(())
+    }
+
+    async fn inventoried(
+        &self,
+        account: AccountId,
+        at: DateTime<Utc>,
+    ) -> Result<(), RepositoryError> {
+        let mut map = self.states.lock().unwrap();
+        if let Some(state) = map.get_mut(&account)
+            && state.started_at.is_some()
+        {
+            state.inventoried_at = Some(at);
+        }
+        Ok(())
+    }
+
+    async fn label_progress(
+        &self,
+        account: AccountId,
+        after: MailId,
+    ) -> Result<(), RepositoryError> {
+        let mut map = self.states.lock().unwrap();
+        if let Some(state) = map.get_mut(&account)
+            && state.started_at.is_some()
+        {
+            state.label_after = Some(after);
+        }
         Ok(())
     }
 
@@ -3231,6 +3400,7 @@ impl ports::ResyncRepository for InMemoryResync {
         state.last_done_at = Some(started_at);
         state.started_at = None;
         state.inventoried_at = None;
+        state.label_after = None;
         if state.requested_at.is_some_and(|at| at <= started_at) {
             state.requested_at = None;
             state.classify = false;
@@ -3269,5 +3439,180 @@ impl StopFlag {
 impl ports::StopSignal for StopFlag {
     fn stopped(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod label_fakes_tests {
+    use chrono::TimeZone;
+    use domain::{ActionStatus, AiOutcome, Category, Location, MailMeta, ResyncState, TagKey};
+    use ports::{
+        Billing, Inserted, LabelRow, MailRepository, NewMail, ResyncRepository,
+        StoredClassification, StoredUsage,
+    };
+
+    use super::*;
+
+    fn t0() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 8, 9, 0, 0).unwrap()
+    }
+
+    fn new_mail(id: &str, location: Location) -> NewMail {
+        NewMail {
+            meta: MailMeta {
+                account: AccountId::new(1),
+                provider_id: ProviderMailId::new(id).unwrap(),
+                thread: None,
+                received_at: t0(),
+                sender: Some(EmailAddress::parse("alice@example.test").unwrap()),
+                sender_name: None,
+                recipients: vec![],
+                subject: "Invented subject".to_owned(),
+                dmarc_passed: true,
+                is_read: None,
+                locked: false,
+                location: location.clone(),
+            },
+            message_key: None,
+            body: String::new(),
+            source: location,
+            category: None,
+            classification: None,
+            classified_at: None,
+            usage: Some(StoredUsage {
+                model: None,
+                input_tokens: 7,
+                output_tokens: 3,
+                billing: Billing::Api,
+            }),
+            ai_outcome: AiOutcome::NotAsked,
+            action: None,
+            action_status: None::<ActionStatus>,
+        }
+    }
+
+    async fn store(repo: &InMemoryMails, id: &str, location: Location) -> MailId {
+        match repo.insert(new_mail(id, location), None).await.unwrap() {
+            Inserted::Stored(id) => id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn tag(key: &str) -> TagKey {
+        TagKey::from_stored(key).unwrap()
+    }
+
+    #[tokio::test]
+    async fn label_rows_skips_trash_gone_other_accounts_and_old_rows() {
+        let repo = InMemoryMails::new();
+        let inbox = store(&repo, "m1", Location::Inbox).await;
+        let _trash = store(&repo, "m2", Location::Trash).await;
+        let archive = store(&repo, "m3", Location::Archive).await;
+        let gone = store(&repo, "m4", Location::Inbox).await;
+        repo.0
+            .lock()
+            .unwrap()
+            .current
+            .get_mut(&gone)
+            .unwrap()
+            .gone_since = Some(t0());
+        let account = AccountId::new(1);
+        let rows = repo.label_rows(account, t0(), None, 10).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|r: &LabelRow| r.id).collect::<Vec<_>>(),
+            [inbox, archive]
+        );
+        let page = repo
+            .label_rows(account, t0(), Some(inbox), 1)
+            .await
+            .unwrap();
+        assert_eq!(page.iter().map(|r| r.id).collect::<Vec<_>>(), [archive]);
+        let later = t0() + chrono::TimeDelta::seconds(1);
+        assert!(
+            repo.label_rows(account, later, None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            repo.label_rows(AccountId::new(2), t0(), None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn adopt_category_is_a_compare_and_set() {
+        let repo = InMemoryMails::new();
+        let id = store(&repo, "m1", Location::Inbox).await;
+        assert!(
+            !repo
+                .adopt_category(id, Some(Category::Unknown), tag("work"), None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            repo.adopt_category(id, None, tag("work"), None)
+                .await
+                .unwrap()
+        );
+        let row = &repo.rows()[0].1;
+        assert_eq!(row.category, Some(Category::Tag(tag("work"))));
+        assert_eq!(row.ai_outcome, AiOutcome::Adopted);
+        assert!(
+            !repo
+                .adopt_category(id, Some(Category::Unknown), tag("news"), None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !repo
+                .adopt_category(MailId::new(99), None, tag("work"), None)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn store_classification_only_when_unclassified() {
+        let repo = InMemoryMails::new();
+        let id = store(&repo, "m1", Location::Inbox).await;
+        let answer = StoredClassification {
+            category: Category::Unknown,
+            classification: None,
+            classified_at: t0(),
+            usage: Some(StoredUsage {
+                model: Some("invented-model".into()),
+                input_tokens: 100,
+                output_tokens: 20,
+                billing: Billing::Api,
+            }),
+            ai_outcome: AiOutcome::Refused,
+        };
+        assert!(
+            repo.store_classification(id, answer.clone(), None)
+                .await
+                .unwrap()
+        );
+        let row = repo.rows()[0].1.clone();
+        assert_eq!(row.category, Some(Category::Unknown));
+        assert_eq!(row.classified_at, Some(t0()));
+        assert_eq!(row.ai_outcome, AiOutcome::Refused);
+        let usage = row.usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (107, 23));
+        assert!(!repo.store_classification(id, answer, None).await.unwrap());
+        assert_eq!(repo.rows()[0].1.usage.as_ref().unwrap().input_tokens, 107);
+    }
+
+    #[tokio::test]
+    async fn inventoried_needs_a_run() {
+        let repo = InMemoryResync::new();
+        let a = AccountId::new(1);
+        repo.inventoried(a, t0()).await.unwrap();
+        assert_eq!(repo.state(a), ResyncState::default());
+        repo.start(a, t0()).await.unwrap();
+        repo.inventoried(a, t0()).await.unwrap();
+        assert_eq!(repo.state(a).inventoried_at, Some(t0()));
     }
 }

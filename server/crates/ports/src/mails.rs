@@ -109,6 +109,29 @@ pub struct ReconcileRow {
     pub touched_at: Option<DateTime<Utc>>,
 }
 
+/// A stored mail as the label check reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabelRow {
+    pub id: MailId,
+    pub provider_id: ProviderMailId,
+    pub message_key: Option<MessageKey>,
+    pub location: Location,
+    /// `None` when the mail was never classified.
+    pub category: Option<Category>,
+    pub subject: String,
+}
+
+/// The answer of a late classification, to store on a mail that has none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredClassification {
+    pub category: Category,
+    /// `None` for a refusal.
+    pub classification: Option<Classification>,
+    pub classified_at: DateTime<Utc>,
+    pub usage: Option<StoredUsage>,
+    pub ai_outcome: AiOutcome,
+}
+
 /// Why [`MailRepository::record_action`] failed.
 #[derive(Debug, thiserror::Error)]
 pub enum RecordError {
@@ -212,6 +235,43 @@ pub trait MailRepository: Send + Sync {
         update: &MailUpdate,
         reconcile_from: DateTime<Utc>,
         at: DateTime<Utc>,
+        audit: Option<AuditEntry>,
+    ) -> Result<bool, RepositoryError>;
+
+    /// One page of the mails the label check looks at, in id order, at
+    /// most `limit`, with an id greater than `after`: received at or
+    /// after `since`, outside the trash, not gone, not pending.
+    async fn label_rows(
+        &self,
+        account: AccountId,
+        since: DateTime<Utc>,
+        after: Option<MailId>,
+        limit: usize,
+    ) -> Result<Vec<LabelRow>, RepositoryError>;
+
+    /// Sets the category to `key` when the stored one still equals
+    /// `expected` (`None` for a mail never classified); a `None`
+    /// `expected` also sets `ai_outcome` to `adopted`. `audit` goes in
+    /// the same transaction, only when the row changed. Returns whether
+    /// it did: a category changed meanwhile, or a row gone, returns
+    /// `false`.
+    async fn adopt_category(
+        &self,
+        id: MailId,
+        expected: Option<Category>,
+        key: TagKey,
+        audit: Option<AuditEntry>,
+    ) -> Result<bool, RepositoryError>;
+
+    /// Stores `answer` on a mail that has no category yet (the columns
+    /// `insert` writes for a classified mail; the tokens are added to the
+    /// stored ones). `audit` goes in the same transaction, only when the
+    /// row changed. Returns whether it did: `false` when the mail was
+    /// categorised meanwhile or is gone.
+    async fn store_classification(
+        &self,
+        id: MailId,
+        answer: StoredClassification,
         audit: Option<AuditEntry>,
     ) -> Result<bool, RepositoryError>;
 }
