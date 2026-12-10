@@ -1320,14 +1320,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "oneOf": [
-                  {
-                    "type": "null"
-                  },
-                  {
-                    "$ref": "#/components/schemas/ResyncRequest"
-                  }
-                ]
+                "$ref": "#/components/schemas/ResyncRequest"
               }
             }
           }
@@ -1971,13 +1964,13 @@
                   "kept": {
                     "type": "integer",
                     "format": "int64",
-                    "description": "Mails the inventory found, within the prune's scope (trash and\njunk excluded).",
+                    "description": "Every stored mail within the prune's scope (trash and junk\nexcluded), the missing ones included.",
                     "minimum": 0
                   },
                   "missing": {
                     "type": "integer",
                     "format": "int64",
-                    "description": "Mails the inventory did not find, same scope.",
+                    "description": "Those of them the inventory did not list.",
                     "minimum": 0
                   },
                   "removed": {
@@ -2004,7 +1997,7 @@
                 }
               }
             ],
-            "description": "Always present, `null` until the first full resync that reached\nthe prune. The prune removes from the index the mails the mailbox\nno longer has (never from the mailbox itself), once they have been\ngone for 12 hours and a complete inventory still lacks them.\n`status`: `done` (the prune ran), `suspended` (more than 10 % of\nthe account's mails, 20 at least, are missing: nothing was\nremoved; confirm with `POST /api/v1/sync/resync`) or `skipped`\n(the inventory was not complete: nothing was decided).\n`accepted` is the number of missing mails the user confirmed, or\n`null`; the prune stays suspended while more are missing than\nthat."
+            "description": "Always present, `null` until the first full resync that reached\nthe prune. The prune removes from the index the mails the mailbox\nno longer has (never from the mailbox itself), once they have been\ngone for 12 hours and a complete inventory still lacks them.\n`status`: `done` (the prune ran), `suspended` (more than 10 % of\nthe account's mails outside trash and junk, and at least 20, are missing: nothing was\nremoved; confirm with `POST /api/v1/sync/resync`) or `skipped`\n(the inventory was not complete: nothing was decided).\n`accepted` is the number of missing mails the user confirmed, or\n`null`; the prune stays suspended while more are missing than\nthat."
           },
           "status": {
             "$ref": "#/components/schemas/AccountStatusDto"
@@ -2869,13 +2862,13 @@
           "kept": {
             "type": "integer",
             "format": "int64",
-            "description": "Mails the inventory found, within the prune's scope (trash and\njunk excluded).",
+            "description": "Every stored mail within the prune's scope (trash and junk\nexcluded), the missing ones included.",
             "minimum": 0
           },
           "missing": {
             "type": "integer",
             "format": "int64",
-            "description": "Mails the inventory did not find, same scope.",
+            "description": "Those of them the inventory did not list.",
             "minimum": 0
           },
           "removed": {

@@ -27,8 +27,8 @@ pub fn counts_for_breaker(location: &Location) -> bool {
 
 /// Whether the breaker trips (true) and the prune is suspended.
 ///
-/// `kept` counts the mails the inventory found, `kept_missing` those it
-/// did not find. It trips when `kept_missing` reaches
+/// `kept` counts every stored mail in scope (outside trash and junk),
+/// missing ones included, `kept_missing` those the inventory did not list. It trips when `kept_missing` reaches
 /// [`PRUNE_MIN_MISSING`] and is more than [`PRUNE_MAX_SHARE_PERCENT`]
 /// percent of `kept`, unless the user `accepted` that many missing mails.
 pub fn breaker(kept: u64, kept_missing: u64, accepted: Option<u64>) -> bool {
@@ -77,10 +77,12 @@ impl PruneStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PruneState {
     pub status: PruneStatus,
+    /// When the run ended.
     pub at: DateTime<Utc>,
-    /// Mails the inventory found, within the breaker's scope.
+    /// Every stored mail within the breaker's scope, missing ones
+    /// included.
     pub kept: u64,
-    /// Mails the inventory did not find, within the breaker's scope.
+    /// Those of them the inventory did not list.
     pub missing: u64,
     /// Rows removed by this run.
     pub removed: u64,

@@ -132,7 +132,7 @@ pub struct ResyncRequest {
 /// accepted suspends again. Without a body, or with `false`, nothing is
 /// accepted.
 #[utoipa::path(post, path = "/sync/resync", operation_id = "request_resync",
-    request_body(content = Option<ResyncRequest>, description = "Optional"),
+    request_body(content = ResyncRequest, description = "Optional"),
     responses(
         (status = 202, description = "Resync requested", body = JobStartedDto),
         (status = 401, description = "Missing or invalid token", body = ErrorBody),
@@ -152,6 +152,20 @@ async fn request_resync(
         StatusCode::ACCEPTED,
         Json(JobStartedDto { job_id: id.get() }),
     ))
+}
+
+/// Marks the resync body optional: `request_body(content = ...)` cannot
+/// say so without a `null` alternative, which the route rejects. Applied
+/// to the merged document, once the routes are in it.
+pub(crate) fn make_resync_body_optional(openapi: &mut utoipa::openapi::OpenApi) {
+    let body = openapi
+        .paths
+        .paths
+        .get_mut("/api/v1/sync/resync")
+        .and_then(|item| item.post.as_mut())
+        .and_then(|operation| operation.request_body.as_mut())
+        .expect("the resync request body is declared");
+    body.required = None;
 }
 
 pub fn routes() -> OpenApiRouter<AppState> {

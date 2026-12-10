@@ -175,5 +175,7 @@ pub fn router_with_client(state: AppState, client: Option<ClientDir>) -> Router 
 
 /// The OpenAPI document, built from the same routes as [`router`].
 pub fn openapi() -> OpenApi {
-    api().split_for_parts().1
+    let mut doc = api().split_for_parts().1;
+    sync::make_resync_body_optional(&mut doc);
+    doc
 }

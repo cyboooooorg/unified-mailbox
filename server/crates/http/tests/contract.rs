@@ -215,3 +215,14 @@ fn no_one_of_branch_carries_a_description_beside_a_ref() {
         found.join("\n")
     );
 }
+
+#[test]
+fn resync_body_is_optional_and_not_nullable() {
+    let doc = serde_json::to_value(openapi()).unwrap();
+    let body = &doc["paths"]["/api/v1/sync/resync"]["post"]["requestBody"];
+    assert_eq!(
+        body["content"]["application/json"]["schema"],
+        json!({"$ref": "#/components/schemas/ResyncRequest"})
+    );
+    assert_ne!(body["required"], json!(true));
+}

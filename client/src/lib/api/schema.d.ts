@@ -515,7 +515,7 @@ export interface components {
              *     no longer has (never from the mailbox itself), once they have been
              *     gone for 12 hours and a complete inventory still lacks them.
              *     `status`: `done` (the prune ran), `suspended` (more than 10 % of
-             *     the account's mails, 20 at least, are missing: nothing was
+             *     the account's mails outside trash and junk, and at least 20, are missing: nothing was
              *     removed; confirm with `POST /api/v1/sync/resync`) or `skipped`
              *     (the inventory was not complete: nothing was decided).
              *     `accepted` is the number of missing mails the user confirmed, or
@@ -535,13 +535,13 @@ export interface components {
                 at: string;
                 /**
                  * Format: int64
-                 * @description Mails the inventory found, within the prune's scope (trash and
-                 *     junk excluded).
+                 * @description Every stored mail within the prune's scope (trash and junk
+                 *     excluded), the missing ones included.
                  */
                 kept: number;
                 /**
                  * Format: int64
-                 * @description Mails the inventory did not find, same scope.
+                 * @description Those of them the inventory did not list.
                  */
                 missing: number;
                 /**
@@ -909,13 +909,13 @@ export interface components {
             at: string;
             /**
              * Format: int64
-             * @description Mails the inventory found, within the prune's scope (trash and
-             *     junk excluded).
+             * @description Every stored mail within the prune's scope (trash and junk
+             *     excluded), the missing ones included.
              */
             kept: number;
             /**
              * Format: int64
-             * @description Mails the inventory did not find, same scope.
+             * @description Those of them the inventory did not list.
              */
             missing: number;
             /**
@@ -2171,7 +2171,7 @@ export interface operations {
         /** @description Optional */
         requestBody?: {
             content: {
-                "application/json": null | components["schemas"]["ResyncRequest"];
+                "application/json": components["schemas"]["ResyncRequest"];
             };
         };
         responses: {

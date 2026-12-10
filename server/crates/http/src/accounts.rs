@@ -102,7 +102,7 @@ pub struct AccountDto {
     /// no longer has (never from the mailbox itself), once they have been
     /// gone for 12 hours and a complete inventory still lacks them.
     /// `status`: `done` (the prune ran), `suspended` (more than 10 % of
-    /// the account's mails, 20 at least, are missing: nothing was
+    /// the account's mails outside trash and junk, and at least 20, are missing: nothing was
     /// removed; confirm with `POST /api/v1/sync/resync`) or `skipped`
     /// (the inventory was not complete: nothing was decided).
     /// `accepted` is the number of missing mails the user confirmed, or
@@ -137,10 +137,10 @@ pub struct PruneStateDto {
     pub status: PruneStatusDto,
     /// When the run ended.
     pub at: DateTime<Utc>,
-    /// Mails the inventory found, within the prune's scope (trash and
-    /// junk excluded).
+    /// Every stored mail within the prune's scope (trash and junk
+    /// excluded), the missing ones included.
     pub kept: u64,
-    /// Mails the inventory did not find, same scope.
+    /// Those of them the inventory did not list.
     pub missing: u64,
     /// Rows removed by this run.
     pub removed: u64,
