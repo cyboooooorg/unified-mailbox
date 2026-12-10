@@ -28,6 +28,8 @@
 //! - [`reconcile`]: the rules that bring stored mails back in line with
 //!   the mailbox after a change made in the webmail.
 //! - [`resync`]: [`ResyncState`], when an account's full resync runs.
+//! - [`label_check`]: [`label_check_step`], what the label check does
+//!   about the tag a mail carries in the mailbox.
 //! - [`sync`]: [`SyncPolicy`], what the sync loop reads and how far back.
 //!
 //! Types are validated when built, so an invalid value cannot travel
@@ -46,6 +48,7 @@ pub mod device;
 pub mod dmarc;
 pub mod event;
 pub mod job;
+pub mod label_check;
 pub mod lock;
 pub mod mail;
 pub mod moves;
@@ -66,6 +69,7 @@ pub use decision::*;
 pub use device::*;
 pub use event::*;
 pub use job::*;
+pub use label_check::*;
 pub use lock::*;
 pub use mail::*;
 pub use moves::*;

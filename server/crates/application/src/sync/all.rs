@@ -217,9 +217,11 @@ impl SyncAll {
         match state.phase(now, deps.sync_policy.resync_interval) {
             ResyncPhase::Idle => PassKind::Incremental,
             ResyncPhase::Due { .. } => PassKind::Full { started_at: None },
-            ResyncPhase::Inventory { started_at } => PassKind::Full {
-                started_at: Some(started_at),
-            },
+            ResyncPhase::Inventory { started_at } | ResyncPhase::LabelCheck { started_at } => {
+                PassKind::Full {
+                    started_at: Some(started_at),
+                }
+            }
         }
     }
 
