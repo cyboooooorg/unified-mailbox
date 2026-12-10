@@ -1396,7 +1396,7 @@ mod tests {
         // (i % 50 == 10); every other of them marked 13 h ago.
         let mut old = Vec::new();
         let mut fresh = Vec::new();
-        for i in 0..n {
+        for (i, &id) in ids.iter().enumerate() {
             let healthy = i % 25 == 3 && i % 10 != 0;
             let trash = i % 50 == 10;
             if !healthy && !trash {
@@ -1404,10 +1404,10 @@ mod tests {
             }
             f.provider.remove_from_box(&format!("id{i}"));
             if (i / 25) % 2 == 0 {
-                mark(&f, ids[i], t0() - hours(13)).await;
-                old.push(ids[i]);
+                mark(&f, id, t0() - hours(13)).await;
+                old.push(id);
             } else {
-                fresh.push(ids[i]);
+                fresh.push(id);
             }
         }
         // The second twin has no entry left: it is missing too.
