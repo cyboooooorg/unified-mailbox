@@ -175,6 +175,8 @@ impl Config {
             junk_days: parser.bounded("JUNK_DAYS", 30, 1..=90),
             index_days: parser.bounded("INDEX_DAYS", 90, 1..=3650),
             index_per_cycle: parser.bounded("INDEX_PER_CYCLE", 200, 1..=5000) as usize,
+            // Read from the environment later; fixed until then.
+            resync_interval: Some(Duration::from_secs(24 * 3600)),
         };
 
         if !parser.errors.is_empty() {

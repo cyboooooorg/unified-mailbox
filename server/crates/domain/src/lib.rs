@@ -27,6 +27,7 @@
 //!   between the mailbox and the server.
 //! - [`reconcile`]: the rules that bring stored mails back in line with
 //!   the mailbox after a change made in the webmail.
+//! - [`resync`]: [`ResyncState`], when an account's full resync runs.
 //! - [`sync`]: [`SyncPolicy`], what the sync loop reads and how far back.
 //!
 //! Types are validated when built, so an invalid value cannot travel
@@ -50,6 +51,7 @@ pub mod mail;
 pub mod moves;
 pub mod processing;
 pub mod reconcile;
+pub mod resync;
 pub mod sender;
 pub mod settings;
 pub mod sync;
@@ -69,6 +71,7 @@ pub use mail::*;
 pub use moves::*;
 pub use processing::*;
 pub use reconcile::*;
+pub use resync::*;
 pub use sender::*;
 pub use settings::*;
 pub use sync::*;

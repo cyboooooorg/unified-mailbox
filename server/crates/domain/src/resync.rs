@@ -1,0 +1,149 @@
+//! When an account's full resync runs: the rule from its stored state.
+
+use std::time::Duration;
+
+use chrono::{DateTime, TimeDelta, Utc};
+
+/// What is stored about an account's full resync.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResyncState {
+    /// A resync was asked for (by the user or the server).
+    pub requested_at: Option<DateTime<Utc>>,
+    /// The request also classifies the mails it finds.
+    pub classify: bool,
+    /// A run began and has not finished: it resumes.
+    pub started_at: Option<DateTime<Utc>>,
+    /// The inventory of the run in progress ended.
+    pub inventoried_at: Option<DateTime<Utc>>,
+    /// The last run that finished.
+    pub last_done_at: Option<DateTime<Utc>>,
+}
+
+/// What the sync loop does about the resync now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResyncPhase {
+    Idle,
+    /// A run should start.
+    Due {
+        classify: bool,
+    },
+    /// A run is in progress.
+    Inventory {
+        started_at: DateTime<Utc>,
+    },
+}
+
+impl ResyncState {
+    /// The phase at `now`: a started run goes on, then a request, then
+    /// the interval since the last run (`None`: only on request).
+    pub fn phase(&self, now: DateTime<Utc>, interval: Option<Duration>) -> ResyncPhase {
+        if let Some(started_at) = self.started_at {
+            return ResyncPhase::Inventory { started_at };
+        }
+        if self.requested_at.is_some() {
+            return ResyncPhase::Due {
+                classify: self.classify,
+            };
+        }
+        let Some(interval) = interval else {
+            return ResyncPhase::Idle;
+        };
+        let due = match self.last_done_at {
+            None => true,
+            Some(done) => TimeDelta::from_std(interval).is_ok_and(|i| now - done >= i),
+        };
+        if due {
+            ResyncPhase::Due { classify: false }
+        } else {
+            ResyncPhase::Idle
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    const DAY: Duration = Duration::from_secs(24 * 3600);
+
+    fn at(day: u32, hour: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 3, day, hour, 0, 0).unwrap()
+    }
+
+    fn done(t: DateTime<Utc>) -> ResyncState {
+        ResyncState {
+            last_done_at: Some(t),
+            ..ResyncState::default()
+        }
+    }
+
+    #[test]
+    fn never_done_is_due() {
+        assert_eq!(
+            ResyncState::default().phase(at(2, 0), Some(DAY)),
+            ResyncPhase::Due { classify: false }
+        );
+    }
+
+    #[test]
+    fn done_within_interval_is_idle() {
+        assert_eq!(
+            done(at(1, 12)).phase(at(2, 6), Some(DAY)),
+            ResyncPhase::Idle
+        );
+    }
+
+    #[test]
+    fn done_past_interval_is_due() {
+        assert_eq!(
+            done(at(1, 12)).phase(at(2, 12), Some(DAY)),
+            ResyncPhase::Due { classify: false }
+        );
+    }
+
+    #[test]
+    fn manual_only_is_idle_until_requested() {
+        assert_eq!(
+            ResyncState::default().phase(at(2, 0), None),
+            ResyncPhase::Idle
+        );
+        let asked = ResyncState {
+            requested_at: Some(at(2, 0)),
+            ..ResyncState::default()
+        };
+        assert_eq!(
+            asked.phase(at(2, 0), None),
+            ResyncPhase::Due { classify: false }
+        );
+    }
+
+    #[test]
+    fn request_is_due_with_its_classify_flag() {
+        let s = ResyncState {
+            requested_at: Some(at(2, 0)),
+            classify: true,
+            last_done_at: Some(at(2, 0)),
+            ..ResyncState::default()
+        };
+        assert_eq!(
+            s.phase(at(2, 1), Some(DAY)),
+            ResyncPhase::Due { classify: true }
+        );
+    }
+
+    #[test]
+    fn started_run_is_inventory() {
+        let s = ResyncState {
+            started_at: Some(at(2, 0)),
+            requested_at: Some(at(2, 0)),
+            ..ResyncState::default()
+        };
+        assert_eq!(
+            s.phase(at(2, 1), Some(DAY)),
+            ResyncPhase::Inventory {
+                started_at: at(2, 0)
+            }
+        );
+    }
+}

@@ -2902,6 +2902,7 @@ pub fn sync_policy() -> domain::SyncPolicy {
         junk_days: 30,
         index_days: 90,
         index_per_cycle: 200,
+        resync_interval: Some(std::time::Duration::from_secs(24 * 3600)),
     }
 }
 
