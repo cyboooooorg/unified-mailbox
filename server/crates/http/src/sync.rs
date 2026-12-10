@@ -1,4 +1,5 @@
-//! Sync routes: the status of the loop, its pause and a manual sync.
+//! Sync routes: the status of the loop, its pause, a manual sync and a
+//! full resync.
 
 use application::sync::SyncStatus;
 use axum::Json;
@@ -102,8 +103,32 @@ async fn request_sync(
     ))
 }
 
+/// Asks for a full resync of every account: each re-reads its mailbox's
+/// inventory on its next cycle, even while the sync is paused. Requests
+/// made before a cycle starts share one job, which takes one step per
+/// account and sums the accounts' counters (`new`, `moved`, `read`,
+/// `gone`, `back`, `inventory_cut`, `inventory_failed`): follow it with
+/// the `job` events and `GET /api/v1/jobs/{id}`.
+#[utoipa::path(post, path = "/sync/resync", operation_id = "request_resync",
+    responses(
+        (status = 202, description = "Resync requested", body = JobStartedDto),
+        (status = 401, description = "Missing or invalid token", body = ErrorBody),
+        (status = 500, description = "Internal error", body = ErrorBody),
+    ))]
+async fn request_resync(
+    _: CurrentDevice,
+    State(state): State<AppState>,
+) -> Result<(StatusCode, Json<JobStartedDto>), ApiError> {
+    let id = state.request_resync.execute().await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(JobStartedDto { job_id: id.get() }),
+    ))
+}
+
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(get_sync, request_sync))
+        .routes(routes!(request_resync))
         .routes(routes!(set_sync_paused))
 }

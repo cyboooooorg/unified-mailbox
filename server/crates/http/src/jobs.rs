@@ -51,7 +51,11 @@ pub struct JobDto {
     /// Always present, `null` while the number of items is unknown.
     #[schema(required = true, nullable)]
     pub total: Option<u64>,
-    /// Named totals of the job (for example `moved`); absent when it has none.
+    /// Named totals of the job; absent when it has none. Per kind:
+    /// `resync`, summed over its accounts: `new` (mails stored), `moved`,
+    /// `read`, `gone`, `back` (mail state taken from the mailbox),
+    /// `inventory_cut` and `inventory_failed` (accounts whose inventory
+    /// was cut or failed, per pass).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counters: Option<BTreeMap<String, u64>>,
     /// Always present, `null` unless the job failed.

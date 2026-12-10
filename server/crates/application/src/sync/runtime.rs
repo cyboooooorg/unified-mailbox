@@ -1,7 +1,7 @@
 //! `SyncRuntime`: what the sync loop keeps in memory, shared through
 //! `Deps`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
@@ -9,7 +9,7 @@ use async_lock::Semaphore;
 use chrono::{DateTime, Utc};
 use domain::AccountId;
 
-use crate::jobs::JobHandle;
+use crate::jobs::{JobHandle, RunningJob};
 
 /// Mails processed at once across all accounts.
 pub const MAX_MAILS_IN_FLIGHT: usize = 8;
@@ -31,8 +31,38 @@ pub struct SyncRuntime {
     /// The job of a requested sync that no cycle has taken yet.
     pub waiting: Mutex<Option<JobHandle>>,
     /// Held by `RequestSync` from the check of `waiting` to its store, so
-    /// that concurrent requests create one job.
+    /// that concurrent requests create one job; `RequestResync` holds it
+    /// the same way.
     pub request: async_lock::Mutex<()>,
+    /// The requested resyncs still running, oldest first. Never held
+    /// across an `.await`.
+    pub resync_jobs: Mutex<Vec<ResyncJob>>,
+}
+
+/// A requested full resync, followed across sync cycles until every
+/// account it covers finished a run that started after the request.
+pub struct ResyncJob {
+    /// When the job was requested: a run started before does not count.
+    pub created_at: DateTime<Utc>,
+    /// A cycle started since the job was created: later requests get a
+    /// new job.
+    pub started: bool,
+    /// The accounts whose run has not ended yet.
+    pub pending: HashSet<AccountId>,
+    /// The accounts the job covers, finished or not: the job's total.
+    pub total: u64,
+    pub job: RunningJob,
+}
+
+impl std::fmt::Debug for ResyncJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResyncJob")
+            .field("created_at", &self.created_at)
+            .field("started", &self.started)
+            .field("pending", &self.pending)
+            .field("total", &self.total)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SyncRuntime {
@@ -55,6 +85,7 @@ impl Default for SyncRuntime {
             next_sync_at: Mutex::new(None),
             waiting: Mutex::new(None),
             request: async_lock::Mutex::new(()),
+            resync_jobs: Mutex::new(Vec::new()),
         }
     }
 }

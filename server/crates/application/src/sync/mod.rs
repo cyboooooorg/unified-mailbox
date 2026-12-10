@@ -4,7 +4,7 @@
 //! - [`all`]: [`SyncAll`], one cycle over every account.
 //! - [`inventory`]: `InventoryReconcile`, every stored mail follows the
 //!   mailbox's inventory (the full pass).
-//! - [`control`]: pause, manual sync request and status.
+//! - [`control`]: pause, manual sync and resync requests, and status.
 //! - [`reconcile`]: `Reconcile`, the database follows the mailbox.
 //! - [`resume`]: [`ResumePendingAction`], the actions a crash left
 //!   pending.
@@ -24,7 +24,7 @@ pub mod runtime;
 
 pub use account::{PassKind, PassReport, ResyncCounts, ResyncReport, ResyncStatus, SyncAccount};
 pub use all::{CycleReport, SyncAll};
-pub use control::{GetSyncStatus, RequestSync, SetSyncPaused, SyncStatus};
+pub use control::{GetSyncStatus, RequestResync, RequestSync, SetSyncPaused, SyncStatus};
 pub use reconcile::{LOCATE_PER_PASS, ReconcileCounts};
 pub use resume::{ResumeError, ResumePendingAction, Resumed};
-pub use runtime::SyncRuntime;
+pub use runtime::{ResyncJob, SyncRuntime};

@@ -1,16 +1,18 @@
 //! `SyncAll`: one sync cycle over every account.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use chrono::{DateTime, Utc};
-use domain::{Account, Event, ProviderKind, ResyncPhase};
+use domain::{Account, AccountId, Event, ProviderKind, ResyncPhase};
 use futures_util::future::join_all;
 use ports::{RepositoryError, StopSignal};
 use tracing::{info, warn};
 
-use super::account::{PassKind, PassReport, SyncAccount};
+use super::account::{PassKind, PassReport, ResyncCounts, ResyncReport, ResyncStatus, SyncAccount};
 use crate::Deps;
-use crate::jobs::Progress;
+use crate::jobs::{Progress, RunningJob};
 use crate::mail::MailConnectors;
 
 /// What one cycle did.
@@ -70,6 +72,10 @@ impl SyncAll {
         let deps = &self.0;
         let started = deps.clock.now();
         let _running = Running::start(deps);
+        // Requests from now on get a new job.
+        for job in deps.sync.resync_jobs.lock().unwrap().iter_mut() {
+            job.started = true;
+        }
 
         let listed = deps.accounts.list().await.inspect_err(|_| {
             warn!(code = "storage", "sync: accounts not listed");
@@ -97,9 +103,13 @@ impl SyncAll {
         .await;
 
         let mut total = PassReport::default();
+        let mut resyncs = HashMap::new();
         for (id, result) in passes {
             match result {
                 Ok(report) => {
+                    if let Some(resync) = report.resync {
+                        resyncs.insert(id, resync);
+                    }
                     total.processed += report.processed;
                     total.failed += report.failed;
                     total.deferred += report.deferred;
@@ -108,6 +118,8 @@ impl SyncAll {
                 Err(_) => warn!(account = id.get(), code = "storage", "sync: pass failed"),
             }
         }
+        let listed: HashSet<AccountId> = due.iter().map(|a| a.id).chain(waiting).collect();
+        self.follow_resync_jobs(&listed, &resyncs).await;
         info!(
             accounts = due.len(),
             processed = total.processed,
@@ -120,6 +132,71 @@ impl SyncAll {
         Ok(CycleReport {
             backlog: total.backlog,
         })
+    }
+
+    /// Reports the cycle's full passes to the resync jobs, and ends the
+    /// jobs whose accounts are all done. `present`: the accounts listed
+    /// this cycle, those waiting on `retry_at` included.
+    ///
+    /// A job started before this cycle takes each account once: a step
+    /// when its run ends (`Done`) having started at or after the job, a
+    /// failed step when the pass was abandoned or the account is gone.
+    /// Every report of a run started at or after the job adds to its
+    /// counters. A job made during this cycle only takes the runs that
+    /// ended: the others wait for its first cycle.
+    ///
+    /// The decisions are made under the lock, the progress reported
+    /// after it.
+    async fn follow_resync_jobs(
+        &self,
+        present: &HashSet<AccountId>,
+        reports: &HashMap<AccountId, ResyncReport>,
+    ) {
+        let mut updates: Vec<(Arc<Progress>, Vec<JobNote>)> = Vec::new();
+        let finished: Vec<RunningJob> = {
+            let mut jobs = self.0.sync.resync_jobs.lock().unwrap();
+            for job in jobs.iter_mut() {
+                let mut notes = Vec::new();
+                job.pending.retain(|account| {
+                    let fresh = reports
+                        .get(account)
+                        .filter(|r| r.started_at >= job.created_at);
+                    if let Some(report) = fresh {
+                        notes.push(JobNote::Count(report.counts));
+                    }
+                    let end = match (reports.get(account).map(|r| r.status), fresh) {
+                        (Some(ResyncStatus::Done), Some(_)) => Some(true),
+                        _ if !job.started => None,
+                        (Some(ResyncStatus::Abandoned), _) => Some(false),
+                        (None, _) if !present.contains(account) => Some(false),
+                        _ => None,
+                    };
+                    if let Some(ok) = end {
+                        notes.push(JobNote::Step(ok));
+                    }
+                    end.is_none()
+                });
+                if !notes.is_empty() {
+                    updates.push((job.job.progress(), notes));
+                }
+            }
+            let (done, running): (Vec<_>, Vec<_>) = std::mem::take(&mut *jobs)
+                .into_iter()
+                .partition(|j| j.pending.is_empty());
+            *jobs = running;
+            done.into_iter().map(|j| j.job).collect()
+        };
+        for (progress, notes) in updates {
+            for note in notes {
+                match note {
+                    JobNote::Count(counts) => count(&progress, &counts).await,
+                    JobNote::Step(ok) => progress.step(ok).await,
+                }
+            }
+        }
+        for job in finished {
+            job.finish(Ok(())).await;
+        }
     }
 
     /// The pass the account's resync state calls for at `now`.
@@ -150,6 +227,29 @@ impl SyncAll {
         let mut waits = self.0.sync.retry_at.lock().unwrap();
         waits.retain(|_, at| *at > now);
         waits.keys().copied().collect()
+    }
+}
+
+/// What a cycle reports to a resync job.
+enum JobNote {
+    Count(ResyncCounts),
+    /// One account done: `false` when it failed.
+    Step(bool),
+}
+
+/// Adds a full pass's counts to a resync job's counters.
+async fn count(progress: &Progress, counts: &ResyncCounts) {
+    let reconciled = &counts.reconciled;
+    for (name, n) in [
+        ("new", counts.new),
+        ("moved", reconciled.moved),
+        ("read", reconciled.read),
+        ("gone", reconciled.gone),
+        ("back", reconciled.back),
+        ("inventory_cut", u64::from(counts.inventory_cut)),
+        ("inventory_failed", u64::from(counts.inventory_failed)),
+    ] {
+        progress.count(name, n).await;
     }
 }
 
@@ -806,5 +906,285 @@ mod tests {
             unconfigured(&accounts, &configured),
             [ProviderKind::Outlook, ProviderKind::Imap]
         );
+    }
+
+    // Requested resyncs, followed as jobs.
+
+    use domain::{Job, JobId, JobStatus};
+    use ports::{JobRepository, MailRepository};
+
+    use crate::sync::control::RequestResync;
+
+    async fn request(f: &Fixture) -> JobId {
+        RequestResync::new(f.deps.clone()).execute().await.unwrap()
+    }
+
+    async fn job(f: &Fixture, id: JobId) -> Job {
+        f.jobs.get(id).await.unwrap().unwrap()
+    }
+
+    fn removal() -> AuditEntry {
+        AuditEntry::new(
+            t0(),
+            &Actor::system(SystemTask::Sync),
+            Resource::Account,
+            AuditAction::Removed,
+        )
+    }
+
+    /// Stores a mail of `account` in its inbox, received a day ago, and
+    /// puts it in `provider`'s archive: the inventory moves it.
+    async fn archived_elsewhere(
+        f: &Fixture,
+        provider: &FakeMailProvider,
+        account: AccountId,
+        id: &str,
+    ) {
+        let mut fetched = mail(id, Location::Inbox, t0() - days(1));
+        fetched.meta.account = account;
+        fetched.meta.is_read = Some(false);
+        provider.insert(fetched.clone());
+        provider.set_box_location(id, Location::Archive);
+        let new = ports::NewMail {
+            meta: fetched.meta,
+            message_key: fetched.message_key,
+            body: fetched.body,
+            source: Location::Inbox,
+            category: None,
+            classification: None,
+            classified_at: None,
+            usage: None,
+            ai_outcome: domain::AiOutcome::NotAsked,
+            action: None,
+            action_status: None,
+        };
+        f.mails.insert(new, None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn request_creates_one_job_shared_until_a_cycle_starts() {
+        let f = fixture();
+        let first = request(&f).await;
+        assert_eq!(request(&f).await, first);
+        assert_eq!(f.jobs.list_running().await.unwrap().len(), 1);
+        let state = f.resync.state(f.id());
+        assert_eq!(state.requested_at, Some(t0()));
+        assert!(state.classify);
+
+        // A cut cycle starts the job and leaves it running.
+        let stop = StopFlag::new();
+        stop.stop();
+        SyncAll::new(f.deps.clone())
+            .execute(None, &stop)
+            .await
+            .unwrap();
+        assert_eq!(job(&f, first).await.status, JobStatus::Running);
+        let second = request(&f).await;
+        assert_ne!(second, first);
+        assert_eq!(job(&f, second).await.kind.as_str(), "resync");
+        assert_eq!(job(&f, second).await.progress.total, Some(1));
+    }
+
+    #[tokio::test]
+    async fn job_ends_when_every_account_finished_a_run() {
+        let mut f = fixture();
+        let second = connect(&f.accounts, "second@example.test").await;
+        let other = FakeMailProvider::new();
+        wire(
+            &mut f,
+            vec![(second.id, HookedProvider::new(other.clone()))],
+        );
+        let first_provider = f.provider.clone();
+        archived_elsewhere(&f, &first_provider, f.id(), "m1").await;
+        archived_elsewhere(&f, &other, second.id, "n1").await;
+        f.add("m2", Location::Inbox, t0() - days(10));
+        // Both accounts resynced an hour ago: only the request runs them.
+        for id in [f.id(), second.id] {
+            f.resync.set(
+                id,
+                ResyncState {
+                    last_done_at: Some(t0() - hours(1)),
+                    ..ResyncState::default()
+                },
+            );
+        }
+        let id = request(&f).await;
+        assert_eq!(job(&f, id).await.progress.total, Some(2));
+        cycle(&f).await.unwrap();
+        let job = job(&f, id).await;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!((job.progress.done, job.progress.failed), (2, 0));
+        let counters = &job.progress.counters;
+        assert_eq!(counters["moved"], 2);
+        assert_eq!(counters["new"], 1);
+        for name in ["read", "gone", "back", "inventory_cut", "inventory_failed"] {
+            assert_eq!(counters[name], 0, "{name}");
+        }
+        assert!(f.deps.sync.resync_jobs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_started_before_the_request_does_not_end_the_job() {
+        let f = fixture();
+        archived_elsewhere(&f, &f.provider.clone(), f.id(), "m1").await;
+        f.resync.start(f.id(), t0() - hours(2)).await.unwrap();
+        let id = request(&f).await;
+        cycle(&f).await.unwrap();
+        assert_eq!(inventories(&f), 1);
+        assert_eq!(job(&f, id).await.status, JobStatus::Running);
+
+        f.clock.set(t0() + hours(1));
+        cycle(&f).await.unwrap();
+        assert_eq!(inventories(&f), 2);
+        let job = job(&f, id).await;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!((job.progress.done, job.progress.failed), (1, 0));
+        // The old run's report is not counted: it moved the mail.
+        assert_eq!(job.progress.counters["moved"], 0);
+    }
+
+    #[tokio::test]
+    async fn removed_account_leaves_the_job_failed() {
+        let f = fixture();
+        let second = connect(&f.accounts, "second@example.test").await;
+        let id = request(&f).await;
+        assert!(
+            f.accounts
+                .begin_removal(second.id, t0(), removal())
+                .await
+                .unwrap()
+        );
+        cycle(&f).await.unwrap();
+        let job = job(&f, id).await;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!((job.progress.done, job.progress.failed), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn removed_account_waiting_on_retry_at_stays_in_the_job() {
+        let f = fixture();
+        let second = connect(&f.accounts, "second@example.test").await;
+        let id = request(&f).await;
+        f.accounts
+            .begin_removal(second.id, t0(), removal())
+            .await
+            .unwrap();
+        let later = t0() + TimeDelta::minutes(10);
+        f.deps
+            .sync
+            .retry_at
+            .lock()
+            .unwrap()
+            .insert(second.id, later);
+        cycle(&f).await.unwrap();
+        assert_eq!(job(&f, id).await.status, JobStatus::Running);
+        f.clock.set(later);
+        cycle(&f).await.unwrap();
+        let job = job(&f, id).await;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!((job.progress.done, job.progress.failed), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn account_without_credentials_leaves_the_job_failed() {
+        let f = fixture();
+        let id = request(&f).await;
+        f.accounts
+            .mark_for_reconnect(
+                f.id(),
+                "token_expired",
+                AuditEntry::new(
+                    t0(),
+                    &Actor::system(SystemTask::Sync),
+                    Resource::Account,
+                    AuditAction::Disconnected,
+                ),
+            )
+            .await
+            .unwrap();
+        cycle(&f).await.unwrap();
+        let job = job(&f, id).await;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!((job.progress.done, job.progress.failed), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn pending_run_counts_and_keeps_the_job() {
+        let f = fixture();
+        archived_elsewhere(&f, &f.provider.clone(), f.id(), "m1").await;
+        // Read in the box: the first pass's listings take it, before the
+        // inventory fails.
+        seed(&f, "m2", Location::Inbox, t0() - days(1)).await;
+        f.provider.set_box_read("m2", true);
+        f.provider.fail_on("inventory", unavailable(None));
+        let id = request(&f).await;
+        cycle(&f).await.unwrap();
+        assert_eq!(job(&f, id).await.status, JobStatus::Running);
+
+        f.clock.set(t0() + hours(1));
+        cycle(&f).await.unwrap();
+        let job = job(&f, id).await;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!((job.progress.done, job.progress.failed), (1, 0));
+        assert_eq!(job.progress.counters["moved"], 1);
+        assert_eq!(job.progress.counters["read"], 1);
+    }
+
+    #[tokio::test]
+    async fn job_made_during_a_cycle_takes_only_the_runs_that_ended() {
+        let f = fixture();
+        let unknown = AccountId::new(999);
+        let handle = crate::jobs::StartJob::new(f.deps.clone())
+            .execute(
+                domain::JobKind::new(domain::JobKind::RESYNC).unwrap(),
+                Some(2),
+            )
+            .await
+            .unwrap();
+        let id = handle.id();
+        let made = Arc::new(Mutex::new(Some(crate::sync::ResyncJob {
+            created_at: t0(),
+            started: false,
+            pending: [f.id(), unknown].into_iter().collect(),
+            total: 2,
+            job: handle.start(),
+        })));
+        // The job appears once the cycle has started.
+        let sync = f.deps.sync.clone();
+        *f.hooked.list_gate.lock().unwrap() = Some(Box::new(move || {
+            if let Some(job) = made.lock().unwrap().take() {
+                sync.resync_jobs.lock().unwrap().push(job);
+            }
+            true
+        }));
+        cycle(&f).await.unwrap();
+        // The run that ended counts; the unlisted account is left to the
+        // job's first cycle.
+        {
+            let jobs = f.deps.sync.resync_jobs.lock().unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].pending, [unknown].into_iter().collect());
+        }
+        cycle(&f).await.unwrap();
+        let job = job(&f, id).await;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!((job.progress.done, job.progress.failed), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn unrecorded_request_fails_the_account_in_the_job() {
+        let f = fixture();
+        f.resync.fail_next_request(RepositoryError("disk".into()));
+        assert!(RequestResync::new(f.deps.clone()).execute().await.is_err());
+        let id = f.jobs.list_running().await.unwrap()[0].id;
+        assert!(
+            f.deps.sync.resync_jobs.lock().unwrap()[0]
+                .pending
+                .is_empty()
+        );
+        cycle(&f).await.unwrap();
+        let job = job(&f, id).await;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!((job.progress.done, job.progress.failed), (1, 1));
     }
 }

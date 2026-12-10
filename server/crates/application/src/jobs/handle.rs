@@ -87,6 +87,11 @@ pub struct RunningJob {
 }
 
 impl RunningJob {
+    /// The job's id, to hand back to the client.
+    pub fn id(&self) -> JobId {
+        self.progress.state.lock().unwrap().job.id
+    }
+
     /// Where the work reports its advance.
     pub fn progress(&self) -> Arc<Progress> {
         self.progress.clone()

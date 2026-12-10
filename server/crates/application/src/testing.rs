@@ -3140,6 +3140,7 @@ impl ports::SyncStateRepository for InMemorySyncState {
 pub struct InMemoryResync {
     states: Mutex<HashMap<AccountId, domain::ResyncState>>,
     fail_next: Mutex<Option<RepositoryError>>,
+    fail_next_request: Mutex<Option<RepositoryError>>,
 }
 
 impl InMemoryResync {
@@ -3160,6 +3161,11 @@ impl InMemoryResync {
     /// Makes the next `get` fail with `error`, once.
     pub fn fail_next(&self, error: RepositoryError) {
         *self.fail_next.lock().unwrap() = Some(error);
+    }
+
+    /// Makes the next `request` fail with `error`, once.
+    pub fn fail_next_request(&self, error: RepositoryError) {
+        *self.fail_next_request.lock().unwrap() = Some(error);
     }
 
     /// Replaces the stored state, as the inventory step would set
@@ -3184,6 +3190,9 @@ impl ports::ResyncRepository for InMemoryResync {
         at: DateTime<Utc>,
         classify: bool,
     ) -> Result<(), RepositoryError> {
+        if let Some(error) = self.fail_next_request.lock().unwrap().take() {
+            return Err(error);
+        }
         let mut map = self.states.lock().unwrap();
         let state = map.entry(account).or_default();
         state.requested_at = Some(at);
