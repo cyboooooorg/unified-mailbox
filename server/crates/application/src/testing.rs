@@ -1416,6 +1416,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn in_memory_resync_done_clears_a_request_made_at_the_start() {
+        use ports::ResyncRepository;
+        let repo = InMemoryResync::new();
+        let a = AccountId::new(1);
+        repo.request(a, at(1), true).await.unwrap();
+        repo.start(a, at(1)).await.unwrap();
+        repo.done(a, at(1)).await.unwrap();
+        assert_eq!(repo.state(a).requested_at, None);
+        assert_eq!(repo.state(a).last_done_at, Some(at(1)));
+    }
+
+    #[tokio::test]
     async fn in_memory_resync_request_keeps_classify_true() {
         use ports::ResyncRepository;
         let repo = InMemoryResync::new();

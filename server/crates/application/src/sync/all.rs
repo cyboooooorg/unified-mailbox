@@ -193,6 +193,7 @@ impl SyncAll {
                     JobNote::Step(ok) => progress.step(ok).await,
                 }
             }
+            progress.flush().await;
         }
         for job in finished {
             job.finish(Ok(())).await;
@@ -633,6 +634,49 @@ mod tests {
         assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 90);
         let logs = LOGS.with(|logs| String::from_utf8(logs.borrow().clone()).unwrap());
         assert!(logs.contains("sync_listing_cut"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn deferred_mail_in_a_full_pass_keeps_the_folders_own_retry_point() {
+        let f = fixture();
+        f.state
+            .set_days(f.id(), SyncFolder::Inbox, 90)
+            .await
+            .unwrap();
+        f.state
+            .set_days(f.id(), SyncFolder::Junk, 30)
+            .await
+            .unwrap();
+        f.add("m1", Location::Inbox, t0() - days(40));
+        f.pause_classifier().await;
+        let report = pass(&f, PassKind::Full { started_at: None }).await;
+        assert_eq!(report.deferred, 1);
+        // A complete folder: no further back than its incremental pass.
+        assert_eq!(
+            f.state.state(f.id(), SyncFolder::Inbox).retry_from,
+            Some(t0() - days(2))
+        );
+        // The next incremental pass keeps `days`.
+        pass(&f, PassKind::Incremental).await;
+        let since = t0() - days(2);
+        assert!(
+            f.calls().contains(&format!("list Inbox {since} 500")),
+            "{:?}",
+            f.calls()
+        );
+        assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 90);
+    }
+
+    #[tokio::test]
+    async fn deferred_mail_in_a_full_pass_of_an_incomplete_folder_uses_its_window() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(40));
+        f.pause_classifier().await;
+        pass(&f, PassKind::Full { started_at: None }).await;
+        assert_eq!(
+            f.state.state(f.id(), SyncFolder::Inbox).retry_from,
+            Some(t0() - days(90))
+        );
     }
 
     #[tokio::test]
@@ -1175,8 +1219,8 @@ mod tests {
     async fn unrecorded_request_fails_the_account_in_the_job() {
         let f = fixture();
         f.resync.fail_next_request(RepositoryError("disk".into()));
-        assert!(RequestResync::new(f.deps.clone()).execute().await.is_err());
-        let id = f.jobs.list_running().await.unwrap()[0].id;
+        let id = RequestResync::new(f.deps.clone()).execute().await.unwrap();
+        assert_eq!(f.jobs.list_running().await.unwrap()[0].id, id);
         assert!(
             f.deps.sync.resync_jobs.lock().unwrap()[0]
                 .pending

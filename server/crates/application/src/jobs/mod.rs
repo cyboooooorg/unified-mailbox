@@ -341,6 +341,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn flush_saves_and_publishes_inside_the_throttle_window() {
+        let f = fixture();
+        let handle = f.start(None).await;
+        let clock = f.clock.clone();
+        handle
+            .run(|progress| async move {
+                progress.step(true).await;
+                clock.advance(TimeDelta::milliseconds(200));
+                progress.step(true).await;
+                progress.flush().await;
+                Ok(())
+            })
+            .await;
+        let events = f.job_events();
+        // creation, first step, flush (two steps), end.
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[2].progress.done, 2);
+        assert_eq!(events[2].status, JobStatus::Running);
+        assert_eq!(f.jobs.save_count(), 2);
+    }
+
+    #[tokio::test]
     async fn save_failure_does_not_stop_the_job() {
         let f = fixture();
         let handle = f.start(None).await;

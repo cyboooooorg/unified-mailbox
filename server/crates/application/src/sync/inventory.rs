@@ -134,6 +134,7 @@ impl InventoryReconcile {
             }
         }
 
+        let mut used: HashSet<usize> = HashSet::new();
         let mut after = None;
         let mut first = true;
         loop {
@@ -179,16 +180,20 @@ impl InventoryReconcile {
                 if stop.stopped() {
                     return Ok(InventoryOutcome::Cut(counts));
                 }
-                let found = match by_id.get(&row.stored.provider_id) {
-                    Some(&i) => Some(&inventory.mails[i]),
+                // An entry serves one stored row per run: a second row
+                // with the same key would take the same provider id.
+                let matched = match by_id.get(&row.stored.provider_id) {
+                    Some(&i) => Some(i),
                     None => row
                         .stored
                         .message_key
                         .as_ref()
                         .and_then(|key| by_key.get(key))
-                        .map(|&i| &inventory.mails[i])
-                        .filter(|entry| !known.contains(&entry.provider_id)),
-                };
+                        .copied()
+                        .filter(|&i| !known.contains(&inventory.mails[i].provider_id)),
+                }
+                .filter(|i| used.insert(*i));
+                let found = matched.map(|i| &inventory.mails[i]);
                 if let ReconcileStep::Update(update) = inventory_step(&row.stored, found, complete)
                 {
                     write(
@@ -525,6 +530,66 @@ mod tests {
         assert_eq!(row(&f, b).location, Location::Archive);
         assert_eq!(counts.reconciled.moved, 1);
         assert_eq!(counts.reconciled.gone, 1);
+    }
+
+    #[tokio::test]
+    async fn one_inventory_entry_serves_one_row_per_run() {
+        let f = reconciling().await;
+        let key = domain::MessageKey::new("<k@example.test>").unwrap();
+        let received = t0() - hours(24 * 30);
+        let mut ids = Vec::new();
+        for name in ["a", "b"] {
+            ids.push(
+                seed_keyed(
+                    &f,
+                    name,
+                    Location::Inbox,
+                    received,
+                    Some(false),
+                    None,
+                    Some(key.clone()),
+                )
+                .await,
+            );
+            f.provider.remove_from_box(name);
+        }
+        let mut moved = crate::sync::account::tests::mail("new", Location::Archive, t0());
+        moved.meta.is_read = Some(false);
+        moved.message_key = Some(key);
+        f.provider.insert(moved);
+        let counts = done(&f).await;
+        let taken: Vec<_> = ids
+            .iter()
+            .filter(|&&id| row(&f, id).provider_id.as_str() == "new")
+            .collect();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(counts.reconciled.moved, 1);
+        assert_eq!(counts.reconciled.gone, 1);
+    }
+
+    #[tokio::test]
+    async fn row_touched_before_the_run_is_reconciled() {
+        let f = reconciling().await;
+        let id = seed(&f, "m1", Location::Inbox, t0() - hours(24 * 30)).await;
+        use ports::MailRepository;
+        f.mails
+            .record_action(
+                id,
+                ActionResult {
+                    status: ActionStatus::Applied,
+                    location: Location::Inbox,
+                    provider_id: row(&f, id).provider_id,
+                    review: None,
+                    at: t0() - hours(1),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        f.provider.set_box_location("m1", Location::Archive);
+        let counts = done(&f).await;
+        assert_eq!(row(&f, id).location, Location::Archive);
+        assert_eq!(counts.reconciled.moved, 1);
     }
 
     #[tokio::test]

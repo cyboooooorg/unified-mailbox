@@ -189,6 +189,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn done_clears_a_request_made_at_the_start() {
+        let (store, _dir, a) = store_with_account().await;
+        store.request(a, at(1), true).await.unwrap();
+        store.start(a, at(1)).await.unwrap();
+        store.done(a, at(1)).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert_eq!(state.requested_at, None);
+        assert_eq!(state.last_done_at, Some(at(1)));
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn request_keeps_classify_true() {
         let (store, _dir, a) = store_with_account().await;
         store.request(a, at(1), true).await.unwrap();

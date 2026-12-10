@@ -129,8 +129,9 @@ impl RequestResync {
     ///
     /// The job is registered before the requests are recorded, so that a
     /// run ending in between still counts for it. An account whose
-    /// request cannot be recorded counts as failed in the job, and the
-    /// error is returned.
+    /// request cannot be recorded counts as failed in the job (and is
+    /// logged); the job's id is returned all the same, so the caller can
+    /// follow it.
     pub async fn execute(&self) -> Result<JobId, RepositoryError> {
         let deps = &self.0;
         let result = {
@@ -140,11 +141,9 @@ impl RequestResync {
                 deps.accounts.list().await?.iter().map(|a| a.id).collect();
             let (id, progress) = self.register(&accounts, now).await?;
             let mut failed = Vec::new();
-            let mut error = None;
             for &account in &accounts {
-                if let Err(err) = deps.resync.request(account, now, true).await {
+                if deps.resync.request(account, now, true).await.is_err() {
                     failed.push(account);
-                    error = Some(err);
                 }
             }
             if !failed.is_empty() {
@@ -165,10 +164,7 @@ impl RequestResync {
                     progress.step(false).await;
                 }
             }
-            match error {
-                Some(err) => Err(err),
-                None => Ok(id),
-            }
+            Ok(id)
         };
         deps.waker.wake();
         result

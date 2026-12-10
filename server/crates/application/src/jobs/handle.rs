@@ -165,6 +165,20 @@ impl Progress {
             .await;
     }
 
+    /// Saves and publishes the current counters now, inside the throttle
+    /// window too. For work that reports in bursts and then waits (a job
+    /// spanning several cycles): the last updates of a burst would
+    /// otherwise stay unsaved until the next one.
+    pub async fn flush(&self) {
+        let now = self.deps.clock.now();
+        let snapshot = {
+            let mut state = self.state.lock().unwrap();
+            state.last_published = Some(now);
+            state.job.clone()
+        };
+        self.save_and_publish(snapshot).await;
+    }
+
     async fn update(&self, change: impl FnOnce(&mut JobProgress)) {
         let now = self.deps.clock.now();
         // The lock is released before any await.
@@ -180,6 +194,10 @@ impl Progress {
             state.last_published = Some(now);
             state.job.clone()
         };
+        self.save_and_publish(snapshot).await;
+    }
+
+    async fn save_and_publish(&self, snapshot: Job) {
         if let Err(err) = self
             .deps
             .jobs

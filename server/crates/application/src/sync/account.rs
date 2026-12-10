@@ -688,9 +688,24 @@ impl SyncAccount {
         if tally.deferred > 0 {
             // `since` is never later than a deferred mail: list from there
             // until the mail is stored.
-            if state.retry_from != Some(since) {
+            // A full pass lists further back than the folder's own pass
+            // would: keep the retry point to what that pass would list,
+            // so a complete folder is not listed over 90 days (and cut)
+            // by the next incremental pass. Older unknown mails are found
+            // again by the next resync.
+            let retry = if pass.full.is_some() {
+                let own = if complete {
+                    now - TimeDelta::days(INCREMENTAL_DAYS)
+                } else {
+                    now - policy.window(folder)
+                };
+                state.retry_from.map_or(own, |from| from.min(own))
+            } else {
+                since
+            };
+            if state.retry_from != Some(retry) {
                 deps.sync_state
-                    .set_retry_from(id, folder, Some(since))
+                    .set_retry_from(id, folder, Some(retry))
                     .await?;
             }
         } else if !ended && !backlog && tally.skipped == 0 && state.retry_from.is_some() {
@@ -1283,7 +1298,7 @@ pub(crate) mod tests {
         }
 
         /// Pauses the gate the way a failed call does.
-        async fn pause_classifier(&self) {
+        pub(crate) async fn pause_classifier(&self) {
             let request = ClassifyRequest {
                 mail: MailToClassify {
                     sender: None,
