@@ -46,7 +46,7 @@ and the API only.
 - Reconciling what changed in the webmail (moved, read, gone): #29.
 - Pruning mails gone from the mailbox (`gone_since`): #32.
 - The full resync and the 90-day label check (`LabelCheck`,
-  `Reclassify`): #111.
+  `Reclassify`): #111 (done, see the full resync spec).
 - The lock mirror (`LockMirror`, `locked_remote`): #112.
 - Indexing the Sent folder: #30.
 - Push (Gmail watch, Graph subscriptions, IMAP IDLE): #113, under

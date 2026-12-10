@@ -322,10 +322,45 @@ once, without waiting for the next cycle.
   and the job reports it. Gmail
   inventories the mailbox from label-filtered listings, without
   fetching a single mail: about 2,000 quota units, one to two minutes,
-  for 100,000 mails. The resync writes nothing to the mailbox and runs
-  the same in dry-run mode. Re-applying the Mailbot labels it should
-  check is not done yet (#111); removing gone mails from the index is
+  for 100,000 mails. The inventory writes nothing to the mailbox and
+  runs the same in dry-run mode; removing gone mails from the index is
   the prune (#32).
+- The full resync ends with the label check, which brings the
+  `Mailbot/<tag>` labels and the database back in line (the `Mailbot/*`
+  labels are the [Tags](#tags)). It looks at every stored mail received
+  in the index window, wherever it is now (inbox, junk, archive, a
+  folder), except trash and gone mails, and it reads the labels the
+  mailbox holds from one listing per tag. Then, for each mail:
+  - a mail with no category, or `Unknown`, that carries a tag's label in
+    the mailbox takes that tag as its category (logged by the `mailbox`
+    actor as `classified` when the mail had a category; nothing to log
+    when it had none). A label whose tag no longer exists counts as no
+    label;
+  - a mail with a category but without its label, because the label was
+    removed in the webmail, gets the label back. The database does not
+    change, so nothing is logged;
+  - a mail with neither a category nor a label is classified only when
+    the resync was asked for (`POST /api/v1/sync/resync`), never in the
+    daily one. The daily run would otherwise send every mail indexed
+    without Claude (older than `BACKFILL_DAYS`) to the classifier,
+    unasked. The mail is fetched to be classified. A refusal is stored
+    as `Unknown`, so the mail is not billed again at the next check.
+  Labels are written only where [Mode](#mode) allows: in dry-run mode a
+  lost label is counted `simulated` instead of written, and a
+  classification is stored but its label is not.
+  A pass re-applies at most 500 labels per account (only successful
+  writes count; dry-run simulates without limit) and classifies at most
+  `INDEX_PER_CYCLE` mails. A failed write or fetch counts `label_failed`
+  and uses up no cap. When a cap is reached with mails left, the check
+  continues at the next cycle, after `POLL_INTERVAL`, with fresh
+  listings; a resumed pass lists like an incremental one. A paused or
+  unavailable classifier also waits for the next cycle. A spent monthly
+  budget ends the check instead: the mails left are counted
+  `unclassified` and the resync is done, so the daily one goes on; a
+  later manual resync takes them. A label listing that fails or is cut
+  at its cap never reads a mail as unlabelled. On Gmail, the check adds
+  one listing per tag: about 1,000 quota units for ten `Mailbot/*`
+  labels on 100,000 mails, and 5 units per re-applied label.
 - The sync stops cleanly with the server: mails in flight get up to 10
   seconds to finish, the others are picked up at the next start. A pass
   cut by the stop leaves `last_sync_at` and `last_error` as they were.
@@ -347,8 +382,13 @@ Four routes, under `/api/v1`, all need the bearer token:
   `new` (mails stored), `moved`, `read` (read state changed), `gone`
   (marked gone), `back` (gone mails found again), `inventory_cut`
   (accounts whose inventory hit its cap) and `inventory_failed`
-  (accounts whose inventory failed). A request made while a resync runs
-  starts another one after it.
+  (accounts whose inventory failed). The label check adds `labeled`
+  (labels re-applied), `adopted` (categories taken from a label),
+  `classified` (mails classified by Claude), `unclassified` (mails left
+  without a category because the budget is spent), `simulated` (labels
+  that dry-run mode did not write) and `label_failed` (failed writes,
+  fetches or label listings). A request made while a resync runs starts
+  another one after it.
 
 Every change of the status sends a `sync_changed` event. Not yet
 synced: the Sent folder; removing gone mails from the index; push
