@@ -57,6 +57,7 @@ dependencies = [
  "http-api",
  "ports",
  "sqlite",
+ "sqlx",
  "tempfile",
  "tokio",
  "tracing",
