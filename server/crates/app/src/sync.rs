@@ -330,10 +330,14 @@ mod tests {
             })
         }
 
-        async fn present(&self, _limit: usize) -> Result<Listing, MailProviderError> {
-            Ok(Listing {
-                items: Vec::new(),
-                complete: true,
+        async fn inventory(&self, _limit: usize) -> Result<ports::Inventory, MailProviderError> {
+            Ok(ports::Inventory {
+                mails: Vec::new(),
+                complete: domain::InventoryComplete {
+                    present: true,
+                    locations: true,
+                    read: true,
+                },
             })
         }
 

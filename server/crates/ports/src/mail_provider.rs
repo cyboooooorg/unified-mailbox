@@ -15,8 +15,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, EmailAddress, FolderPath, Location, MailMeta, MessageKey, Move, ProviderMailId,
-    TagKey,
+    AccountId, EmailAddress, FolderPath, Inventoried, InventoryComplete, Location, MailMeta,
+    MessageKey, Move, ProviderMailId, TagKey,
 };
 use thiserror::Error;
 
@@ -81,6 +81,17 @@ pub struct LockedIds {
     /// `false` when the provider cut the listing: a caller must not treat
     /// an id absent from `ids` as unlocked.
     pub complete: bool,
+}
+
+/// Every mail of a mailbox, with what the provider could say of each.
+///
+/// No `Default`: an empty default would read as a complete inventory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inventory {
+    pub mails: Vec<Inventoried>,
+    /// What the inventory covered: the caller concludes nothing about
+    /// what it did not reach.
+    pub complete: InventoryComplete,
 }
 
 /// A mail read in full.
@@ -167,7 +178,7 @@ pub trait OAuthConnector: Send + Sync {
 pub trait MailProvider: Send + Sync {
     /// Lists the mail of `scope` received at or after `since`, newest
     /// first, at most `limit` of it. `since` applies here only:
-    /// [`present`](Self::present) has none.
+    /// [`inventory`](Self::inventory) has none.
     async fn list(
         &self,
         scope: ListScope,
@@ -238,11 +249,13 @@ pub trait MailProvider: Send + Sync {
     /// an absent id as unlocked when the listing is not complete.
     async fn locked_ids(&self) -> Result<LockedIds, MailProviderError>;
 
-    /// The ids of what is in the mailbox now, spam and trash included, at
-    /// most `limit`: the caller reconciles its own records with it, and
-    /// only trusts a missing mail when `complete` is `true`. Presence
-    /// only: `Listed::is_read` carries no meaning here.
-    async fn present(&self, limit: usize) -> Result<Listing, MailProviderError>;
+    /// Every message id of the mailbox, spam and trash included, with
+    /// its location and read state, at most `limit` per listing the
+    /// provider makes. Nothing is fetched. `complete` says what the
+    /// inventory covered; a caller only trusts a missing mail when
+    /// `complete.present` is `true`. Outlook and IMAP list every folder
+    /// (#27, #28).
+    async fn inventory(&self, limit: usize) -> Result<Inventory, MailProviderError>;
 
     /// The user's folders.
     async fn folders(&self) -> Result<Vec<FolderPath>, MailProviderError>;

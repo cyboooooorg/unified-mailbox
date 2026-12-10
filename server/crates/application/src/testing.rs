@@ -1178,6 +1178,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fake_inventory_lists_every_mail_and_follows_the_cut() {
+        use ports::MailProvider as _;
+        let fake = FakeMailProvider::new();
+        fake.insert(fetched("m1", 1, Location::Inbox));
+        fake.insert(fetched("m2", 2, Location::Trash));
+
+        let full = fake.inventory(10).await.unwrap();
+        let found: Vec<(&str, Option<Location>, Option<bool>)> = full
+            .mails
+            .iter()
+            .map(|m| (m.provider_id.as_str(), m.location.clone(), m.is_read))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("m1", Some(Location::Inbox), Some(false)),
+                ("m2", Some(Location::Trash), Some(false))
+            ]
+        );
+        assert!(full.complete.present && full.complete.locations && full.complete.read);
+
+        let cut = domain::InventoryComplete {
+            present: false,
+            locations: true,
+            read: false,
+        };
+        fake.cut_inventory(cut);
+        assert_eq!(fake.inventory(10).await.unwrap().complete, cut);
+        assert_eq!(fake.inventory(10).await.unwrap().complete, cut);
+        assert_eq!(
+            fake.calls(),
+            ["inventory 10", "inventory 10", "inventory 10"]
+        );
+    }
+
+    #[tokio::test]
     async fn fake_mail_writes_update_the_state() {
         use ports::MailProvider;
         let fake = FakeMailProvider::new();
@@ -1575,6 +1611,8 @@ struct MailState {
     cut_locked: bool,
     /// Every `locked_ids` returns each id twice.
     duplicate_locked: bool,
+    /// The flags `inventory` answers; `None` means everything covered.
+    cut_inventory: Option<domain::InventoryComplete>,
 }
 
 impl MailState {
@@ -1654,6 +1692,11 @@ impl FakeMailProvider {
     /// The next `locked_ids` answers `complete: false`, ids as stored.
     pub fn cut_locked_ids(&self) {
         self.0.lock().unwrap().cut_locked = true;
+    }
+
+    /// From now on `inventory` answers `complete`, until called again.
+    pub fn cut_inventory(&self, complete: domain::InventoryComplete) {
+        self.0.lock().unwrap().cut_inventory = Some(complete);
     }
 
     /// From now on `locked_ids` returns each id twice.
@@ -1844,11 +1887,25 @@ impl ports::MailProvider for FakeMailProvider {
         Ok(ports::LockedIds { ids, complete })
     }
 
-    async fn present(&self, limit: usize) -> Result<ports::Listing, ports::MailProviderError> {
+    async fn inventory(&self, limit: usize) -> Result<ports::Inventory, ports::MailProviderError> {
         let mut state = self.0.lock().unwrap();
-        state.enter(format!("present {limit}"))?;
-        let kept = state.mails.iter().collect();
-        Ok(state.listing(kept, limit))
+        state.enter(format!("inventory {limit}"))?;
+        let complete = state.cut_inventory.unwrap_or(domain::InventoryComplete {
+            present: true,
+            locations: true,
+            read: true,
+        });
+        let mails = state
+            .mails
+            .iter()
+            .map(|m| domain::Inventoried {
+                provider_id: m.meta.provider_id.clone(),
+                key: m.message_key.clone(),
+                location: Some(m.meta.location.clone()),
+                is_read: Some(m.meta.is_read.unwrap_or(false)),
+            })
+            .collect();
+        Ok(ports::Inventory { mails, complete })
     }
 
     async fn folders(&self) -> Result<Vec<domain::FolderPath>, ports::MailProviderError> {

@@ -893,8 +893,8 @@ pub(crate) mod tests {
             self.inner.locked_ids().await
         }
 
-        async fn present(&self, limit: usize) -> Result<Listing, MailProviderError> {
-            self.inner.present(limit).await
+        async fn inventory(&self, limit: usize) -> Result<ports::Inventory, MailProviderError> {
+            self.inner.inventory(limit).await
         }
 
         async fn folders(&self) -> Result<Vec<FolderPath>, MailProviderError> {

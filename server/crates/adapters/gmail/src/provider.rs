@@ -1,20 +1,22 @@
 //! `MailConnector` and the read side of `MailProvider` for Gmail.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use domain::{AccountId, FolderPath, Location, Move, ProviderMailId, TagKey};
+use domain::{
+    AccountId, FolderPath, Inventoried, InventoryComplete, Location, Move, ProviderMailId, TagKey,
+};
 use ports::{
-    FetchedMail, ListScope, Listed, Listing, LockedIds, MailConnector, MailProvider,
+    FetchedMail, Inventory, ListScope, Listed, Listing, LockedIds, MailConnector, MailProvider,
     MailProviderError, ProviderCredentials, Secret,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::http::{Api, RequestSpec};
-use crate::labels::{LOCK_LABEL, LabelCache, is_own, is_system_id};
+use crate::labels::{LOCK_LABEL, Label, LabelCache, is_own, is_system_id};
 use crate::{GmailConnector, StoredCredentials, message};
 
 /// Gmail's page size limit for `messages.list`.
@@ -70,6 +72,20 @@ struct ListQuery {
     q: Option<String>,
     label_id: Option<String>,
     include_spam_trash: bool,
+}
+
+/// Records that `id` was listed, under `label` when there is one.
+fn note(
+    seen: &mut Vec<String>,
+    labels_of: &mut HashMap<String, Vec<String>>,
+    id: String,
+    label: Option<&String>,
+) {
+    let labels = labels_of.entry(id.clone()).or_insert_with(|| {
+        seen.push(id);
+        Vec::new()
+    });
+    labels.extend(label.cloned());
 }
 
 impl GmailProvider {
@@ -403,25 +419,78 @@ impl MailProvider for GmailProvider {
         })
     }
 
-    async fn present(&self, limit: usize) -> Result<Listing, MailProviderError> {
-        let query = ListQuery {
+    async fn inventory(&self, limit: usize) -> Result<Inventory, MailProviderError> {
+        let user_labels: Vec<Label> = self
+            .labels
+            .user_labels()
+            .await?
+            .into_iter()
+            .filter(|l| !is_own(&l.name))
+            .collect();
+        let mut sources: Vec<String> = ["INBOX", "SPAM", "TRASH", "SENT"].map(str::to_owned).into();
+        sources.extend(user_labels.iter().map(|l| l.id.clone()));
+        let location_sources = sources.len();
+        sources.push("UNREAD".to_owned());
+
+        // The label ids each mail was listed under, in first-seen order.
+        let mut seen: Vec<String> = Vec::new();
+        let mut labels_of: HashMap<String, Vec<String>> = HashMap::new();
+        let mut locations = true;
+        let mut read = true;
+        for (i, label) in sources.iter().enumerate() {
+            let query = ListQuery {
+                q: None,
+                label_id: Some(label.clone()),
+                include_spam_trash: true,
+            };
+            let (ids, complete) = self.list_ids(&query, limit).await?;
+            if !complete {
+                if i < location_sources {
+                    locations = false;
+                } else {
+                    read = false;
+                }
+            }
+            for id in ids {
+                note(&mut seen, &mut labels_of, id, Some(label));
+            }
+        }
+        let all = ListQuery {
             q: None,
             label_id: None,
             include_spam_trash: true,
         };
-        // Presence only: no read state, so no second listing.
-        let (ids, complete) = self.list_ids(&query, limit).await?;
-        let items = ids
-            .iter()
+        let (ids, present) = self.list_ids(&all, limit).await?;
+        for id in ids {
+            note(&mut seen, &mut labels_of, id, None);
+        }
+
+        let mails = seen
+            .into_iter()
             .filter_map(|id| {
-                Some(Listed {
-                    id: ProviderMailId::new(id.as_str()).ok()?,
+                let label_ids = &labels_of[&id];
+                let ids: Vec<&str> = label_ids.iter().map(String::as_str).collect();
+                let mine: Vec<Label> = user_labels
+                    .iter()
+                    .filter(|l| label_ids.contains(&l.id))
+                    .cloned()
+                    .collect();
+                Some(Inventoried {
+                    location: Some(message::location_of(&ids, &mine)),
+                    is_read: Some(!label_ids.iter().any(|l| l == "UNREAD")),
+                    provider_id: ProviderMailId::new(id).ok()?,
                     key: None,
-                    is_read: false,
                 })
             })
             .collect();
-        Ok(Listing { items, complete })
+        Ok(Inventory {
+            mails,
+            complete: InventoryComplete {
+                present,
+                locations,
+                read,
+            },
+        })
     }
 
     async fn folders(&self) -> Result<Vec<FolderPath>, MailProviderError> {

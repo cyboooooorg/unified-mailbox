@@ -319,32 +319,201 @@ async fn list_marks_unread_from_second_listing() {
     assert!(listing.items.iter().all(|i| i.key.is_none()));
 }
 
-#[tokio::test]
-async fn present_includes_spam_and_trash() {
-    let env = env().await;
-    let provider = open(&env).await;
+/// Mounts what `labelIds=<label>` lists, the page token when `cut`. A
+/// listing mounted for an id answers first; the catch-all below answers
+/// an empty listing for every other label.
+async fn mount_label_listing(server: &MockServer, label: &str, mails: &[&str], cut: bool) {
+    let body = if cut {
+        ids_with_token(mails, "more")
+    } else {
+        ids(mails)
+    };
     Mock::given(method("GET"))
         .and(path(LIST_PATH))
+        .and(query_param("labelIds", label))
+        .and(query_param("includeSpamTrash", "true"))
+        .respond_with(json(200, &body))
+        .mount(server)
+        .await;
+}
+
+async fn mount_empty_label_listings(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param("includeSpamTrash", "true"))
+        .respond_with(json(200, "{}"))
+        .mount(server)
+        .await;
+}
+
+async fn mount_all_ids(server: &MockServer, mails: &[&str], cut: bool) {
+    let body = if cut {
+        ids_with_token(mails, "more")
+    } else {
+        ids(mails)
+    };
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param_is_missing("labelIds"))
         .and(query_param_is_missing("q"))
         .and(query_param("includeSpamTrash", "true"))
-        .and(query_param("maxResults", "2"))
-        .respond_with(json(200, &ids_with_token(&["a", "b"], "more")))
-        .expect(1)
-        .mount(&env.server)
+        .respond_with(json(200, &body))
+        .mount(server)
         .await;
+}
+
+#[tokio::test]
+async fn inventory_maps_locations_from_label_listings() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+    mount_label_listing(&env.server, "INBOX", &["m1"], false).await;
+    mount_label_listing(&env.server, "Label_15", &["m1"], false).await;
+    mount_label_listing(&env.server, "Label_7", &["m2"], false).await;
+    mount_label_listing(&env.server, "TRASH", &["m3"], false).await;
+    mount_label_listing(&env.server, "SPAM", &["m4"], false).await;
+    mount_label_listing(&env.server, "SENT", &["m5"], false).await;
+    // The tool's own labels are never listed as folders.
     Mock::given(method("GET"))
         .and(path(LIST_PATH))
-        .and(query_param("q", "is:unread"))
-        .respond_with(json(200, &ids(&["a"])))
+        .and(query_param("labelIds", "Label_9"))
+        .respond_with(json(200, &ids(&["m7"])))
         .expect(0)
         .mount(&env.server)
         .await;
+    mount_all_ids(
+        &env.server,
+        &["m1", "m2", "m3", "m4", "m5", "m6", "m7"],
+        false,
+    )
+    .await;
+    mount_empty_label_listings(&env.server).await;
 
-    let listing = provider.present(2).await.unwrap();
+    let inventory = provider.inventory(100).await.unwrap();
 
-    // Presence only: the read state is not listed.
-    assert_eq!(item_ids(&listing), ["a", "b"]);
-    assert!(!listing.complete);
+    let mut found: Vec<(&str, Option<Location>)> = inventory
+        .mails
+        .iter()
+        .map(|m| (m.provider_id.as_str(), m.location.clone()))
+        .collect();
+    found.sort_by_key(|(id, _)| *id);
+    assert_eq!(
+        found,
+        [
+            ("m1", Some(Location::Inbox)),
+            (
+                "m2",
+                Some(Location::Folder(FolderPath::parse("Clients/Acme").unwrap()))
+            ),
+            ("m3", Some(Location::Trash)),
+            ("m4", Some(Location::Junk)),
+            ("m5", Some(Location::Sent)),
+            ("m6", Some(Location::Archive)),
+            ("m7", Some(Location::Archive)),
+        ]
+    );
+    assert!(inventory.mails.iter().all(|m| m.key.is_none()));
+    assert!(inventory.complete.present);
+    assert!(inventory.complete.locations);
+    assert!(inventory.complete.read);
+}
+
+#[tokio::test]
+async fn inventory_keeps_an_id_missing_from_the_all_ids_listing() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+    mount_label_listing(&env.server, "INBOX", &["m1", "late"], false).await;
+    mount_all_ids(&env.server, &["m1"], false).await;
+    mount_empty_label_listings(&env.server).await;
+
+    let inventory = provider.inventory(100).await.unwrap();
+
+    let found: Vec<&str> = inventory
+        .mails
+        .iter()
+        .map(|m| m.provider_id.as_str())
+        .collect();
+    assert_eq!(found, ["m1", "late"]);
+}
+
+#[tokio::test]
+async fn inventory_reads_unread_from_the_unread_label() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+    mount_label_listing(&env.server, "UNREAD", &["m2"], false).await;
+    mount_all_ids(&env.server, &["m1", "m2"], false).await;
+    mount_empty_label_listings(&env.server).await;
+
+    let inventory = provider.inventory(100).await.unwrap();
+
+    let mut read: Vec<(&str, Option<bool>)> = inventory
+        .mails
+        .iter()
+        .map(|m| (m.provider_id.as_str(), m.is_read))
+        .collect();
+    read.sort_by_key(|(id, _)| *id);
+    assert_eq!(read, [("m1", Some(true)), ("m2", Some(false))]);
+}
+
+#[tokio::test]
+async fn inventory_cut_flags() {
+    // (label cut, expected present, locations, read)
+    for (cut, present, locations, read) in [
+        (Some("INBOX"), true, false, true),
+        (Some("Label_7"), true, false, true),
+        (Some("UNREAD"), true, true, false),
+        (None, false, true, true),
+    ] {
+        let env = env().await;
+        let provider = open(&env).await;
+        mount_labels(&env.server).await;
+        if let Some(label) = cut {
+            mount_label_listing(&env.server, label, &["m1", "m2"], true).await;
+        }
+        mount_all_ids(&env.server, &["m1", "m2"], cut.is_none()).await;
+        mount_empty_label_listings(&env.server).await;
+
+        let inventory = provider.inventory(2).await.unwrap();
+
+        let complete = inventory.complete;
+        assert_eq!(
+            (complete.present, complete.locations, complete.read),
+            (present, locations, read),
+            "cut: {cut:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn inventory_sends_label_ids_and_include_spam_trash() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+    for label in [
+        "INBOX", "SPAM", "TRASH", "SENT", "UNREAD", "Label_7", "Label_8", "Label_14", "Label_15",
+    ] {
+        Mock::given(method("GET"))
+            .and(path(LIST_PATH))
+            .and(query_param("labelIds", label))
+            .and(query_param("includeSpamTrash", "true"))
+            .and(query_param_is_missing("q"))
+            .respond_with(json(200, "{}"))
+            .expect(1)
+            .mount(&env.server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param_is_missing("labelIds"))
+        .and(query_param("includeSpamTrash", "true"))
+        .respond_with(json(200, "{}"))
+        .expect(1)
+        .mount(&env.server)
+        .await;
+
+    provider.inventory(10).await.unwrap();
 }
 
 // --- fetch --------------------------------------------------------------
