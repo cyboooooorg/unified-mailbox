@@ -335,17 +335,19 @@ once, without waiting for the next cycle.
   - a later complete inventory, at least 12 hours after, that still
     does not list it removes it. A mail listed again in between is not
     gone any more and starts over if it vanishes again.
-  A cut or failed inventory removes nothing, and neither does a row the
+  An inventory that failed, came back empty or did not reach every
+  mail removes nothing (one whose locations or read states were cut
+  still does: only presence counts), and neither does a row the
   server changed after the inventory started or one with an action
   pending. The default daily schedule therefore removes a mail about a
   day after the mailbox lost it.
   A breaker protects against a wrong inventory (a mailbox listing that
-  comes back nearly empty, a revoked folder): when more than 10 % of the
+  comes back short): when more than 10 % of the
   account's mails outside trash and junk are missing, and at least 20
   of them are, the prune is suspended for that account. Nothing is
   marked gone and nothing is removed; moves and read states are still
   taken, and the sync goes on. It is checked again at every run and
-  lets go by itself once the inventory is back to normal. If the mails
+  lets go by itself once the missing mails are listed again. If the mails
   really are gone (a large clean-up of the mailbox), confirm it with
   `POST /api/v1/sync/resync` and the body `{"confirm_prune": true}`: the
   confirmation accepts the missing mails the suspended run saw (the
@@ -354,10 +356,11 @@ once, without waiting for the next cycle.
   missing mails than were accepted suspend it again.
   Each account keeps the state of its last prune run, shown as `prune`
   in `GET /accounts` (`null` before the first run): `status` is `done`,
-  `suspended` (breaker) or `skipped` (the inventory was cut, failed or
-  unavailable, so nothing was concluded); `at` is when it ended; `kept`
-  and `missing` count the mails the inventory found and did not find
-  outside trash and junk; `removed` the rows this run removed;
+  `suspended` (breaker) or `skipped` (the inventory failed, came back empty
+  or did not reach every mail, so nothing was concluded; a pass the
+  provider or a stop cut short writes no state); `at` is when it ended; `kept`
+  counts the stored mails outside trash and junk, `missing` those of
+  them the inventory did not list; `removed` the rows this run removed;
   `waiting` the gone rows still within the delay; `accepted` the
   confirmed number or `null`; `total` the rows removed over the
   account's life. The server sends no text: the client words it. No
