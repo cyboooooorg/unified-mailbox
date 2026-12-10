@@ -1613,6 +1613,8 @@ struct MailState {
     duplicate_locked: bool,
     /// The flags `inventory` answers; `None` means everything covered.
     cut_inventory: Option<domain::InventoryComplete>,
+    /// Every `list` answers `complete: false`.
+    cut_listings: bool,
 }
 
 impl MailState {
@@ -1646,7 +1648,7 @@ impl MailState {
 
     fn listing(&self, mut kept: Vec<&ports::FetchedMail>, limit: usize) -> ports::Listing {
         kept.sort_by_key(|a| std::cmp::Reverse(a.meta.received_at));
-        let complete = kept.len() <= limit;
+        let complete = kept.len() <= limit && !self.cut_listings;
         let items = kept
             .into_iter()
             .take(limit)
@@ -1692,6 +1694,12 @@ impl FakeMailProvider {
     /// The next `locked_ids` answers `complete: false`, ids as stored.
     pub fn cut_locked_ids(&self) {
         self.0.lock().unwrap().cut_locked = true;
+    }
+
+    /// From now on every `list` answers `complete: false`, as a listing
+    /// cut at its limit does.
+    pub fn cut_listings(&self) {
+        self.0.lock().unwrap().cut_listings = true;
     }
 
     /// From now on `inventory` answers `complete`, until called again.
@@ -3129,7 +3137,10 @@ impl ports::SyncStateRepository for InMemorySyncState {
 /// A [`ports::ResyncRepository`] in memory, with the SQLite adapter's
 /// rules: the default state until written.
 #[derive(Debug, Default)]
-pub struct InMemoryResync(Mutex<HashMap<AccountId, domain::ResyncState>>);
+pub struct InMemoryResync {
+    states: Mutex<HashMap<AccountId, domain::ResyncState>>,
+    fail_next: Mutex<Option<RepositoryError>>,
+}
 
 impl InMemoryResync {
     pub fn new() -> std::sync::Arc<InMemoryResync> {
@@ -3138,7 +3149,7 @@ impl InMemoryResync {
 
     /// The stored state, the default one when nothing was written.
     pub fn state(&self, account: AccountId) -> domain::ResyncState {
-        self.0
+        self.states
             .lock()
             .unwrap()
             .get(&account)
@@ -3146,16 +3157,24 @@ impl InMemoryResync {
             .unwrap_or_default()
     }
 
+    /// Makes the next `get` fail with `error`, once.
+    pub fn fail_next(&self, error: RepositoryError) {
+        *self.fail_next.lock().unwrap() = Some(error);
+    }
+
     /// Replaces the stored state, as the inventory step would set
     /// `inventoried_at`.
     pub fn set(&self, account: AccountId, state: domain::ResyncState) {
-        self.0.lock().unwrap().insert(account, state);
+        self.states.lock().unwrap().insert(account, state);
     }
 }
 
 #[async_trait]
 impl ports::ResyncRepository for InMemoryResync {
     async fn get(&self, account: AccountId) -> Result<domain::ResyncState, RepositoryError> {
+        if let Some(error) = self.fail_next.lock().unwrap().take() {
+            return Err(error);
+        }
         Ok(self.state(account))
     }
 
@@ -3165,7 +3184,7 @@ impl ports::ResyncRepository for InMemoryResync {
         at: DateTime<Utc>,
         classify: bool,
     ) -> Result<(), RepositoryError> {
-        let mut map = self.0.lock().unwrap();
+        let mut map = self.states.lock().unwrap();
         let state = map.entry(account).or_default();
         state.requested_at = Some(at);
         state.classify |= classify;
@@ -3173,7 +3192,7 @@ impl ports::ResyncRepository for InMemoryResync {
     }
 
     async fn start(&self, account: AccountId, at: DateTime<Utc>) -> Result<(), RepositoryError> {
-        let mut map = self.0.lock().unwrap();
+        let mut map = self.states.lock().unwrap();
         let state = map.entry(account).or_default();
         state.started_at.get_or_insert(at);
         Ok(())
@@ -3184,7 +3203,7 @@ impl ports::ResyncRepository for InMemoryResync {
         account: AccountId,
         started_at: DateTime<Utc>,
     ) -> Result<(), RepositoryError> {
-        let mut map = self.0.lock().unwrap();
+        let mut map = self.states.lock().unwrap();
         let Some(state) = map.get_mut(&account) else {
             return Ok(());
         };

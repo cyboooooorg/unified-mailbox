@@ -12,6 +12,7 @@ use ports::{
 };
 use tracing::{info, warn};
 
+use super::inventory::{InventoryOutcome, InventoryReconcile};
 use super::locks::{LockOutcome, MirrorLocks};
 use super::reconcile::{Reconcile, ReconcileCounts, ReconcileOutcome};
 use super::resume::{ResumeError, ResumePendingAction};
@@ -44,8 +45,60 @@ pub struct PassReport {
     pub backlog: bool,
     /// The lock mirror could not list the mailbox's locks or push one.
     pub locks_failed: bool,
-    /// What the reconciliation took from the mailbox.
+    /// What the reconciliation of the listings took from the mailbox
+    /// (the inventory's counts are in [`ResyncCounts`]).
     pub reconciled: ReconcileCounts,
+    /// What became of the full resync: `None` for an incremental pass.
+    pub resync: Option<ResyncReport>,
+}
+
+/// Which pass [`SyncAccount`] runs on an account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassKind {
+    /// The usual pass: the folders' recent mail, or their whole window
+    /// until they are indexed.
+    Incremental,
+    /// The full resync: both folders over the larger window, then the
+    /// mailbox's inventory. `started_at`: `None` when the run is due and
+    /// starts in this pass, `Some(t)` when the run started at `t`
+    /// resumes.
+    Full { started_at: Option<DateTime<Utc>> },
+}
+
+/// What a full pass did about the resync run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResyncReport {
+    /// When the run started; the clock's time when the pass ended before
+    /// the run could start.
+    pub started_at: DateTime<Utc>,
+    pub status: ResyncStatus,
+    pub counts: ResyncCounts,
+}
+
+/// Where a full pass left the resync run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResyncStatus {
+    /// The run ended: recorded as the last one.
+    Done,
+    /// The stop cut the pass, or the provider was unavailable: the run
+    /// resumes on a later cycle.
+    Pending,
+    /// The account cannot be read (no credentials, provider not
+    /// configured, reconnection needed) or was removed.
+    Abandoned,
+}
+
+/// What a full pass took from the mailbox.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResyncCounts {
+    /// Mails stored by the pass (its `processed`).
+    pub new: u64,
+    /// The listings' reconciliation and the inventory's, summed.
+    pub reconciled: ReconcileCounts,
+    /// The inventory was cut, or empty over stored mails.
+    pub inventory_cut: bool,
+    /// The provider refused or failed the inventory.
+    pub inventory_failed: bool,
 }
 
 /// Why a pass stopped before its end.
@@ -80,9 +133,50 @@ struct Pass {
     end: Option<End>,
     /// The stop left work undone: the pass is not recorded.
     cut: bool,
+    /// The full resync this pass runs, if any.
+    full: Option<FullRun>,
+}
+
+/// The full resync run of a pass.
+#[derive(Default)]
+struct FullRun {
+    /// When the run started: `None` until this pass starts it.
+    started_at: Option<DateTime<Utc>>,
+    /// The inventory's counts (the listings' are in the report).
+    inventory: super::inventory::InventoryCounts,
+    /// The run ended and was recorded.
+    done: bool,
 }
 
 impl Pass {
+    /// The resync's report: `skipped` when the account could not be
+    /// opened at all.
+    fn resync(&self, skipped: bool, now: DateTime<Utc>) -> Option<ResyncReport> {
+        let full = self.full.as_ref()?;
+        let status = if full.done {
+            ResyncStatus::Done
+        } else if skipped {
+            ResyncStatus::Abandoned
+        } else {
+            match self.end {
+                Some(End::Gone | End::Reconnect(_)) => ResyncStatus::Abandoned,
+                Some(End::Unavailable) | None => ResyncStatus::Pending,
+            }
+        };
+        let mut reconciled = self.report.reconciled;
+        reconciled.add(&full.inventory.reconciled);
+        Some(ResyncReport {
+            started_at: full.started_at.unwrap_or(now),
+            status,
+            counts: ResyncCounts {
+                new: self.report.processed,
+                reconciled,
+                inventory_cut: full.inventory.cut,
+                inventory_failed: full.inventory.failed,
+            },
+        })
+    }
+
     fn end_with(&mut self, end: End) {
         if self
             .end
@@ -211,53 +305,96 @@ impl SyncAccount {
         SyncAccount(deps)
     }
 
-    /// Runs one pass. `progress` gets one step per mail handled; once
-    /// `stop` is raised no new mail is taken, and a pass the stop cut
-    /// short is not recorded on the account. Fails only when the sync
-    /// state, the stored mails or the account could not be read or
-    /// written outside a single mail.
+    /// Runs one pass of `kind`. `progress` gets one step per mail
+    /// handled; once `stop` is raised no new mail is taken, and a pass
+    /// the stop cut short is not recorded on the account. Fails only when
+    /// the sync state, the resync state, the stored mails or the account
+    /// could not be read or written outside a single mail.
+    ///
+    /// A full pass ([`PassKind::Full`]) starts the run when it is due
+    /// (`ResyncRepository::start`), lists both folders over the larger of
+    /// their windows (from `retry_from` when earlier, at most 20,000
+    /// mails), reconciles them without locating the mails they miss,
+    /// indexes as the incremental pass does, then reconciles every stored
+    /// mail with the mailbox's inventory ([`InventoryReconcile`]) and
+    /// ends the run (`ResyncRepository::done`). A cut or an unavailable
+    /// provider leaves the run to resume on a later cycle; its outcome is
+    /// in [`PassReport::resync`].
     pub async fn execute(
+        &self,
+        account: &Account,
+        kind: PassKind,
+        progress: Option<&Progress>,
+        stop: &dyn StopSignal,
+    ) -> Result<PassReport, RepositoryError> {
+        let mut pass = Pass {
+            full: match kind {
+                PassKind::Incremental => None,
+                PassKind::Full { started_at } => Some(FullRun {
+                    started_at,
+                    ..FullRun::default()
+                }),
+            },
+            ..Pass::default()
+        };
+        let opened = self.run(account, progress, stop, &mut pass).await?;
+        let resync = pass.resync(!opened, self.0.clock.now());
+        let mut report = if opened {
+            self.finish(account, pass).await?
+        } else {
+            pass.report
+        };
+        report.resync = resync;
+        Ok(report)
+    }
+
+    /// The pass itself. `false`: the account could not be opened (no
+    /// credentials, or its provider is not configured), nothing to
+    /// record.
+    async fn run(
         &self,
         account: &Account,
         progress: Option<&Progress>,
         stop: &dyn StopSignal,
-    ) -> Result<PassReport, RepositoryError> {
+        pass: &mut Pass,
+    ) -> Result<bool, RepositoryError> {
         let deps = &self.0;
         let id = account.id;
         let credentials = match deps.accounts.credentials(id).await {
             Ok(Some(credentials)) => credentials,
             // Needs a reconnection: nothing to read.
-            Ok(None) => return Ok(PassReport::default()),
+            Ok(None) => return Ok(false),
             Err(CredentialsError::Undecryptable) => {
-                return self
-                    .finish(
-                        account,
-                        Pass {
-                            end: Some(End::Reconnect("secret_undecryptable".to_owned())),
-                            ..Pass::default()
-                        },
-                    )
-                    .await;
+                pass.end = Some(End::Reconnect("secret_undecryptable".to_owned()));
+                return Ok(true);
             }
             Err(CredentialsError::Repository(error)) => return Err(error),
         };
         // `SyncAll` skips and reports the providers that are not wired,
         // once per cycle: nothing to say here.
         let Some(entry) = deps.mail.get(account.provider) else {
-            return Ok(PassReport::default());
+            return Ok(false);
         };
 
-        let mut pass = Pass::default();
         let provider = match entry.connector.open(id, credentials).await {
             Ok(provider) => provider,
             Err(error) => {
                 pass.end_with(self.ended_by(id, error));
-                return self.finish(account, pass).await;
+                return Ok(true);
             }
         };
 
-        self.resume_pending(id, provider.as_ref(), stop, &mut pass)
+        self.resume_pending(id, provider.as_ref(), stop, pass)
             .await?;
+        if pass.end.is_none()
+            && !pass.cut
+            && let Some(full) = &mut pass.full
+            && full.started_at.is_none()
+        {
+            let now = deps.clock.now();
+            deps.resync.start(id, now).await?;
+            full.started_at = Some(now);
+        }
         // The stale-listing guard: a row the server touches from now on
         // keeps the server's state.
         let reconcile_from = deps.clock.now();
@@ -270,12 +407,14 @@ impl SyncAccount {
                 pass.cut = true;
                 break;
             }
-            if let Some(folder_listing) = self.list_folder(id, &provider, folder, &mut pass).await?
-            {
+            if let Some(folder_listing) = self.list_folder(id, &provider, folder, pass).await? {
                 listed.push(folder_listing);
             }
         }
         if pass.end.is_none() && !pass.cut {
+            // A full pass leaves the mails its listings miss to the
+            // inventory: no `locate`.
+            let locate = pass.full.is_none();
             let outcome = Reconcile::new(deps.clone())
                 .execute(
                     account,
@@ -283,7 +422,7 @@ impl SyncAccount {
                     &listed,
                     reconcile_from,
                     stop,
-                    true,
+                    locate,
                 )
                 .await?;
             match outcome {
@@ -306,7 +445,11 @@ impl SyncAccount {
                 pass.cut = true;
                 break;
             }
-            self.index_folder(id, &provider, folder_listing, progress, stop, &mut pass)
+            self.index_folder(id, &provider, folder_listing, progress, stop, pass)
+                .await?;
+        }
+        if pass.end.is_none() && !pass.cut && pass.full.is_some() {
+            self.inventory(account, provider.as_ref(), stop, pass)
                 .await?;
         }
         if pass.end.is_none() && !pass.cut {
@@ -319,7 +462,55 @@ impl SyncAccount {
                 LockOutcome::Cut => pass.cut = true,
             }
         }
-        self.finish(account, pass).await
+        Ok(true)
+    }
+
+    /// The full pass's inventory: every stored mail follows the mailbox,
+    /// then the run ends, also when the inventory was cut or failed (what
+    /// it could not conclude waits for the next run).
+    async fn inventory(
+        &self,
+        account: &Account,
+        provider: &dyn MailProvider,
+        stop: &dyn StopSignal,
+        pass: &mut Pass,
+    ) -> Result<(), RepositoryError> {
+        let deps = &self.0;
+        let id = account.id;
+        let outcome = InventoryReconcile::new(deps.clone())
+            .execute(account, provider, stop)
+            .await?;
+        let (counts, ended) = match outcome {
+            InventoryOutcome::Done(counts) => (counts, None),
+            InventoryOutcome::Ended(error, counts) => (counts, Some(self.ended_by(id, error))),
+            InventoryOutcome::Cut(counts) => {
+                pass.cut = true;
+                (counts, None)
+            }
+        };
+        let Some(full) = &mut pass.full else {
+            return Ok(());
+        };
+        full.inventory = counts;
+        if let Some(end) = ended {
+            pass.end_with(end);
+            return Ok(());
+        }
+        if pass.cut {
+            return Ok(());
+        }
+        // Set when the pass started the run, or given when it resumes.
+        let started_at = full.started_at.unwrap_or_else(|| deps.clock.now());
+        deps.resync.done(id, started_at).await?;
+        full.done = true;
+        info!(
+            account = id.get(),
+            new = pass.report.processed,
+            inventory_cut = counts.cut,
+            inventory_failed = counts.failed,
+            "sync: resync done"
+        );
+        Ok(())
     }
 
     /// Step 2: the actions a crash left pending, before any new mail.
@@ -372,7 +563,8 @@ impl SyncAccount {
     }
 
     /// Step 3: lists one folder. `None`: the listing failed and ended the
-    /// pass.
+    /// pass. A full pass lists over the larger of both folders' windows,
+    /// at most `FULL_LIMIT` mails, whatever the folder's state.
     async fn list_folder(
         &self,
         id: AccountId,
@@ -386,19 +578,20 @@ impl SyncAccount {
         let now = deps.clock.now();
         let window_days = window_days(policy.window(folder));
         let complete = state.days >= window_days;
-        let mut since = if complete {
-            now - TimeDelta::days(INCREMENTAL_DAYS)
+        let full = pass.full.is_some();
+        let (mut since, limit) = if full {
+            let window = policy
+                .window(SyncFolder::Inbox)
+                .max(policy.window(SyncFolder::Junk));
+            (now - window, FULL_LIMIT)
+        } else if complete {
+            (now - TimeDelta::days(INCREMENTAL_DAYS), INCREMENTAL_LIMIT)
         } else {
-            now - policy.window(folder)
+            (now - policy.window(folder), FULL_LIMIT)
         };
         if let Some(retry_from) = state.retry_from {
             since = since.min(retry_from);
         }
-        let limit = if complete {
-            INCREMENTAL_LIMIT
-        } else {
-            FULL_LIMIT
-        };
 
         let listing = match provider.list(scope(folder), since, limit).await {
             Ok(listing) => listing,
@@ -411,7 +604,7 @@ impl SyncAccount {
             pass.listed_at = Some(deps.clock.now());
         }
         if !listing.complete {
-            if complete {
+            if complete && !full {
                 // More new mail than an incremental listing holds: list
                 // the whole window again from the next pass.
                 deps.sync_state.set_days(id, folder, 0).await?;
@@ -921,6 +1114,7 @@ pub(crate) mod tests {
         pub(crate) bus: Arc<RecordingBus>,
         pub(crate) jobs: Arc<InMemoryJobs>,
         pub(crate) settings: Arc<InMemorySettings>,
+        pub(crate) resync: Arc<crate::testing::InMemoryResync>,
         pub(crate) deps: Deps,
         pub(crate) account: Account,
     }
@@ -950,6 +1144,7 @@ pub(crate) mod tests {
         let jobs = Arc::new(InMemoryJobs::new());
         let archive: BTreeSet<TagKey> = BTreeSet::new();
         let settings = Arc::new(InMemorySettings::new());
+        let resync = crate::testing::InMemoryResync::new();
         let deps = Deps {
             repo: Arc::new(InMemoryDevices::new()),
             clock: clock.clone(),
@@ -983,7 +1178,7 @@ pub(crate) mod tests {
             classifier_identity: crate::testing::classifier_identity(),
             mail_failures: Arc::new(MailFailures::new()),
             sync_state: state.clone(),
-            resync: crate::testing::InMemoryResync::new(),
+            resync: resync.clone(),
             sync_policy: policy,
             sync: Arc::default(),
             waker: std::sync::Arc::new(crate::testing::RecordingWaker::new()),
@@ -1002,6 +1197,7 @@ pub(crate) mod tests {
             bus,
             jobs,
             settings,
+            resync,
             deps,
             account,
         }
@@ -1044,7 +1240,7 @@ pub(crate) mod tests {
 
         async fn pass_with(&self, stop: &StopFlag) -> PassReport {
             SyncAccount::new(self.deps.clone())
-                .execute(&self.account, None, stop)
+                .execute(&self.account, PassKind::Incremental, None, stop)
                 .await
                 .unwrap()
         }
@@ -1943,9 +2139,9 @@ pub(crate) mod tests {
         let sync = SyncAccount::new(f.deps.clone());
         let stop = StopFlag::new();
         let (a, b, c) = futures_util::join!(
-            sync.execute(&f.account, None, &stop),
-            sync.execute(&second, None, &stop),
-            sync.execute(&third, None, &stop),
+            sync.execute(&f.account, PassKind::Incremental, None, &stop),
+            sync.execute(&second, PassKind::Incremental, None, &stop),
+            sync.execute(&third, PassKind::Incremental, None, &stop),
         );
         a.unwrap();
         b.unwrap();
@@ -1969,7 +2165,12 @@ pub(crate) mod tests {
         handle
             .run(|progress| async move {
                 SyncAccount::new(deps)
-                    .execute(&account, Some(&progress), &StopFlag::new())
+                    .execute(
+                        &account,
+                        PassKind::Incremental,
+                        Some(&progress),
+                        &StopFlag::new(),
+                    )
                     .await
                     .unwrap();
                 Ok(())
@@ -2299,7 +2500,7 @@ pub(crate) mod tests {
         f.clock.set(t0() + TimeDelta::hours(1));
         let stop = StopAfterPush(f.provider.clone());
         let report = SyncAccount::new(f.deps.clone())
-            .execute(&f.account, None, &stop)
+            .execute(&f.account, PassKind::Incremental, None, &stop)
             .await
             .unwrap();
         assert!(!report.locks_failed);
@@ -3056,7 +3257,7 @@ pub(crate) mod tests {
         f.clock.set(t0() + TimeDelta::hours(1));
         let stop = StopAfterLocate(f.provider.clone());
         let report = SyncAccount::new(f.deps.clone())
-            .execute(&f.account, None, &stop)
+            .execute(&f.account, PassKind::Incremental, None, &stop)
             .await
             .unwrap();
         assert_eq!(locates(&f), ["locate m1"]);

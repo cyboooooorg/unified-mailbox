@@ -40,6 +40,16 @@ impl ReconcileCounts {
     pub(crate) fn is_zero(&self) -> bool {
         *self == Self::default()
     }
+
+    /// Adds `other`'s counts to these.
+    pub(crate) fn add(&mut self, other: &ReconcileCounts) {
+        self.moved += other.moved;
+        self.read += other.read;
+        self.gone += other.gone;
+        self.back += other.back;
+        self.locate_failed += other.locate_failed;
+        self.locate_deferred += other.locate_deferred;
+    }
 }
 
 /// How the reconciliation ended.
