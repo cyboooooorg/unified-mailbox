@@ -13,6 +13,9 @@ use tracing::{info, warn};
 use crate::Deps;
 use crate::settings::EffectiveMode;
 
+/// Most mails located in one pass to tell a gone mail from an unlock.
+const LOCATE_PER_PASS: usize = 50;
+
 /// How the mirror ended.
 pub(crate) enum LockOutcome {
     /// The mirror ran; `failed` when the listing or a push failed.
@@ -30,7 +33,11 @@ pub(crate) enum LockOutcome {
 /// both sides agreed on) through [`lock_step`]. A change made in the
 /// mailbox is taken into the database with a `mailbox` audit entry; a
 /// change made on the server is pushed to the mailbox, unless the mode
-/// is dry-run. A cut listing never unlocks a mail. Rows are read once: a
+/// is dry-run. A cut listing never unlocks a mail. A locked mail absent
+/// from a complete listing is located first: an unlock is taken only
+/// when the mailbox still has the mail; when it does not, the row is
+/// marked gone and keeps its lock. At most [`LOCATE_PER_PASS`] mails
+/// are located per pass, the others wait for the next one. Rows are read once: a
 /// lock changed meanwhile fails the compare-and-set and wins, and the
 /// mirror catches up on the next pass. Logs carry codes, never a mail id
 /// or an address.
@@ -80,6 +87,7 @@ impl MirrorLocks {
 
         let (mut to_db, mut to_box, mut simulated) = (0u64, 0u64, 0u64);
         let mut failed = false;
+        let mut located = 0usize;
         for row in rows {
             if stop.stopped() {
                 return Ok(LockOutcome::Cut);
@@ -99,6 +107,42 @@ impl MirrorLocks {
                         .await?;
                 }
                 LockStep::TakeFromBox(value) => {
+                    if !value && seen == Some(false) {
+                        if located >= LOCATE_PER_PASS {
+                            continue;
+                        }
+                        located += 1;
+                        match provider.locate(&row.provider_id).await {
+                            Ok(_) => {}
+                            Err(MailProviderError::NotFound) => {
+                                if deps
+                                    .mails
+                                    .mark_gone(row.id, deps.clock.now(), state(&row))
+                                    .await?
+                                {
+                                    info!(
+                                        account = account.id.get(),
+                                        code = "lock_gone",
+                                        "sync: locked mail gone from the mailbox"
+                                    );
+                                }
+                                continue;
+                            }
+                            Err(
+                                error @ (MailProviderError::Reconnect { .. }
+                                | MailProviderError::Unavailable { .. }),
+                            ) => return Ok(LockOutcome::Ended(error)),
+                            Err(_) => {
+                                warn!(
+                                    account = account.id.get(),
+                                    code = "lock_locate_failed",
+                                    "sync: lock not mirrored"
+                                );
+                                failed = true;
+                                continue;
+                            }
+                        }
+                    }
                     let action = if value {
                         AuditAction::Locked
                     } else {
@@ -145,8 +189,8 @@ impl MirrorLocks {
                             error @ (MailProviderError::Reconnect { .. }
                             | MailProviderError::Unavailable { .. }),
                         ) => return Ok(LockOutcome::Ended(error)),
-                        // The mail is gone from the mailbox: the prune
-                        // (#32) deals with the row.
+                        // The mail is gone from the mailbox: the
+                        // reconciliation marks the row, the lock stays.
                         Err(MailProviderError::NotFound) => {
                             warn!(
                                 account = account.id.get(),
