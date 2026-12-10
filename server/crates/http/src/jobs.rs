@@ -1,5 +1,7 @@
 //! Job routes: the running jobs and one job's state.
 
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::extract::State;
 use chrono::{DateTime, Utc};
@@ -49,6 +51,9 @@ pub struct JobDto {
     /// Always present, `null` while the number of items is unknown.
     #[schema(required = true, nullable)]
     pub total: Option<u64>,
+    /// Named totals of the job (for example `moved`); absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub counters: Option<BTreeMap<String, u64>>,
     /// Always present, `null` unless the job failed.
     #[schema(required = true, nullable)]
     pub error: Option<String>,
@@ -67,6 +72,7 @@ impl From<Job> for JobDto {
             done: job.progress.done,
             failed: job.progress.failed,
             total: job.progress.total,
+            counters: (!job.progress.counters.is_empty()).then_some(job.progress.counters),
             error: job.error,
             created_at: job.created_at,
             finished_at: job.finished_at,
@@ -113,4 +119,38 @@ pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list))
         .routes(routes!(get))
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+    use domain::{JobKind, JobProgress};
+
+    use super::*;
+
+    fn job(counters: &[(&str, u64)]) -> Job {
+        Job {
+            id: JobId::new(1),
+            kind: JobKind::new("resync").unwrap(),
+            status: JobStatus::Running,
+            progress: JobProgress {
+                counters: counters
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), *v))
+                    .collect(),
+                ..JobProgress::default()
+            },
+            error: None,
+            created_at: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            finished_at: None,
+        }
+    }
+
+    #[test]
+    fn job_dto_has_counters_only_when_some() {
+        let empty = serde_json::to_value(JobDto::from(job(&[]))).unwrap();
+        assert!(empty.get("counters").is_none());
+        let some = serde_json::to_value(JobDto::from(job(&[("moved", 2)]))).unwrap();
+        assert_eq!(some["counters"], serde_json::json!({ "moved": 2 }));
+    }
 }

@@ -141,6 +141,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn count_adds_and_is_saved_at_finish() {
+        let f = fixture();
+        let handle = f.start(None).await;
+        let id = handle.id();
+        let status = handle
+            .run(|progress| async move {
+                progress.count("moved", 2).await;
+                progress.count("moved", 1).await;
+                Ok(())
+            })
+            .await;
+        assert_eq!(status, JobStatus::Succeeded);
+        let counters = f.stored(id).await.progress.counters;
+        assert_eq!(counters, [("moved".to_owned(), 3)].into());
+    }
+
+    #[tokio::test]
+    async fn started_job_finishes_succeeded() {
+        let f = fixture();
+        let handle = f.start(None).await;
+        let id = handle.id();
+        let running = handle.start();
+        running.progress().step(true).await;
+        let status = running.finish(Ok(())).await;
+        assert_eq!(status, JobStatus::Succeeded);
+        let job = f.stored(id).await;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!(job.progress.done, 1);
+    }
+
+    #[tokio::test]
     async fn first_step_publishes_second_within_interval_does_not() {
         let f = fixture();
         let handle = f.start(None).await;

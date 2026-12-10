@@ -680,6 +680,10 @@ export interface components {
         };
         /** @description A long operation and its progress. */
         JobDto: {
+            /** @description Named totals of the job (for example `moved`); absent when it has none. */
+            counters?: {
+                [key: string]: number;
+            } | null;
             /** Format: date-time */
             created_at: string;
             /**

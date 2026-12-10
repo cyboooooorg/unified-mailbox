@@ -2475,6 +2475,21 @@
           "finished_at"
         ],
         "properties": {
+          "counters": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Named totals of the job (for example `moved`); absent when it has none.",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "created_at": {
             "type": "string",
             "format": "date-time"

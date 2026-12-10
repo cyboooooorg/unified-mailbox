@@ -1,5 +1,7 @@
 //! Jobs: long operations tracked from start to end, with their progress.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use thiserror::Error;
 
@@ -96,12 +98,15 @@ impl JobStatus {
     }
 }
 
-/// How far a job went: items done and failed, out of `total` when known.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+/// How far a job went: items done and failed, out of `total` when known,
+/// plus named counters a kind of job may add (for example `moved`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JobProgress {
     pub done: u64,
     pub failed: u64,
     pub total: Option<u64>,
+    /// Named totals, empty for most jobs.
+    pub counters: BTreeMap<String, u64>,
 }
 
 /// A job as stored.

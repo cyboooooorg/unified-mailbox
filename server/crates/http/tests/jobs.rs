@@ -14,6 +14,7 @@ fn job(id: i64, status: JobStatus, total: Option<u64>) -> Job {
             done: 2,
             failed: 1,
             total,
+            counters: Default::default(),
         },
         error: None,
         created_at: Utc.with_ymd_and_hms(2026, 1, 1, 0, id as u32, 0).unwrap(),

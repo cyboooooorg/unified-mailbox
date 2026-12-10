@@ -317,6 +317,7 @@ impl JobRepository for InMemoryJobs {
                 done: 0,
                 failed: 0,
                 total: job.total,
+                counters: Default::default(),
             },
             error: None,
             created_at: job.created_at,
