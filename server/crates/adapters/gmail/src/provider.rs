@@ -420,9 +420,10 @@ impl MailProvider for GmailProvider {
     }
 
     async fn inventory(&self, limit: usize) -> Result<Inventory, MailProviderError> {
+        // Reloaded: a label made after the cache loaded must be listed.
         let user_labels: Vec<Label> = self
             .labels
-            .user_labels()
+            .reloaded_user_labels()
             .await?
             .into_iter()
             .filter(|l| !is_own(&l.name))

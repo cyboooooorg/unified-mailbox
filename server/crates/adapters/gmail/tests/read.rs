@@ -516,6 +516,52 @@ async fn inventory_sends_label_ids_and_include_spam_trash() {
     provider.inventory(10).await.unwrap();
 }
 
+#[tokio::test]
+async fn inventory_lists_a_label_created_after_the_cache_loaded() {
+    let env = env().await;
+    let provider = open(&env).await;
+    // The first inventory loads the label cache.
+    Mock::given(method("GET"))
+        .and(path(LABELS_PATH))
+        .respond_with(json(200, LABELS))
+        .up_to_n_times(1)
+        .mount(&env.server)
+        .await;
+    mount_all_ids(&env.server, &[], false).await;
+    mount_empty_label_listings(&env.server).await;
+    provider.inventory(100).await.unwrap();
+
+    // A label made since: the next inventory lists it.
+    let mut with_new: Value = serde_json::from_str(LABELS).unwrap();
+    with_new["labels"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "Label_20", "name": "Fresh", "type": "user"}));
+    let with_new = with_new.to_string();
+    Mock::given(method("GET"))
+        .and(path(LABELS_PATH))
+        .respond_with(json(200, &with_new))
+        .mount(&env.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param("labelIds", "Label_20"))
+        .and(query_param("includeSpamTrash", "true"))
+        .respond_with(json(200, &ids(&["m9"])))
+        .with_priority(1)
+        .expect(1)
+        .mount(&env.server)
+        .await;
+    mount_all_ids(&env.server, &["m9"], false).await;
+
+    let inventory = provider.inventory(100).await.unwrap();
+
+    assert_eq!(
+        inventory.mails[0].location,
+        Some(Location::Folder(FolderPath::parse("Fresh").unwrap()))
+    );
+}
+
 // --- fetch --------------------------------------------------------------
 
 #[tokio::test]

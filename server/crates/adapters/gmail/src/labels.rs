@@ -197,6 +197,13 @@ impl LabelCache {
         Ok(labels.into_iter().filter(|l| l.user).collect())
     }
 
+    /// The user labels, reloaded from Gmail first: a label created since
+    /// the cache loaded is listed too.
+    pub(crate) async fn reloaded_user_labels(&self) -> Result<Vec<Label>, MailProviderError> {
+        let (labels, _) = self.snapshot(true).await?;
+        Ok(labels.into_iter().filter(|l| l.user).collect())
+    }
+
     /// The `Mailbot/<key>` labels with their keys, in label-name order;
     /// the lock is not among them.
     pub(crate) async fn tag_labels(&self) -> Result<Vec<(Label, String)>, MailProviderError> {
