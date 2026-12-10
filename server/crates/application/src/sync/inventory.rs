@@ -1354,6 +1354,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn count_and_walk_agree_over_several_pages() {
+        let f = reconciling().await;
+        let n = 2_500;
+        // Two stored rows share one message key, one on the first page,
+        // one on the last; the listing holds a single entry under that
+        // key, with another id.
+        let shared = MessageKey::new("<shared@example.test>").unwrap();
+        let twin = async |id: &str| {
+            let stored = seed_keyed(
+                &f,
+                id,
+                Location::Inbox,
+                t0() - hours(24 * 30),
+                Some(false),
+                None,
+                Some(shared.clone()),
+            )
+            .await;
+            f.provider.remove_from_box(id);
+            stored
+        };
+        let first = twin("dupA").await;
+        let mut ids = Vec::new();
+        for i in 0..n {
+            let location = if i % 10 == 0 {
+                Location::Trash
+            } else {
+                Location::Inbox
+            };
+            ids.push(seed_range(&f, i..i + 1, location).await[0]);
+        }
+        let second = twin("dupB").await;
+        let mut entry = mail("dupNew", Location::Inbox, t0());
+        entry.meta.account = f.id();
+        entry.meta.is_read = Some(false);
+        entry.message_key = Some(shared);
+        f.provider.insert(entry);
+
+        // Absent: 100 healthy rows (i % 25 == 3) and 50 in the trash
+        // (i % 50 == 10); every other of them marked 13 h ago.
+        let mut old = Vec::new();
+        let mut fresh = Vec::new();
+        for i in 0..n {
+            let healthy = i % 25 == 3 && i % 10 != 0;
+            let trash = i % 50 == 10;
+            if !healthy && !trash {
+                continue;
+            }
+            f.provider.remove_from_box(&format!("id{i}"));
+            if (i / 25) % 2 == 0 {
+                mark(&f, ids[i], t0() - hours(13)).await;
+                old.push(ids[i]);
+            } else {
+                fresh.push(ids[i]);
+            }
+        }
+        // The second twin has no entry left: it is missing too.
+        fresh.push(second);
+
+        let healthy_missing = (0..n).filter(|i| i % 25 == 3 && i % 10 != 0).count() + 1;
+        let kept = n + 2 - (0..n).filter(|i| i % 10 == 0).count();
+        let counts = done(&f).await;
+        let state = prune_of(&f);
+        assert_eq!(state.status, PruneStatus::Done);
+        assert_eq!(
+            (state.kept as usize, state.missing as usize),
+            (kept, healthy_missing)
+        );
+        assert_eq!(counts.prune.pruned, old.len() as u64);
+        assert_eq!(counts.prune.waiting, fresh.len() as u64);
+        assert_eq!(f.mails.rows().len(), n + 2 - old.len());
+        assert!(old.iter().all(|&id| !stored(&f, id)));
+        assert_eq!(marked(&f, &fresh), fresh.len());
+        assert_eq!(marked(&f, &[first]), 0);
+        assert_eq!(state.removed as usize, old.len());
+    }
+
+    #[tokio::test]
     async fn more_missing_than_accepted_trips_again() {
         let (f, ids) = inbox_rows(100).await;
         remove(&f, 75..100);
