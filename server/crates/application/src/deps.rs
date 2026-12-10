@@ -13,8 +13,9 @@ use crate::mail::MailConnectors;
 use crate::sync::SyncRuntime;
 use ports::{
     AccountRepository, AuditLog, ClassifierSpendRepository, Clock, DeviceRepository, EventBus,
-    JobRepository, KnownSenders, MailRepository, SecretGenerator, SettingsRepository, Sleeper,
-    SyncStateRepository, SyncWaker, TagRepository, TrustedSenderRepository,
+    JobRepository, KnownSenders, MailRepository, ResyncRepository, SecretGenerator,
+    SettingsRepository, Sleeper, SyncStateRepository, SyncWaker, TagRepository,
+    TrustedSenderRepository,
 };
 
 /// What the use cases need, injected by `app`.
@@ -65,6 +66,8 @@ pub struct Deps {
     pub mail_failures: Arc<MailFailures<(AccountId, ProviderMailId)>>,
     /// How far each folder of each account is indexed.
     pub sync_state: Arc<dyn SyncStateRepository>,
+    /// When each account's full resync was asked for, started and done.
+    pub resync: Arc<dyn ResyncRepository>,
     /// `POLL_INTERVAL`, `BACKFILL_DAYS`, `JUNK_DAYS`, `INDEX_DAYS` and
     /// `INDEX_PER_CYCLE`: what the sync loop reads.
     pub sync_policy: SyncPolicy,

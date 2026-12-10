@@ -188,6 +188,16 @@ pub trait MailRepository: Send + Sync {
         listed: &[ProviderMailId],
     ) -> Result<Vec<ReconcileRow>, RepositoryError>;
 
+    /// The account's mails that are not pending, gone ones included, with
+    /// an id greater than `after`, in id order, at most `limit`: one page
+    /// of the inventory a full resync walks.
+    async fn inventory_rows(
+        &self,
+        account: AccountId,
+        after: Option<MailId>,
+        limit: usize,
+    ) -> Result<Vec<ReconcileRow>, RepositoryError>;
+
     /// Writes `update` in one statement when the row still matches
     /// `expected` (location with folder path, provider id, read state),
     /// is not pending, and was not touched by the server at or after

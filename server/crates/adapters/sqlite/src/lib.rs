@@ -9,6 +9,7 @@ mod devices;
 mod fts_tests;
 mod jobs;
 mod mails;
+mod resync;
 #[cfg(test)]
 mod schema_tests;
 mod secret;

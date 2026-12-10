@@ -310,6 +310,10 @@ mod tests {
             .execute(&mut *conn)
             .await
             .unwrap();
+        sqlx::query("DROP TABLE resync")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
         sqlx::query(
             "DELETE FROM _sqlx_migrations WHERE version = (SELECT max(version) FROM _sqlx_migrations)",
         )

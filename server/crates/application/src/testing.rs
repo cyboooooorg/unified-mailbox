@@ -1327,6 +1327,141 @@ mod tests {
         }
     }
 
+    fn at(minute: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 10, 9, minute, 0).unwrap()
+    }
+
+    #[tokio::test]
+    async fn in_memory_resync_without_row_is_default() {
+        let repo = InMemoryResync::new();
+        let a = AccountId::new(1);
+        assert_eq!(
+            ports::ResyncRepository::get(&*repo, a).await.unwrap(),
+            domain::ResyncState::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn in_memory_resync_request_start_done_clears_the_request() {
+        use ports::ResyncRepository;
+        let repo = InMemoryResync::new();
+        let a = AccountId::new(1);
+        repo.request(a, at(1), true).await.unwrap();
+        repo.start(a, at(2)).await.unwrap();
+        repo.start(a, at(3)).await.unwrap();
+        assert_eq!(repo.state(a).started_at, Some(at(2)));
+        repo.done(a, at(2)).await.unwrap();
+        assert_eq!(
+            repo.state(a),
+            domain::ResyncState {
+                last_done_at: Some(at(2)),
+                ..domain::ResyncState::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn in_memory_resync_done_keeps_a_request_made_during_the_run() {
+        use ports::ResyncRepository;
+        let repo = InMemoryResync::new();
+        let a = AccountId::new(1);
+        repo.start(a, at(1)).await.unwrap();
+        repo.request(a, at(2), true).await.unwrap();
+        repo.done(a, at(1)).await.unwrap();
+        assert_eq!(
+            repo.state(a),
+            domain::ResyncState {
+                requested_at: Some(at(2)),
+                classify: true,
+                last_done_at: Some(at(1)),
+                ..domain::ResyncState::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn in_memory_resync_request_keeps_classify_true() {
+        use ports::ResyncRepository;
+        let repo = InMemoryResync::new();
+        let a = AccountId::new(1);
+        repo.request(a, at(1), true).await.unwrap();
+        repo.request(a, at(2), false).await.unwrap();
+        assert!(repo.state(a).classify);
+        assert_eq!(repo.state(a).requested_at, Some(at(2)));
+    }
+
+    #[tokio::test]
+    async fn in_memory_inventory_rows_pages_by_id_skips_pending_keeps_gone() {
+        let mails = InMemoryMails::new();
+        let new = |id: &str, status: Option<domain::ActionStatus>| {
+            let f = fetched(id, 1, Location::Inbox);
+            ports::NewMail {
+                meta: f.meta,
+                message_key: None,
+                body: f.body,
+                source: Location::Inbox,
+                category: None,
+                classification: None,
+                classified_at: None,
+                usage: None,
+                ai_outcome: domain::AiOutcome::NotAsked,
+                action: status.map(|_| domain::PlannedAction::Archive),
+                action_status: status,
+            }
+        };
+        let mut ids = Vec::new();
+        for (name, status) in [
+            ("m1", None),
+            ("m2", Some(domain::ActionStatus::Pending)),
+            ("m3", None),
+            ("m4", None),
+        ] {
+            let ports::Inserted::Stored(id) = mails.insert(new(name, status), None).await.unwrap()
+            else {
+                panic!("not stored");
+            };
+            ids.push(id);
+        }
+        let a = AccountId::new(1);
+        let update = domain::MailUpdate {
+            gone: Some(true),
+            ..domain::MailUpdate::default()
+        };
+        let stored = |name: &str| domain::Stored {
+            provider_id: ProviderMailId::new(name).unwrap(),
+            message_key: None,
+            location: Location::Inbox,
+            is_read: None,
+            received_at: Utc.with_ymd_and_hms(2026, 1, 2, 1, 0, 0).unwrap(),
+            gone: false,
+        };
+        assert!(
+            mails
+                .reconcile(ids[2], &stored("m3"), &update, at(0), at(1), None)
+                .await
+                .unwrap()
+        );
+        let page = |rows: Vec<ReconcileRow>| rows.iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(
+            page(mails.inventory_rows(a, None, 1).await.unwrap()),
+            [ids[0]]
+        );
+        let second = mails.inventory_rows(a, Some(ids[0]), 1).await.unwrap();
+        assert!(second[0].stored.gone);
+        assert_eq!(page(second), [ids[2]]);
+        assert_eq!(
+            page(mails.inventory_rows(a, Some(ids[2]), 1).await.unwrap()),
+            [ids[3]]
+        );
+        assert!(
+            mails
+                .inventory_rows(AccountId::new(2), None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn scripted_classifier_returns_results_in_order() {
         let classifier = ScriptedClassifier::new();
@@ -2222,6 +2357,46 @@ impl MailRepository for InMemoryMails {
         Ok(rows)
     }
 
+    async fn inventory_rows(
+        &self,
+        account: AccountId,
+        after: Option<MailId>,
+        limit: usize,
+    ) -> Result<Vec<ReconcileRow>, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let mut rows = Vec::new();
+        for (id, mail, result) in &state.rows {
+            let now = &state.current[id];
+            let pending =
+                result.is_none() && mail.action_status == Some(domain::ActionStatus::Pending);
+            if mail.meta.account != account
+                || pending
+                || after.is_some_and(|after| id.get() <= after.get())
+            {
+                continue;
+            }
+            rows.push(ReconcileRow {
+                id: *id,
+                stored: domain::Stored {
+                    provider_id: now.provider_id.clone(),
+                    message_key: now.message_key.clone(),
+                    location: now.location.clone(),
+                    is_read: now.is_read,
+                    received_at: mail.meta.received_at,
+                    gone: now.gone_since.is_some(),
+                },
+                subject: mail.meta.subject.clone(),
+                touched_at: now.touched_at,
+            });
+        }
+        rows.sort_by_key(|r| r.id.get());
+        rows.truncate(limit);
+        Ok(rows)
+    }
+
     async fn reconcile(
         &self,
         id: MailId,
@@ -2890,6 +3065,79 @@ impl ports::SyncStateRepository for InMemorySyncState {
             .entry((account, folder))
             .or_default()
             .retry_from = retry_from;
+        Ok(())
+    }
+}
+
+/// A [`ports::ResyncRepository`] in memory, with the SQLite adapter's
+/// rules: the default state until written.
+#[derive(Debug, Default)]
+pub struct InMemoryResync(Mutex<HashMap<AccountId, domain::ResyncState>>);
+
+impl InMemoryResync {
+    pub fn new() -> std::sync::Arc<InMemoryResync> {
+        std::sync::Arc::new(InMemoryResync::default())
+    }
+
+    /// The stored state, the default one when nothing was written.
+    pub fn state(&self, account: AccountId) -> domain::ResyncState {
+        self.0
+            .lock()
+            .unwrap()
+            .get(&account)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Replaces the stored state, as the inventory step would set
+    /// `inventoried_at`.
+    pub fn set(&self, account: AccountId, state: domain::ResyncState) {
+        self.0.lock().unwrap().insert(account, state);
+    }
+}
+
+#[async_trait]
+impl ports::ResyncRepository for InMemoryResync {
+    async fn get(&self, account: AccountId) -> Result<domain::ResyncState, RepositoryError> {
+        Ok(self.state(account))
+    }
+
+    async fn request(
+        &self,
+        account: AccountId,
+        at: DateTime<Utc>,
+        classify: bool,
+    ) -> Result<(), RepositoryError> {
+        let mut map = self.0.lock().unwrap();
+        let state = map.entry(account).or_default();
+        state.requested_at = Some(at);
+        state.classify |= classify;
+        Ok(())
+    }
+
+    async fn start(&self, account: AccountId, at: DateTime<Utc>) -> Result<(), RepositoryError> {
+        let mut map = self.0.lock().unwrap();
+        let state = map.entry(account).or_default();
+        state.started_at.get_or_insert(at);
+        Ok(())
+    }
+
+    async fn done(
+        &self,
+        account: AccountId,
+        started_at: DateTime<Utc>,
+    ) -> Result<(), RepositoryError> {
+        let mut map = self.0.lock().unwrap();
+        let Some(state) = map.get_mut(&account) else {
+            return Ok(());
+        };
+        state.last_done_at = Some(started_at);
+        state.started_at = None;
+        state.inventoried_at = None;
+        if state.requested_at.is_some_and(|at| at <= started_at) {
+            state.requested_at = None;
+            state.classify = false;
+        }
         Ok(())
     }
 }

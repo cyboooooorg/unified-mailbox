@@ -187,6 +187,9 @@ environment variable.
   pending and either have a provider id in the given listing (chunks of
   500) or sit in `inbox` or `junk`, were received at or after `since`
   and are not gone.
+- `inventory_rows` pages the account's non-pending mails by id (`id >
+  after`, `ORDER BY id`, `LIMIT`), gone rows included, with the same row
+  mapping as `reconcile_rows`.
 - `reconcile` is one guarded `UPDATE`: the row must still hold the
   expected location (with its folder path), provider id and read state,
   must not be pending, and `touched_at` must be unset or before
@@ -222,3 +225,12 @@ environment variable.
   the provider adapters serialize their own tokens or passwords. A
   secret that does not decrypt means that account must be reconnected;
   the others keep working.
+
+## Resync state
+
+`impl ResyncRepository for Store` keeps one `resync` row per account
+(0013, removed with the account): `requested_at`, `classify`,
+`started_at`, `inventoried_at` and `last_done_at`. `request` keeps
+`classify` once true; `start` keeps an earlier `started_at`; `done`
+clears the request only when it was made at or before the run's start,
+so a request made during a run stays.

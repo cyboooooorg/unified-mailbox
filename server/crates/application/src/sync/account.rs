@@ -976,6 +976,7 @@ pub(crate) mod tests {
             classifier_identity: crate::testing::classifier_identity(),
             mail_failures: Arc::new(MailFailures::new()),
             sync_state: state.clone(),
+            resync: crate::testing::InMemoryResync::new(),
             sync_policy: policy,
             sync: Arc::default(),
             waker: std::sync::Arc::new(crate::testing::RecordingWaker::new()),

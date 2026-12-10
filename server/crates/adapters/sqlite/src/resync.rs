@@ -1,0 +1,222 @@
+//! `ResyncRepository` over SQLite: one `resync` row per account, created by
+//! the first request or run.
+
+use chrono::{DateTime, Utc};
+use domain::{AccountId, ResyncState};
+use ports::{RepositoryError, ResyncRepository};
+
+use crate::store::Store;
+use crate::time::{from_db, to_db};
+
+fn fail(err: impl std::error::Error + Send + Sync + 'static) -> RepositoryError {
+    RepositoryError(Box::new(err))
+}
+
+fn time(raw: Option<String>) -> Result<Option<DateTime<Utc>>, RepositoryError> {
+    raw.map(|text| {
+        from_db(&text).ok_or_else(|| RepositoryError("stored resync time is invalid".into()))
+    })
+    .transpose()
+}
+
+#[async_trait::async_trait]
+impl ResyncRepository for Store {
+    async fn get(&self, account: AccountId) -> Result<ResyncState, RepositoryError> {
+        type Row = (
+            Option<String>,
+            bool,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let row: Option<Row> = sqlx::query_as(
+            "SELECT requested_at, classify, started_at, inventoried_at, last_done_at \
+             FROM resync WHERE account_id = ?",
+        )
+        .bind(account.get())
+        .fetch_optional(self.read())
+        .await
+        .map_err(fail)?;
+        let Some((requested, classify, started, inventoried, done)) = row else {
+            return Ok(ResyncState::default());
+        };
+        Ok(ResyncState {
+            requested_at: time(requested)?,
+            classify,
+            started_at: time(started)?,
+            inventoried_at: time(inventoried)?,
+            last_done_at: time(done)?,
+        })
+    }
+
+    async fn request(
+        &self,
+        account: AccountId,
+        at: DateTime<Utc>,
+        classify: bool,
+    ) -> Result<(), RepositoryError> {
+        // `SELECT … WHERE EXISTS`: an account deleted meanwhile is a no-op,
+        // not a foreign key error.
+        sqlx::query(
+            "INSERT INTO resync (account_id, requested_at, classify) \
+             SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ?1) \
+             ON CONFLICT (account_id) DO UPDATE SET \
+             requested_at = excluded.requested_at, \
+             classify = classify OR excluded.classify",
+        )
+        .bind(account.get())
+        .bind(to_db(at))
+        .bind(classify)
+        .execute(self.write())
+        .await
+        .map_err(fail)?;
+        Ok(())
+    }
+
+    async fn start(&self, account: AccountId, at: DateTime<Utc>) -> Result<(), RepositoryError> {
+        sqlx::query(
+            "INSERT INTO resync (account_id, started_at) \
+             SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ?1) \
+             ON CONFLICT (account_id) DO UPDATE SET \
+             started_at = coalesce(started_at, excluded.started_at)",
+        )
+        .bind(account.get())
+        .bind(to_db(at))
+        .execute(self.write())
+        .await
+        .map_err(fail)?;
+        Ok(())
+    }
+
+    async fn done(
+        &self,
+        account: AccountId,
+        started_at: DateTime<Utc>,
+    ) -> Result<(), RepositoryError> {
+        // The right-hand sides read the row as it was: `classify` is
+        // decided before `requested_at` is cleared.
+        sqlx::query(
+            "UPDATE resync SET last_done_at = ?2, started_at = NULL, inventoried_at = NULL, \
+             classify = CASE WHEN requested_at <= ?2 THEN 0 ELSE classify END, \
+             requested_at = CASE WHEN requested_at <= ?2 THEN NULL ELSE requested_at END \
+             WHERE account_id = ?1",
+        )
+        .bind(account.get())
+        .bind(to_db(started_at))
+        .execute(self.write())
+        .await
+        .map_err(fail)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+    use crate::schema_tests::account;
+    use crate::store::test_store;
+
+    fn at(minute: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 10, 9, minute, 0).unwrap()
+    }
+
+    async fn store_with_account() -> (Store, tempfile::TempDir, AccountId) {
+        let (store, dir) = test_store().await;
+        let a = account(store.write(), "gmail", "alice@example.test")
+            .await
+            .unwrap();
+        (store, dir, AccountId::new(a))
+    }
+
+    #[tokio::test]
+    async fn get_without_row_is_default() {
+        let (store, _dir, a) = store_with_account().await;
+        assert_eq!(store.get(a).await.unwrap(), ResyncState::default());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn request_then_start_then_done_clears_the_request() {
+        let (store, _dir, a) = store_with_account().await;
+        store.request(a, at(1), true).await.unwrap();
+        store.start(a, at(2)).await.unwrap();
+        assert_eq!(
+            store.get(a).await.unwrap(),
+            ResyncState {
+                requested_at: Some(at(1)),
+                classify: true,
+                started_at: Some(at(2)),
+                ..ResyncState::default()
+            }
+        );
+        // A second start keeps the first one: the run resumes.
+        store.start(a, at(3)).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap().started_at, Some(at(2)));
+        sqlx::query("UPDATE resync SET inventoried_at = ?")
+            .bind(to_db(at(4)))
+            .execute(store.write())
+            .await
+            .unwrap();
+        store.done(a, at(2)).await.unwrap();
+        assert_eq!(
+            store.get(a).await.unwrap(),
+            ResyncState {
+                last_done_at: Some(at(2)),
+                ..ResyncState::default()
+            }
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn done_keeps_a_request_made_during_the_run() {
+        let (store, _dir, a) = store_with_account().await;
+        store.start(a, at(1)).await.unwrap();
+        store.request(a, at(2), true).await.unwrap();
+        store.done(a, at(1)).await.unwrap();
+        assert_eq!(
+            store.get(a).await.unwrap(),
+            ResyncState {
+                requested_at: Some(at(2)),
+                classify: true,
+                last_done_at: Some(at(1)),
+                ..ResyncState::default()
+            }
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn request_keeps_classify_true() {
+        let (store, _dir, a) = store_with_account().await;
+        store.request(a, at(1), true).await.unwrap();
+        store.request(a, at(2), false).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert!(state.classify);
+        assert_eq!(state.requested_at, Some(at(2)));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn row_removed_with_its_account() {
+        let (store, _dir, a) = store_with_account().await;
+        store.request(a, at(1), false).await.unwrap();
+        sqlx::query("DELETE FROM accounts WHERE id = ?")
+            .bind(a.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM resync")
+            .fetch_one(store.read())
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        // A write for the missing account does nothing.
+        store.request(a, at(2), true).await.unwrap();
+        store.start(a, at(2)).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap(), ResyncState::default());
+        store.close().await;
+    }
+}

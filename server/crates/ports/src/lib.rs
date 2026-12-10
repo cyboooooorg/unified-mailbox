@@ -17,6 +17,7 @@
 //! - [`devices`]: [`DeviceRepository`], paired devices and pairing codes.
 //! - [`jobs`]: [`JobRepository`], long operations and their progress.
 //! - [`events`]: [`EventBus`], events pushed to the clients.
+//! - [`resync`]: [`ResyncRepository`], when each account's full resync ran.
 //! - [`senders`]: [`TrustedSenderRepository`] and [`KnownSenders`], the
 //!   trusted patterns and the senders the mailbox vouches for.
 //! - [`settings`]: [`SettingsRepository`], the user's settings.
@@ -35,6 +36,7 @@ pub mod events;
 pub mod jobs;
 pub mod mail_provider;
 pub mod mails;
+pub mod resync;
 pub mod secret;
 pub mod secrets;
 pub mod senders;
@@ -53,6 +55,7 @@ pub use events::*;
 pub use jobs::*;
 pub use mail_provider::*;
 pub use mails::*;
+pub use resync::*;
 pub use secret::*;
 pub use secrets::*;
 pub use senders::*;
