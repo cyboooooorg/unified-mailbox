@@ -309,8 +309,14 @@ impl<'a> Run<'a> {
             self.remainder = true;
             return Step::Next;
         }
-        self.relabels += 1;
-        self.label(&row.provider_id, key).await
+        // Only a written label counts toward the cap: a failed write is
+        // counted `label_failed` and is not a remainder.
+        let labeled = self.counts.labeled;
+        let step = self.label(&row.provider_id, key).await;
+        if self.counts.labeled > labeled {
+            self.relabels += 1;
+        }
+        step
     }
 
     /// Writes the label of `key`: counted `labeled`, or `label_failed`.
@@ -342,7 +348,6 @@ impl<'a> Run<'a> {
             self.remainder = true;
             return Ok(Step::Next);
         }
-        self.classifications += 1;
         let fetched = match self.provider.fetch(&row.provider_id).await {
             Ok(fetched) => fetched,
             Err(MailProviderError::NotFound) => return Ok(Step::Next),
@@ -364,7 +369,21 @@ impl<'a> Run<'a> {
         )
         .await
         {
-            Judged::Done(judgment) => judgment,
+            Judged::Done(judgment) => {
+                // Only a classifier call made counts toward the cap: a
+                // failed or missing fetch does not.
+                if matches!(
+                    judgment.outcome,
+                    AiOutcome::Classified
+                        | AiOutcome::Refused
+                        | AiOutcome::Truncated
+                        | AiOutcome::Rejected
+                        | AiOutcome::Failed
+                ) {
+                    self.classifications += 1;
+                }
+                judgment
+            }
             Judged::Defer(_) => {
                 self.classifying = Classifying::Waiting;
                 self.remainder = true;
@@ -1072,6 +1091,83 @@ mod tests {
         }
         let counts = done(&f, false).await;
         assert_eq!(counts.simulated, RELABEL_PER_PASS as u64 + 1);
+    }
+
+    #[tokio::test]
+    async fn failed_labels_stay_out_of_the_relabel_cap() {
+        let f = checking().await;
+        // Three rows past the cap; the first two writes fail.
+        for i in 0..RELABEL_PER_PASS + 3 {
+            stored(&f, &format!("m{i}"), tagged("work"), None).await;
+        }
+        f.provider.fail_on("set_tag", failed());
+        f.provider.fail_on("set_tag", failed());
+        let outcome = run(&f, false).await;
+        let LabelOutcome::Continue(counts) = outcome else {
+            panic!("not continued: {outcome:?}");
+        };
+        // A cap spent by the failures would stop at 498 labels.
+        assert_eq!(counts.labeled, RELABEL_PER_PASS as u64);
+        assert_eq!(counts.label_failed, 2);
+        assert_eq!(set_tags(&f).len(), RELABEL_PER_PASS + 2);
+        assert_eq!(
+            f.provider
+                .mail(&format!("m{}", RELABEL_PER_PASS + 2))
+                .unwrap()
+                .tag,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_fetches_stay_out_of_the_classify_cap() {
+        let mut f = checking().await;
+        f.deps.sync_policy.index_per_cycle = 1;
+        let failing = stored(&f, "m1", None, None).await;
+        let gone = stored(&f, "m2", None, None).await;
+        let classified = stored(&f, "m3", None, None).await;
+        let left = stored(&f, "m4", None, None).await;
+        f.provider.fail_on("fetch", failed());
+        f.provider.fail_on("fetch", MailProviderError::NotFound);
+        f.classifier.push(answer("work"));
+        let outcome = run(&f, true).await;
+        let LabelOutcome::Continue(counts) = outcome else {
+            panic!("not continued: {outcome:?}");
+        };
+        assert_eq!(
+            counts,
+            LabelCounts {
+                classified: 1,
+                labeled: 1,
+                label_failed: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert_eq!(category(&f, failing), None);
+        assert_eq!(category(&f, gone), None);
+        assert_eq!(category(&f, classified), tagged("work"));
+        assert_eq!(category(&f, left), None);
+        assert_eq!(f.classifier.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rejected_counts_toward_the_classify_cap() {
+        let mut f = checking().await;
+        f.deps.sync_policy.index_per_cycle = 1;
+        stored(&f, "m1", None, None).await;
+        let left = stored(&f, "m2", None, None).await;
+        f.classifier.push(Err(ClassifierError::Rejected {
+            detail: "bad".to_owned(),
+            usage: None,
+        }));
+        f.classifier.push(answer("work"));
+        let outcome = run(&f, true).await;
+        assert!(
+            matches!(outcome, LabelOutcome::Continue(counts) if counts.label_failed == 1),
+            "{outcome:?}"
+        );
+        assert_eq!(category(&f, left), None);
+        assert_eq!(f.classifier.requests().len(), 1);
     }
 
     #[tokio::test]
