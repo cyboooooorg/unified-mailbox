@@ -284,7 +284,7 @@ impl InventoryReconcile {
                 );
                 counts.failed = true;
                 deps.resync
-                    .pruned(account.id, &skipped(reconcile_from), false)
+                    .pruned(account.id, &skipped(deps.clock.now()), false)
                     .await?;
                 return Ok(InventoryOutcome::Done(counts));
             }
@@ -328,6 +328,7 @@ impl InventoryReconcile {
         // The breaker's count: only a complete presence concludes absence.
         let mut state = skipped(reconcile_from);
         let mut clear_accepted = false;
+        let mut counted = (0, 0);
         if complete.present {
             let Some((kept, missing)) = count(deps, account, &index, stop).await? else {
                 return Ok(InventoryOutcome::Cut(counts));
@@ -343,6 +344,7 @@ impl InventoryReconcile {
                 missing,
                 ..state
             };
+            counted = (kept, missing);
             clear_accepted = !breaker(kept, missing, None);
             if breaker(kept, missing, accepted) {
                 warn!(
@@ -362,6 +364,9 @@ impl InventoryReconcile {
 
         let mut used = HashSet::new();
         let mut after = None;
+        // Rows removed that the breaker counts: the confirmation is spent
+        // once the numbers left no longer need it.
+        let mut removed_counted = 0;
         loop {
             let rows = deps.mails.inventory_rows(account.id, after, PAGE).await?;
             let Some(last) = rows.last() else {
@@ -401,6 +406,9 @@ impl InventoryReconcile {
                 }
                 if pruned {
                     counts.prune.pruned += 1;
+                    if counts_for_breaker(&row.stored.location) {
+                        removed_counted += 1;
+                    }
                 } else if found.is_none() && complete.present {
                     counts.prune.waiting += 1;
                 }
@@ -413,7 +421,16 @@ impl InventoryReconcile {
         if state.status == PruneStatus::Done {
             state.removed = counts.prune.pruned;
             state.waiting = counts.prune.waiting;
+            // The numbers left after the removal decide whether the
+            // confirmation is still needed.
+            let (kept, missing) = counted;
+            clear_accepted = !breaker(
+                kept.saturating_sub(removed_counted),
+                missing.saturating_sub(removed_counted),
+                None,
+            );
         }
+        state.at = deps.clock.now();
         deps.resync
             .pruned(account.id, &state, clear_accepted)
             .await?;
@@ -424,7 +441,7 @@ impl InventoryReconcile {
 #[cfg(test)]
 mod tests {
     use domain::{ActionStatus, AuditAction, FolderPath, Location, Mode};
-    use ports::ActionResult;
+    use ports::{ActionResult, Clock};
 
     use super::*;
     use crate::sync::account::tests::{
@@ -931,6 +948,16 @@ mod tests {
             // id0 was marked 13 h ago and is still absent; id1 is absent.
             mark(&f, ids[0], t0() - hours(13)).await;
             remove(&f, 0..2);
+            let mut before = skipped(t0());
+            before.status = PruneStatus::Done;
+            before.accepted = Some(25);
+            f.resync.set(
+                f.id(),
+                domain::ResyncState {
+                    prune: Some(before),
+                    ..Default::default()
+                },
+            );
             match case {
                 Case::Cut => f.provider.cut_inventory(InventoryComplete {
                     present: false,
@@ -959,7 +986,7 @@ mod tests {
                     missing: 0,
                     removed: 0,
                     waiting: 0,
-                    accepted: None,
+                    accepted: Some(25),
                     total: 0,
                 }
             );
@@ -1086,7 +1113,10 @@ mod tests {
         // id0 moved, id1 back after a mark.
         f.provider.set_box_location("id0", Location::Archive);
         mark(&f, ids[1], t0() - hours(1)).await;
+        // id2 was read in the mailbox: the read state is written anyway.
+        f.provider.set_box_read("id2", true);
         let counts = done(&f).await;
+        assert_eq!(row(&f, ids[2]).is_read, Some(true));
         assert_eq!(marked(&f, &ids[75..99]), 0);
         assert!(stored(&f, ids[99]));
         assert!(pruned_entries(&f).is_empty());
@@ -1234,23 +1264,93 @@ mod tests {
         assert_eq!(state2.status, PruneStatus::Done);
         assert_eq!(state2.accepted, Some(25));
 
-        // Run 3: removed; the count before removal still sees 25.
+        // Run 3: removed; the count before removal still sees 25, the
+        // confirmation is spent once they are gone.
         at(&f, 14);
         let counts = done(&f).await;
         assert_eq!(counts.prune.pruned, 25);
         assert_eq!(f.mails.rows().len(), 75);
         let state3 = prune_of(&f);
         assert_eq!((state3.missing, state3.removed), (25, 25));
-        assert_eq!(state3.accepted, Some(25));
+        assert_eq!(state3.accepted, None);
         assert_eq!(state3.total, 25);
 
-        // Run 4: nothing missing, the confirmation is no longer needed.
+        // Run 4: nothing missing.
         at(&f, 15);
         done(&f).await;
         let state4 = prune_of(&f);
         assert_eq!(state4.status, PruneStatus::Done);
         assert_eq!((state4.kept, state4.missing), (75, 0));
         assert_eq!(state4.accepted, None);
+    }
+
+    #[tokio::test]
+    async fn spent_confirmation_does_not_cover_a_later_short_listing() {
+        let (f, ids) = inbox_rows(100).await;
+        remove(&f, 75..100);
+        done(&f).await;
+        assert!(
+            f.resync
+                .accept_prune(f.id(), 25, accept_entry())
+                .await
+                .unwrap()
+        );
+        at(&f, 1);
+        done(&f).await;
+        at(&f, 14);
+        done(&f).await;
+        assert_eq!(f.mails.rows().len(), 75);
+
+        // 25 healthy mails missing from a short complete listing.
+        remove(&f, 50..75);
+        at(&f, 15);
+        let counts = done(&f).await;
+        assert!(counts.prune.suspended);
+        assert_eq!(marked(&f, &ids[50..75]), 0);
+        let state = prune_of(&f);
+        assert_eq!(state.status, PruneStatus::Suspended);
+        assert_eq!((state.kept, state.missing), (75, 25));
+    }
+
+    /// Reads the clock at every check, moving it on: the run's end is
+    /// later than its start.
+    struct TickingStop(std::sync::Arc<crate::testing::FixedClock>);
+
+    impl ports::StopSignal for TickingStop {
+        fn stopped(&self) -> bool {
+            self.0.advance(hours(1));
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn state_at_is_when_the_run_ended() {
+        let (f, _) = inbox_rows(3).await;
+        InventoryReconcile::new(f.deps.clone())
+            .execute(
+                &f.account,
+                f.provider.as_ref(),
+                &TickingStop(f.clock.clone()),
+            )
+            .await
+            .unwrap();
+        let state = prune_of(&f);
+        assert_eq!(state.status, PruneStatus::Done);
+        assert_eq!(state.at, f.clock.now());
+        assert!(state.at > t0() + hours(3));
+
+        // The failed branch writes at its own time too.
+        f.clock.set(t0());
+        f.provider.fail_on(
+            "inventory",
+            MailProviderError::Rejected {
+                detail: "bad".to_owned(),
+            },
+        );
+        f.clock.set(t0() + hours(40));
+        done(&f).await;
+        assert_eq!(prune_of(&f).status, PruneStatus::Skipped);
+        assert_eq!(prune_of(&f).at, t0() + hours(40));
     }
 
     #[tokio::test]
