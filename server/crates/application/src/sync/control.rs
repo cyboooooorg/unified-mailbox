@@ -202,6 +202,10 @@ impl RequestResync {
         let Some(prune) = state.prune.filter(|p| p.status == PruneStatus::Suspended) else {
             return;
         };
+        if prune.accepted == Some(prune.missing) {
+            // Already confirmed at that number: nothing changes, so no entry.
+            return;
+        }
         let before = prune
             .accepted
             .map_or(AuditValue::Null, |n| AuditValue::Int(n as i64));
@@ -510,14 +514,29 @@ mod tests {
     async fn confirm_accepts_only_suspended_accounts() {
         let (f, _, _) = setup();
         let (suspended, done) = two_accounts(&f).await;
+        let third = crate::sync::account::tests::connect(&f.accounts, "third@example.test").await;
+        let skipped = third.id;
+        f.resync.set(
+            skipped,
+            domain::ResyncState {
+                prune: Some(prune_state(domain::PruneStatus::Skipped, 25)),
+                ..Default::default()
+            },
+        );
         let id = RequestResync::new(f.deps.clone())
             .execute(&device_actor(), true)
             .await
             .unwrap();
         assert_eq!(f.resync.state(suspended).prune.unwrap().accepted, Some(25));
         assert_eq!(f.resync.state(done).prune.unwrap().accepted, None);
+        assert_eq!(f.resync.state(skipped).prune.unwrap().accepted, None);
         let entries = f.resync.audit();
         assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].account_id, Some(suspended));
+        assert_eq!(
+            entries[0].resource_label.as_deref(),
+            Some("me@example.test")
+        );
         assert_eq!(entries[0].resource, Resource::Account);
         assert_eq!(entries[0].action, AuditAction::Updated);
         assert_eq!(entries[0].actor.id, Some("7".to_owned()));
@@ -545,8 +564,28 @@ mod tests {
         assert!(f.resync.state(done).requested_at.is_some());
         assert_eq!(
             f.jobs.get(id).await.unwrap().unwrap().progress.total,
-            Some(2)
+            Some(3)
         );
+    }
+
+    #[tokio::test]
+    async fn confirm_skips_an_account_already_accepted_at_its_missing() {
+        let (f, _, _) = setup();
+        let mut state = prune_state(domain::PruneStatus::Suspended, 25);
+        state.accepted = Some(25);
+        f.resync.set(
+            f.id(),
+            domain::ResyncState {
+                prune: Some(state),
+                ..Default::default()
+            },
+        );
+        RequestResync::new(f.deps.clone())
+            .execute(&device_actor(), true)
+            .await
+            .unwrap();
+        assert_eq!(f.resync.state(f.id()).prune.unwrap().accepted, Some(25));
+        assert!(f.resync.audit().is_empty());
     }
 
     #[tokio::test]
