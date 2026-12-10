@@ -25,11 +25,16 @@ absence; `RequestResync` accepts a suspended prune; `http` exposes
 
 ## Global Constraints
 
-- `PRUNE_DELAY` = 12 h; `PRUNE_MAX_SHARE` = 10 % (strict `>`, integer
+- `PRUNE_DELAY` = 12 h; `PRUNE_MAX_SHARE_PERCENT` = 10 (strict `>`, integer
   arithmetic `kept_missing * 10 > kept`); `PRUNE_MIN_MISSING` = 20;
   lock mirror `locate` cap = 50 per pass and account.
 - Breaker counts rows outside `Trash` and `Junk` only, gone rows
   included on both sides; `kept == 0` never trips.
+- The prune (count, breaker, marking, removal) needs `complete.present`
+  and a non-empty inventory, nothing else: `locations` or `read` false
+  do not stop it, since the absence rule only reads `present` (as the
+  `gone` marking does today). `Skipped` means failed, empty or
+  `present` false (spec).
 - No provider write anywhere in this change; the prune runs in dry-run.
 - Audit: removal = action `pruned`, actor `Actor::system(SystemTask::Prune)`,
   resource `Mail`, id the mail id, label the subject, account id,
@@ -78,6 +83,8 @@ absence; `RequestResync` accepts a suspended prune; `http` exposes
 - Modify: `server/crates/domain/src/audit.rs` (`AuditAction::Pruned`
   `"pruned"`, `SystemTask::Prune` `"prune"`)
 - Modify: `server/crates/domain/src/resync.rs` (`ResyncState.prune`)
+- Modify: `server/crates/adapters/sqlite/src/mails.rs` (`reconcile_row`
+  reads `gone_since` as a time, `RECONCILE_COLUMNS` already selects it)
 - Modify: every caller of `Stored.gone` / `ReconcileStep` (application
   `sync/reconcile.rs:150` match, tests, fakes) so the workspace builds
 
@@ -106,8 +113,8 @@ absence; `RequestResync` accepts a suspended prune; `http` exposes
       pub kept: u64, pub missing: u64, pub removed: u64, pub waiting: u64,
       pub accepted: Option<u64>, pub total: u64 }` (Clone, Debug,
       PartialEq, Eq)
-  - `ResyncState.prune: Option<PruneState>` (`None` until the first run
-    writes one, or a total exists; see task 2).
+  - `ResyncState.prune: Option<PruneState>`: `None` until a run writes
+    a status (task 2).
 
 - [ ] **Step 1: Write the failing tests** (in `prune.rs` and
   `reconcile.rs` test modules)
@@ -141,6 +148,8 @@ absence; `RequestResync` accepts a suspended prune; `http` exposes
 // inventory_step(gone(t0), Some(found), complete, t0 + 13h) clears gone (unchanged rule)
 // PruneStatus code round-trip; AuditAction::Pruned.code() == "pruned";
 // SystemTask::Prune.code() == "prune"
+// sqlite mails.rs: inventory_rows_carries_gone_since (a row marked gone
+// at t0 comes back with stored.gone_since == Some(t0))
 ```
 
 - [ ] **Step 2: Run** `cargo test -p domain` — Expected: FAIL (items not
@@ -156,8 +165,7 @@ absence; `RequestResync` accepts a suspended prune; `http` exposes
 
 - Create: `server/crates/adapters/sqlite/migrations/0015_prune.sql`
 - Modify: `server/crates/ports/src/mails.rs`, `ports/src/resync.rs`
-- Modify: `server/crates/adapters/sqlite/src/mails.rs`
-  (`RECONCILE_COLUMNS`/`reconcile_row` carry `gone_since`; `prune`;
+- Modify: `server/crates/adapters/sqlite/src/mails.rs` (`prune`,
   `mark_gone`), `adapters/sqlite/src/resync.rs`
 - Modify: `server/crates/application/src/testing.rs` (`InMemoryMails`,
   `InMemoryResync`)
@@ -174,7 +182,8 @@ absence; `RequestResync` accepts a suspended prune; `http` exposes
     the expected one, `action_status IS NOT 'pending'`, `touched_at IS
     NULL OR touched_at < reconcile_from`; in the same transaction
     writes `audit` and `UPDATE resync SET pruned_total = pruned_total +
-    1` for the row's account (inserting the `resync` row if missing).
+    1` for the row's account (`INSERT ... ON CONFLICT DO UPDATE`: the
+    row normally exists, a run being in progress).
     `false` when nothing was deleted (no audit, no increment).
   - `MailRepository::mark_gone(&self, id: MailId, at: DateTime<Utc>,
     expected_locked: (bool, bool)) -> Result<bool, RepositoryError>` —
@@ -208,8 +217,8 @@ absence; `RequestResync` accepts a suspended prune; `http` exposes
   - `prune_removes_row_fts_entry_writes_audit_and_counts_total`: seed a
     row gone since `t0` with a searchable subject; `prune(.., t0, rf,
     entry)` → `true`; row gone, FTS match empty, one audit row action
-    `pruned` actor `system`, `get(account).prune` total… (total read
-    via a raw `SELECT pruned_total`) `== 1`.
+    `pruned` actor `system`, and `SELECT pruned_total FROM resync`
+    `== 1` (`get().prune` stays `None`: no status written yet).
   - `prune_refuses_each_guard`: other `gone_since` → `false`;
     `action_status = 'pending'` → `false`; `touched_at >= rf` →
     `false`; in each case the row stays, no audit, total 0.
@@ -222,7 +231,6 @@ absence; `RequestResync` accepts a suspended prune; `http` exposes
     `pruned(.., false)` keeps `accepted`; `pruned(.., true)` clears it;
     `start`/`done` keep every prune column.
   - `migration_0015_keeps_audit_rows_and_accepts_pruned`.
-  - `inventory_rows_carries_gone_since`.
 - [ ] **Step 2: Run** `cargo test -p sqlite` — Expected: FAIL.
 - [ ] **Step 3: Implement** the migration, ports and SQLite methods;
   mirror them in `InMemoryMails` (prune also bumps a per-account total
@@ -262,21 +270,29 @@ absence; `RequestResync` accepts a suspended prune; `http` exposes
 
 Flow in `InventoryReconcile::run` (spec "Inventory"):
 
-1. Inventory error / cut flags / empty over stored rows: as today; if
-   the run gets to its end (`Done`), write `PruneState { status:
-   Skipped, kept: 0, missing: 0, removed: 0, waiting: 0, .. }` with
-   `clear_accepted: false`. `Ended`/`Cut` write nothing.
-2. Complete (`present`, not emptied): count pass over `inventory_rows`
-   (read only, stop → `Cut`): `kept` = rows with
-   `counts_for_breaker(location)`, `kept_missing` = those unmatched.
+1. Inventory failed (non-ending error), `present` false, or empty over
+   stored rows: as today (the walk still writes what the other flags
+   allow); when the outcome is `Done`, write `PruneState { status:
+   Skipped, at: now, kept: 0, missing: 0, removed: 0, waiting: 0, .. }`
+   with `clear_accepted: false`. `Ended`/`Cut` write nothing. The
+   `failed` branch returns `Done` early today: write the state there
+   too.
+2. `present` true and not emptied: count pass over `inventory_rows`
+   (read only, `match_page`, stop → `Cut`): `kept` = rows with
+   `counts_for_breaker(&row.stored.location)`, `kept_missing` = those
+   unmatched. `locations`/`read` false do not matter here. The empty
+   check moves before the count (an empty `inventory.mails` with at
+   least one stored row).
 3. `accepted` = `ResyncState.prune.and_then(|p| p.accepted)` read via
    `deps.resync.get`. `breaker(kept, kept_missing, accepted)`:
    - trips → warn `prune_suspended`, `counts.prune.suspended = true`,
-     walk with `complete.present = false`; state `Suspended`.
+     walk with `complete.present = false`; state `Suspended { kept,
+     missing: kept_missing, removed: 0, waiting: 0 }`.
    - holds → walk; `Prune` → `mails.prune(row.id, gone_since,
      reconcile_from, entry)`, `true` → `pruned += 1`; an absent row not
-     pruned (marked now, or not old enough) → `waiting += 1`; state
-     `Done { removed: pruned, waiting }`.
+     pruned (marked now, not old enough, or refused by a guard) →
+     `waiting += 1`; state `Done { kept, missing: kept_missing,
+     removed: pruned, waiting }`.
 4. Walk done → `resync.pruned(account, &state, clear_accepted)` with
    `clear_accepted = !breaker(kept, kept_missing, None)`.
 5. Info log when `pruned + waiting > 0`.
@@ -285,9 +301,11 @@ Flow in `InventoryReconcile::run` (spec "Inventory"):
   existing fixture helpers `seed`, `seed_keyed`, `t0`, `hours`,
   `StopFlag`, and a fixture with 40 rows `id0..id39` outside trash,
   keys `<k0>..<k39>`, ported from `tests/test_prune_gone.py`):
-  - `incomplete_inventory_skips_prune` (also `cut`, `failed` → no
-    state since `failed` returns `Done`: assert `Skipped`; empty over
-    stored → `Skipped`, nothing marked);
+  - `incomplete_inventory_skips_prune`: `present` false, `failed`,
+    and empty over stored rows each → state `Skipped`, nothing marked
+    or removed (Review Focus 2);
+  - `locations_cut_still_prunes`: `present` true, `locations` false →
+    the count, the breaker and the removal run; no location written;
   - `moved_mail_matched_by_key_is_not_missing` (id2 listed as `new2`
     with `<k2>`; id0, id1 absent → marked, `prune_waiting == 2`);
   - `second_pass_under_twelve_hours_removes_nothing`;
@@ -304,10 +322,13 @@ Flow in `InventoryReconcile::run` (spec "Inventory"):
     others intact but id0 → all 41 marked; 13 h later all removed;
     breaker still trips when 25 of the others go);
   - `gone_rows_count_on_both_sides`;
-  - `accepted_prunes_then_clears` (suspended with 25; accept; run →
-    marked (or removed if old), state `Done`, accepted kept while still
-    needed; once removed, next run clears `accepted`; 26 missing with
-    25 accepted → `Suspended { missing: 26 }`);
+  - `accepted_prunes_then_clears`: 25 of 100 missing → `Suspended`;
+    accept 25; run 2 → the 25 marked, state `Done`, `accepted` kept
+    (25 would still trip without it); run 3, 13 h later → the 25
+    removed, `accepted` still kept (the count before removal still
+    sees 25); run 4 → nothing missing, `accepted` cleared. Variant:
+    after accepting 25, 26 missing → `Suspended { missing: 26 }`,
+    nothing marked;
   - `touched_or_pending_row_not_removed`;
   - `stop_during_count_or_walk_writes_no_state` and
     `cut_after_removal_keeps_total` (Review Focus 1);
@@ -368,7 +389,7 @@ state(&row))`, no audit, info `lock_gone`; `Reconnect`/`Unavailable` →
 - Modify: `server/crates/application/src/sync/control.rs`
   (`RequestResync::execute`)
 - Modify: `server/crates/application/src/accounts/list_accounts.rs`
-  (`AccountList`)
+  (`AccountList`), `application/src/accounts/set_history.rs`
 - Modify: `server/crates/http/src/sync.rs`, `http/src/accounts.rs`
 - Modify: `server/crates/app` wiring only if signatures require it
 - Regenerate: `api/openapi.json` and the client's generated code (use
@@ -384,10 +405,16 @@ state(&row))`, no audit, info `lock_gone`; `Reconnect`/`Unavailable` →
     `Suspended`, `accept_prune(account, missing, entry)` with the
     device's audit entry (resource `Account`, id the account id,
     action `Updated`, `Changes::diff([("prune_accepted", before,
-    after)])`). An `Err` there is logged (`code = "storage"`) and the
+    after)])` with `AuditValue::Null` or `AuditValue::Int`). An `Err` there is logged (`code = "storage"`) and the
     request goes on.
   - `AccountList.prune: HashMap<AccountId, PruneState>` filled from
     `deps.resync.get(id)` per account.
+  - `SetHistory` (`application/src/accounts/set_history.rs`) returns
+    the prune state with the account, read the same way:
+    `set_account_history` also answers an `AccountDto`.
+  - `impl From<Account> for AccountDto` becomes `AccountDto::new(account:
+    Account, prune: Option<PruneState>) -> AccountDto`, used by both
+    handlers.
   - `PruneStateDto { status: PruneStatusDto, at, kept, missing,
     removed, waiting, accepted: Option<u64> (required, nullable), total }`,
     `PruneStatusDto` snake_case `done | suspended | skipped`;
@@ -404,6 +431,7 @@ state(&row))`, no audit, info `lock_gone`; `Reconnect`/`Unavailable` →
   one `accept_prune`, one audit entry by the device, both accounts
   requested); `no_confirm_accepts_nothing`. HTTP —
   `list_accounts_prune_null_then_each_status`;
+  `set_account_history_answers_prune`;
   `request_resync_without_body_still_202`;
   `request_resync_with_confirm_prune_accepts`.
 - [ ] **Step 2: Run** `cargo test -p application control` and

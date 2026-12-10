@@ -212,8 +212,10 @@ The open choices, as the user decided them (2026-12-10):
   - `Suspended`: the breaker tripped; `missing` and `kept` say why;
   - `accepted`: the number of missing mails the user confirmed, or
     none;
-  - `Skipped`: the inventory was cut, failed, empty or not
-    `present`-complete; nothing concluded;
+  - `Skipped`: the inventory failed, came back empty over stored
+    rows, or did not reach every mail (`present` false); nothing
+    concluded. `locations` or `read` false do not skip the prune:
+    absence only reads `present`;
   - `kept` and `missing` are always the breaker's two numbers: rows
     outside trash and junk, and those of them absent (gone rows
     included); `Skipped` has both at 0;
@@ -235,8 +237,10 @@ The open choices, as the user decided them (2026-12-10):
 - `MailRepository::mark_gone(id, at, expected_locked) -> bool` for the
   lock mirror: sets `gone_since` when it is null and the lock state is
   the one read.
-- `ResyncRepository::pruned(account, state)` writes the run's status,
-  time and numbers, never the total; `get` (or a separate read, the
+- `ResyncRepository::pruned(account, state, clear_accepted)` writes the
+  run's status, time and numbers, never the total, and clears
+  `accepted` only when told (a confirmation made during the run is
+  kept unless the run no longer needs it); `get` (or a separate read, the
   builder picks) returns the last `PruneState` with the total.
 - `inventory_rows` already returns gone rows; it must carry
   `gone_since`.
@@ -258,8 +262,8 @@ The open choices, as the user decided them (2026-12-10):
 
 #### Inventory (`InventoryReconcile`)
 
-1. `provider.inventory(500_000)` as today; an error, a cut flag or an
-   empty inventory → as today, plus `PruneState::Skipped`.
+1. `provider.inventory(500_000)` as today; a failure, `present` false
+   or an empty inventory → as today, plus `PruneState::Skipped`.
 2. **Breaker count**: walk `inventory_rows` once, reading only; for
    each row counted by the breaker, `kept += 1`, and when it is missing
    (by id, then key) `kept_missing += 1`. A stop during the count →
@@ -343,7 +347,8 @@ doc says what it accepts and that the 12 h delay and the inventory
 checks still apply. The doc says when each
 happens, the 12 h delay and the 10 % threshold. `list_accounts` reads
 the state through the resync repository (a read for the client may use
-a query service). `api/openapi.json` and the client's generated code
+a query service); `set_account_history`, which also answers an
+`AccountDto`, does the same. `api/openapi.json` and the client's generated code
 are regenerated in the same commit.
 
 ### Logs
@@ -370,8 +375,8 @@ No network: `FakeMailProvider`, `InMemoryMails`, `InMemoryResync`,
   `kept == 0`; trash and junk not counted; `inventory_step` `Prune` at
   exactly 12 h, `Nothing` at 11 h 59, `Prune` needs `present`.
 - Inventory:
-  - incomplete, cut, failed, empty inventory → nothing marked or
-    removed, state `Skipped`;
+  - `present` false, failed, empty inventory → nothing marked or
+    removed, state `Skipped`; `locations` false → the prune runs;
   - mail moved with a new id and the same key → not missing;
   - absent once → marked, `prune_waiting`, nothing removed; again
     under 12 h → nothing removed;
