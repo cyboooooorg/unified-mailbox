@@ -78,7 +78,7 @@ axum + utoipa for the route and the contract.
 **Files:**
 - Modify: `server/crates/domain/src/reconcile.rs` (types, `inventory_step`)
 - Create: `server/crates/domain/src/resync.rs`; export in `domain/src/lib.rs`
-- Modify: `server/crates/domain/src/sync.rs` (`SyncPolicy.resync_interval`)
+- Modify: `server/crates/domain/src/sync.rs` (`SyncPolicy.resync_interval`), `server/crates/app/src/config.rs:168` (placeholder value)
 - Modify: `server/crates/domain/src/job.rs` (`JobKind::RESYNC` or the existing constant style used for `sync`)
 
 **Interfaces:**
@@ -118,7 +118,7 @@ const ALL: InventoryComplete = InventoryComplete { present: true, locations: tru
 ```
 
 - [ ] **Step 2: Run** `cargo test -p domain` — FAIL (types missing).
-- [ ] **Step 3: Implement.** `inventory_step`: absent → `Update{gone: Some(true)}` only when `complete.present && !stored.gone`; found → location when `complete.locations`, the found location is `Some` and differs (`review = Rescued` when stored `Junk` and found `Inbox`), `is_read` when `complete.read`, found `Some` and different from the stored value (including `None`), `gone: Some(false)` when `stored.gone`, `provider_id`/`message_key` when they differ; empty update → `Nothing`. Phase order: `started_at` set → `Inventory`; else `requested_at` set → `Due{classify}`; else `last_done_at` unset or older than `interval` → `Due{classify: false}` (`interval` `None` → `Idle`); else `Idle`. Add `resync_interval` to every `SyncPolicy` literal (tests, `testing::sync_policy()` gets `Some(24 h)`).
+- [ ] **Step 3: Implement.** `inventory_step`: absent → `Update{gone: Some(true)}` only when `complete.present && !stored.gone`; found → location when `complete.locations`, the found location is `Some` and differs (`review = Rescued` when stored `Junk` and found `Inbox`), `is_read` when `complete.read`, found `Some` and different from the stored value (including `None`), `gone: Some(false)` when `stored.gone`, `provider_id`/`message_key` when they differ; empty update → `Nothing`. Phase order: `started_at` set → `Inventory`; else `requested_at` set → `Due{classify}`; else `last_done_at` unset or older than `interval` → `Due{classify: false}` (`interval` `None` → `Idle`); else `Idle`. Add `resync_interval` to every `SyncPolicy` literal: tests, `testing::sync_policy()` (`Some(24 h)`), and `server/crates/app/src/config.rs:168` with a fixed `Some(Duration::from_secs(24 * 3600))` until Task 8 reads the variable.
 - [ ] **Step 4: Run** `cargo test -p domain` — PASS; `mise run ci` green.
 - [ ] **Step 5: Commit** `feat(domain): add the inventory step and the resync phase`.
 
@@ -129,7 +129,7 @@ const ALL: InventoryComplete = InventoryComplete { present: true, locations: tru
 - Modify: `server/crates/application/src/jobs/handle.rs` (`Progress::count`, `JobHandle::start`, `RunningJob`)
 - Create: `server/crates/adapters/sqlite/migrations/0013_resync.sql` (jobs part)
 - Modify: `server/crates/adapters/sqlite/src/jobs.rs` (read and write `counters`)
-- Modify: `server/crates/http/src/` job DTO (`JobDto.counters`), `api/openapi.json`, client generated code
+- Modify: `server/crates/http/src/jobs.rs` (`JobDto.counters`, also carried by the SSE job event), `api/openapi.json`, client generated code
 
 **Interfaces:**
 - Produces: `JobProgress { done, failed, total, pub counters: BTreeMap<String, u64> }`; it loses `Copy` (keeps `Clone`, `Default`).
@@ -157,10 +157,10 @@ const ALL: InventoryComplete = InventoryComplete { present: true, locations: tru
 **Interfaces:**
 - Produces: `trait ResyncRepository: Send + Sync` (async):
   - `get(&self, account: AccountId) -> Result<ResyncState, RepositoryError>` (no row → default)
-  - `request(&self, account: AccountId, at: DateTime<Utc>, classify: bool)`: sets `requested_at = at`, `classify = classify OR classify` (a manual request on a run keeps `true`)
+  - `request(&self, account: AccountId, at: DateTime<Utc>, classify: bool)`: sets `requested_at = at` and `classify = stored classify || classify` (an automatic run never lowers a manual request's `true`)
   - `start(&self, account: AccountId, at: DateTime<Utc>)`: `started_at = at` when unset
   - `done(&self, account: AccountId, started_at: DateTime<Utc>)`: `last_done_at = started_at`, clears `started_at`, `inventoried_at`; clears `requested_at` and `classify` only when `requested_at <= started_at`
-  - `Deps.resync: Arc<dyn ResyncRepository>`
+  - `Deps.resync: Arc<dyn ResyncRepository>`, next to `Deps.sync_state` (`application/src/deps.rs:67`)
 - Produces: `MailRepository::inventory_rows(&self, account: AccountId, after: Option<MailId>, limit: usize) -> Result<Vec<ReconcileRow>, RepositoryError>` — rows of the account with `action_status IS NOT 'pending'`, `id > after`, ordered by id, gone rows included.
 
 - [ ] **Step 1: Write the failing tests** (sqlite and in-memory, same cases):
@@ -215,7 +215,7 @@ const ALL: InventoryComplete = InventoryComplete { present: true, locations: tru
   - `trashed_then_deleted_row_is_marked_gone` — stored trash, absent → `gone_since` set, no audit entry; next run with the mail back → cleared, counter `back`;
   - `cut_presence_marks_nothing_gone` and `cut_locations_writes_read_only`;
   - `empty_inventory_over_stored_rows_concludes_nothing` — fake empty, flags all `true`, two stored rows → no `gone_since`, `counts.cut == true`, warn `inventory_empty`;
-  - `touched_row_is_not_overwritten` — `touched_at` after `reconcile_from` (set with `FixedClock::advance` before writing it) → unchanged;
+  - `touched_row_is_not_overwritten` — the row's `touched_at` equals the clock's `now()`, which is `reconcile_from` (`FixedClock` does not move; the guard is strict `touched_at < reconcile_from`) → unchanged, no counter;
   - `pending_row_is_untouched`;
   - `inventory_unavailable_ends_the_run` and `inventory_rejected_is_failed` (`counts.failed`, warn `inventory_failed`);
   - `stop_during_rows_cuts`;
@@ -234,19 +234,19 @@ const ALL: InventoryComplete = InventoryComplete { present: true, locations: tru
 
 **Interfaces:**
 - Consumes: Tasks 1, 3, 5.
-- Produces: `pub enum PassKind { Incremental, Full }`; `SyncAccount::execute(&self, account, kind: PassKind, progress, stop)`.
-- Produces: `PassReport.resync: Option<ResyncReport>`; `pub struct ResyncReport { pub started_at: DateTime<Utc>, pub status: ResyncStatus, pub counts: ResyncCounts }`; `pub enum ResyncStatus { Done, Pending, Abandoned }` (`Pending`: cut or `Unavailable`; `Abandoned`: no credentials, provider not configured, `Reconnect`, account gone); `ResyncCounts { new: u64, reconciled: ReconcileCounts, inventory_cut: bool, inventory_failed: bool }`.
+- Produces: `pub enum PassKind { Incremental, Full { started_at: Option<DateTime<Utc>> } }` (`None`: the run is due and starts in this pass; `Some(t)`: a run started at `t` resumes); `SyncAccount::execute(&self, account, kind: PassKind, progress, stop)`.
+- Produces: `PassReport.resync: Option<ResyncReport>`; `pub struct ResyncReport { pub started_at: DateTime<Utc>, pub status: ResyncStatus, pub counts: ResyncCounts }`; `pub enum ResyncStatus { Done, Pending, Abandoned }` (`Pending`: cut or `Unavailable`; `Abandoned`: no credentials, provider not configured, `Reconnect`, account gone); `ResyncCounts { new: u64, reconciled: ReconcileCounts, inventory_cut: bool, inventory_failed: bool }`: `new` is the pass's `processed`, `reconciled` the sum of the window `Reconcile` and the inventory counts (`PassReport.reconciled` keeps only the window's). `ResyncReport.started_at` is the run's start; a pass that did not reach the start (open failed) reports the clock's `now`.
 
 Full pass, in `SyncAccount` (incremental pass unchanged):
 
 1. Open (no credentials or unconfigured provider → `Abandoned`, no `started_at` write); resume pending.
-2. `Due` → `resync.start(now)`; `started_at` is that time, or the stored one in `Inventory`.
+2. `Full { started_at: None }` → `resync.start(now)`, `started_at = now`; `Some(t)` → `started_at = t`, no write.
 3. Both folders listed with `since = now - max(window(Inbox), window(Junk))`, then `min(since, retry_from)`, limit `FULL_LIMIT`; a cut listing warns `sync_listing_cut` and never resets `days`.
 4. `Reconcile` with `locate: false`; index as today (same `set_days` and `retry_from` rules).
 5. `InventoryReconcile`; `Done` (cut or failed included) → `resync.done(started_at)`, `Done`; `Ended` → pass ends as today: `Pending` on `Unavailable`, `Abandoned` on `Reconnect` or account gone; `Cut` → `Pending`.
 6. Lock mirror, finish.
 
-`SyncAll`: per listed account, `resync.get` then `phase(now, policy.resync_interval)`: `Idle` → `Incremental`, otherwise `Full`. A storage error reading the state → incremental pass, warn `storage`.
+`SyncAll`: per listed account, `resync.get` then `phase(now, policy.resync_interval)`: `Idle` → `Incremental`; `Due` → `Full { started_at: None }`; `Inventory { started_at }` → `Full { started_at: Some(started_at) }`. A storage error reading the state → incremental pass, warn `storage`.
 
 - [ ] **Step 1: Write the failing tests** (through `SyncAll` or `SyncAccount`):
   - `never_resynced_account_gets_a_full_pass` — `calls()` holds `"list Inbox {since} 20000"` and `"list Junk {since} 20000"` with `since = now - max(window(Inbox), window(Junk))` of `testing::sync_policy()`, and `"inventory 500000"`; state `last_done_at == started_at`, `started_at == None`;
@@ -269,11 +269,12 @@ Full pass, in `SyncAccount` (incremental pass unchanged):
 - Modify: `server/crates/application/src/sync/runtime.rs` (`resync_jobs`)
 - Modify: `server/crates/application/src/sync/control.rs` (`RequestResync`)
 - Modify: `server/crates/application/src/sync/all.rs` (report passes to the jobs)
-- Modify: `server/crates/http/src/` sync routes, `api/openapi.json`, client generated code
+- Modify: `server/crates/http/src/sync.rs` (next to `request_sync`), `api/openapi.json`, client generated code
+- Modify: `server/crates/app/src/sync.rs` (paused loop)
 
 **Interfaces:**
 - Consumes: Task 2 `RunningJob`, `Progress::count`; Task 6 `ResyncReport`.
-- Produces: `pub struct ResyncJob { pub created_at: DateTime<Utc>, pub started: bool, pub pending: HashSet<AccountId>, pub job: RunningJob }`; `SyncRuntime.resync_jobs: Mutex<Vec<ResyncJob>>` (std `Mutex`: never held across an `.await`; take the job out, await, put it back).
+- Produces: `pub struct ResyncJob { pub created_at: DateTime<Utc>, pub started: bool, pub pending: HashSet<AccountId>, pub job: RunningJob }`; `SyncRuntime.resync_jobs: Mutex<Vec<ResyncJob>>` (std `Mutex`, never held across an `.await`). `SyncAll` takes the whole list out (`std::mem::take`), updates it with its awaits, then puts the jobs still running back in front of any job pushed meanwhile; a request arriving while the list is out finds no unstarted job and starts a new one, which is correct.
 - Produces: `RequestResync::execute(&self) -> Result<JobId, RepositoryError>`; route `POST /api/v1/sync/resync` → 202 `JobStartedDto`.
 
 Rules:
@@ -284,7 +285,7 @@ Rules:
   - `Pending`, or `Done` from an older run → counters only when `started_at >= created_at`, stays;
   - `Abandoned`, or the account no longer listed and not waiting on `retry_at` → `step(false)`, removed;
   - `pending` empty → `finish(Ok(()))`, removed from `resync_jobs`.
-- A paused loop runs a cycle when a resync job is waiting with `started == false` (as for a requested sync).
+- A paused loop runs a cycle when a resync job is waiting with `started == false` (as for a requested sync). A job its first cycle did not finish (backlog, cut, provider waiting) waits for the resume: the pause wins, as in the sync loop spec.
 
 - [ ] **Step 1: Write the failing tests:**
   - `request_creates_one_job_shared_until_a_cycle_starts` — two requests → same id; a request after a cycle started → new id;
