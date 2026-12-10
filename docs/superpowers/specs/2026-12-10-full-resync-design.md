@@ -50,7 +50,9 @@ checks the Mailbot labels of the window.
 
 ## Non-goals
 
-- Removing gone rows, the 10 % breaker, `prune_note`: #32 (PR C).
+- Removing gone rows, the 10 % breaker, `prune_note`: #32 (PR C, spec
+  `2026-12-10-prune-gone-design.md`, which replaces `prune_note` with a
+  structured state).
 - The lock mirror reading a locked mail deleted for good as unlocked:
   #32 (PR C) locates such a row before writing the unlock (see "Left
   to other issues").

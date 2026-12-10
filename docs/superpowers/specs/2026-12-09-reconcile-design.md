@@ -402,7 +402,8 @@ they exist, from this spec otherwise.
   resolved through the key before `ResumePendingAction` (comment, no new
   issue).
 - #32 prune: removal after 12 h, breaker, `present`; reads the
-  `gone_since` this step writes (comment).
+  `gone_since` this step writes (done: spec
+  `2026-12-10-prune-gone-design.md`).
 - #111 full resync: reconciles through the same step over the full
   window, with these counters (comment).
 - The client's refresh after a reconciliation (an event) with the first

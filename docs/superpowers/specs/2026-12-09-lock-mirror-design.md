@@ -243,7 +243,9 @@ Known limits:
   now holds for the other mails: older ones, and ones archived, filed
   or trashed before being deleted for good. The full resync (spec
   `2026-12-10-full-resync-design.md`) marks those gone too, within
-  `RESYNC_INTERVAL_HOURS`; the limit closes with the prune (#32).
+  `RESYNC_INTERVAL_HOURS`; the limit is closed by the prune work (#32, spec
+  `2026-12-10-prune-gone-design.md`: a locked row is located before
+  an unlock).
 
 `finish` picks `locks_failed` after `mails_failed` and before
 `classifier_paused`. `PassReport` carries a `locks_failed: bool`.
