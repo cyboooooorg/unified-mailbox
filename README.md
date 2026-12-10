@@ -168,7 +168,9 @@ bearer token.
 
 - `GET /jobs` lists the running jobs, oldest first.
 - `GET /jobs/{id}` returns one job (`404` when unknown): its `status`,
-  `done`, `failed` and `total` counters, its `error` and its dates.
+  `done`, `failed` and `total` counters, its `counters` (a map of named
+  counts, empty for most jobs; the resync job fills it), its `error` and
+  its dates. The `job` event carries the same fields.
 - `GET /events` is a server-sent event stream.
 
 The stream starts with `retry: 3000`. Each event is one `data:` line
@@ -319,7 +321,7 @@ once, without waiting for the next cycle.
   from a cut list of ids, no place changes from a cut label listing,
   and the job reports it. Gmail
   inventories the mailbox from label-filtered listings, without
-  fetching a single mail: about 3,200 quota units, one to two minutes,
+  fetching a single mail: about 2,000 quota units, one to two minutes,
   for 100,000 mails. The resync writes nothing to the mailbox and runs
   the same in dry-run mode. Re-applying the Mailbot labels it should
   check is not done yet (#111); removing gone mails from the index is
@@ -328,7 +330,7 @@ once, without waiting for the next cycle.
   seconds to finish, the others are picked up at the next start. A pass
   cut by the stop leaves `last_sync_at` and `last_error` as they were.
 
-Three routes, under `/api/v1`, all need the bearer token:
+Four routes, under `/api/v1`, all need the bearer token:
 
 - `GET /sync` returns `paused`, `running` (a cycle is under way) and
   `next_sync_at` (`null` while paused or running).
@@ -339,7 +341,6 @@ Three routes, under `/api/v1`, all need the bearer token:
 - `POST /sync` asks for a sync now, also while paused, and answers `202`
   with `{"job_id": 42}`. Requests made before a cycle takes them share
   one job; follow it through the `job` events and `GET /jobs/{id}`.
-
 - `POST /sync/resync` asks for a full resync of every connected
   account now, also while paused, and answers `202` with
   `{"job_id": 42}`. The job has the kind `resync`; its `counters` are

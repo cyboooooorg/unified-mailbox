@@ -287,8 +287,11 @@ and account; classifications per pass bounded by `INDEX_PER_CYCLE`.
 
 `SyncAll` reads each account's `ResyncState`; a `Due` or running
 account gets a full pass (`SyncAccount` with `PassKind::Full`), the
-others the incremental pass. Accounts stay concurrent; a full pass
-blocks only its own account (one to two minutes for 100,000 mails).
+others the incremental pass. Accounts stay concurrent, but the cycle
+waits for every pass: an account's full pass (one to two minutes for
+100,000 mails, once a day) delays the next cycle of the other accounts
+and a manual sync. Moving the inventory out of the cycle is left to
+#124.
 
 #### Full pass (`SyncAccount`, `PassKind::Full`)
 
