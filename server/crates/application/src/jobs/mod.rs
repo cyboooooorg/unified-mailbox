@@ -88,6 +88,7 @@ mod tests {
             classifier_identity: crate::testing::classifier_identity(),
             mail_failures: Default::default(),
             sync_state: crate::testing::InMemorySyncState::new(),
+            resync: crate::testing::InMemoryResync::new(),
             sync_policy: crate::testing::sync_policy(),
             sync: Default::default(),
             waker: std::sync::Arc::new(crate::testing::RecordingWaker::new()),
@@ -138,6 +139,37 @@ mod tests {
         assert_eq!(job.progress.total, Some(5));
         assert_eq!(job.created_at, t0());
         assert_eq!(f.job_events(), vec![job]);
+    }
+
+    #[tokio::test]
+    async fn count_adds_and_is_saved_at_finish() {
+        let f = fixture();
+        let handle = f.start(None).await;
+        let id = handle.id();
+        let status = handle
+            .run(|progress| async move {
+                progress.count("moved", 2).await;
+                progress.count("moved", 1).await;
+                Ok(())
+            })
+            .await;
+        assert_eq!(status, JobStatus::Succeeded);
+        let counters = f.stored(id).await.progress.counters;
+        assert_eq!(counters, [("moved".to_owned(), 3)].into());
+    }
+
+    #[tokio::test]
+    async fn started_job_finishes_succeeded() {
+        let f = fixture();
+        let handle = f.start(None).await;
+        let id = handle.id();
+        let running = handle.start();
+        running.progress().step(true).await;
+        let status = running.finish(Ok(())).await;
+        assert_eq!(status, JobStatus::Succeeded);
+        let job = f.stored(id).await;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!(job.progress.done, 1);
     }
 
     #[tokio::test]
@@ -304,6 +336,28 @@ mod tests {
         assert_eq!(events.len(), 4);
         assert_eq!(events[1].progress.done, 1);
         assert_eq!(events[2].progress.done, 3);
+        assert_eq!(events[2].status, JobStatus::Running);
+        assert_eq!(f.jobs.save_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn flush_saves_and_publishes_inside_the_throttle_window() {
+        let f = fixture();
+        let handle = f.start(None).await;
+        let clock = f.clock.clone();
+        handle
+            .run(|progress| async move {
+                progress.step(true).await;
+                clock.advance(TimeDelta::milliseconds(200));
+                progress.step(true).await;
+                progress.flush().await;
+                Ok(())
+            })
+            .await;
+        let events = f.job_events();
+        // creation, first step, flush (two steps), end.
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[2].progress.done, 2);
         assert_eq!(events[2].status, JobStatus::Running);
         assert_eq!(f.jobs.save_count(), 2);
     }

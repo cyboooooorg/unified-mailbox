@@ -1310,6 +1310,44 @@
         }
       }
     },
+    "/api/v1/sync/resync": {
+      "post": {
+        "summary": "Asks for a full resync of every account: each re-reads its mailbox's\ninventory on its next cycle, even while the sync is paused. Requests\nmade before a cycle starts share one job, which takes one step per\naccount and sums the accounts' counters (`new`, `moved`, `read`,\n`gone`, `back`, `inventory_cut`, `inventory_failed`): follow it with\nthe `job` events and `GET /api/v1/jobs/{id}`.",
+        "operationId": "request_resync",
+        "responses": {
+          "202": {
+            "description": "Resync requested",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobStartedDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/tags": {
       "get": {
         "summary": "Lists the tags in display order, with their mail counts.",
@@ -2475,6 +2513,21 @@
           "finished_at"
         ],
         "properties": {
+          "counters": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Named totals of the job; absent when it has none. Per kind:\n`resync`, summed over its accounts: `new` (mails stored), `moved`,\n`read`, `gone`, `back` (mail state taken from the mailbox),\n`inventory_cut` and `inventory_failed` (accounts whose inventory\nwas cut or failed, per pass).",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "created_at": {
             "type": "string",
             "format": "date-time"

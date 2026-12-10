@@ -29,7 +29,8 @@ pub const STOP_GRACE: Duration = Duration::from_secs(10);
 /// waits `BACKLOG_DELAY` while a backlog remains, the poll interval
 /// otherwise, and forever while paused; a wake on `notify` (a manual
 /// request, the pause lifted, a new account) cuts the wait short. The
-/// pause always wins: only a requested sync runs while paused.
+/// pause always wins: only a requested sync, or a requested resync no
+/// cycle took yet, runs while paused.
 ///
 /// Once `true` is sent on `shutdown` (or its sender is gone) the loop ends
 /// its wait at once and starts no new cycle, even with a wake pending (a
@@ -90,9 +91,18 @@ async fn run(deps: Deps, notify: Arc<Notify>, mut shutdown: watch::Receiver<bool
                 break;
             }
             // The pause may have been set during the wait; only a
-            // requested sync runs while paused.
+            // requested sync, or a requested resync no cycle took yet,
+            // runs while paused. A resync its first cycle did not finish
+            // waits for the resume.
             paused = read_paused(&deps, paused).await;
-            let requested = deps.sync.waiting.lock().unwrap().is_some();
+            let requested = deps.sync.waiting.lock().unwrap().is_some()
+                || deps
+                    .sync
+                    .resync_jobs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|job| !job.started);
             if paused && !(matches!(woken, Woken::Notified) && requested) {
                 continue;
             }
@@ -211,7 +221,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use application::sync::{RequestSync, SetSyncPaused};
+    use application::sync::{RequestResync, RequestSync, ResyncJob, SetSyncPaused};
     use application::testing::{
         FakeMailConnector, FixedClock, InMemoryAccounts, InMemoryJobs, InMemorySettings, SeqSecrets,
     };
@@ -330,10 +340,14 @@ mod tests {
             })
         }
 
-        async fn present(&self, _limit: usize) -> Result<Listing, MailProviderError> {
-            Ok(Listing {
-                items: Vec::new(),
-                complete: true,
+        async fn inventory(&self, _limit: usize) -> Result<ports::Inventory, MailProviderError> {
+            Ok(ports::Inventory {
+                mails: Vec::new(),
+                complete: domain::InventoryComplete {
+                    present: true,
+                    locations: true,
+                    read: true,
+                },
             })
         }
 
@@ -396,6 +410,7 @@ mod tests {
             classifier_identity: application::testing::classifier_identity(),
             mail_failures: Default::default(),
             sync_state: application::testing::InMemorySyncState::new(),
+            resync: application::testing::InMemoryResync::new(),
             sync_policy: application::testing::sync_policy(),
             sync: Default::default(),
             waker: Arc::new(NotifyWaker(notify.clone())),
@@ -574,6 +589,55 @@ mod tests {
         assert!(s.deps.sync.take_waiting().is_none());
         // Still paused: nothing more.
         advance(Duration::from_secs(600)).await;
+        assert_eq!(s.cycles(), 1);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_while_paused_runs_a_cycle() {
+        let s = setup();
+        s.connect("first@example.test").await;
+        s.pause(true).await;
+        let task = s.spawn();
+        settle().await;
+        assert_eq!(s.cycles(), 0);
+
+        let id = RequestResync::new(s.deps.clone()).execute().await.unwrap();
+        settle().await;
+        assert_eq!(s.cycles(), 1);
+        assert_eq!(s.job_status(id).await, JobStatus::Succeeded);
+        // Still paused: nothing more.
+        advance(Duration::from_secs(600)).await;
+        assert_eq!(s.cycles(), 1);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn started_resync_job_waits_for_the_resume() {
+        let s = setup();
+        let account = s.connect("first@example.test").await;
+        s.pause(true).await;
+        let task = s.spawn();
+        settle().await;
+        // A job a cycle took and did not finish.
+        let kind = domain::JobKind::new(domain::JobKind::RESYNC).unwrap();
+        let job = application::StartJob::new(s.deps.clone())
+            .execute(kind, Some(1))
+            .await
+            .unwrap()
+            .start();
+        s.deps.sync.resync_jobs.lock().unwrap().push(ResyncJob {
+            created_at: t0(),
+            started: true,
+            pending: [account].into_iter().collect(),
+            total: 1,
+            job,
+        });
+        s.notify.notify_one();
+        settle().await;
+        assert_eq!(s.cycles(), 0);
+        s.pause(false).await;
+        settle().await;
         assert_eq!(s.cycles(), 1);
         task.abort();
     }

@@ -75,6 +75,7 @@ mod tests {
             classifier_identity: crate::testing::classifier_identity(),
             mail_failures: Default::default(),
             sync_state: crate::testing::InMemorySyncState::new(),
+            resync: crate::testing::InMemoryResync::new(),
             sync_policy: crate::testing::sync_policy(),
             sync: Default::default(),
             waker: std::sync::Arc::new(crate::testing::RecordingWaker::new()),

@@ -1000,3 +1000,36 @@ async fn migration_0012_keeps_rows() {
     assert_eq!(kept, vec![None, None]);
     store.close().await;
 }
+
+#[tokio::test]
+async fn migration_keeps_existing_rows() {
+    let dir = tempfile::TempDir::new().unwrap();
+    database_at_version(&dir, 12).await;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(crate::store::config(&dir).database)
+        .foreign_keys(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    account(&pool, "gmail", "alice@example.test").await.unwrap();
+    pool.close().await;
+
+    let store = crate::store::Store::open(crate::store::config(&dir))
+        .await
+        .unwrap();
+    let accounts: i64 = sqlx::query_scalar("SELECT count(*) FROM accounts")
+        .fetch_one(store.read())
+        .await
+        .unwrap();
+    // The one inserted here and the one the helper seeds.
+    assert_eq!(accounts, 2);
+    // The new table exists and starts empty.
+    let resync: i64 = sqlx::query_scalar("SELECT count(*) FROM resync")
+        .fetch_one(store.read())
+        .await
+        .unwrap();
+    assert_eq!(resync, 0);
+    store.close().await;
+}

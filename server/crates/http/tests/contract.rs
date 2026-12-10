@@ -96,6 +96,7 @@ fn contract_is_user_facing() {
             r#"post /api/v1/devices/pairing-codes "create_pairing_code""#,
             r#"post /api/v1/pairing "pair_device""#,
             r#"post /api/v1/sync "request_sync""#,
+            r#"post /api/v1/sync/resync "request_resync""#,
             r#"post /api/v1/tags "create_tag""#,
             r#"post /api/v1/trusted-senders "add_trusted_sender""#,
             r#"put /api/v1/accounts/{id}/history "set_account_history""#,

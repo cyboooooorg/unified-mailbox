@@ -361,6 +361,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sync/resync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Asks for a full resync of every account: each re-reads its mailbox's
+         *     inventory on its next cycle, even while the sync is paused. Requests
+         *     made before a cycle starts share one job, which takes one step per
+         *     account and sums the accounts' counters (`new`, `moved`, `read`,
+         *     `gone`, `back`, `inventory_cut`, `inventory_failed`): follow it with
+         *     the `job` events and `GET /api/v1/jobs/{id}`.
+         */
+        post: operations["request_resync"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/tags": {
         parameters: {
             query?: never;
@@ -680,6 +704,16 @@ export interface components {
         };
         /** @description A long operation and its progress. */
         JobDto: {
+            /**
+             * @description Named totals of the job; absent when it has none. Per kind:
+             *     `resync`, summed over its accounts: `new` (mails stored), `moved`,
+             *     `read`, `gone`, `back` (mail state taken from the mailbox),
+             *     `inventory_cut` and `inventory_failed` (accounts whose inventory
+             *     was cut or failed, per pass).
+             */
+            counters?: {
+                [key: string]: number;
+            } | null;
             /** Format: date-time */
             created_at: string;
             /**
@@ -1985,6 +2019,44 @@ export interface operations {
             };
             /** @description Malformed body */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    request_resync: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Resync requested */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobStartedDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };

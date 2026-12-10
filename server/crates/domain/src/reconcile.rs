@@ -166,6 +166,80 @@ pub fn located_step(stored: &Stored, located: Result<Location, Gone>) -> Reconci
     }
 }
 
+/// A mail as the full inventory shows it. Fields the inventory could not
+/// read are `None`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inventoried {
+    pub provider_id: ProviderMailId,
+    pub key: Option<MessageKey>,
+    pub location: Option<Location>,
+    pub is_read: Option<bool>,
+}
+
+/// What a full inventory covered: a cut inventory concludes nothing about
+/// what it did not reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InventoryComplete {
+    /// Every mail was reached: a missing one is gone.
+    pub present: bool,
+    /// Locations are reliable.
+    pub locations: bool,
+    /// Read states are reliable.
+    pub read: bool,
+}
+
+/// The step for one stored mail given the full inventory's entry, if any.
+///
+/// Returns `Update` or `Nothing`, never `Locate`: the inventory is
+/// authoritative. Absent and complete: the mail is gone. Found: what
+/// differs is updated, within what the inventory covered; a gone mail
+/// that is found is no longer gone.
+pub fn inventory_step(
+    stored: &Stored,
+    found: Option<&Inventoried>,
+    complete: InventoryComplete,
+) -> ReconcileStep {
+    let mut update = MailUpdate::default();
+    match found {
+        None => {
+            if complete.present && !stored.gone {
+                update.gone = Some(true);
+            }
+        }
+        Some(found) => {
+            if complete.locations
+                && let Some(location) = &found.location
+                && *location != stored.location
+            {
+                update.review = rescued(&stored.location, location);
+                update.location = Some(location.clone());
+            }
+            if complete.read
+                && let Some(is_read) = found.is_read
+                && stored.is_read != Some(is_read)
+            {
+                update.is_read = Some(is_read);
+            }
+            if found.provider_id != stored.provider_id {
+                update.provider_id = Some(found.provider_id.clone());
+            }
+            if let Some(key) = &found.key
+                && stored.message_key.as_ref() != Some(key)
+            {
+                update.message_key = Some(key.clone());
+            }
+            if stored.gone {
+                update.gone = Some(false);
+            }
+        }
+    }
+    if update.is_empty() {
+        ReconcileStep::Nothing
+    } else {
+        ReconcileStep::Update(update)
+    }
+}
+
 /// For each stored mail, the index of its listed entry: by provider id,
 /// else by message key, unless that entry's id is another stored mail's
 /// (the entry then belongs to that mail).
@@ -244,6 +318,144 @@ mod tests {
 
     fn step(stored: &Stored, seen: &Seen) -> ReconcileStep {
         reconcile_step(stored, Some(seen), Absence::Unknown)
+    }
+
+    const ALL: InventoryComplete = InventoryComplete {
+        present: true,
+        locations: true,
+        read: true,
+    };
+
+    fn found(location: Location) -> Inventoried {
+        Inventoried {
+            provider_id: id("m1"),
+            key: Some(key("<a@example.test>")),
+            location: Some(location),
+            is_read: Some(false),
+        }
+    }
+
+    fn inv(stored: &Stored, found: Option<&Inventoried>, c: InventoryComplete) -> ReconcileStep {
+        inventory_step(stored, found, c)
+    }
+
+    #[test]
+    fn inventory_moves_an_archived_row() {
+        let u = update(inv(
+            &stored(Location::Inbox),
+            Some(&found(Location::Archive)),
+            ALL,
+        ));
+        assert_eq!(u.location, Some(Location::Archive));
+        assert_eq!(u.review, None);
+    }
+
+    #[test]
+    fn inventory_moves_folder_to_folder() {
+        let a = Location::Folder(FolderPath::parse("a").unwrap());
+        let b = Location::Folder(FolderPath::parse("b").unwrap());
+        let u = update(inv(&stored(a), Some(&found(b.clone())), ALL));
+        assert_eq!(u.location, Some(b));
+    }
+
+    #[test]
+    fn inventory_junk_to_inbox_is_rescued() {
+        let u = update(inv(
+            &stored(Location::Junk),
+            Some(&found(Location::Inbox)),
+            ALL,
+        ));
+        assert_eq!(u.review, Some(Review::Rescued));
+    }
+
+    #[test]
+    fn inventory_writes_read_from_null() {
+        let mut s = stored(Location::Inbox);
+        s.is_read = None;
+        let mut f = found(Location::Inbox);
+        f.is_read = Some(true);
+        let u = update(inv(&s, Some(&f), ALL));
+        assert_eq!(u.is_read, Some(true));
+        assert_eq!(u.location, None);
+    }
+
+    #[test]
+    fn inventory_marks_an_absent_row_gone() {
+        let u = update(inv(&stored(Location::Inbox), None, ALL));
+        assert_eq!(u.gone, Some(true));
+    }
+
+    #[test]
+    fn inventory_leaves_a_gone_row_gone() {
+        let mut s = stored(Location::Inbox);
+        s.gone = true;
+        assert_eq!(inv(&s, None, ALL), ReconcileStep::Nothing);
+    }
+
+    #[test]
+    fn inventory_clears_gone_when_found() {
+        let mut s = stored(Location::Inbox);
+        s.gone = true;
+        let u = update(inv(&s, Some(&found(Location::Inbox)), ALL));
+        assert_eq!(u.gone, Some(false));
+    }
+
+    #[test]
+    fn inventory_cut_presence_concludes_no_absence() {
+        let c = InventoryComplete {
+            present: false,
+            ..ALL
+        };
+        assert_eq!(
+            inv(&stored(Location::Inbox), None, c),
+            ReconcileStep::Nothing
+        );
+    }
+
+    #[test]
+    fn inventory_cut_locations_keep_location_but_write_read() {
+        let c = InventoryComplete {
+            locations: false,
+            ..ALL
+        };
+        let mut f = found(Location::Archive);
+        f.is_read = Some(true);
+        let u = update(inv(&stored(Location::Inbox), Some(&f), c));
+        assert_eq!(
+            u,
+            MailUpdate {
+                is_read: Some(true),
+                ..MailUpdate::default()
+            }
+        );
+    }
+
+    #[test]
+    fn inventory_cut_read_keeps_read() {
+        let c = InventoryComplete { read: false, ..ALL };
+        let mut f = found(Location::Archive);
+        f.is_read = Some(true);
+        let u = update(inv(&stored(Location::Inbox), Some(&f), c));
+        assert_eq!(u.is_read, None);
+        assert_eq!(u.location, Some(Location::Archive));
+    }
+
+    #[test]
+    fn inventory_takes_new_id_and_key_from_a_key_match() {
+        let mut f = found(Location::Inbox);
+        f.provider_id = id("m2");
+        f.key = Some(key("<b@example.test>"));
+        let u = update(inv(&stored(Location::Inbox), Some(&f), ALL));
+        assert_eq!(u.provider_id, Some(id("m2")));
+        assert_eq!(u.message_key, Some(key("<b@example.test>")));
+    }
+
+    #[test]
+    fn inventory_in_agreement_is_nothing() {
+        assert_eq!(
+            inv(&stored(Location::Inbox), Some(&found(Location::Inbox)), ALL),
+            ReconcileStep::Nothing
+        );
     }
 
     #[test]

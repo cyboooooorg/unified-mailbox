@@ -51,6 +51,9 @@ pub struct SyncPolicy {
     pub index_days: u32,
     /// Mails indexed per cycle at most.
     pub index_per_cycle: usize,
+    /// Time between two full resyncs of an account; `None` runs one only
+    /// when asked.
+    pub resync_interval: Option<Duration>,
 }
 
 impl SyncPolicy {
@@ -85,6 +88,7 @@ mod tests {
             junk_days: 30,
             index_days,
             index_per_cycle: 200,
+            resync_interval: Some(Duration::from_secs(24 * 3600)),
         }
     }
 

@@ -1,5 +1,7 @@
 //! `JobRepository` over SQLite: long operations and their progress.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use domain::{Job, JobId, JobKind, JobProgress, JobStatus};
 use ports::{JobRepository, NewJob, RepositoryError};
@@ -9,7 +11,8 @@ use sqlx::sqlite::SqliteRow;
 use crate::store::Store;
 use crate::time::{from_db, to_db};
 
-const JOB_COLUMNS: &str = "id, kind, status, done, failed, total, error, created_at, finished_at";
+const JOB_COLUMNS: &str =
+    "id, kind, status, done, failed, total, counters, error, created_at, finished_at";
 
 fn fail(err: impl std::error::Error + Send + Sync + 'static) -> RepositoryError {
     RepositoryError(Box::new(err))
@@ -32,6 +35,22 @@ fn counter(row: &SqliteRow, column: &str) -> Result<u64, RepositoryError> {
     u64::try_from(value).map_err(|_| corrupt(column))
 }
 
+fn counters(row: &SqliteRow) -> Result<BTreeMap<String, u64>, RepositoryError> {
+    let stored: Option<String> = row.try_get("counters").map_err(fail)?;
+    stored
+        .map(|json| serde_json::from_str(&json).map_err(|_| corrupt("counters")))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+/// The JSON stored for `counters`: `NULL` when there is none.
+fn counters_json(counters: &BTreeMap<String, u64>) -> Result<Option<String>, RepositoryError> {
+    if counters.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_string(counters).map(Some).map_err(fail)
+}
+
 fn job(row: &SqliteRow) -> Result<Job, RepositoryError> {
     let kind: String = row.try_get("kind").map_err(fail)?;
     let status: String = row.try_get("status").map_err(fail)?;
@@ -47,6 +66,7 @@ fn job(row: &SqliteRow) -> Result<Job, RepositoryError> {
             total: total
                 .map(|t| u64::try_from(t).map_err(|_| corrupt("total")))
                 .transpose()?,
+            counters: counters(row)?,
         },
         error: row.try_get("error").map_err(fail)?,
         created_at: time(
@@ -75,10 +95,11 @@ impl JobRepository for Store {
     }
 
     async fn save_progress(&self, id: JobId, progress: JobProgress) -> Result<(), RepositoryError> {
-        sqlx::query("UPDATE jobs SET done = ?, failed = ?, total = ? WHERE id = ?")
+        sqlx::query("UPDATE jobs SET done = ?, failed = ?, total = ?, counters = ? WHERE id = ?")
             .bind(to_i64(progress.done)?)
             .bind(to_i64(progress.failed)?)
             .bind(progress.total.map(to_i64).transpose()?)
+            .bind(counters_json(&progress.counters)?)
             .bind(id.get())
             .execute(self.write())
             .await
@@ -95,13 +116,14 @@ impl JobRepository for Store {
         at: DateTime<Utc>,
     ) -> Result<(), RepositoryError> {
         sqlx::query(
-            "UPDATE jobs SET status = ?, done = ?, failed = ?, total = ?, error = ?, \
-             finished_at = ? WHERE id = ?",
+            "UPDATE jobs SET status = ?, done = ?, failed = ?, total = ?, counters = ?, \
+             error = ?, finished_at = ? WHERE id = ?",
         )
         .bind(status.as_str())
         .bind(to_i64(progress.done)?)
         .bind(to_i64(progress.failed)?)
         .bind(progress.total.map(to_i64).transpose()?)
+        .bind(counters_json(&progress.counters)?)
         .bind(error)
         .bind(to_db(at))
         .bind(id.get())
@@ -182,7 +204,46 @@ mod tests {
             done,
             failed,
             total,
+            counters: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn counters_round_trip() {
+        let (store, _dir) = test_store().await;
+        let created = make(&store, "resync", t0()).await;
+        let mut saved = progress(1, 0, None);
+        saved.counters = [("moved".to_owned(), 3), ("rescued".to_owned(), 1)].into();
+        store
+            .save_progress(created.id, saved.clone())
+            .await
+            .unwrap();
+        let got = store.get(created.id).await.unwrap().unwrap();
+        assert_eq!(got.progress, saved);
+        store
+            .finish(created.id, JobStatus::Succeeded, saved.clone(), None, t0())
+            .await
+            .unwrap();
+        let got = store.get(created.id).await.unwrap().unwrap();
+        assert_eq!(got.progress.counters, saved.counters);
+    }
+
+    #[tokio::test]
+    async fn job_without_counters_reads_empty() {
+        let (store, _dir) = test_store().await;
+        let created = make(&store, "resync", t0()).await;
+        let got = store.get(created.id).await.unwrap().unwrap();
+        assert!(got.progress.counters.is_empty());
+        store
+            .save_progress(created.id, progress(1, 0, None))
+            .await
+            .unwrap();
+        let stored: Option<String> = sqlx::query_scalar("SELECT counters FROM jobs WHERE id = ?")
+            .bind(created.id.get())
+            .fetch_one(store.read())
+            .await
+            .unwrap();
+        assert_eq!(stored, None);
     }
 
     #[tokio::test]

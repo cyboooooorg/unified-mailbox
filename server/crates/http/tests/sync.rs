@@ -5,6 +5,7 @@ use serde_json::json;
 
 const URI: &str = "/api/v1/sync";
 const PAUSED: &str = "/api/v1/sync/paused";
+const RESYNC: &str = "/api/v1/sync/resync";
 
 async fn put(
     h: &common::Harness,
@@ -90,4 +91,29 @@ async fn post_starts_one_job_shared_by_the_next_requests() {
     let res = send_auth(&h.router, "POST", URI, &token).await;
     assert_eq!(res.status(), 202);
     assert_eq!(json(res).await["job_id"].as_i64().unwrap(), first);
+}
+
+#[tokio::test]
+async fn post_resync_returns_202_with_a_job_id() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let res = send_auth(&h.router, "POST", RESYNC, &token).await;
+    assert_eq!(res.status(), 202);
+    let id = json(res).await["job_id"].as_i64().unwrap();
+    let res = send_auth(&h.router, "GET", &format!("/api/v1/jobs/{id}"), &token).await;
+    assert_eq!(res.status(), 200);
+    let job = json(res).await;
+    assert_eq!(job["kind"], "resync");
+    assert_eq!(job["status"], "running");
+    // Before any cycle, a second request shares the job.
+    let res = send_auth(&h.router, "POST", RESYNC, &token).await;
+    assert_eq!(json(res).await["job_id"].as_i64().unwrap(), id);
+}
+
+#[tokio::test]
+async fn post_resync_needs_a_device_token() {
+    let h = harness();
+    let res = send(&h.router, "POST", RESYNC).await;
+    assert_eq!(res.status(), 401);
+    assert_eq!(json(res).await["error"]["code"], "unauthorized");
 }

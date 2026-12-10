@@ -1,14 +1,17 @@
 //! Pause, manual sync and status: what the client drives the loop with.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use chrono::{DateTime, Utc};
-use domain::{Actor, AuditAction, AuditEntry, Event, JobId, JobKind, Resource};
+use domain::{AccountId, Actor, AuditAction, AuditEntry, Event, JobId, JobKind, Resource};
 use ports::RepositoryError;
+use tracing::warn;
 
 use super::SYNC_JOB;
+use super::runtime::ResyncJob;
 use crate::Deps;
-use crate::jobs::StartJob;
+use crate::jobs::{Progress, StartJob};
 
 /// What the loop is doing, for the client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +107,110 @@ impl RequestSync {
         };
         deps.waker.wake();
         Ok(id)
+    }
+}
+
+/// Asks for a full resync of every account now, as a job the client can
+/// follow.
+pub struct RequestResync(Deps);
+
+impl RequestResync {
+    pub fn new(deps: Deps) -> Self {
+        RequestResync(deps)
+    }
+
+    /// Records a request (`classify` on) for every listed account and
+    /// returns the job that follows them: the last job when no cycle
+    /// started since it was made (the accounts join it), a new one
+    /// otherwise. Wakes the loop, which runs a cycle for it even while
+    /// paused. The job takes one step per account, when the account's
+    /// first run started after the job ends; it succeeds once every
+    /// account is done.
+    ///
+    /// The job is registered before the requests are recorded, so that a
+    /// run ending in between still counts for it. An account whose
+    /// request cannot be recorded counts as failed in the job (and is
+    /// logged); the job's id is returned all the same, so the caller can
+    /// follow it.
+    pub async fn execute(&self) -> Result<JobId, RepositoryError> {
+        let deps = &self.0;
+        let result = {
+            let _serial = deps.sync.request.lock().await;
+            let now = deps.clock.now();
+            let accounts: Vec<AccountId> =
+                deps.accounts.list().await?.iter().map(|a| a.id).collect();
+            let (id, progress) = self.register(&accounts, now).await?;
+            let mut failed = Vec::new();
+            for &account in &accounts {
+                if deps.resync.request(account, now, true).await.is_err() {
+                    failed.push(account);
+                }
+            }
+            if !failed.is_empty() {
+                warn!(
+                    code = "storage",
+                    accounts = failed.len(),
+                    "sync: resync request not recorded"
+                );
+                {
+                    let mut jobs = deps.sync.resync_jobs.lock().unwrap();
+                    if let Some(job) = jobs.iter_mut().find(|j| j.job.id() == id) {
+                        for account in &failed {
+                            job.pending.remove(account);
+                        }
+                    }
+                }
+                for _ in &failed {
+                    progress.step(false).await;
+                }
+            }
+            Ok(id)
+        };
+        deps.waker.wake();
+        result
+    }
+
+    /// Adds `accounts` to the last job when no cycle started since it was
+    /// made, or starts a new job for them.
+    async fn register(
+        &self,
+        accounts: &[AccountId],
+        now: DateTime<Utc>,
+    ) -> Result<(JobId, Arc<Progress>), RepositoryError> {
+        let deps = &self.0;
+        let joined = {
+            let mut jobs = deps.sync.resync_jobs.lock().unwrap();
+            match jobs.last_mut() {
+                Some(job) if !job.started => {
+                    let added = accounts
+                        .iter()
+                        .filter(|account| job.pending.insert(**account))
+                        .count();
+                    job.total += added as u64;
+                    Some((job.job.id(), job.job.progress(), job.total))
+                }
+                _ => None,
+            }
+        };
+        if let Some((id, progress, total)) = joined {
+            progress.set_total(total).await;
+            return Ok((id, progress));
+        }
+        let kind = JobKind::new(JobKind::RESYNC).map_err(|err| RepositoryError(Box::new(err)))?;
+        let total = accounts.len() as u64;
+        let job = StartJob::new(deps.clone())
+            .execute(kind, Some(total))
+            .await?
+            .start();
+        let found = (job.id(), job.progress());
+        deps.sync.resync_jobs.lock().unwrap().push(ResyncJob {
+            created_at: now,
+            started: false,
+            pending: accounts.iter().copied().collect(),
+            total,
+            job,
+        });
+        Ok(found)
     }
 }
 
@@ -294,6 +401,15 @@ mod tests {
         let second = request.execute().await.unwrap();
         assert_ne!(first, second);
         assert_eq!(f.jobs.list_running().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn resync_request_wakes_without_audit() {
+        let (f, waker, settings) = setup();
+        RequestResync::new(f.deps.clone()).execute().await.unwrap();
+        assert_eq!(waker.wakes(), 1);
+        assert!(settings.audit_entries().is_empty());
+        assert!(f.mails.audit().is_empty());
     }
 
     #[tokio::test]

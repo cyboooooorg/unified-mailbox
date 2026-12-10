@@ -58,16 +58,54 @@ impl JobHandle {
         F: FnOnce(Arc<Progress>) -> Fut,
         Fut: Future<Output = Result<(), JobError>> + Send,
     {
-        let progress = Arc::new(Progress::new(self.deps.clone(), self.job));
-        let outcome = AssertUnwindSafe(work(progress.clone()))
+        let running = self.start();
+        let outcome = AssertUnwindSafe(work(running.progress()))
             .catch_unwind()
             .await;
-        let (status, error) = match outcome {
-            Ok(Ok(())) => (JobStatus::Succeeded, None),
-            Ok(Err(err)) => (JobStatus::Failed, Some(err.0)),
-            Err(_) => (JobStatus::Failed, Some("job panicked".to_owned())),
+        let outcome = match outcome {
+            Ok(result) => result,
+            Err(_) => Err(JobError("job panicked".to_owned())),
         };
-        progress.finish(status, error).await;
+        running.finish(outcome).await
+    }
+
+    /// Starts the job without a closure, for a job that outlives one call
+    /// (for example one followed across several sync cycles). The caller
+    /// reports on [`RunningJob::progress`] and must call
+    /// [`RunningJob::finish`].
+    pub fn start(self) -> RunningJob {
+        RunningJob {
+            progress: Arc::new(Progress::new(self.deps, self.job)),
+        }
+    }
+}
+
+/// A job started with [`JobHandle::start`], to be ended with
+/// [`finish`](RunningJob::finish).
+pub struct RunningJob {
+    progress: Arc<Progress>,
+}
+
+impl RunningJob {
+    /// The job's id, to hand back to the client.
+    pub fn id(&self) -> JobId {
+        self.progress.state.lock().unwrap().job.id
+    }
+
+    /// Where the work reports its advance.
+    pub fn progress(&self) -> Arc<Progress> {
+        self.progress.clone()
+    }
+
+    /// Records the end: `Succeeded`, or `Failed` with the error message.
+    /// The final counters are saved and published, as in
+    /// [`JobHandle::run`].
+    pub async fn finish(self, outcome: Result<(), JobError>) -> JobStatus {
+        let (status, error) = match outcome {
+            Ok(()) => (JobStatus::Succeeded, None),
+            Err(err) => (JobStatus::Failed, Some(err.0)),
+        };
+        self.progress.finish(status, error).await;
         status
     }
 }
@@ -120,6 +158,27 @@ impl Progress {
         self.update(|progress| progress.total = Some(total)).await;
     }
 
+    /// Adds `n` to the counter `name`. Throttled like
+    /// [`step`](Progress::step); the end of the job always carries it.
+    pub async fn count(&self, name: &str, n: u64) {
+        self.update(|progress| *progress.counters.entry(name.to_owned()).or_default() += n)
+            .await;
+    }
+
+    /// Saves and publishes the current counters now, inside the throttle
+    /// window too. For work that reports in bursts and then waits (a job
+    /// spanning several cycles): the last updates of a burst would
+    /// otherwise stay unsaved until the next one.
+    pub async fn flush(&self) {
+        let now = self.deps.clock.now();
+        let snapshot = {
+            let mut state = self.state.lock().unwrap();
+            state.last_published = Some(now);
+            state.job.clone()
+        };
+        self.save_and_publish(snapshot).await;
+    }
+
     async fn update(&self, change: impl FnOnce(&mut JobProgress)) {
         let now = self.deps.clock.now();
         // The lock is released before any await.
@@ -135,10 +194,14 @@ impl Progress {
             state.last_published = Some(now);
             state.job.clone()
         };
+        self.save_and_publish(snapshot).await;
+    }
+
+    async fn save_and_publish(&self, snapshot: Job) {
         if let Err(err) = self
             .deps
             .jobs
-            .save_progress(snapshot.id, snapshot.progress)
+            .save_progress(snapshot.id, snapshot.progress.clone())
             .await
         {
             tracing::warn!(job = snapshot.id.get(), error = %err, "cannot save the job progress");
@@ -161,7 +224,7 @@ impl Progress {
             .finish(
                 snapshot.id,
                 status,
-                snapshot.progress,
+                snapshot.progress.clone(),
                 snapshot.error.clone(),
                 now,
             )

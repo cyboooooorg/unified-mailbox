@@ -47,6 +47,46 @@ async fn account_is_live(
     Ok(matches!(row, Some((None,))))
 }
 
+/// A `mails` row as reconciliation and the inventory read it.
+type ReconcileSqlRow = (
+    i64,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<bool>,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+);
+
+/// The columns of [`ReconcileSqlRow`], the account's mails that are not
+/// pending; callers append their own conditions.
+const RECONCILE_COLUMNS: &str = "SELECT id, provider_id, message_key, location, folder_path, \
+     is_read, received_at, gone_since, subject, touched_at FROM mails \
+     WHERE account_id = ? AND action_status IS NOT 'pending'";
+
+fn reconcile_row(
+    (id, provider_id, key, location, path, is_read, received, gone, subject, touched): ReconcileSqlRow,
+) -> Result<ReconcileRow, RepositoryError> {
+    let time =
+        |raw: &str| from_db(raw).ok_or_else(|| RepositoryError("stored time is invalid".into()));
+    Ok(ReconcileRow {
+        id: MailId::new(id),
+        stored: Stored {
+            provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
+            message_key: key.map(MessageKey::new).transpose().map_err(fail)?,
+            location: Location::from_stored(&location, path.as_deref()).map_err(fail)?,
+            is_read,
+            received_at: time(&received)?,
+            gone: gone.is_some(),
+        },
+        subject,
+        touched_at: touched.as_deref().map(time).transpose()?,
+    })
+}
+
 #[async_trait::async_trait]
 impl MailRepository for Store {
     async fn exists(
@@ -337,23 +377,9 @@ impl MailRepository for Store {
         since: DateTime<Utc>,
         listed: &[ProviderMailId],
     ) -> Result<Vec<ReconcileRow>, RepositoryError> {
-        type Row = (
-            i64,
-            String,
-            Option<String>,
-            String,
-            Option<String>,
-            Option<bool>,
-            String,
-            Option<String>,
-            String,
-            Option<String>,
-        );
-        const COLUMNS: &str = "SELECT id, provider_id, message_key, location, folder_path, \
-             is_read, received_at, gone_since, subject, touched_at FROM mails \
-             WHERE account_id = ? AND action_status IS NOT 'pending'";
-        let mut found: BTreeMap<i64, Row> = BTreeMap::new();
-        let window = sqlx::query_as::<_, Row>(&format!(
+        const COLUMNS: &str = RECONCILE_COLUMNS;
+        let mut found: BTreeMap<i64, ReconcileSqlRow> = BTreeMap::new();
+        let window = sqlx::query_as::<_, ReconcileSqlRow>(&format!(
             "{COLUMNS} AND location IN ('inbox', 'junk') AND received_at >= ? \
              AND gone_since IS NULL"
         ))
@@ -368,7 +394,7 @@ impl MailRepository for Store {
                 "{COLUMNS} AND provider_id IN ({})",
                 vec!["?"; chunk.len()].join(", ")
             );
-            let mut query = sqlx::query_as::<_, Row>(&sql).bind(account.get());
+            let mut query = sqlx::query_as::<_, ReconcileSqlRow>(&sql).bind(account.get());
             for id in chunk {
                 query = query.bind(id.as_str());
             }
@@ -378,43 +404,33 @@ impl MailRepository for Store {
         }
         let mut rows = found
             .into_values()
-            .map(
-                |(
-                    id,
-                    provider_id,
-                    key,
-                    location,
-                    path,
-                    is_read,
-                    received,
-                    gone,
-                    subject,
-                    touched,
-                )| {
-                    let time = |raw: &str| {
-                        from_db(raw).ok_or_else(|| RepositoryError("stored time is invalid".into()))
-                    };
-                    Ok(ReconcileRow {
-                        id: MailId::new(id),
-                        stored: Stored {
-                            provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
-                            message_key: key.map(MessageKey::new).transpose().map_err(fail)?,
-                            location: Location::from_stored(&location, path.as_deref())
-                                .map_err(fail)?,
-                            is_read,
-                            received_at: time(&received)?,
-                            gone: gone.is_some(),
-                        },
-                        subject,
-                        touched_at: touched.as_deref().map(time).transpose()?,
-                    })
-                },
-            )
+            .map(reconcile_row)
             .collect::<Result<Vec<_>, RepositoryError>>()?;
         rows.sort_by(|a, b| {
             (b.stored.received_at, b.id.get()).cmp(&(a.stored.received_at, a.id.get()))
         });
         Ok(rows)
+    }
+
+    async fn inventory_rows(
+        &self,
+        account: AccountId,
+        after: Option<MailId>,
+        limit: usize,
+    ) -> Result<Vec<ReconcileRow>, RepositoryError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        sqlx::query_as::<_, ReconcileSqlRow>(&format!(
+            "{RECONCILE_COLUMNS} AND id > ? ORDER BY id LIMIT ?"
+        ))
+        .bind(account.get())
+        .bind(after.map_or(0, |id| id.get()))
+        .bind(limit)
+        .fetch_all(self.read())
+        .await
+        .map_err(fail)?
+        .into_iter()
+        .map(reconcile_row)
+        .collect()
     }
 
     async fn reconcile(
@@ -1324,6 +1340,50 @@ mod tests {
             .reconcile(id, expected, update, at(0), at(2), audit)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn inventory_rows_pages_by_id_skips_pending_keeps_gone() {
+        let (store, _dir, a) = store_with_account().await;
+        let m1 = stored(&store, a, "m1").await;
+        let _pending = stored(&store, a, "m2").await;
+        let m3 = stored(&store, a, "m3").await;
+        let m4 = stored(&store, a, "m4").await;
+        sqlx::query("UPDATE mails SET action_status = 'applied' WHERE id != ?")
+            .bind(_pending.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE mails SET gone_since = ? WHERE id = ?")
+            .bind(to_db(t0()))
+            .bind(m3.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        let ids = |rows: Vec<ReconcileRow>| rows.iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(store.inventory_rows(a, None, 1).await.unwrap()), [m1]);
+        let second = store.inventory_rows(a, Some(m1), 1).await.unwrap();
+        assert!(second[0].stored.gone);
+        assert_eq!(ids(second), [m3]);
+        let third = store.inventory_rows(a, Some(m3), 1).await.unwrap();
+        assert_eq!(ids(third), [m4]);
+        assert!(
+            store
+                .inventory_rows(a, Some(m4), 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Another account sees nothing.
+        let other = AccountId::new(a.get() + 1);
+        assert!(
+            store
+                .inventory_rows(other, None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        store.close().await;
     }
 
     #[tokio::test]

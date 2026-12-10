@@ -39,10 +39,11 @@ archived one.
 - A mail moved between two places outside the inbox and junk (folder to
   folder, archive to a folder, to or from the trash) in the webmail:
   only the inbox and junk are listed, and only rows that leave them are
-  located, so such a move is not seen (as in Mailbot). Found while
-  building: the test planned for it could not be written.
+  located, so such a move is not seen by the incremental pass (as in
+  Mailbot). The daily full resync sees it, from its inventory of the
+  whole mailbox (spec `2026-12-10-full-resync-design.md`).
 - Mails older than the incremental window (2 days): the full resync
-  (#111) reconciles over the whole index window with the same code.
+  (#111) reconciles over the whole index window and the whole mailbox.
 - Removing rows from the index: the prune (#32). This step only sets and
   clears `gone_since`.
 - Outlook and IMAP: their adapters (#27, #28) implement the new port

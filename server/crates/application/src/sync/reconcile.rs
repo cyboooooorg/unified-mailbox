@@ -37,8 +37,18 @@ pub struct ReconcileCounts {
 }
 
 impl ReconcileCounts {
-    fn is_zero(&self) -> bool {
+    pub(crate) fn is_zero(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Adds `other`'s counts to these.
+    pub(crate) fn add(&mut self, other: &ReconcileCounts) {
+        self.moved += other.moved;
+        self.read += other.read;
+        self.gone += other.gone;
+        self.back += other.back;
+        self.locate_failed += other.locate_failed;
+        self.locate_deferred += other.locate_deferred;
     }
 }
 
@@ -79,9 +89,10 @@ impl Reconcile {
         listings: &[FolderListing],
         reconcile_from: DateTime<Utc>,
         stop: &dyn StopSignal,
+        locate: bool,
     ) -> Result<ReconcileOutcome, RepositoryError> {
         let outcome = self
-            .run(account, provider, listings, reconcile_from, stop)
+            .run(account, provider, listings, reconcile_from, stop, locate)
             .await?;
         // Also when the pass was cut or ended: what was written stays.
         let (ReconcileOutcome::Done(counts)
@@ -109,6 +120,7 @@ impl Reconcile {
         listings: &[FolderListing],
         reconcile_from: DateTime<Utc>,
         stop: &dyn StopSignal,
+        locate: bool,
     ) -> Result<ReconcileOutcome, RepositoryError> {
         let deps = &self.0;
         let mut counts = ReconcileCounts::default();
@@ -137,9 +149,10 @@ impl Reconcile {
             match reconcile_step(&row.stored, matched.map(|i| &seen[i]), absent) {
                 ReconcileStep::Nothing => {}
                 ReconcileStep::Update(update) => {
-                    self.write(account, row, &update, reconcile_from, &mut counts)
-                        .await?;
+                    write(deps, account, row, &update, reconcile_from, &mut counts).await?;
                 }
+                // The full resync's inventory settles these rows instead.
+                ReconcileStep::Locate if !locate => {}
                 ReconcileStep::Locate => {
                     if to_locate.len() < LOCATE_PER_PASS {
                         to_locate.push(row);
@@ -172,50 +185,49 @@ impl Reconcile {
                 }
             };
             if let ReconcileStep::Update(update) = located_step(&row.stored, located) {
-                self.write(account, row, &update, reconcile_from, &mut counts)
-                    .await?;
+                write(deps, account, row, &update, reconcile_from, &mut counts).await?;
             }
         }
 
         Ok(ReconcileOutcome::Done(counts))
     }
+}
 
-    /// Writes one update, with its audit entry when the location changes,
-    /// and counts it when the compare-and-set won.
-    async fn write(
-        &self,
-        account: &Account,
-        row: &ReconcileRow,
-        update: &MailUpdate,
-        reconcile_from: DateTime<Utc>,
-        counts: &mut ReconcileCounts,
-    ) -> Result<(), RepositoryError> {
-        let deps = &self.0;
-        let at = deps.clock.now();
-        let entry = update
-            .location
-            .as_ref()
-            .map(|to| moved_entry(account, row, update, to, at));
-        let written = deps
-            .mails
-            .reconcile(row.id, &row.stored, update, reconcile_from, at, entry)
-            .await?;
-        if !written {
-            return Ok(());
-        }
-        if update.location.is_some() {
-            counts.moved += 1;
-        }
-        if update.is_read.is_some() && row.stored.is_read.is_some() {
-            counts.read += 1;
-        }
-        match update.gone {
-            Some(true) => counts.gone += 1,
-            Some(false) => counts.back += 1,
-            None => {}
-        }
-        Ok(())
+/// Writes one update, with its audit entry when the location changes,
+/// and counts it when the compare-and-set won. Shared by the incremental
+/// reconciliation and the full resync's inventory.
+pub(crate) async fn write(
+    deps: &Deps,
+    account: &Account,
+    row: &ReconcileRow,
+    update: &MailUpdate,
+    reconcile_from: DateTime<Utc>,
+    counts: &mut ReconcileCounts,
+) -> Result<(), RepositoryError> {
+    let at = deps.clock.now();
+    let entry = update
+        .location
+        .as_ref()
+        .map(|to| moved_entry(account, row, update, to, at));
+    let written = deps
+        .mails
+        .reconcile(row.id, &row.stored, update, reconcile_from, at, entry)
+        .await?;
+    if !written {
+        return Ok(());
     }
+    if update.location.is_some() {
+        counts.moved += 1;
+    }
+    if update.is_read.is_some() && row.stored.is_read.is_some() {
+        counts.read += 1;
+    }
+    match update.gone {
+        Some(true) => counts.gone += 1,
+        Some(false) => counts.back += 1,
+        None => {}
+    }
+    Ok(())
 }
 
 /// The `mailbox` entry of a location taken from the mailbox.
@@ -298,6 +310,8 @@ mod tests {
     use ports::{Listed, Listing, SyncState};
 
     use super::*;
+    use crate::sync::account::tests::{fixture, hours, row, seed, t0};
+    use crate::testing::StopFlag;
 
     fn folder(folder: SyncFolder, items: &[(&str, bool)]) -> FolderListing {
         let now = Utc.with_ymd_and_hms(2026, 12, 8, 10, 0, 0).unwrap();
@@ -348,5 +362,53 @@ mod tests {
         let seen = seen_of(&listings);
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].location, Location::Junk);
+    }
+
+    /// An inbox mail the box moved to the archive, missing from complete
+    /// listings: the case `locate` settles.
+    async fn archived_in_box() -> crate::sync::account::tests::Fixture {
+        let f = fixture();
+        seed(&f, "m1", Location::Inbox, t0() - hours(1)).await;
+        f.provider.set_box_location("m1", Location::Archive);
+        f
+    }
+
+    async fn reconcile(f: &crate::sync::account::tests::Fixture, locate: bool) -> ReconcileOutcome {
+        let mut listings = [
+            folder(SyncFolder::Inbox, &[]),
+            folder(SyncFolder::Junk, &[]),
+        ];
+        for listing in &mut listings {
+            listing.since = t0() - chrono::TimeDelta::days(2);
+        }
+        Reconcile::new(f.deps.clone())
+            .execute(
+                &f.account,
+                f.provider.as_ref(),
+                &listings,
+                t0(),
+                &StopFlag::new(),
+                locate,
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn reconcile_without_locate_calls_no_locate() {
+        let f = archived_in_box().await;
+        let ReconcileOutcome::Done(counts) = reconcile(&f, false).await else {
+            panic!("not done");
+        };
+        assert!(f.provider.calls().iter().all(|c| !c.starts_with("locate")));
+        assert_eq!(counts, ReconcileCounts::default());
+        assert_eq!(row(&f, f.mails.rows()[0].0).location, Location::Inbox);
+
+        // With `locate`, the same pass settles it.
+        let ReconcileOutcome::Done(counts) = reconcile(&f, true).await else {
+            panic!("not done");
+        };
+        assert_eq!(f.provider.calls(), ["locate m1"]);
+        assert_eq!(counts.moved, 1);
     }
 }

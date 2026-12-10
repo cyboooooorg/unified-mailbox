@@ -2,7 +2,9 @@
 //!
 //! - [`account`]: [`SyncAccount`], one pass on one account.
 //! - [`all`]: [`SyncAll`], one cycle over every account.
-//! - [`control`]: pause, manual sync request and status.
+//! - [`inventory`]: `InventoryReconcile`, every stored mail follows the
+//!   mailbox's inventory (the full pass).
+//! - [`control`]: pause, manual sync and resync requests, and status.
 //! - [`reconcile`]: `Reconcile`, the database follows the mailbox.
 //! - [`resume`]: [`ResumePendingAction`], the actions a crash left
 //!   pending.
@@ -14,14 +16,15 @@ pub const SYNC_JOB: &str = "sync";
 pub mod account;
 pub mod all;
 pub mod control;
+pub(crate) mod inventory;
 pub(crate) mod locks;
 pub mod reconcile;
 pub mod resume;
 pub mod runtime;
 
-pub use account::{PassReport, SyncAccount};
+pub use account::{PassKind, PassReport, ResyncCounts, ResyncReport, ResyncStatus, SyncAccount};
 pub use all::{CycleReport, SyncAll};
-pub use control::{GetSyncStatus, RequestSync, SetSyncPaused, SyncStatus};
+pub use control::{GetSyncStatus, RequestResync, RequestSync, SetSyncPaused, SyncStatus};
 pub use reconcile::{LOCATE_PER_PASS, ReconcileCounts};
 pub use resume::{ResumeError, ResumePendingAction, Resumed};
-pub use runtime::SyncRuntime;
+pub use runtime::{ResyncJob, SyncRuntime};

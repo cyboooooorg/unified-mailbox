@@ -1,5 +1,7 @@
 //! Jobs: long operations tracked from start to end, with their progress.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use thiserror::Error;
 
@@ -25,6 +27,9 @@ pub struct JobKind(String);
 
 impl JobKind {
     pub const MAX_CHARS: usize = 32;
+
+    /// The kind of a full resync job.
+    pub const RESYNC: &'static str = "resync";
 
     pub fn new(raw: &str) -> Result<JobKind, JobKindError> {
         match raw.chars().count() {
@@ -93,12 +98,15 @@ impl JobStatus {
     }
 }
 
-/// How far a job went: items done and failed, out of `total` when known.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+/// How far a job went: items done and failed, out of `total` when known,
+/// plus named counters a kind of job may add (for example `moved`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JobProgress {
     pub done: u64,
     pub failed: u64,
     pub total: Option<u64>,
+    /// Named totals, empty for most jobs.
+    pub counters: BTreeMap<String, u64>,
 }
 
 /// A job as stored.
@@ -118,6 +126,7 @@ mod tests {
 
     #[test]
     fn kind_accepts_snake_case() {
+        assert_eq!(JobKind::new(JobKind::RESYNC).unwrap().as_str(), "resync");
         assert_eq!(JobKind::new("labels_sync").unwrap().as_str(), "labels_sync");
     }
 
