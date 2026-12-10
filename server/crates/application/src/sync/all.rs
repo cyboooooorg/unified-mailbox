@@ -10,7 +10,9 @@ use futures_util::future::join_all;
 use ports::{RepositoryError, StopSignal};
 use tracing::{info, warn};
 
-use super::account::{PassKind, PassReport, ResyncCounts, ResyncReport, ResyncStatus, SyncAccount};
+use super::account::{
+    FullPhase, PassKind, PassReport, ResyncCounts, ResyncReport, ResyncStatus, SyncAccount,
+};
 use crate::Deps;
 use crate::jobs::{Progress, RunningJob};
 use crate::mail::MailConnectors;
@@ -214,14 +216,19 @@ impl SyncAll {
                 return PassKind::Incremental;
             }
         };
-        match state.phase(now, deps.sync_policy.resync_interval) {
-            ResyncPhase::Idle => PassKind::Incremental,
-            ResyncPhase::Due { .. } => PassKind::Full { started_at: None },
-            ResyncPhase::Inventory { started_at } | ResyncPhase::LabelCheck { started_at } => {
-                PassKind::Full {
-                    started_at: Some(started_at),
-                }
-            }
+        // A request made during a run classifies for the rest of it: the
+        // state's flag, not the phase's.
+        let classify = state.classify;
+        let (started_at, phase) = match state.phase(now, deps.sync_policy.resync_interval) {
+            ResyncPhase::Idle => return PassKind::Incremental,
+            ResyncPhase::Due { .. } => (None, FullPhase::Inventory),
+            ResyncPhase::Inventory { started_at } => (Some(started_at), FullPhase::Inventory),
+            ResyncPhase::LabelCheck { started_at } => (Some(started_at), FullPhase::LabelCheck),
+        };
+        PassKind::Full {
+            started_at,
+            phase,
+            classify,
         }
     }
 
@@ -243,6 +250,7 @@ enum JobNote {
 /// Adds a full pass's counts to a resync job's counters.
 async fn count(progress: &Progress, counts: &ResyncCounts) {
     let reconciled = &counts.reconciled;
+    let labels = &counts.labels;
     for (name, n) in [
         ("new", counts.new),
         ("moved", reconciled.moved),
@@ -251,6 +259,12 @@ async fn count(progress: &Progress, counts: &ResyncCounts) {
         ("back", reconciled.back),
         ("inventory_cut", u64::from(counts.inventory_cut)),
         ("inventory_failed", u64::from(counts.inventory_failed)),
+        ("labeled", labels.labeled),
+        ("adopted", labels.adopted),
+        ("classified", labels.classified),
+        ("unclassified", labels.unclassified),
+        ("simulated", labels.simulated),
+        ("label_failed", labels.label_failed),
     ] {
         progress.count(name, n).await;
     }
@@ -504,8 +518,9 @@ mod tests {
     use domain::{ResyncState, SyncFolder};
     use ports::{ResyncRepository, StopSignal, SyncStateRepository};
 
-    use crate::sync::account::tests::{LOGS, capture_warnings, hours, row, seed};
-    use crate::sync::account::{PassKind, ResyncCounts, ResyncReport, ResyncStatus};
+    use crate::sync::account::tests::{LOGS, capture_warnings, hours, reconciling, row, seed};
+    use crate::sync::account::{FullPhase, PassKind, ResyncCounts, ResyncReport, ResyncStatus};
+    use crate::sync::label_check::LabelCounts;
     use crate::sync::reconcile::ReconcileCounts;
 
     /// How far back a full pass lists both folders.
@@ -521,6 +536,15 @@ mod tests {
             .iter()
             .filter(|c| c.starts_with("inventory"))
             .count()
+    }
+
+    /// The pass of a run due now, started by the interval.
+    fn due() -> PassKind {
+        PassKind::Full {
+            started_at: None,
+            phase: FullPhase::Inventory,
+            classify: false,
+        }
     }
 
     async fn pass(f: &Fixture, kind: PassKind) -> PassReport {
@@ -589,13 +613,14 @@ mod tests {
                 t0() - days(10) - hours(i),
             );
         }
-        let report = pass(&f, PassKind::Full { started_at: None }).await;
+        let report = pass(&f, due()).await;
         assert!(report.backlog);
         assert_eq!(report.processed, 200);
         assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 0);
+        // The backlog leaves the label check to a later pass.
         assert_eq!(
             report.resync.map(|r| (r.status, r.counts.new)),
-            Some((ResyncStatus::Done, 200))
+            Some((ResyncStatus::Pending, 200))
         );
     }
 
@@ -603,7 +628,7 @@ mod tests {
     async fn full_pass_marks_a_complete_folder_like_the_incremental_one() {
         let f = fixture();
         f.add("m1", Location::Inbox, t0() - days(10));
-        pass(&f, PassKind::Full { started_at: None }).await;
+        pass(&f, due()).await;
         assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 90);
         assert_eq!(f.state.state(f.id(), SyncFolder::Junk).days, 30);
     }
@@ -616,7 +641,7 @@ mod tests {
             .set_retry_from(f.id(), SyncFolder::Junk, Some(from))
             .await
             .unwrap();
-        pass(&f, PassKind::Full { started_at: None }).await;
+        pass(&f, due()).await;
         assert!(f.calls().contains(&format!("list Junk {from} 20000")));
     }
 
@@ -632,7 +657,7 @@ mod tests {
         }
         capture_warnings();
         f.provider.cut_listings();
-        pass(&f, PassKind::Full { started_at: None }).await;
+        pass(&f, due()).await;
         assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 90);
         let logs = LOGS.with(|logs| String::from_utf8(logs.borrow().clone()).unwrap());
         assert!(logs.contains("sync_listing_cut"), "{logs}");
@@ -651,7 +676,7 @@ mod tests {
             .unwrap();
         f.add("m1", Location::Inbox, t0() - days(40));
         f.pause_classifier().await;
-        let report = pass(&f, PassKind::Full { started_at: None }).await;
+        let report = pass(&f, due()).await;
         assert_eq!(report.deferred, 1);
         // A complete folder: no further back than its incremental pass.
         assert_eq!(
@@ -674,7 +699,7 @@ mod tests {
         let f = fixture();
         f.add("m1", Location::Inbox, t0() - days(40));
         f.pause_classifier().await;
-        pass(&f, PassKind::Full { started_at: None }).await;
+        pass(&f, due()).await;
         assert_eq!(
             f.state.state(f.id(), SyncFolder::Inbox).retry_from,
             Some(t0() - days(90))
@@ -688,7 +713,7 @@ mod tests {
         // An inventory with no mail at all concludes nothing.
         seed(&f, "m2", Location::Inbox, t0() - days(11)).await;
         f.provider.remove_from_box("m1");
-        pass(&f, PassKind::Full { started_at: None }).await;
+        pass(&f, due()).await;
         assert!(
             !f.calls().iter().any(|c| c.starts_with("locate")),
             "{:?}",
@@ -708,7 +733,7 @@ mod tests {
         seed(&f, "m2", Location::Inbox, t0() - days(1)).await;
         f.provider.set_box_location("m2", Location::Archive);
         f.add("m3", Location::Inbox, t0() - days(10));
-        let report = pass(&f, PassKind::Full { started_at: None }).await;
+        let report = pass(&f, due()).await;
         assert_eq!(
             report.reconciled,
             ReconcileCounts {
@@ -730,6 +755,11 @@ mod tests {
                     },
                     inventory_cut: false,
                     inventory_failed: false,
+                    // Stored without a category, none asked for.
+                    labels: LabelCounts {
+                        unclassified: 3,
+                        ..LabelCounts::default()
+                    },
                 },
             })
         );
@@ -753,7 +783,7 @@ mod tests {
                 detail: "bad".to_owned(),
             },
         );
-        let report = pass(&f, PassKind::Full { started_at: None }).await;
+        let report = pass(&f, due()).await;
         let resync = report.resync.unwrap();
         assert_eq!(resync.status, ResyncStatus::Done);
         assert!(resync.counts.inventory_failed);
@@ -787,7 +817,7 @@ mod tests {
         let f = fixture();
         seed(&f, "m1", Location::Inbox, t0() - days(10)).await;
         let stop = StopOnInventory(f.provider.clone());
-        let report = pass_with(&f, PassKind::Full { started_at: None }, &stop).await;
+        let report = pass_with(&f, due(), &stop).await;
         assert_eq!(report.resync.unwrap().status, ResyncStatus::Pending);
     }
 
@@ -795,7 +825,7 @@ mod tests {
     async fn unavailable_during_inventory_keeps_the_run() {
         let f = fixture();
         f.provider.fail_on("inventory", unavailable(None));
-        let report = pass(&f, PassKind::Full { started_at: None }).await;
+        let report = pass(&f, due()).await;
         let resync = report.resync.unwrap();
         assert_eq!(resync.status, ResyncStatus::Pending);
         assert_eq!(resync.started_at, t0());
@@ -813,7 +843,7 @@ mod tests {
                 detail: "token_expired".to_owned(),
             },
         );
-        let report = pass(&f, PassKind::Full { started_at: None }).await;
+        let report = pass(&f, due()).await;
         assert_eq!(report.resync.unwrap().status, ResyncStatus::Abandoned);
         assert_eq!(f.resync.state(f.id()).started_at, Some(t0()));
     }
@@ -833,6 +863,8 @@ mod tests {
             &f,
             PassKind::Full {
                 started_at: Some(started),
+                phase: FullPhase::Inventory,
+                classify: false,
             },
         )
         .await;
@@ -897,7 +929,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let report = pass(&f, PassKind::Full { started_at: None }).await;
+        let report = pass(&f, due()).await;
         assert_eq!(
             report.resync,
             Some(ResyncReport {
@@ -913,7 +945,7 @@ mod tests {
     async fn unconfigured_provider_reports_abandoned() {
         let mut f = fixture();
         f.deps.mail = MailConnectors::default();
-        let report = pass(&f, PassKind::Full { started_at: None }).await;
+        let report = pass(&f, due()).await;
         assert_eq!(report.resync.unwrap().status, ResyncStatus::Abandoned);
         assert_eq!(f.resync.state(f.id()), ResyncState::default());
     }
@@ -922,7 +954,7 @@ mod tests {
     async fn unavailable_at_open_reports_pending_without_start() {
         let f = fixture();
         f.connector.fail_next(unavailable(None));
-        let report = pass(&f, PassKind::Full { started_at: None }).await;
+        let report = pass(&f, due()).await;
         assert_eq!(report.resync.unwrap().status, ResyncStatus::Pending);
         assert_eq!(f.resync.state(f.id()), ResyncState::default());
     }
@@ -951,6 +983,249 @@ mod tests {
         assert_eq!(
             unconfigured(&accounts, &configured),
             [ProviderKind::Outlook, ProviderKind::Imap]
+        );
+    }
+
+    // The label check, last phase of the run.
+
+    use crate::sync::label_check::RELABEL_PER_PASS;
+    use crate::sync::label_check::tests::{answer, category, checking, set_tags, stored, tagged};
+
+    fn tagged_calls(f: &Fixture) -> usize {
+        f.calls().iter().filter(|c| c.starts_with("tagged")).count()
+    }
+
+    /// The pass of a run that resumes in the label check.
+    fn checking_labels(started_at: chrono::DateTime<chrono::Utc>, classify: bool) -> PassKind {
+        PassKind::Full {
+            started_at: Some(started_at),
+            phase: FullPhase::LabelCheck,
+            classify,
+        }
+    }
+
+    async fn kind(f: &Fixture) -> PassKind {
+        use ports::Clock as _;
+        SyncAll::new(f.deps.clone())
+            .kind(&f.account, f.clock.now())
+            .await
+    }
+
+    #[tokio::test]
+    async fn full_pass_checks_labels_then_ends_the_run() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        let report = pass(&f, due()).await;
+        assert_eq!(set_tags(&f), ["set_tag m1 Some(\"work\")"]);
+        let calls = f.calls();
+        let inventory = calls.iter().position(|c| c.starts_with("inventory"));
+        let tagged_at = calls.iter().position(|c| c.starts_with("tagged"));
+        assert!(inventory < tagged_at, "{calls:?}");
+        let resync = report.resync.unwrap();
+        assert_eq!(resync.status, ResyncStatus::Done);
+        assert_eq!(
+            resync.counts.labels,
+            LabelCounts {
+                labeled: 1,
+                ..LabelCounts::default()
+            }
+        );
+        let state = f.resync.state(f.id());
+        assert_eq!(state.last_done_at, Some(t0()));
+        assert_eq!((state.started_at, state.inventoried_at), (None, None));
+    }
+
+    #[tokio::test]
+    async fn backlog_defers_the_label_check() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        // More unknown mails than one pass takes, older than the ask
+        // window: indexed without the classifier.
+        for i in 0..250 {
+            f.add(
+                &format!("n{i}"),
+                Location::Inbox,
+                t0() - days(10) - hours(i),
+            );
+        }
+        let report = pass(&f, due()).await;
+        assert!(report.backlog);
+        assert_eq!(tagged_calls(&f), 0);
+        assert_eq!(report.resync.unwrap().status, ResyncStatus::Pending);
+        let state = f.resync.state(f.id());
+        assert_eq!(state.inventoried_at, Some(t0()));
+        assert_eq!(state.last_done_at, None);
+        assert_eq!(kind(&f).await, checking_labels(t0(), false));
+
+        // The next pass indexes the rest, then checks.
+        f.clock.set(t0() + hours(1));
+        cycle(&f).await.unwrap();
+        assert_eq!(inventories(&f), 1);
+        assert_eq!(tagged_calls(&f), 1);
+        assert_eq!(set_tags(&f), ["set_tag m1 Some(\"work\")"]);
+        let state = f.resync.state(f.id());
+        assert_eq!(state.last_done_at, Some(t0()));
+        assert_eq!(state.started_at, None);
+    }
+
+    #[tokio::test]
+    async fn label_check_pass_lists_incrementally() {
+        let f = reconciling().await;
+        let started = t0() - hours(3);
+        f.resync.set(
+            f.id(),
+            ResyncState {
+                started_at: Some(started),
+                inventoried_at: Some(t0() - hours(2)),
+                ..ResyncState::default()
+            },
+        );
+        // Deleted in the box, recent: an incremental pass locates it.
+        seed(&f, "m1", Location::Inbox, t0() - hours(5)).await;
+        f.provider.remove_from_box("m1");
+        let report = pass(&f, checking_labels(started, false)).await;
+        let since = t0() - days(2);
+        let calls = f.calls();
+        assert!(
+            calls.contains(&format!("list Inbox {since} 500")),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&format!("list Junk {since} 500")),
+            "{calls:?}"
+        );
+        assert!(calls.iter().any(|c| c.starts_with("locate")), "{calls:?}");
+        assert_eq!(inventories(&f), 0);
+        assert_eq!(tagged_calls(&f), 1);
+        assert_eq!(report.resync.unwrap().status, ResyncStatus::Done);
+        assert_eq!(f.resync.state(f.id()).last_done_at, Some(started));
+    }
+
+    #[tokio::test]
+    async fn cut_inventory_still_checks_labels() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        f.provider.cut_inventory(domain::InventoryComplete {
+            present: false,
+            locations: false,
+            read: false,
+        });
+        let resync = pass(&f, due()).await.resync.unwrap();
+        assert!(resync.counts.inventory_cut);
+        assert_eq!(resync.status, ResyncStatus::Done);
+        assert_eq!(resync.counts.labels.labeled, 1);
+        assert_eq!(set_tags(&f), ["set_tag m1 Some(\"work\")"]);
+        assert_eq!(f.resync.state(f.id()).last_done_at, Some(t0()));
+    }
+
+    #[tokio::test]
+    async fn failed_inventory_still_checks_labels() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        f.provider.fail_on(
+            "inventory",
+            MailProviderError::Rejected {
+                detail: "bad".to_owned(),
+            },
+        );
+        let resync = pass(&f, due()).await.resync.unwrap();
+        assert!(resync.counts.inventory_failed);
+        assert_eq!(resync.status, ResyncStatus::Done);
+        assert_eq!(set_tags(&f), ["set_tag m1 Some(\"work\")"]);
+        assert_eq!(f.resync.state(f.id()).last_done_at, Some(t0()));
+    }
+
+    #[tokio::test]
+    async fn stopped_inventory_does_not_reach_the_label_check() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        let stop = StopOnInventory(f.provider.clone());
+        pass_with(&f, due(), &stop).await;
+        assert_eq!(tagged_calls(&f), 0);
+        assert_eq!(f.resync.state(f.id()).inventoried_at, None);
+    }
+
+    #[tokio::test]
+    async fn continue_keeps_the_run() {
+        let f = checking().await;
+        for i in 0..=RELABEL_PER_PASS {
+            stored(&f, &format!("m{i}"), tagged("work"), None).await;
+        }
+        cycle(&f).await.unwrap();
+        assert_eq!(set_tags(&f).len(), RELABEL_PER_PASS);
+        let state = f.resync.state(f.id());
+        assert_eq!(state.last_done_at, None);
+        assert_eq!(state.started_at, Some(t0()));
+        assert_eq!(kind(&f).await, checking_labels(t0(), false));
+
+        // The next cycle takes the rest and ends the run.
+        f.clock.set(t0() + hours(1));
+        cycle(&f).await.unwrap();
+        assert_eq!(inventories(&f), 1);
+        assert_eq!(set_tags(&f).len(), RELABEL_PER_PASS + 1);
+        assert_eq!(f.resync.state(f.id()).last_done_at, Some(t0()));
+    }
+
+    #[tokio::test]
+    async fn manual_request_during_a_run_classifies() {
+        let f = checking().await;
+        let id = stored(&f, "m1", None, None).await;
+        let started = t0() - hours(3);
+        f.resync.set(
+            f.id(),
+            ResyncState {
+                started_at: Some(started),
+                inventoried_at: Some(t0() - hours(2)),
+                ..ResyncState::default()
+            },
+        );
+        assert_eq!(kind(&f).await, checking_labels(started, false));
+        f.resync.request(f.id(), t0(), true).await.unwrap();
+        assert_eq!(kind(&f).await, checking_labels(started, true));
+        f.classifier.push(answer("work"));
+        cycle(&f).await.unwrap();
+        assert_eq!(f.classifier.requests().len(), 1);
+        assert_eq!(category(&f, id), tagged("work"));
+        assert_eq!(f.resync.state(f.id()).last_done_at, Some(started));
+    }
+
+    #[tokio::test]
+    async fn automatic_run_never_classifies() {
+        let f = checking().await;
+        let id = stored(&f, "m1", None, None).await;
+        let kind = kind(&f).await;
+        assert_eq!(
+            kind,
+            PassKind::Full {
+                started_at: None,
+                phase: FullPhase::Inventory,
+                classify: false,
+            }
+        );
+        let resync = pass(&f, kind).await.resync.unwrap();
+        assert!(f.classifier.requests().is_empty());
+        assert_eq!(category(&f, id), None);
+        assert_eq!(resync.status, ResyncStatus::Done);
+        assert_eq!(
+            resync.counts.labels,
+            LabelCounts {
+                unclassified: 1,
+                ..LabelCounts::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn requested_run_classifies_from_its_first_pass() {
+        let f = checking().await;
+        f.resync.request(f.id(), t0(), true).await.unwrap();
+        assert_eq!(
+            kind(&f).await,
+            PassKind::Full {
+                started_at: None,
+                phase: FullPhase::Inventory,
+                classify: true,
+            }
         );
     }
 
@@ -1054,6 +1329,9 @@ mod tests {
                 },
             );
         }
+        for _ in 0..3 {
+            f.classifier.push(answer("work"));
+        }
         let id = request(&f).await;
         assert_eq!(job(&f, id).await.progress.total, Some(2));
         cycle(&f).await.unwrap();
@@ -1063,7 +1341,21 @@ mod tests {
         let counters = &job.progress.counters;
         assert_eq!(counters["moved"], 2);
         assert_eq!(counters["new"], 1);
-        for name in ["read", "gone", "back", "inventory_cut", "inventory_failed"] {
+        // The request classifies the three mails without a category,
+        // then labels them.
+        assert_eq!(counters["classified"], 3);
+        assert_eq!(counters["labeled"], 3);
+        for name in [
+            "read",
+            "gone",
+            "back",
+            "inventory_cut",
+            "inventory_failed",
+            "adopted",
+            "unclassified",
+            "simulated",
+            "label_failed",
+        ] {
             assert_eq!(counters[name], 0, "{name}");
         }
         assert!(f.deps.sync.resync_jobs.lock().unwrap().is_empty());
@@ -1074,6 +1366,9 @@ mod tests {
         let f = fixture();
         archived_elsewhere(&f, &f.provider.clone(), f.id(), "m1").await;
         f.resync.start(f.id(), t0() - hours(2)).await.unwrap();
+        // The request classifies the mail in the running run's label
+        // check.
+        f.classifier.push(answer("work"));
         let id = request(&f).await;
         cycle(&f).await.unwrap();
         assert_eq!(inventories(&f), 1);
@@ -1163,6 +1458,10 @@ mod tests {
         seed(&f, "m2", Location::Inbox, t0() - days(1)).await;
         f.provider.set_box_read("m2", true);
         f.provider.fail_on("inventory", unavailable(None));
+        // The label check of the second pass classifies both mails.
+        for _ in 0..2 {
+            f.classifier.push(answer("work"));
+        }
         let id = request(&f).await;
         cycle(&f).await.unwrap();
         assert_eq!(job(&f, id).await.status, JobStatus::Running);

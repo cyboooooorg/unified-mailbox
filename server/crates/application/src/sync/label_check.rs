@@ -446,7 +446,7 @@ impl<'a> Run<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use chrono::{DateTime, TimeDelta, Utc};
@@ -470,7 +470,7 @@ mod tests {
         TagKey::from_stored(raw).unwrap()
     }
 
-    fn tagged(raw: &str) -> Option<Category> {
+    pub(crate) fn tagged(raw: &str) -> Option<Category> {
         Some(Category::Tag(key(raw)))
     }
 
@@ -479,7 +479,7 @@ mod tests {
     }
 
     /// A fixture whose live tags are `news` and `work`.
-    async fn checking() -> Fixture {
+    pub(crate) async fn checking() -> Fixture {
         let mut f = fixture();
         let tags = Arc::new(InMemoryTags::new());
         let live: Vec<Tag> = ["news", "work"]
@@ -498,7 +498,7 @@ mod tests {
 
     /// Stores `id` with `category`, and puts it in the box carrying
     /// `label`.
-    async fn stored(
+    pub(crate) async fn stored(
         f: &Fixture,
         id: &str,
         category: Option<Category>,
@@ -537,7 +537,7 @@ mod tests {
         id
     }
 
-    fn category(f: &Fixture, id: MailId) -> Option<Category> {
+    pub(crate) fn category(f: &Fixture, id: MailId) -> Option<Category> {
         f.mails
             .rows()
             .into_iter()
@@ -546,14 +546,14 @@ mod tests {
             .expect("stored")
     }
 
-    fn set_tags(f: &Fixture) -> Vec<String> {
+    pub(crate) fn set_tags(f: &Fixture) -> Vec<String> {
         f.calls()
             .into_iter()
             .filter(|c| c.starts_with("set_tag"))
             .collect()
     }
 
-    fn answer(tag: &str) -> Result<ClassifierOutcome, ClassifierError> {
+    pub(crate) fn answer(tag: &str) -> Result<ClassifierOutcome, ClassifierError> {
         Ok(ClassifierOutcome::Classified {
             classification: Classification {
                 category: key(tag),

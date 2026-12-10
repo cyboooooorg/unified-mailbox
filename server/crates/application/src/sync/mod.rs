@@ -19,15 +19,15 @@ pub mod account;
 pub mod all;
 pub mod control;
 pub(crate) mod inventory;
-// Wired into `SyncAccount` by the next commit.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod label_check;
 pub(crate) mod locks;
 pub mod reconcile;
 pub mod resume;
 pub mod runtime;
 
-pub use account::{PassKind, PassReport, ResyncCounts, ResyncReport, ResyncStatus, SyncAccount};
+pub use account::{
+    FullPhase, PassKind, PassReport, ResyncCounts, ResyncReport, ResyncStatus, SyncAccount,
+};
 pub use all::{CycleReport, SyncAll};
 pub use control::{GetSyncStatus, RequestResync, RequestSync, SetSyncPaused, SyncStatus};
 pub use label_check::LabelCounts;
