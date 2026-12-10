@@ -18,7 +18,7 @@ use crate::settings::{EffectiveLanguage, EffectiveMode};
 
 /// Characters of a body kept: the classifier cuts it further, the
 /// database only needs enough to search and to show.
-const BODY_MAX_CHARS: usize = 50_000;
+pub(crate) const BODY_MAX_CHARS: usize = 50_000;
 
 /// One mail to process, as the sync found it.
 pub struct MailToProcess {
