@@ -624,6 +624,66 @@ impl MailRepository for Store {
         tx.commit().await.map_err(fail)?;
         Ok(true)
     }
+
+    async fn prune(
+        &self,
+        id: MailId,
+        expected_gone_since: DateTime<Utc>,
+        reconcile_from: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
+        let mut tx = self.write().begin().await.map_err(fail)?;
+        // The FTS delete trigger removes the search entry.
+        let account: Option<i64> = sqlx::query_scalar(
+            "DELETE FROM mails WHERE id = ? AND gone_since = ? \
+             AND action_status IS NOT 'pending' \
+             AND (touched_at IS NULL OR touched_at < ?) \
+             RETURNING account_id",
+        )
+        .bind(id.get())
+        .bind(to_db(expected_gone_since))
+        .bind(to_db(reconcile_from))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(fail)?;
+        let Some(account) = account else {
+            return Ok(false);
+        };
+        insert_entry(&mut tx, &audit).await.map_err(fail)?;
+        // The row normally exists (a run is in progress); the mail's
+        // account exists in this transaction, so the insert cannot dangle.
+        sqlx::query(
+            "INSERT INTO resync (account_id, pruned_total) VALUES (?, 1) \
+             ON CONFLICT (account_id) DO UPDATE SET pruned_total = pruned_total + 1",
+        )
+        .bind(account)
+        .execute(&mut *tx)
+        .await
+        .map_err(fail)?;
+        tx.commit().await.map_err(fail)?;
+        Ok(true)
+    }
+
+    async fn mark_gone(
+        &self,
+        id: MailId,
+        at: DateTime<Utc>,
+        expected_locked: (bool, bool),
+    ) -> Result<bool, RepositoryError> {
+        let changed = sqlx::query(
+            "UPDATE mails SET gone_since = ? \
+             WHERE id = ? AND gone_since IS NULL AND locked = ? AND locked_remote = ?",
+        )
+        .bind(to_db(at))
+        .bind(id.get())
+        .bind(expected_locked.0)
+        .bind(expected_locked.1)
+        .execute(self.write())
+        .await
+        .map_err(fail)?
+        .rows_affected();
+        Ok(changed > 0)
+    }
 }
 
 #[cfg(test)]
@@ -2170,6 +2230,172 @@ mod tests {
             .await
             .unwrap();
         assert!(store.lock_states(a, &[pid("m1")]).await.unwrap().is_empty());
+        store.close().await;
+    }
+
+    fn pruned_entry(id: MailId) -> AuditEntry {
+        AuditEntry::new(
+            at(20),
+            &Actor::system(domain::SystemTask::Prune),
+            Resource::Mail,
+            AuditAction::Pruned,
+        )
+        .resource_id(id.to_string())
+        .resource_label("Hello")
+    }
+
+    async fn set_gone(store: &Store, id: MailId, since: DateTime<Utc>) {
+        sqlx::query("UPDATE mails SET gone_since = ? WHERE id = ?")
+            .bind(to_db(since))
+            .bind(id.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+    }
+
+    async fn pruned_total(store: &Store) -> Option<i64> {
+        sqlx::query_scalar("SELECT pruned_total FROM resync")
+            .fetch_optional(store.read())
+            .await
+            .unwrap()
+    }
+
+    async fn search(store: &Store, query: &str) -> Vec<i64> {
+        sqlx::query_scalar("SELECT rowid FROM mails_fts WHERE mails_fts MATCH ?")
+            .bind(query)
+            .fetch_all(store.read())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn prune_removes_row_fts_entry_writes_audit_and_counts_total() {
+        use ports::ResyncRepository;
+        let (store, _dir, a) = store_with_account().await;
+        let id = settled(&store, a, "m1").await;
+        set_gone(&store, id, at(1)).await;
+        assert_eq!(search(&store, "Hello").await, vec![id.get()]);
+        let done = store
+            .prune(id, at(1), at(15), pruned_entry(id))
+            .await
+            .unwrap();
+        assert!(done);
+        assert_eq!(mail_count(&store).await, 0);
+        assert!(search(&store, "Hello").await.is_empty());
+        let row: (String, String, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT action, actor, actor_id, resource_id FROM audit")
+                .fetch_one(store.read())
+                .await
+                .unwrap();
+        assert_eq!(
+            row,
+            (
+                "pruned".into(),
+                "system".into(),
+                Some("prune".into()),
+                Some(id.to_string())
+            )
+        );
+        assert_eq!(pruned_total(&store).await, Some(1));
+        // No status written yet: the state shows no prune.
+        assert_eq!(store.get(a).await.unwrap().prune, None);
+        // A second removal adds to the existing row.
+        let other = settled(&store, a, "m2").await;
+        set_gone(&store, other, at(1)).await;
+        assert!(
+            store
+                .prune(other, at(1), at(15), pruned_entry(other))
+                .await
+                .unwrap()
+        );
+        assert_eq!(pruned_total(&store).await, Some(2));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn prune_refuses_each_guard() {
+        let (store, _dir, a) = store_with_account().await;
+        // Another `gone_since`.
+        let id = settled(&store, a, "m1").await;
+        set_gone(&store, id, at(2)).await;
+        assert!(
+            !store
+                .prune(id, at(1), at(15), pruned_entry(id))
+                .await
+                .unwrap()
+        );
+        // Not gone at all.
+        let back = settled(&store, a, "m2").await;
+        assert!(
+            !store
+                .prune(back, at(1), at(15), pruned_entry(back))
+                .await
+                .unwrap()
+        );
+        // Pending.
+        let pending = stored(&store, a, "m3").await;
+        set_gone(&store, pending, at(1)).await;
+        assert!(
+            !store
+                .prune(pending, at(1), at(15), pruned_entry(pending))
+                .await
+                .unwrap()
+        );
+        // Touched at or after `reconcile_from`.
+        let touched = stored(&store, a, "m4").await;
+        let mut moved = result(Location::Inbox, None);
+        moved.provider_id = pid("m4");
+        moved.at = at(15);
+        store.record_action(touched, moved, None).await.unwrap();
+        set_gone(&store, touched, at(1)).await;
+        assert!(
+            !store
+                .prune(touched, at(1), at(15), pruned_entry(touched))
+                .await
+                .unwrap()
+        );
+        assert_eq!(mail_count(&store).await, 4);
+        assert_eq!(audit_count(&store).await, 0);
+        assert_eq!(pruned_total(&store).await, None);
+        // Touched before `reconcile_from`: removed.
+        assert!(
+            store
+                .prune(touched, at(1), at(16), pruned_entry(touched))
+                .await
+                .unwrap()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn prune_rolls_back_when_the_audit_fails() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = settled(&store, a, "m1").await;
+        set_gone(&store, id, at(1)).await;
+        fail_audit(&store).await;
+        assert!(
+            store
+                .prune(id, at(1), at(15), pruned_entry(id))
+                .await
+                .is_err()
+        );
+        assert_eq!(mail_count(&store).await, 1);
+        assert_eq!(pruned_total(&store).await, None);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn mark_gone_sets_once_and_checks_lock_state() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = settled(&store, a, "m1").await;
+        set_lock(&store, id, false, true).await;
+        assert!(!store.mark_gone(id, at(3), (false, false)).await.unwrap());
+        assert_eq!(column(&store, id, "gone_since").await, None);
+        assert!(store.mark_gone(id, at(3), (false, true)).await.unwrap());
+        assert_eq!(column(&store, id, "gone_since").await, Some(to_db(at(3))));
+        assert!(!store.mark_gone(id, at(4), (false, true)).await.unwrap());
+        assert_eq!(column(&store, id, "gone_since").await, Some(to_db(at(3))));
+        assert_eq!(audit_count(&store).await, 0);
         store.close().await;
     }
 }

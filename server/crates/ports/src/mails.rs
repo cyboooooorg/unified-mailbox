@@ -274,4 +274,28 @@ pub trait MailRepository: Send + Sync {
         answer: StoredClassification,
         audit: Option<AuditEntry>,
     ) -> Result<bool, RepositoryError>;
+
+    /// Removes the row when it is still gone since `expected_gone_since`,
+    /// is not pending, and was not touched by the server at or after
+    /// `reconcile_from`. In the same transaction, writes `audit` and adds
+    /// 1 to the account's pruned total (the resync state's
+    /// `pruned_total`). Returns whether it removed the row: `false`
+    /// writes nothing.
+    async fn prune(
+        &self,
+        id: MailId,
+        expected_gone_since: DateTime<Utc>,
+        reconcile_from: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError>;
+
+    /// Sets `gone_since` to `at` when it is unset and the lock columns
+    /// still read `expected_locked` (locked, locked in the mailbox).
+    /// No audit entry. Returns whether the row changed.
+    async fn mark_gone(
+        &self,
+        id: MailId,
+        at: DateTime<Utc>,
+        expected_locked: (bool, bool),
+    ) -> Result<bool, RepositoryError>;
 }
