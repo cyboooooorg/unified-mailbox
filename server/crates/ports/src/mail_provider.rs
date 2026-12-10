@@ -241,7 +241,10 @@ pub trait MailProvider: Send + Sync {
     async fn set_read(&self, id: &ProviderMailId, read: bool) -> Result<(), MailProviderError>;
 
     /// The mails that carry a tag among `keys`, with the key each carries,
-    /// wherever they are: inbox, archive, spam and trash.
+    /// wherever they are: inbox, archive, spam and trash. Each mail
+    /// appears once; a mail carrying several tags gets one of `keys`
+    /// (case-insensitive) when it carries one, so the label of a deleted
+    /// tag never hides a live one.
     ///
     /// A provider may cap the listing (Gmail: 100,000 ids per tag label);
     /// a listing cut by its cap is returned as far as it goes and logged

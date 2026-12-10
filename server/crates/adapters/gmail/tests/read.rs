@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use chrono::{TimeZone, Utc};
 use common::*;
-use domain::{AccountId, FolderPath, Location, ProviderMailId};
+use domain::{AccountId, FolderPath, Location, ProviderMailId, TagKey};
 use ports::{ListScope, MailConnector, MailProvider, MailProviderError};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path, query_param, query_param_is_missing};
@@ -982,6 +982,37 @@ async fn tagged_lists_each_mailbot_label() {
         tagged,
         [("a", "news"), ("b", "news"), ("c", "news"), ("d", "work")]
     );
+}
+
+#[tokio::test]
+async fn tagged_prefers_a_live_tag_when_a_mail_carries_two() {
+    let env = env().await;
+    let provider = open(&env).await;
+    // `Mailbot/archive-old` sorts first, but its tag no longer exists.
+    let labels = json!({"labels": [
+        {"id": "Label_20", "name": "Mailbot/archive-old", "type": "user"},
+        {"id": "Label_21", "name": "Mailbot/news", "type": "user"},
+    ]})
+    .to_string();
+    Mock::given(method("GET"))
+        .and(path(LABELS_PATH))
+        .respond_with(json(200, &labels))
+        .mount(&env.server)
+        .await;
+    mount_label_listing(&env.server, "Label_20", &["m1", "m2"], false).await;
+    mount_label_listing(&env.server, "Label_21", &["m1"], false).await;
+
+    let news = TagKey::from_stored("news").unwrap();
+    let tagged = provider.tagged(&[news]).await.unwrap();
+
+    let tagged: Vec<(&str, &str)> = tagged
+        .items
+        .iter()
+        .map(|(id, key)| (id.as_str(), key.as_str()))
+        .collect();
+    // `m2` carries only the dead label: returned with it, as the caller
+    // reads it as no tag.
+    assert_eq!(tagged, [("m1", "news"), ("m2", "archive-old")]);
 }
 
 #[tokio::test]

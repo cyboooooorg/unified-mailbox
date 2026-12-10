@@ -298,7 +298,9 @@ and account; classifications per pass bounded by `INDEX_PER_CYCLE`.
   false`; all ids cut → `present: false`. Errors and retries as
   `list`.
 - `tagged`: keeps its listings, returns `complete: false` when a label
-  reached its cap (B).
+  reached its cap (B). A mail carrying several `Mailbot/*` labels gets
+  the one whose key is among the keys asked (case-insensitive), so the
+  label of a deleted tag never hides a live one.
 
 ### `sqlite`: migration `0013_resync`
 

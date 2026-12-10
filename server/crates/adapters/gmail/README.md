@@ -98,6 +98,9 @@ unlocked.
 
 `tagged` returns the same flag: `false` when any tag label was cut at the
 cap, so a caller does not read a mail absent from the listing as untagged.
+A mail under several `Mailbot/*` labels is returned once, with the first
+one (in name order) whose key is among the keys asked, else the first
+one.
 
 `inventory(limit)` lists every message id of the mailbox with its place
 and read state, without fetching a mail: one `messages.list` per

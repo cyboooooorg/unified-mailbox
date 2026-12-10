@@ -384,18 +384,31 @@ impl MailProvider for GmailProvider {
         }
     }
 
-    async fn tagged(&self, _keys: &[TagKey]) -> Result<Tagged, MailProviderError> {
-        let mut seen = HashSet::new();
-        let mut tagged = Vec::new();
+    async fn tagged(&self, keys: &[TagKey]) -> Result<Tagged, MailProviderError> {
+        let live = |key: &str| keys.iter().any(|k| k.as_str().eq_ignore_ascii_case(key));
+        // Each id once, at its first place; a mail under several tag
+        // labels keeps the first live one in name order, so the label of
+        // a deleted tag never hides a live one.
+        let mut at: HashMap<String, usize> = HashMap::new();
+        let mut tagged: Vec<(ProviderMailId, String)> = Vec::new();
         let mut complete = true;
         for (label, key) in self.labels.tag_labels().await? {
             let (ids, label_complete) = self.ids_of_label(&label.id).await?;
             complete &= label_complete;
             for id in ids {
-                if let Ok(mail_id) = ProviderMailId::new(id.as_str())
-                    && seen.insert(id)
-                {
-                    tagged.push((mail_id, key.clone()));
+                let Ok(mail_id) = ProviderMailId::new(id.as_str()) else {
+                    continue;
+                };
+                match at.get(&id) {
+                    Some(&i) => {
+                        if !live(&tagged[i].1) && live(&key) {
+                            tagged[i].1 = key.clone();
+                        }
+                    }
+                    None => {
+                        at.insert(id, tagged.len());
+                        tagged.push((mail_id, key.clone()));
+                    }
                 }
             }
         }
