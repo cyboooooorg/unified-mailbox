@@ -439,16 +439,17 @@ Four routes, under `/api/v1`, all need the bearer token:
   fetches or label listings, and mails the classifier rejected or gave
   up on). The prune adds `pruned` (rows removed from the index),
   `prune_waiting` (gone rows still within the 12 hour delay) and
-  `prune_suspended` (accounts whose prune the breaker suspended). The
+  `prune_suspended` (accounts whose prune the breaker suspended). They
+  add up over the whole run, whatever the number of cycles
+  the check takes, and the check handles each mail once per run. One
+  exception: a mail classified in a pass whose label write then ends
+  the pass (the mailbox asks to reconnect or is unavailable) is counted
+  `classified` in that pass and `labeled` in the next one. The
   request takes an optional body `{"confirm_prune": true}`, which
   accepts the missing mails of every account whose prune is suspended
   (`prune` of `GET /accounts`) before the resync starts; each
   confirmation is audited by the device, and the delay and inventory
-  checks still apply. They add up over the whole run, whatever the number of cycles
-  the check takes, and the check handles each mail once per run. One
-  exception: a mail classified in a pass whose label write then ends
-  the pass (the mailbox asks to reconnect or is unavailable) is counted
-  `classified` in that pass and `labeled` in the next one. A request
+  checks still apply. A request
   made while a resync runs starts another one after it.
 
 Every change of the status sends a `sync_changed` event. Not yet
