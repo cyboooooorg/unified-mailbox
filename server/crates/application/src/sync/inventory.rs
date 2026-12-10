@@ -194,7 +194,8 @@ impl InventoryReconcile {
                 }
                 .filter(|i| used.insert(*i));
                 let found = matched.map(|i| &inventory.mails[i]);
-                if let ReconcileStep::Update(update) = inventory_step(&row.stored, found, complete)
+                if let ReconcileStep::Update(update) =
+                    inventory_step(&row.stored, found, complete, reconcile_from)
                 {
                     write(
                         deps,

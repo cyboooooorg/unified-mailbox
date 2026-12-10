@@ -121,6 +121,7 @@ pub enum AuditActionDto {
     Rescued,
     Locked,
     Unlocked,
+    Pruned,
 }
 
 impl From<AuditActionDto> for AuditAction {
@@ -141,6 +142,7 @@ impl From<AuditActionDto> for AuditAction {
             AuditActionDto::Rescued => AuditAction::Rescued,
             AuditActionDto::Locked => AuditAction::Locked,
             AuditActionDto::Unlocked => AuditAction::Unlocked,
+            AuditActionDto::Pruned => AuditAction::Pruned,
         }
     }
 }
@@ -163,6 +165,7 @@ impl From<AuditAction> for AuditActionDto {
             AuditAction::Rescued => AuditActionDto::Rescued,
             AuditAction::Locked => AuditActionDto::Locked,
             AuditAction::Unlocked => AuditActionDto::Unlocked,
+            AuditAction::Pruned => AuditActionDto::Pruned,
         }
     }
 }
@@ -375,6 +378,7 @@ mod tests {
         for (code, action) in [
             ("locked", AuditAction::Locked),
             ("unlocked", AuditAction::Unlocked),
+            ("pruned", AuditAction::Pruned),
         ] {
             let dto: AuditActionDto = serde_json::from_value(Value::from(code)).unwrap();
             assert_eq!(AuditAction::from(dto), action);

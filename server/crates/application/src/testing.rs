@@ -1513,7 +1513,7 @@ mod tests {
             location: Location::Inbox,
             is_read: None,
             received_at: Utc.with_ymd_and_hms(2026, 1, 2, 1, 0, 0).unwrap(),
-            gone: false,
+            gone_since: None,
         };
         assert!(
             mails
@@ -1527,7 +1527,7 @@ mod tests {
             [ids[0]]
         );
         let second = mails.inventory_rows(a, Some(ids[0]), 1).await.unwrap();
-        assert!(second[0].stored.gone);
+        assert!(second[0].stored.is_gone());
         assert_eq!(page(second), [ids[2]]);
         assert_eq!(
             page(mails.inventory_rows(a, Some(ids[2]), 1).await.unwrap()),
@@ -2455,7 +2455,7 @@ impl MailRepository for InMemoryMails {
                     location: now.location.clone(),
                     is_read: now.is_read,
                     received_at: mail.meta.received_at,
-                    gone: now.gone_since.is_some(),
+                    gone_since: now.gone_since,
                 },
                 subject: mail.meta.subject.clone(),
                 touched_at: now.touched_at,
@@ -2500,7 +2500,7 @@ impl MailRepository for InMemoryMails {
                     location: now.location.clone(),
                     is_read: now.is_read,
                     received_at: mail.meta.received_at,
-                    gone: now.gone_since.is_some(),
+                    gone_since: now.gone_since,
                 },
                 subject: mail.meta.subject.clone(),
                 touched_at: now.touched_at,

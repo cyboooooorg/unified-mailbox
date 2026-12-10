@@ -11,6 +11,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::mail::{Location, MessageKey, ProviderMailId};
 use crate::processing::Review;
+use crate::prune::PRUNE_DELAY;
 
 /// Slack added to the oldest listing's reach: a mail received just
 /// before it may be missing from the listing for provider reasons.
@@ -27,8 +28,15 @@ pub struct Stored {
     /// `None` when never known.
     pub is_read: Option<bool>,
     pub received_at: DateTime<Utc>,
-    /// The provider stopped having the mail (`gone_since` is set).
-    pub gone: bool,
+    /// When the provider stopped having the mail; `None` while it has it.
+    pub gone_since: Option<DateTime<Utc>>,
+}
+
+impl Stored {
+    /// Whether the provider stopped having the mail.
+    pub fn is_gone(&self) -> bool {
+        self.gone_since.is_some()
+    }
 }
 
 /// A mail as a listing shows it.
@@ -77,6 +85,9 @@ pub enum ReconcileStep {
     Update(MailUpdate),
     /// Ask the provider where the mail is now.
     Locate,
+    /// Remove the row from the index: gone for at least `PRUNE_DELAY` and
+    /// absent from a complete inventory.
+    Prune,
 }
 
 /// The provider no longer has the mail.
@@ -102,7 +113,7 @@ pub fn covered_since(sinces: &[DateTime<Utc>]) -> DateTime<Utc> {
 /// `covered`, and is not already marked gone.
 pub fn absence(stored: &Stored, listings_complete: bool, covered: DateTime<Utc>) -> Absence {
     let listed_place = matches!(stored.location, Location::Inbox | Location::Junk);
-    if listings_complete && listed_place && stored.received_at >= covered && !stored.gone {
+    if listings_complete && listed_place && stored.received_at >= covered && !stored.is_gone() {
         Absence::Conclusive
     } else {
         Absence::Unknown
@@ -138,7 +149,7 @@ pub fn reconcile_step(stored: &Stored, seen: Option<&Seen>, absence: Absence) ->
     {
         update.message_key = Some(key.clone());
     }
-    if stored.gone {
+    if stored.is_gone() {
         update.gone = Some(false);
     }
     if update.is_empty() {
@@ -155,10 +166,10 @@ pub fn located_step(stored: &Stored, located: Result<Location, Gone>) -> Reconci
         Ok(location) => ReconcileStep::Update(MailUpdate {
             review: rescued(&stored.location, &location),
             location: Some(location),
-            gone: stored.gone.then_some(false),
+            gone: stored.is_gone().then_some(false),
             ..MailUpdate::default()
         }),
-        Err(Gone) if stored.gone => ReconcileStep::Nothing,
+        Err(Gone) if stored.is_gone() => ReconcileStep::Nothing,
         Err(Gone) => ReconcileStep::Update(MailUpdate {
             gone: Some(true),
             ..MailUpdate::default()
@@ -190,20 +201,26 @@ pub struct InventoryComplete {
 
 /// The step for one stored mail given the full inventory's entry, if any.
 ///
-/// Returns `Update` or `Nothing`, never `Locate`: the inventory is
+/// Returns `Update`, `Nothing` or `Prune`, never `Locate`: the inventory is
 /// authoritative. Absent and complete: the mail is gone. Found: what
 /// differs is updated, within what the inventory covered; a gone mail
-/// that is found is no longer gone.
+/// that is found is no longer gone. A mail gone for at least
+/// [`PRUNE_DELAY`] and absent again from a complete inventory is pruned.
 pub fn inventory_step(
     stored: &Stored,
     found: Option<&Inventoried>,
     complete: InventoryComplete,
+    now: DateTime<Utc>,
 ) -> ReconcileStep {
     let mut update = MailUpdate::default();
     match found {
         None => {
-            if complete.present && !stored.gone {
-                update.gone = Some(true);
+            if complete.present {
+                match stored.gone_since {
+                    None => update.gone = Some(true),
+                    Some(since) if now - since >= PRUNE_DELAY => return ReconcileStep::Prune,
+                    Some(_) => {}
+                }
             }
         }
         Some(found) => {
@@ -228,7 +245,7 @@ pub fn inventory_step(
             {
                 update.message_key = Some(key.clone());
             }
-            if stored.gone {
+            if stored.is_gone() {
                 update.gone = Some(false);
             }
         }
@@ -296,7 +313,7 @@ mod tests {
             location,
             is_read: Some(false),
             received_at: at(10),
-            gone: false,
+            gone_since: None,
         }
     }
 
@@ -336,7 +353,58 @@ mod tests {
     }
 
     fn inv(stored: &Stored, found: Option<&Inventoried>, c: InventoryComplete) -> ReconcileStep {
-        inventory_step(stored, found, c)
+        inventory_step(stored, found, c, at(23))
+    }
+
+    fn gone_at(t0: DateTime<Utc>) -> Stored {
+        Stored {
+            gone_since: Some(t0),
+            ..stored(Location::Inbox)
+        }
+    }
+
+    #[test]
+    fn inventory_prunes_a_row_gone_for_the_delay() {
+        let t0 = at(1);
+        assert_eq!(
+            inventory_step(&gone_at(t0), None, ALL, t0 + PRUNE_DELAY),
+            ReconcileStep::Prune
+        );
+    }
+
+    #[test]
+    fn inventory_waits_before_the_delay() {
+        let t0 = at(1);
+        let almost = t0 + PRUNE_DELAY - TimeDelta::minutes(1);
+        assert_eq!(
+            inventory_step(&gone_at(t0), None, ALL, almost),
+            ReconcileStep::Nothing
+        );
+    }
+
+    #[test]
+    fn inventory_never_prunes_on_a_cut_inventory() {
+        let t0 = at(1);
+        let cut = InventoryComplete {
+            present: false,
+            ..ALL
+        };
+        assert_eq!(
+            inventory_step(&gone_at(t0), None, cut, t0 + TimeDelta::hours(13)),
+            ReconcileStep::Nothing
+        );
+    }
+
+    #[test]
+    fn inventory_clears_gone_on_a_found_row_past_the_delay() {
+        let t0 = at(1);
+        let u = update(inventory_step(
+            &gone_at(t0),
+            Some(&found(Location::Inbox)),
+            ALL,
+            t0 + TimeDelta::hours(13),
+        ));
+        assert_eq!(u.gone, Some(false));
     }
 
     #[test]
@@ -388,14 +456,14 @@ mod tests {
     #[test]
     fn inventory_leaves_a_gone_row_gone() {
         let mut s = stored(Location::Inbox);
-        s.gone = true;
+        s.gone_since = Some(at(20));
         assert_eq!(inv(&s, None, ALL), ReconcileStep::Nothing);
     }
 
     #[test]
     fn inventory_clears_gone_when_found() {
         let mut s = stored(Location::Inbox);
-        s.gone = true;
+        s.gone_since = Some(at(1));
         let u = update(inv(&s, Some(&found(Location::Inbox)), ALL));
         assert_eq!(u.gone, Some(false));
     }
@@ -519,7 +587,7 @@ mod tests {
     #[test]
     fn listed_again_clears_gone() {
         let mut m = stored(Location::Inbox);
-        m.gone = true;
+        m.gone_since = Some(at(1));
         let u = update(step(&m, &seen(Location::Inbox)));
         assert_eq!(
             u,
@@ -583,7 +651,7 @@ mod tests {
     #[test]
     fn absent_gone_is_nothing() {
         let mut m = stored(Location::Inbox);
-        m.gone = true;
+        m.gone_since = Some(at(1));
         let a = absence_of(&m, true, at(9));
         assert_eq!(a, Absence::Unknown);
         assert_eq!(reconcile_step(&m, None, a), ReconcileStep::Nothing);
@@ -624,7 +692,7 @@ mod tests {
     #[test]
     fn located_clears_gone_and_rescues() {
         let mut m = stored(Location::Junk);
-        m.gone = true;
+        m.gone_since = Some(at(1));
         let u = update(located_step(&m, Ok(Location::Inbox)));
         assert_eq!(u.review, Some(Review::Rescued));
         assert_eq!(u.gone, Some(false));
@@ -646,7 +714,7 @@ mod tests {
     #[test]
     fn located_gone_twice_is_nothing() {
         let mut m = stored(Location::Inbox);
-        m.gone = true;
+        m.gone_since = Some(at(1));
         assert_eq!(located_step(&m, Err(Gone)), ReconcileStep::Nothing);
     }
 

@@ -90,7 +90,7 @@ fn reconcile_row(
             location: Location::from_stored(&location, path.as_deref()).map_err(fail)?,
             is_read,
             received_at: time(&received)?,
-            gone: gone.is_some(),
+            gone_since: gone.as_deref().map(time).transpose()?,
         },
         subject,
         touched_at: touched.as_deref().map(time).transpose()?,
@@ -1406,7 +1406,7 @@ mod tests {
             location,
             is_read,
             received_at: t0(),
-            gone: false,
+            gone_since: None,
         }
     }
 
@@ -1792,7 +1792,8 @@ mod tests {
         let ids = |rows: Vec<ReconcileRow>| rows.iter().map(|r| r.id).collect::<Vec<_>>();
         assert_eq!(ids(store.inventory_rows(a, None, 1).await.unwrap()), [m1]);
         let second = store.inventory_rows(a, Some(m1), 1).await.unwrap();
-        assert!(second[0].stored.gone);
+        assert!(second[0].stored.is_gone());
+        assert_eq!(second[0].stored.gone_since, Some(t0()));
         assert_eq!(ids(second), [m3]);
         let third = store.inventory_rows(a, Some(m3), 1).await.unwrap();
         assert_eq!(ids(third), [m4]);
@@ -1895,7 +1896,7 @@ mod tests {
         assert!(store.reconcile_rows(a, t0(), &[]).await.unwrap().is_empty());
         let rows = store.reconcile_rows(a, t0(), &[pid("m1")]).await.unwrap();
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].stored.gone);
+        assert!(rows[0].stored.is_gone());
         store.close().await;
     }
 

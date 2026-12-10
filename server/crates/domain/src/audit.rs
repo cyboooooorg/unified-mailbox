@@ -88,6 +88,7 @@ coded_enum! {
         Rescued => "rescued",
         Locked => "locked",
         Unlocked => "unlocked",
+        Pruned => "pruned",
     }
 }
 
@@ -98,6 +99,8 @@ pub enum SystemTask {
     AuditRetention,
     /// The background sync of the mailboxes.
     Sync,
+    /// The removal of gone mails from the index.
+    Prune,
 }
 
 impl SystemTask {
@@ -106,6 +109,7 @@ impl SystemTask {
             Self::Cli => "cli",
             Self::AuditRetention => "audit_retention",
             Self::Sync => "sync",
+            Self::Prune => "prune",
         }
     }
 }
@@ -384,6 +388,12 @@ mod tests {
 
     fn text(s: &str) -> AuditValue {
         AuditValue::from(s)
+    }
+
+    #[test]
+    fn prune_codes() {
+        assert_eq!(AuditAction::Pruned.code(), "pruned");
+        assert_eq!(SystemTask::Prune.code(), "prune");
     }
 
     #[test]

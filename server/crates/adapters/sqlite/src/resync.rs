@@ -49,6 +49,7 @@ impl ResyncRepository for Store {
             inventoried_at: time(inventoried)?,
             last_done_at: time(done)?,
             label_after: label_after.map(MailId::new),
+            prune: None,
         })
     }
 

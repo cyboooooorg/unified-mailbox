@@ -1982,7 +1982,8 @@
           "moved",
           "rescued",
           "locked",
-          "unlocked"
+          "unlocked",
+          "pruned"
         ]
       },
       "AuditActorDto": {
