@@ -5,18 +5,20 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, AuditEntry, Category, Location, MailId, PlannedAction, ProviderMailId, TagKey,
+    AccountId, AuditEntry, Category, Location, MailId, MailUpdate, MessageKey, PlannedAction,
+    ProviderMailId, Stored, TagKey,
 };
 use ports::{
-    ActionResult, Inserted, LockState, MailRepository, NewMail, PendingMail, RecordError,
-    RepositoryError,
+    ActionResult, Inserted, LockState, MailRepository, NewMail, PendingMail, ReconcileRow,
+    RecordError, RepositoryError,
 };
 use sqlx::SqliteConnection;
 
 use crate::Store;
 use crate::audit::insert_entry;
-use crate::time::to_db;
+use crate::time::{from_db, to_db};
 
 /// Ids per `IN (…)` query, far under SQLite's bound-variable limit.
 const KNOWN_CHUNK: usize = 500;
@@ -222,7 +224,8 @@ impl MailRepository for Store {
             "UPDATE mails SET action_status = ?, location = ?, folder_path = ?, \
              provider_id = ?, \
              review = CASE WHEN ? IS NULL THEN review ELSE ? END, \
-             review_at = CASE WHEN ? IS NULL THEN review_at ELSE ? END \
+             review_at = CASE WHEN ? IS NULL THEN review_at ELSE ? END, \
+             touched_at = ? \
              WHERE id = ?",
         )
         .bind(result.status.code())
@@ -232,6 +235,7 @@ impl MailRepository for Store {
         .bind(result.review.map(|r| r.code()))
         .bind(result.review.map(|r| r.code()))
         .bind(result.review.map(|r| r.code()))
+        .bind(to_db(result.at))
         .bind(to_db(result.at))
         .bind(id.get())
         .execute(&mut *tx)
@@ -258,7 +262,7 @@ impl MailRepository for Store {
         // The rows locked on either side, once, whatever the box says.
         let flagged = sqlx::query_as::<_, Row>(
             "SELECT id, provider_id, subject, locked, locked_remote FROM mails \
-             WHERE account_id = ? AND location <> 'trash' \
+             WHERE account_id = ? AND location <> 'trash' AND gone_since IS NULL \
              AND (locked = 1 OR locked_remote = 1)",
         )
         .bind(account.get())
@@ -270,7 +274,7 @@ impl MailRepository for Store {
         for chunk in box_ids.chunks(KNOWN_CHUNK) {
             let sql = format!(
                 "SELECT id, provider_id, subject, locked, locked_remote FROM mails \
-                 WHERE account_id = ? AND location <> 'trash' \
+                 WHERE account_id = ? AND location <> 'trash' AND gone_since IS NULL \
                  AND provider_id IN ({})",
                 vec!["?"; chunk.len()].join(", ")
             );
@@ -314,6 +318,152 @@ impl MailRepository for Store {
         .bind(id.get())
         .bind(expected.0)
         .bind(expected.1)
+        .execute(&mut *tx)
+        .await
+        .map_err(fail)?
+        .rows_affected();
+        if changed == 0 {
+            return Ok(false);
+        }
+        if let Some(entry) = audit {
+            insert_entry(&mut tx, &entry).await.map_err(fail)?;
+        }
+        tx.commit().await.map_err(fail)?;
+        Ok(true)
+    }
+    async fn reconcile_rows(
+        &self,
+        account: AccountId,
+        since: DateTime<Utc>,
+        listed: &[ProviderMailId],
+    ) -> Result<Vec<ReconcileRow>, RepositoryError> {
+        type Row = (
+            i64,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<bool>,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+        );
+        const COLUMNS: &str = "SELECT id, provider_id, message_key, location, folder_path, \
+             is_read, received_at, gone_since, subject, touched_at FROM mails \
+             WHERE account_id = ? AND action_status IS NOT 'pending'";
+        let mut found: BTreeMap<i64, Row> = BTreeMap::new();
+        let window = sqlx::query_as::<_, Row>(&format!(
+            "{COLUMNS} AND location IN ('inbox', 'junk') AND received_at >= ? \
+             AND gone_since IS NULL"
+        ))
+        .bind(account.get())
+        .bind(to_db(since))
+        .fetch_all(self.read())
+        .await
+        .map_err(fail)?;
+        found.extend(window.into_iter().map(|row| (row.0, row)));
+        for chunk in listed.chunks(KNOWN_CHUNK) {
+            let sql = format!(
+                "{COLUMNS} AND provider_id IN ({})",
+                vec!["?"; chunk.len()].join(", ")
+            );
+            let mut query = sqlx::query_as::<_, Row>(&sql).bind(account.get());
+            for id in chunk {
+                query = query.bind(id.as_str());
+            }
+            for row in query.fetch_all(self.read()).await.map_err(fail)? {
+                found.insert(row.0, row);
+            }
+        }
+        let mut rows = found
+            .into_values()
+            .map(
+                |(
+                    id,
+                    provider_id,
+                    key,
+                    location,
+                    path,
+                    is_read,
+                    received,
+                    gone,
+                    subject,
+                    touched,
+                )| {
+                    let time = |raw: &str| {
+                        from_db(raw).ok_or_else(|| RepositoryError("stored time is invalid".into()))
+                    };
+                    Ok(ReconcileRow {
+                        id: MailId::new(id),
+                        stored: Stored {
+                            provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
+                            message_key: key.map(MessageKey::new).transpose().map_err(fail)?,
+                            location: Location::from_stored(&location, path.as_deref())
+                                .map_err(fail)?,
+                            is_read,
+                            received_at: time(&received)?,
+                            gone: gone.is_some(),
+                        },
+                        subject,
+                        touched_at: touched.as_deref().map(time).transpose()?,
+                    })
+                },
+            )
+            .collect::<Result<Vec<_>, RepositoryError>>()?;
+        rows.sort_by(|a, b| {
+            (b.stored.received_at, b.id.get()).cmp(&(a.stored.received_at, a.id.get()))
+        });
+        Ok(rows)
+    }
+
+    async fn reconcile(
+        &self,
+        id: MailId,
+        expected: &Stored,
+        update: &MailUpdate,
+        reconcile_from: DateTime<Utc>,
+        at: DateTime<Utc>,
+        audit: Option<AuditEntry>,
+    ) -> Result<bool, RepositoryError> {
+        let location = update.location.as_ref();
+        let review = update.review.map(|r| r.code());
+        let mut tx = self.write().begin().await.map_err(fail)?;
+        let changed = sqlx::query(
+            "UPDATE mails SET \
+             location = CASE WHEN ?1 THEN ?2 ELSE location END, \
+             folder_path = CASE WHEN ?1 THEN ?3 ELSE folder_path END, \
+             is_read = COALESCE(?4, is_read), \
+             provider_id = COALESCE(?5, provider_id), \
+             message_key = COALESCE(?6, message_key), \
+             review = COALESCE(?7, review), \
+             review_at = CASE WHEN ?7 IS NULL THEN review_at ELSE ?8 END, \
+             gone_since = CASE WHEN ?9 IS NULL THEN gone_since \
+                               WHEN ?9 THEN ?8 ELSE NULL END \
+             WHERE id = ?10 AND location = ?11 AND folder_path IS ?12 \
+             AND provider_id = ?13 AND is_read IS ?14 \
+             AND (touched_at IS NULL OR touched_at < ?15) \
+             AND action_status IS NOT 'pending'",
+        )
+        .bind(location.is_some())
+        .bind(location.map(|l| l.code()))
+        .bind(
+            location
+                .and_then(|l| l.folder_path())
+                .map(|p| p.to_path_string()),
+        )
+        .bind(update.is_read)
+        .bind(update.provider_id.as_ref().map(|p| p.as_str()))
+        .bind(update.message_key.as_ref().map(|k| k.as_str()))
+        .bind(review)
+        .bind(to_db(at))
+        .bind(update.gone)
+        .bind(id.get())
+        .bind(expected.location.code())
+        .bind(expected.location.folder_path().map(|p| p.to_path_string()))
+        .bind(expected.provider_id.as_str())
+        .bind(expected.is_read)
+        .bind(to_db(reconcile_from))
         .execute(&mut *tx)
         .await
         .map_err(fail)?
@@ -1095,6 +1245,441 @@ mod tests {
         simulated.status = ActionStatus::Simulated;
         store.record_action(id, simulated, None).await.unwrap();
         assert!(store.pending(a).await.unwrap().is_empty());
+        store.close().await;
+    }
+
+    fn at(hours: i64) -> DateTime<Utc> {
+        t0() + chrono::TimeDelta::hours(hours)
+    }
+
+    fn stored_of(provider: &str, location: Location, is_read: Option<bool>) -> Stored {
+        Stored {
+            provider_id: pid(provider),
+            message_key: Some(MessageKey::new("<k1@example.test>").unwrap()),
+            location,
+            is_read,
+            received_at: t0(),
+            gone: false,
+        }
+    }
+
+    fn to_junk() -> MailUpdate {
+        MailUpdate {
+            location: Some(Location::Junk),
+            ..MailUpdate::default()
+        }
+    }
+
+    async fn row_of(store: &Store, id: MailId) -> (String, Option<String>, Option<bool>, String) {
+        sqlx::query_as("SELECT location, folder_path, is_read, provider_id FROM mails WHERE id = ?")
+            .bind(id.get())
+            .fetch_one(store.read())
+            .await
+            .unwrap()
+    }
+
+    async fn column(store: &Store, id: MailId, name: &str) -> Option<String> {
+        sqlx::query_scalar(&format!("SELECT {name} FROM mails WHERE id = ?"))
+            .bind(id.get())
+            .fetch_one(store.read())
+            .await
+            .unwrap()
+    }
+
+    fn moved_audit(id: MailId) -> AuditEntry {
+        AuditEntry::new(
+            t0(),
+            &Actor::mailbox(
+                AccountId::new(1),
+                &EmailAddress::parse("alice@example.test").unwrap(),
+            ),
+            Resource::Mail,
+            AuditAction::Moved,
+        )
+        .resource_id(id.to_string())
+    }
+
+    /// Marks every stored row as applied, so reconciliation sees it.
+    async fn settle_all(store: &Store) {
+        sqlx::query("UPDATE mails SET action_status = 'applied'")
+            .execute(store.write())
+            .await
+            .unwrap();
+    }
+
+    async fn settled(store: &Store, a: AccountId, id: &str) -> MailId {
+        let id = stored(store, a, id).await;
+        settle_all(store).await;
+        id
+    }
+
+    async fn reconcile_at(
+        store: &Store,
+        id: MailId,
+        expected: &Stored,
+        update: &MailUpdate,
+        audit: Option<AuditEntry>,
+    ) -> bool {
+        store
+            .reconcile(id, expected, update, at(0), at(2), audit)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn reconcile_rows_reads_listed_ids_over_500() {
+        let (store, _dir, a) = store_with_account().await;
+        for i in 0..600 {
+            stored(&store, a, &format!("m{i}")).await;
+        }
+        settle_all(&store).await;
+        // Received before `since`: only the listing brings them in.
+        let listed: Vec<_> = (0..600).map(|i| pid(&format!("m{i}"))).collect();
+        let rows = store.reconcile_rows(a, at(1), &listed).await.unwrap();
+        assert_eq!(rows.len(), 600);
+        let row = rows
+            .iter()
+            .find(|r| r.stored.provider_id == pid("m550"))
+            .unwrap();
+        assert_eq!(row.subject, "Hello");
+        assert_eq!(row.stored, stored_of("m550", Location::Inbox, Some(false)));
+        assert_eq!(row.touched_at, None);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_rows_skips_pending_and_old_unlisted() {
+        let (store, _dir, a) = store_with_account().await;
+        let old = settled(&store, a, "old").await;
+        stored(&store, a, "pending").await;
+
+        // Received before `since`, unlisted: absent.
+        assert!(
+            store
+                .reconcile_rows(a, at(1), &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // The same row listed is present; the pending row never is.
+        let listed = [pid("old"), pid("pending")];
+        let rows = store.reconcile_rows(a, at(1), &listed).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, old);
+        // Within the window, unlisted: present.
+        let rows = store.reconcile_rows(a, t0(), &[]).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_rows_skips_rows_outside_the_listed_folders() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = settled(&store, a, "m1").await;
+        sqlx::query("UPDATE mails SET location = 'archive' WHERE id = ?")
+            .bind(id.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        assert!(store.reconcile_rows(a, t0(), &[]).await.unwrap().is_empty());
+        assert_eq!(
+            store
+                .reconcile_rows(a, t0(), &[pid("m1")])
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_rows_skips_gone_unless_listed() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = settled(&store, a, "m1").await;
+        sqlx::query("UPDATE mails SET gone_since = ? WHERE id = ?")
+            .bind(to_db(t0()))
+            .bind(id.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        assert!(store.reconcile_rows(a, t0(), &[]).await.unwrap().is_empty());
+        let rows = store.reconcile_rows(a, t0(), &[pid("m1")]).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].stored.gone);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_rows_come_newest_first_for_one_account() {
+        let (store, _dir, a) = store_with_account().await;
+        let older = settled(&store, a, "m1").await;
+        let newer = settled(&store, a, "m2").await;
+        sqlx::query("UPDATE mails SET received_at = ? WHERE id = ?")
+            .bind(to_db(at(1)))
+            .bind(newer.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        let other = AccountId::new(
+            account(store.write(), "gmail", "bob@example.test")
+                .await
+                .unwrap(),
+        );
+        stored(&store, other, "m3").await;
+        settle_all(&store).await;
+        let rows = store.reconcile_rows(a, t0(), &[pid("m3")]).await.unwrap();
+        let ids: Vec<_> = rows.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![newer, older]);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_writes_and_audits_in_one_transaction() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = settled(&store, a, "m1").await;
+        let expected = stored_of("m1", Location::Inbox, Some(false));
+        let update = MailUpdate {
+            is_read: Some(true),
+            ..to_junk()
+        };
+        assert!(reconcile_at(&store, id, &expected, &update, Some(moved_audit(id))).await);
+        let row = row_of(&store, id).await;
+        assert_eq!(row, ("junk".into(), None, Some(true), "m1".into()));
+        let moved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit WHERE action = 'moved'")
+            .fetch_one(store.read())
+            .await
+            .unwrap();
+        assert_eq!(moved, 1);
+        assert_eq!(column(&store, id, "touched_at").await, None);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_rolls_back_when_the_audit_fails() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = settled(&store, a, "m1").await;
+        fail_audit(&store).await;
+        let expected = stored_of("m1", Location::Inbox, Some(false));
+        let done = store
+            .reconcile(
+                id,
+                &expected,
+                &to_junk(),
+                at(0),
+                at(2),
+                Some(moved_audit(id)),
+            )
+            .await;
+        assert!(done.is_err());
+        assert_eq!(row_of(&store, id).await.0, "inbox");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_writes_a_folder_provider_id_and_key() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = settled(&store, a, "m1").await;
+        let folder = Location::Folder(FolderPath::parse("Clients/Acme").unwrap());
+        let update = MailUpdate {
+            location: Some(folder),
+            provider_id: Some(pid("m9")),
+            message_key: Some(MessageKey::new("<k9@example.test>").unwrap()),
+            ..MailUpdate::default()
+        };
+        let expected = stored_of("m1", Location::Inbox, Some(false));
+        assert!(reconcile_at(&store, id, &expected, &update, None).await);
+        let row = row_of(&store, id).await;
+        assert_eq!(
+            row,
+            (
+                "folder".into(),
+                Some("Clients/Acme".into()),
+                Some(false),
+                "m9".into()
+            )
+        );
+        assert_eq!(
+            column(&store, id, "message_key").await.as_deref(),
+            Some("<k9@example.test>")
+        );
+        // Leaving the folder clears its path.
+        let expected = Stored {
+            provider_id: pid("m9"),
+            location: Location::Folder(FolderPath::parse("Clients/Acme").unwrap()),
+            ..expected
+        };
+        let back = MailUpdate {
+            location: Some(Location::Inbox),
+            ..MailUpdate::default()
+        };
+        assert!(reconcile_at(&store, id, &expected, &back, None).await);
+        assert_eq!(row_of(&store, id).await.1, None);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_refuses_a_stale_version() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = settled(&store, a, "m1").await;
+        // Each guarded field in turn differs from the stored row.
+        let stale = [
+            stored_of("m1", Location::Junk, Some(false)),
+            stored_of("m1", Location::Inbox, Some(true)),
+            stored_of("m1", Location::Inbox, None),
+            stored_of("other", Location::Inbox, Some(false)),
+            stored_of(
+                "m1",
+                Location::Folder(FolderPath::parse("Work").unwrap()),
+                Some(false),
+            ),
+        ];
+        for expected in stale {
+            let done = reconcile_at(&store, id, &expected, &to_junk(), Some(moved_audit(id))).await;
+            assert!(!done, "{expected:?}");
+        }
+        assert_eq!(row_of(&store, id).await.0, "inbox");
+        assert_eq!(audit_count(&store).await, 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_matches_an_unknown_read_state() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = settled(&store, a, "m1").await;
+        sqlx::query("UPDATE mails SET is_read = NULL")
+            .execute(store.write())
+            .await
+            .unwrap();
+        let expected = stored_of("m1", Location::Inbox, None);
+        let update = MailUpdate {
+            is_read: Some(true),
+            ..MailUpdate::default()
+        };
+        assert!(reconcile_at(&store, id, &expected, &update, None).await);
+        assert_eq!(row_of(&store, id).await.2, Some(true));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_refuses_a_pending_row() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        let expected = stored_of("m1", Location::Inbox, Some(false));
+        assert!(!reconcile_at(&store, id, &expected, &to_junk(), None).await);
+        assert_eq!(row_of(&store, id).await.0, "inbox");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_refuses_a_touched_row() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        let mut moved = result(Location::Inbox, None);
+        moved.provider_id = pid("m1");
+        moved.at = at(1);
+        store.record_action(id, moved, None).await.unwrap();
+        let expected = stored_of("m1", Location::Inbox, Some(false));
+        let audit = Some(moved_audit(id));
+        // Reconciliation began before the server's write: refused.
+        let done = store
+            .reconcile(id, &expected, &to_junk(), at(0), at(2), audit.clone())
+            .await
+            .unwrap();
+        assert!(!done);
+        assert_eq!(audit_count(&store).await, 0);
+        // It began after: allowed.
+        let done = store
+            .reconcile(id, &expected, &to_junk(), at(2), at(3), audit)
+            .await
+            .unwrap();
+        assert!(done);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_sets_and_clears_gone_since() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = settled(&store, a, "m1").await;
+        let expected = stored_of("m1", Location::Inbox, Some(false));
+        let gone = MailUpdate {
+            gone: Some(true),
+            ..MailUpdate::default()
+        };
+        assert!(reconcile_at(&store, id, &expected, &gone, None).await);
+        assert_eq!(column(&store, id, "gone_since").await, Some(to_db(at(2))));
+        let back = MailUpdate {
+            gone: Some(false),
+            ..MailUpdate::default()
+        };
+        assert!(reconcile_at(&store, id, &expected, &back, None).await);
+        assert_eq!(column(&store, id, "gone_since").await, None);
+        // `None` leaves it alone.
+        assert!(reconcile_at(&store, id, &expected, &gone, None).await);
+        assert!(reconcile_at(&store, id, &expected, &to_junk(), None).await);
+        assert_eq!(column(&store, id, "gone_since").await, Some(to_db(at(2))));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn reconcile_rescue_sets_review_at() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = settled(&store, a, "m1").await;
+        sqlx::query("UPDATE mails SET location = 'junk'")
+            .execute(store.write())
+            .await
+            .unwrap();
+        let expected = stored_of("m1", Location::Junk, Some(false));
+        let update = MailUpdate {
+            location: Some(Location::Inbox),
+            review: Some(Review::Rescued),
+            ..MailUpdate::default()
+        };
+        assert!(reconcile_at(&store, id, &expected, &update, None).await);
+        assert_eq!(
+            column(&store, id, "review").await.as_deref(),
+            Some("rescued")
+        );
+        assert_eq!(column(&store, id, "review_at").await, Some(to_db(at(2))));
+        // An update without a review keeps it.
+        let expected = stored_of("m1", Location::Inbox, Some(false));
+        let read = MailUpdate {
+            is_read: Some(true),
+            ..MailUpdate::default()
+        };
+        assert!(reconcile_at(&store, id, &expected, &read, None).await);
+        assert_eq!(
+            column(&store, id, "review").await.as_deref(),
+            Some("rescued")
+        );
+        assert_eq!(column(&store, id, "review_at").await, Some(to_db(at(2))));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn record_action_sets_touched_at() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        assert_eq!(column(&store, id, "touched_at").await, None);
+        store
+            .record_action(id, result(Location::Junk, None), None)
+            .await
+            .unwrap();
+        assert_eq!(column(&store, id, "touched_at").await, Some(to_db(t0())));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn lock_states_skips_gone_rows() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        set_lock(&store, id, true, true).await;
+        sqlx::query("UPDATE mails SET gone_since = ?")
+            .bind(to_db(t0()))
+            .execute(store.write())
+            .await
+            .unwrap();
+        assert!(store.lock_states(a, &[pid("m1")]).await.unwrap().is_empty());
         store.close().await;
     }
 }

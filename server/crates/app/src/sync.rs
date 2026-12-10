@@ -319,6 +319,10 @@ mod tests {
             Ok(Vec::new())
         }
 
+        async fn locate(&self, _id: &ProviderMailId) -> Result<Location, MailProviderError> {
+            Err(MailProviderError::NotFound)
+        }
+
         async fn locked_ids(&self) -> Result<ports::LockedIds, MailProviderError> {
             Ok(ports::LockedIds {
                 ids: Vec::new(),
@@ -672,8 +676,11 @@ mod tests {
         advance(Duration::from_secs(5)).await;
         assert_eq!(s.provider.fetched.load(Ordering::SeqCst), 1);
         assert!(task.is_finished());
-        // The stop was seen: the junk folder was not listed.
-        assert_eq!(*s.provider.lists.lock().unwrap(), [ListScope::Inbox]);
+        // Both folders are listed before any mail is indexed.
+        assert_eq!(
+            *s.provider.lists.lock().unwrap(),
+            [ListScope::Inbox, ListScope::Junk]
+        );
         assert!(!s.running());
     }
 

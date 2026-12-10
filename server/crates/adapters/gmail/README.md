@@ -96,6 +96,11 @@ id.
 label was cut at the cap, so a caller does not read an absent id as
 unlocked.
 
+`locate` reads one mail with `messages.get?format=minimal` (5 quota
+units, retried like `get`) and maps its labels like `fetch` does: `TRASH`,
+`SPAM`, `INBOX`, then the first user label as a folder, `SENT`, else
+`Archive`. A 404 is `NotFound`.
+
 The adapter never deletes. It never calls `messages.delete`,
 `messages.batchDelete`, `drafts.delete` or `labels.delete`; `Move` has no
 `Delete` variant. Spam goes to `SPAM`, confirmed spam to the trash

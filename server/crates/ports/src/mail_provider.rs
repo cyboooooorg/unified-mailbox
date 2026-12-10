@@ -178,6 +178,10 @@ pub trait MailProvider: Send + Sync {
     /// Reads one mail in full.
     async fn fetch(&self, id: &ProviderMailId) -> Result<FetchedMail, MailProviderError>;
 
+    /// Where the mail is now. `NotFound` when the provider no longer has
+    /// it. Outlook and IMAP may need the message key (#27, #28).
+    async fn locate(&self, id: &ProviderMailId) -> Result<Location, MailProviderError>;
+
     /// Moves a mail. `from` is where the caller knows it sits (its stored
     /// location); the adapter does not read the mail first.
     ///

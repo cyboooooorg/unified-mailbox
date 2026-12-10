@@ -652,6 +652,79 @@ async fn fetch_id_with_path_characters_is_not_found() {
     assert_eq!(env.server.received_requests().await.unwrap().len(), 0);
 }
 
+// --- locate -----------------------------------------------------------------
+
+/// Mounts `format=minimal` for `m1` with `label_ids` and the label list
+/// (plus a user label `Work`), then locates the mail.
+async fn locate_with(label_ids: &[&str]) -> (Env, Result<Location, MailProviderError>) {
+    let env = env().await;
+    let provider = open(&env).await;
+    let mut labels: Value = serde_json::from_str(LABELS).unwrap();
+    labels["labels"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "Label_20", "name": "Work", "type": "user"}));
+    Mock::given(method("GET"))
+        .and(path(LABELS_PATH))
+        .respond_with(json(200, &labels.to_string()))
+        .mount(&env.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{LIST_PATH}/m1")))
+        .and(query_param("format", "minimal"))
+        .respond_with(json(
+            200,
+            &json!({"id": "m1", "threadId": "t-m1", "labelIds": label_ids}).to_string(),
+        ))
+        .mount(&env.server)
+        .await;
+    let result = provider.locate(&ProviderMailId::new("m1").unwrap()).await;
+    (env, result)
+}
+
+#[tokio::test]
+async fn locate_reads_minimal_labels() {
+    let (_env, result) = locate_with(&["INBOX"]).await;
+    assert_eq!(result.unwrap(), Location::Inbox);
+}
+
+#[tokio::test]
+async fn locate_user_label_is_a_folder() {
+    let (_env, result) = locate_with(&["Label_20"]).await;
+    assert_eq!(
+        result.unwrap(),
+        Location::Folder(FolderPath::parse("Work").unwrap())
+    );
+}
+
+#[tokio::test]
+async fn locate_trash() {
+    let (_env, result) = locate_with(&["TRASH", "INBOX"]).await;
+    assert_eq!(result.unwrap(), Location::Trash);
+}
+
+#[tokio::test]
+async fn locate_without_labels_is_archive() {
+    let (_env, result) = locate_with(&[]).await;
+    assert_eq!(result.unwrap(), Location::Archive);
+}
+
+#[tokio::test]
+async fn locate_404_is_not_found() {
+    let env = env().await;
+    let provider = open(&env).await;
+    Mock::given(method("GET"))
+        .and(path(format!("{LIST_PATH}/gone")))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&env.server)
+        .await;
+    let err = provider
+        .locate(&ProviderMailId::new("gone").unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(err, MailProviderError::NotFound);
+}
+
 // --- tagged, locked, folders ---------------------------------------------
 
 #[tokio::test]
