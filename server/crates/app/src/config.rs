@@ -35,7 +35,7 @@ const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8000";
 
 /// Every variable [`Config::from_vars`] reads. A process variable of one
 /// of these names whose value is not valid UTF-8 is an error, not skipped.
-pub const KNOWN_VARIABLES: [&str; 27] = [
+pub const KNOWN_VARIABLES: [&str; 28] = [
     "DATA_DIR",
     "KEY_FILE",
     "DRY_RUN",
@@ -63,6 +63,7 @@ pub const KNOWN_VARIABLES: [&str; 27] = [
     "JUNK_DAYS",
     "INDEX_DAYS",
     "INDEX_PER_CYCLE",
+    "RESYNC_INTERVAL_HOURS",
 ];
 
 /// Everything the server reads from its configuration.
@@ -175,8 +176,11 @@ impl Config {
             junk_days: parser.bounded("JUNK_DAYS", 30, 1..=90),
             index_days: parser.bounded("INDEX_DAYS", 90, 1..=3650),
             index_per_cycle: parser.bounded("INDEX_PER_CYCLE", 200, 1..=5000) as usize,
-            // Read from the environment later; fixed until then.
-            resync_interval: Some(Duration::from_secs(24 * 3600)),
+            // 0 means manual only.
+            resync_interval: match parser.bounded("RESYNC_INTERVAL_HOURS", 24, 0..=168) {
+                0 => None,
+                hours => Some(Duration::from_secs(u64::from(hours) * 3600)),
+            },
         };
 
         if !parser.errors.is_empty() {
@@ -1098,6 +1102,43 @@ mod tests {
                 let range = format!("from {low} to {high}");
                 assert!(errs[0].to_string().contains(&range), "{}", errs[0]);
             }
+        }
+    }
+
+    #[test]
+    fn resync_interval_defaults_to_24_hours() {
+        let config = Config::from_vars(&vars(&[])).unwrap();
+        assert_eq!(
+            config.sync.resync_interval,
+            Some(Duration::from_secs(24 * 3600))
+        );
+        let config = Config::from_vars(&vars(&[("RESYNC_INTERVAL_HOURS", "168")])).unwrap();
+        assert_eq!(
+            config.sync.resync_interval,
+            Some(Duration::from_secs(168 * 3600))
+        );
+    }
+
+    #[test]
+    fn resync_interval_zero_is_manual_only() {
+        let config = Config::from_vars(&vars(&[("RESYNC_INTERVAL_HOURS", "0")])).unwrap();
+        assert_eq!(config.sync.resync_interval, None);
+    }
+
+    #[test]
+    fn resync_interval_over_168_is_refused() {
+        let errs = errors(&[("RESYNC_INTERVAL_HOURS", "169")]);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].variable, "RESYNC_INTERVAL_HOURS");
+        assert!(errs[0].to_string().contains("from 0 to 168"), "{}", errs[0]);
+    }
+
+    #[test]
+    fn resync_interval_not_a_number_is_refused() {
+        for value in ["abc", "-1", "1.5"] {
+            let errs = errors(&[("RESYNC_INTERVAL_HOURS", value)]);
+            assert_eq!(errs.len(), 1, "{value}");
+            assert_eq!(errs[0].variable, "RESYNC_INTERVAL_HOURS");
         }
     }
 

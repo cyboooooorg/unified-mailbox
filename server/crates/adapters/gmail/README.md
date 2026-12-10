@@ -96,6 +96,15 @@ id.
 label was cut at the cap, so a caller does not read an absent id as
 unlocked.
 
+`inventory(limit)` lists every message id of the mailbox with its place
+and read state, without fetching a mail: one `messages.list` per
+location label (inbox, spam, trash, sent, each user label) and one for
+`UNREAD`, 500 ids a page at 5 quota units, at most `limit` ids per
+listing. Spam and trash are included. A listing cut at `limit` clears
+the matching flag of `complete`, and the caller then marks no mail gone
+or read-changed from it. About 3,200 units for 100,000 mails. It
+replaces the former `present` method.
+
 `locate` reads one mail with `messages.get?format=minimal` (5 quota
 units, retried like `get`) and maps its labels like `fetch` does: `TRASH`,
 `SPAM`, `INBOX`, then the first user label as a folder, `SENT`, else

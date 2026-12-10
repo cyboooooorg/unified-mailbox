@@ -241,7 +241,9 @@ Known limits:
   it: received in the incremental window (the last 2 days) and still
   stored in the inbox or junk. The mirror skips gone rows, so the limit
   now holds for the other mails: older ones, and ones archived, filed
-  or trashed before being deleted for good, until the prune (#32).
+  or trashed before being deleted for good. The full resync (spec
+  `2026-12-10-full-resync-design.md`) marks those gone too, within
+  `RESYNC_INTERVAL_HOURS`; the limit closes with the prune (#32).
 
 `finish` picks `locks_failed` after `mails_failed` and before
 `classifier_paused`. `PassReport` carries a `locks_failed: bool`.

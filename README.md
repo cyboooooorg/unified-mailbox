@@ -112,6 +112,7 @@ from (`server/.env` with the command above) to start.
 | `JUNK_DAYS` | `30` | Days of junk mail the sync loop reads (1 to 90). |
 | `INDEX_DAYS` | `90` | Days of inbox mail indexed without classification (1 to 3650). The inbox is read over the larger of `INDEX_DAYS` and `BACKFILL_DAYS`. |
 | `INDEX_PER_CYCLE` | `200` | Mails indexed per sync cycle at most (1 to 5000). |
+| `RESYNC_INTERVAL_HOURS` | `24` | Hours between two full resyncs of an account (0 to 168, 0 = only on request). See [Sync](#sync). |
 | `CLAUDE_BUDGET` | `0` | Whole US dollars per UTC month the classifier may spend through the API (0 to 1000, 0 = unlimited). Counted from the price table of the adapter; calls made on a Claude subscription (`claude-code`) are not counted. |
 | `CLASSIFIER_BACKEND` | `anthropic-api` | Which classifier runs: `anthropic-api` (Claude through the Messages API) or `claude-code` (the Claude Code CLI, on a subscription; see [Classify on a Claude subscription](#classify-on-a-claude-subscription)). |
 | `CLAUDE_MODEL` | `claude-haiku-5-5` | Model that classifies: `claude-haiku-5-5`, `claude-sonnet-5-5` or `claude-opus-5-5`. |
@@ -298,6 +299,28 @@ once, without waiting for the next cycle.
   one archived, filed or trashed first) still reads as unlocked, until
   the prune (#32). A listing or a write that fails shows as
   `locks_failed`.
+- A full resync takes the mailbox back to what it really holds. The
+  incremental pass above only sees the last 2 days of the inbox and the
+  junk folder; the full resync covers every mail, whatever its age or
+  place. It runs once per account every `RESYNC_INTERVAL_HOURS` (24 by
+  default; `0` turns the schedule off), when the account is due at the
+  end of a sync cycle, and on request (`POST /api/v1/sync/resync`, below).
+  It relists the whole index window (`INDEX_DAYS` and `BACKFILL_DAYS`,
+  `JUNK_DAYS`) and reconciles and indexes it like a normal pass. Then it
+  takes an inventory of the whole mailbox, every mail id with its place
+  and read state, spam and trash included, and reconciles every stored
+  mail with it: a mail archived, filed in a folder, moved from a folder
+  to another, trashed, read or unread anywhere takes that state, and a
+  mail the mailbox no longer has (deleted for good) is marked gone
+  (`gone_since`; it comes back if the inventory lists it again). Moves
+  are audited by the `mailbox` actor, as above. If the inventory is
+  cut, or fails, nothing is marked gone; the job reports it. Gmail
+  inventories the mailbox from label-filtered listings, without
+  fetching a single mail: about 3,200 quota units, one to two minutes,
+  for 100,000 mails. The resync writes nothing to the mailbox and runs
+  the same in dry-run mode. Re-applying the Mailbot labels it should
+  check is not done yet (#111); removing gone mails from the index is
+  the prune (#32).
 - The sync stops cleanly with the server: mails in flight get up to 10
   seconds to finish, the others are picked up at the next start. A pass
   cut by the stop leaves `last_sync_at` and `last_error` as they were.
@@ -314,13 +337,20 @@ Three routes, under `/api/v1`, all need the bearer token:
   with `{"job_id": 42}`. Requests made before a cycle takes them share
   one job; follow it through the `job` events and `GET /jobs/{id}`.
 
+- `POST /sync/resync` asks for a full resync of every connected
+  account now, also while paused, and answers `202` with
+  `{"job_id": 42}`. The job has the kind `resync`; its `counters` are
+  `new` (mails stored), `moved`, `read` (read state changed), `gone`
+  (marked gone), `back` (gone mails found again), `inventory_cut`
+  (accounts whose inventory hit its cap) and `inventory_failed`
+  (accounts whose inventory failed). A request made while a resync runs
+  starts another one after it.
+
 Every change of the status sends a `sync_changed` event. Not yet
-synced: what changed in the webmail to mails older than the last 2 days
-(moved, read, gone); what changed to mails stored outside the inbox and
-the junk folder (archived, in a folder, in the trash), whatever their
-age: a move elsewhere or a deletion for good of such a mail is not seen,
-only its return to the inbox or the junk folder; the Sent folder;
-removing gone mails from the index; push instead of polling.
+synced: the Sent folder; removing gone mails from the index; push
+instead of polling. What changed in the webmail to older mails, or to
+mails outside the inbox and the junk folder, is picked up by the next
+full resync, within `RESYNC_INTERVAL_HOURS`, or at once on request.
 
 ### Classify on a Claude subscription
 
