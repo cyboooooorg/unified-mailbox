@@ -2,19 +2,17 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, ActionOrigin, ActionStatus, Actor, AiOutcome, AuditAction, AuditEntry, AuditValue,
-    Category, Changes, Classification, DecisionInput, Location, MailId, PlannedAction,
-    ProviderMailId, Resource, Tag, TagKey, decide,
+    AccountId, ActionOrigin, ActionStatus, Actor, AiOutcome, Category, DecisionInput, Location,
+    MailId, PlannedAction, ProviderMailId, Tag, TagKey, decide,
 };
 use ports::{
-    ActionResult, ClassifierError, ClassifierOutcome, ClassifyRequest, Inserted, MailProvider,
-    MailProviderError, MailToClassify, NewMail, RecordError, RepositoryError, StoredUsage, Usage,
+    ActionResult, Inserted, MailProvider, MailProviderError, NewMail, RecordError, RepositoryError,
 };
 use tracing::warn;
 
 use super::apply::{apply_action, location_entry};
+use super::judge::{Judged, Judgment, classified_entry, classify_request, judge, stored_usage};
 use crate::Deps;
-use crate::classifier::{GateError, Verdict};
 use crate::senders::{SenderStanding, Standing};
 use crate::settings::{EffectiveLanguage, EffectiveMode};
 
@@ -80,32 +78,6 @@ pub enum ProcessError {
     Storage(RepositoryError),
 }
 
-/// What the classifier step settled, before anything is stored.
-struct Judgment {
-    category: Option<Category>,
-    outcome: AiOutcome,
-    /// Set for a classified mail only: the one `decide` runs on.
-    classification: Option<Classification>,
-    /// Set whenever the classifier answered, even to refuse.
-    usage: Option<Usage>,
-}
-
-impl Judgment {
-    fn without_ai(outcome: AiOutcome) -> Judgment {
-        Judgment {
-            category: None,
-            outcome,
-            classification: None,
-            usage: None,
-        }
-    }
-}
-
-enum Judged {
-    Done(Judgment),
-    Defer(DeferReason),
-}
-
 /// Processes one new mail: reads it, adopts its tag or has Claude classify
 /// it, lets the code decide the move, stores the decision, then applies it
 /// unless the server is in dry-run mode. The mode is read for every mail
@@ -161,20 +133,8 @@ impl ProcessMail {
             },
             None if meta.received_at < mail.ask_since => Judgment::without_ai(AiOutcome::NotAsked),
             None => {
-                let request = ClassifyRequest {
-                    mail: MailToClassify {
-                        sender: meta.sender.clone(),
-                        sender_name: meta.sender_name.clone(),
-                        recipients: meta.recipients.clone(),
-                        received_at: meta.received_at,
-                        subject: meta.subject.clone(),
-                        has_unsubscribe: fetched.has_unsubscribe,
-                        body: body.clone(),
-                    },
-                    tags,
-                    language,
-                };
-                match self.judge(&mail, &request).await {
+                let request = classify_request(&fetched, body.clone(), tags, language);
+                match judge(deps, (mail.account, mail.id.clone()), &request).await {
                     Judged::Done(judgment) => judgment,
                     Judged::Defer(reason) => return Ok(Processed::Deferred(reason)),
                 }
@@ -222,7 +182,13 @@ impl ProcessMail {
         let actor = Actor::claude(&deps.classifier_identity, served_model.as_deref());
         let audit = match (&judgment.category, judgment.outcome) {
             (Some(category), AiOutcome::Classified | AiOutcome::Refused | AiOutcome::Truncated) => {
-                Some(self.classified_entry(now, &actor, &fetched.meta, category, &judgment))
+                Some(classified_entry(
+                    now,
+                    &actor,
+                    &fetched.meta,
+                    category,
+                    &judgment,
+                ))
             }
             _ => None,
         };
@@ -242,15 +208,10 @@ impl ProcessMail {
                 AiOutcome::Classified | AiOutcome::Refused | AiOutcome::Truncated
             )
             .then_some(now),
-            usage: judgment.usage.as_ref().map(|usage| StoredUsage {
-                model: usage
-                    .served_model
-                    .clone()
-                    .or_else(|| Some(deps.classifier_identity.model.clone())),
-                input_tokens: usage.input_tokens,
-                output_tokens: usage.output_tokens,
-                billing: usage.billing,
-            }),
+            usage: judgment
+                .usage
+                .as_ref()
+                .map(|usage| stored_usage(&deps.classifier_identity, usage)),
             ai_outcome: judgment.outcome,
             action,
             action_status,
@@ -321,84 +282,6 @@ impl ProcessMail {
             apply_error: applied.error,
         })
     }
-
-    /// Asks the classifier, through the gate, and maps its answer or its
-    /// failure to what is stored or deferred.
-    async fn judge(&self, mail: &MailToProcess, request: &ClassifyRequest) -> Judged {
-        let deps = &self.0;
-        let key = (mail.account, mail.id.clone());
-        match deps.classifier.classify(request).await {
-            Ok(ClassifierOutcome::Classified {
-                classification,
-                usage,
-            }) => {
-                deps.mail_failures.clear(&key);
-                Judged::Done(Judgment {
-                    category: Some(Category::Tag(classification.category.clone())),
-                    outcome: AiOutcome::Classified,
-                    classification: Some(classification),
-                    usage: Some(usage),
-                })
-            }
-            Ok(ClassifierOutcome::NoAnswer { kind, usage }) => {
-                deps.mail_failures.clear(&key);
-                Judged::Done(Judgment {
-                    category: Some(Category::Unknown),
-                    outcome: match kind {
-                        domain::NoAnswer::Refused => AiOutcome::Refused,
-                        domain::NoAnswer::Truncated => AiOutcome::Truncated,
-                    },
-                    classification: None,
-                    usage: Some(usage),
-                })
-            }
-            Err(GateError::Paused { until }) => Judged::Defer(DeferReason::Paused { until }),
-            Err(GateError::Storage(_)) => Judged::Defer(DeferReason::Storage),
-            Err(GateError::OverBudget) => Judged::Done(Judgment::without_ai(AiOutcome::OverBudget)),
-            Err(GateError::Classifier(error)) => match error {
-                ClassifierError::Unavailable { .. } => Judged::Defer(DeferReason::Unavailable),
-                ClassifierError::Rejected { usage, .. } => {
-                    deps.mail_failures.clear(&key);
-                    Judged::Done(Judgment {
-                        usage,
-                        ..Judgment::without_ai(AiOutcome::Rejected)
-                    })
-                }
-                ClassifierError::Failed { .. } => match deps.mail_failures.record(key) {
-                    Verdict::Retry => Judged::Defer(DeferReason::FailedRetry),
-                    Verdict::GiveUp => Judged::Done(Judgment::without_ai(AiOutcome::Failed)),
-                },
-            },
-        }
-    }
-
-    fn classified_entry(
-        &self,
-        at: DateTime<Utc>,
-        actor: &Actor,
-        meta: &domain::MailMeta,
-        category: &Category,
-        judgment: &Judgment,
-    ) -> AuditEntry {
-        let category_code = match category {
-            Category::Tag(key) => key.as_str(),
-            Category::Unknown => TagKey::RESERVED,
-        };
-        let mut fields = vec![("category", AuditValue::from(category_code))];
-        if let Some(c) = &judgment.classification {
-            fields.push(("priority", AuditValue::from(c.priority.as_code())));
-            fields.push(("needs_reply", AuditValue::from(c.needs_reply)));
-            fields.push(("is_phishing", AuditValue::from(c.is_phishing)));
-            fields.push((
-                "spam_confidence",
-                AuditValue::from(i64::from(c.spam_confidence.get())),
-            ));
-        }
-        AuditEntry::new(at, actor, Resource::Mail, AuditAction::Classified)
-            .resource_label(meta.subject.clone())
-            .account_id(meta.account)
-            .changes(Changes::created(fields))
-    }
 }
 
 /// The live tag a mail already carries, whatever its case and however old
@@ -416,10 +299,13 @@ mod tests {
 
     use chrono::{TimeDelta, TimeZone};
     use domain::{
-        Budget, ClassifierEngine, Cost, EmailAddress, Mode, Month, NoAnswer, Priority, Review,
-        SpamConfidence, SpamPolicy,
+        AuditAction, AuditEntry, AuditValue, Budget, Classification, ClassifierEngine, Cost,
+        EmailAddress, Mode, Month, NoAnswer, Priority, Resource, Review, SpamConfidence,
+        SpamPolicy,
     };
-    use ports::{Billing, FetchedMail, MailRepository, MonthSpend};
+    use ports::{
+        Billing, ClassifierError, ClassifierOutcome, FetchedMail, MailRepository, MonthSpend, Usage,
+    };
 
     use crate::MailFailures;
 
