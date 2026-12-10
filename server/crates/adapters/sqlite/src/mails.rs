@@ -1509,7 +1509,7 @@ mod tests {
         let pending = stored(&store, a, "pending").await;
         let old = stored_plain(&store, a, "old").await;
         let other = AccountId::new(
-            account(store.write(), "gmail", "bob@example.test")
+            account(store.write(), "gmail", "bob@example.com")
                 .await
                 .unwrap(),
         );

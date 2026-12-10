@@ -217,8 +217,9 @@ and account; classifications per pass bounded by `INDEX_PER_CYCLE`.
 ### `domain`
 
 - `ResyncState { requested_at, classify: bool, started_at,
-  inventoried_at, last_done_at }` (all `Option<DateTime>` but
-  `classify`) and `ResyncPhase`, derived:
+  inventoried_at, last_done_at, label_after }` (all `Option<DateTime>`
+  but `classify`, and `label_after: Option<MailId>`, the label check's
+  cursor, B) and `ResyncPhase`, derived:
   - `Idle`: nothing requested, not due;
   - `Due { classify }`: `requested_at` set (`classify` from the
     request), or `last_done_at` older than the interval or unset
@@ -265,9 +266,12 @@ and account; classifications per pass bounded by `INDEX_PER_CYCLE`.
   String)>, complete: bool }` (B).
 - `ResyncRepository` (on `Store`): `get(account)`, `request(account,
   at, classify)`, `start(account, at)`, `inventoried(account, at)`,
-  `done(account, started_at)`: sets `last_done_at = started_at`,
-  clears the run, and clears `requested_at` only when `requested_at <=
-  started_at` (a request made during the run stays and starts another).
+  `label_progress(account, after: MailId)` (B: sets the cursor only
+  while a run is started), `done(account, started_at)`: sets
+  `last_done_at = started_at`, clears the run (cursor included), and
+  clears `requested_at` only when `requested_at <= started_at` (a
+  request made during the run stays and starts another). `start`
+  clears the cursor when it starts a run, keeps it when one resumes.
 - `MailRepository` gains:
   - `inventory_rows(account, after: Option<MailId>, limit) ->
     Vec<ReconcileRow>`: every non-pending row of the account, by id,
@@ -303,6 +307,13 @@ and account; classifications per pass bounded by `INDEX_PER_CYCLE`.
   started_at, inventoried_at, last_done_at)`.
 - `ALTER TABLE jobs ADD COLUMN counters TEXT` (JSON object of
   non-negative integers, NULL for kinds without counters).
+
+### `sqlite`: migration `0014_label_cursor` (B)
+
+- `ALTER TABLE resync ADD COLUMN label_after INTEGER`: the id of the
+  last mail the label check of the run in progress handled (a
+  `mails.id`, no foreign key: a deleted mail only moves the cursor's
+  meaning to "after this id").
 
 ### `application`
 
@@ -361,6 +372,21 @@ and a manual sync. Moving the inventory out of the cycle is left to
    counts `label_failed` and the check goes on; it is not a remainder.
    Remainder over a cap → the phase continues next cycle (normal
    interval), with a fresh `tagged`.
+   The check walks the window once per run: rows are read after the
+   run's cursor (`label_after`), and a pass that stops before the end
+   (a cap reached; the classifier paused, unavailable, unreadable, or
+   failing on a mail with tries left) stores, with `label_progress`,
+   the id of the last row handled before the one it could not handle.
+   The next pass resumes after it; a stop does the same. A mail the
+   classifier rejects, or gives up on, counts `label_failed` and the
+   walk moves on: it is asked once per run. Each row is thus counted
+   once per run (a row retried after a stop before it is counted when
+   it is handled). A classifier paused at the start of a pass that
+   classifies: the pass skips the check, without listing the labels,
+   and keeps the cursor. Failed writes do not use the caps: only a
+   label written counts toward the 500, and only a classifier call
+   made toward `INDEX_PER_CYCLE`. Each mail fetched to be classified
+   takes one of the sync's slots, as indexing does.
 5. Done → `resync.done(started_at)`.
 6. Lock mirror, finish (unchanged).
 
@@ -458,6 +484,15 @@ otherwise.
   - a mail past the `tagged` cap → nothing;
   - `tagged` failure → `label_failed`, run done;
   - caps → remainder next cycle; indexing backlog → phase waits.
+  - the cursor: a pass resuming with `label_after` starts after it;
+    rejected mails at least the cap → each asked once, the run ends,
+    `label_failed` the number of them; a mail failing with tries left
+    is retried next pass, given up at the third try, the mails after
+    it classified in the same passes as otherwise; dry-run over two
+    passes counts `simulated` once per mail; a classifier paused at
+    the start → no `tagged` call, cursor kept;
+  - a provider end or a stop during the check keeps the run (started
+    and inventoried, not done);
   - a label of a deleted tag → relabelled (category) or classified
     (none, on request); a label in another case → adopted as the live
     key;
@@ -469,7 +504,9 @@ otherwise.
   - inventory cut or failed → the label check still runs.
 - Job: shared by concurrent requests, counters summed, one step per
   account.
-- SQLite: `resync` repository (`done` keeps a later request),
+- SQLite: `resync` repository (`done` keeps a later request;
+  `label_progress` with and without a run, cleared by `start` and
+  `done`; migration 0014 keeps the rows),
   `inventory_rows` paging, `label_rows` filters, `jobs.counters`, the
   migration keeps existing rows.
 - Gmail: `inventory` from recorded, invented `messages.list` pages per

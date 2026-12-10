@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use domain::{Account, AccountId, ActionStatus, Event, SyncError, SyncFolder};
+use domain::{Account, AccountId, ActionStatus, Event, MailId, SyncError, SyncFolder};
 use futures_util::{StreamExt, stream};
 use ports::{
     CredentialsError, ListScope, Listing, MailProvider, MailProviderError, RepositoryError,
@@ -66,11 +66,13 @@ pub enum PassKind {
     /// label check. `started_at`: `None` when the run is due and starts
     /// in this pass, `Some(t)` when the run started at `t` resumes.
     /// `classify`: the label check classifies the mails stored without a
-    /// category (a requested run).
+    /// category (a requested run). `label_after`: the last mail the run's
+    /// label check handled, where it resumes.
     Full {
         started_at: Option<DateTime<Utc>>,
         phase: FullPhase,
         classify: bool,
+        label_after: Option<MailId>,
     },
 }
 
@@ -166,6 +168,8 @@ struct FullRun {
     phase: FullPhase,
     /// The label check classifies the mails without a category.
     classify: bool,
+    /// Where the run's label check resumes.
+    label_after: Option<MailId>,
     /// The inventory's counts (the listings' are in the report).
     inventory: super::inventory::InventoryCounts,
     /// The label check's counts.
@@ -376,10 +380,12 @@ impl SyncAccount {
                     started_at,
                     phase,
                     classify,
+                    label_after,
                 } => Some(FullRun {
                     started_at,
                     phase,
                     classify,
+                    label_after,
                     inventory: Default::default(),
                     labels: LabelCounts::default(),
                     done: false,
@@ -567,9 +573,11 @@ impl SyncAccount {
     }
 
     /// The full pass's label check: the labels of the window follow the
-    /// stored classifications, then the run ends. A cap reached, or a
-    /// classifier paused, leaves the run in this phase for the next
-    /// cycle.
+    /// stored classifications, then the run ends. A cap reached, a
+    /// classifier that cannot answer, a provider end or a stop leaves
+    /// the run in this phase, its cursor stored
+    /// (`ResyncRepository::label_progress`) so the next pass resumes
+    /// after the last mail handled.
     async fn label_check(
         &self,
         account: &Account,
@@ -583,17 +591,23 @@ impl SyncAccount {
             return Ok(());
         };
         let outcome = LabelCheck::new(deps.clone())
-            .execute(account, provider, full.classify, stop)
+            .execute(account, provider, full.classify, full.label_after, stop)
             .await?;
-        let (counts, ended, done) = match outcome {
-            LabelOutcome::Done(counts) => (counts, None, true),
-            LabelOutcome::Continue(counts) => (counts, None, false),
-            LabelOutcome::Ended(error, counts) => (counts, Some(self.ended_by(id, error)), false),
-            LabelOutcome::Cut(counts) => {
+        let given = full.label_after;
+        let (counts, ended, after, done) = match outcome {
+            LabelOutcome::Done(counts) => (counts, None, None, true),
+            LabelOutcome::Continue(counts, after) => (counts, None, after, false),
+            LabelOutcome::Ended(error, counts, after) => {
+                (counts, Some(self.ended_by(id, error)), after, false)
+            }
+            LabelOutcome::Cut(counts, after) => {
                 pass.cut = true;
-                (counts, None, false)
+                (counts, None, after, false)
             }
         };
+        if let Some(after) = after.filter(|&after| Some(after) != given) {
+            deps.resync.label_progress(id, after).await?;
+        }
         if let Some(end) = ended {
             pass.end_with(end);
         }

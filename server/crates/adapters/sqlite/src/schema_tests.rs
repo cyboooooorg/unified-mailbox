@@ -1002,6 +1002,49 @@ async fn migration_0012_keeps_rows() {
 }
 
 #[tokio::test]
+async fn migration_0014_keeps_resync_rows() {
+    let dir = tempfile::TempDir::new().unwrap();
+    database_at_version(&dir, 13).await;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(crate::store::config(&dir).database)
+        .foreign_keys(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let a = account(&pool, "gmail", "alice@example.test").await.unwrap();
+    sqlx::query(
+        "INSERT INTO resync (account_id, classify, started_at, inventoried_at) \
+         VALUES (?, 1, '2026-12-10T09:00:00.000Z', '2026-12-10T09:05:00.000Z')",
+    )
+    .bind(a)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let store = crate::store::Store::open(crate::store::config(&dir))
+        .await
+        .unwrap();
+    let row: (bool, Option<String>, Option<String>, Option<i64>) =
+        sqlx::query_as("SELECT classify, started_at, inventoried_at, label_after FROM resync")
+            .fetch_one(store.read())
+            .await
+            .unwrap();
+    assert_eq!(
+        row,
+        (
+            true,
+            Some("2026-12-10T09:00:00.000Z".to_owned()),
+            Some("2026-12-10T09:05:00.000Z".to_owned()),
+            None
+        )
+    );
+    store.close().await;
+}
+
+#[tokio::test]
 async fn migration_keeps_existing_rows() {
     let dir = tempfile::TempDir::new().unwrap();
     database_at_version(&dir, 12).await;

@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 
+use crate::MailId;
+
 /// What is stored about an account's full resync.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResyncState {
@@ -17,6 +19,9 @@ pub struct ResyncState {
     pub inventoried_at: Option<DateTime<Utc>>,
     /// The last run that finished.
     pub last_done_at: Option<DateTime<Utc>>,
+    /// The last mail the label check of the run in progress handled:
+    /// the next pass resumes after it.
+    pub label_after: Option<MailId>,
 }
 
 /// What the sync loop does about the resync now.

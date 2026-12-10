@@ -2,7 +2,7 @@
 //! the first request or run.
 
 use chrono::{DateTime, Utc};
-use domain::{AccountId, ResyncState};
+use domain::{AccountId, MailId, ResyncState};
 use ports::{RepositoryError, ResyncRepository};
 
 use crate::store::Store;
@@ -28,16 +28,18 @@ impl ResyncRepository for Store {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<i64>,
         );
         let row: Option<Row> = sqlx::query_as(
-            "SELECT requested_at, classify, started_at, inventoried_at, last_done_at \
+            "SELECT requested_at, classify, started_at, inventoried_at, last_done_at, \
+             label_after \
              FROM resync WHERE account_id = ?",
         )
         .bind(account.get())
         .fetch_optional(self.read())
         .await
         .map_err(fail)?;
-        let Some((requested, classify, started, inventoried, done)) = row else {
+        let Some((requested, classify, started, inventoried, done, label_after)) = row else {
             return Ok(ResyncState::default());
         };
         Ok(ResyncState {
@@ -46,6 +48,7 @@ impl ResyncRepository for Store {
             started_at: time(started)?,
             inventoried_at: time(inventoried)?,
             last_done_at: time(done)?,
+            label_after: label_after.map(MailId::new),
         })
     }
 
@@ -78,6 +81,7 @@ impl ResyncRepository for Store {
             "INSERT INTO resync (account_id, started_at) \
              SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ?1) \
              ON CONFLICT (account_id) DO UPDATE SET \
+             label_after = CASE WHEN started_at IS NULL THEN NULL ELSE label_after END, \
              started_at = coalesce(started_at, excluded.started_at)",
         )
         .bind(account.get())
@@ -105,6 +109,23 @@ impl ResyncRepository for Store {
         Ok(())
     }
 
+    async fn label_progress(
+        &self,
+        account: AccountId,
+        after: MailId,
+    ) -> Result<(), RepositoryError> {
+        sqlx::query(
+            "UPDATE resync SET label_after = ? \
+             WHERE account_id = ? AND started_at IS NOT NULL",
+        )
+        .bind(after.get())
+        .bind(account.get())
+        .execute(self.write())
+        .await
+        .map_err(fail)?;
+        Ok(())
+    }
+
     async fn done(
         &self,
         account: AccountId,
@@ -114,6 +135,7 @@ impl ResyncRepository for Store {
         // decided before `requested_at` is cleared.
         sqlx::query(
             "UPDATE resync SET last_done_at = ?2, started_at = NULL, inventoried_at = NULL, \
+             label_after = NULL, \
              classify = CASE WHEN requested_at <= ?2 THEN 0 ELSE classify END, \
              requested_at = CASE WHEN requested_at <= ?2 THEN NULL ELSE requested_at END \
              WHERE account_id = ?1",
@@ -197,6 +219,48 @@ mod tests {
         assert_eq!(state.inventoried_at, Some(at(2)));
         store.done(a, at(1)).await.unwrap();
         assert_eq!(store.get(a).await.unwrap().inventoried_at, None);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn label_progress_is_kept_while_the_run_goes_on() {
+        let (store, _dir, a) = store_with_account().await;
+        // No run: nothing written.
+        store.label_progress(a, MailId::new(7)).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap(), ResyncState::default());
+        store.request(a, at(1), false).await.unwrap();
+        store.label_progress(a, MailId::new(7)).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap().label_after, None);
+
+        store.start(a, at(2)).await.unwrap();
+        store.label_progress(a, MailId::new(7)).await.unwrap();
+        assert_eq!(
+            store.get(a).await.unwrap().label_after,
+            Some(MailId::new(7))
+        );
+        // A run that resumes keeps its cursor.
+        store.start(a, at(3)).await.unwrap();
+        assert_eq!(
+            store.get(a).await.unwrap().label_after,
+            Some(MailId::new(7))
+        );
+        store.done(a, at(2)).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap().label_after, None);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn start_of_a_new_run_clears_a_stale_cursor() {
+        let (store, _dir, a) = store_with_account().await;
+        store.start(a, at(1)).await.unwrap();
+        sqlx::query("UPDATE resync SET started_at = NULL, label_after = 9")
+            .execute(store.write())
+            .await
+            .unwrap();
+        store.start(a, at(2)).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert_eq!(state.started_at, Some(at(2)));
+        assert_eq!(state.label_after, None);
         store.close().await;
     }
 

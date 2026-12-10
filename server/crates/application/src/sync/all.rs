@@ -229,6 +229,8 @@ impl SyncAll {
             started_at,
             phase,
             classify,
+            // A run that starts now starts its check from the first mail.
+            label_after: started_at.and(state.label_after),
         }
     }
 
@@ -544,6 +546,7 @@ mod tests {
             started_at: None,
             phase: FullPhase::Inventory,
             classify: false,
+            label_after: None,
         }
     }
 
@@ -865,6 +868,7 @@ mod tests {
                 started_at: Some(started),
                 phase: FullPhase::Inventory,
                 classify: false,
+                label_after: None,
             },
         )
         .await;
@@ -1001,6 +1005,7 @@ mod tests {
             started_at: Some(started_at),
             phase: FullPhase::LabelCheck,
             classify,
+            label_after: None,
         }
     }
 
@@ -1156,7 +1161,18 @@ mod tests {
         let state = f.resync.state(f.id());
         assert_eq!(state.last_done_at, None);
         assert_eq!(state.started_at, Some(t0()));
-        assert_eq!(kind(&f).await, checking_labels(t0(), false));
+        // The check resumes after the last mail it labelled.
+        let last = domain::MailId::new(RELABEL_PER_PASS as i64);
+        assert_eq!(state.label_after, Some(last));
+        assert_eq!(
+            kind(&f).await,
+            PassKind::Full {
+                started_at: Some(t0()),
+                phase: FullPhase::LabelCheck,
+                classify: false,
+                label_after: Some(last),
+            }
+        );
 
         // The next cycle takes the rest and ends the run.
         f.clock.set(t0() + hours(1));
@@ -1200,6 +1216,7 @@ mod tests {
                 started_at: None,
                 phase: FullPhase::Inventory,
                 classify: false,
+                label_after: None,
             }
         );
         let resync = pass(&f, kind).await.resync.unwrap();
@@ -1225,6 +1242,7 @@ mod tests {
                 started_at: None,
                 phase: FullPhase::Inventory,
                 classify: true,
+                label_after: None,
             }
         );
     }
@@ -1531,5 +1549,262 @@ mod tests {
         let job = job(&f, id).await;
         assert_eq!(job.status, JobStatus::Succeeded);
         assert_eq!((job.progress.done, job.progress.failed), (1, 1));
+    }
+
+    // The label check's cursor: one walk of the window per run.
+
+    fn rejected() -> Result<ports::ClassifierOutcome, ports::ClassifierError> {
+        Err(ports::ClassifierError::Rejected {
+            detail: "bad".to_owned(),
+            usage: None,
+        })
+    }
+
+    fn classifier_failed() -> Result<ports::ClassifierOutcome, ports::ClassifierError> {
+        Err(ports::ClassifierError::Failed {
+            detail: "boom".to_owned(),
+        })
+    }
+
+    /// A run started and inventoried an hour ago, its check after
+    /// `after`.
+    fn in_label_check(f: &Fixture, classify: bool, after: Option<domain::MailId>) {
+        f.resync.set(
+            f.id(),
+            ResyncState {
+                classify,
+                started_at: Some(t0() - hours(2)),
+                inventoried_at: Some(t0() - hours(1)),
+                label_after: after,
+                ..ResyncState::default()
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_mails_are_asked_once_per_run() {
+        let mut f = checking().await;
+        f.deps.sync_policy.index_per_cycle = 2;
+        for i in 1..=3 {
+            stored(&f, &format!("m{i}"), None, None).await;
+            f.classifier.push(rejected());
+        }
+        let id = request(&f).await;
+        cycle(&f).await.unwrap();
+        assert_eq!(f.classifier.requests().len(), 2);
+        assert_eq!(f.resync.state(f.id()).last_done_at, None);
+
+        f.clock.set(t0() + hours(1));
+        cycle(&f).await.unwrap();
+        // Each mail asked once: nothing left scripted for a fourth call.
+        assert_eq!(f.classifier.requests().len(), 3);
+        assert_eq!(f.resync.state(f.id()).last_done_at, Some(t0()));
+        let job = job(&f, id).await;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!(job.progress.counters["label_failed"], 3);
+        assert_eq!(job.progress.counters["classified"], 0);
+    }
+
+    #[tokio::test]
+    async fn mail_failing_with_tries_left_is_retried_next_pass() {
+        let f = checking().await;
+        let first = stored(&f, "m0", None, None).await;
+        let failing = stored(&f, "m1", None, None).await;
+        let after = stored(&f, "m2", None, None).await;
+        f.classifier.push(answer("work"));
+        let id = request(&f).await;
+        // First and second tries: the pass stops before the mail.
+        for (pass, at) in [(1, t0()), (2, t0() + days(1))] {
+            f.clock.set(at);
+            f.classifier.push(classifier_failed());
+            cycle(&f).await.unwrap();
+            assert_eq!(
+                f.resync.state(f.id()).label_after,
+                Some(first),
+                "pass {pass}"
+            );
+            assert_eq!(category(&f, after), None, "pass {pass}");
+        }
+        // Third try: given up and counted; the walk moves past it. The
+        // failure paused the classifier, so the next mail waits for the
+        // next pass, after it.
+        f.clock.set(t0() + days(2));
+        f.classifier.push(classifier_failed());
+        cycle(&f).await.unwrap();
+        assert_eq!(f.resync.state(f.id()).label_after, Some(failing));
+        assert_eq!(category(&f, after), None);
+        f.clock.set(t0() + days(3));
+        f.classifier.push(answer("news"));
+        cycle(&f).await.unwrap();
+        assert_eq!(category(&f, first), tagged("work"));
+        assert_eq!(category(&f, failing), None);
+        assert_eq!(category(&f, after), tagged("news"));
+        // m0 once, m1 three times, m2 once.
+        assert_eq!(f.classifier.requests().len(), 5);
+        assert_eq!(f.resync.state(f.id()).last_done_at, Some(t0()));
+        let job = job(&f, id).await;
+        assert_eq!(job.progress.counters["classified"], 2);
+        assert_eq!(job.progress.counters["label_failed"], 1);
+    }
+
+    #[tokio::test]
+    async fn dry_run_counts_each_mail_once_over_two_passes() {
+        let mut f = checking().await;
+        f.deps.sync_policy.index_per_cycle = 1;
+        f.settings.store_mode(domain::Mode::DryRun);
+        stored(&f, "r1", tagged("work"), None).await;
+        stored(&f, "m2", None, None).await;
+        stored(&f, "m3", None, None).await;
+        stored(&f, "r4", tagged("work"), None).await;
+        f.classifier.push(answer("work"));
+        f.classifier.push(answer("news"));
+        let id = request(&f).await;
+        cycle(&f).await.unwrap();
+        f.clock.set(t0() + hours(1));
+        cycle(&f).await.unwrap();
+        assert_eq!(f.resync.state(f.id()).last_done_at, Some(t0()));
+        let job = job(&f, id).await;
+        assert_eq!(job.progress.counters["simulated"], 2);
+        assert_eq!(job.progress.counters["classified"], 2);
+        assert!(set_tags(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn resuming_pass_starts_after_the_cursor() {
+        let f = checking().await;
+        let done = stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("work"), None).await;
+        in_label_check(&f, false, Some(done));
+        assert_eq!(
+            kind(&f).await,
+            PassKind::Full {
+                started_at: Some(t0() - hours(2)),
+                phase: FullPhase::LabelCheck,
+                classify: false,
+                label_after: Some(done),
+            }
+        );
+        cycle(&f).await.unwrap();
+        assert_eq!(set_tags(&f), ["set_tag m2 Some(\"work\")"]);
+        assert_eq!(f.resync.state(f.id()).last_done_at, Some(t0() - hours(2)));
+    }
+
+    #[tokio::test]
+    async fn due_run_starts_its_check_from_the_first_mail() {
+        let f = checking().await;
+        // A cursor left by an unfinished run is not the new run's.
+        f.resync.set(
+            f.id(),
+            ResyncState {
+                requested_at: Some(t0()),
+                label_after: Some(domain::MailId::new(9)),
+                ..ResyncState::default()
+            },
+        );
+        assert!(matches!(
+            kind(&f).await,
+            PassKind::Full {
+                started_at: None,
+                label_after: None,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn paused_classifier_skips_the_check_and_keeps_the_cursor() {
+        let f = checking().await;
+        let done = stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", None, None).await;
+        in_label_check(&f, true, Some(done));
+        f.pause_classifier().await;
+        let before = f.classifier.requests().len();
+        cycle(&f).await.unwrap();
+        assert_eq!(tagged_calls(&f), 0);
+        assert_eq!(f.classifier.requests().len(), before);
+        let state = f.resync.state(f.id());
+        assert_eq!(state.label_after, Some(done));
+        assert_eq!(state.last_done_at, None);
+        assert!(state.started_at.is_some() && state.inventoried_at.is_some());
+    }
+
+    // Run ends of the label check.
+
+    /// Raises the stop once the labels were listed.
+    struct StopOnTagged(Arc<FakeMailProvider>);
+
+    impl StopSignal for StopOnTagged {
+        fn stopped(&self) -> bool {
+            self.0.calls().iter().any(|c| c.starts_with("tagged"))
+        }
+    }
+
+    fn assert_run_kept(f: &Fixture) {
+        let state = f.resync.state(f.id());
+        assert_eq!(state.last_done_at, None);
+        assert_eq!(state.started_at, Some(t0()));
+        assert_eq!(state.inventoried_at, Some(t0()));
+    }
+
+    #[tokio::test]
+    async fn label_listing_unavailable_keeps_the_run() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        f.provider.fail_on("tagged", unavailable(None));
+        let report = pass(&f, due()).await;
+        assert_ne!(report.resync.unwrap().status, ResyncStatus::Done);
+        assert_run_kept(&f);
+    }
+
+    #[tokio::test]
+    async fn label_write_reconnect_keeps_the_run_and_its_cursor() {
+        let f = checking().await;
+        let first = stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("work"), None).await;
+        f.provider.fail_on(
+            "set_tag m2",
+            MailProviderError::Reconnect {
+                detail: "token_expired".to_owned(),
+            },
+        );
+        let report = pass(&f, due()).await;
+        assert_ne!(report.resync.unwrap().status, ResyncStatus::Done);
+        assert_run_kept(&f);
+        assert_eq!(f.resync.state(f.id()).label_after, Some(first));
+    }
+
+    #[tokio::test]
+    async fn stop_during_the_check_keeps_the_run() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        let stop = StopOnTagged(f.provider.clone());
+        let report = pass_with(&f, due(), &stop).await;
+        assert_ne!(report.resync.unwrap().status, ResyncStatus::Done);
+        assert_run_kept(&f);
+        assert!(set_tags(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_label_write_still_ends_the_run() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("news"), None).await;
+        f.provider.fail_on(
+            "set_tag",
+            MailProviderError::Failed {
+                detail: "boom".to_owned(),
+            },
+        );
+        let report = pass(&f, due()).await;
+        let resync = report.resync.unwrap();
+        assert_eq!(resync.status, ResyncStatus::Done);
+        assert_eq!(
+            (
+                resync.counts.labels.labeled,
+                resync.counts.labels.label_failed
+            ),
+            (1, 1)
+        );
+        assert_eq!(f.resync.state(f.id()).last_done_at, Some(t0()));
     }
 }

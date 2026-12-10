@@ -1404,6 +1404,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn in_memory_resync_label_progress_follows_the_run() {
+        use ports::ResyncRepository;
+        let repo = InMemoryResync::new();
+        let a = AccountId::new(1);
+        repo.label_progress(a, MailId::new(3)).await.unwrap();
+        assert_eq!(repo.state(a).label_after, None);
+        repo.start(a, at(1)).await.unwrap();
+        repo.label_progress(a, MailId::new(3)).await.unwrap();
+        repo.start(a, at(2)).await.unwrap();
+        assert_eq!(repo.state(a).label_after, Some(MailId::new(3)));
+        repo.done(a, at(1)).await.unwrap();
+        assert_eq!(repo.state(a).label_after, None);
+        // A new run starts without the cursor of a run left unfinished.
+        repo.set(
+            a,
+            domain::ResyncState {
+                label_after: Some(MailId::new(3)),
+                ..domain::ResyncState::default()
+            },
+        );
+        repo.start(a, at(3)).await.unwrap();
+        assert_eq!(repo.state(a).label_after, None);
+    }
+
+    #[tokio::test]
     async fn in_memory_resync_done_keeps_a_request_made_during_the_run() {
         use ports::ResyncRepository;
         let repo = InMemoryResync::new();
@@ -3328,7 +3353,10 @@ impl ports::ResyncRepository for InMemoryResync {
     async fn start(&self, account: AccountId, at: DateTime<Utc>) -> Result<(), RepositoryError> {
         let mut map = self.states.lock().unwrap();
         let state = map.entry(account).or_default();
-        state.started_at.get_or_insert(at);
+        if state.started_at.is_none() {
+            state.started_at = Some(at);
+            state.label_after = None;
+        }
         Ok(())
     }
 
@@ -3346,6 +3374,20 @@ impl ports::ResyncRepository for InMemoryResync {
         Ok(())
     }
 
+    async fn label_progress(
+        &self,
+        account: AccountId,
+        after: MailId,
+    ) -> Result<(), RepositoryError> {
+        let mut map = self.states.lock().unwrap();
+        if let Some(state) = map.get_mut(&account)
+            && state.started_at.is_some()
+        {
+            state.label_after = Some(after);
+        }
+        Ok(())
+    }
+
     async fn done(
         &self,
         account: AccountId,
@@ -3358,6 +3400,7 @@ impl ports::ResyncRepository for InMemoryResync {
         state.last_done_at = Some(started_at);
         state.started_at = None;
         state.inventoried_at = None;
+        state.label_after = None;
         if state.requested_at.is_some_and(|at| at <= started_at) {
             state.requested_at = None;
             state.classify = false;

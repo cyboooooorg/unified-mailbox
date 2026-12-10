@@ -354,7 +354,14 @@ once, without waiting for the next cycle.
   and uses up no cap. When a cap is reached with mails left, the check
   continues at the next cycle, after `POLL_INTERVAL`, with fresh
   listings; a resumed pass lists like an incremental one. A paused or
-  unavailable classifier also waits for the next cycle. A spent monthly
+  unavailable classifier also waits for the next cycle, and so does a
+  mail the classifier failed on and may retry; a mail it rejects, or
+  gives up on after three tries, counts `label_failed` and the check
+  moves on. The check walks the mails once per run: it remembers the
+  last mail it handled and resumes after it, so a mail is asked about
+  at most once per run (besides those retries). A classifier still
+  paused when a resync that classifies resumes skips the check for
+  that cycle, without listing the labels. A spent monthly
   budget ends the check instead: the mails left are counted
   `unclassified` and the resync is done, so the daily one goes on; a
   later manual resync takes them. A label listing that fails or is cut
@@ -387,8 +394,9 @@ Four routes, under `/api/v1`, all need the bearer token:
   `classified` (mails classified by Claude), `unclassified` (mails left
   without a category because the budget is spent), `simulated` (labels
   that dry-run mode did not write) and `label_failed` (failed writes,
-  fetches or label listings). A request made while a resync runs starts
-  another one after it.
+  fetches or label listings); they count mails over the whole run, each
+  mail once, whatever the number of cycles the check takes. A request
+  made while a resync runs starts another one after it.
 
 Every change of the status sends a `sync_changed` event. Not yet
 synced: the Sent folder; removing gone mails from the index; push
