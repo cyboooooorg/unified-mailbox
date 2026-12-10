@@ -261,6 +261,9 @@ async fn count(progress: &Progress, counts: &ResyncCounts) {
         ("back", reconciled.back),
         ("inventory_cut", u64::from(counts.inventory_cut)),
         ("inventory_failed", u64::from(counts.inventory_failed)),
+        ("pruned", counts.pruned),
+        ("prune_waiting", counts.prune_waiting),
+        ("prune_suspended", u64::from(counts.prune_suspended)),
         ("labeled", labels.labeled),
         ("adopted", labels.adopted),
         ("classified", labels.classified),
@@ -758,6 +761,9 @@ mod tests {
                     },
                     inventory_cut: false,
                     inventory_failed: false,
+                    pruned: 0,
+                    prune_waiting: 0,
+                    prune_suspended: false,
                     // Stored without a category, none asked for.
                     labels: LabelCounts {
                         unclassified: 3,
@@ -1325,6 +1331,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn job_sums_the_prune_across_accounts() {
+        let mut f = fixture();
+        let second = connect(&f.accounts, "second@example.test").await;
+        let other = FakeMailProvider::new();
+        wire(
+            &mut f,
+            vec![(second.id, HookedProvider::new(other.clone()))],
+        );
+        let first_provider = f.provider.clone();
+        for (provider, account, kept, gone) in [
+            (&first_provider, f.id(), "m1", "m2"),
+            (&other, second.id, "n1", "n2"),
+        ] {
+            archived_elsewhere(&f, provider, account, kept).await;
+            archived_elsewhere(&f, provider, account, gone).await;
+            provider.remove_from_box(gone);
+            // Marked gone 13 h ago by an earlier pass.
+            let (id, _, _) = f
+                .mails
+                .rows()
+                .into_iter()
+                .find(|(_, mail, _)| mail.meta.provider_id.as_str() == gone)
+                .unwrap();
+            assert!(
+                f.mails
+                    .mark_gone(id, t0() - hours(13), (false, false))
+                    .await
+                    .unwrap()
+            );
+            f.resync.set(
+                account,
+                ResyncState {
+                    last_done_at: Some(t0() - hours(1)),
+                    ..ResyncState::default()
+                },
+            );
+        }
+        for _ in 0..2 {
+            f.classifier.push(answer("work"));
+        }
+        let id = request(&f).await;
+        cycle(&f).await.unwrap();
+        let job = job(&f, id).await;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        let counters = &job.progress.counters;
+        assert_eq!(counters["pruned"], 2);
+        assert_eq!(counters["prune_waiting"], 0);
+        assert_eq!(counters["prune_suspended"], 0);
+        assert_eq!(f.mails.rows().len(), 2);
+    }
+
+    #[tokio::test]
     async fn job_ends_when_every_account_finished_a_run() {
         let mut f = fixture();
         let second = connect(&f.accounts, "second@example.test").await;
@@ -1369,6 +1427,9 @@ mod tests {
             "back",
             "inventory_cut",
             "inventory_failed",
+            "pruned",
+            "prune_waiting",
+            "prune_suspended",
             "adopted",
             "unclassified",
             "simulated",

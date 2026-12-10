@@ -88,7 +88,8 @@ pub struct PruneState {
     pub waiting: u64,
     /// The number of missing mails the user accepted, if any.
     pub accepted: Option<u64>,
-    /// All the rows the run looked at.
+    /// The rows pruned over the account's life (`pruned_total`), kept
+    /// across runs; counted by each removal, not by the run's state.
     pub total: u64,
 }
 

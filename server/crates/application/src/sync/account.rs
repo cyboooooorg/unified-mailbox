@@ -119,6 +119,12 @@ pub struct ResyncCounts {
     pub inventory_cut: bool,
     /// The provider refused or failed the inventory.
     pub inventory_failed: bool,
+    /// Gone mails the inventory removed from the index.
+    pub pruned: u64,
+    /// Mails absent from the inventory and not removed yet.
+    pub prune_waiting: u64,
+    /// The prune's breaker tripped: nothing was marked gone or removed.
+    pub prune_suspended: bool,
     /// What the label check did.
     pub labels: LabelCounts,
 }
@@ -212,6 +218,9 @@ impl Pass {
                 reconciled,
                 inventory_cut: full.inventory.cut,
                 inventory_failed: full.inventory.failed,
+                pruned: full.inventory.prune.pruned,
+                prune_waiting: full.inventory.prune.waiting,
+                prune_suspended: full.inventory.prune.suspended,
                 labels: full.labels,
             },
         })
@@ -1266,13 +1275,13 @@ pub(crate) mod tests {
             bus.clone(),
             Budget::Unlimited,
         ));
-        let mails = InMemoryMails::new();
+        let resync = crate::testing::InMemoryResync::new();
+        let mails = InMemoryMails::with_resync(&resync);
         let accounts = InMemoryAccounts::new();
         let state = InMemorySyncState::new();
         let jobs = Arc::new(InMemoryJobs::new());
         let archive: BTreeSet<TagKey> = BTreeSet::new();
         let settings = Arc::new(InMemorySettings::new());
-        let resync = crate::testing::InMemoryResync::new();
         let deps = Deps {
             repo: Arc::new(InMemoryDevices::new()),
             clock: clock.clone(),
@@ -1362,7 +1371,7 @@ pub(crate) mod tests {
             self.provider.insert(mail(id, location, received_at));
         }
 
-        async fn pass(&self) -> PassReport {
+        pub(crate) async fn pass(&self) -> PassReport {
             self.pass_with(&StopFlag::new()).await
         }
 
