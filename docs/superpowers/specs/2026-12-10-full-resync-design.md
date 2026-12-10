@@ -178,6 +178,21 @@ The user chose 1, run daily and on request.
   candidates for free.
 - **A re-applied label writes no audit entry**: the database does not
   change, the mailbox is brought back to it (counted `labeled`).
+- **Only live tags count in the box** (B): a `Mailbot/<x>` label whose
+  tag `x` no longer exists reads as no label, matched case-insensitively
+  like `ProcessMail`'s adoption (Mailbot adopted the raw key, a category
+  naming no tag). A row with a category gets its label back over it; a
+  row without one is classified on request.
+- **A refusal stores `Unknown`** (B), as `ProcessMail` does, so the
+  check never bills the mail again (Mailbot wrote nothing and asked
+  again at every check).
+- **A spent budget ends the check** (B): the mails left are counted
+  `unclassified` and the run is done, so the daily resync goes on; a
+  later manual resync takes them. A paused classifier (transient) waits
+  for the next cycle instead (Mailbot counted each mail `label_failed`).
+- **The mail is fetched to be classified** (B): `has_unsubscribe` is
+  not stored, and the fetch is one call per classified mail, bounded by
+  `INDEX_PER_CYCLE`.
 
 ### Dropped
 
@@ -208,11 +223,12 @@ and account; classifications per pass bounded by `INDEX_PER_CYCLE`.
   - `Due { classify }`: `requested_at` set (`classify` from the
     request), or `last_done_at` older than the interval or unset
     (`classify = false`);
-  - `Inventory`: `started_at` set, `inventoried_at` unset (a cut run
-    starts again here);
-  - `LabelCheck`: `inventoried_at` set.
+  - `Inventory { started_at }`: `started_at` set, `inventoried_at`
+    unset (a cut run starts again here);
+  - `LabelCheck { started_at }`: both set (B).
   A manual request on an automatic run in progress sets `classify` for
-  the rest of that run (B).
+  the rest of that run (B): the pass reads `ResyncState::classify`
+  itself, not the phase.
 - `inventory_step(row, entry: Option<&Inventoried>, complete:
   InventoryComplete) -> ReconcileStep`, pure, reusing `MailUpdate`:
   - entry with a location, `complete.locations`, location differs →
@@ -225,6 +241,8 @@ and account; classifications per pass bounded by `INDEX_PER_CYCLE`.
 - `label_check_step(row, box_tag: BoxTag, classify: bool) ->
   LabelStep` (B), `BoxTag` = `Tagged(key)`, `Untagged`, `Unknown`
   (listing cut or failed):
+  `Tagged(key)` holds a live tag only; the caller maps a label of a
+  deleted tag to `Untagged`.
   - `Tagged`, no category or `Unknown` category → `Adopt(key)`;
   - `Tagged`, a category → `Nothing`;
   - `Untagged`, category `Unknown` → `Nothing`;
@@ -256,8 +274,13 @@ and account; classifications per pass bounded by `INDEX_PER_CYCLE`.
     in pages of 1,000;
   - `label_rows(account, since, after, limit) -> Vec<LabelRow>` (B):
     rows received since the window, not trash, not gone, not pending,
-    with `category`, `provider_id`, `message_key`, `body` present or
-    not.
+    with `category`, `provider_id`, `message_key`, `location`, `subject`,
+    by id;
+  - `adopt_category(id, expected: Option<Category>, key, audit) ->
+    bool` (B): compare-and-set on the stored category;
+  - `store_classification(id, StoredClassification, audit) -> bool`
+    (B): the classifier's answer on a stored row whose category is
+    still `NULL` (compare-and-set), tokens added.
   - `reconcile` is reused for the inventory writes.
 
 ### `gmail`
@@ -310,10 +333,15 @@ and a manual sync. Moving the inventory out of the cycle is left to
       `rescued`, actor `mailbox`); `MarkGone` sets `gone_since`, no
       audit. Counters `moved`, `read`, `gone`, `back`,
       `inventory_cut` (a flag false).
-   5. Not cut, not ended → `resync.inventoried(now)`.
-4. `LabelCheck` phase (B), only when the account has no indexing
-   backlog: `provider.tagged(all keys)`; rows through `label_rows`
-   over `window(inbox)`; `label_check_step`:
+   5. Not cut, not ended → `resync.inventoried(now)`, also when the
+      inventory was cut or failed (its flags say what was not
+      concluded; the label check has its own).
+4. `LabelCheck` phase (B), in the same pass once inventoried, only when
+   the pass left no indexing backlog. A pass that resumes in this phase
+   lists and reconciles as an incremental pass (2 days, `locate` on),
+   indexes, then checks. `provider.tagged(all keys)`; rows through
+   `label_rows` over `max(window(inbox), window(junk))`;
+   `label_check_step`:
    - `Adopt(key)`: category written, actor `mailbox`, action
      `classified`, changes `category` before → after; no entry when the
      row had no category (Mailbot's split);
@@ -325,11 +353,14 @@ and a manual sync. Moving the inventory out of the cycle is left to
      with actor `claude`; label written when
      `Mode::applies(Reclassify)` and not trash; at most
      `INDEX_PER_CYCLE` per pass; counted `classified`,
-     `label_failed`.
+     `label_failed`. Refused → `Unknown` stored. Over budget → the
+     rest counted `unclassified`, the phase ends as done. Paused or
+     unavailable → the phase continues next cycle.
    A `tagged` failure: warn `label_listing_failed`, counted
-   `label_failed`, phase ends as done. Remainder over a cap → the
-   phase continues next cycle (normal interval).
-   In A, the run is done right after the inventory.
+   `label_failed`, phase ends as done. A failed write on one mail
+   counts `label_failed` and the check goes on; it is not a remainder.
+   Remainder over a cap → the phase continues next cycle (normal
+   interval), with a fresh `tagged`.
 5. Done → `resync.done(started_at)`.
 6. Lock mirror, finish (unchanged).
 
@@ -351,9 +382,9 @@ continue without it.
 
 - `POST /api/v1/sync/resync` → 202 `JobStartedDto { job_id }`.
 - `JobDto` gains `counters: Option<Map<String, u64>>`, documented per
-  kind (`resync`: `new`, `moved`, `read`, `gone`, `back`, `labeled`,
-  `adopted`, `classified`, `unclassified`, `simulated`,
-  `label_failed`).
+  kind (`resync`: `new`, `moved`, `read`, `gone`, `back`,
+  `inventory_cut`, `inventory_failed`, `labeled`, `adopted`,
+  `classified`, `unclassified`, `simulated`, `label_failed`).
 - `api/openapi.json` and the client's generated code regenerated in
   the same commit.
 
@@ -427,6 +458,15 @@ otherwise.
   - a mail past the `tagged` cap → nothing;
   - `tagged` failure → `label_failed`, run done;
   - caps → remainder next cycle; indexing backlog → phase waits.
+  - a label of a deleted tag → relabelled (category) or classified
+    (none, on request); a label in another case → adopted as the live
+    key;
+  - refusal → `Unknown` stored; over budget → `unclassified`, run done;
+    paused → run stays in `LabelCheck`;
+  - a failed `set_tag` → `label_failed`, the others go on, run done;
+  - a pass resuming in `LabelCheck` lists incrementally, then checks;
+  - a manual request during an automatic run classifies in that run;
+  - inventory cut or failed → the label check still runs.
 - Job: shared by concurrent requests, counters summed, one step per
   account.
 - SQLite: `resync` repository (`done` keeps a later request),
