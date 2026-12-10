@@ -88,6 +88,23 @@ impl ResyncRepository for Store {
         Ok(())
     }
 
+    async fn inventoried(
+        &self,
+        account: AccountId,
+        at: DateTime<Utc>,
+    ) -> Result<(), RepositoryError> {
+        sqlx::query(
+            "UPDATE resync SET inventoried_at = ? \
+             WHERE account_id = ? AND started_at IS NOT NULL",
+        )
+        .bind(to_db(at))
+        .bind(account.get())
+        .execute(self.write())
+        .await
+        .map_err(fail)?;
+        Ok(())
+    }
+
     async fn done(
         &self,
         account: AccountId,
@@ -167,6 +184,31 @@ mod tests {
                 ..ResyncState::default()
             }
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn inventoried_sets_the_phase() {
+        let (store, _dir, a) = store_with_account().await;
+        store.start(a, at(1)).await.unwrap();
+        store.inventoried(a, at(2)).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert_eq!(state.started_at, Some(at(1)));
+        assert_eq!(state.inventoried_at, Some(at(2)));
+        store.done(a, at(1)).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap().inventoried_at, None);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn inventoried_without_a_run_is_ignored() {
+        let (store, _dir, a) = store_with_account().await;
+        store.inventoried(a, at(2)).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap(), ResyncState::default());
+        // A requested but not started run is not a run either.
+        store.request(a, at(3), false).await.unwrap();
+        store.inventoried(a, at(4)).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap().inventoried_at, None);
         store.close().await;
     }
 

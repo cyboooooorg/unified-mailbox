@@ -11,8 +11,8 @@ use domain::{
     ProviderMailId, Stored, TagKey,
 };
 use ports::{
-    ActionResult, Inserted, LockState, MailRepository, NewMail, PendingMail, ReconcileRow,
-    RecordError, RepositoryError,
+    ActionResult, Inserted, LabelRow, LockState, MailRepository, NewMail, PendingMail,
+    ReconcileRow, RecordError, RepositoryError, StoredClassification,
 };
 use sqlx::SqliteConnection;
 
@@ -33,6 +33,16 @@ fn category_code(category: &Category) -> &str {
         Category::Tag(key) => key.as_str(),
         Category::Unknown => TagKey::RESERVED,
     }
+}
+
+/// The category read back from its stored code.
+fn category_from_code(code: &str) -> Result<Category, RepositoryError> {
+    if code == TagKey::RESERVED {
+        return Ok(Category::Unknown);
+    }
+    TagKey::from_stored(code)
+        .map(Category::Tag)
+        .map_err(|_| RepositoryError("stored category is invalid".into()))
 }
 
 async fn account_is_live(
@@ -431,6 +441,127 @@ impl MailRepository for Store {
         .into_iter()
         .map(reconcile_row)
         .collect()
+    }
+
+    async fn label_rows(
+        &self,
+        account: AccountId,
+        since: DateTime<Utc>,
+        after: Option<MailId>,
+        limit: usize,
+    ) -> Result<Vec<LabelRow>, RepositoryError> {
+        type Row = (
+            i64,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+        );
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT id, provider_id, message_key, location, folder_path, category, subject \
+             FROM mails WHERE account_id = ? AND received_at >= ? AND location <> 'trash' \
+             AND gone_since IS NULL AND action_status IS NOT 'pending' AND id > ? \
+             ORDER BY id LIMIT ?",
+        )
+        .bind(account.get())
+        .bind(to_db(since))
+        .bind(after.map_or(0, |id| id.get()))
+        .bind(limit)
+        .fetch_all(self.read())
+        .await
+        .map_err(fail)?;
+        rows.into_iter()
+            .map(
+                |(id, provider_id, key, location, path, category, subject)| {
+                    Ok(LabelRow {
+                        id: MailId::new(id),
+                        provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
+                        message_key: key.map(MessageKey::new).transpose().map_err(fail)?,
+                        location: Location::from_stored(&location, path.as_deref())
+                            .map_err(fail)?,
+                        category: category.as_deref().map(category_from_code).transpose()?,
+                        subject,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    async fn adopt_category(
+        &self,
+        id: MailId,
+        expected: Option<Category>,
+        key: TagKey,
+        audit: Option<AuditEntry>,
+    ) -> Result<bool, RepositoryError> {
+        let mut tx = self.write().begin().await.map_err(fail)?;
+        let changed = sqlx::query(
+            "UPDATE mails SET category = ?1, \
+             ai_outcome = CASE WHEN ?2 IS NULL THEN 'adopted' ELSE ai_outcome END \
+             WHERE id = ?3 AND category IS ?2",
+        )
+        .bind(key.as_str())
+        .bind(expected.as_ref().map(category_code))
+        .bind(id.get())
+        .execute(&mut *tx)
+        .await
+        .map_err(fail)?
+        .rows_affected();
+        if changed == 0 {
+            return Ok(false);
+        }
+        if let Some(entry) = audit {
+            insert_entry(&mut tx, &entry).await.map_err(fail)?;
+        }
+        tx.commit().await.map_err(fail)?;
+        Ok(true)
+    }
+
+    async fn store_classification(
+        &self,
+        id: MailId,
+        answer: StoredClassification,
+        audit: Option<AuditEntry>,
+    ) -> Result<bool, RepositoryError> {
+        let classification = answer.classification.as_ref();
+        let usage = answer.usage.as_ref();
+        let mut tx = self.write().begin().await.map_err(fail)?;
+        let changed = sqlx::query(
+            "UPDATE mails SET category = ?, priority = ?, needs_reply = ?, is_phishing = ?, \
+             spam_confidence = ?, summary = ?, reason = ?, classified_at = ?, model = ?, \
+             input_tokens = input_tokens + ?, output_tokens = output_tokens + ?, \
+             billing = ?, ai_outcome = ? \
+             WHERE id = ? AND category IS NULL",
+        )
+        .bind(category_code(&answer.category))
+        .bind(classification.map(|c| c.priority.as_code()))
+        .bind(classification.is_some_and(|c| c.needs_reply))
+        .bind(classification.is_some_and(|c| c.is_phishing))
+        .bind(classification.map(|c| i64::from(c.spam_confidence.get())))
+        .bind(classification.map(|c| c.summary.as_str()))
+        .bind(classification.map(|c| c.reason.as_str()))
+        .bind(to_db(answer.classified_at))
+        .bind(usage.and_then(|u| u.model.as_deref()))
+        .bind(usage.map_or(0, |u| u.input_tokens as i64))
+        .bind(usage.map_or(0, |u| u.output_tokens as i64))
+        .bind(usage.map(|u| u.billing.as_code()))
+        .bind(answer.ai_outcome.code())
+        .bind(id.get())
+        .execute(&mut *tx)
+        .await
+        .map_err(fail)?
+        .rows_affected();
+        if changed == 0 {
+            return Ok(false);
+        }
+        if let Some(entry) = audit {
+            insert_entry(&mut tx, &entry).await.map_err(fail)?;
+        }
+        tx.commit().await.map_err(fail)?;
+        Ok(true)
     }
 
     async fn reconcile(
@@ -1340,6 +1471,304 @@ mod tests {
             .reconcile(id, expected, update, at(0), at(2), audit)
             .await
             .unwrap()
+    }
+
+    fn unclassified(account: AccountId, id: &str) -> NewMail {
+        NewMail {
+            category: None,
+            classification: None,
+            classified_at: None,
+            usage: None,
+            ai_outcome: AiOutcome::NotAsked,
+            action: None,
+            action_status: None,
+            ..classified(account, id)
+        }
+    }
+
+    async fn stored_plain(store: &Store, a: AccountId, id: &str) -> MailId {
+        match store.insert(unclassified(a, id), None).await.unwrap() {
+            Inserted::Stored(id) => id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn tag(key: &str) -> Category {
+        Category::Tag(TagKey::from_stored(key).unwrap())
+    }
+
+    #[tokio::test]
+    async fn label_rows_filters() {
+        let (store, _dir, a) = store_with_account().await;
+        let inbox = stored_plain(&store, a, "inbox").await;
+        let archive = stored_plain(&store, a, "archive").await;
+        let folder = stored_plain(&store, a, "folder").await;
+        let junk = stored_plain(&store, a, "junk").await;
+        let trash = stored_plain(&store, a, "trash").await;
+        let gone = stored_plain(&store, a, "gone").await;
+        let pending = stored(&store, a, "pending").await;
+        let old = stored_plain(&store, a, "old").await;
+        let other = AccountId::new(
+            account(store.write(), "gmail", "bob@example.test")
+                .await
+                .unwrap(),
+        );
+        let foreign = stored_plain(&store, other, "foreign").await;
+        for (id, location, path) in [
+            (archive, "archive", None),
+            (folder, "folder", Some("Work/Clients")),
+            (junk, "junk", None),
+            (trash, "trash", None),
+        ] {
+            sqlx::query("UPDATE mails SET location = ?, folder_path = ? WHERE id = ?")
+                .bind(location)
+                .bind(path)
+                .bind(id.get())
+                .execute(store.write())
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE mails SET gone_since = ? WHERE id = ?")
+            .bind(to_db(t0()))
+            .bind(gone.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE mails SET received_at = ? WHERE id = ?")
+            .bind(to_db(t0() - chrono::TimeDelta::days(5)))
+            .bind(old.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE mails SET category = 'work' WHERE id = ?")
+            .bind(junk.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE mails SET category = 'unknown' WHERE id = ?")
+            .bind(archive.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        let since = t0() - chrono::TimeDelta::days(1);
+        let rows = store.label_rows(a, since, None, 100).await.unwrap();
+        let seen: Vec<_> = rows.iter().map(|r| (r.id, r.category.clone())).collect();
+        assert_eq!(
+            seen,
+            [
+                (inbox, None),
+                (archive, Some(Category::Unknown)),
+                (folder, None),
+                (junk, Some(tag("work"))),
+            ]
+        );
+        assert_eq!(
+            rows[2].location.folder_path().unwrap().to_path_string(),
+            "Work/Clients"
+        );
+        assert_eq!(rows[0].provider_id, pid("inbox"));
+        assert_eq!(rows[0].subject, "Hello");
+        assert!(rows[0].message_key.is_some());
+        let _ = (pending, foreign);
+
+        let first = store.label_rows(a, since, None, 2).await.unwrap();
+        assert_eq!(
+            first.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [inbox, archive]
+        );
+        let second = store.label_rows(a, since, Some(archive), 2).await.unwrap();
+        assert_eq!(
+            second.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [folder, junk]
+        );
+        assert!(
+            store
+                .label_rows(a, since, Some(junk), 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn adopt_category_compare_and_set() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored_plain(&store, a, "m1").await;
+        let work = TagKey::from_stored("work").unwrap();
+        // A stale expectation changes nothing and writes no audit entry.
+        assert!(
+            !store
+                .adopt_category(
+                    id,
+                    Some(Category::Unknown),
+                    work.clone(),
+                    Some(moved_entry(id))
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(column(&store, id, "category").await, None);
+        assert_eq!(audit_count(&store).await, 0);
+        // A never classified mail adopts the tag.
+        assert!(
+            store
+                .adopt_category(id, None, work.clone(), Some(moved_entry(id)))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            column(&store, id, "category").await.as_deref(),
+            Some("work")
+        );
+        assert_eq!(
+            column(&store, id, "ai_outcome").await.as_deref(),
+            Some("adopted")
+        );
+        assert_eq!(audit_count(&store).await, 1);
+        // The category changed meanwhile: `Unknown` no longer matches.
+        assert!(
+            !store
+                .adopt_category(
+                    id,
+                    Some(Category::Unknown),
+                    tag_key("news"),
+                    Some(moved_entry(id))
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            column(&store, id, "category").await.as_deref(),
+            Some("work")
+        );
+        assert_eq!(audit_count(&store).await, 1);
+        // A refusal adopts a tag and keeps its outcome.
+        let refused = stored_plain(&store, a, "m2").await;
+        sqlx::query("UPDATE mails SET category = 'unknown', ai_outcome = 'refused' WHERE id = ?")
+            .bind(refused.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        assert!(
+            store
+                .adopt_category(refused, Some(Category::Unknown), work, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            column(&store, refused, "category").await.as_deref(),
+            Some("work")
+        );
+        assert_eq!(
+            column(&store, refused, "ai_outcome").await.as_deref(),
+            Some("refused")
+        );
+        // A row that is gone is not found.
+        assert!(
+            !store
+                .adopt_category(MailId::new(999), None, tag_key("work"), None)
+                .await
+                .unwrap()
+        );
+        store.close().await;
+    }
+
+    fn tag_key(key: &str) -> TagKey {
+        TagKey::from_stored(key).unwrap()
+    }
+
+    #[tokio::test]
+    async fn store_classification_only_when_unclassified() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored_plain(&store, a, "m1").await;
+        sqlx::query("UPDATE mails SET input_tokens = 7, output_tokens = 3 WHERE id = ?")
+            .bind(id.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        let answer = StoredClassification {
+            category: tag("spam"),
+            classification: classified(a, "x").classification,
+            classified_at: t0(),
+            usage: classified(a, "x").usage,
+            ai_outcome: AiOutcome::Classified,
+        };
+        assert!(
+            store
+                .store_classification(id, answer.clone(), Some(classified_entry()))
+                .await
+                .unwrap()
+        );
+        let row: (
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            String,
+            String,
+        ) = sqlx::query_as(
+            "SELECT category, priority, needs_reply, is_phishing, spam_confidence, summary, \
+                 reason, model, input_tokens, output_tokens, billing, ai_outcome \
+                 FROM mails WHERE id = ?",
+        )
+        .bind(id.get())
+        .fetch_one(store.read())
+        .await
+        .unwrap();
+        assert_eq!(
+            row,
+            (
+                "spam".into(),
+                "low".into(),
+                0,
+                1,
+                93,
+                "A summary".into(),
+                "A reason".into(),
+                "model-a".into(),
+                127,
+                33,
+                "api".into(),
+                "classified".into()
+            )
+        );
+        assert_eq!(column(&store, id, "classified_at").await, Some(to_db(t0())));
+        assert_eq!(audit_count(&store).await, 1);
+        // Categorised meanwhile: nothing changes, no audit entry.
+        let mut other = answer;
+        other.category = tag("news");
+        assert!(
+            !store
+                .store_classification(id, other.clone(), Some(classified_entry()))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            column(&store, id, "category").await.as_deref(),
+            Some("spam")
+        );
+        assert_eq!(audit_count(&store).await, 1);
+        // A refusal is categorised too: it is not classified again.
+        let refused = stored_plain(&store, a, "m2").await;
+        sqlx::query("UPDATE mails SET category = 'unknown' WHERE id = ?")
+            .bind(refused.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .store_classification(refused, other, None)
+                .await
+                .unwrap()
+        );
+        store.close().await;
     }
 
     #[tokio::test]

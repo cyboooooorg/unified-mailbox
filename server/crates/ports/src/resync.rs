@@ -23,6 +23,14 @@ pub trait ResyncRepository: Send + Sync {
     /// Marks a run as started at `at`, unless one is already in progress.
     async fn start(&self, account: AccountId, at: DateTime<Utc>) -> Result<(), RepositoryError>;
 
+    /// Records that the run's inventory is complete, at `at`: only when
+    /// a run is in progress (`started_at` set), else nothing changes.
+    async fn inventoried(
+        &self,
+        account: AccountId,
+        at: DateTime<Utc>,
+    ) -> Result<(), RepositoryError>;
+
     /// Ends the run begun at `started_at`: records it as the last one,
     /// clears the run's markers, and clears the request and its
     /// `classify` only when it was made at or before `started_at` (a
