@@ -70,6 +70,25 @@ pub struct LabelAbandon {
     pub detail: Option<String>,
 }
 
+/// What a label check stores in one write: its cursor, its stall and
+/// its abandon. A field left `None` keeps what is stored.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LabelCheckpoint {
+    /// `None`: keep the stored cursor.
+    pub after: Option<MailId>,
+    /// `None`: keep the stored stall; `Some(None)` clears it.
+    pub stalled_since: Option<Option<DateTime<Utc>>>,
+    /// `None`, or an abandon already stored: keep the stored one.
+    pub abandon: Option<LabelAbandon>,
+}
+
+impl LabelCheckpoint {
+    /// Whether it changes nothing (all three fields are `None`).
+    pub fn is_empty(&self) -> bool {
+        self.after.is_none() && self.stalled_since.is_none() && self.abandon.is_none()
+    }
+}
+
 /// What the sync loop does about the resync now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResyncPhase {

@@ -271,9 +271,11 @@ NULL DEFAULT 0`). `start` and `done` leave them alone.
   nothing and returns `false`.
 - The classifier stall of the run in progress (0016):
   `label_stalled_since`, `label_abandon_cause` (`permanent` or
-  `stalled`) and `label_abandon_detail`, all nullable. `label_stalled`
-  and `label_abandoned` write only while a run is in progress; a fresh
-  `start` and `done` clear them; `clear_label_stalls` clears the
+  `stalled`) and `label_abandon_detail`, all nullable. The label
+  check's cursor (`label_after`), stall and abandon are written by one
+  statement, `label_checkpoint`, only while a run is in progress: a
+  `None` field keeps what is stored, and a stored abandon is never
+  replaced. A fresh `start` and `done` clear them; `clear_label_stalls` clears the
   stall of every row, never the abandon. `done` writes its optional
   audit entry (`classification_abandoned`) in the same transaction.
 - `get` returns the prune state, with `pruned_total` as its `total`,

@@ -1390,12 +1390,15 @@ mod tests {
         let repo = InMemoryResync::new();
         let a = AccountId::new(1);
         repo.start(a, at(1)).await.unwrap();
-        repo.label_stalled(a, Some(at(2))).await.unwrap();
-        repo.label_abandoned(
+        repo.label_checkpoint(
             a,
-            &domain::LabelAbandon {
-                cause: domain::AbandonCause::Stalled,
-                detail: None,
+            &domain::LabelCheckpoint {
+                after: None,
+                stalled_since: Some(Some(at(2))),
+                abandon: Some(domain::LabelAbandon {
+                    cause: domain::AbandonCause::Stalled,
+                    detail: None,
+                }),
             },
         )
         .await
@@ -1432,15 +1435,119 @@ mod tests {
         );
     }
 
+    fn cursor(after: i64) -> domain::LabelCheckpoint {
+        domain::LabelCheckpoint {
+            after: Some(MailId::new(after)),
+            ..domain::LabelCheckpoint::default()
+        }
+    }
+
+    fn abandon(cause: domain::AbandonCause, detail: Option<&str>) -> domain::LabelAbandon {
+        domain::LabelAbandon {
+            cause,
+            detail: detail.map(str::to_owned),
+        }
+    }
+
+    #[tokio::test]
+    async fn in_memory_resync_checkpoint_writes_while_the_run_goes_on() {
+        use ports::ResyncRepository;
+        let repo = InMemoryResync::new();
+        let a = AccountId::new(1);
+        let full = domain::LabelCheckpoint {
+            after: Some(MailId::new(7)),
+            stalled_since: Some(Some(at(2))),
+            abandon: Some(abandon(domain::AbandonCause::Permanent, Some("401"))),
+        };
+        // No run: nothing written.
+        repo.label_checkpoint(a, &full).await.unwrap();
+        assert_eq!(repo.state(a), domain::ResyncState::default());
+        repo.start(a, at(1)).await.unwrap();
+        repo.label_checkpoint(a, &full).await.unwrap();
+        let state = repo.state(a);
+        assert_eq!(state.label_after, Some(MailId::new(7)));
+        assert_eq!(state.label_stalled_since, Some(at(2)));
+        assert_eq!(state.label_abandoned, full.abandon);
+        // After done: nothing written again.
+        repo.done(a, at(1), None).await.unwrap();
+        repo.label_checkpoint(a, &full).await.unwrap();
+        assert_eq!(repo.state(a).label_after, None);
+        assert_eq!(repo.state(a).label_abandoned, None);
+    }
+
+    #[tokio::test]
+    async fn in_memory_resync_checkpoint_none_keeps_what_is_stored() {
+        use ports::ResyncRepository;
+        let repo = InMemoryResync::new();
+        let a = AccountId::new(1);
+        repo.start(a, at(1)).await.unwrap();
+        let full = domain::LabelCheckpoint {
+            after: Some(MailId::new(7)),
+            stalled_since: Some(Some(at(2))),
+            abandon: Some(abandon(domain::AbandonCause::Permanent, None)),
+        };
+        repo.label_checkpoint(a, &full).await.unwrap();
+        let before = repo.state(a);
+        repo.label_checkpoint(a, &domain::LabelCheckpoint::default())
+            .await
+            .unwrap();
+        assert_eq!(repo.state(a), before);
+        let clear = domain::LabelCheckpoint {
+            stalled_since: Some(None),
+            ..domain::LabelCheckpoint::default()
+        };
+        repo.label_checkpoint(a, &clear).await.unwrap();
+        let state = repo.state(a);
+        assert_eq!(state.label_stalled_since, None);
+        assert_eq!(state.label_after, Some(MailId::new(7)));
+        assert_eq!(state.label_abandoned, full.abandon);
+    }
+
+    #[tokio::test]
+    async fn in_memory_resync_checkpoint_never_replaces_an_abandon() {
+        use ports::ResyncRepository;
+        let repo = InMemoryResync::new();
+        let a = AccountId::new(1);
+        repo.start(a, at(1)).await.unwrap();
+        let first = abandon(domain::AbandonCause::Permanent, Some("401"));
+        let second = abandon(domain::AbandonCause::Stalled, None);
+        for abandon in [&first, &second] {
+            let checkpoint = domain::LabelCheckpoint {
+                abandon: Some(abandon.clone()),
+                ..domain::LabelCheckpoint::default()
+            };
+            repo.label_checkpoint(a, &checkpoint).await.unwrap();
+        }
+        assert_eq!(repo.state(a).label_abandoned, Some(first));
+    }
+
+    #[tokio::test]
+    async fn in_memory_resync_counts_checkpoints_and_fails_the_next_once() {
+        use ports::ResyncRepository;
+        let repo = InMemoryResync::new();
+        let a = AccountId::new(1);
+        repo.start(a, at(1)).await.unwrap();
+        repo.label_checkpoint(a, &cursor(1)).await.unwrap();
+        repo.label_checkpoint(a, &cursor(2)).await.unwrap();
+        assert_eq!(repo.checkpoints(), 2);
+        repo.fail_next_checkpoint(RepositoryError("boom".into()));
+        assert!(repo.label_checkpoint(a, &cursor(3)).await.is_err());
+        assert_eq!(repo.state(a).label_after, Some(MailId::new(2)));
+        assert_eq!(repo.checkpoints(), 2);
+        repo.label_checkpoint(a, &cursor(3)).await.unwrap();
+        assert_eq!(repo.state(a).label_after, Some(MailId::new(3)));
+        assert_eq!(repo.checkpoints(), 3);
+    }
+
     #[tokio::test]
     async fn in_memory_resync_label_progress_follows_the_run() {
         use ports::ResyncRepository;
         let repo = InMemoryResync::new();
         let a = AccountId::new(1);
-        repo.label_progress(a, MailId::new(3)).await.unwrap();
+        repo.label_checkpoint(a, &cursor(3)).await.unwrap();
         assert_eq!(repo.state(a).label_after, None);
         repo.start(a, at(1)).await.unwrap();
-        repo.label_progress(a, MailId::new(3)).await.unwrap();
+        repo.label_checkpoint(a, &cursor(3)).await.unwrap();
         repo.start(a, at(2)).await.unwrap();
         assert_eq!(repo.state(a).label_after, Some(MailId::new(3)));
         repo.done(a, at(1), None).await.unwrap();
@@ -3488,6 +3595,8 @@ pub struct InMemoryResync {
     fail_next_request: Mutex<Option<RepositoryError>>,
     fail_next_start: Mutex<Option<RepositoryError>>,
     fail_next_clear_label_stalls: Mutex<Option<RepositoryError>>,
+    fail_next_checkpoint: Mutex<Option<RepositoryError>>,
+    checkpoints: Mutex<usize>,
 }
 
 impl InMemoryResync {
@@ -3540,6 +3649,17 @@ impl InMemoryResync {
     /// Makes the next `clear_label_stalls` fail with `error`, once.
     pub fn fail_next_clear_label_stalls(&self, error: RepositoryError) {
         *self.fail_next_clear_label_stalls.lock().unwrap() = Some(error);
+    }
+
+    /// Makes the next `label_checkpoint` fail with `error`, once.
+    pub fn fail_next_checkpoint(&self, error: RepositoryError) {
+        *self.fail_next_checkpoint.lock().unwrap() = Some(error);
+    }
+
+    /// The `label_checkpoint` writes made so far (a failed one does not
+    /// count).
+    pub fn checkpoints(&self) -> usize {
+        *self.checkpoints.lock().unwrap()
     }
 
     /// Replaces the stored state, as the inventory step would set
@@ -3607,44 +3727,28 @@ impl ports::ResyncRepository for InMemoryResync {
         Ok(())
     }
 
-    async fn label_progress(
+    async fn label_checkpoint(
         &self,
         account: AccountId,
-        after: MailId,
+        checkpoint: &domain::LabelCheckpoint,
     ) -> Result<(), RepositoryError> {
-        let mut map = self.states.lock().unwrap();
-        if let Some(state) = map.get_mut(&account)
-            && state.started_at.is_some()
-        {
-            state.label_after = Some(after);
+        if let Some(error) = self.fail_next_checkpoint.lock().unwrap().take() {
+            return Err(error);
         }
-        Ok(())
-    }
-
-    async fn label_stalled(
-        &self,
-        account: AccountId,
-        since: Option<DateTime<Utc>>,
-    ) -> Result<(), RepositoryError> {
+        *self.checkpoints.lock().unwrap() += 1;
         let mut map = self.states.lock().unwrap();
         if let Some(state) = map.get_mut(&account)
             && state.started_at.is_some()
         {
-            state.label_stalled_since = since;
-        }
-        Ok(())
-    }
-
-    async fn label_abandoned(
-        &self,
-        account: AccountId,
-        abandon: &domain::LabelAbandon,
-    ) -> Result<(), RepositoryError> {
-        let mut map = self.states.lock().unwrap();
-        if let Some(state) = map.get_mut(&account)
-            && state.started_at.is_some()
-        {
-            state.label_abandoned = Some(abandon.clone());
+            if let Some(after) = checkpoint.after {
+                state.label_after = Some(after);
+            }
+            if let Some(since) = checkpoint.stalled_since {
+                state.label_stalled_since = since;
+            }
+            if state.label_abandoned.is_none() {
+                state.label_abandoned = checkpoint.abandon.clone();
+            }
         }
         Ok(())
     }

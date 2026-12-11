@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
-    Account, AccountId, ActionStatus, Actor, AuditAction, AuditEntry, Details, Event, MailId,
-    Resource, SyncError, SyncFolder, SystemTask,
+    Account, AccountId, ActionStatus, Actor, AuditAction, AuditEntry, Details, Event,
+    LabelCheckpoint, MailId, Resource, SyncError, SyncFolder, SystemTask,
 };
 use futures_util::{StreamExt, stream};
 use ports::{
@@ -660,13 +660,13 @@ impl SyncAccount {
     /// stored classifications, then the run ends. A cap reached, a
     /// classifier that cannot answer, a provider end or a stop leaves
     /// the run in this phase, its cursor stored
-    /// (`ResyncRepository::label_progress`) so the next pass resumes
+    /// (`ResyncRepository::label_checkpoint`) so the next pass resumes
     /// after the last mail handled.
     ///
     /// The check is given the run's stall as stored; a run not done
-    /// stores what changed (`label_stalled`, then a newly decided
-    /// `label_abandoned`, before the cursor), so a pass cut after giving
-    /// up resumes given up. A run that ends given up writes its
+    /// stores what changed (the stall, a newly decided abandon and the
+    /// cursor, in one checkpoint), so a pass cut after giving up
+    /// resumes given up. A run that ends given up writes its
     /// `classification_abandoned` audit entry with `done`, logs
     /// `label_check_abandoned` and counts `label_abandoned`.
     async fn label_check(
@@ -708,16 +708,15 @@ impl SyncAccount {
                 (counts, None, after, false)
             }
         };
-        if !done {
-            if stall.since != stored.since {
-                deps.resync.label_stalled(id, stall.since).await?;
-            }
-            if let (None, Some(abandon)) = (&stored.abandon, &stall.abandon) {
-                deps.resync.label_abandoned(id, abandon).await?;
-            }
-        }
-        if let Some(after) = after.filter(|&after| Some(after) != given) {
-            deps.resync.label_progress(id, after).await?;
+        let checkpoint = LabelCheckpoint {
+            after: after.filter(|&after| Some(after) != given),
+            stalled_since: (!done && stall.since != stored.since).then_some(stall.since),
+            abandon: (!done && stored.abandon.is_none())
+                .then(|| stall.abandon.clone())
+                .flatten(),
+        };
+        if !checkpoint.is_empty() {
+            deps.resync.label_checkpoint(id, &checkpoint).await?;
         }
         if let Some(end) = ended {
             pass.end_with(end);
