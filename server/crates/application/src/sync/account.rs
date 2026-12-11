@@ -1201,6 +1201,8 @@ pub(crate) mod tests {
         /// Makes `inventory` wait the same way.
         pub(crate) inventory_gate: Mutex<Option<Box<dyn Fn() -> bool + Send>>>,
         pub(crate) inventory_released: AtomicBool,
+        /// Run once, right after the next `tagged` listing is taken.
+        pub(crate) after_tagged: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl HookedProvider {
@@ -1215,6 +1217,7 @@ pub(crate) mod tests {
                 list_released: AtomicBool::new(false),
                 inventory_gate: Mutex::new(None),
                 inventory_released: AtomicBool::new(false),
+                after_tagged: Mutex::new(None),
             })
         }
 
@@ -1289,7 +1292,12 @@ pub(crate) mod tests {
         }
 
         async fn tagged(&self, keys: &[TagKey]) -> Result<ports::Tagged, MailProviderError> {
-            self.inner.tagged(keys).await
+            let tagged = self.inner.tagged(keys).await;
+            let hook = self.after_tagged.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            tagged
         }
 
         async fn locate(&self, id: &ProviderMailId) -> Result<Location, MailProviderError> {

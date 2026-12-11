@@ -2113,6 +2113,19 @@ struct MailsState {
     /// Applied right after the next `reconcile_rows` returns, as a
     /// `record_action` would.
     touch_after_read: Option<(MailId, Location, DateTime<Utc>)>,
+    /// Run once, the lock released, right after the next `label_rows`
+    /// returns.
+    after_label_rows: Option<MailsHook>,
+}
+
+/// A change made to [`InMemoryMails`] by a hook, as a concurrent writer
+/// would.
+pub struct MailsHook(Box<dyn FnOnce(&InMemoryMails) + Send>);
+
+impl std::fmt::Debug for MailsHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MailsHook")
+    }
 }
 
 /// What `InMemoryMails` holds of a row beyond the insert: the columns the
@@ -2226,6 +2239,31 @@ impl InMemoryMails {
     /// reconciliation.
     pub fn touch_after_read(&self, id: MailId, location: Location, at: DateTime<Utc>) {
         self.0.lock().unwrap().touch_after_read = Some((id, location, at));
+    }
+
+    /// Runs `hook` once, right after the next `label_rows` returns, as a
+    /// writer racing the label check between its page read and a write.
+    pub fn after_label_rows(&self, hook: impl FnOnce(&InMemoryMails) + Send + 'static) {
+        self.0.lock().unwrap().after_label_rows = Some(MailsHook(Box::new(hook)));
+    }
+
+    /// Changes a stored row in place: its insert and its current state.
+    pub fn edit(&self, id: MailId, edit: impl FnOnce(&mut NewMail, &mut MailNow)) {
+        let mut state = self.0.lock().unwrap();
+        let state = &mut *state;
+        let (_, mail, _) = state
+            .rows
+            .iter_mut()
+            .find(|(row, _, _)| *row == id)
+            .expect("stored");
+        edit(mail, state.current.get_mut(&id).expect("stored"));
+    }
+
+    /// Deletes a stored row, as the account's removal would.
+    pub fn remove(&self, id: MailId) {
+        let mut state = self.0.lock().unwrap();
+        state.rows.retain(|(row, _, _)| *row != id);
+        state.current.remove(&id);
     }
 
     /// The row's current state, `None` when it is not stored.
@@ -2601,6 +2639,11 @@ impl MailRepository for InMemoryMails {
         }
         rows.sort_by_key(|r| r.id.get());
         rows.truncate(limit);
+        let hook = state.after_label_rows.take();
+        drop(state);
+        if let Some(MailsHook(hook)) = hook {
+            hook(self);
+        }
         Ok(rows)
     }
 

@@ -143,6 +143,15 @@ enum Step {
 /// the first mail that needs it: a window with none ends `Done` with
 /// nothing given up.
 ///
+/// The check runs beside the account's incremental passes, outside the
+/// account lock. It walks only the mails stored when it started (an id
+/// ceiling read before the listing: a mail stored afterwards was labelled
+/// when stored, maybe after the listing was taken, and waits for the next
+/// pass), and reads each row again right before writing its label
+/// (`label`): the current provider id is written to, and a row gone, in
+/// the trash, with an action pending, or recategorized meanwhile is left
+/// to whoever changed it.
+///
 /// Nothing is ever moved. Writes are compare-and-set on the stored
 /// category: a change made meanwhile wins. A cut listing concludes
 /// nothing for a mail it does not list. Logs carry codes and counters,
@@ -255,6 +264,9 @@ struct Run<'a> {
     blocked: bool,
     /// The last mail handled.
     after: Option<MailId>,
+    /// The largest mail id of the account when the check started, read
+    /// before the listing: the walk stops there. `None`: no mail.
+    up_to: Option<MailId>,
     /// Set when the listing was read; `None` when it failed.
     carried: Option<(HashMap<ProviderMailId, String>, bool)>,
     ended: Option<MailProviderError>,
@@ -289,9 +301,14 @@ impl<'a> Run<'a> {
             pending,
             blocked: false,
             after,
+            up_to: None,
             carried: None,
             ended: None,
         };
+        // Read before the listing: a mail stored afterwards by an
+        // incremental pass is labelled by it, and the listing may predate
+        // that label. Left to the next pass, whose listing follows it.
+        run.up_to = deps.mails.last_id(account.id).await?;
         let keys: Vec<TagKey> = run.tags.iter().map(|tag| tag.key.clone()).collect();
         match provider.tagged(&keys).await {
             Ok(tagged) => {
@@ -342,6 +359,9 @@ impl<'a> Run<'a> {
         let Some((carried, complete)) = self.carried.take() else {
             return Ok(LabelOutcome::Done(self.counts));
         };
+        let Some(up_to) = self.up_to else {
+            return Ok(LabelOutcome::Done(self.counts));
+        };
         let policy = &self.deps.sync_policy;
         let window = policy
             .window(SyncFolder::Inbox)
@@ -354,13 +374,7 @@ impl<'a> Run<'a> {
             let rows = self
                 .deps
                 .mails
-                .label_rows(
-                    self.account.id,
-                    since,
-                    self.after,
-                    MailId::new(i64::MAX),
-                    PAGE,
-                )
+                .label_rows(self.account.id, since, self.after, up_to, PAGE)
                 .await?;
             for row in &rows {
                 let found = box_tag(
@@ -395,7 +409,7 @@ impl<'a> Run<'a> {
                 self.adopt(row, key).await?;
                 Ok(Step::Next)
             }
-            LabelStep::Relabel(key) => Ok(self.relabel(row, &key).await),
+            LabelStep::Relabel(key) => self.relabel(row, &key).await,
             LabelStep::Classify => self.classify(row).await,
         }
     }
@@ -428,38 +442,57 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
-    async fn relabel(&mut self, row: &LabelRow, key: &TagKey) -> Step {
+    async fn relabel(&mut self, row: &LabelRow, key: &TagKey) -> Result<Step, RepositoryError> {
         if !self.tags.iter().any(|tag| &tag.key == key) {
-            return Step::Next;
+            return Ok(Step::Next);
         }
         if !self.mode.applies(ActionOrigin::LabelCheck) {
             self.counts.simulated += 1;
-            return Step::Next;
+            return Ok(Step::Next);
         }
         if self.relabels >= RELABEL_PER_PASS {
-            return Step::Stop;
+            return Ok(Step::Stop);
         }
-        // Only a written label counts toward the cap: a failed write is
-        // counted `label_failed` and the walk moves on.
+        // Only a written label counts toward the cap: a failed or skipped
+        // write does not, and the walk moves on.
         let labeled = self.counts.labeled;
-        let step = self.label(&row.provider_id, key).await;
+        let step = self.label(row.id, key).await?;
         if self.counts.labeled > labeled {
             self.relabels += 1;
         }
-        step
+        Ok(step)
     }
 
-    /// Writes the label of `key`: counted `labeled`, or `label_failed`.
-    async fn label(&mut self, id: &ProviderMailId, key: &TagKey) -> Step {
-        match self.provider.set_tag(id, Some(key)).await {
+    /// Writes the label of `key` on the mail `id`: counted `labeled`, or
+    /// `label_failed`.
+    ///
+    /// The check runs beside the account's incremental passes, so the row
+    /// read with its page may have changed since: it is read again right
+    /// before the write, and the label is written with its current
+    /// provider id. The write is skipped, and nothing counted, when the
+    /// row is gone or deleted, in the trash, has an action pending, or no
+    /// longer has the category `key`: whoever changed it owns the label.
+    async fn label(&mut self, id: MailId, key: &TagKey) -> Result<Step, RepositoryError> {
+        let Some(target) = self.deps.mails.label_target(id).await? else {
+            return Ok(Step::Next);
+        };
+        let expected = Category::Tag(key.clone());
+        if target.gone
+            || target.pending
+            || target.location == Location::Trash
+            || target.category.as_ref() != Some(&expected)
+        {
+            return Ok(Step::Next);
+        }
+        match self.provider.set_tag(&target.provider_id, Some(key)).await {
             Ok(()) => self.counts.labeled += 1,
             Err(
                 error @ (MailProviderError::Reconnect { .. }
                 | MailProviderError::Unavailable { .. }),
-            ) => return Step::Ended(error),
+            ) => return Ok(Step::Ended(error)),
             Err(_) => self.counts.label_failed += 1,
         }
-        Step::Next
+        Ok(Step::Next)
     }
 
     async fn classify(&mut self, row: &LabelRow) -> Result<Step, RepositoryError> {
@@ -576,7 +609,7 @@ impl<'a> Run<'a> {
                 if fetched.meta.location != Location::Trash
                     && self.mode.applies(ActionOrigin::Reclassify) =>
             {
-                Ok(self.label(&row.provider_id, &key).await)
+                self.label(row.id, &key).await
             }
             _ => Ok(Step::Next),
         }
@@ -603,7 +636,7 @@ pub(crate) mod tests {
     use crate::sync::account::tests::{
         Fixture, LOGS, capture_warnings, fixture, mail, t0, unavailable,
     };
-    use crate::testing::{InMemoryClassifierSpend, InMemoryTags, StopFlag};
+    use crate::testing::{InMemoryClassifierSpend, InMemoryMails, InMemoryTags, StopFlag};
 
     fn key(raw: &str) -> TagKey {
         TagKey::from_stored(raw).unwrap()
@@ -1919,5 +1952,184 @@ pub(crate) mod tests {
         let counts = done(&f, false).await;
         assert_eq!(set_tags(&f), ["set_tag m2 Some(\"work\")"]);
         assert_eq!(counts.labeled, 1);
+    }
+
+    // The check runs beside the account's incremental passes: it re-reads
+    // a row before writing its label, and walks no row stored after it
+    // started.
+
+    /// Stores `m0` needing a relabel, changes it with `edit` once its page
+    /// was read, and checks the label is not written and nothing counted.
+    async fn not_labelled_when(edit: impl FnOnce(&InMemoryMails, MailId) + Send + 'static) {
+        let f = checking().await;
+        let id = stored(&f, "m0", tagged("work"), None).await;
+        f.mails.after_label_rows(move |mails| edit(mails, id));
+        let counts = done(&f, false).await;
+        assert!(set_tags(&f).is_empty(), "{:?}", set_tags(&f));
+        assert_eq!(counts, LabelCounts::default());
+    }
+
+    #[tokio::test]
+    async fn relabel_uses_the_current_provider_id() {
+        let f = checking().await;
+        let id = stored(&f, "m1", tagged("work"), None).await;
+        let provider = f.provider.clone();
+        f.mails.after_label_rows(move |mails| {
+            // Moved by an incremental pass: a new provider id.
+            provider.insert(mail("m1-new", Location::Inbox, received()));
+            mails.edit(id, |_, now| {
+                now.provider_id = ProviderMailId::new("m1-new").unwrap()
+            });
+        });
+        let counts = done(&f, false).await;
+        assert_eq!(set_tags(&f), ["set_tag m1-new Some(\"work\")"]);
+        assert_eq!(
+            counts,
+            LabelCounts {
+                labeled: 1,
+                ..LabelCounts::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn no_label_on_a_row_moved_to_the_trash_since() {
+        not_labelled_when(|mails, id| mails.edit(id, |_, now| now.location = Location::Trash))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn no_label_on_a_row_gone_since() {
+        not_labelled_when(|mails, id| mails.edit(id, |_, now| now.gone_since = Some(t0()))).await;
+    }
+
+    #[tokio::test]
+    async fn no_label_on_a_row_deleted_since() {
+        not_labelled_when(|mails, id| mails.remove(id)).await;
+    }
+
+    #[tokio::test]
+    async fn no_label_on_a_row_pending_since() {
+        not_labelled_when(|mails, id| {
+            mails.edit(id, |mail, _| {
+                mail.action_status = Some(domain::ActionStatus::Pending);
+            });
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn no_label_on_a_row_recategorized_since() {
+        // `ProcessMail`, a rule or the user wrote `news`: that writer
+        // owns the label.
+        not_labelled_when(|mails, id| mails.edit(id, |mail, _| mail.category = tagged("news")))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_skipped_label_leaves_the_relabel_cap_untouched() {
+        let f = checking().await;
+        let skipped = stored(&f, "m0", tagged("work"), None).await;
+        for i in 1..=RELABEL_PER_PASS {
+            stored(&f, &format!("m{i}"), tagged("work"), None).await;
+        }
+        f.mails.after_label_rows(move |mails| {
+            mails.edit(skipped, |_, now| now.location = Location::Trash);
+        });
+        let counts = done(&f, false).await;
+        assert_eq!(counts.labeled, RELABEL_PER_PASS as u64);
+        assert_eq!(counts.label_failed, 0);
+        assert!(!set_tags(&f).contains(&"set_tag m0 Some(\"work\")".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn classified_mail_moved_to_the_trash_meanwhile_is_counted_but_not_labelled() {
+        let f = checking().await;
+        let id = stored(&f, "m1", None, None).await;
+        let mails = f.mails.clone();
+        // Trashed in the database (an incremental pass) while the check
+        // classifies it; the mailbox copy it fetched is still in the inbox.
+        *f.hooked.on_fetch.lock().unwrap() = Some(Box::new(move || {
+            mails.edit(id, |_, now| now.location = Location::Trash);
+        }));
+        f.classifier.push(answer("work"));
+        let counts = done(&f, true).await;
+        assert_eq!(category(&f, id), tagged("work"));
+        assert_eq!(
+            counts,
+            LabelCounts {
+                classified: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert!(set_tags(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn rows_inserted_after_the_ceiling_wait_for_the_next_pass() {
+        let f = checking().await;
+        let first = stored(&f, "m1", tagged("work"), Some("work")).await;
+        let mails = f.mails.clone();
+        let provider = f.provider.clone();
+        let account = f.id();
+        // Stored, and labelled, by an incremental pass once the listing
+        // was taken: `m2` labelled by `ProcessMail`, `m3` labelled in the
+        // mailbox only.
+        *f.hooked.after_tagged.lock().unwrap() = Some(Box::new(move || {
+            for (id, category, label) in [("m2", tagged("work"), "work"), ("m3", None, "news")] {
+                let mut fetched = mail(id, Location::Inbox, received());
+                fetched.meta.account = account;
+                fetched.tag = Some(label.to_owned());
+                provider.insert(fetched.clone());
+                let new = ports::NewMail {
+                    meta: fetched.meta,
+                    message_key: None,
+                    body: fetched.body,
+                    source: Location::Inbox,
+                    category,
+                    classification: None,
+                    classified_at: None,
+                    usage: None,
+                    ai_outcome: AiOutcome::NotAsked,
+                    action: None,
+                    action_status: None,
+                };
+                futures_util::FutureExt::now_or_never(mails.insert(new, None))
+                    .expect("the in-memory repository answers at once")
+                    .unwrap();
+            }
+        }));
+        let counts = done(&f, false).await;
+        assert_eq!(counts, LabelCounts::default());
+        assert!(set_tags(&f).is_empty());
+
+        // The next pass lists their labels: `m2` needs nothing, `m3`'s is
+        // adopted.
+        let outcome = run_after(&f, false, Some(first), &StopFlag::new()).await;
+        let LabelOutcome::Done(counts) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!(
+            counts,
+            LabelCounts {
+                adopted: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert!(set_tags(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn account_without_mail_ends_done() {
+        let f = checking().await;
+        let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = read.clone();
+        f.mails.after_label_rows(move |_| {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let counts = done(&f, false).await;
+        assert_eq!(counts, LabelCounts::default());
+        assert!(!read.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(f.calls().iter().any(|c| c.starts_with("tagged")));
     }
 }
