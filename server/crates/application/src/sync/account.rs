@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
-    Account, AccountId, ActionStatus, Actor, AuditAction, AuditEntry, Details, Event,
-    LabelCheckpoint, MailId, Resource, SyncError, SyncFolder, SystemTask,
+    Account, AccountId, ActionStatus, Actor, AuditAction, AuditEntry, Details, Event, MailId,
+    Resource, SyncError, SyncFolder, SystemTask,
 };
 use futures_util::{StreamExt, stream};
 use ports::{
@@ -659,16 +659,16 @@ impl SyncAccount {
     /// The full pass's label check: the labels of the window follow the
     /// stored classifications, then the run ends. A cap reached, a
     /// classifier that cannot answer, a provider end or a stop leaves
-    /// the run in this phase, its cursor stored
-    /// (`ResyncRepository::label_checkpoint`) so the next pass resumes
-    /// after the last mail handled.
+    /// the run in this phase, and the next pass resumes after the last
+    /// mail handled.
     ///
-    /// The check is given the run's stall as stored; a run not done
-    /// stores what changed (the stall, a newly decided abandon and the
-    /// cursor, in one checkpoint), so a pass cut after giving up
-    /// resumes given up. A run that ends given up writes its
-    /// `classification_abandoned` audit entry with `done`, logs
-    /// `label_check_abandoned` and counts `label_abandoned`.
+    /// The check is given the run's cursor and stall as stored, and
+    /// stores its own progress as it goes (cursor, stall and abandon in
+    /// one checkpoint, see [`LabelCheck`]), so a pass that fails or is
+    /// cut after giving up resumes given up. This only ends the run: a
+    /// run that ends given up writes its `classification_abandoned`
+    /// audit entry with `done`, logs `label_check_abandoned` and counts
+    /// `label_abandoned`.
     async fn label_check(
         &self,
         account: &Account,
@@ -692,32 +692,21 @@ impl SyncAccount {
                 provider,
                 full.classify,
                 full.label_after,
-                stored.clone(),
+                stored,
                 stop,
             )
             .await?;
-        let given = full.label_after;
-        let (counts, ended, after, done) = match outcome {
-            LabelOutcome::Done(counts) => (counts, None, None, true),
-            LabelOutcome::Continue(counts, after) => (counts, None, after, false),
-            LabelOutcome::Ended(error, counts, after) => {
-                (counts, Some(self.ended_by(id, error)), after, false)
+        let (counts, ended, done) = match outcome {
+            LabelOutcome::Done(counts) => (counts, None, true),
+            LabelOutcome::Continue(counts, _) => (counts, None, false),
+            LabelOutcome::Ended(error, counts, _) => {
+                (counts, Some(self.ended_by(id, error)), false)
             }
-            LabelOutcome::Cut(counts, after) => {
+            LabelOutcome::Cut(counts, _) => {
                 pass.cut = true;
-                (counts, None, after, false)
+                (counts, None, false)
             }
         };
-        let checkpoint = LabelCheckpoint {
-            after: after.filter(|&after| Some(after) != given),
-            stalled_since: (!done && stall.since != stored.since).then_some(stall.since),
-            abandon: (!done && stored.abandon.is_none())
-                .then(|| stall.abandon.clone())
-                .flatten(),
-        };
-        if !checkpoint.is_empty() {
-            deps.resync.label_checkpoint(id, &checkpoint).await?;
-        }
         if let Some(end) = ended {
             pass.end_with(end);
         }

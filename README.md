@@ -414,7 +414,10 @@ sync.
   gives up on after three tries, counts `label_failed` and the check
   moves on. The check walks the mails once per run: it remembers the
   last mail it handled and resumes after it, so a mail is asked about
-  at most once per run (besides those retries). A classifier still
+  at most once per run (besides those retries). It saves that place
+  after each mail it asks Claude about and after each page of mails,
+  so a crash or a storage error costs at most the mail in flight. A
+  classifier still
   paused when a resync that classifies resumes skips the check for
   that round, without listing the labels. A spent monthly
   budget ends the check instead: the mails left are counted

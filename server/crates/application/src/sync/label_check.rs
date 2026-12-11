@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
     AbandonCause, Account, ActionOrigin, Actor, AiOutcome, AuditAction, AuditEntry, AuditValue,
-    Category, Changes, LabelAbandon, LabelStep, Location, MailId, ProviderMailId, Resource,
-    SyncFolder, TagKey, box_tag, label_check_step,
+    Category, Changes, LabelAbandon, LabelCheckpoint, LabelStep, Location, MailId, ProviderMailId,
+    Resource, SyncFolder, TagKey, box_tag, label_check_step,
 };
 use ports::{
     LabelRow, MailProvider, MailProviderError, RepositoryError, StopSignal, StoredClassification,
@@ -53,8 +53,13 @@ impl LabelCounts {
 
 /// How the label check ended. `after`, in every outcome but `Done`: the
 /// last mail handled, where the next pass resumes (the cursor given
-/// when no mail was).
+/// when no mail was). The check has stored it already (see
+/// [`LabelCheck`]): only the tests read it here.
 #[derive(Debug)]
+#[allow(
+    dead_code,
+    reason = "`after` is stored by the check itself; the tests read it"
+)]
 pub(crate) enum LabelOutcome {
     /// Every mail of the window was handled: the run can end.
     Done(LabelCounts),
@@ -126,9 +131,16 @@ enum Step {
 /// The walk stops at a cap, or when the classifier cannot answer now
 /// (paused, unavailable, its spend unreadable, or failing on a mail with
 /// tries left), and returns the last mail handled: the next pass resumes
-/// after it, so each mail is handled, and counted, once per run. A
-/// classifier paused when a classifying check starts skips the pass
-/// without listing the labels, unless the check gives up on it.
+/// after it, so each mail is handled once per run, and counted once
+/// unless its pass failed. A classifier paused when a classifying check
+/// starts skips the pass without listing the labels, unless the check
+/// gives up on it.
+///
+/// The check stores its progress itself, in one checkpoint
+/// ([`ports::ResyncRepository::label_checkpoint`]: cursor, stall and
+/// abandon together) after each mail it asked the classifier about, after
+/// each full page and at the end of every pass not `Done`: a pass that
+/// fails, is killed or is dropped loses at most the mail in flight.
 ///
 /// A stop because of the classifier (paused at the start, or deferring
 /// as paused or unavailable) is a blocked stop; one on its spend or on a
@@ -164,9 +176,13 @@ impl LabelCheck {
     }
 
     /// Checks the mails after `after` (`None`: from the first one), with
-    /// the run's `stall` as stored; returns, with the outcome, the stall
-    /// as it stands after the pass (`stall` itself when `classify` is
-    /// false). Writes nothing to the run state: the caller stores it.
+    /// the run's cursor and `stall` as stored; returns, with the outcome,
+    /// the stall as it stands after the pass (`stall` itself when
+    /// `classify` is false). Stores the run's progress itself, as it goes
+    /// (see [`LabelCheck`]), the stall of a pass skipped because the
+    /// classifier is paused included; a pass `Done` writes nothing, and
+    /// ending the run (`done`) is left to the caller. A checkpoint that
+    /// fails fails the pass, the previous one standing.
     pub(crate) async fn execute(
         &self,
         account: &Account,
@@ -189,7 +205,17 @@ impl LabelCheck {
                 None => {
                     // Nothing past the first mail to classify could be
                     // done: not even the listing is worth its cost.
-                    stall.since = Some(stall.since.unwrap_or_else(|| deps.clock.now()));
+                    let read = stall.since;
+                    stall.since = Some(read.unwrap_or_else(|| deps.clock.now()));
+                    if stall.since != read {
+                        let checkpoint = LabelCheckpoint {
+                            stalled_since: Some(stall.since),
+                            ..LabelCheckpoint::default()
+                        };
+                        deps.resync
+                            .label_checkpoint(account.id, &checkpoint)
+                            .await?;
+                    }
                     return Ok((LabelOutcome::Continue(LabelCounts::default(), after), stall));
                 }
             }
@@ -264,6 +290,16 @@ struct Run<'a> {
     blocked: bool,
     /// The last mail handled.
     after: Option<MailId>,
+    /// The cursor the run state holds: the one given, then the last one
+    /// written.
+    stored_after: Option<MailId>,
+    /// The stall the run state held when the pass started.
+    read_since: Option<DateTime<Utc>>,
+    /// The stall last written this pass, if any.
+    written_since: Option<Option<DateTime<Utc>>>,
+    /// The run state holds an abandon: given with the stall, or written
+    /// this pass.
+    abandon_stored: bool,
     /// The largest mail id of the account when the check started, read
     /// before the listing: the walk stops there. `None`: no mail.
     up_to: Option<MailId>,
@@ -288,6 +324,8 @@ impl<'a> Run<'a> {
         let mode = EffectiveMode::new(deps.clone()).execute().await?;
         let tags = deps.tags.list().await?;
         let language = EffectiveLanguage::new(deps.clone()).execute().await?;
+        let read_since = stall.since;
+        let abandon_stored = stall.abandon.is_some();
         let mut run = Run {
             deps,
             account,
@@ -304,6 +342,10 @@ impl<'a> Run<'a> {
             pending,
             blocked: false,
             after,
+            stored_after: after,
+            read_since,
+            written_since: None,
+            abandon_stored,
             up_to: None,
             listed_at: deps.clock.now(),
             carried: None,
@@ -337,26 +379,83 @@ impl<'a> Run<'a> {
 
     /// Walks the window, then settles the stall: a blocked stop starts
     /// the wait (`now`, or again from `now` after a mail classified),
-    /// any other end clears it after a mail classified.
+    /// any other end clears it after a mail classified. A pass not
+    /// `Done` then stores its checkpoint; a `Done` one leaves the run
+    /// state to the caller, which ends the run.
     async fn finish(
         mut self,
         stop: &dyn StopSignal,
     ) -> Result<(LabelOutcome, LabelStall), RepositoryError> {
         let outcome = self.walk(stop).await?;
-        let mut stall = self.stall;
-        if self.classify && stall.abandon.is_none() {
+        if self.classify && self.stall.abandon.is_none() {
             let progressed = self.counts.classified > 0;
             if self.blocked {
-                if progressed || stall.since.is_none() {
-                    stall.since = Some(self.deps.clock.now());
+                if progressed || self.stall.since.is_none() {
+                    self.stall.since = Some(self.deps.clock.now());
                 }
             } else if progressed {
-                stall.since = None;
+                self.stall.since = None;
             }
         }
-        Ok((outcome, stall))
+        if !matches!(outcome, LabelOutcome::Done(_)) {
+            self.save(self.stall.since).await?;
+        }
+        Ok((outcome, self.stall))
     }
 
+    /// The stall a checkpoint during the walk carries: cleared once this
+    /// pass classified a mail (both ends of the pass then leave it at
+    /// `None` or `now`, written by the end-of-pass checkpoint), else the
+    /// one read at the start, which [`Run::save`] does not send.
+    fn walk_since(&self) -> Option<DateTime<Utc>> {
+        if self.classify && self.stall.abandon.is_none() && self.counts.classified > 0 {
+            None
+        } else {
+            self.read_since
+        }
+    }
+
+    /// Stores the run's progress in one checkpoint: the cursor when it
+    /// moved, the stall `since` when it differs from the one read at the
+    /// start and from the last one written (so a `clear_label_stalls`
+    /// made meanwhile, when the user lifts the sync pause, is not
+    /// undone), the abandon once taken and not yet stored. Every mail
+    /// skipped for an abandon is behind a checkpoint that carries it. An
+    /// abandon decided but not taken (`pending`) is not written: no mail
+    /// was skipped for it. Nothing is written when nothing changed.
+    async fn save(&mut self, since: Option<DateTime<Utc>>) -> Result<(), RepositoryError> {
+        let checkpoint = LabelCheckpoint {
+            after: self.after.filter(|&after| Some(after) != self.stored_after),
+            stalled_since: (since != self.read_since && self.written_since != Some(since))
+                .then_some(since),
+            abandon: if self.abandon_stored {
+                None
+            } else {
+                self.stall.abandon.clone()
+            },
+        };
+        if checkpoint.is_empty() {
+            return Ok(());
+        }
+        self.deps
+            .resync
+            .label_checkpoint(self.account.id, &checkpoint)
+            .await?;
+        if checkpoint.after.is_some() {
+            self.stored_after = checkpoint.after;
+        }
+        if checkpoint.stalled_since.is_some() {
+            self.written_since = checkpoint.stalled_since;
+        }
+        self.abandon_stored |= checkpoint.abandon.is_some();
+        Ok(())
+    }
+
+    /// Walks the rows after the cursor, a page at a time, and stores a
+    /// checkpoint after each row that cost a classifier call and after
+    /// each full page: a pass that fails or is killed loses at most the
+    /// row in flight, for every row that cost one. A row stopped or
+    /// ended on is not passed.
     async fn walk(&mut self, stop: &dyn StopSignal) -> Result<LabelOutcome, RepositoryError> {
         if let Some(error) = self.ended.take() {
             return Ok(LabelOutcome::Ended(error, self.counts, self.after));
@@ -388,8 +487,14 @@ impl<'a> Run<'a> {
                     complete,
                 );
                 let step = label_check_step(row.category.as_ref(), &found, self.classify);
+                let calls = self.classifications;
                 match self.step(row, step).await? {
-                    Step::Next => self.after = Some(row.id),
+                    Step::Next => {
+                        self.after = Some(row.id);
+                        if self.classifications > calls {
+                            self.save(self.walk_since()).await?;
+                        }
+                    }
                     Step::Stop => return Ok(LabelOutcome::Continue(self.counts, self.after)),
                     Step::Ended(error) => {
                         return Ok(LabelOutcome::Ended(error, self.counts, self.after));
@@ -399,6 +504,7 @@ impl<'a> Run<'a> {
             if rows.len() < PAGE {
                 break;
             }
+            self.save(self.walk_since()).await?;
         }
         Ok(LabelOutcome::Done(self.counts))
     }
@@ -659,8 +765,8 @@ pub(crate) mod tests {
         SpamConfidence, Tag, TagKey,
     };
     use ports::{
-        Billing, ClassifierError, ClassifierOutcome, MailRepository, MonthSpend, TagRepository,
-        Usage,
+        Billing, ClassifierError, ClassifierOutcome, MailRepository, MonthSpend, ResyncRepository,
+        TagRepository, Usage,
     };
 
     use super::*;
@@ -2280,5 +2386,316 @@ pub(crate) mod tests {
         assert_eq!(counts, LabelCounts::default());
         assert!(!read.load(std::sync::atomic::Ordering::SeqCst));
         assert!(f.calls().iter().any(|c| c.starts_with("tagged")));
+    }
+
+    // Checkpoints (#129): the check stores its progress during the pass.
+
+    fn boom() -> RepositoryError {
+        RepositoryError("invented storage failure".into())
+    }
+
+    fn rejected() -> Result<ClassifierOutcome, ClassifierError> {
+        Err(ClassifierError::Rejected {
+            detail: "bad".to_owned(),
+            usage: None,
+        })
+    }
+
+    /// Starts the account's resync run: checkpoints land only in one.
+    async fn started(f: &Fixture) {
+        f.resync
+            .start(f.id(), t0() - TimeDelta::hours(1))
+            .await
+            .unwrap();
+    }
+
+    /// Writes `checkpoint` before the pass, as an earlier pass would.
+    async fn stored_checkpoint(f: &Fixture, checkpoint: domain::LabelCheckpoint) {
+        f.resync
+            .label_checkpoint(f.id(), &checkpoint)
+            .await
+            .unwrap();
+    }
+
+    /// Runs a pass from the run state as stored, as the full pass does.
+    async fn resume(
+        f: &Fixture,
+        classify: bool,
+    ) -> Result<(LabelOutcome, LabelStall), RepositoryError> {
+        let state = f.resync.state(f.id());
+        let stall = LabelStall {
+            since: state.label_stalled_since,
+            abandon: state.label_abandoned,
+        };
+        LabelCheck::new(f.deps.clone())
+            .execute(
+                &f.account,
+                f.hooked.as_ref(),
+                classify,
+                state.label_after,
+                stall,
+                &StopFlag::new(),
+            )
+            .await
+    }
+
+    /// Makes the next mail repository call fail once the `n`th fetch
+    /// (from 1) starts.
+    fn fail_after_fetch(f: &Fixture, n: usize) {
+        let mails = f.mails.clone();
+        let fetches = std::sync::atomic::AtomicUsize::new(0);
+        *f.hooked.on_fetch.lock().unwrap() = Some(Box::new(move || {
+            if fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == n {
+                mails.fail_next(boom());
+            }
+        }));
+    }
+
+    /// Makes the first mail repository call after the second page is
+    /// read fail.
+    fn fail_in_the_second_page(f: &Fixture) {
+        f.mails.after_label_rows(|mails| {
+            mails.after_label_rows(|mails| mails.fail_next(boom()));
+        });
+    }
+
+    #[tokio::test]
+    async fn failure_mid_page_resumes_after_the_last_classifier_call() {
+        let f = checking().await;
+        started(&f).await;
+        stored(&f, "m1", None, None).await;
+        let second = stored(&f, "m2", None, None).await;
+        let third = stored(&f, "m3", None, None).await;
+        f.classifier.push(rejected());
+        f.classifier.push(rejected());
+        f.classifier.push(answer("work"));
+        // Storing m3's classification fails.
+        fail_after_fetch(&f, 3);
+        assert!(resume(&f, true).await.is_err());
+        assert_eq!(f.resync.state(f.id()).label_after, Some(second));
+        assert_eq!(f.classifier.requests().len(), 3);
+
+        *f.hooked.on_fetch.lock().unwrap() = None;
+        f.classifier.push(answer("work"));
+        let (outcome, _) = resume(&f, true).await.unwrap();
+        assert!(matches!(outcome, LabelOutcome::Done(_)), "{outcome:?}");
+        // Only m3 asked again: m1 and m2 were rejected in the lost pass.
+        assert_eq!(f.classifier.requests().len(), 4);
+        assert_eq!(category(&f, third), tagged("work"));
+    }
+
+    #[tokio::test]
+    async fn page_end_stores_the_cursor() {
+        let f = checking().await;
+        started(&f).await;
+        let mut ids = Vec::new();
+        for i in 0..PAGE + 1 {
+            ids.push(stored(&f, &format!("m{i}"), None, Some("news")).await);
+        }
+        fail_in_the_second_page(&f);
+        assert!(resume(&f, false).await.is_err());
+        assert_eq!(f.resync.state(f.id()).label_after, Some(ids[PAGE - 1]));
+    }
+
+    #[tokio::test]
+    async fn abandon_is_stored_with_a_cursor_past_it() {
+        let f = checking().await;
+        started(&f).await;
+        let mut ids = Vec::new();
+        // The first mail gives up on the classifier; the rest of the page
+        // is skipped for it.
+        for i in 0..PAGE {
+            ids.push(stored(&f, &format!("m{i}"), None, None).await);
+        }
+        let adopted = stored(&f, "last", None, Some("news")).await;
+        f.classifier.push(refused_for_good());
+        fail_in_the_second_page(&f);
+        assert!(resume(&f, true).await.is_err());
+        let state = f.resync.state(f.id());
+        let abandon = LabelAbandon {
+            cause: AbandonCause::Permanent,
+            detail: Some("anthropic_api_key_missing".to_owned()),
+        };
+        assert_eq!(state.label_abandoned, Some(abandon.clone()));
+        assert_eq!(state.label_after, Some(ids[PAGE - 1]));
+
+        let (outcome, stall) = resume(&f, true).await.unwrap();
+        let LabelOutcome::Done(counts) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!(
+            counts,
+            LabelCounts {
+                adopted: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert_eq!(stall.abandon, Some(abandon));
+        assert_eq!(category(&f, adopted), tagged("news"));
+        assert_eq!(f.classifier.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failure_before_a_checkpoint_stores_neither() {
+        let f = checking().await;
+        started(&f).await;
+        let classified = stored(&f, "m1", None, None).await;
+        stored(&f, "m2", None, None).await;
+        stored(&f, "m3", None, None).await;
+        stored(&f, "m4", None, Some("news")).await;
+        f.classifier.push(answer("work"));
+        // m2 gives up on the classifier, m3 is skipped for it, m4's
+        // adoption fails: all in the page, before any checkpoint of it.
+        f.classifier.push(refused_for_good());
+        fail_after_fetch(&f, 2);
+        assert!(resume(&f, true).await.is_err());
+        let state = f.resync.state(f.id());
+        assert_eq!(state.label_after, Some(classified));
+        assert_eq!(state.label_abandoned, None);
+    }
+
+    #[tokio::test]
+    async fn progress_clears_a_stale_stall() {
+        let f = checking().await;
+        started(&f).await;
+        stored_checkpoint(
+            &f,
+            domain::LabelCheckpoint {
+                stalled_since: Some(Some(t0() - TimeDelta::hours(7))),
+                ..domain::LabelCheckpoint::default()
+            },
+        )
+        .await;
+        stored(&f, "m1", None, None).await;
+        stored(&f, "m2", None, None).await;
+        f.classifier.push(answer("work"));
+        f.classifier.push(answer("work"));
+        fail_after_fetch(&f, 2);
+        assert!(resume(&f, true).await.is_err());
+        assert_eq!(f.resync.state(f.id()).label_stalled_since, None);
+
+        *f.hooked.on_fetch.lock().unwrap() = None;
+        f.pause_classifier().await;
+        let (outcome, stall) = resume(&f, true).await.unwrap();
+        assert!(matches!(outcome, LabelOutcome::Continue(..)), "{outcome:?}");
+        assert_eq!(stall.abandon, None);
+        let state = f.resync.state(f.id());
+        assert_eq!(state.label_stalled_since, Some(t0()));
+        assert_eq!(state.label_abandoned, None);
+    }
+
+    #[tokio::test]
+    async fn paused_start_stores_the_stall() {
+        let f = checking().await;
+        started(&f).await;
+        let first = stored(&f, "m1", tagged("work"), Some("work")).await;
+        stored(&f, "m2", None, None).await;
+        stored_checkpoint(
+            &f,
+            domain::LabelCheckpoint {
+                after: Some(first),
+                ..domain::LabelCheckpoint::default()
+            },
+        )
+        .await;
+        f.pause_classifier().await;
+        let before = f.resync.checkpoints();
+        let (outcome, _) = resume(&f, true).await.unwrap();
+        assert!(matches!(outcome, LabelOutcome::Continue(..)), "{outcome:?}");
+        let state = f.resync.state(f.id());
+        assert_eq!(state.label_stalled_since, Some(t0()));
+        assert_eq!(state.label_after, Some(first));
+        assert_eq!(f.resync.checkpoints(), before + 1);
+
+        // Still paused: the stall is already stored, nothing to write.
+        resume(&f, true).await.unwrap();
+        assert_eq!(f.resync.checkpoints(), before + 1);
+    }
+
+    #[tokio::test]
+    async fn cleared_stall_survives_the_walk() {
+        let mut f = checking().await;
+        f.deps.sync_policy.index_per_cycle = 2;
+        started(&f).await;
+        stored_checkpoint(
+            &f,
+            domain::LabelCheckpoint {
+                stalled_since: Some(Some(t0() - TimeDelta::hours(1))),
+                ..domain::LabelCheckpoint::default()
+            },
+        )
+        .await;
+        stored(&f, "m1", None, None).await;
+        let second = stored(&f, "m2", None, None).await;
+        stored(&f, "m3", None, None).await;
+        f.classifier.push(rejected());
+        f.classifier.push(rejected());
+        // The user lifts the sync pause while the check walks.
+        let resync = f.resync.clone();
+        *f.hooked.on_fetch.lock().unwrap() = Some(Box::new(move || {
+            futures_util::FutureExt::now_or_never(resync.clear_label_stalls())
+                .expect("the in-memory repository answers at once")
+                .unwrap();
+        }));
+        let (outcome, _) = resume(&f, true).await.unwrap();
+        assert!(matches!(outcome, LabelOutcome::Continue(..)), "{outcome:?}");
+        let state = f.resync.state(f.id());
+        // Checkpoints were written, none of them undid the clear.
+        assert_eq!(state.label_after, Some(second));
+        assert_eq!(state.label_stalled_since, None);
+    }
+
+    #[tokio::test]
+    async fn nothing_to_classify_writes_no_checkpoint() {
+        let f = checking().await;
+        started(&f).await;
+        stored(&f, "m1", tagged("work"), Some("work")).await;
+        stored(&f, "m2", tagged("news"), Some("news")).await;
+        let (outcome, _) = resume(&f, true).await.unwrap();
+        assert!(matches!(outcome, LabelOutcome::Done(_)), "{outcome:?}");
+        assert_eq!(f.resync.checkpoints(), 0);
+    }
+
+    #[tokio::test]
+    async fn checkpoints_are_bounded() {
+        let f = checking().await;
+        started(&f).await;
+        // Three classifier calls, over two pages.
+        let calls = 3;
+        for i in 0..calls {
+            stored(&f, &format!("c{i}"), None, None).await;
+            f.classifier.push(answer("work"));
+        }
+        for i in calls..PAGE + 5 {
+            stored(&f, &format!("m{i}"), tagged("work"), Some("work")).await;
+        }
+        let (outcome, _) = resume(&f, true).await.unwrap();
+        assert!(matches!(outcome, LabelOutcome::Done(_)), "{outcome:?}");
+        let written = f.resync.checkpoints();
+        assert!(written > 0);
+        assert!(written <= calls + 2 + 1, "{written} checkpoints");
+    }
+
+    #[tokio::test]
+    async fn failing_checkpoint_fails_the_pass() {
+        let f = checking().await;
+        started(&f).await;
+        let first = stored(&f, "m1", None, None).await;
+        stored(&f, "m2", None, None).await;
+        f.classifier.push(answer("work"));
+        f.classifier.push(answer("work"));
+        let resync = f.resync.clone();
+        let fetches = std::sync::atomic::AtomicUsize::new(0);
+        *f.hooked.on_fetch.lock().unwrap() = Some(Box::new(move || {
+            if fetches.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                resync.fail_next_checkpoint(boom());
+            }
+        }));
+        assert!(resume(&f, true).await.is_err());
+        assert_eq!(f.resync.checkpoints(), 1);
+        let state = f.resync.state(f.id());
+        assert_eq!(state.label_after, Some(first));
+        assert_eq!(state.label_stalled_since, None);
+        assert_eq!(state.label_abandoned, None);
     }
 }
