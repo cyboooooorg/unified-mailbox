@@ -2,10 +2,10 @@
 //! `Deps`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
-use async_lock::Semaphore;
+use async_lock::{MutexGuardArc, Semaphore};
 use chrono::{DateTime, Utc};
 use domain::AccountId;
 
@@ -34,18 +34,29 @@ pub struct SyncRuntime {
     /// that concurrent requests create one job; `RequestResync` holds it
     /// the same way.
     pub request: async_lock::Mutex<()>,
-    /// The requested resyncs still running, oldest first. Never held
-    /// across an `.await`.
+    /// The requested resyncs still running, oldest first, followed by
+    /// the resync rounds. Never held across an `.await`.
     pub resync_jobs: Mutex<Vec<ResyncJob>>,
+    /// One lock per account, made on first use: held for the whole of a
+    /// pass, incremental or full, so that the two never run at once on
+    /// one account. The map itself is never held across an `.await`.
+    accounts: Mutex<HashMap<AccountId, Arc<async_lock::Mutex<()>>>>,
 }
 
-/// A requested full resync, followed across sync cycles until every
+/// An account's pass lock, held until dropped. Owned: it can be held
+/// across an `.await` and moved between futures.
+#[derive(Debug)]
+pub struct AccountGuard {
+    _held: MutexGuardArc<()>,
+}
+
+/// A requested full resync, followed across resync rounds until every
 /// account it covers finished a run that started after the request.
 pub struct ResyncJob {
     /// When the job was requested: a run started before does not count.
     pub created_at: DateTime<Utc>,
-    /// A cycle started since the job was created: later requests get a
-    /// new job.
+    /// A resync round started since the job was created: later requests
+    /// get a new job.
     pub started: bool,
     /// The accounts whose run has not ended yet.
     pub pending: HashSet<AccountId>,
@@ -74,6 +85,27 @@ impl SyncRuntime {
     pub fn set_next_sync(&self, at: Option<DateTime<Utc>>) {
         *self.next_sync_at.lock().unwrap() = at;
     }
+
+    /// The account's pass lock, when no pass holds it: the sync cycle
+    /// skips a busy account.
+    pub fn try_account(&self, id: AccountId) -> Option<AccountGuard> {
+        self.lock_of(id)
+            .try_lock_arc()
+            .map(|held| AccountGuard { _held: held })
+    }
+
+    /// The account's pass lock, once the pass holding it ends: the resync
+    /// round waits for an incremental pass.
+    pub async fn account(&self, id: AccountId) -> AccountGuard {
+        let lock = self.lock_of(id);
+        AccountGuard {
+            _held: lock.lock_arc().await,
+        }
+    }
+
+    fn lock_of(&self, id: AccountId) -> Arc<async_lock::Mutex<()>> {
+        self.accounts.lock().unwrap().entry(id).or_default().clone()
+    }
 }
 
 impl Default for SyncRuntime {
@@ -86,6 +118,7 @@ impl Default for SyncRuntime {
             waiting: Mutex::new(None),
             request: async_lock::Mutex::new(()),
             resync_jobs: Mutex::new(Vec::new()),
+            accounts: Mutex::new(HashMap::new()),
         }
     }
 }

@@ -123,8 +123,8 @@ impl RequestResync {
     }
 
     /// Records a request (`classify` on) for every listed account and
-    /// returns the job that follows them: the last job when no cycle
-    /// started since it was made (the accounts join it), a new one
+    /// returns the job that follows them: the last job when no resync
+    /// round started since it was made (the accounts join it), a new one
     /// otherwise. Wakes the loop, which runs a cycle for it even while
     /// paused. The job takes one step per account, when the account's
     /// first run started after the job ends; it succeeds once every
@@ -225,8 +225,8 @@ impl RequestResync {
         }
     }
 
-    /// Adds `accounts` to the last job when no cycle started since it was
-    /// made, or starts a new job for them.
+    /// Adds `accounts` to the last job when no resync round started since
+    /// it was made, or starts a new job for them.
     async fn register(
         &self,
         accounts: &[AccountId],

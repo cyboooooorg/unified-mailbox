@@ -608,7 +608,9 @@ mod tests {
             .unwrap();
         settle().await;
         assert_eq!(s.cycles(), 1);
-        assert_eq!(s.job_status(id).await, JobStatus::Succeeded);
+        // The cycle runs incremental passes only: the job waits for a
+        // resync round (`ResyncAll`), which this loop does not run.
+        assert_eq!(s.job_status(id).await, JobStatus::Running);
         // Still paused: nothing more.
         advance(Duration::from_secs(600)).await;
         assert_eq!(s.cycles(), 1);
