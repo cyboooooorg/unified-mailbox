@@ -2568,6 +2568,7 @@ impl MailRepository for InMemoryMails {
         account: AccountId,
         since: DateTime<Utc>,
         after: Option<MailId>,
+        up_to: MailId,
         limit: usize,
     ) -> Result<Vec<ports::LabelRow>, RepositoryError> {
         let mut state = self.0.lock().unwrap();
@@ -2585,6 +2586,7 @@ impl MailRepository for InMemoryMails {
                 || now.location == Location::Trash
                 || mail.meta.received_at < since
                 || after.is_some_and(|after| id.get() <= after.get())
+                || id.get() > up_to.get()
             {
                 continue;
             }
@@ -2600,6 +2602,40 @@ impl MailRepository for InMemoryMails {
         rows.sort_by_key(|r| r.id.get());
         rows.truncate(limit);
         Ok(rows)
+    }
+
+    async fn last_id(&self, account: AccountId) -> Result<Option<MailId>, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        Ok(state
+            .rows
+            .iter()
+            .filter(|(_, mail, _)| mail.meta.account == account)
+            .map(|(id, _, _)| *id)
+            .max_by_key(|id| id.get()))
+    }
+
+    async fn label_target(
+        &self,
+        id: MailId,
+    ) -> Result<Option<ports::LabelTarget>, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let Some((_, mail, result)) = state.rows.iter().find(|(row, _, _)| *row == id) else {
+            return Ok(None);
+        };
+        let now = &state.current[&id];
+        Ok(Some(ports::LabelTarget {
+            provider_id: now.provider_id.clone(),
+            location: now.location.clone(),
+            category: mail.category.clone(),
+            gone: now.gone_since.is_some(),
+            pending: result.is_none() && mail.action_status == Some(domain::ActionStatus::Pending),
+        }))
     }
 
     async fn adopt_category(
@@ -3754,29 +3790,73 @@ mod label_fakes_tests {
             .unwrap()
             .gone_since = Some(t0());
         let account = AccountId::new(1);
-        let rows = repo.label_rows(account, t0(), None, 10).await.unwrap();
+        let rows = repo
+            .label_rows(account, t0(), None, MailId::new(i64::MAX), 10)
+            .await
+            .unwrap();
         assert_eq!(
             rows.iter().map(|r: &LabelRow| r.id).collect::<Vec<_>>(),
             [inbox, archive]
         );
         let page = repo
-            .label_rows(account, t0(), Some(inbox), 1)
+            .label_rows(account, t0(), Some(inbox), MailId::new(i64::MAX), 1)
             .await
             .unwrap();
         assert_eq!(page.iter().map(|r| r.id).collect::<Vec<_>>(), [archive]);
         let later = t0() + chrono::TimeDelta::seconds(1);
         assert!(
-            repo.label_rows(account, later, None, 10)
+            repo.label_rows(account, later, None, MailId::new(i64::MAX), 10)
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            repo.label_rows(AccountId::new(2), t0(), None, 10)
+            repo.label_rows(AccountId::new(2), t0(), None, MailId::new(i64::MAX), 10)
                 .await
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn label_rows_stops_at_up_to() {
+        let repo = InMemoryMails::new();
+        let first = store(&repo, "m1", Location::Inbox).await;
+        let second = store(&repo, "m2", Location::Inbox).await;
+        let _third = store(&repo, "m3", Location::Inbox).await;
+        let rows = repo
+            .label_rows(AccountId::new(1), t0(), None, second, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [first, second]
+        );
+    }
+
+    #[tokio::test]
+    async fn last_id_and_label_target_read_the_current_rows() {
+        let repo = InMemoryMails::new();
+        assert_eq!(repo.last_id(AccountId::new(1)).await.unwrap(), None);
+        let first = store(&repo, "m1", Location::Inbox).await;
+        let second = store(&repo, "m2", Location::Archive).await;
+        assert_eq!(repo.last_id(AccountId::new(1)).await.unwrap(), Some(second));
+        assert_eq!(repo.last_id(AccountId::new(2)).await.unwrap(), None);
+
+        repo.0
+            .lock()
+            .unwrap()
+            .current
+            .get_mut(&first)
+            .unwrap()
+            .gone_since = Some(t0());
+        let target = repo.label_target(first).await.unwrap().unwrap();
+        assert!(target.gone && !target.pending);
+        assert_eq!(target.location, Location::Inbox);
+        let target = repo.label_target(second).await.unwrap().unwrap();
+        assert!(!target.gone);
+        assert_eq!(target.location, Location::Archive);
+        assert_eq!(repo.label_target(MailId::new(999)).await.unwrap(), None);
     }
 
     #[tokio::test]

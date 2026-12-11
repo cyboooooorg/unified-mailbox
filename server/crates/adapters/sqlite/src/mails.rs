@@ -11,7 +11,7 @@ use domain::{
     ProviderMailId, Stored, TagKey,
 };
 use ports::{
-    ActionResult, Inserted, LabelRow, LockState, MailRepository, NewMail, PendingMail,
+    ActionResult, Inserted, LabelRow, LabelTarget, LockState, MailRepository, NewMail, PendingMail,
     ReconcileRow, RecordError, RepositoryError, StoredClassification,
 };
 use sqlx::SqliteConnection;
@@ -448,6 +448,7 @@ impl MailRepository for Store {
         account: AccountId,
         since: DateTime<Utc>,
         after: Option<MailId>,
+        up_to: MailId,
         limit: usize,
     ) -> Result<Vec<LabelRow>, RepositoryError> {
         type Row = (
@@ -463,12 +464,13 @@ impl MailRepository for Store {
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT id, provider_id, message_key, location, folder_path, category, subject \
              FROM mails WHERE account_id = ? AND received_at >= ? AND location <> 'trash' \
-             AND gone_since IS NULL AND action_status IS NOT 'pending' AND id > ? \
+             AND gone_since IS NULL AND action_status IS NOT 'pending' AND id > ? AND id <= ? \
              ORDER BY id LIMIT ?",
         )
         .bind(account.get())
         .bind(to_db(since))
         .bind(after.map_or(0, |id| id.get()))
+        .bind(up_to.get())
         .bind(limit)
         .fetch_all(self.read())
         .await
@@ -488,6 +490,37 @@ impl MailRepository for Store {
                 },
             )
             .collect()
+    }
+
+    async fn last_id(&self, account: AccountId) -> Result<Option<MailId>, RepositoryError> {
+        let id: Option<i64> = sqlx::query_scalar("SELECT MAX(id) FROM mails WHERE account_id = ?")
+            .bind(account.get())
+            .fetch_one(self.read())
+            .await
+            .map_err(fail)?;
+        Ok(id.map(MailId::new))
+    }
+
+    async fn label_target(&self, id: MailId) -> Result<Option<LabelTarget>, RepositoryError> {
+        type Row = (String, String, Option<String>, Option<String>, bool, bool);
+        let row: Option<Row> = sqlx::query_as(
+            "SELECT provider_id, location, folder_path, category, gone_since IS NOT NULL, \
+             action_status IS 'pending' FROM mails WHERE id = ?",
+        )
+        .bind(id.get())
+        .fetch_optional(self.read())
+        .await
+        .map_err(fail)?;
+        row.map(|(provider_id, location, path, category, gone, pending)| {
+            Ok(LabelTarget {
+                provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
+                location: Location::from_stored(&location, path.as_deref()).map_err(fail)?,
+                category: category.as_deref().map(category_from_code).transpose()?,
+                gone,
+                pending,
+            })
+        })
+        .transpose()
     }
 
     async fn adopt_category(
@@ -1611,7 +1644,10 @@ mod tests {
             .await
             .unwrap();
         let since = t0() - chrono::TimeDelta::days(1);
-        let rows = store.label_rows(a, since, None, 100).await.unwrap();
+        let rows = store
+            .label_rows(a, since, None, MailId::new(i64::MAX), 100)
+            .await
+            .unwrap();
         let seen: Vec<_> = rows.iter().map(|r| (r.id, r.category.clone())).collect();
         assert_eq!(
             seen,
@@ -1631,22 +1667,101 @@ mod tests {
         assert!(rows[0].message_key.is_some());
         let _ = (pending, foreign);
 
-        let first = store.label_rows(a, since, None, 2).await.unwrap();
+        let first = store
+            .label_rows(a, since, None, MailId::new(i64::MAX), 2)
+            .await
+            .unwrap();
         assert_eq!(
             first.iter().map(|r| r.id).collect::<Vec<_>>(),
             [inbox, archive]
         );
-        let second = store.label_rows(a, since, Some(archive), 2).await.unwrap();
+        let second = store
+            .label_rows(a, since, Some(archive), MailId::new(i64::MAX), 2)
+            .await
+            .unwrap();
         assert_eq!(
             second.iter().map(|r| r.id).collect::<Vec<_>>(),
             [folder, junk]
         );
         assert!(
             store
-                .label_rows(a, since, Some(junk), 2)
+                .label_rows(a, since, Some(junk), MailId::new(i64::MAX), 2)
                 .await
                 .unwrap()
                 .is_empty()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn label_rows_stops_at_up_to() {
+        let (store, _dir, a) = store_with_account().await;
+        let first = stored_plain(&store, a, "a").await;
+        let second = stored_plain(&store, a, "b").await;
+        let _third = stored_plain(&store, a, "c").await;
+        let since = t0() - chrono::TimeDelta::days(1);
+        let rows = store.label_rows(a, since, None, second, 10).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [first, second]
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn last_id_is_the_largest_id_of_the_account() {
+        let (store, _dir, a) = store_with_account().await;
+        assert_eq!(store.last_id(a).await.unwrap(), None);
+        stored_plain(&store, a, "a").await;
+        let last = stored_plain(&store, a, "b").await;
+        let other = AccountId::new(
+            account(store.write(), "gmail", "bob@example.com")
+                .await
+                .unwrap(),
+        );
+        let foreign = stored_plain(&store, other, "c").await;
+        assert!(foreign.get() > last.get());
+        assert_eq!(store.last_id(a).await.unwrap(), Some(last));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn label_target_reads_the_current_row() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored_plain(&store, a, "m1").await;
+        sqlx::query("UPDATE mails SET category = 'work' WHERE id = ?")
+            .bind(id.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        let expected = stored_of("m1", Location::Inbox, Some(false));
+        let update = MailUpdate {
+            location: Some(Location::Trash),
+            provider_id: Some(pid("m9")),
+            ..MailUpdate::default()
+        };
+        assert!(reconcile_at(&store, id, &expected, &update, None).await);
+        let target = store.label_target(id).await.unwrap().unwrap();
+        assert_eq!(
+            target,
+            LabelTarget {
+                provider_id: pid("m9"),
+                location: Location::Trash,
+                category: Some(tag("work")),
+                gone: false,
+                pending: false,
+            }
+        );
+
+        assert!(store.mark_gone(id, t0(), (false, false)).await.unwrap());
+        assert!(store.label_target(id).await.unwrap().unwrap().gone);
+
+        let pending = stored(&store, a, "pending").await;
+        assert!(store.label_target(pending).await.unwrap().unwrap().pending);
+
+        assert_eq!(
+            store.label_target(MailId::new(i64::MAX)).await.unwrap(),
+            None
         );
         store.close().await;
     }

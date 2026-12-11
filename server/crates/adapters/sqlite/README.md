@@ -196,6 +196,10 @@ environment variable.
 - `inventory_rows` pages the account's non-pending mails by id (`id >
   after`, `ORDER BY id`, `LIMIT`), gone rows included, with the same row
   mapping as `reconcile_rows`.
+- `label_rows` pages the label check's rows by id (`after < id <=
+  up_to`). `last_id` is the largest id of the account's rows in any
+  state, the check's `up_to`; `label_target` re-reads one row's provider
+  id, location, category, gone and pending state before a label write.
 - `reconcile` is one guarded `UPDATE`: the row must still hold the
   expected location (with its folder path), provider id and read state,
   must not be pending, and `touched_at` must be unset or before

@@ -354,7 +354,13 @@ impl<'a> Run<'a> {
             let rows = self
                 .deps
                 .mails
-                .label_rows(self.account.id, since, self.after, PAGE)
+                .label_rows(
+                    self.account.id,
+                    since,
+                    self.after,
+                    MailId::new(i64::MAX),
+                    PAGE,
+                )
                 .await?;
             for row in &rows {
                 let found = box_tag(
