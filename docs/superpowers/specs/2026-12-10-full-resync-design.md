@@ -371,7 +371,8 @@ into a resync loop of their own: see
      `INDEX_PER_CYCLE` per pass; counted `classified`,
      `label_failed`. Refused → `Unknown` stored. Over budget → the
      rest counted `unclassified`, the phase ends as done. Paused or
-     unavailable → the phase continues next cycle.
+     unavailable → the phase continues next cycle (bounded since #128: see
+     `2026-12-11-resync-classifier-stall-design.md`).
    A `tagged` failure: warn `label_listing_failed`, counted
    `label_failed`, phase ends as done. A failed write on one mail
    counts `label_failed` and the check goes on; it is not a remainder.

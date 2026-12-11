@@ -120,7 +120,8 @@ pub struct ResyncRequest {
 /// step per account and sums the accounts' counters (`new`, `moved`,
 /// `read`, `gone`, `back`, `inventory_cut`, `inventory_failed`,
 /// `labeled`, `adopted`, `classified`, `unclassified`, `simulated`,
-/// `label_failed`, then the prune's: `pruned` (rows removed from the
+/// `label_failed`, `label_abandoned` (accounts whose label check ended
+/// without the classifier), then the prune's: `pruned` (rows removed from the
 /// index), `prune_waiting` (gone rows still within the 12 hour delay) and
 /// `prune_suspended` (accounts whose prune the breaker suspended)):
 /// follow it with the `job` events and `GET /api/v1/jobs/{id}`.
