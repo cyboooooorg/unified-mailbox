@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use domain::{Account, AccountId, ActionStatus, Event, MailId, SyncError, SyncFolder};
+use domain::{
+    Account, AccountId, ActionStatus, Actor, AuditAction, AuditEntry, Details, Event, MailId,
+    Resource, SyncError, SyncFolder, SystemTask,
+};
 use futures_util::{StreamExt, stream};
 use ports::{
     CredentialsError, ListScope, Listing, MailProvider, MailProviderError, RepositoryError,
@@ -13,7 +16,7 @@ use ports::{
 use tracing::{info, warn};
 
 use super::inventory::{InventoryOutcome, InventoryReconcile};
-use super::label_check::{LabelCheck, LabelCounts, LabelOutcome};
+use super::label_check::{LabelCheck, LabelCounts, LabelOutcome, LabelStall};
 use super::locks::{LockOutcome, MirrorLocks};
 use super::reconcile::{Reconcile, ReconcileCounts, ReconcileOutcome};
 use super::resume::{ResumeError, ResumePendingAction};
@@ -127,6 +130,9 @@ pub struct ResyncCounts {
     pub prune_suspended: bool,
     /// What the label check did.
     pub labels: LabelCounts,
+    /// The run ended with its label check given up on the classifier
+    /// (refusing for good, or unavailable past the bound).
+    pub label_abandoned: bool,
 }
 
 /// Why a pass stopped before its end.
@@ -180,6 +186,8 @@ struct FullRun {
     inventory: super::inventory::InventoryCounts,
     /// The label check's counts.
     labels: LabelCounts,
+    /// The run ended with its label check given up on the classifier.
+    label_abandoned: bool,
     /// The run ended and was recorded.
     done: bool,
 }
@@ -222,6 +230,7 @@ impl Pass {
                 prune_waiting: full.inventory.prune.waiting,
                 prune_suspended: full.inventory.prune.suspended,
                 labels: full.labels,
+                label_abandoned: full.label_abandoned,
             },
         })
     }
@@ -397,6 +406,7 @@ impl SyncAccount {
                     label_after,
                     inventory: Default::default(),
                     labels: LabelCounts::default(),
+                    label_abandoned: false,
                     done: false,
                 }),
             },
@@ -587,6 +597,13 @@ impl SyncAccount {
     /// the run in this phase, its cursor stored
     /// (`ResyncRepository::label_progress`) so the next pass resumes
     /// after the last mail handled.
+    ///
+    /// The check is given the run's stall as stored; a run not done
+    /// stores what changed (`label_stalled`, then a newly decided
+    /// `label_abandoned`, before the cursor), so a pass cut after giving
+    /// up resumes given up. A run that ends given up writes its
+    /// `classification_abandoned` audit entry with `done`, logs
+    /// `label_check_abandoned` and counts `label_abandoned`.
     async fn label_check(
         &self,
         account: &Account,
@@ -599,8 +616,20 @@ impl SyncAccount {
         let Some(full) = &pass.full else {
             return Ok(());
         };
-        let outcome = LabelCheck::new(deps.clone())
-            .execute(account, provider, full.classify, full.label_after, stop)
+        let state = deps.resync.get(id).await?;
+        let stored = LabelStall {
+            since: state.label_stalled_since,
+            abandon: state.label_abandoned,
+        };
+        let (outcome, stall) = LabelCheck::new(deps.clone())
+            .execute(
+                account,
+                provider,
+                full.classify,
+                full.label_after,
+                stored.clone(),
+                stop,
+            )
             .await?;
         let given = full.label_after;
         let (counts, ended, after, done) = match outcome {
@@ -614,6 +643,14 @@ impl SyncAccount {
                 (counts, None, after, false)
             }
         };
+        if !done {
+            if stall.since != stored.since {
+                deps.resync.label_stalled(id, stall.since).await?;
+            }
+            if let (None, Some(abandon)) = (&stored.abandon, &stall.abandon) {
+                deps.resync.label_abandoned(id, abandon).await?;
+            }
+        }
         if let Some(after) = after.filter(|&after| Some(after) != given) {
             deps.resync.label_progress(id, after).await?;
         }
@@ -630,8 +667,35 @@ impl SyncAccount {
         }
         // Set when the pass started the run, or given when it resumes.
         let started_at = full.started_at.unwrap_or_else(|| deps.clock.now());
-        deps.resync.done(id, started_at).await?;
+        let audit = stall.abandon.as_ref().map(|abandon| {
+            let mut details = Details::new()
+                .with("cause", abandon.cause.code())
+                .with("unclassified", counts.unclassified);
+            if let Some(detail) = &abandon.detail {
+                details = details.with("classifier", detail.as_str());
+            }
+            AuditEntry::new(
+                deps.clock.now(),
+                &Actor::system(SystemTask::Sync),
+                Resource::Account,
+                AuditAction::ClassificationAbandoned,
+            )
+            .resource_id(id.get().to_string())
+            .resource_label(account.email.as_str())
+            .account_id(id)
+            .details(details)
+        });
+        deps.resync.done(id, started_at, audit).await?;
         full.done = true;
+        if let Some(abandon) = &stall.abandon {
+            full.label_abandoned = true;
+            warn!(
+                account = id.get(),
+                cause = abandon.cause.code(),
+                code = "label_check_abandoned",
+                "sync: label check abandoned"
+            );
+        }
         // The inventory and the label check log their own counters.
         info!(account = id.get(), new, "sync: resync done");
         Ok(())
@@ -1098,6 +1162,7 @@ pub(crate) mod tests {
         Err(ClassifierError::Unavailable {
             detail: "overloaded".to_owned(),
             retry_at: None,
+            permanent: false,
         })
     }
 

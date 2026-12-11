@@ -74,6 +74,7 @@ async fn status_shows_the_pause() {
     h.classifier.push(Err(ClassifierError::Unavailable {
         detail: "overloaded".to_owned(),
         retry_at: None,
+        permanent: false,
     }));
     let _ = h.gate.classify(&request()).await;
     let res = send_auth(&h.router, "GET", URI, &token).await;

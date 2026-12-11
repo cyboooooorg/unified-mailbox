@@ -41,6 +41,7 @@ impl Classifier for ClaudeCodeClassifier {
             return Err(ClassifierError::Unavailable {
                 detail: "claude_code_token_missing".into(),
                 retry_at: None,
+                permanent: true,
             });
         };
         if request.tags.is_empty() {

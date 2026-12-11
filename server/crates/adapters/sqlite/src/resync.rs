@@ -2,7 +2,9 @@
 //! the first request or run.
 
 use chrono::{DateTime, Utc};
-use domain::{AccountId, AuditEntry, MailId, PruneState, PruneStatus, ResyncState};
+use domain::{
+    AbandonCause, AccountId, AuditEntry, LabelAbandon, MailId, PruneState, PruneStatus, ResyncState,
+};
 use ports::{RepositoryError, ResyncRepository};
 
 use crate::audit::insert_entry;
@@ -65,61 +67,69 @@ fn prune_state(row: PruneRow) -> Result<Option<PruneState>, RepositoryError> {
 #[async_trait::async_trait]
 impl ResyncRepository for Store {
     async fn get(&self, account: AccountId) -> Result<ResyncState, RepositoryError> {
-        type Row = (
-            Option<String>,
-            bool,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<i64>,
-            Option<String>,
-            Option<String>,
-            Option<i64>,
-            Option<i64>,
-            Option<i64>,
-            Option<i64>,
-            Option<i64>,
-            i64,
-        );
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            requested_at: Option<String>,
+            classify: bool,
+            started_at: Option<String>,
+            inventoried_at: Option<String>,
+            last_done_at: Option<String>,
+            label_after: Option<i64>,
+            prune_status: Option<String>,
+            prune_at: Option<String>,
+            prune_kept: Option<i64>,
+            prune_missing: Option<i64>,
+            prune_removed: Option<i64>,
+            prune_waiting: Option<i64>,
+            prune_accepted: Option<i64>,
+            pruned_total: i64,
+            label_stalled_since: Option<String>,
+            label_abandon_cause: Option<String>,
+            label_abandon_detail: Option<String>,
+        }
         let row: Option<Row> = sqlx::query_as(
             "SELECT requested_at, classify, started_at, inventoried_at, last_done_at, \
              label_after, prune_status, prune_at, prune_kept, prune_missing, prune_removed, \
-             prune_waiting, prune_accepted, pruned_total \
+             prune_waiting, prune_accepted, pruned_total, label_stalled_since, \
+             label_abandon_cause, label_abandon_detail \
              FROM resync WHERE account_id = ?",
         )
         .bind(account.get())
         .fetch_optional(self.read())
         .await
         .map_err(fail)?;
-        let Some((
-            requested,
-            classify,
-            started,
-            inventoried,
-            done,
-            label_after,
-            status,
-            prune_at,
-            kept,
-            missing,
-            removed,
-            waiting,
-            accepted,
-            total,
-        )) = row
-        else {
+        let Some(row) = row else {
             return Ok(ResyncState::default());
         };
         Ok(ResyncState {
-            requested_at: time(requested)?,
-            classify,
-            started_at: time(started)?,
-            inventoried_at: time(inventoried)?,
-            last_done_at: time(done)?,
-            label_after: label_after.map(MailId::new),
+            requested_at: time(row.requested_at)?,
+            classify: row.classify,
+            started_at: time(row.started_at)?,
+            inventoried_at: time(row.inventoried_at)?,
+            last_done_at: time(row.last_done_at)?,
+            label_after: row.label_after.map(MailId::new),
             prune: prune_state((
-                status, prune_at, kept, missing, removed, waiting, accepted, total,
+                row.prune_status,
+                row.prune_at,
+                row.prune_kept,
+                row.prune_missing,
+                row.prune_removed,
+                row.prune_waiting,
+                row.prune_accepted,
+                row.pruned_total,
             ))?,
+            label_stalled_since: time(row.label_stalled_since)?,
+            label_abandoned: row
+                .label_abandon_cause
+                .map(|code| {
+                    AbandonCause::from_code(&code)
+                        .map(|cause| LabelAbandon {
+                            cause,
+                            detail: row.label_abandon_detail,
+                        })
+                        .ok_or_else(|| RepositoryError("stored abandon cause is invalid".into()))
+                })
+                .transpose()?,
         })
     }
 
@@ -153,6 +163,12 @@ impl ResyncRepository for Store {
              SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ?1) \
              ON CONFLICT (account_id) DO UPDATE SET \
              label_after = CASE WHEN started_at IS NULL THEN NULL ELSE label_after END, \
+             label_stalled_since = CASE WHEN started_at IS NULL THEN NULL \
+             ELSE label_stalled_since END, \
+             label_abandon_cause = CASE WHEN started_at IS NULL THEN NULL \
+             ELSE label_abandon_cause END, \
+             label_abandon_detail = CASE WHEN started_at IS NULL THEN NULL \
+             ELSE label_abandon_detail END, \
              started_at = coalesce(started_at, excluded.started_at)",
         )
         .bind(account.get())
@@ -197,25 +213,75 @@ impl ResyncRepository for Store {
         Ok(())
     }
 
+    async fn label_stalled(
+        &self,
+        account: AccountId,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<(), RepositoryError> {
+        sqlx::query(
+            "UPDATE resync SET label_stalled_since = ? \
+             WHERE account_id = ? AND started_at IS NOT NULL",
+        )
+        .bind(since.map(to_db))
+        .bind(account.get())
+        .execute(self.write())
+        .await
+        .map_err(fail)?;
+        Ok(())
+    }
+
+    async fn label_abandoned(
+        &self,
+        account: AccountId,
+        abandon: &LabelAbandon,
+    ) -> Result<(), RepositoryError> {
+        sqlx::query(
+            "UPDATE resync SET label_abandon_cause = ?, label_abandon_detail = ? \
+             WHERE account_id = ? AND started_at IS NOT NULL",
+        )
+        .bind(abandon.cause.code())
+        .bind(abandon.detail.as_deref())
+        .bind(account.get())
+        .execute(self.write())
+        .await
+        .map_err(fail)?;
+        Ok(())
+    }
+
+    async fn clear_label_stalls(&self) -> Result<(), RepositoryError> {
+        sqlx::query("UPDATE resync SET label_stalled_since = NULL")
+            .execute(self.write())
+            .await
+            .map_err(fail)?;
+        Ok(())
+    }
+
     async fn done(
         &self,
         account: AccountId,
         started_at: DateTime<Utc>,
+        audit: Option<AuditEntry>,
     ) -> Result<(), RepositoryError> {
+        let mut tx = self.write().begin().await.map_err(fail)?;
         // The right-hand sides read the row as it was: `classify` is
         // decided before `requested_at` is cleared.
         sqlx::query(
             "UPDATE resync SET last_done_at = ?2, started_at = NULL, inventoried_at = NULL, \
-             label_after = NULL, \
+             label_after = NULL, label_stalled_since = NULL, label_abandon_cause = NULL, \
+             label_abandon_detail = NULL, \
              classify = CASE WHEN requested_at <= ?2 THEN 0 ELSE classify END, \
              requested_at = CASE WHEN requested_at <= ?2 THEN NULL ELSE requested_at END \
              WHERE account_id = ?1",
         )
         .bind(account.get())
         .bind(to_db(started_at))
-        .execute(self.write())
+        .execute(&mut *tx)
         .await
         .map_err(fail)?;
+        if let Some(entry) = audit {
+            insert_entry(&mut tx, &entry).await.map_err(fail)?;
+        }
+        tx.commit().await.map_err(fail)?;
         Ok(())
     }
 
@@ -328,7 +394,7 @@ mod tests {
             .execute(store.write())
             .await
             .unwrap();
-        store.done(a, at(2)).await.unwrap();
+        store.done(a, at(2), None).await.unwrap();
         assert_eq!(
             store.get(a).await.unwrap(),
             ResyncState {
@@ -336,6 +402,174 @@ mod tests {
                 ..ResyncState::default()
             }
         );
+        store.close().await;
+    }
+
+    fn permanent() -> LabelAbandon {
+        LabelAbandon {
+            cause: AbandonCause::Permanent,
+            detail: Some("http 401 authentication_error".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn label_stall_and_abandon_round_trip() {
+        let (store, _dir, a) = store_with_account().await;
+        store.start(a, at(1)).await.unwrap();
+        store.label_stalled(a, Some(at(2))).await.unwrap();
+        store.label_abandoned(a, &permanent()).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert_eq!(state.label_stalled_since, Some(at(2)));
+        assert_eq!(state.label_abandoned, Some(permanent()));
+        store.label_stalled(a, None).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap().label_stalled_since, None);
+        let stalled = LabelAbandon {
+            cause: AbandonCause::Stalled,
+            detail: None,
+        };
+        store.label_abandoned(a, &stalled).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap().label_abandoned, Some(stalled));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn label_stall_writes_nothing_without_a_run() {
+        let (store, _dir, a) = store_with_account().await;
+        store.label_stalled(a, Some(at(2))).await.unwrap();
+        store.label_abandoned(a, &permanent()).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap(), ResyncState::default());
+        // A request alone is not a run.
+        store.request(a, at(3), false).await.unwrap();
+        store.label_stalled(a, Some(at(4))).await.unwrap();
+        store.label_abandoned(a, &permanent()).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert_eq!(state.label_stalled_since, None);
+        assert_eq!(state.label_abandoned, None);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn done_clears_stall_and_abandon_and_writes_the_audit() {
+        let (store, _dir, a) = store_with_account().await;
+        store.start(a, at(1)).await.unwrap();
+        store.label_stalled(a, Some(at(2))).await.unwrap();
+        store.label_abandoned(a, &permanent()).await.unwrap();
+        let entry = AuditEntry::new(
+            at(3),
+            &Actor::system(domain::SystemTask::Sync),
+            Resource::Account,
+            AuditAction::ClassificationAbandoned,
+        )
+        .resource_id("1");
+        store.done(a, at(1), Some(entry)).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert_eq!(state.label_stalled_since, None);
+        assert_eq!(state.label_abandoned, None);
+        assert_eq!(state.last_done_at, Some(at(1)));
+        let query = ports::AuditQuery {
+            actor: None,
+            actor_id: None,
+            resource: None,
+            resource_id: None,
+            action: None,
+            account_id: None,
+            since: None,
+            until: None,
+            q: None,
+            before: None,
+            limit: 10,
+        };
+        let page = ports::AuditLog::list(&store, &query).await.unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(
+            page.items[0].entry.action.code(),
+            "classification_abandoned"
+        );
+        // Without an entry, nothing is written.
+        store.start(a, at(4)).await.unwrap();
+        store.done(a, at(4), None).await.unwrap();
+        assert_eq!(audit_count(&store).await, 1);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn request_during_a_given_up_run_starts_a_clean_run() {
+        let (store, _dir, a) = store_with_account().await;
+        store.start(a, at(1)).await.unwrap();
+        store.label_stalled(a, Some(at(2))).await.unwrap();
+        store.label_abandoned(a, &permanent()).await.unwrap();
+        store.request(a, at(3), true).await.unwrap();
+        store.done(a, at(1), None).await.unwrap();
+        store.start(a, at(4)).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert_eq!(state.requested_at, Some(at(3)));
+        assert_eq!(state.started_at, Some(at(4)));
+        assert_eq!(state.label_stalled_since, None);
+        assert_eq!(state.label_abandoned, None);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn start_of_a_new_run_clears_a_stale_stall_and_abandon() {
+        let (store, _dir, a) = store_with_account().await;
+        store.start(a, at(1)).await.unwrap();
+        sqlx::query(
+            "UPDATE resync SET started_at = NULL, label_stalled_since = ?, \
+             label_abandon_cause = 'stalled'",
+        )
+        .bind(to_db(at(2)))
+        .execute(store.write())
+        .await
+        .unwrap();
+        store.start(a, at(3)).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert_eq!(state.label_stalled_since, None);
+        assert_eq!(state.label_abandoned, None);
+        // A run that resumes keeps both.
+        store.label_stalled(a, Some(at(4))).await.unwrap();
+        store.label_abandoned(a, &permanent()).await.unwrap();
+        store.start(a, at(5)).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert_eq!(state.label_stalled_since, Some(at(4)));
+        assert_eq!(state.label_abandoned, Some(permanent()));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn clear_label_stalls_keeps_abandon() {
+        let (store, _dir, a) = store_with_account().await;
+        let b = AccountId::new(
+            account(store.write(), "outlook", "bob@example.test")
+                .await
+                .unwrap(),
+        );
+        for id in [a, b] {
+            store.start(id, at(1)).await.unwrap();
+            store.label_stalled(id, Some(at(2))).await.unwrap();
+            store.label_abandoned(id, &permanent()).await.unwrap();
+        }
+        store.clear_label_stalls().await.unwrap();
+        for id in [a, b] {
+            let state = store.get(id).await.unwrap();
+            assert_eq!(state.label_stalled_since, None);
+            assert_eq!(state.label_abandoned, Some(permanent()));
+        }
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn get_rejects_an_unknown_abandon_cause() {
+        let (store, _dir, a) = store_with_account().await;
+        store.start(a, at(1)).await.unwrap();
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(store.write())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE resync SET label_abandon_cause = 'weird'")
+            .execute(store.write())
+            .await
+            .unwrap();
+        assert!(store.get(a).await.is_err());
         store.close().await;
     }
 
@@ -347,7 +581,7 @@ mod tests {
         let state = store.get(a).await.unwrap();
         assert_eq!(state.started_at, Some(at(1)));
         assert_eq!(state.inventoried_at, Some(at(2)));
-        store.done(a, at(1)).await.unwrap();
+        store.done(a, at(1), None).await.unwrap();
         assert_eq!(store.get(a).await.unwrap().inventoried_at, None);
         store.close().await;
     }
@@ -374,7 +608,7 @@ mod tests {
             store.get(a).await.unwrap().label_after,
             Some(MailId::new(7))
         );
-        store.done(a, at(2)).await.unwrap();
+        store.done(a, at(2), None).await.unwrap();
         assert_eq!(store.get(a).await.unwrap().label_after, None);
         store.close().await;
     }
@@ -411,7 +645,7 @@ mod tests {
         let (store, _dir, a) = store_with_account().await;
         store.start(a, at(1)).await.unwrap();
         store.request(a, at(2), true).await.unwrap();
-        store.done(a, at(1)).await.unwrap();
+        store.done(a, at(1), None).await.unwrap();
         assert_eq!(
             store.get(a).await.unwrap(),
             ResyncState {
@@ -429,7 +663,7 @@ mod tests {
         let (store, _dir, a) = store_with_account().await;
         store.request(a, at(1), true).await.unwrap();
         store.start(a, at(1)).await.unwrap();
-        store.done(a, at(1)).await.unwrap();
+        store.done(a, at(1), None).await.unwrap();
         let state = store.get(a).await.unwrap();
         assert_eq!(state.requested_at, None);
         assert_eq!(state.last_done_at, Some(at(1)));
@@ -530,7 +764,7 @@ mod tests {
         // `start` and `done` keep every prune column.
         let before = store.get(a).await.unwrap().prune;
         store.start(a, at(3)).await.unwrap();
-        store.done(a, at(1)).await.unwrap();
+        store.done(a, at(1), None).await.unwrap();
         store.start(a, at(4)).await.unwrap();
         assert_eq!(store.get(a).await.unwrap().prune, before);
 

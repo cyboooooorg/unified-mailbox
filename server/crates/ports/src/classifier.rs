@@ -111,6 +111,9 @@ pub enum ClassifierError {
     Unavailable {
         detail: String,
         retry_at: Option<DateTime<Utc>>,
+        /// The condition will not pass by itself (the key, the account or
+        /// the credit must change); the gate pauses either way.
+        permanent: bool,
     },
     /// Anything else: the caller counts it against the mail.
     #[error("classifier failed: {detail}")]

@@ -89,6 +89,9 @@ coded_enum! {
         Locked => "locked",
         Unlocked => "unlocked",
         Pruned => "pruned",
+        /// A resync's label check gave up on the classifier, refusing
+        /// for good or unavailable too long: its mails stay unclassified.
+        ClassificationAbandoned => "classification_abandoned",
     }
 }
 
@@ -454,6 +457,7 @@ mod tests {
             "purged",
             "reconnected",
             "disconnected",
+            "classification_abandoned",
         ];
         for code in actions {
             assert_eq!(AuditAction::from_code(code).unwrap().code(), code);

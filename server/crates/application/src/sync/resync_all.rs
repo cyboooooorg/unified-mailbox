@@ -270,6 +270,7 @@ async fn count(progress: &Progress, counts: &ResyncCounts) {
         ("unclassified", labels.unclassified),
         ("simulated", labels.simulated),
         ("label_failed", labels.label_failed),
+        ("label_abandoned", u64::from(counts.label_abandoned)),
     ] {
         progress.count(name, n).await;
     }
@@ -537,6 +538,7 @@ mod tests {
                         unclassified: 3,
                         ..LabelCounts::default()
                     },
+                    label_abandoned: false,
                 },
             })
         );
@@ -1522,6 +1524,162 @@ mod tests {
         assert_eq!(state.label_after, Some(done));
         assert_eq!(state.last_done_at, None);
         assert!(state.started_at.is_some() && state.inventoried_at.is_some());
+    }
+
+    // A classifier that stays blocked (#128): the bound,
+    // `SyncPolicy::label_stall`, is 6 hours in the fixture.
+
+    fn transient() -> Result<ports::ClassifierOutcome, ports::ClassifierError> {
+        Err(ports::ClassifierError::Unavailable {
+            detail: "claude_api_unreachable".to_owned(),
+            retry_at: None,
+            permanent: false,
+        })
+    }
+
+    fn refused_for_good() -> Result<ports::ClassifierOutcome, ports::ClassifierError> {
+        Err(ports::ClassifierError::Unavailable {
+            detail: "anthropic_api_key_missing".to_owned(),
+            retry_at: None,
+            permanent: true,
+        })
+    }
+
+    fn counter(job: &Job, name: &str) -> u64 {
+        job.progress.counters.get(name).copied().unwrap_or(0)
+    }
+
+    /// The `classification_abandoned` entries `done` wrote.
+    fn abandons(f: &Fixture) -> Vec<AuditEntry> {
+        f.resync
+            .audit()
+            .into_iter()
+            .filter(|e| e.action == AuditAction::ClassificationAbandoned)
+            .collect()
+    }
+
+    fn detail(entry: &AuditEntry, name: &str) -> Option<domain::AuditValue> {
+        entry
+            .details
+            .as_ref()?
+            .iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, value)| value.clone())
+    }
+
+    #[tokio::test]
+    async fn stalled_requested_run_ends_after_the_bound() {
+        let f = checking().await;
+        stored(&f, "m1", None, None).await;
+        stored(&f, "m2", None, None).await;
+        for _ in 0..10 {
+            f.classifier.push(transient());
+        }
+        let id = request(&f).await;
+        round(&f).await.unwrap();
+        assert_eq!(job(&f, id).await.status, JobStatus::Running);
+        assert_eq!(f.resync.state(f.id()).label_stalled_since, Some(t0()));
+
+        f.clock.set(t0() + hours(5));
+        round(&f).await.unwrap();
+        assert_eq!(job(&f, id).await.status, JobStatus::Running);
+        assert_eq!(f.resync.state(f.id()).label_stalled_since, Some(t0()));
+        assert!(abandons(&f).is_empty());
+
+        f.clock.set(t0() + hours(6));
+        round(&f).await.unwrap();
+        let job = job(&f, id).await;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!(counter(&job, "unclassified"), 2);
+        assert_eq!(counter(&job, "label_abandoned"), 1);
+        assert_eq!(counter(&job, "classified"), 0);
+        let entries = abandons(&f);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].resource, Resource::Account);
+        assert_eq!(entries[0].resource_id, Some(f.id().get().to_string()));
+        assert_eq!(entries[0].account_id, Some(f.id()));
+        assert_eq!(detail(&entries[0], "cause"), Some("stalled".into()));
+        assert_eq!(detail(&entries[0], "unclassified"), Some(2u64.into()));
+        let state = f.resync.state(f.id());
+        assert_eq!(state.last_done_at, Some(t0()));
+        assert_eq!(state.label_stalled_since, None);
+        assert_eq!(state.label_abandoned, None);
+    }
+
+    #[tokio::test]
+    async fn refused_key_ends_the_run_in_its_first_round() {
+        capture_warnings();
+        let f = checking().await;
+        stored(&f, "m1", None, None).await;
+        stored(&f, "m2", None, None).await;
+        f.classifier.push(refused_for_good());
+        let id = request(&f).await;
+        round(&f).await.unwrap();
+        let job = job(&f, id).await;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!(counter(&job, "unclassified"), 2);
+        assert_eq!(counter(&job, "label_abandoned"), 1);
+        assert_eq!(f.classifier.requests().len(), 1);
+        let entries = abandons(&f);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(detail(&entries[0], "cause"), Some("permanent".into()));
+        assert_eq!(
+            detail(&entries[0], "classifier"),
+            Some("anthropic_api_key_missing".into())
+        );
+        let logs = LOGS.with(|logs| String::from_utf8(logs.borrow().clone()).unwrap());
+        assert!(logs.contains("label_check_abandoned"), "{logs}");
+    }
+
+    /// Raised once the classifier was asked.
+    struct StopOnAsked(Arc<crate::testing::ScriptedClassifier>);
+
+    impl StopSignal for StopOnAsked {
+        fn stopped(&self) -> bool {
+            !self.0.requests().is_empty()
+        }
+    }
+
+    #[tokio::test]
+    async fn given_up_run_counts_the_abandon_once() {
+        let f = checking().await;
+        // One mail refused for good, then a full page: the stop cuts the
+        // check before the last mail.
+        stored(&f, "m0", None, None).await;
+        for i in 1..1_000 {
+            stored(&f, &format!("m{i}"), None, Some("news")).await;
+        }
+        let last = stored(&f, "last", None, None).await;
+        f.classifier.push(refused_for_good());
+        let id = request(&f).await;
+        ResyncAll::new(f.deps.clone())
+            .execute(&StopOnAsked(f.classifier.clone()))
+            .await
+            .unwrap();
+        assert_eq!(job(&f, id).await.status, JobStatus::Running);
+        assert_eq!(counter(&job(&f, id).await, "label_abandoned"), 0);
+        let state = f.resync.state(f.id());
+        assert_eq!(
+            state.label_abandoned.map(|a| a.cause),
+            Some(domain::AbandonCause::Permanent)
+        );
+        assert!(state.last_done_at.is_none());
+        assert!(abandons(&f).is_empty());
+
+        // The classifier is back: the run does not ask it again.
+        f.clock.set(t0() + hours(1));
+        f.classifier.push(answer("work"));
+        round(&f).await.unwrap();
+        let job = job(&f, id).await;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!(counter(&job, "label_abandoned"), 1);
+        assert_eq!(counter(&job, "unclassified"), 2);
+        assert_eq!(f.classifier.requests().len(), 1);
+        assert_eq!(category(&f, last), None);
+        let entries = abandons(&f);
+        assert_eq!(entries.len(), 1);
+        // This pass's count.
+        assert_eq!(detail(&entries[0], "unclassified"), Some(1u64.into()));
     }
 
     // Run ends of the label check.

@@ -35,7 +35,7 @@ const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8000";
 
 /// Every variable [`Config::from_vars`] reads. A process variable of one
 /// of these names whose value is not valid UTF-8 is an error, not skipped.
-pub const KNOWN_VARIABLES: [&str; 28] = [
+pub const KNOWN_VARIABLES: [&str; 29] = [
     "DATA_DIR",
     "KEY_FILE",
     "DRY_RUN",
@@ -64,6 +64,7 @@ pub const KNOWN_VARIABLES: [&str; 28] = [
     "INDEX_DAYS",
     "INDEX_PER_CYCLE",
     "RESYNC_INTERVAL_HOURS",
+    "LABEL_STALL_HOURS",
 ];
 
 /// Everything the server reads from its configuration.
@@ -181,6 +182,9 @@ impl Config {
                 0 => None,
                 hours => Some(Duration::from_secs(u64::from(hours) * 3600)),
             },
+            label_stall: Duration::from_secs(
+                u64::from(parser.bounded("LABEL_STALL_HOURS", 6, 1..=168)) * 3600,
+            ),
         };
 
         if !parser.errors.is_empty() {
@@ -1117,6 +1121,25 @@ mod tests {
             config.sync.resync_interval,
             Some(Duration::from_secs(168 * 3600))
         );
+    }
+
+    #[test]
+    fn label_stall_defaults_to_6_hours() {
+        let config = Config::from_vars(&vars(&[])).unwrap();
+        assert_eq!(config.sync.label_stall, Duration::from_secs(6 * 3600));
+    }
+
+    #[test]
+    fn label_stall_bounds() {
+        for (value, hours) in [("1", 1), ("168", 168)] {
+            let config = Config::from_vars(&vars(&[("LABEL_STALL_HOURS", value)])).unwrap();
+            assert_eq!(config.sync.label_stall, Duration::from_secs(hours * 3600));
+        }
+        for value in ["0", "169", "abc"] {
+            let errs = errors(&[("LABEL_STALL_HOURS", value)]);
+            assert_eq!(errs.len(), 1, "{value}");
+            assert_eq!(errs[0].variable, "LABEL_STALL_HOURS");
+        }
     }
 
     #[test]

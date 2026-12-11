@@ -113,6 +113,7 @@ from (`server/.env` with the command above) to start.
 | `INDEX_DAYS` | `90` | Days of inbox mail indexed without classification (1 to 3650). The inbox is read over the larger of `INDEX_DAYS` and `BACKFILL_DAYS`. |
 | `INDEX_PER_CYCLE` | `200` | Mails indexed per sync cycle at most (1 to 5000). |
 | `RESYNC_INTERVAL_HOURS` | `24` | Hours between two full resyncs of an account (0 to 168, 0 = only on request). See [Sync](#sync). |
+| `LABEL_STALL_HOURS` | `6` | Hours a requested resync waits for an unavailable classifier before ending its label check without it (1 to 168). See [Sync](#sync). |
 | `CLAUDE_BUDGET` | `0` | Whole US dollars per UTC month the classifier may spend through the API (0 to 1000, 0 = unlimited). Counted from the price table of the adapter; calls made on a Claude subscription (`claude-code`) are not counted. |
 | `CLASSIFIER_BACKEND` | `anthropic-api` | Which classifier runs: `anthropic-api` (Claude through the Messages API) or `claude-code` (the Claude Code CLI, on a subscription; see [Classify on a Claude subscription](#classify-on-a-claude-subscription)). |
 | `CLAUDE_MODEL` | `claude-haiku-5-5` | Model that classifies: `claude-haiku-5-5`, `claude-sonnet-5-5` or `claude-opus-5-5`. |
@@ -419,7 +420,20 @@ sync.
   that round, without listing the labels. A spent monthly
   budget ends the check instead: the mails left are counted
   `unclassified` and the resync is done, so the daily one goes on; a
-  later manual resync takes them. A label listing that fails or is cut
+  later manual resync takes them.
+  The wait for the classifier is bounded too. A requested resync ends
+  its check, with the rest counted `unclassified`, at once when the
+  classifier fails for good (key refused, credit exhausted, key or
+  token missing), and after `LABEL_STALL_HOURS` of a classifier that
+  stays paused or unavailable otherwise (rate limit, overload,
+  network). The hours measure how long the classifier has been
+  blocked, not the length of the check, so a long check that makes
+  progress is never cut; the time the sync is paused does not count,
+  and lifting the pause restarts the wait. The check counts
+  `label_abandoned` once for the account and the audit log gets a
+  `classification_abandoned` entry (actor `system:sync`, details
+  `cause` (`permanent` or `stalled`), `unclassified` and `classifier`),
+  so the daily resync can start again. A label listing that fails or is cut
   at its cap never reads a mail as unlabelled. On Gmail, the check adds
   one listing per tag: about 1,000 quota units for ten `Mailbot/*`
   labels on 100,000 mails, and 5 units per re-applied label.
@@ -451,11 +465,14 @@ Four routes, under `/api/v1`, all need the bearer token:
   (labels re-applied), `adopted` (categories taken from a label),
   `classified` (mails classified by Claude), `unclassified` (mails left
   without a category: by an automatic resync, which never asks Claude,
-  or because the budget is spent), `simulated` (lost labels that
+  because the budget is spent, or because the classifier stayed
+  unavailable), `simulated` (lost labels that
   dry-run mode did not re-apply; a mail classified in dry-run counts
   `classified` only) and `label_failed` (failed writes,
   fetches or label listings, and mails the classifier rejected or gave
-  up on). The prune adds `pruned` (rows removed from the index),
+  up on) and `label_abandoned` (accounts whose label check ended without
+  the classifier, see above). The prune adds `pruned` (rows removed
+  from the index),
   `prune_waiting` (gone rows still within the 12 hour delay) and
   `prune_suspended` (accounts whose prune the breaker suspended). They
   add up over the whole run, whatever the number of rounds
@@ -710,7 +727,8 @@ Every parameter is optional and they combine with AND:
 - `resource` (`tag`, `trusted_sender`, `device`, `pairing_code`,
   `setting`, `audit`, `mail`) and `resource_id` (a tag key, a pattern…).
 - `action` (`created`, `updated`, `deleted`, `added`, `removed`,
-  `paired`, `revoked`, `purged`, `locked`, `unlocked`) and `account_id`.
+  `paired`, `revoked`, `purged`, `locked`, `unlocked`,
+  `classification_abandoned`) and `account_id`.
 - `since` and `until`, RFC 3339 times, both inclusive.
 - `q`, a text searched in the actor and resource labels, the resource id
   and the values of the changes and details, never in their field names.

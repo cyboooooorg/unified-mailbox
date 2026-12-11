@@ -378,7 +378,8 @@ export interface paths {
          *     step per account and sums the accounts' counters (`new`, `moved`,
          *     `read`, `gone`, `back`, `inventory_cut`, `inventory_failed`,
          *     `labeled`, `adopted`, `classified`, `unclassified`, `simulated`,
-         *     `label_failed`, then the prune's: `pruned` (rows removed from the
+         *     `label_failed`, `label_abandoned` (accounts whose label check ended
+         *     without the classifier), then the prune's: `pruned` (rows removed from the
          *     index), `prune_waiting` (gone rows still within the 12 hour delay) and
          *     `prune_suspended` (accounts whose prune the breaker suspended)):
          *     follow it with the `job` events and `GET /api/v1/jobs/{id}`.
@@ -587,7 +588,7 @@ export interface components {
          * @description What was done.
          * @enum {string}
          */
-        AuditActionDto: "created" | "updated" | "deleted" | "added" | "removed" | "paired" | "revoked" | "purged" | "reconnected" | "disconnected" | "classified" | "moved" | "rescued" | "locked" | "unlocked" | "pruned";
+        AuditActionDto: "created" | "updated" | "deleted" | "added" | "removed" | "paired" | "revoked" | "purged" | "reconnected" | "disconnected" | "classified" | "moved" | "rescued" | "locked" | "unlocked" | "pruned" | "classification_abandoned";
         /** @description Who made a change, as it was when the change was made. */
         AuditActorDto: {
             /**
@@ -777,8 +778,9 @@ export interface components {
              *     (labels written again or after a classification), `adopted`
              *     (mailbox labels taken as the category), `classified`,
              *     `unclassified` (mails left without a classification), `simulated`
-             *     (labels dry-run did not write) and `label_failed`, then the
-             *     prune's: `pruned` (rows removed from the index), `prune_waiting`
+             *     (labels dry-run did not write), `label_failed` and
+             *     `label_abandoned` (accounts whose label check ended without the
+             *     classifier), then the prune's: `pruned` (rows removed from the index), `prune_waiting`
              *     (gone rows still within the delay) and `prune_suspended`
              *     (accounts whose prune the breaker suspended).
              */

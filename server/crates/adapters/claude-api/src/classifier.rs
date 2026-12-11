@@ -68,12 +68,14 @@ impl ClaudeApiClassifier {
             400 if error.is_credit_balance() => ClassifierError::Unavailable {
                 detail,
                 retry_at: None,
+                permanent: true,
             },
             400 | 413 | 422 => ClassifierError::Rejected {
                 detail,
                 usage: None,
             },
             401 | 403 | 429 | 503 | 529 => ClassifierError::Unavailable {
+                permanent: matches!(status.as_u16(), 401 | 403),
                 detail,
                 retry_at: self.retry_at(response_headers),
             },
@@ -165,6 +167,7 @@ impl Classifier for ClaudeApiClassifier {
             return Err(ClassifierError::Unavailable {
                 detail: "anthropic_api_key_missing".into(),
                 retry_at: None,
+                permanent: true,
             });
         };
         if request.tags.is_empty() {
@@ -181,6 +184,7 @@ impl Classifier for ClaudeApiClassifier {
                 .map_err(|_| ClassifierError::Unavailable {
                     detail: "claude_api_unreachable".into(),
                     retry_at: None,
+                    permanent: false,
                 })?;
             let status = response.status();
             let response_headers = response.headers().clone();
@@ -190,6 +194,7 @@ impl Classifier for ClaudeApiClassifier {
                 .map_err(|_| ClassifierError::Unavailable {
                     detail: "claude_api_unreachable".into(),
                     retry_at: None,
+                    permanent: false,
                 })?;
             if !status.is_success() {
                 return Err(self.error_for_status(status, &response_headers, &body));

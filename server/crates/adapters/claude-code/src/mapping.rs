@@ -7,7 +7,20 @@ use ports::{Billing, ClassifierError, ClassifierOutcome, Usage};
 use crate::stream::{ResultLine, Run};
 
 fn unavailable(detail: String, retry_at: Option<chrono::DateTime<chrono::Utc>>) -> ClassifierError {
-    ClassifierError::Unavailable { detail, retry_at }
+    ClassifierError::Unavailable {
+        detail,
+        retry_at,
+        permanent: false,
+    }
+}
+
+/// The key, the account or the credit must change: retrying cannot help.
+fn permanent(detail: String) -> ClassifierError {
+    ClassifierError::Unavailable {
+        detail,
+        retry_at: None,
+        permanent: true,
+    }
 }
 
 fn rejected(detail: &str) -> ClassifierError {
@@ -45,12 +58,12 @@ fn usage_of(result: &ResultLine) -> Usage {
 /// above it (token, spawn, timeout) belong to the process code.
 pub(crate) fn outcome(run: Run, tags: &[Tag]) -> Result<ClassifierOutcome, ClassifierError> {
     if run.init_seen && run.api_key_source.as_deref() != Some("none") {
-        return Err(unavailable("claude_code_api_key_source".into(), None));
+        return Err(permanent("claude_code_api_key_source".into()));
     }
     // Fail closed: without an `init` line, nothing shows the call was not
     // billed to an API key.
     if run.result.is_some() && !run.init_before_result {
-        return Err(unavailable("claude_code_api_key_source".into(), None));
+        return Err(permanent("claude_code_api_key_source".into()));
     }
     let assistant_error = run.assistant_error.as_deref();
     if run.limit_rejected || assistant_error == Some("rate_limit") {
@@ -58,6 +71,9 @@ pub(crate) fn outcome(run: Run, tags: &[Tag]) -> Result<ClassifierOutcome, Class
     }
     match assistant_error {
         Some("invalid_request") => return Err(rejected("claude_code_invalid_request")),
+        Some(other @ ("authentication_failed" | "billing_error")) => {
+            return Err(permanent(format!("claude_code_{other}")));
+        }
         Some(other) => return Err(unavailable(format!("claude_code_{other}"), None)),
         None => {}
     }
@@ -68,6 +84,7 @@ pub(crate) fn outcome(run: Run, tags: &[Tag]) -> Result<ClassifierOutcome, Class
     if subtype == "success" && result.is_error {
         return Err(match result.api_error_status {
             Some(status @ (400 | 413 | 422)) => rejected(&format!("claude_code_api_{status}")),
+            Some(status @ (401 | 403)) => permanent(format!("claude_code_api_{status}")),
             Some(status) => unavailable(format!("claude_code_api_{status}"), None),
             None => unavailable("claude_code_api_error".into(), None),
         });
@@ -163,9 +180,51 @@ mod tests {
     }
 
     fn unavailable(text: &str) -> (String, Option<chrono::DateTime<Utc>>) {
+        let (detail, retry_at, _) = unavailable_full(text);
+        (detail, retry_at)
+    }
+
+    fn unavailable_full(text: &str) -> (String, Option<chrono::DateTime<Utc>>, bool) {
         match result_of(text) {
-            Err(ClassifierError::Unavailable { detail, retry_at }) => (detail, retry_at),
+            Err(ClassifierError::Unavailable {
+                detail,
+                retry_at,
+                permanent,
+            }) => (detail, retry_at, permanent),
             other => panic!("expected Unavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn permanent_errors() {
+        for (text, detail) in [
+            (
+                fixture!("authentication_failed"),
+                "claude_code_authentication_failed",
+            ),
+            (fixture!("billing_error"), "claude_code_billing_error"),
+            (fixture!("api_error_401"), "claude_code_api_401"),
+            (fixture!("api_error_403"), "claude_code_api_403"),
+            (fixture!("api_key_source"), "claude_code_api_key_source"),
+        ] {
+            assert_eq!(
+                unavailable_full(text),
+                (detail.into(), None, true),
+                "{detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn transient_errors() {
+        for text in [
+            fixture!("limit_rejected_with_reset"),
+            fixture!("assistant_rate_limit_without_event"),
+            fixture!("api_error_529"),
+            fixture!("api_error_without_status"),
+            fixture!("no_result"),
+        ] {
+            assert!(!unavailable_full(text).2, "{text}");
         }
     }
 
@@ -366,7 +425,9 @@ mod tests {
 
     fn unavailable_of(run: Run) -> (String, Option<chrono::DateTime<Utc>>) {
         match outcome(run, &tags()) {
-            Err(ClassifierError::Unavailable { detail, retry_at }) => (detail, retry_at),
+            Err(ClassifierError::Unavailable {
+                detail, retry_at, ..
+            }) => (detail, retry_at),
             other => panic!("expected Unavailable, got {other:?}"),
         }
     }

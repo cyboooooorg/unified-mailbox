@@ -17,6 +17,7 @@ fn unavailable(detail: &str) -> ClassifierError {
     ClassifierError::Unavailable {
         detail: detail.into(),
         retry_at: None,
+        permanent: false,
     }
 }
 

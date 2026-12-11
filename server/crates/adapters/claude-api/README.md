@@ -69,7 +69,7 @@ rates (Opus) and logs a warning.
 
 `ClaudeApiClassifier::new(config, clock)` builds one HTTP client with
 the configured timeout and returns `ClientBuildError` if it cannot. `classify` posts to `{base_url}/v1/messages`.
-Before any request: no key gives `Unavailable` (`anthropic_api_key_missing`),
+Before any request: no key gives a permanent `Unavailable` (`anthropic_api_key_missing`),
 no tags gives `Failed` (`classifier_no_tags`).
 
 On a 200, `usage` sums input, cache write and cache read tokens, takes
@@ -85,12 +85,17 @@ the served model from the response and prices it (`Billing::Api`).
 An `end_turn` without text (`claude_no_text`), with an unparsable answer
 or a category outside the tags is `Rejected` with the billed usage.
 
+`Unavailable` carries `permanent`: true when the key, the account or the
+credit must change (a missing key, 401, 403, the credit balance), false
+otherwise. The gate pauses either way.
+
 | Failure | Result |
 | --- | --- |
 | no connection, timeout | `Unavailable`, no `retry_at` |
-| 400 mentioning the credit balance | `Unavailable` |
+| 400 mentioning the credit balance | `Unavailable`, permanent |
 | 400, 413, 422 | `Rejected`, no usage |
-| 401, 403, 429, 503, 529 | `Unavailable`, `retry_at` from `retry-after` |
+| 401, 403 | `Unavailable`, permanent, `retry_at` from `retry-after` |
+| 429, 503, 529 | `Unavailable`, `retry_at` from `retry-after` |
 | other status | `Failed` |
 | unreadable 200 | `Failed` (`claude_response_unreadable`) |
 

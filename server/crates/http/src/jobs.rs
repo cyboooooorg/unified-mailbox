@@ -59,8 +59,9 @@ pub struct JobDto {
     /// (labels written again or after a classification), `adopted`
     /// (mailbox labels taken as the category), `classified`,
     /// `unclassified` (mails left without a classification), `simulated`
-    /// (labels dry-run did not write) and `label_failed`, then the
-    /// prune's: `pruned` (rows removed from the index), `prune_waiting`
+    /// (labels dry-run did not write), `label_failed` and
+    /// `label_abandoned` (accounts whose label check ended without the
+    /// classifier), then the prune's: `pruned` (rows removed from the index), `prune_waiting`
     /// (gone rows still within the delay) and `prune_suspended`
     /// (accounts whose prune the breaker suspended).
     #[serde(skip_serializing_if = "Option::is_none")]

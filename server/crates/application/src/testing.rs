@@ -1385,6 +1385,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn in_memory_resync_done_records_the_audit_and_clears_stall() {
+        use ports::ResyncRepository;
+        let repo = InMemoryResync::new();
+        let a = AccountId::new(1);
+        repo.start(a, at(1)).await.unwrap();
+        repo.label_stalled(a, Some(at(2))).await.unwrap();
+        repo.label_abandoned(
+            a,
+            &domain::LabelAbandon {
+                cause: domain::AbandonCause::Stalled,
+                detail: None,
+            },
+        )
+        .await
+        .unwrap();
+        let entry = AuditEntry::new(
+            at(3),
+            &domain::Actor::system(domain::SystemTask::Sync),
+            domain::Resource::Account,
+            domain::AuditAction::ClassificationAbandoned,
+        );
+        repo.done(a, at(1), Some(entry.clone())).await.unwrap();
+        assert_eq!(repo.audit(), vec![entry]);
+        let state = repo.state(a);
+        assert_eq!(state.label_stalled_since, None);
+        assert_eq!(state.label_abandoned, None);
+    }
+
+    #[tokio::test]
     async fn in_memory_resync_request_start_done_clears_the_request() {
         use ports::ResyncRepository;
         let repo = InMemoryResync::new();
@@ -1393,7 +1422,7 @@ mod tests {
         repo.start(a, at(2)).await.unwrap();
         repo.start(a, at(3)).await.unwrap();
         assert_eq!(repo.state(a).started_at, Some(at(2)));
-        repo.done(a, at(2)).await.unwrap();
+        repo.done(a, at(2), None).await.unwrap();
         assert_eq!(
             repo.state(a),
             domain::ResyncState {
@@ -1414,7 +1443,7 @@ mod tests {
         repo.label_progress(a, MailId::new(3)).await.unwrap();
         repo.start(a, at(2)).await.unwrap();
         assert_eq!(repo.state(a).label_after, Some(MailId::new(3)));
-        repo.done(a, at(1)).await.unwrap();
+        repo.done(a, at(1), None).await.unwrap();
         assert_eq!(repo.state(a).label_after, None);
         // A new run starts without the cursor of a run left unfinished.
         repo.set(
@@ -1435,7 +1464,7 @@ mod tests {
         let a = AccountId::new(1);
         repo.start(a, at(1)).await.unwrap();
         repo.request(a, at(2), true).await.unwrap();
-        repo.done(a, at(1)).await.unwrap();
+        repo.done(a, at(1), None).await.unwrap();
         assert_eq!(
             repo.state(a),
             domain::ResyncState {
@@ -1454,7 +1483,7 @@ mod tests {
         let a = AccountId::new(1);
         repo.request(a, at(1), true).await.unwrap();
         repo.start(a, at(1)).await.unwrap();
-        repo.done(a, at(1)).await.unwrap();
+        repo.done(a, at(1), None).await.unwrap();
         assert_eq!(repo.state(a).requested_at, None);
         assert_eq!(repo.state(a).last_done_at, Some(at(1)));
     }
@@ -1552,6 +1581,7 @@ mod tests {
         let unavailable = Err(ClassifierError::Unavailable {
             detail: "down".to_owned(),
             retry_at: None,
+            permanent: false,
         });
         classifier.push(refused.clone());
         classifier.push(unavailable.clone());
@@ -3377,6 +3407,7 @@ pub struct InMemoryResync {
     fail_next: Mutex<Option<RepositoryError>>,
     fail_next_request: Mutex<Option<RepositoryError>>,
     fail_next_start: Mutex<Option<RepositoryError>>,
+    fail_next_clear_label_stalls: Mutex<Option<RepositoryError>>,
 }
 
 impl InMemoryResync {
@@ -3406,7 +3437,7 @@ impl InMemoryResync {
         total.unwrap_or(0)
     }
 
-    /// The audit entries `accept_prune` wrote, oldest first.
+    /// The audit entries `accept_prune` and `done` wrote, oldest first.
     pub fn audit(&self) -> Vec<AuditEntry> {
         self.audit.lock().unwrap().clone()
     }
@@ -3424,6 +3455,11 @@ impl InMemoryResync {
     /// Makes the next `start` fail with `error`, once.
     pub fn fail_next_start(&self, error: RepositoryError) {
         *self.fail_next_start.lock().unwrap() = Some(error);
+    }
+
+    /// Makes the next `clear_label_stalls` fail with `error`, once.
+    pub fn fail_next_clear_label_stalls(&self, error: RepositoryError) {
+        *self.fail_next_clear_label_stalls.lock().unwrap() = Some(error);
     }
 
     /// Replaces the stored state, as the inventory step would set
@@ -3505,10 +3541,49 @@ impl ports::ResyncRepository for InMemoryResync {
         Ok(())
     }
 
+    async fn label_stalled(
+        &self,
+        account: AccountId,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<(), RepositoryError> {
+        let mut map = self.states.lock().unwrap();
+        if let Some(state) = map.get_mut(&account)
+            && state.started_at.is_some()
+        {
+            state.label_stalled_since = since;
+        }
+        Ok(())
+    }
+
+    async fn label_abandoned(
+        &self,
+        account: AccountId,
+        abandon: &domain::LabelAbandon,
+    ) -> Result<(), RepositoryError> {
+        let mut map = self.states.lock().unwrap();
+        if let Some(state) = map.get_mut(&account)
+            && state.started_at.is_some()
+        {
+            state.label_abandoned = Some(abandon.clone());
+        }
+        Ok(())
+    }
+
+    async fn clear_label_stalls(&self) -> Result<(), RepositoryError> {
+        if let Some(error) = self.fail_next_clear_label_stalls.lock().unwrap().take() {
+            return Err(error);
+        }
+        for state in self.states.lock().unwrap().values_mut() {
+            state.label_stalled_since = None;
+        }
+        Ok(())
+    }
+
     async fn done(
         &self,
         account: AccountId,
         started_at: DateTime<Utc>,
+        audit: Option<AuditEntry>,
     ) -> Result<(), RepositoryError> {
         let mut map = self.states.lock().unwrap();
         let Some(state) = map.get_mut(&account) else {
@@ -3518,6 +3593,11 @@ impl ports::ResyncRepository for InMemoryResync {
         state.started_at = None;
         state.inventoried_at = None;
         state.label_after = None;
+        state.label_stalled_since = None;
+        state.label_abandoned = None;
+        if let Some(entry) = audit {
+            self.audit.lock().unwrap().push(entry);
+        }
         if state.requested_at.is_some_and(|at| at <= started_at) {
             state.requested_at = None;
             state.classify = false;
@@ -3575,6 +3655,7 @@ pub fn sync_policy() -> domain::SyncPolicy {
         index_days: 90,
         index_per_cycle: 200,
         resync_interval: Some(std::time::Duration::from_secs(24 * 3600)),
+        label_stall: std::time::Duration::from_secs(6 * 3600),
     }
 }
 
@@ -3912,7 +3993,7 @@ mod label_fakes_tests {
         assert_eq!(repo.audit(), vec![entry.clone()]);
         assert_eq!(repo.state(a).prune.unwrap().accepted, Some(40));
         // `start` and `done` keep it.
-        repo.done(a, t0()).await.unwrap();
+        repo.done(a, t0(), None).await.unwrap();
         repo.start(a, t0()).await.unwrap();
         assert_eq!(repo.state(a).prune.unwrap().accepted, Some(40));
         let done = domain::PruneState {
