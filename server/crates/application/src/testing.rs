@@ -2113,6 +2113,19 @@ struct MailsState {
     /// Applied right after the next `reconcile_rows` returns, as a
     /// `record_action` would.
     touch_after_read: Option<(MailId, Location, DateTime<Utc>)>,
+    /// Run once, the lock released, right after the next `label_rows`
+    /// returns.
+    after_label_rows: Option<MailsHook>,
+}
+
+/// A change made to [`InMemoryMails`] by a hook, as a concurrent writer
+/// would.
+pub struct MailsHook(Box<dyn FnOnce(&InMemoryMails) + Send>);
+
+impl std::fmt::Debug for MailsHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MailsHook")
+    }
 }
 
 /// What `InMemoryMails` holds of a row beyond the insert: the columns the
@@ -2226,6 +2239,31 @@ impl InMemoryMails {
     /// reconciliation.
     pub fn touch_after_read(&self, id: MailId, location: Location, at: DateTime<Utc>) {
         self.0.lock().unwrap().touch_after_read = Some((id, location, at));
+    }
+
+    /// Runs `hook` once, right after the next `label_rows` returns, as a
+    /// writer racing the label check between its page read and a write.
+    pub fn after_label_rows(&self, hook: impl FnOnce(&InMemoryMails) + Send + 'static) {
+        self.0.lock().unwrap().after_label_rows = Some(MailsHook(Box::new(hook)));
+    }
+
+    /// Changes a stored row in place: its insert and its current state.
+    pub fn edit(&self, id: MailId, edit: impl FnOnce(&mut NewMail, &mut MailNow)) {
+        let mut state = self.0.lock().unwrap();
+        let state = &mut *state;
+        let (_, mail, _) = state
+            .rows
+            .iter_mut()
+            .find(|(row, _, _)| *row == id)
+            .expect("stored");
+        edit(mail, state.current.get_mut(&id).expect("stored"));
+    }
+
+    /// Deletes a stored row, as the account's removal would.
+    pub fn remove(&self, id: MailId) {
+        let mut state = self.0.lock().unwrap();
+        state.rows.retain(|(row, _, _)| *row != id);
+        state.current.remove(&id);
     }
 
     /// The row's current state, `None` when it is not stored.
@@ -2568,6 +2606,7 @@ impl MailRepository for InMemoryMails {
         account: AccountId,
         since: DateTime<Utc>,
         after: Option<MailId>,
+        up_to: MailId,
         limit: usize,
     ) -> Result<Vec<ports::LabelRow>, RepositoryError> {
         let mut state = self.0.lock().unwrap();
@@ -2585,6 +2624,7 @@ impl MailRepository for InMemoryMails {
                 || now.location == Location::Trash
                 || mail.meta.received_at < since
                 || after.is_some_and(|after| id.get() <= after.get())
+                || id.get() > up_to.get()
             {
                 continue;
             }
@@ -2599,7 +2639,47 @@ impl MailRepository for InMemoryMails {
         }
         rows.sort_by_key(|r| r.id.get());
         rows.truncate(limit);
+        let hook = state.after_label_rows.take();
+        drop(state);
+        if let Some(MailsHook(hook)) = hook {
+            hook(self);
+        }
         Ok(rows)
+    }
+
+    async fn last_id(&self, account: AccountId) -> Result<Option<MailId>, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        Ok(state
+            .rows
+            .iter()
+            .filter(|(_, mail, _)| mail.meta.account == account)
+            .map(|(id, _, _)| *id)
+            .max_by_key(|id| id.get()))
+    }
+
+    async fn label_target(
+        &self,
+        id: MailId,
+    ) -> Result<Option<ports::LabelTarget>, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let Some((_, mail, result)) = state.rows.iter().find(|(row, _, _)| *row == id) else {
+            return Ok(None);
+        };
+        let now = &state.current[&id];
+        Ok(Some(ports::LabelTarget {
+            provider_id: now.provider_id.clone(),
+            location: now.location.clone(),
+            category: mail.category.clone(),
+            gone: now.gone_since.is_some(),
+            pending: result.is_none() && mail.action_status == Some(domain::ActionStatus::Pending),
+            touched_at: now.touched_at,
+        }))
     }
 
     async fn adopt_category(
@@ -3754,29 +3834,108 @@ mod label_fakes_tests {
             .unwrap()
             .gone_since = Some(t0());
         let account = AccountId::new(1);
-        let rows = repo.label_rows(account, t0(), None, 10).await.unwrap();
+        let rows = repo
+            .label_rows(account, t0(), None, MailId::new(i64::MAX), 10)
+            .await
+            .unwrap();
         assert_eq!(
             rows.iter().map(|r: &LabelRow| r.id).collect::<Vec<_>>(),
             [inbox, archive]
         );
         let page = repo
-            .label_rows(account, t0(), Some(inbox), 1)
+            .label_rows(account, t0(), Some(inbox), MailId::new(i64::MAX), 1)
             .await
             .unwrap();
         assert_eq!(page.iter().map(|r| r.id).collect::<Vec<_>>(), [archive]);
         let later = t0() + chrono::TimeDelta::seconds(1);
         assert!(
-            repo.label_rows(account, later, None, 10)
+            repo.label_rows(account, later, None, MailId::new(i64::MAX), 10)
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            repo.label_rows(AccountId::new(2), t0(), None, 10)
+            repo.label_rows(AccountId::new(2), t0(), None, MailId::new(i64::MAX), 10)
                 .await
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn label_rows_stops_at_up_to() {
+        let repo = InMemoryMails::new();
+        let first = store(&repo, "m1", Location::Inbox).await;
+        let second = store(&repo, "m2", Location::Inbox).await;
+        let _third = store(&repo, "m3", Location::Inbox).await;
+        let rows = repo
+            .label_rows(AccountId::new(1), t0(), None, second, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [first, second]
+        );
+    }
+
+    #[tokio::test]
+    async fn last_id_and_label_target_read_the_current_rows() {
+        let repo = InMemoryMails::new();
+        assert_eq!(repo.last_id(AccountId::new(1)).await.unwrap(), None);
+        let first = store(&repo, "m1", Location::Inbox).await;
+        let second = store(&repo, "m2", Location::Archive).await;
+        assert_eq!(repo.last_id(AccountId::new(1)).await.unwrap(), Some(second));
+        assert_eq!(repo.last_id(AccountId::new(2)).await.unwrap(), None);
+
+        repo.0
+            .lock()
+            .unwrap()
+            .current
+            .get_mut(&first)
+            .unwrap()
+            .gone_since = Some(t0());
+        let target = repo.label_target(first).await.unwrap().unwrap();
+        assert!(target.gone && !target.pending);
+        assert_eq!(target.location, Location::Inbox);
+        let target = repo.label_target(second).await.unwrap().unwrap();
+        assert!(!target.gone && !target.pending);
+        assert_eq!(target.location, Location::Archive);
+        assert_eq!(target.category, None);
+        assert_eq!(target.touched_at, None);
+
+        // Categorised, then moved by `ProcessMail`: `record_action` sets
+        // the new id and `touched_at`.
+        repo.edit(second, |mail, _| mail.category = Some(Category::Unknown));
+        let at = t0() + TimeDelta::hours(1);
+        repo.record_action(
+            second,
+            ports::ActionResult {
+                status: ActionStatus::Applied,
+                location: Location::Trash,
+                provider_id: ProviderMailId::new("m2-moved").unwrap(),
+                review: None,
+                at,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let target = repo.label_target(second).await.unwrap().unwrap();
+        assert_eq!(target.category, Some(Category::Unknown));
+        assert_eq!(target.touched_at, Some(at));
+        assert_eq!(target.location, Location::Trash);
+        assert_eq!(target.provider_id.as_str(), "m2-moved");
+
+        let pending = NewMail {
+            action: Some(domain::PlannedAction::Junk),
+            action_status: Some(ActionStatus::Pending),
+            ..new_mail("m3", Location::Inbox)
+        };
+        let Inserted::Stored(pending) = repo.insert(pending, None).await.unwrap() else {
+            panic!("not stored");
+        };
+        assert!(repo.label_target(pending).await.unwrap().unwrap().pending);
+        assert_eq!(repo.label_target(MailId::new(999)).await.unwrap(), None);
     }
 
     #[tokio::test]

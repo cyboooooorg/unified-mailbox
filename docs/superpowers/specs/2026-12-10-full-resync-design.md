@@ -378,6 +378,10 @@ into a resync loop of their own: see
    counts `label_failed` and the check goes on; it is not a remainder.
    Remainder over a cap → the phase continues next cycle (normal
    interval), with a fresh `tagged`.
+   Since #140 the check runs after the lock mirror and the pass record,
+   outside the account's lock: it walks only the rows up to an id
+   ceiling read before `tagged`, and re-reads each row before `set_tag`
+   (see `2026-12-11-label-check-outside-lock-design.md`).
    The check walks the window once per run: rows are read after the
    run's cursor (`label_after`), and a pass that stops before the end
    (a cap reached; the classifier paused, unavailable, unreadable, or

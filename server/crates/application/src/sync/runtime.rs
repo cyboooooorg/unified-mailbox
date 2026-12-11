@@ -39,14 +39,18 @@ pub struct SyncRuntime {
     /// The requested resyncs still running, oldest first, followed by
     /// the resync rounds. Never held across an `.await`.
     pub resync_jobs: Mutex<Vec<ResyncJob>>,
-    /// One lock per account, made on first use: held for the whole of a
-    /// pass, incremental or full, so that the two never run at once on
-    /// one account. The map itself is never held across an `.await`.
+    /// One lock per account, made on first use: held for the whole of an
+    /// incremental pass, and for a full pass up to its pass record (its
+    /// label check runs released), so that an incremental pass never runs
+    /// beside the listing, reconciliation, indexing, inventory, lock
+    /// mirror or pass record of another pass on one account. The map
+    /// itself is never held across an `.await`.
     accounts: Mutex<HashMap<AccountId, Arc<async_lock::Mutex<()>>>>,
 }
 
 /// An account's pass lock, held until dropped. Owned: it can be held
-/// across an `.await` and moved between futures.
+/// across an `.await` and moved between futures, and handed to
+/// `SyncAccount::execute_holding`, which drops it before the label check.
 #[derive(Debug)]
 pub struct AccountGuard {
     _held: MutexGuardArc<()>,

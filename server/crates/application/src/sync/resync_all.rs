@@ -31,11 +31,15 @@ pub struct RoundReport {
 ///
 /// Each pass first waits for the account's lock
 /// (`SyncRuntime::account`), held by the account's incremental pass when
-/// one runs, and holds it to its end: the sync cycle skips the account
-/// meanwhile, the other accounts keep their incremental passes. The
-/// resync state is read once the lock is held, so that a request made
-/// while the pass waited is taken (its classifier included); a stop
-/// raised meanwhile leaves the account without a pass.
+/// one runs, and holds it up to its pass record
+/// ([`SyncAccount::execute_holding`]): the sync cycle skips the account
+/// meanwhile, the other accounts keep their incremental passes. The label
+/// check that follows runs without the lock, beside the account's
+/// incremental passes; the round awaits every pass, its check included,
+/// so one account never has two checks at once. The resync state is
+/// read once the lock is held, so that a request made while the pass
+/// waited is taken (its classifier included); a stop raised meanwhile
+/// leaves the account without a pass.
 ///
 /// The accounts being removed are not listed, and those whose provider
 /// asked to wait (`SyncRuntime::retry_at` in the future) are left for a
@@ -68,7 +72,7 @@ impl ResyncAll {
             |account| {
                 let sync = &sync;
                 async move {
-                    let _held = deps.sync.account(account.id).await;
+                    let held = deps.sync.account(account.id).await;
                     // Read once the lock is held: the incremental pass
                     // waited for may have outlived a stop or a request.
                     if stop.stopped() {
@@ -86,7 +90,9 @@ impl ResyncAll {
                             return (account.id, Outcome::Failed);
                         }
                     };
-                    match sync.execute(account, kind, None, stop).await {
+                    // Released once the pass is recorded, before the
+                    // label check.
+                    match sync.execute_holding(account, kind, None, stop, held).await {
                         Ok(report) => (account.id, Outcome::Ran(Box::new(report))),
                         Err(_) => {
                             warn!(
@@ -1526,6 +1532,52 @@ mod tests {
         assert!(state.started_at.is_some() && state.inventoried_at.is_some());
     }
 
+    /// Raised once the provider was asked for a listing: the stop cuts
+    /// the pass's incremental listing.
+    struct StopOnListed(Arc<FakeMailProvider>);
+
+    impl StopSignal for StopOnListed {
+        fn stopped(&self) -> bool {
+            self.0.calls().iter().any(|c| c.starts_with("list "))
+        }
+    }
+
+    /// A run in its label check with an unclassified mail: the pass's
+    /// listing `fails`, or is cut by `stop`, and the check does not run.
+    async fn check_skipped_when(fail: bool, stop: &dyn Fn(&Fixture) -> Box<dyn StopSignal>) {
+        let f = checking().await;
+        let done = stored(&f, "m1", tagged("work"), Some("work")).await;
+        stored(&f, "m2", None, None).await;
+        in_label_check(&f, true, Some(done));
+        if fail {
+            f.provider.fail_on("list Inbox", unavailable(None));
+        }
+        f.classifier.push(answer("work"));
+        let stop = stop(&f);
+        ResyncAll::new(f.deps.clone())
+            .execute(stop.as_ref())
+            .await
+            .unwrap();
+        assert!(
+            f.calls().iter().any(|c| c.starts_with("list Inbox")),
+            "{:?}",
+            f.calls()
+        );
+        assert_eq!(tagged_calls(&f), 0);
+        assert!(f.classifier.requests().is_empty());
+        assert_eq!(f.resync.state(f.id()).label_after, Some(done));
+    }
+
+    #[tokio::test]
+    async fn ended_pass_skips_the_label_check() {
+        check_skipped_when(true, &|_| Box::new(StopFlag::new())).await;
+    }
+
+    #[tokio::test]
+    async fn cut_pass_skips_the_label_check() {
+        check_skipped_when(false, &|f| Box::new(StopOnListed(f.provider.clone()))).await;
+    }
+
     // A classifier that stays blocked (#128): the bound,
     // `SyncPolicy::label_stall`, is 6 hours in the fixture.
 
@@ -2004,5 +2056,191 @@ mod tests {
         assert_eq!(run.await.unwrap(), RoundReport::default());
         assert!(f.calls().is_empty(), "{:?}", f.calls());
         assert_eq!(f.resync.state(f.id()), ResyncState::default());
+    }
+
+    // The label check runs outside the account's lock (#140).
+
+    #[tokio::test]
+    async fn full_pass_holds_the_lock_through_its_inventory() {
+        let f = fixture();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (sync, id, record) = (f.deps.sync.clone(), f.id(), seen.clone());
+        *f.hooked.inventory_gate.lock().unwrap() = Some(Box::new(move || {
+            record.lock().unwrap().push(sync.try_account(id).is_none());
+            true
+        }));
+        round(&f).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [true]);
+        assert!(f.deps.sync.try_account(id).is_some());
+    }
+
+    /// The account's incremental pass, with a new mail in the inbox.
+    async fn incremental(f: &Fixture) {
+        f.add("new", Location::Inbox, t0() - hours(1));
+        SyncAll::new(f.deps.clone())
+            .execute(None, &StopFlag::new())
+            .await
+            .unwrap();
+    }
+
+    fn holds(f: &Fixture, provider_id: &str) -> bool {
+        f.mails
+            .rows()
+            .iter()
+            .any(|(_, mail, _)| mail.meta.provider_id.as_str() == provider_id)
+    }
+
+    /// Runs a round whose label check waits in the fetch of `held` until
+    /// `meanwhile` ran; `true` when the account's lock was free then.
+    async fn round_holding_the_check(
+        f: &Fixture,
+        held: &'static str,
+        meanwhile: impl std::future::Future<Output = ()>,
+    ) -> bool {
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (at_gate, opened) = (reached.clone(), open.clone());
+        *f.hooked.fetch_gate.lock().unwrap() = Some(Box::new(move |id| {
+            if id.as_str() != held {
+                return true;
+            }
+            at_gate.store(true, Ordering::SeqCst);
+            opened.load(Ordering::SeqCst)
+        }));
+        let stop = StopFlag::new();
+        let (round, free) =
+            futures_util::future::join(ResyncAll::new(f.deps.clone()).execute(&stop), async {
+                for _ in 0..1_000 {
+                    if reached.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert!(reached.load(Ordering::SeqCst), "{held} never fetched");
+                let free = f.deps.sync.try_account(f.id()).is_some();
+                meanwhile.await;
+                open.store(true, Ordering::SeqCst);
+                free
+            })
+            .await;
+        round.unwrap();
+        free
+    }
+
+    #[tokio::test]
+    async fn incremental_pass_runs_during_the_label_check() {
+        let f = checking().await;
+        let held = stored(&f, "m1", None, None).await;
+        in_label_check(&f, true, None);
+        // The incremental pass classifies its new mail while the check
+        // waits on `m1`.
+        f.classifier.push(answer("news"));
+        f.classifier.push(answer("work"));
+        let free = round_holding_the_check(&f, "m1", incremental(&f)).await;
+        assert!(free, "the check held the account's lock");
+        assert!(holds(&f, "new"), "the incremental pass stored nothing");
+        // Released: the round ended the run.
+        assert_eq!(category(&f, held), tagged("work"));
+        assert_eq!(f.resync.state(f.id()).last_done_at, Some(t0() - hours(2)));
+        assert!(f.deps.sync.try_account(f.id()).is_some());
+    }
+
+    #[tokio::test]
+    async fn pass_is_recorded_before_the_label_check() {
+        let f = checking().await;
+        stored(&f, "m1", None, None).await;
+        in_label_check(&f, true, None);
+        f.classifier.push(answer("work"));
+        let seen = Arc::new(Mutex::new(None));
+        let (accounts, provider, id, record) =
+            (f.accounts.clone(), f.provider.clone(), f.id(), seen.clone());
+        *f.hooked.on_fetch.lock().unwrap() = Some(Box::new(move || {
+            let mirrored = provider.calls().iter().any(|c| c == "locked_ids");
+            *record.lock().unwrap() = Some((
+                accounts.synced(id).0,
+                accounts.record_sync_calls(),
+                mirrored,
+            ));
+        }));
+        round(&f).await.unwrap();
+        // Recorded, the locks mirrored, before the check's fetch.
+        assert_eq!(*seen.lock().unwrap(), Some((Some(t0()), 1, true)));
+        assert_eq!(f.accounts.record_sync_calls(), 1);
+        assert_eq!(f.resync.state(f.id()).last_done_at, Some(t0() - hours(2)));
+    }
+
+    /// The resync state a check stalled on `m2` leaves, with or without
+    /// an incremental pass of the account while it waits on `m1`.
+    async fn stalled_check(with_incremental: bool) -> ResyncState {
+        let f = checking().await;
+        let first = stored(&f, "m1", None, None).await;
+        stored(&f, "m2", None, None).await;
+        in_label_check(&f, true, None);
+        if with_incremental {
+            f.classifier.push(answer("news"));
+        }
+        f.classifier.push(answer("work"));
+        f.classifier.push(transient());
+        let meanwhile = async {
+            if with_incremental {
+                incremental(&f).await;
+            }
+        };
+        round_holding_the_check(&f, "m1", meanwhile).await;
+        assert_eq!(holds(&f, "new"), with_incremental);
+        let state = f.resync.state(f.id());
+        assert_eq!(state.label_after, Some(first));
+        assert_eq!(state.label_stalled_since, Some(t0()));
+        state
+    }
+
+    #[tokio::test]
+    async fn incremental_pass_leaves_the_label_check_state_alone() {
+        let alone = stalled_check(false).await;
+        let beside = stalled_check(true).await;
+        assert_eq!(beside, alone);
+    }
+
+    #[tokio::test]
+    async fn reconnect_during_the_label_check_marks_the_account() {
+        let f = checking().await;
+        let first = stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("work"), None).await;
+        f.provider.fail_on(
+            "set_tag m2",
+            MailProviderError::Reconnect {
+                detail: "token_expired".to_owned(),
+            },
+        );
+        let report = pass(&f, due()).await;
+        assert_eq!(report.resync.unwrap().status, ResyncStatus::Abandoned);
+        assert_run_kept(&f);
+        assert_eq!(f.resync.state(f.id()).label_after, Some(first));
+        let account = f.accounts.get(f.id()).await.unwrap().unwrap();
+        assert_eq!(account.status, domain::AccountStatus::NeedsReconnect);
+        // The pass record, written before the check, is the only one.
+        assert_eq!(f.accounts.record_sync_calls(), 1);
+        assert_eq!(f.accounts.synced(f.id()).0, Some(t0()));
+    }
+
+    #[tokio::test]
+    async fn unavailable_during_the_label_check_sets_retry_at() {
+        let f = checking().await;
+        let first = stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("work"), None).await;
+        let retry_at = t0() + hours(1);
+        f.provider
+            .fail_on("set_tag m2", unavailable(Some(retry_at)));
+        let report = pass(&f, due()).await;
+        assert_eq!(report.resync.unwrap().status, ResyncStatus::Pending);
+        assert_run_kept(&f);
+        assert_eq!(f.resync.state(f.id()).label_after, Some(first));
+        assert_eq!(
+            f.deps.sync.retry_at.lock().unwrap().get(&f.id()),
+            Some(&retry_at)
+        );
+        // Recorded once, before the check: the failure is not.
+        assert_eq!(f.accounts.record_sync_calls(), 1);
+        assert_eq!(f.accounts.synced(f.id()), (Some(t0()), None));
     }
 }

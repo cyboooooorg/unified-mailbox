@@ -10,7 +10,10 @@
 //! - while sync is paused, a requested resync runs one round and no sync
 //!   cycle;
 //! - at shutdown, both loops end within `STOP_GRACE`, the cut round is
-//!   logged (`resync_cut`), its run stays resumable and its job running.
+//!   logged (`resync_cut`), its run stays resumable and its job running;
+//! - an account's label check waiting on Claude delays none of the
+//!   account's own new mail: the check runs outside the account's lock
+//!   (`docs/superpowers/specs/2026-12-11-label-check-outside-lock-design.md`).
 //!
 //! All data is invented.
 
@@ -368,30 +371,29 @@ where
     }
 }
 
-/// A classifier gate that answers "work" (invented) a few times, in place
-/// of `idle_gate()`: the passes classify the mails they index.
-fn answering_gate() -> Arc<application::ClassifierGate> {
-    let classifier = Arc::new(application::testing::ScriptedClassifier::new());
-    for _ in 0..10 {
-        classifier.push(Ok(ports::ClassifierOutcome::Classified {
-            classification: domain::Classification {
-                category: TagKey::from_stored("work").unwrap(),
-                priority: domain::Priority::Low,
-                needs_reply: false,
-                is_phishing: false,
-                spam_confidence: domain::SpamConfidence::clamped(0),
-                summary: "Invented summary.".to_owned(),
-                reason: "Invented reason.".to_owned(),
-            },
-            usage: ports::Usage {
-                input_tokens: 10,
-                output_tokens: 5,
-                served_model: None,
-                billing: ports::Billing::Api,
-                cost: None,
-            },
-        }));
+/// The classifier's answer in these tests: "work" (invented).
+fn work() -> ports::ClassifierOutcome {
+    ports::ClassifierOutcome::Classified {
+        classification: domain::Classification {
+            category: TagKey::from_stored("work").unwrap(),
+            priority: domain::Priority::Low,
+            needs_reply: false,
+            is_phishing: false,
+            spam_confidence: domain::SpamConfidence::clamped(0),
+            summary: "Invented summary.".to_owned(),
+            reason: "Invented reason.".to_owned(),
+        },
+        usage: ports::Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            served_model: None,
+            billing: ports::Billing::Api,
+            cost: None,
+        },
     }
+}
+
+fn gate_over(classifier: Arc<dyn ports::Classifier>) -> Arc<application::ClassifierGate> {
     Arc::new(application::ClassifierGate::new(
         classifier,
         Arc::new(FixedClock::new(t0())),
@@ -399,6 +401,37 @@ fn answering_gate() -> Arc<application::ClassifierGate> {
         Arc::new(application::testing::RecordingBus::new()),
         domain::Budget::Unlimited,
     ))
+}
+
+/// A classifier gate that answers "work" a few times, in place of
+/// `idle_gate()`: the passes classify the mails they index.
+fn answering_gate() -> Arc<application::ClassifierGate> {
+    let classifier = Arc::new(application::testing::ScriptedClassifier::new());
+    for _ in 0..10 {
+        classifier.push(Ok(work()));
+    }
+    gate_over(classifier)
+}
+
+/// A classifier whose first call waits for its gate, then answers
+/// "work"; the later calls answer at once.
+struct HeldFirst {
+    gate: watch::Sender<bool>,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl ports::Classifier for HeldFirst {
+    async fn classify(
+        &self,
+        _request: &ports::ClassifyRequest,
+    ) -> Result<ports::ClassifierOutcome, ports::ClassifierError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let mut gate = self.gate.subscribe();
+            let _ = gate.wait_for(|open| *open).await;
+        }
+        Ok(work())
+    }
 }
 
 const MAX: Duration = Duration::from_secs(30);
@@ -518,4 +551,84 @@ async fn shutdown_cuts_a_blocked_full_pass_after_the_grace() {
     assert!(state.started_at.is_some());
     assert_eq!(state.last_done_at, None);
     assert_eq!(e.job(job).await.status, JobStatus::Running);
+}
+
+#[tokio::test]
+async fn a_label_check_in_progress_delays_no_new_mail_of_its_account() {
+    let mut e = env(1).await;
+    e.pa.gate.send_replace(true);
+    // Active, so that the check writes the label it classifies.
+    e.deps.default_mode = Mode::Active;
+    let held = Arc::new(HeldFirst {
+        gate: watch::channel(false).0,
+        calls: AtomicUsize::new(0),
+    });
+    e.deps.classifier = gate_over(held.clone());
+    // Received before the ask window, inside the index window: stored
+    // without a category, left to the requested check to classify.
+    e.pa.inner.insert(FetchedMail {
+        meta: MailMeta {
+            account: e.a,
+            provider_id: ProviderMailId::new("a-old-1").unwrap(),
+            thread: None,
+            received_at: t0() - TimeDelta::days(10),
+            sender: Some(EmailAddress::parse("sender-9002@example.test").unwrap()),
+            sender_name: None,
+            recipients: vec![],
+            subject: "Invented old subject".to_owned(),
+            dmarc_passed: true,
+            is_read: Some(true),
+            locked: false,
+            location: Location::Inbox,
+        },
+        message_key: None,
+        body: "Invented old body.".to_owned(),
+        tag: None,
+        has_unsubscribe: false,
+    });
+    let job = RequestResync::new(e.deps.clone())
+        .execute(&Actor::system(SystemTask::Sync), false)
+        .await
+        .unwrap();
+    let (sync, resync) = e.spawn();
+    wait_until("the check's classifier call", MAX, || async {
+        held.calls.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(e.rows(e.a, "a-old-1").await, 1);
+    assert_eq!(e.job(job).await.status, JobStatus::Running);
+
+    // The check waits on Claude: the account's own new mail is indexed
+    // meanwhile, by the sync loop.
+    e.new_mail(&e.pa, e.a, "a-new-1");
+    e.sync_notify.notify_one();
+    wait_until("A's new mail", MAX, || async {
+        e.rows(e.a, "a-new-1").await == 1
+    })
+    .await;
+    assert_eq!(e.job(job).await.status, JobStatus::Running);
+    assert_eq!(e.resync_state(e.a).await.last_done_at, None);
+
+    held.gate.send_replace(true);
+    wait_until("the resync job", MAX, || async {
+        e.job(job).await.status != JobStatus::Running
+    })
+    .await;
+    assert_eq!(e.job(job).await.status, JobStatus::Succeeded);
+    assert!(e.resync_state(e.a).await.last_done_at.is_some());
+    let category: Option<String> = sqlx::query_scalar(
+        "SELECT category FROM mails WHERE account_id = ? AND provider_id = 'a-old-1'",
+    )
+    .bind(e.a.get())
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(category.as_deref(), Some("work"));
+    let calls = e.pa.inner.calls();
+    assert!(
+        calls.iter().any(|c| c == "set_tag a-old-1 Some(\"work\")"),
+        "{calls:?}"
+    );
+
+    e.stop(sync, resync).await;
 }
