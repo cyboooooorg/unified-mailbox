@@ -372,9 +372,9 @@ export interface paths {
         put?: never;
         /**
          * Asks for a full resync of every account: each re-reads its mailbox's
-         *     inventory on its next cycle, even while the sync is paused, then
-         *     checks its labels, classifying the mails stored without a category.
-         *     Requests made before a cycle starts share one job, which takes one
+         *     inventory in the next resync round, even while the sync is paused,
+         *     then checks its labels, classifying the mails stored without a
+         *     category. Requests made before a resync round starts share one job, which takes one
          *     step per account and sums the accounts' counters (`new`, `moved`,
          *     `read`, `gone`, `back`, `inventory_cut`, `inventory_failed`,
          *     `labeled`, `adopted`, `classified`, `unclassified`, `simulated`,
@@ -967,7 +967,10 @@ export interface components {
             next_sync_at: string | null;
             /** @description The automatic sync is paused, for every device. */
             paused: boolean;
-            /** @description A cycle is running. */
+            /**
+             * @description A sync cycle (the incremental passes) is running. A resync round
+             *     running on its own does not count.
+             */
             running: boolean;
         };
         /** @description A new tag. */
