@@ -8,6 +8,11 @@ mod resync;
 mod sync;
 mod system;
 
+#[cfg(test)]
+mod loops_e2e;
+#[cfg(test)]
+mod test_logs;
+
 use std::collections::BTreeSet;
 use std::fs::DirBuilder;
 use std::path::Path;

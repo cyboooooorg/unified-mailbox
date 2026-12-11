@@ -121,8 +121,6 @@ async fn round(deps: &Deps, stop: &WatchStop) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::sync::Once;
     use std::time::Duration;
 
     use application::sync::{RequestResync, ResyncJob};
@@ -131,51 +129,7 @@ mod tests {
     use super::*;
     use crate::sync::STOP_GRACE;
     use crate::sync::tests::{Setup, advance, settle, setup, t0};
-
-    // Logs: one global subscriber, writing into a buffer per thread (the
-    // tests run the loop on their own thread).
-    thread_local! {
-        static LOGS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    }
-
-    #[derive(Clone, Copy)]
-    struct ThreadLogs;
-
-    impl std::io::Write for ThreadLogs {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            LOGS.with(|logs| logs.borrow_mut().extend_from_slice(bytes));
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ThreadLogs {
-        type Writer = ThreadLogs;
-
-        fn make_writer(&'a self) -> ThreadLogs {
-            *self
-        }
-    }
-
-    fn capture_logs() {
-        static ONCE: Once = Once::new();
-        ONCE.call_once(|| {
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(ThreadLogs)
-                .with_ansi(false)
-                .with_max_level(tracing::Level::INFO)
-                .finish();
-            tracing::subscriber::set_global_default(subscriber).unwrap();
-        });
-        LOGS.with(|logs| logs.borrow_mut().clear());
-    }
-
-    fn logs() -> String {
-        LOGS.with(|logs| String::from_utf8(logs.borrow().clone()).unwrap())
-    }
+    use crate::test_logs::{capture_logs, logs};
 
     impl Setup {
         fn spawn_resync(&self) -> JoinHandle<()> {
