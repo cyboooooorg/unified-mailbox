@@ -121,9 +121,10 @@ pub struct LabelRow {
     pub subject: String,
 }
 
-/// A stored mail as the label check re-reads it just before a label
-/// write: the live provider id, location and category, and whether the
-/// row is gone or has an action pending.
+/// A stored mail as the label check re-reads it just before it fetches a
+/// mail to classify or writes a label: the live provider id, location
+/// and category, whether the row is gone or has an action pending, and
+/// when the server last acted on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LabelTarget {
     pub provider_id: ProviderMailId,
@@ -134,6 +135,9 @@ pub struct LabelTarget {
     pub gone: bool,
     /// An action on the mail is still pending.
     pub pending: bool,
+    /// When the server last recorded an action on the mail
+    /// (`record_action`, never reconciliation); `None` when it never did.
+    pub touched_at: Option<DateTime<Utc>>,
 }
 
 /// The answer of a late classification, to store on a mail that has none.
@@ -255,7 +259,7 @@ pub trait MailRepository: Send + Sync {
 
     /// One page of the mails the label check looks at, in id order, at
     /// most `limit`, with an id greater than `after` and at most
-    /// `up_to` (the run's ceiling, see [`MailRepository::last_id`]):
+    /// `up_to` (the pass's ceiling, see [`MailRepository::last_id`]):
     /// received at or after `since`, outside the trash, not gone, not
     /// pending.
     async fn label_rows(
@@ -268,14 +272,19 @@ pub trait MailRepository: Send + Sync {
     ) -> Result<Vec<LabelRow>, RepositoryError>;
 
     /// The largest id among the account's rows, in any state; `None`
-    /// when it has none. The label check takes it as its ceiling before
-    /// it starts, so mails stored during the run are left to the next
-    /// one.
+    /// when it has none. The label check reads it at the start of each
+    /// pass, before its label listing, as that pass's ceiling: mails
+    /// stored during the pass are left to the next pass (after a run's
+    /// last pass, that run does not check them: `ProcessMail` labelled
+    /// them).
     async fn last_id(&self, account: AccountId) -> Result<Option<MailId>, RepositoryError>;
 
     /// The current state of one row, for the label check to re-read
-    /// under the account lock before it writes a label. `None` when the
-    /// row no longer exists.
+    /// before it fetches a mail to classify or writes a label: the check
+    /// runs beside the account's incremental passes, without the account
+    /// lock. Carries `touched_at`, for the check to leave a row the
+    /// server acted on since its label listing. `None` when the row no
+    /// longer exists.
     async fn label_target(&self, id: MailId) -> Result<Option<LabelTarget>, RepositoryError>;
 
     /// Sets the category to `key` when the stored one still equals

@@ -267,6 +267,9 @@ struct Run<'a> {
     /// The largest mail id of the account when the check started, read
     /// before the listing: the walk stops there. `None`: no mail.
     up_to: Option<MailId>,
+    /// When the listing was asked for: a row the server acted on at or
+    /// after it may carry a label the listing does not show.
+    listed_at: DateTime<Utc>,
     /// Set when the listing was read; `None` when it failed.
     carried: Option<(HashMap<ProviderMailId, String>, bool)>,
     ended: Option<MailProviderError>,
@@ -302,6 +305,7 @@ impl<'a> Run<'a> {
             blocked: false,
             after,
             up_to: None,
+            listed_at: deps.clock.now(),
             carried: None,
             ended: None,
         };
@@ -310,6 +314,7 @@ impl<'a> Run<'a> {
         // that label. Left to the next pass, whose listing follows it.
         run.up_to = deps.mails.last_id(account.id).await?;
         let keys: Vec<TagKey> = run.tags.iter().map(|tag| tag.key.clone()).collect();
+        run.listed_at = deps.clock.now();
         match provider.tagged(&keys).await {
             Ok(tagged) => {
                 run.carried = Some((tagged.items.into_iter().collect(), tagged.complete));
@@ -456,7 +461,7 @@ impl<'a> Run<'a> {
         // Only a written label counts toward the cap: a failed or skipped
         // write does not, and the walk moves on.
         let labeled = self.counts.labeled;
-        let step = self.label(row.id, key).await?;
+        let step = self.label(row.id, key, Some(self.listed_at)).await?;
         if self.counts.labeled > labeled {
             self.relabels += 1;
         }
@@ -472,15 +477,29 @@ impl<'a> Run<'a> {
     /// provider id. The write is skipped, and nothing counted, when the
     /// row is gone or deleted, in the trash, has an action pending, or no
     /// longer has the category `key`: whoever changed it owns the label.
-    async fn label(&mut self, id: MailId, key: &TagKey) -> Result<Step, RepositoryError> {
+    ///
+    /// A relabel passes `listed`, when the label listing was asked for:
+    /// a row the server acted on at or after it (`touched_at`) was
+    /// labelled by that writer after the listing, which cannot show it,
+    /// and is skipped too. The label of a mail the check just classified
+    /// passes `None`: the check stored that category itself.
+    async fn label(
+        &mut self,
+        id: MailId,
+        key: &TagKey,
+        listed: Option<DateTime<Utc>>,
+    ) -> Result<Step, RepositoryError> {
         let Some(target) = self.deps.mails.label_target(id).await? else {
             return Ok(Step::Next);
         };
         let expected = Category::Tag(key.clone());
+        let touched_since =
+            listed.is_some_and(|listed| target.touched_at.is_some_and(|touched| touched >= listed));
         if target.gone
             || target.pending
             || target.location == Location::Trash
             || target.category.as_ref() != Some(&expected)
+            || touched_since
         {
             return Ok(Step::Next);
         }
@@ -506,10 +525,18 @@ impl<'a> Run<'a> {
         if self.classifications >= self.deps.sync_policy.index_per_cycle {
             return Ok(Step::Stop);
         }
+        // Read again, as before a label write: the row may have moved,
+        // left or got an action pending since its page was read.
+        let Some(target) = self.deps.mails.label_target(row.id).await? else {
+            return Ok(Step::Next);
+        };
+        if target.gone || target.pending || target.location == Location::Trash {
+            return Ok(Step::Next);
+        }
         // One sync slot per mail, as indexing takes, from the fetch to
         // the label.
         let _slot = self.deps.sync.slots.acquire().await;
-        let fetched = match self.provider.fetch(&row.provider_id).await {
+        let fetched = match self.provider.fetch(&target.provider_id).await {
             Ok(fetched) => fetched,
             Err(MailProviderError::NotFound) => return Ok(Step::Next),
             Err(
@@ -525,7 +552,7 @@ impl<'a> Run<'a> {
         let request = classify_request(&fetched, body, self.tags.clone(), self.language);
         let judgment = match judge(
             self.deps,
-            (self.account.id, row.provider_id.clone()),
+            (self.account.id, target.provider_id.clone()),
             &request,
         )
         .await
@@ -609,7 +636,7 @@ impl<'a> Run<'a> {
                 if fetched.meta.location != Location::Trash
                     && self.mode.applies(ActionOrigin::Reclassify) =>
             {
-                self.label(row.id, &key).await
+                self.label(row.id, &key, None).await
             }
             _ => Ok(Step::Next),
         }
@@ -2024,6 +2051,115 @@ pub(crate) mod tests {
         // owns the label.
         not_labelled_when(|mails, id| mails.edit(id, |mail, _| mail.category = tagged("news")))
             .await;
+    }
+
+    #[tokio::test]
+    async fn no_relabel_on_a_row_touched_since_the_listing() {
+        // `ProcessMail` labelled it and recorded its action after the
+        // check listed the labels (at `t0`, the fixture's clock): the
+        // listing predates that label, the writer owns it.
+        not_labelled_when(|mails, id| mails.edit(id, |_, now| now.touched_at = Some(t0()))).await;
+    }
+
+    #[tokio::test]
+    async fn relabel_of_a_row_touched_before_the_listing() {
+        let f = checking().await;
+        let id = stored(&f, "m1", tagged("work"), None).await;
+        f.mails.edit(id, |_, now| {
+            now.touched_at = Some(t0() - TimeDelta::seconds(1));
+        });
+        let counts = done(&f, false).await;
+        assert_eq!(set_tags(&f), ["set_tag m1 Some(\"work\")"]);
+        assert_eq!(counts.labeled, 1);
+    }
+
+    #[tokio::test]
+    async fn classified_mail_touched_since_the_listing_is_labelled() {
+        // The touched rule is the relabel's: a mail the check classified
+        // itself gets its label whatever its `touched_at`.
+        let f = checking().await;
+        let id = stored(&f, "m1", None, None).await;
+        f.mails.edit(id, |_, now| now.touched_at = Some(t0()));
+        f.classifier.push(answer("work"));
+        let counts = done(&f, true).await;
+        assert_eq!(set_tags(&f), ["set_tag m1 Some(\"work\")"]);
+        assert_eq!(
+            counts,
+            LabelCounts {
+                classified: 1,
+                labeled: 1,
+                ..LabelCounts::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn classification_fetches_the_current_provider_id() {
+        let f = checking().await;
+        let id = stored(&f, "m1", None, None).await;
+        let provider = f.provider.clone();
+        f.mails.after_label_rows(move |mails| {
+            // Moved by an incremental pass: a new provider id.
+            provider.insert(mail("m1-new", Location::Inbox, received()));
+            mails.edit(id, |_, now| {
+                now.provider_id = ProviderMailId::new("m1-new").unwrap()
+            });
+        });
+        f.classifier.push(answer("work"));
+        let counts = done(&f, true).await;
+        let fetches: Vec<String> = f
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("fetch"))
+            .collect();
+        assert_eq!(fetches, ["fetch m1-new"]);
+        assert_eq!(set_tags(&f), ["set_tag m1-new Some(\"work\")"]);
+        assert_eq!(counts.classified, 1);
+        assert_eq!(counts.labeled, 1);
+    }
+
+    /// Stores `m0` unclassified, changes it with `edit` once its page was
+    /// read, and checks it is neither fetched nor classified, and nothing
+    /// counted.
+    async fn not_classified_when(edit: impl FnOnce(&InMemoryMails, MailId) + Send + 'static) {
+        let f = checking().await;
+        let id = stored(&f, "m0", None, None).await;
+        f.mails.after_label_rows(move |mails| edit(mails, id));
+        f.classifier.push(answer("work"));
+        let counts = done(&f, true).await;
+        assert!(
+            !f.calls().iter().any(|c| c.starts_with("fetch")),
+            "{:?}",
+            f.calls()
+        );
+        assert!(f.classifier.requests().is_empty());
+        assert_eq!(counts, LabelCounts::default());
+    }
+
+    #[tokio::test]
+    async fn no_classification_of_a_row_gone_since() {
+        not_classified_when(|mails, id| mails.edit(id, |_, now| now.gone_since = Some(t0()))).await;
+    }
+
+    #[tokio::test]
+    async fn no_classification_of_a_row_deleted_since() {
+        not_classified_when(|mails, id| mails.remove(id)).await;
+    }
+
+    #[tokio::test]
+    async fn no_classification_of_a_row_moved_to_the_trash_since() {
+        not_classified_when(|mails, id| mails.edit(id, |_, now| now.location = Location::Trash))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn no_classification_of_a_row_pending_since() {
+        not_classified_when(|mails, id| {
+            mails.edit(id, |mail, _| {
+                mail.action_status = Some(domain::ActionStatus::Pending);
+            });
+        })
+        .await;
     }
 
     #[tokio::test]

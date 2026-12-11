@@ -2678,6 +2678,7 @@ impl MailRepository for InMemoryMails {
             category: mail.category.clone(),
             gone: now.gone_since.is_some(),
             pending: result.is_none() && mail.action_status == Some(domain::ActionStatus::Pending),
+            touched_at: now.touched_at,
         }))
     }
 
@@ -3897,8 +3898,43 @@ mod label_fakes_tests {
         assert!(target.gone && !target.pending);
         assert_eq!(target.location, Location::Inbox);
         let target = repo.label_target(second).await.unwrap().unwrap();
-        assert!(!target.gone);
+        assert!(!target.gone && !target.pending);
         assert_eq!(target.location, Location::Archive);
+        assert_eq!(target.category, None);
+        assert_eq!(target.touched_at, None);
+
+        // Categorised, then moved by `ProcessMail`: `record_action` sets
+        // the new id and `touched_at`.
+        repo.edit(second, |mail, _| mail.category = Some(Category::Unknown));
+        let at = t0() + TimeDelta::hours(1);
+        repo.record_action(
+            second,
+            ports::ActionResult {
+                status: ActionStatus::Applied,
+                location: Location::Trash,
+                provider_id: ProviderMailId::new("m2-moved").unwrap(),
+                review: None,
+                at,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let target = repo.label_target(second).await.unwrap().unwrap();
+        assert_eq!(target.category, Some(Category::Unknown));
+        assert_eq!(target.touched_at, Some(at));
+        assert_eq!(target.location, Location::Trash);
+        assert_eq!(target.provider_id.as_str(), "m2-moved");
+
+        let pending = NewMail {
+            action: Some(domain::PlannedAction::Junk),
+            action_status: Some(ActionStatus::Pending),
+            ..new_mail("m3", Location::Inbox)
+        };
+        let Inserted::Stored(pending) = repo.insert(pending, None).await.unwrap() else {
+            panic!("not stored");
+        };
+        assert!(repo.label_target(pending).await.unwrap().unwrap().pending);
         assert_eq!(repo.label_target(MailId::new(999)).await.unwrap(), None);
     }
 

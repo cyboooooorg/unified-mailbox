@@ -502,24 +502,41 @@ impl MailRepository for Store {
     }
 
     async fn label_target(&self, id: MailId) -> Result<Option<LabelTarget>, RepositoryError> {
-        type Row = (String, String, Option<String>, Option<String>, bool, bool);
+        type Row = (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            bool,
+            bool,
+            Option<String>,
+        );
         let row: Option<Row> = sqlx::query_as(
             "SELECT provider_id, location, folder_path, category, gone_since IS NOT NULL, \
-             action_status IS 'pending' FROM mails WHERE id = ?",
+             action_status IS 'pending', touched_at FROM mails WHERE id = ?",
         )
         .bind(id.get())
         .fetch_optional(self.read())
         .await
         .map_err(fail)?;
-        row.map(|(provider_id, location, path, category, gone, pending)| {
-            Ok(LabelTarget {
-                provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
-                location: Location::from_stored(&location, path.as_deref()).map_err(fail)?,
-                category: category.as_deref().map(category_from_code).transpose()?,
-                gone,
-                pending,
-            })
-        })
+        row.map(
+            |(provider_id, location, path, category, gone, pending, touched)| {
+                Ok(LabelTarget {
+                    provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
+                    location: Location::from_stored(&location, path.as_deref()).map_err(fail)?,
+                    category: category.as_deref().map(category_from_code).transpose()?,
+                    gone,
+                    pending,
+                    touched_at: touched
+                        .as_deref()
+                        .map(|raw| {
+                            from_db(raw)
+                                .ok_or_else(|| RepositoryError("stored time is invalid".into()))
+                        })
+                        .transpose()?,
+                })
+            },
+        )
         .transpose()
     }
 
@@ -1750,6 +1767,7 @@ mod tests {
                 category: Some(tag("work")),
                 gone: false,
                 pending: false,
+                touched_at: None,
             }
         );
 
@@ -1758,6 +1776,13 @@ mod tests {
 
         let pending = stored(&store, a, "pending").await;
         assert!(store.label_target(pending).await.unwrap().unwrap().pending);
+        store
+            .record_action(pending, result(Location::Junk, None), None)
+            .await
+            .unwrap();
+        let target = store.label_target(pending).await.unwrap().unwrap();
+        assert!(!target.pending);
+        assert_eq!(target.touched_at, Some(t0()));
 
         assert_eq!(
             store.label_target(MailId::new(i64::MAX)).await.unwrap(),

@@ -141,6 +141,26 @@ ceiling.
   (neither `labeled` nor `label_failed`) and does not use the relabel
   cap; for `Classify`, the classification itself stays counted
   `classified`.
+  A `Relabel` is also skipped when the re-read row was touched
+  (`touched_at`, set only by `record_action`) at or after the time the
+  check asked for its `tagged` listing: that writer labelled the mail
+  after the listing, which cannot show it. This closes the window the
+  ceiling leaves: an incremental pass inserts a mail as pending (below
+  the ceiling), the check lists the labels, then `ProcessMail` labels
+  the mail and records its action, and the page reads it with its
+  category and no label in the listing. The label written after a
+  `Classify` is not subject to this rule: the check stored that
+  category itself (compare-and-set on `category IS NULL`).
+  Before the fetch of a `Classify` step, the row is re-read too: gone,
+  deleted, pending or in the trash, it is skipped (no fetch, no
+  classifier call, nothing counted); otherwise it is fetched, and its
+  failures keyed, with its current `provider_id`.
+  Accepted windows: a mail moved by the user (reconciliation does not
+  set `touched_at`) between the `tagged` listing and its page read can
+  still get a redundant, idempotent `set_tag`, counted `labeled`; and a
+  move between the re-read and `set_tag` cannot be closed without the
+  lock (the write then fails on a stale id on providers whose ids
+  change, counted `label_failed`).
 - **An id ceiling per pass**: when the check starts its walk, it reads
   the largest mail id of the account and walks only rows with
   `id <= ceiling`. Rows inserted afterwards by a concurrent incremental
@@ -215,6 +235,11 @@ ceiling.
 - `label` (the one place that calls `set_tag`) takes the row id and
   the key, re-reads the row (`mails.label_target(id)`), applies the
   skip rules above, then calls `set_tag` with the fresh `provider_id`.
+  The check notes the time just before its `tagged` call; a relabel
+  passes it to `label` for the touched rule, the label after a
+  classification does not.
+- A `Classify` step re-reads the row before its fetch and fetches the
+  fresh `provider_id`.
 
 ### `ports`: `MailRepository`
 
@@ -222,8 +247,8 @@ ceiling.
 - `last_id(account) -> Option<MailId>`: the largest id of the account's
   rows (`None`: no row, the check has nothing to walk).
 - `label_target(id) -> Option<LabelTarget>`, with `LabelTarget {
-  provider_id, location, category, gone: bool, pending: bool }`:
-  `None` when the row no longer exists.
+  provider_id, location, category, gone: bool, pending: bool,
+  touched_at }`: `None` when the row no longer exists.
 
 ### `sqlite`
 
@@ -261,7 +286,13 @@ hold a provider call, `FixedClock`).
   - moved to the trash, marked gone, deleted, pending, category changed
     → no `set_tag`, nothing counted, the relabel cap untouched; for a
     classified mail, `classified` still counted;
+  - touched (`touched_at`) at or after the listing time → no `set_tag`
+    for a relabel, nothing counted; touched before it → written; a
+    mail the check classified is labelled whatever its `touched_at`;
   - unchanged row → written as today.
+- Re-read before a classification: a `provider_id` changed after the
+  page read → fetched with the new id; gone, deleted, pending or in
+  the trash since → no fetch, no classifier call, nothing counted.
 - Ceiling: a row inserted after the ceiling was read (from inside
   `tagged`) is not walked by that pass; the next pass walks it and
   finds its label (`Nothing`).
@@ -269,7 +300,8 @@ hold a provider call, `FixedClock`).
   reconnection and stores the cursor; `Unavailable` sets `retry_at`;
   no second `record_sync` in either case.
 - SQLite: `label_rows` with `up_to`, `last_id` (empty account, other
-  accounts' rows ignored), `label_target` (each field, missing row).
+  accounts' rows ignored), `label_target` (each field, `touched_at`
+  after `record_action`, missing row).
 - The existing label check, stall and resync tests keep passing,
   updated only where the order (lock mirror and pass record before the
   check) is observable.
