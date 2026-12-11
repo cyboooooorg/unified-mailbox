@@ -1532,6 +1532,52 @@ mod tests {
         assert!(state.started_at.is_some() && state.inventoried_at.is_some());
     }
 
+    /// Raised once the provider was asked for a listing: the stop cuts
+    /// the pass's incremental listing.
+    struct StopOnListed(Arc<FakeMailProvider>);
+
+    impl StopSignal for StopOnListed {
+        fn stopped(&self) -> bool {
+            self.0.calls().iter().any(|c| c.starts_with("list "))
+        }
+    }
+
+    /// A run in its label check with an unclassified mail: the pass's
+    /// listing `fails`, or is cut by `stop`, and the check does not run.
+    async fn check_skipped_when(fail: bool, stop: &dyn Fn(&Fixture) -> Box<dyn StopSignal>) {
+        let f = checking().await;
+        let done = stored(&f, "m1", tagged("work"), Some("work")).await;
+        stored(&f, "m2", None, None).await;
+        in_label_check(&f, true, Some(done));
+        if fail {
+            f.provider.fail_on("list Inbox", unavailable(None));
+        }
+        f.classifier.push(answer("work"));
+        let stop = stop(&f);
+        ResyncAll::new(f.deps.clone())
+            .execute(stop.as_ref())
+            .await
+            .unwrap();
+        assert!(
+            f.calls().iter().any(|c| c.starts_with("list Inbox")),
+            "{:?}",
+            f.calls()
+        );
+        assert_eq!(tagged_calls(&f), 0);
+        assert!(f.classifier.requests().is_empty());
+        assert_eq!(f.resync.state(f.id()).label_after, Some(done));
+    }
+
+    #[tokio::test]
+    async fn ended_pass_skips_the_label_check() {
+        check_skipped_when(true, &|_| Box::new(StopFlag::new())).await;
+    }
+
+    #[tokio::test]
+    async fn cut_pass_skips_the_label_check() {
+        check_skipped_when(false, &|f| Box::new(StopOnListed(f.provider.clone()))).await;
+    }
+
     // A classifier that stays blocked (#128): the bound,
     // `SyncPolicy::label_stall`, is 6 hours in the fixture.
 
