@@ -587,7 +587,7 @@ export interface components {
          * @description What was done.
          * @enum {string}
          */
-        AuditActionDto: "created" | "updated" | "deleted" | "added" | "removed" | "paired" | "revoked" | "purged" | "reconnected" | "disconnected" | "classified" | "moved" | "rescued" | "locked" | "unlocked" | "pruned";
+        AuditActionDto: "created" | "updated" | "deleted" | "added" | "removed" | "paired" | "revoked" | "purged" | "reconnected" | "disconnected" | "classified" | "moved" | "rescued" | "locked" | "unlocked" | "pruned" | "classification_abandoned";
         /** @description Who made a change, as it was when the change was made. */
         AuditActorDto: {
             /**

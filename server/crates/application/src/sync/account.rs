@@ -630,7 +630,7 @@ impl SyncAccount {
         }
         // Set when the pass started the run, or given when it resumes.
         let started_at = full.started_at.unwrap_or_else(|| deps.clock.now());
-        deps.resync.done(id, started_at).await?;
+        deps.resync.done(id, started_at, None).await?;
         full.done = true;
         // The inventory and the label check log their own counters.
         info!(account = id.get(), new, "sync: resync done");

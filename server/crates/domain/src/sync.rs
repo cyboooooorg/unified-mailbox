@@ -54,6 +54,9 @@ pub struct SyncPolicy {
     /// Time between two full resyncs of an account; `None` runs one only
     /// when asked.
     pub resync_interval: Option<Duration>,
+    /// How long a requested resync waits for an unavailable classifier
+    /// before its label check goes on without it.
+    pub label_stall: Duration,
 }
 
 impl SyncPolicy {
@@ -89,6 +92,7 @@ mod tests {
             index_days,
             index_per_cycle: 200,
             resync_interval: Some(Duration::from_secs(24 * 3600)),
+            label_stall: Duration::from_secs(6 * 3600),
         }
     }
 

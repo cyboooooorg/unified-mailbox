@@ -2066,7 +2066,8 @@
           "rescued",
           "locked",
           "unlocked",
-          "pruned"
+          "pruned",
+          "classification_abandoned"
         ]
       },
       "AuditActorDto": {

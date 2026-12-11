@@ -68,6 +68,9 @@ environment variable.
 - 0015 rebuilds `audit` as 0011 did, with the `pruned` action added
   (rows copied, indexes recreated), and adds the prune columns of
   `resync` (see Resync state).
+- 0016 rebuilds `audit` again with the `classification_abandoned` action
+  added, and adds the classifier stall columns of `resync` (see Resync
+  state).
 - `build.rs` makes cargo rebuild the crate when a migration file is
   added, since `sqlx::migrate!` does not watch the directory on stable.
 
@@ -262,6 +265,13 @@ NULL DEFAULT 0`). `start` and `done` leave them alone.
   the stored prune is `suspended` with that many missing mails, and
   writes its audit entry in the same transaction; otherwise it writes
   nothing and returns `false`.
+- The classifier stall of the run in progress (0016):
+  `label_stalled_since`, `label_abandon_cause` (`permanent` or
+  `stalled`) and `label_abandon_detail`, all nullable. `label_stalled`
+  and `label_abandoned` write only while a run is in progress; a fresh
+  `start` and `done` clear them; `clear_label_stalls` clears the
+  stall of every row, never the abandon. `done` writes its optional
+  audit entry (`classification_abandoned`) in the same transaction.
 - `get` returns the prune state, with `pruned_total` as its `total`,
   once `prune_status` is set; `None` before. A first run cut after
   removing rows leaves `None` until a run ends: its total shows then.

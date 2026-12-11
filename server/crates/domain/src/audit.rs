@@ -89,6 +89,8 @@ coded_enum! {
         Locked => "locked",
         Unlocked => "unlocked",
         Pruned => "pruned",
+        /// The classifier gave up on mails a resync asked it about.
+        ClassificationAbandoned => "classification_abandoned",
     }
 }
 
@@ -454,6 +456,7 @@ mod tests {
             "purged",
             "reconnected",
             "disconnected",
+            "classification_abandoned",
         ];
         for code in actions {
             assert_eq!(AuditAction::from_code(code).unwrap().code(), code);

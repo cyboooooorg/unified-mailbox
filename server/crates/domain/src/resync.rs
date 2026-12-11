@@ -25,6 +25,49 @@ pub struct ResyncState {
     pub label_after: Option<MailId>,
     /// How the last prune ended; `None` until a run writes one.
     pub prune: Option<PruneState>,
+    /// Since when the label check of the run in progress waits for an
+    /// unavailable classifier; `None` while it does not.
+    pub label_stalled_since: Option<DateTime<Utc>>,
+    /// Why the label check of the run in progress stopped asking the
+    /// classifier; `None` while it still does.
+    pub label_abandoned: Option<LabelAbandon>,
+}
+
+/// Why a label check stopped asking the classifier. Not to be confused
+/// with `ResyncStatus::Abandoned` (an account that cannot be read).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbandonCause {
+    /// The classifier refused for good (bad key, no access).
+    Permanent,
+    /// It stayed unavailable for the whole `SyncPolicy::label_stall`.
+    Stalled,
+}
+
+impl AbandonCause {
+    /// The stable code stored.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Permanent => "permanent",
+            Self::Stalled => "stalled",
+        }
+    }
+
+    /// The cause of a code; `None` for an unknown one.
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "permanent" => Some(Self::Permanent),
+            "stalled" => Some(Self::Stalled),
+            _ => None,
+        }
+    }
+}
+
+/// The end of a label check's questions to the classifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabelAbandon {
+    pub cause: AbandonCause,
+    /// What the classifier last said, for the audit entry.
+    pub detail: Option<String>,
 }
 
 /// What the sync loop does about the resync now.
@@ -82,6 +125,16 @@ mod tests {
     use chrono::TimeZone;
 
     const DAY: Duration = Duration::from_secs(24 * 3600);
+
+    #[test]
+    fn abandon_cause_codes_round_trip() {
+        for cause in [AbandonCause::Permanent, AbandonCause::Stalled] {
+            assert_eq!(AbandonCause::from_code(cause.code()), Some(cause));
+        }
+        assert_eq!(AbandonCause::Permanent.code(), "permanent");
+        assert_eq!(AbandonCause::Stalled.code(), "stalled");
+        assert_eq!(AbandonCause::from_code("other"), None);
+    }
 
     fn at(day: u32, hour: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 3, day, hour, 0, 0).unwrap()
