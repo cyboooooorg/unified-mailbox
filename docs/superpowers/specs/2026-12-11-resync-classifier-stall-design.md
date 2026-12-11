@@ -38,7 +38,8 @@ leaves a trace the user can find.
   network, timeout) gets a bounded wait.
 - A long check that makes progress is never cut: the bound measures how
   long the classifier has been blocked, not how long the phase lasts.
-- A sync pause by the user does not count toward the bound.
+- Lifting a sync pause restarts the wait: a long pause never ends a
+  check by itself.
 - The user can see that a check ended without the classifier: in the
   job's counters and in the audit log.
 
@@ -129,15 +130,21 @@ not exist yet.
 - **Giving up is sticky for the run** (call made while writing the
   spec): a pass that gives up can still stop before the end of the
   window (the relabel cap, a cut, a provider error). The decision is
-  stored (column `label_abandoned`, the cause code, same migration) so
+  stored (columns `label_abandon_cause` and `label_abandon_detail`,
+  same migration) so
   the next passes of the run go on without the classifier, even if it
   came back, and the abandon is counted once, when the run is done.
 - **A permanent error** ends the check at once, with no bound.
 - **The user's pause** (`settings.sync_paused`, the only user pause;
-  there is no user pause of the classifier): no round runs while it is
-  set, and lifting it clears every account's `label_stalled_since`, so
-  the first round after a long pause does not end a check that had just
-  started waiting.
+  there is no user pause of the classifier): the resync loop runs no
+  automatic round while it is set, and lifting it clears every
+  account's `label_stalled_since`, so the first round after a long
+  pause does not end a check that had just started waiting. A round a
+  new request starts during the pause (the loop runs one for an
+  unstarted job) is a normal round: two requests made more than the
+  bound apart, during one pause, with the classifier down, end the
+  check (call made at the branch review: the user asked again). A
+  failure to clear the stalls is logged and does not stop the wakes.
 - **The end:** the walk goes on in "no classifier" mode, the way it
   does after a spent budget: adoptions and relabels apply, every mail
   that needed the classifier counts `unclassified`, the run reaches
@@ -211,7 +218,10 @@ classifies (`classify = true`):
   a provider end) clears `stalled_since` when it classified at least
   one mail, else leaves it.
 - **Giving up** at the start of a pass: the check lists the labels and
-  walks the window as usual, without calling the classifier. Mid-walk:
+  walks the window as usual, without calling the classifier; the
+  abandon is decided only when a mail needs the classifier (a window
+  with nothing to classify ends `Done` with no abandon, no audit
+  entry). Mid-walk:
   the mail that was deferred and every later mail that needs the
   classifier take the spent-budget branch (`unclassified += 1`,
   `Step::Next`). The check returns the cause (`Permanent` or
@@ -268,8 +278,10 @@ Lifting the pause (paused → not paused) calls
 ### `sqlite`
 
 - Migration `0016_label_stall.sql`: columns `label_stalled_since`
-  (same encoding as the other timestamps), `label_abandoned` (cause
-  code) and `label_abandoned_detail` on `resync`.
+  (same encoding as the other timestamps), `label_abandon_cause` and
+  `label_abandon_detail` on `resync`; the `audit` table is rebuilt (as
+  in 0015) so its action check accepts `classification_abandoned`,
+  which also adds the value to the API's `AuditActionDto`.
 - `get` reads them; `start` of a fresh run and `done` clear them;
   `label_abandoned` writes the cause;
   `label_stalled` writes it; `clear_label_stalls` clears every row;
@@ -298,8 +310,8 @@ full resync spec and from Mailbot, which never waits).
   `authentication_failed`, `billing_error`, API key source permanent;
   usage limit, timeout transient).
 - Gate: a permanent error pauses with `permanent`; a later transient
-  error makes it transient; success clears it; `GateError::Paused`
-  carries it.
+  error makes it transient; success after the pause clears it, success
+  during a running pause keeps it; `pause()` exposes it.
 - Label check:
   - blocked at the start, `stalled_since = None` → `Continue`, stored
     `now`;
