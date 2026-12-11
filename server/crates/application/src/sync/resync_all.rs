@@ -1734,6 +1734,46 @@ mod tests {
         assert_eq!(detail(&entries[0], "unclassified"), Some(1u64.into()));
     }
 
+    #[tokio::test]
+    async fn abandon_stored_by_a_failed_pass_ends_the_run_on_a_later_one() {
+        let f = checking().await;
+        // A full page given up on at its first mail, then one mail to
+        // adopt: reading its page fails the pass after the checkpoint
+        // that stored the abandon.
+        for i in 0..1_000 {
+            stored(&f, &format!("m{i}"), None, None).await;
+        }
+        let adopted = stored(&f, "last", None, Some("news")).await;
+        f.classifier.push(refused_for_good());
+        request(&f).await;
+        f.mails.after_label_rows(|mails| {
+            mails.after_label_rows(|mails| mails.fail_next(RepositoryError("disk".into())));
+        });
+        // The pass fails: the round reports it, the run goes on.
+        round(&f).await.unwrap();
+        let state = f.resync.state(f.id());
+        assert_eq!(
+            state.label_abandoned.map(|a| a.cause),
+            Some(domain::AbandonCause::Permanent)
+        );
+        assert!(state.last_done_at.is_none());
+        assert!(abandons(&f).is_empty());
+
+        // The classifier is back: the run does not ask it again, and
+        // ends given up.
+        f.clock.set(t0() + hours(1));
+        f.classifier.push(answer("work"));
+        round(&f).await.unwrap();
+        assert_eq!(f.classifier.requests().len(), 1);
+        assert_eq!(category(&f, adopted), tagged("news"));
+        let entries = abandons(&f);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(detail(&entries[0], "cause"), Some("permanent".into()));
+        let state = f.resync.state(f.id());
+        assert!(state.last_done_at.is_some());
+        assert_eq!(state.label_abandoned, None);
+    }
+
     // Run ends of the label check.
 
     /// Raises the stop once the labels were listed.

@@ -3,7 +3,8 @@
 
 use chrono::{DateTime, Utc};
 use domain::{
-    AbandonCause, AccountId, AuditEntry, LabelAbandon, MailId, PruneState, PruneStatus, ResyncState,
+    AbandonCause, AccountId, AuditEntry, LabelAbandon, LabelCheckpoint, MailId, PruneState,
+    PruneStatus, ResyncState,
 };
 use ports::{RepositoryError, ResyncRepository};
 
@@ -196,51 +197,32 @@ impl ResyncRepository for Store {
         Ok(())
     }
 
-    async fn label_progress(
+    async fn label_checkpoint(
         &self,
         account: AccountId,
-        after: MailId,
+        checkpoint: &LabelCheckpoint,
     ) -> Result<(), RepositoryError> {
+        // Every right-hand side reads the row as it was before the
+        // update, so the abandon's detail still sees the old cause.
         sqlx::query(
-            "UPDATE resync SET label_after = ? \
-             WHERE account_id = ? AND started_at IS NOT NULL",
+            "UPDATE resync SET \
+             label_after = COALESCE(?1, label_after), \
+             label_stalled_since = CASE WHEN ?2 THEN ?3 ELSE label_stalled_since END, \
+             label_abandon_detail = CASE WHEN label_abandon_cause IS NULL AND ?4 IS NOT NULL \
+             THEN ?5 ELSE label_abandon_detail END, \
+             label_abandon_cause = COALESCE(label_abandon_cause, ?4) \
+             WHERE account_id = ?6 AND started_at IS NOT NULL",
         )
-        .bind(after.get())
-        .bind(account.get())
-        .execute(self.write())
-        .await
-        .map_err(fail)?;
-        Ok(())
-    }
-
-    async fn label_stalled(
-        &self,
-        account: AccountId,
-        since: Option<DateTime<Utc>>,
-    ) -> Result<(), RepositoryError> {
-        sqlx::query(
-            "UPDATE resync SET label_stalled_since = ? \
-             WHERE account_id = ? AND started_at IS NOT NULL",
+        .bind(checkpoint.after.map(|after| after.get()))
+        .bind(checkpoint.stalled_since.is_some())
+        .bind(checkpoint.stalled_since.flatten().map(to_db))
+        .bind(checkpoint.abandon.as_ref().map(|a| a.cause.code()))
+        .bind(
+            checkpoint
+                .abandon
+                .as_ref()
+                .and_then(|a| a.detail.as_deref()),
         )
-        .bind(since.map(to_db))
-        .bind(account.get())
-        .execute(self.write())
-        .await
-        .map_err(fail)?;
-        Ok(())
-    }
-
-    async fn label_abandoned(
-        &self,
-        account: AccountId,
-        abandon: &LabelAbandon,
-    ) -> Result<(), RepositoryError> {
-        sqlx::query(
-            "UPDATE resync SET label_abandon_cause = ?, label_abandon_detail = ? \
-             WHERE account_id = ? AND started_at IS NOT NULL",
-        )
-        .bind(abandon.cause.code())
-        .bind(abandon.detail.as_deref())
         .bind(account.get())
         .execute(self.write())
         .await
@@ -412,39 +394,122 @@ mod tests {
         }
     }
 
+    fn checkpoint(
+        after: Option<i64>,
+        stalled_since: Option<Option<DateTime<Utc>>>,
+        abandon: Option<LabelAbandon>,
+    ) -> LabelCheckpoint {
+        LabelCheckpoint {
+            after: after.map(MailId::new),
+            stalled_since,
+            abandon,
+        }
+    }
+
+    /// Stores a stall and an abandon, as the old two writes did.
+    async fn stall_and_abandon(store: &Store, a: AccountId, since: DateTime<Utc>) {
+        let both = checkpoint(None, Some(Some(since)), Some(permanent()));
+        store.label_checkpoint(a, &both).await.unwrap();
+    }
+
     #[tokio::test]
-    async fn label_stall_and_abandon_round_trip() {
+    async fn checkpoint_writes_while_the_run_goes_on() {
         let (store, _dir, a) = store_with_account().await;
-        store.start(a, at(1)).await.unwrap();
-        store.label_stalled(a, Some(at(2))).await.unwrap();
-        store.label_abandoned(a, &permanent()).await.unwrap();
+        let full = checkpoint(Some(7), Some(Some(at(2))), Some(permanent()));
+        // No run: nothing written.
+        store.label_checkpoint(a, &full).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap(), ResyncState::default());
+        // A request alone is not a run.
+        store.request(a, at(1), false).await.unwrap();
+        store.label_checkpoint(a, &full).await.unwrap();
         let state = store.get(a).await.unwrap();
+        assert_eq!(state.label_after, None);
+        assert_eq!(state.label_stalled_since, None);
+        assert_eq!(state.label_abandoned, None);
+
+        store.start(a, at(2)).await.unwrap();
+        store.label_checkpoint(a, &full).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert_eq!(state.label_after, Some(MailId::new(7)));
         assert_eq!(state.label_stalled_since, Some(at(2)));
         assert_eq!(state.label_abandoned, Some(permanent()));
-        store.label_stalled(a, None).await.unwrap();
-        assert_eq!(store.get(a).await.unwrap().label_stalled_since, None);
+
+        // After done: nothing written again.
+        store.done(a, at(2), None).await.unwrap();
+        store.label_checkpoint(a, &full).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert_eq!(state.label_after, None);
+        assert_eq!(state.label_stalled_since, None);
+        assert_eq!(state.label_abandoned, None);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn checkpoint_none_keeps_what_is_stored() {
+        let (store, _dir, a) = store_with_account().await;
+        store.start(a, at(1)).await.unwrap();
+        let full = checkpoint(Some(7), Some(Some(at(2))), Some(permanent()));
+        store.label_checkpoint(a, &full).await.unwrap();
+        let before = store.get(a).await.unwrap();
+        let empty = LabelCheckpoint::default();
+        assert!(empty.is_empty());
+        store.label_checkpoint(a, &empty).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap(), before);
+        // Some(None) clears the stall only.
+        store
+            .label_checkpoint(a, &checkpoint(None, Some(None), None))
+            .await
+            .unwrap();
+        let state = store.get(a).await.unwrap();
+        assert_eq!(state.label_stalled_since, None);
+        assert_eq!(state.label_after, Some(MailId::new(7)));
+        assert_eq!(state.label_abandoned, Some(permanent()));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn checkpoint_never_replaces_an_abandon() {
+        let (store, _dir, a) = store_with_account().await;
+        store.start(a, at(1)).await.unwrap();
+        store
+            .label_checkpoint(a, &checkpoint(None, None, Some(permanent())))
+            .await
+            .unwrap();
         let stalled = LabelAbandon {
             cause: AbandonCause::Stalled,
             detail: None,
         };
-        store.label_abandoned(a, &stalled).await.unwrap();
+        store
+            .label_checkpoint(a, &checkpoint(Some(3), None, Some(stalled.clone())))
+            .await
+            .unwrap();
+        let state = store.get(a).await.unwrap();
+        assert_eq!(state.label_abandoned, Some(permanent()));
+        assert_eq!(state.label_after, Some(MailId::new(3)));
+        // An abandon without detail is stored as such when none is.
+        store.done(a, at(1), None).await.unwrap();
+        store.start(a, at(2)).await.unwrap();
+        store
+            .label_checkpoint(a, &checkpoint(None, None, Some(stalled.clone())))
+            .await
+            .unwrap();
         assert_eq!(store.get(a).await.unwrap().label_abandoned, Some(stalled));
         store.close().await;
     }
 
     #[tokio::test]
-    async fn label_stall_writes_nothing_without_a_run() {
+    async fn label_stall_and_abandon_round_trip() {
         let (store, _dir, a) = store_with_account().await;
-        store.label_stalled(a, Some(at(2))).await.unwrap();
-        store.label_abandoned(a, &permanent()).await.unwrap();
-        assert_eq!(store.get(a).await.unwrap(), ResyncState::default());
-        // A request alone is not a run.
-        store.request(a, at(3), false).await.unwrap();
-        store.label_stalled(a, Some(at(4))).await.unwrap();
-        store.label_abandoned(a, &permanent()).await.unwrap();
+        store.start(a, at(1)).await.unwrap();
+        stall_and_abandon(&store, a, at(2)).await;
         let state = store.get(a).await.unwrap();
-        assert_eq!(state.label_stalled_since, None);
-        assert_eq!(state.label_abandoned, None);
+        assert_eq!(state.label_stalled_since, Some(at(2)));
+        assert_eq!(state.label_abandoned, Some(permanent()));
+        store
+            .label_checkpoint(a, &checkpoint(None, Some(None), None))
+            .await
+            .unwrap();
+        assert_eq!(store.get(a).await.unwrap().label_stalled_since, None);
         store.close().await;
     }
 
@@ -452,8 +517,7 @@ mod tests {
     async fn done_clears_stall_and_abandon_and_writes_the_audit() {
         let (store, _dir, a) = store_with_account().await;
         store.start(a, at(1)).await.unwrap();
-        store.label_stalled(a, Some(at(2))).await.unwrap();
-        store.label_abandoned(a, &permanent()).await.unwrap();
+        stall_and_abandon(&store, a, at(2)).await;
         let entry = AuditEntry::new(
             at(3),
             &Actor::system(domain::SystemTask::Sync),
@@ -496,8 +560,7 @@ mod tests {
     async fn request_during_a_given_up_run_starts_a_clean_run() {
         let (store, _dir, a) = store_with_account().await;
         store.start(a, at(1)).await.unwrap();
-        store.label_stalled(a, Some(at(2))).await.unwrap();
-        store.label_abandoned(a, &permanent()).await.unwrap();
+        stall_and_abandon(&store, a, at(2)).await;
         store.request(a, at(3), true).await.unwrap();
         store.done(a, at(1), None).await.unwrap();
         store.start(a, at(4)).await.unwrap();
@@ -526,8 +589,7 @@ mod tests {
         assert_eq!(state.label_stalled_since, None);
         assert_eq!(state.label_abandoned, None);
         // A run that resumes keeps both.
-        store.label_stalled(a, Some(at(4))).await.unwrap();
-        store.label_abandoned(a, &permanent()).await.unwrap();
+        stall_and_abandon(&store, a, at(4)).await;
         store.start(a, at(5)).await.unwrap();
         let state = store.get(a).await.unwrap();
         assert_eq!(state.label_stalled_since, Some(at(4)));
@@ -545,8 +607,7 @@ mod tests {
         );
         for id in [a, b] {
             store.start(id, at(1)).await.unwrap();
-            store.label_stalled(id, Some(at(2))).await.unwrap();
-            store.label_abandoned(id, &permanent()).await.unwrap();
+            stall_and_abandon(&store, id, at(2)).await;
         }
         store.clear_label_stalls().await.unwrap();
         for id in [a, b] {
@@ -587,17 +648,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn label_progress_is_kept_while_the_run_goes_on() {
+    async fn label_cursor_is_kept_while_the_run_goes_on() {
         let (store, _dir, a) = store_with_account().await;
         // No run: nothing written.
-        store.label_progress(a, MailId::new(7)).await.unwrap();
+        store
+            .label_checkpoint(a, &checkpoint(Some(7), None, None))
+            .await
+            .unwrap();
         assert_eq!(store.get(a).await.unwrap(), ResyncState::default());
         store.request(a, at(1), false).await.unwrap();
-        store.label_progress(a, MailId::new(7)).await.unwrap();
+        store
+            .label_checkpoint(a, &checkpoint(Some(7), None, None))
+            .await
+            .unwrap();
         assert_eq!(store.get(a).await.unwrap().label_after, None);
 
         store.start(a, at(2)).await.unwrap();
-        store.label_progress(a, MailId::new(7)).await.unwrap();
+        store
+            .label_checkpoint(a, &checkpoint(Some(7), None, None))
+            .await
+            .unwrap();
         assert_eq!(
             store.get(a).await.unwrap().label_after,
             Some(MailId::new(7))

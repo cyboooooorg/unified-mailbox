@@ -659,16 +659,16 @@ impl SyncAccount {
     /// The full pass's label check: the labels of the window follow the
     /// stored classifications, then the run ends. A cap reached, a
     /// classifier that cannot answer, a provider end or a stop leaves
-    /// the run in this phase, its cursor stored
-    /// (`ResyncRepository::label_progress`) so the next pass resumes
-    /// after the last mail handled.
+    /// the run in this phase, and the next pass resumes after the last
+    /// mail handled.
     ///
-    /// The check is given the run's stall as stored; a run not done
-    /// stores what changed (`label_stalled`, then a newly decided
-    /// `label_abandoned`, before the cursor), so a pass cut after giving
-    /// up resumes given up. A run that ends given up writes its
-    /// `classification_abandoned` audit entry with `done`, logs
-    /// `label_check_abandoned` and counts `label_abandoned`.
+    /// The check is given the run's cursor and stall as stored, and
+    /// stores its own progress as it goes (cursor, stall and abandon in
+    /// one checkpoint, see [`LabelCheck`]), so a pass that fails or is
+    /// cut after giving up resumes given up. This only ends the run: a
+    /// run that ends given up writes its `classification_abandoned`
+    /// audit entry with `done`, logs `label_check_abandoned` and counts
+    /// `label_abandoned`.
     async fn label_check(
         &self,
         account: &Account,
@@ -692,33 +692,19 @@ impl SyncAccount {
                 provider,
                 full.classify,
                 full.label_after,
-                stored.clone(),
+                stored,
                 stop,
             )
             .await?;
-        let given = full.label_after;
-        let (counts, ended, after, done) = match outcome {
-            LabelOutcome::Done(counts) => (counts, None, None, true),
-            LabelOutcome::Continue(counts, after) => (counts, None, after, false),
-            LabelOutcome::Ended(error, counts, after) => {
-                (counts, Some(self.ended_by(id, error)), after, false)
-            }
-            LabelOutcome::Cut(counts, after) => {
+        let (counts, ended, done) = match outcome {
+            LabelOutcome::Done(counts) => (counts, None, true),
+            LabelOutcome::Continue(counts) => (counts, None, false),
+            LabelOutcome::Ended(error, counts) => (counts, Some(self.ended_by(id, error)), false),
+            LabelOutcome::Cut(counts) => {
                 pass.cut = true;
-                (counts, None, after, false)
+                (counts, None, false)
             }
         };
-        if !done {
-            if stall.since != stored.since {
-                deps.resync.label_stalled(id, stall.since).await?;
-            }
-            if let (None, Some(abandon)) = (&stored.abandon, &stall.abandon) {
-                deps.resync.label_abandoned(id, abandon).await?;
-            }
-        }
-        if let Some(after) = after.filter(|&after| Some(after) != given) {
-            deps.resync.label_progress(id, after).await?;
-        }
         if let Some(end) = ended {
             pass.end_with(end);
         }

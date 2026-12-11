@@ -241,6 +241,9 @@ classifies (`classify = true`):
   `resync.label_stalled(account, since)` when it changed, and a newly
   decided cause with `resync.label_abandoned` when the pass did not
   reach `done`, before `label_progress`.
+  Since #129 the label check stores the cursor, stall and abandon
+  itself, in one checkpoint (see
+  `2026-12-11-label-check-checkpoint-design.md`).
 - On `Done` with an abandon cause (stored or decided in this pass): `resync.done(account, started_at,
   Some(audit))`, the audit entry built as below, then a `warn`
   (`label_check_abandoned`, account id, cause). Without one:

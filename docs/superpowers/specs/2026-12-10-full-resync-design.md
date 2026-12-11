@@ -397,6 +397,9 @@ into a resync loop of their own: see
    label written counts toward the 500, and only a classifier call
    made toward `INDEX_PER_CYCLE`. Each mail fetched to be classified
    takes one of the sync's slots, as indexing does.
+   Since #129 the label check stores the cursor, stall and abandon
+   itself, in one checkpoint (see
+   `2026-12-11-label-check-checkpoint-design.md`).
 5. Done → `resync.done(started_at)`.
 6. Lock mirror, finish (unchanged).
 

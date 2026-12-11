@@ -1,7 +1,7 @@
 //! `ResyncRepository`: the stored state of each account's full resync.
 
 use chrono::{DateTime, Utc};
-use domain::{AccountId, AuditEntry, LabelAbandon, MailId, PruneState, ResyncState};
+use domain::{AccountId, AuditEntry, LabelCheckpoint, PruneState, ResyncState};
 
 use crate::devices::RepositoryError;
 
@@ -35,32 +35,14 @@ pub trait ResyncRepository: Send + Sync {
         at: DateTime<Utc>,
     ) -> Result<(), RepositoryError>;
 
-    /// Records that the label check of the run in progress handled
-    /// every mail up to `after`: only when a run is in progress
-    /// (`started_at` set), else nothing changes.
-    async fn label_progress(
+    /// Stores the label check's cursor, stall and abandon of the run in
+    /// progress in one write: only when a run is in progress
+    /// (`started_at` set), else nothing changes. A `None` field keeps
+    /// what is stored; an abandon already stored is never replaced.
+    async fn label_checkpoint(
         &self,
         account: AccountId,
-        after: MailId,
-    ) -> Result<(), RepositoryError>;
-
-    /// Records that the label check of the run in progress waits for an
-    /// unavailable classifier since `since` (`None`: it no longer does):
-    /// only when a run is in progress (`started_at` set), else nothing
-    /// changes.
-    async fn label_stalled(
-        &self,
-        account: AccountId,
-        since: Option<DateTime<Utc>>,
-    ) -> Result<(), RepositoryError>;
-
-    /// Records that the label check of the run in progress stopped
-    /// asking the classifier: only when a run is in progress
-    /// (`started_at` set), else nothing changes.
-    async fn label_abandoned(
-        &self,
-        account: AccountId,
-        abandon: &LabelAbandon,
+        checkpoint: &LabelCheckpoint,
     ) -> Result<(), RepositoryError>;
 
     /// Clears `label_stalled_since` of every account, never the
