@@ -51,15 +51,10 @@ impl LabelCounts {
     }
 }
 
-/// How the label check ended. `after`, in every outcome but `Done`: the
-/// last mail handled, where the next pass resumes (the cursor given
-/// when no mail was). The check has stored it already (see
-/// [`LabelCheck`]): only the tests read it here.
+/// How the label check ended. The cursor where the next pass resumes
+/// (the last mail handled) is not part of it: the check stores it
+/// itself (see [`LabelCheck`]).
 #[derive(Debug)]
-#[allow(
-    dead_code,
-    reason = "`after` is stored by the check itself; the tests read it"
-)]
 pub(crate) enum LabelOutcome {
     /// Every mail of the window was handled: the run can end.
     Done(LabelCounts),
@@ -69,20 +64,20 @@ pub(crate) enum LabelOutcome {
     /// [`SyncPolicy::label_stall`](domain::SyncPolicy::label_stall), or
     /// refusing for good, is not waited for: the check gives up asking
     /// it ([`LabelStall::abandon`]) and goes on.
-    Continue(LabelCounts, Option<MailId>),
+    Continue(LabelCounts),
     /// The provider ended the pass (`Reconnect` or `Unavailable`).
-    Ended(MailProviderError, LabelCounts, Option<MailId>),
+    Ended(MailProviderError, LabelCounts),
     /// The stop was raised before the check was done.
-    Cut(LabelCounts, Option<MailId>),
+    Cut(LabelCounts),
 }
 
 impl LabelOutcome {
     pub(crate) fn counts(&self) -> &LabelCounts {
         match self {
             LabelOutcome::Done(counts)
-            | LabelOutcome::Continue(counts, _)
-            | LabelOutcome::Ended(_, counts, _)
-            | LabelOutcome::Cut(counts, _) => counts,
+            | LabelOutcome::Continue(counts)
+            | LabelOutcome::Ended(_, counts)
+            | LabelOutcome::Cut(counts) => counts,
         }
     }
 }
@@ -216,7 +211,7 @@ impl LabelCheck {
                             .label_checkpoint(account.id, &checkpoint)
                             .await?;
                     }
-                    return Ok((LabelOutcome::Continue(LabelCounts::default(), after), stall));
+                    return Ok((LabelOutcome::Continue(LabelCounts::default()), stall));
                 }
             }
         }
@@ -458,7 +453,7 @@ impl<'a> Run<'a> {
     /// ended on is not passed.
     async fn walk(&mut self, stop: &dyn StopSignal) -> Result<LabelOutcome, RepositoryError> {
         if let Some(error) = self.ended.take() {
-            return Ok(LabelOutcome::Ended(error, self.counts, self.after));
+            return Ok(LabelOutcome::Ended(error, self.counts));
         }
         let Some((carried, complete)) = self.carried.take() else {
             return Ok(LabelOutcome::Done(self.counts));
@@ -473,7 +468,7 @@ impl<'a> Run<'a> {
         let since = self.deps.clock.now() - window;
         loop {
             if stop.stopped() {
-                return Ok(LabelOutcome::Cut(self.counts, self.after));
+                return Ok(LabelOutcome::Cut(self.counts));
             }
             let rows = self
                 .deps
@@ -495,9 +490,9 @@ impl<'a> Run<'a> {
                             self.save(self.walk_since()).await?;
                         }
                     }
-                    Step::Stop => return Ok(LabelOutcome::Continue(self.counts, self.after)),
+                    Step::Stop => return Ok(LabelOutcome::Continue(self.counts)),
                     Step::Ended(error) => {
-                        return Ok(LabelOutcome::Ended(error, self.counts, self.after));
+                        return Ok(LabelOutcome::Ended(error, self.counts));
                     }
                 }
             }
@@ -1231,16 +1226,23 @@ pub(crate) mod tests {
         let first = stored(&f, "m1", None, Some("news")).await;
         let id = stored(&f, "m2", None, None).await;
         f.pause_classifier().await;
+        started(&f).await;
+        stored_checkpoint(
+            &f,
+            domain::LabelCheckpoint {
+                after: Some(first),
+                ..domain::LabelCheckpoint::default()
+            },
+        )
+        .await;
         let before = f.classifier.requests().len();
-        let outcome = run_after(&f, true, Some(first), &StopFlag::new()).await;
+        let (outcome, _) = resume(&f, true).await.unwrap();
         assert!(
-            matches!(
-                outcome,
-                LabelOutcome::Continue(counts, after)
-                    if counts == LabelCounts::default() && after == Some(first)
-            ),
+            matches!(&outcome, LabelOutcome::Continue(counts) if *counts == LabelCounts::default()),
             "{outcome:?}"
         );
+        // The next pass resumes where this one found the cursor.
+        assert_eq!(f.resync.state(f.id()).label_after, Some(first));
         assert_eq!(category(&f, id), None);
         assert_eq!(f.classifier.requests().len(), before);
         // Nothing could progress: the labels are not even listed.
@@ -1268,7 +1270,7 @@ pub(crate) mod tests {
         }));
         let outcome = run(&f, true).await;
         assert!(
-            matches!(outcome, LabelOutcome::Continue(counts, _) if counts == LabelCounts::default()),
+            matches!(outcome, LabelOutcome::Continue(counts) if counts == LabelCounts::default()),
             "{outcome:?}"
         );
         assert_eq!((category(&f, one), category(&f, two)), (None, None));
@@ -1464,12 +1466,13 @@ pub(crate) mod tests {
         stored(&f, "m2", None, None).await;
         f.classifier.push(answer("work"));
         f.classifier.push(transient());
+        started(&f).await;
         let (outcome, stall) = run_stalled(&f, true, None, waiting_since(7)).await;
         assert!(
-            matches!(outcome, LabelOutcome::Continue(counts, after)
-                if counts.classified == 1 && after == Some(one)),
+            matches!(&outcome, LabelOutcome::Continue(counts) if counts.classified == 1),
             "{outcome:?}"
         );
+        assert_eq!(f.resync.state(f.id()).label_after, Some(one));
         assert_eq!(
             stall,
             LabelStall {
@@ -1595,10 +1598,13 @@ pub(crate) mod tests {
         }
         let last = stored(&f, "last", None, None).await;
         f.classifier.push(refused_for_good());
+        started(&f).await;
         let (outcome, stall) = run_stalled(&f, true, None, LabelStall::default()).await;
-        let LabelOutcome::Continue(counts, after) = outcome else {
+        let LabelOutcome::Continue(counts) = outcome else {
             panic!("not continued: {outcome:?}");
         };
+        let after = f.resync.state(f.id()).label_after;
+        assert!(after.is_some());
         assert_eq!(counts.labeled, RELABEL_PER_PASS as u64);
         assert_eq!(counts.unclassified, 1);
         assert!(given_up(AbandonCause::Permanent)(&stall), "{stall:?}");
@@ -1702,7 +1708,7 @@ pub(crate) mod tests {
         assert!(
             matches!(
                 outcome,
-                LabelOutcome::Ended(MailProviderError::Unavailable { .. }, _, _)
+                LabelOutcome::Ended(MailProviderError::Unavailable { .. }, _)
             ),
             "{outcome:?}"
         );
@@ -1740,7 +1746,7 @@ pub(crate) mod tests {
         assert!(
             matches!(
                 outcome,
-                LabelOutcome::Ended(MailProviderError::Unavailable { .. }, _, _)
+                LabelOutcome::Ended(MailProviderError::Unavailable { .. }, _)
             ),
             "{outcome:?}"
         );
@@ -1804,7 +1810,7 @@ pub(crate) mod tests {
         assert!(
             matches!(
                 outcome,
-                LabelOutcome::Ended(MailProviderError::Reconnect { .. }, _, _)
+                LabelOutcome::Ended(MailProviderError::Reconnect { .. }, _)
             ),
             "{outcome:?}"
         );
@@ -1819,14 +1825,18 @@ pub(crate) mod tests {
         for i in 0..=RELABEL_PER_PASS {
             stored(&f, &format!("m{i}"), tagged("work"), None).await;
         }
+        started(&f).await;
         let outcome = run(&f, false).await;
-        let LabelOutcome::Continue(counts, after) = outcome else {
+        let LabelOutcome::Continue(counts) = outcome else {
             panic!("not continued: {outcome:?}");
         };
         assert_eq!(counts.labeled, RELABEL_PER_PASS as u64);
         assert_eq!(set_tags(&f).len(), RELABEL_PER_PASS);
         // The last mail labelled: the next pass resumes after it.
-        assert_eq!(after, Some(MailId::new(RELABEL_PER_PASS as i64)));
+        assert_eq!(
+            f.resync.state(f.id()).label_after,
+            Some(MailId::new(RELABEL_PER_PASS as i64))
+        );
     }
 
     #[tokio::test]
@@ -1848,11 +1858,10 @@ pub(crate) mod tests {
         // After the mail the cap stops at: not adopted in this pass.
         let later = stored(&f, "m3", None, Some("news")).await;
         f.classifier.push(answer("work"));
+        started(&f).await;
         let outcome = run(&f, true).await;
-        assert!(
-            matches!(outcome, LabelOutcome::Continue(_, after) if after == Some(classified)),
-            "{outcome:?}"
-        );
+        assert!(matches!(outcome, LabelOutcome::Continue(_)), "{outcome:?}");
+        assert_eq!(f.resync.state(f.id()).label_after, Some(classified));
         assert_eq!(category(&f, later), None);
     }
 
@@ -1877,7 +1886,7 @@ pub(crate) mod tests {
         f.provider.fail_on("set_tag", failed());
         f.provider.fail_on("set_tag", failed());
         let outcome = run(&f, false).await;
-        let LabelOutcome::Continue(counts, _) = outcome else {
+        let LabelOutcome::Continue(counts) = outcome else {
             panic!("not continued: {outcome:?}");
         };
         // A cap spent by the failures would stop at 498 labels.
@@ -1905,7 +1914,7 @@ pub(crate) mod tests {
         f.provider.fail_on("fetch", MailProviderError::NotFound);
         f.classifier.push(answer("work"));
         let outcome = run(&f, true).await;
-        let LabelOutcome::Continue(counts, _) = outcome else {
+        let LabelOutcome::Continue(counts) = outcome else {
             panic!("not continued: {outcome:?}");
         };
         assert_eq!(
@@ -1959,7 +1968,7 @@ pub(crate) mod tests {
             }));
             let outcome = run(&f, true).await;
             assert!(
-                matches!(outcome, LabelOutcome::Continue(counts, _) if counts.label_failed == 1),
+                matches!(outcome, LabelOutcome::Continue(counts) if counts.label_failed == 1),
                 "given up {given_up}: {outcome:?}"
             );
             assert_eq!(category(&f, left), None, "given up {given_up}");
@@ -1978,7 +1987,7 @@ pub(crate) mod tests {
             usage: usage(),
         }));
         let outcome = run(&f, true).await;
-        let LabelOutcome::Continue(counts, _) = outcome else {
+        let LabelOutcome::Continue(counts) = outcome else {
             panic!("not continued: {outcome:?}");
         };
         assert_eq!(
@@ -2018,7 +2027,7 @@ pub(crate) mod tests {
         let two = stored(&f, "m2", None, None).await;
         f.classifier.push(answer("work"));
         let outcome = run(&f, true).await;
-        let LabelOutcome::Continue(counts, _) = outcome else {
+        let LabelOutcome::Continue(counts) = outcome else {
             panic!("not continued: {outcome:?}");
         };
         assert_eq!(counts.classified, 1);
@@ -2674,6 +2683,74 @@ pub(crate) mod tests {
         let written = f.resync.checkpoints();
         assert!(written > 0);
         assert!(written <= calls + 2 + 1, "{written} checkpoints");
+    }
+
+    #[tokio::test]
+    async fn a_classifier_call_ending_a_full_page_is_stored_once() {
+        let f = checking().await;
+        started(&f).await;
+        // The last row of the full page is itself a classifier call.
+        for i in 0..PAGE - 1 {
+            stored(&f, &format!("m{i}"), tagged("work"), Some("work")).await;
+        }
+        let last = stored(&f, "last", None, None).await;
+        stored(&f, "after", tagged("work"), Some("work")).await;
+        f.classifier.push(answer("work"));
+        let (outcome, _) = resume(&f, true).await.unwrap();
+        assert!(matches!(outcome, LabelOutcome::Done(_)), "{outcome:?}");
+        // The row's checkpoint is the only one: the page end repeats its
+        // cursor and writes nothing.
+        assert_eq!(
+            f.resync.written_checkpoints(),
+            [domain::LabelCheckpoint {
+                after: Some(last),
+                ..domain::LabelCheckpoint::default()
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_stall_is_written_once() {
+        let f = checking().await;
+        started(&f).await;
+        stored_checkpoint(
+            &f,
+            domain::LabelCheckpoint {
+                stalled_since: Some(Some(t0() - TimeDelta::hours(7))),
+                ..domain::LabelCheckpoint::default()
+            },
+        )
+        .await;
+        let before = f.resync.checkpoints();
+        let ids = [
+            stored(&f, "m1", None, None).await,
+            stored(&f, "m2", None, None).await,
+            stored(&f, "m3", None, None).await,
+        ];
+        for _ in 0..3 {
+            f.classifier.push(answer("work"));
+        }
+        let (outcome, _) = resume(&f, true).await.unwrap();
+        assert!(matches!(outcome, LabelOutcome::Done(_)), "{outcome:?}");
+        // The first classified mail clears the stale stall; the next
+        // checkpoints leave it alone.
+        let written = f.resync.written_checkpoints();
+        assert_eq!(written.len(), before + 3, "{written:?}");
+        let cleared = domain::LabelCheckpoint {
+            after: Some(ids[0]),
+            stalled_since: Some(None),
+            abandon: None,
+        };
+        assert_eq!(written[before], cleared);
+        for (checkpoint, id) in written[before + 1..].iter().zip(&ids[1..]) {
+            assert_eq!(
+                checkpoint,
+                &domain::LabelCheckpoint {
+                    after: Some(*id),
+                    ..domain::LabelCheckpoint::default()
+                }
+            );
+        }
     }
 
     #[tokio::test]

@@ -698,11 +698,9 @@ impl SyncAccount {
             .await?;
         let (counts, ended, done) = match outcome {
             LabelOutcome::Done(counts) => (counts, None, true),
-            LabelOutcome::Continue(counts, _) => (counts, None, false),
-            LabelOutcome::Ended(error, counts, _) => {
-                (counts, Some(self.ended_by(id, error)), false)
-            }
-            LabelOutcome::Cut(counts, _) => {
+            LabelOutcome::Continue(counts) => (counts, None, false),
+            LabelOutcome::Ended(error, counts) => (counts, Some(self.ended_by(id, error)), false),
+            LabelOutcome::Cut(counts) => {
                 pass.cut = true;
                 (counts, None, false)
             }
