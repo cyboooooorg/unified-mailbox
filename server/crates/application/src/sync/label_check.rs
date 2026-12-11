@@ -3,10 +3,11 @@
 
 use std::collections::HashMap;
 
+use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
-    Account, ActionOrigin, Actor, AiOutcome, AuditAction, AuditEntry, AuditValue, Category,
-    Changes, LabelStep, Location, MailId, ProviderMailId, Resource, SyncFolder, TagKey, box_tag,
-    label_check_step,
+    AbandonCause, Account, ActionOrigin, Actor, AiOutcome, AuditAction, AuditEntry, AuditValue,
+    Category, Changes, LabelAbandon, LabelStep, Location, MailId, ProviderMailId, Resource,
+    SyncFolder, TagKey, box_tag, label_check_step,
 };
 use ports::{
     LabelRow, MailProvider, MailProviderError, RepositoryError, StopSignal, StoredClassification,
@@ -14,7 +15,9 @@ use ports::{
 use tracing::{info, warn};
 
 use crate::Deps;
+use crate::classifier::Pause;
 use crate::mails::BODY_MAX_CHARS;
+use crate::mails::DeferReason;
 use crate::mails::judge::{Judged, classified_entry, classify_request, judge, stored_usage};
 use crate::settings::{EffectiveLanguage, EffectiveMode};
 
@@ -57,7 +60,10 @@ pub(crate) enum LabelOutcome {
     Done(LabelCounts),
     /// A cap was reached, or the classifier is paused, unavailable or
     /// failing on a mail with tries left: the phase resumes next cycle,
-    /// after `after`.
+    /// after `after`. A classifier blocked past
+    /// [`SyncPolicy::label_stall`](domain::SyncPolicy::label_stall), or
+    /// refusing for good, is not waited for: the check gives up asking
+    /// it ([`LabelStall::abandon`]) and goes on.
     Continue(LabelCounts, Option<MailId>),
     /// The provider ended the pass (`Reconnect` or `Unavailable`).
     Ended(MailProviderError, LabelCounts, Option<MailId>),
@@ -74,6 +80,17 @@ impl LabelOutcome {
             | LabelOutcome::Cut(counts, _) => counts,
         }
     }
+}
+
+/// Where a run's label check stands with a classifier that cannot
+/// answer: what the full pass reads from the run state and stores back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LabelStall {
+    /// Since when the check waits for a paused or unavailable
+    /// classifier; `None` while it does not.
+    pub(crate) since: Option<DateTime<Utc>>,
+    /// The check gave up asking the classifier for the rest of the run.
+    pub(crate) abandon: Option<LabelAbandon>,
 }
 
 /// What became of one mail.
@@ -111,7 +128,17 @@ enum Step {
 /// tries left), and returns the last mail handled: the next pass resumes
 /// after it, so each mail is handled, and counted, once per run. A
 /// classifier paused when a classifying check starts skips the pass
-/// without listing the labels.
+/// without listing the labels, unless the check gives up on it.
+///
+/// A stop because of the classifier (paused at the start, or deferring
+/// as paused or unavailable) is a blocked stop; one on its spend or on a
+/// mail with tries left is not. At a blocked stop the check gives up
+/// asking the classifier when its pause is permanent, or when it has
+/// waited [`SyncPolicy::label_stall`](domain::SyncPolicy::label_stall)
+/// since [`LabelStall::since`] without classifying a mail this pass.
+/// Given up, the walk goes on as after a spent budget: adoptions and
+/// relabels apply, every mail that needs the classifier counts
+/// `unclassified`, and later passes of the run do the same.
 ///
 /// Nothing is ever moved. Writes are compare-and-set on the stored
 /// category: a change made meanwhile wins. A cut listing concludes
@@ -124,22 +151,35 @@ impl LabelCheck {
         LabelCheck(deps)
     }
 
-    /// Checks the mails after `after` (`None`: from the first one).
+    /// Checks the mails after `after` (`None`: from the first one), with
+    /// the run's `stall` as stored; returns, with the outcome, the stall
+    /// as it stands after the pass (`stall` itself when `classify` is
+    /// false). Writes nothing to the run state: the caller stores it.
     pub(crate) async fn execute(
         &self,
         account: &Account,
         provider: &dyn MailProvider,
         classify: bool,
         after: Option<MailId>,
+        mut stall: LabelStall,
         stop: &dyn StopSignal,
-    ) -> Result<LabelOutcome, RepositoryError> {
+    ) -> Result<(LabelOutcome, LabelStall), RepositoryError> {
         let deps = &self.0;
-        if classify && deps.classifier.paused_until().is_some() {
-            // Nothing past the first mail to classify could be done:
-            // not even the listing is worth its cost.
-            return Ok(LabelOutcome::Continue(LabelCounts::default(), after));
+        if classify
+            && stall.abandon.is_none()
+            && let Some(pause) = deps.classifier.pause()
+        {
+            match give_up(deps, Some(pause), stall.since, 0) {
+                Some(abandon) => stall.abandon = Some(abandon),
+                None => {
+                    // Nothing past the first mail to classify could be
+                    // done: not even the listing is worth its cost.
+                    stall.since = Some(stall.since.unwrap_or_else(|| deps.clock.now()));
+                    return Ok((LabelOutcome::Continue(LabelCounts::default(), after), stall));
+                }
+            }
         }
-        let outcome = Run::start(deps, account, provider, classify, after)
+        let (outcome, stall) = Run::start(deps, account, provider, classify, after, stall)
             .await?
             .finish(stop)
             .await?;
@@ -156,8 +196,32 @@ impl LabelCheck {
                 "sync: labels checked"
             );
         }
-        Ok(outcome)
+        Ok((outcome, stall))
     }
+}
+
+/// Whether a check blocked by the classifier (paused at the start, or
+/// deferring as paused or unavailable) gives up asking it: at once when
+/// `pause` is permanent, or once it has waited the whole
+/// [`SyncPolicy::label_stall`](domain::SyncPolicy::label_stall) since
+/// `since` without classifying a mail this pass. A pause already over
+/// counts as transient, without detail.
+fn give_up(
+    deps: &Deps,
+    pause: Option<Pause>,
+    since: Option<DateTime<Utc>>,
+    classified: u64,
+) -> Option<LabelAbandon> {
+    let (permanent, detail) = pause.map_or((false, None), |p| (p.permanent, p.detail));
+    let bound = TimeDelta::from_std(deps.sync_policy.label_stall).unwrap_or(TimeDelta::MAX);
+    let cause = if permanent {
+        AbandonCause::Permanent
+    } else if classified == 0 && since.is_some_and(|since| deps.clock.now() - since >= bound) {
+        AbandonCause::Stalled
+    } else {
+        return None;
+    };
+    Some(LabelAbandon { cause, detail })
 }
 
 /// One label check in progress.
@@ -174,6 +238,11 @@ struct Run<'a> {
     classifications: usize,
     /// The budget is spent: the mails left are counted `unclassified`.
     spent: bool,
+    /// The run's stall: once `abandon` is set, the mails left are
+    /// counted `unclassified` too.
+    stall: LabelStall,
+    /// The walk stopped because of the classifier.
+    blocked: bool,
     /// The last mail handled.
     after: Option<MailId>,
     /// Set when the listing was read; `None` when it failed.
@@ -188,6 +257,7 @@ impl<'a> Run<'a> {
         provider: &'a dyn MailProvider,
         classify: bool,
         after: Option<MailId>,
+        stall: LabelStall,
     ) -> Result<Run<'a>, RepositoryError> {
         let mode = EffectiveMode::new(deps.clone()).execute().await?;
         let tags = deps.tags.list().await?;
@@ -204,6 +274,8 @@ impl<'a> Run<'a> {
             relabels: 0,
             classifications: 0,
             spent: false,
+            stall,
+            blocked: false,
             after,
             carried: None,
             ended: None,
@@ -229,7 +301,29 @@ impl<'a> Run<'a> {
         Ok(run)
     }
 
-    async fn finish(mut self, stop: &dyn StopSignal) -> Result<LabelOutcome, RepositoryError> {
+    /// Walks the window, then settles the stall: a blocked stop starts
+    /// the wait (`now`, or again from `now` after a mail classified),
+    /// any other end clears it after a mail classified.
+    async fn finish(
+        mut self,
+        stop: &dyn StopSignal,
+    ) -> Result<(LabelOutcome, LabelStall), RepositoryError> {
+        let outcome = self.walk(stop).await?;
+        let mut stall = self.stall;
+        if self.classify && stall.abandon.is_none() {
+            let progressed = self.counts.classified > 0;
+            if self.blocked {
+                if progressed || stall.since.is_none() {
+                    stall.since = Some(self.deps.clock.now());
+                }
+            } else if progressed {
+                stall.since = None;
+            }
+        }
+        Ok((outcome, stall))
+    }
+
+    async fn walk(&mut self, stop: &dyn StopSignal) -> Result<LabelOutcome, RepositoryError> {
         if let Some(error) = self.ended.take() {
             return Ok(LabelOutcome::Ended(error, self.counts, self.after));
         }
@@ -351,7 +445,7 @@ impl<'a> Run<'a> {
     }
 
     async fn classify(&mut self, row: &LabelRow) -> Result<Step, RepositoryError> {
-        if self.spent {
+        if self.spent || self.stall.abandon.is_some() {
             self.counts.unclassified += 1;
             return Ok(Step::Next);
         }
@@ -383,9 +477,29 @@ impl<'a> Run<'a> {
         .await
         {
             Judged::Done(judgment) => judgment,
-            // Paused, unavailable, spend unreadable, or failing with
-            // tries left: this mail and the rest wait for the next pass.
-            Judged::Defer(_) => return Ok(Step::Stop),
+            // Paused or unavailable: this mail and the rest wait for the
+            // next pass, unless the wait is over.
+            Judged::Defer(DeferReason::Paused { .. } | DeferReason::Unavailable) => {
+                let pause = self.deps.classifier.pause();
+                return Ok(
+                    match give_up(self.deps, pause, self.stall.since, self.counts.classified) {
+                        Some(abandon) => {
+                            self.stall.abandon = Some(abandon);
+                            self.counts.unclassified += 1;
+                            Step::Next
+                        }
+                        None => {
+                            self.blocked = true;
+                            Step::Stop
+                        }
+                    },
+                );
+            }
+            // Spend unreadable, or failing with tries left: this mail and
+            // the rest wait for the next pass, with no wait counted.
+            Judged::Defer(DeferReason::Storage | DeferReason::FailedRetry) => {
+                return Ok(Step::Stop);
+            }
         };
         let category = match (judgment.outcome, &judgment.category) {
             (AiOutcome::Classified | AiOutcome::Refused | AiOutcome::Truncated, Some(category)) => {
@@ -454,8 +568,9 @@ pub(crate) mod tests {
 
     use chrono::{DateTime, TimeDelta, Utc};
     use domain::{
-        ActorKind, AiOutcome, AuditAction, AuditValue, Budget, Changes, Classification, Color,
-        Cost, Location, MailId, Mode, Month, NoAnswer, Priority, SpamConfidence, Tag, TagKey,
+        AbandonCause, ActorKind, AiOutcome, AuditAction, AuditValue, Budget, Changes,
+        Classification, Color, Cost, Location, MailId, Mode, Month, NoAnswer, Priority,
+        SpamConfidence, Tag, TagKey,
     };
     use ports::{
         Billing, ClassifierError, ClassifierOutcome, MailRepository, MonthSpend, TagRepository,
@@ -601,8 +716,29 @@ pub(crate) mod tests {
         after: Option<MailId>,
         stop: &StopFlag,
     ) -> LabelOutcome {
+        run_stalled_with(f, classify, after, LabelStall::default(), stop)
+            .await
+            .0
+    }
+
+    async fn run_stalled(
+        f: &Fixture,
+        classify: bool,
+        after: Option<MailId>,
+        stall: LabelStall,
+    ) -> (LabelOutcome, LabelStall) {
+        run_stalled_with(f, classify, after, stall, &StopFlag::new()).await
+    }
+
+    async fn run_stalled_with(
+        f: &Fixture,
+        classify: bool,
+        after: Option<MailId>,
+        stall: LabelStall,
+        stop: &StopFlag,
+    ) -> (LabelOutcome, LabelStall) {
         LabelCheck::new(f.deps.clone())
-            .execute(&f.account, f.hooked.as_ref(), classify, after, stop)
+            .execute(&f.account, f.hooked.as_ref(), classify, after, stall, stop)
             .await
             .unwrap()
     }
@@ -946,6 +1082,364 @@ pub(crate) mod tests {
         assert_eq!((category(&f, one), category(&f, two)), (None, None));
         // No more classifier calls once it is unavailable.
         assert_eq!(f.classifier.requests().len(), 1);
+    }
+
+    // A classifier that stays blocked (#128). The bound,
+    // `SyncPolicy::label_stall`, is 6 hours in the fixture.
+
+    fn waiting_since(hours: i64) -> LabelStall {
+        LabelStall {
+            since: Some(t0() - TimeDelta::hours(hours)),
+            abandon: None,
+        }
+    }
+
+    fn transient() -> Result<ClassifierOutcome, ClassifierError> {
+        Err(ClassifierError::Unavailable {
+            detail: "claude_api_unreachable".to_owned(),
+            retry_at: None,
+            permanent: false,
+        })
+    }
+
+    fn refused_for_good() -> Result<ClassifierOutcome, ClassifierError> {
+        Err(ClassifierError::Unavailable {
+            detail: "anthropic_api_key_missing".to_owned(),
+            retry_at: None,
+            permanent: true,
+        })
+    }
+
+    fn given_up(cause: AbandonCause) -> impl Fn(&LabelStall) -> bool {
+        move |stall| stall.abandon.as_ref().is_some_and(|a| a.cause == cause)
+    }
+
+    #[tokio::test]
+    async fn blocked_at_start_starts_the_wait() {
+        let f = checking().await;
+        stored(&f, "m1", None, None).await;
+        f.pause_classifier().await;
+        let (outcome, stall) = run_stalled(&f, true, None, LabelStall::default()).await;
+        assert!(matches!(outcome, LabelOutcome::Continue(..)), "{outcome:?}");
+        assert_eq!(
+            stall,
+            LabelStall {
+                since: Some(t0()),
+                abandon: None,
+            }
+        );
+        assert_eq!(tagged_calls(&f), 0);
+    }
+
+    #[tokio::test]
+    async fn blocked_below_the_bound_keeps_waiting() {
+        let f = checking().await;
+        stored(&f, "m1", None, None).await;
+        f.pause_classifier().await;
+        let (outcome, stall) = run_stalled(&f, true, None, waiting_since(5)).await;
+        assert!(matches!(outcome, LabelOutcome::Continue(..)), "{outcome:?}");
+        assert_eq!(stall, waiting_since(5));
+        assert_eq!(tagged_calls(&f), 0);
+    }
+
+    #[tokio::test]
+    async fn blocked_at_the_bound_walks_without_the_classifier() {
+        let f = checking().await;
+        let adopted = stored(&f, "m1", None, Some("news")).await;
+        stored(&f, "m2", tagged("work"), None).await;
+        let one = stored(&f, "m3", None, None).await;
+        let two = stored(&f, "m4", None, None).await;
+        f.pause_classifier().await;
+        let detail = f.deps.classifier.pause().unwrap().detail;
+        assert!(detail.is_some());
+        let before = f.classifier.requests().len();
+        let (outcome, stall) = run_stalled(&f, true, None, waiting_since(6)).await;
+        let LabelOutcome::Done(counts) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!(
+            counts,
+            LabelCounts {
+                adopted: 1,
+                labeled: 1,
+                unclassified: 2,
+                ..LabelCounts::default()
+            }
+        );
+        assert_eq!(f.classifier.requests().len(), before);
+        assert_eq!(
+            stall.abandon,
+            Some(LabelAbandon {
+                cause: AbandonCause::Stalled,
+                detail,
+            })
+        );
+        assert_eq!(category(&f, adopted), tagged("news"));
+        assert_eq!((category(&f, one), category(&f, two)), (None, None));
+        // Given up, the mails to classify are not even fetched.
+        assert!(f.calls().iter().all(|c| !c.starts_with("fetch")));
+    }
+
+    #[tokio::test]
+    async fn unavailable_mid_walk_at_the_bound_counts_the_rest() {
+        let f = checking().await;
+        let one = stored(&f, "m1", None, None).await;
+        let two = stored(&f, "m2", None, None).await;
+        f.classifier.push(transient());
+        f.classifier.push(answer("work"));
+        let (outcome, stall) = run_stalled(&f, true, None, waiting_since(7)).await;
+        let LabelOutcome::Done(counts) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!(
+            counts,
+            LabelCounts {
+                unclassified: 2,
+                ..LabelCounts::default()
+            }
+        );
+        assert_eq!(f.classifier.requests().len(), 1);
+        assert!(given_up(AbandonCause::Stalled)(&stall), "{stall:?}");
+        assert_eq!((category(&f, one), category(&f, two)), (None, None));
+    }
+
+    #[tokio::test]
+    async fn permanent_error_gives_up_at_once() {
+        let f = checking().await;
+        stored(&f, "m1", None, None).await;
+        stored(&f, "m2", None, None).await;
+        f.classifier.push(refused_for_good());
+        let (outcome, stall) = run_stalled(&f, true, None, LabelStall::default()).await;
+        let LabelOutcome::Done(counts) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!(counts.unclassified, 2);
+        assert_eq!(f.classifier.requests().len(), 1);
+        assert_eq!(
+            stall.abandon,
+            Some(LabelAbandon {
+                cause: AbandonCause::Permanent,
+                detail: Some("anthropic_api_key_missing".to_owned()),
+            })
+        );
+        assert_eq!(stall.since, None);
+    }
+
+    #[tokio::test]
+    async fn permanent_pause_at_start_gives_up() {
+        let f = checking().await;
+        stored(&f, "m1", None, None).await;
+        stored(&f, "m2", tagged("work"), None).await;
+        f.classifier.push(refused_for_good());
+        f.pause_classifier().await;
+        let before = f.classifier.requests().len();
+        let (outcome, stall) = run_stalled(&f, true, None, LabelStall::default()).await;
+        let LabelOutcome::Done(counts) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!(
+            counts,
+            LabelCounts {
+                labeled: 1,
+                unclassified: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert_eq!(f.classifier.requests().len(), before);
+        assert!(given_up(AbandonCause::Permanent)(&stall), "{stall:?}");
+    }
+
+    #[tokio::test]
+    async fn progress_resets_the_wait() {
+        let f = checking().await;
+        let one = stored(&f, "m1", None, None).await;
+        stored(&f, "m2", None, None).await;
+        f.classifier.push(answer("work"));
+        f.classifier.push(transient());
+        let (outcome, stall) = run_stalled(&f, true, None, waiting_since(7)).await;
+        assert!(
+            matches!(outcome, LabelOutcome::Continue(counts, after)
+                if counts.classified == 1 && after == Some(one)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            stall,
+            LabelStall {
+                since: Some(t0()),
+                abandon: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pass_without_blocked_stop_clears_the_wait_after_progress() {
+        let mut f = checking().await;
+        f.deps.sync_policy.index_per_cycle = 1;
+        stored(&f, "m1", None, None).await;
+        stored(&f, "m2", None, None).await;
+        f.classifier.push(answer("work"));
+        // Stopped at the classify cap: not a blocked stop.
+        let (outcome, stall) = run_stalled(&f, true, None, waiting_since(7)).await;
+        assert!(matches!(outcome, LabelOutcome::Continue(..)), "{outcome:?}");
+        assert_eq!(stall, LabelStall::default());
+    }
+
+    #[tokio::test]
+    async fn failed_retry_does_not_count() {
+        let f = checking().await;
+        stored(&f, "m1", None, None).await;
+        stored(&f, "m2", None, None).await;
+        // The first failure on a mail: it has tries left.
+        f.classifier.push(Err(ClassifierError::Failed {
+            detail: "boom".to_owned(),
+        }));
+        let (outcome, stall) = run_stalled(&f, true, None, waiting_since(7)).await;
+        assert!(matches!(outcome, LabelOutcome::Continue(..)), "{outcome:?}");
+        assert_eq!(stall, waiting_since(7));
+        assert_eq!(f.classifier.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn spend_storage_error_does_not_count() {
+        let mut f = checking().await;
+        let spend = Arc::new(InMemoryClassifierSpend::new());
+        spend.fail_reads();
+        f.deps.classifier = Arc::new(ClassifierGate::new(
+            f.classifier.clone(),
+            f.clock.clone(),
+            spend,
+            f.bus.clone(),
+            Budget::from_dollars(1).unwrap(),
+        ));
+        stored(&f, "m1", None, None).await;
+        let (outcome, stall) = run_stalled(&f, true, None, waiting_since(7)).await;
+        assert!(matches!(outcome, LabelOutcome::Continue(..)), "{outcome:?}");
+        assert_eq!(stall, waiting_since(7));
+        assert!(f.classifier.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn given_up_run_never_calls_the_classifier() {
+        let f = checking().await;
+        stored(&f, "m1", None, None).await;
+        stored(&f, "m2", None, None).await;
+        f.classifier.push(answer("work"));
+        f.classifier.push(answer("work"));
+        let abandon = LabelAbandon {
+            cause: AbandonCause::Stalled,
+            detail: None,
+        };
+        let given = LabelStall {
+            since: None,
+            abandon: Some(abandon),
+        };
+        let (outcome, stall) = run_stalled(&f, true, None, given.clone()).await;
+        let LabelOutcome::Done(counts) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!(
+            counts,
+            LabelCounts {
+                unclassified: 2,
+                ..LabelCounts::default()
+            }
+        );
+        assert!(f.classifier.requests().is_empty());
+        assert_eq!(stall, given);
+    }
+
+    #[tokio::test]
+    async fn given_up_run_walks_while_the_classifier_is_paused() {
+        let f = checking().await;
+        stored(&f, "m1", None, None).await;
+        stored(&f, "m2", tagged("work"), None).await;
+        f.pause_classifier().await;
+        let before = f.classifier.requests().len();
+        let given = LabelStall {
+            since: None,
+            abandon: Some(LabelAbandon {
+                cause: AbandonCause::Permanent,
+                detail: None,
+            }),
+        };
+        let (outcome, stall) = run_stalled(&f, true, None, given.clone()).await;
+        let LabelOutcome::Done(counts) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!(
+            counts,
+            LabelCounts {
+                labeled: 1,
+                unclassified: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert_eq!(f.classifier.requests().len(), before);
+        assert_eq!(stall, given);
+    }
+
+    #[tokio::test]
+    async fn given_up_pass_stopped_at_the_relabel_cap_resumes_given_up() {
+        let f = checking().await;
+        stored(&f, "m0", None, None).await;
+        for i in 1..=RELABEL_PER_PASS + 1 {
+            stored(&f, &format!("m{i}"), tagged("work"), None).await;
+        }
+        let last = stored(&f, "last", None, None).await;
+        f.classifier.push(refused_for_good());
+        let (outcome, stall) = run_stalled(&f, true, None, LabelStall::default()).await;
+        let LabelOutcome::Continue(counts, after) = outcome else {
+            panic!("not continued: {outcome:?}");
+        };
+        assert_eq!(counts.labeled, RELABEL_PER_PASS as u64);
+        assert_eq!(counts.unclassified, 1);
+        assert!(given_up(AbandonCause::Permanent)(&stall), "{stall:?}");
+        assert_eq!(f.classifier.requests().len(), 1);
+
+        // The classifier is back: the next pass still does not ask it.
+        f.clock.set(t0() + TimeDelta::hours(1));
+        assert!(f.deps.classifier.pause().is_none());
+        f.classifier.push(answer("work"));
+        let (outcome, next) = run_stalled(&f, true, after, stall.clone()).await;
+        let LabelOutcome::Done(counts) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!(
+            counts,
+            LabelCounts {
+                labeled: 1,
+                unclassified: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert_eq!(f.classifier.requests().len(), 1);
+        assert_eq!(category(&f, last), None);
+        assert_eq!(next, stall);
+    }
+
+    #[tokio::test]
+    async fn daily_check_ignores_the_stall() {
+        let f = checking().await;
+        stored(&f, "m1", None, None).await;
+        stored(&f, "m2", tagged("work"), None).await;
+        f.pause_classifier().await;
+        let (outcome, stall) = run_stalled(&f, false, None, waiting_since(7)).await;
+        let LabelOutcome::Done(counts) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!(
+            counts,
+            LabelCounts {
+                labeled: 1,
+                unclassified: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert_eq!(stall, waiting_since(7));
+    }
+
+    fn tagged_calls(f: &Fixture) -> usize {
+        f.calls().iter().filter(|c| c.starts_with("tagged")).count()
     }
 
     // Listing.

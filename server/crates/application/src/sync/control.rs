@@ -59,8 +59,10 @@ impl SetSyncPaused {
     /// The adapter decides whether the value changes and writes the audit
     /// entry. A change publishes [`Event::SyncChanged`]; pausing clears
     /// the next sync time (no cycle is due while paused), lifting the
-    /// pause wakes both loops, the sync loop and the resync loop. Returns
-    /// the status after the change.
+    /// pause clears every account's label check stall
+    /// (`ResyncRepository::clear_label_stalls`) and wakes both loops, the
+    /// sync loop and the resync loop. Returns the status after the
+    /// change.
     pub async fn execute(
         &self,
         actor: &Actor,
@@ -74,6 +76,9 @@ impl SetSyncPaused {
             if paused {
                 deps.sync.set_next_sync(None);
             } else {
+                // The first round after a long pause must not end a check
+                // that had just started waiting.
+                deps.resync.clear_label_stalls().await?;
                 deps.waker.wake();
                 deps.resync_waker.wake();
             }
@@ -357,6 +362,60 @@ mod tests {
         // Resuming when not paused changes nothing and wakes nobody.
         set.execute(&actor(), false).await.unwrap();
         assert_eq!(waker.wakes(), 1);
+    }
+
+    /// An account whose resync waits for its classifier, and has given
+    /// up on it.
+    fn stalled(f: &Fixture) -> domain::ResyncState {
+        let state = domain::ResyncState {
+            started_at: Some(t0()),
+            label_stalled_since: Some(t0()),
+            label_abandoned: Some(domain::LabelAbandon {
+                cause: domain::AbandonCause::Stalled,
+                detail: None,
+            }),
+            ..domain::ResyncState::default()
+        };
+        f.resync.set(f.id(), state.clone());
+        state
+    }
+
+    #[tokio::test]
+    async fn lifting_the_pause_clears_the_stalls() {
+        let (f, _, _) = setup();
+        let set = SetSyncPaused::new(f.deps.clone());
+        set.execute(&actor(), true).await.unwrap();
+        let before = stalled(&f);
+        set.execute(&actor(), false).await.unwrap();
+        assert_eq!(
+            f.resync.state(f.id()),
+            domain::ResyncState {
+                label_stalled_since: None,
+                ..before
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn pausing_keeps_the_stalls() {
+        let (f, _, _) = setup();
+        let before = stalled(&f);
+        SetSyncPaused::new(f.deps.clone())
+            .execute(&actor(), true)
+            .await
+            .unwrap();
+        assert_eq!(f.resync.state(f.id()), before);
+    }
+
+    #[tokio::test]
+    async fn lifting_an_absent_pause_keeps_the_stalls() {
+        let (f, _, _) = setup();
+        let before = stalled(&f);
+        SetSyncPaused::new(f.deps.clone())
+            .execute(&actor(), false)
+            .await
+            .unwrap();
+        assert_eq!(f.resync.state(f.id()), before);
     }
 
     #[tokio::test]
