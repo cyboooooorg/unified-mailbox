@@ -114,7 +114,7 @@ fn contract_is_user_facing() {
     let required = doc["components"]["schemas"]["AccountDto"]["required"]
         .as_array()
         .unwrap();
-    for field in ["last_error", "last_sync_at"] {
+    for field in ["last_error", "last_sync_at", "prune"] {
         assert!(required.iter().any(|f| f == field), "{field}");
     }
 }
@@ -214,4 +214,15 @@ fn no_one_of_branch_carries_a_description_beside_a_ref() {
         "descriptions lost on a $ref branch; put `inline` on the field:\n{}",
         found.join("\n")
     );
+}
+
+#[test]
+fn resync_body_is_optional_and_not_nullable() {
+    let doc = serde_json::to_value(openapi()).unwrap();
+    let body = &doc["paths"]["/api/v1/sync/resync"]["post"]["requestBody"];
+    assert_eq!(
+        body["content"]["application/json"]["schema"],
+        json!({"$ref": "#/components/schemas/ResyncRequest"})
+    );
+    assert_ne!(body["required"], json!(true));
 }

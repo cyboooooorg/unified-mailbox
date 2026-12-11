@@ -602,7 +602,10 @@ mod tests {
         settle().await;
         assert_eq!(s.cycles(), 0);
 
-        let id = RequestResync::new(s.deps.clone()).execute().await.unwrap();
+        let id = RequestResync::new(s.deps.clone())
+            .execute(&domain::Actor::system(domain::SystemTask::Sync), false)
+            .await
+            .unwrap();
         settle().await;
         assert_eq!(s.cycles(), 1);
         assert_eq!(s.job_status(id).await, JobStatus::Succeeded);

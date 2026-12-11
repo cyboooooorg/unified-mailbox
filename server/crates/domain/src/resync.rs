@@ -5,6 +5,7 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::MailId;
+use crate::prune::PruneState;
 
 /// What is stored about an account's full resync.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -22,6 +23,8 @@ pub struct ResyncState {
     /// The last mail the label check of the run in progress handled:
     /// the next pass resumes after it.
     pub label_after: Option<MailId>,
+    /// How the last prune ended; `None` until a run writes one.
+    pub prune: Option<PruneState>,
 }
 
 /// What the sync loop does about the resync now.

@@ -5,6 +5,7 @@ use std::time::Duration;
 use application::testing::FakeOAuthConnector;
 use axum::body::Body;
 use axum::http::Response;
+use chrono::TimeZone;
 use common::{Harness, harness, harness_with_accounts, json, pair, send, send_auth, send_with};
 use ports::{ConnectedAccount, MailProviderError, ProviderCredentials, RepositoryError, Secret};
 use serde_json::{Value, json};
@@ -438,4 +439,72 @@ async fn callback_is_not_in_the_contract() {
     let paths = doc["paths"].as_object().unwrap();
     assert!(paths.keys().all(|p| !p.contains("oauth")), "{paths:?}");
     assert_eq!(http_api::GOOGLE_CALLBACK_PATH, CALLBACK);
+}
+
+fn prune(status: domain::PruneStatus, accepted: Option<u64>) -> domain::ResyncState {
+    domain::ResyncState {
+        prune: Some(domain::PruneState {
+            status,
+            at: chrono::Utc.with_ymd_and_hms(2026, 1, 1, 3, 0, 0).unwrap(),
+            kept: 200,
+            missing: 25,
+            removed: 2,
+            waiting: 1,
+            accepted,
+            total: 41,
+        }),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn list_accounts_prune_null_then_each_status() {
+    let (h, _, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let id = connect(&h, &oauth, &token, "alice@example.com").await;
+    let list = || async {
+        let res = send_auth(&h.router, "GET", "/api/v1/accounts", &token).await;
+        json(res).await["accounts"][0].clone()
+    };
+    assert_eq!(list().await["prune"], Value::Null);
+    for (status, code, accepted) in [
+        (domain::PruneStatus::Done, "done", None),
+        (domain::PruneStatus::Suspended, "suspended", Some(25)),
+        (domain::PruneStatus::Skipped, "skipped", None),
+    ] {
+        h.resync
+            .set(domain::AccountId::new(id), prune(status, accepted));
+        assert_eq!(
+            list().await["prune"],
+            json!({
+                "status": code,
+                "at": "2026-01-01T03:00:00Z",
+                "kept": 200,
+                "missing": 25,
+                "removed": 2,
+                "waiting": 1,
+                "accepted": accepted,
+                "total": 41,
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn set_account_history_answers_prune() {
+    let (h, _, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let id = connect(&h, &oauth, &token, "alice@example.com").await;
+    let uri = format!("/api/v1/accounts/{id}/history");
+    let res = with_body(&h, &token, "PUT", &uri, r#"{"enabled":true}"#).await;
+    assert_eq!(json(res).await["prune"], Value::Null);
+    h.resync.set(
+        domain::AccountId::new(id),
+        prune(domain::PruneStatus::Suspended, None),
+    );
+    let res = with_body(&h, &token, "PUT", &uri, r#"{"enabled":true}"#).await;
+    let body = json(res).await;
+    assert_eq!(body["prune"]["status"], "suspended");
+    assert_eq!(body["prune"]["accepted"], Value::Null);
+    assert_eq!(body["prune"]["total"], 41);
 }

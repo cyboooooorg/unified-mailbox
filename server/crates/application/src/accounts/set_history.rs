@@ -1,4 +1,4 @@
-use domain::{Account, AccountId, Actor, AuditAction, AuditEntry, Event, Resource};
+use domain::{Account, AccountId, Actor, AuditAction, AuditEntry, Event, PruneState, Resource};
 use ports::RepositoryError;
 
 use crate::Deps;
@@ -23,13 +23,13 @@ impl SetHistory {
     /// Returns the account with the new value. Only a change writes an
     /// audit `updated` (`changes {history_enabled: [old, new]}`) and
     /// publishes [`Event::AccountsChanged`]; setting the current value
-    /// again does neither.
+    /// again does neither. The account's last prune state comes with it.
     pub async fn execute(
         &self,
         account: AccountId,
         enabled: bool,
         actor: &Actor,
-    ) -> Result<Account, HistoryError> {
+    ) -> Result<(Account, Option<PruneState>), HistoryError> {
         let deps = &self.0;
         let Some(mut found) = deps.accounts.get(account).await? else {
             return Err(HistoryError::NotFound);
@@ -50,6 +50,7 @@ impl SetHistory {
             deps.events.publish(Event::AccountsChanged);
         }
         found.history_enabled = enabled;
-        Ok(found)
+        let prune = deps.resync.get(account).await?.prune;
+        Ok((found, prune))
     }
 }

@@ -147,7 +147,8 @@ impl Reconcile {
             }
             let absent = absence(&row.stored, complete, covered);
             match reconcile_step(&row.stored, matched.map(|i| &seen[i]), absent) {
-                ReconcileStep::Nothing => {}
+                // Only the full inventory produces `Prune`.
+                ReconcileStep::Nothing | ReconcileStep::Prune => {}
                 ReconcileStep::Update(update) => {
                     write(deps, account, row, &update, reconcile_from, &mut counts).await?;
                 }

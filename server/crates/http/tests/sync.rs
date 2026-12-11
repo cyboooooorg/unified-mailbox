@@ -1,6 +1,7 @@
 mod common;
 
 use common::{harness, json, pair, send, send_auth, send_with};
+use ports::AccountRepository;
 use serde_json::json;
 
 const URI: &str = "/api/v1/sync";
@@ -116,4 +117,87 @@ async fn post_resync_needs_a_device_token() {
     let res = send(&h.router, "POST", RESYNC).await;
     assert_eq!(res.status(), 401);
     assert_eq!(json(res).await["error"]["code"], "unauthorized");
+}
+
+async fn post_resync_with(
+    h: &common::Harness,
+    token: &str,
+    body: &str,
+) -> axum::http::Response<axum::body::Body> {
+    let bearer = format!("Bearer {token}");
+    send_with(
+        &h.router,
+        "POST",
+        RESYNC,
+        &[
+            ("authorization", &bearer),
+            ("content-type", "application/json"),
+        ],
+        body.to_owned(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn request_resync_without_body_still_202() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let res = send_auth(&h.router, "POST", RESYNC, &token).await;
+    assert_eq!(res.status(), 202);
+    let res = post_resync_with(&h, &token, "{}").await;
+    assert_eq!(res.status(), 202);
+    let res = post_resync_with(&h, &token, r#"{"confirm_prune":"yes"}"#).await;
+    assert_eq!(res.status(), 422);
+}
+
+#[tokio::test]
+async fn request_resync_with_confirm_prune_accepts() {
+    let (h, accounts, _) = common::harness_with_accounts();
+    let (device_id, token) = pair(&h, "Phone").await;
+    let at = chrono::Utc::now();
+    let actor = domain::Actor::system(domain::SystemTask::Sync);
+    let ports::Upserted::Added(id) = accounts
+        .upsert_connected(
+            domain::ProviderKind::Gmail,
+            &domain::EmailAddress::parse("alice@example.test").unwrap(),
+            &ports::ProviderCredentials::new(ports::Secret::new("token-a".to_owned())),
+            at,
+            domain::AuditEntry::new(
+                at,
+                &actor,
+                domain::Resource::Account,
+                domain::AuditAction::Added,
+            ),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("not added");
+    };
+    h.resync.set(
+        id,
+        domain::ResyncState {
+            prune: Some(domain::PruneState {
+                status: domain::PruneStatus::Suspended,
+                at,
+                kept: 200,
+                missing: 25,
+                removed: 0,
+                waiting: 0,
+                accepted: None,
+                total: 0,
+            }),
+            ..Default::default()
+        },
+    );
+    // `false` and no body accept nothing.
+    post_resync_with(&h, &token, r#"{"confirm_prune":false}"#).await;
+    send_auth(&h.router, "POST", RESYNC, &token).await;
+    assert_eq!(h.resync.state(id).prune.unwrap().accepted, None);
+    let res = post_resync_with(&h, &token, r#"{"confirm_prune":true}"#).await;
+    assert_eq!(res.status(), 202);
+    assert_eq!(h.resync.state(id).prune.unwrap().accepted, Some(25));
+    let entries = h.resync.audit();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].actor.id, Some(device_id.to_string()));
 }

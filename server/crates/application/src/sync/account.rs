@@ -119,6 +119,12 @@ pub struct ResyncCounts {
     pub inventory_cut: bool,
     /// The provider refused or failed the inventory.
     pub inventory_failed: bool,
+    /// Gone mails the inventory removed from the index.
+    pub pruned: u64,
+    /// Mails absent from the inventory and not removed yet.
+    pub prune_waiting: u64,
+    /// The prune's breaker tripped: nothing was marked gone or removed.
+    pub prune_suspended: bool,
     /// What the label check did.
     pub labels: LabelCounts,
 }
@@ -212,6 +218,9 @@ impl Pass {
                 reconciled,
                 inventory_cut: full.inventory.cut,
                 inventory_failed: full.inventory.failed,
+                pruned: full.inventory.prune.pruned,
+                prune_waiting: full.inventory.prune.waiting,
+                prune_suspended: full.inventory.prune.suspended,
                 labels: full.labels,
             },
         })
@@ -1266,13 +1275,13 @@ pub(crate) mod tests {
             bus.clone(),
             Budget::Unlimited,
         ));
-        let mails = InMemoryMails::new();
+        let resync = crate::testing::InMemoryResync::new();
+        let mails = InMemoryMails::with_resync(&resync);
         let accounts = InMemoryAccounts::new();
         let state = InMemorySyncState::new();
         let jobs = Arc::new(InMemoryJobs::new());
         let archive: BTreeSet<TagKey> = BTreeSet::new();
         let settings = Arc::new(InMemorySettings::new());
-        let resync = crate::testing::InMemoryResync::new();
         let deps = Deps {
             repo: Arc::new(InMemoryDevices::new()),
             clock: clock.clone(),
@@ -1362,7 +1371,7 @@ pub(crate) mod tests {
             self.provider.insert(mail(id, location, received_at));
         }
 
-        async fn pass(&self) -> PassReport {
+        pub(crate) async fn pass(&self) -> PassReport {
             self.pass_with(&StopFlag::new()).await
         }
 
@@ -2477,6 +2486,118 @@ pub(crate) mod tests {
         assert_eq!(f.mails.lock(m2), (true, true));
         assert_eq!(lock_entries(&f).len(), 1);
         assert!(pushes(&f).is_empty());
+    }
+
+    // Lock mirror: a locked mail absent from the lock listing is located
+    // before its absence is read as an unlock.
+
+    #[tokio::test]
+    async fn absent_locked_row_located_not_found_marks_gone() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.mails.set_lock(id, true, true);
+        f.provider.remove_from_box("m1");
+        f.pass().await;
+        assert_eq!(row(&f, id).gone_since, Some(t0()));
+        assert_eq!(f.mails.lock(id), (true, true));
+        assert!(lock_entries(&f).is_empty());
+        assert_eq!(locates(&f), ["locate m1"]);
+    }
+
+    #[tokio::test]
+    async fn absent_locked_row_found_unlocks_as_before() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.mails.set_lock(id, true, true);
+        f.pass().await;
+        assert_eq!(f.mails.lock(id), (false, false));
+        assert_eq!(row(&f, id).gone_since, None);
+        let entries = lock_entries(&f);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action, AuditAction::Unlocked);
+        assert_eq!(locates(&f), ["locate m1"]);
+    }
+
+    #[tokio::test]
+    async fn found_in_trash_still_unlocks() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.mails.set_lock(id, true, true);
+        f.provider.set_box_location("m1", Location::Trash);
+        f.pass().await;
+        assert_eq!(f.mails.lock(id), (false, false));
+        assert_eq!(row(&f, id).gone_since, None);
+        assert_eq!(lock_entries(&f).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn locate_failed_skips_and_flags() {
+        capture_warnings();
+        let f = with_stored(&["m1", "m2"]).await;
+        let (m1, m2) = (mail_id(&f, "m1"), mail_id(&f, "m2"));
+        f.mails.set_lock(m1, true, true);
+        f.mails.set_lock(m2, true, true);
+        f.provider.fail_on("locate m1", failed());
+        let report = f.pass().await;
+        assert!(report.locks_failed);
+        assert_eq!(f.mails.lock(m1), (true, true));
+        assert_eq!(row(&f, m1).gone_since, None);
+        assert_eq!(f.mails.lock(m2), (false, false));
+        let logs = LOGS.with(|logs| String::from_utf8(logs.borrow().clone()).unwrap());
+        assert!(logs.contains("lock_locate_failed"), "{logs}");
+        assert!(!logs.contains("m1"), "no mail id in the log: {logs}");
+    }
+
+    #[tokio::test]
+    async fn locate_unavailable_ends_mirror() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.mails.set_lock(id, true, true);
+        f.provider.fail_on("locate", unavailable(None));
+        f.pass().await;
+        assert_eq!(f.mails.lock(id), (true, true));
+        assert_eq!(row(&f, id).gone_since, None);
+        assert_eq!(last_error(&f).as_deref(), Some("provider_unavailable"));
+    }
+
+    #[tokio::test]
+    async fn locate_capped_at_fifty() {
+        let ids: Vec<String> = (0..51).map(|i| format!("m{i:02}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let f = with_stored(&refs).await;
+        for id in &refs {
+            f.mails.set_lock(mail_id(&f, id), true, true);
+        }
+        f.pass().await;
+        assert_eq!(locates(&f).len(), 50);
+        let still_locked = refs
+            .iter()
+            .filter(|id| f.mails.lock(mail_id(&f, id)) == (true, true))
+            .count();
+        assert_eq!(still_locked, 1);
+    }
+
+    #[tokio::test]
+    async fn cut_listing_never_locates() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.mails.set_lock(id, true, true);
+        f.provider.remove_from_box("m1");
+        f.provider.cut_locked_ids();
+        f.pass().await;
+        assert!(locates(&f).is_empty());
+        assert_eq!(f.mails.lock(id), (true, true));
+        assert_eq!(row(&f, id).gone_since, None);
+    }
+
+    #[tokio::test]
+    async fn box_lock_still_taken_without_locate() {
+        let f = with_stored(&["m1"]).await;
+        let id = mail_id(&f, "m1");
+        f.provider.set_box_lock("m1", true);
+        f.pass().await;
+        assert_eq!(f.mails.lock(id), (true, true));
+        assert!(locates(&f).is_empty());
     }
 
     thread_local! {

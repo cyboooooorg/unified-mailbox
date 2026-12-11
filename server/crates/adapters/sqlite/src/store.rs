@@ -304,12 +304,24 @@ mod tests {
         .await
         .unwrap();
         // Forget the last migration so the next open runs it again: the
-        // check only follows a start that applied a migration. Undo 0014
-        // first: `ADD COLUMN` cannot run twice.
-        sqlx::query("ALTER TABLE resync DROP COLUMN label_after")
-            .execute(&mut *conn)
-            .await
-            .unwrap();
+        // check only follows a start that applied a migration. Undo the
+        // columns 0015 adds first: `ADD COLUMN` cannot run twice (its
+        // audit rebuild can).
+        for column in [
+            "prune_status",
+            "prune_at",
+            "prune_kept",
+            "prune_missing",
+            "prune_removed",
+            "prune_waiting",
+            "prune_accepted",
+            "pruned_total",
+        ] {
+            sqlx::query(&format!("ALTER TABLE resync DROP COLUMN {column}"))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
         sqlx::query(
             "DELETE FROM _sqlx_migrations WHERE version = (SELECT max(version) FROM _sqlx_migrations)",
         )

@@ -1,7 +1,7 @@
 //! `ResyncRepository`: the stored state of each account's full resync.
 
 use chrono::{DateTime, Utc};
-use domain::{AccountId, MailId, ResyncState};
+use domain::{AccountId, AuditEntry, MailId, PruneState, ResyncState};
 
 use crate::devices::RepositoryError;
 
@@ -9,6 +9,8 @@ use crate::devices::RepositoryError;
 #[async_trait::async_trait]
 pub trait ResyncRepository: Send + Sync {
     /// The state of the account; the default one when nothing is stored.
+    /// Its `prune` is `Some` once a run wrote one ([`Self::pruned`]),
+    /// with the account's pruned total.
     async fn get(&self, account: AccountId) -> Result<ResyncState, RepositoryError>;
 
     /// Records a request at `at`. `classify` is kept once true: an
@@ -21,7 +23,8 @@ pub trait ResyncRepository: Send + Sync {
     ) -> Result<(), RepositoryError>;
 
     /// Marks a run as started at `at`, with no label check cursor,
-    /// unless one is already in progress (its cursor is kept).
+    /// unless one is already in progress (its cursor is kept). The prune
+    /// state is left alone.
     async fn start(&self, account: AccountId, at: DateTime<Utc>) -> Result<(), RepositoryError>;
 
     /// Records that the run's inventory is complete, at `at`: only when
@@ -44,10 +47,33 @@ pub trait ResyncRepository: Send + Sync {
     /// Ends the run begun at `started_at`: records it as the last one,
     /// clears the run's markers and the label check cursor, and clears
     /// the request and its `classify` only when it was made at or before
-    /// `started_at` (a request made during the run stays).
+    /// `started_at` (a request made during the run stays). The prune
+    /// state is left alone.
     async fn done(
         &self,
         account: AccountId,
         started_at: DateTime<Utc>,
     ) -> Result<(), RepositoryError>;
+
+    /// Records how the run's prune ended: status, time, kept, missing,
+    /// removed and waiting. Never the pruned total (the removals count
+    /// it), never `state.accepted`: the stored confirmation is cleared
+    /// only when `clear_accepted`, else kept.
+    async fn pruned(
+        &self,
+        account: AccountId,
+        state: &PruneState,
+        clear_accepted: bool,
+    ) -> Result<(), RepositoryError>;
+
+    /// The user confirms the suspended prune: when the stored prune is
+    /// `suspended` with `expected_missing` missing mails, stores that
+    /// number as accepted and writes `audit` in the same transaction.
+    /// Returns whether it did: `false` writes nothing.
+    async fn accept_prune(
+        &self,
+        account: AccountId,
+        expected_missing: u64,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError>;
 }

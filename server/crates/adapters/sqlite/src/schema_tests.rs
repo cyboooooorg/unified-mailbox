@@ -1045,6 +1045,84 @@ async fn migration_0014_keeps_resync_rows() {
 }
 
 #[tokio::test]
+async fn migration_0015_keeps_audit_rows_and_accepts_pruned() {
+    let dir = tempfile::TempDir::new().unwrap();
+    database_at_version(&dir, 14).await;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(crate::store::config(&dir).database)
+        .foreign_keys(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let insert = |action: &str| {
+        format!(
+            "INSERT INTO audit (at, actor, resource, action, details, actor_detail) \
+             VALUES ({AT}, 'mailbox', 'mail', '{action}', '{{\"k\":1}}', '{{\"model\":\"m\"}}')"
+        )
+    };
+    let actions = ["locked", "moved", "classified"];
+    for action in actions {
+        exec(&pool, &insert(action)).await.unwrap();
+    }
+    assert!(exec(&pool, &insert("pruned")).await.is_err());
+    let a = account(&pool, "gmail", "alice@example.test").await.unwrap();
+    sqlx::query("INSERT INTO resync (account_id, classify, label_after) VALUES (?, 1, 4)")
+        .bind(a)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let store = crate::store::Store::open(crate::store::config(&dir))
+        .await
+        .unwrap();
+    let w = store.write();
+    let kept: Vec<(String, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT action, details, actor_detail FROM audit ORDER BY id")
+            .fetch_all(w)
+            .await
+            .unwrap();
+    assert_eq!(kept.len(), actions.len());
+    for (row, action) in kept.iter().zip(actions) {
+        assert_eq!(row.0, action);
+        assert_eq!(row.1.as_deref(), Some("{\"k\":1}"));
+        assert_eq!(row.2.as_deref(), Some("{\"model\":\"m\"}"));
+    }
+    let index_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'audit' \
+         AND name LIKE 'audit\\_%' ESCAPE '\\'",
+    )
+    .fetch_one(w)
+    .await
+    .unwrap();
+    assert_eq!(index_count, 4);
+    exec(w, &insert("pruned")).await.unwrap();
+    assert!(exec(w, &insert("teleported")).await.is_err());
+
+    // The resync row is kept, with no prune state and a zero total.
+    let row: (bool, Option<i64>, Option<String>, Option<i64>, i64) = sqlx::query_as(
+        "SELECT classify, label_after, prune_status, prune_accepted, pruned_total FROM resync",
+    )
+    .fetch_one(w)
+    .await
+    .unwrap();
+    assert_eq!(row, (true, Some(4), None, None, 0));
+    for status in ["done", "suspended", "skipped"] {
+        exec(w, &format!("UPDATE resync SET prune_status = '{status}'"))
+            .await
+            .unwrap();
+    }
+    assert!(
+        exec(w, "UPDATE resync SET prune_status = 'paused'")
+            .await
+            .is_err()
+    );
+    store.close().await;
+}
+
+#[tokio::test]
 async fn migration_keeps_existing_rows() {
     let dir = tempfile::TempDir::new().unwrap();
     database_at_version(&dir, 12).await;

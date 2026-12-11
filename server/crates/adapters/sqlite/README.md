@@ -65,6 +65,9 @@ environment variable.
   column. The rule that `action` and `action_status` are set together is
   checked by `MailRepository::insert`, not by a `CHECK`.
 - 0012 adds `mails.touched_at` (see Processed mails).
+- 0015 rebuilds `audit` as 0011 did, with the `pruned` action added
+  (rows copied, indexes recreated), and adds the prune columns of
+  `resync` (see Resync state).
 - `build.rs` makes cargo rebuild the crate when a migration file is
   added, since `sqlx::migrate!` does not watch the directory on stable.
 
@@ -197,6 +200,16 @@ environment variable.
   of the update; a review sets `review_at` to `at`, `gone` sets
   `gone_since` to `at` or clears it. The audit entry goes in the same
   transaction, only when a row changed; it returns whether it did.
+- `prune` removes a gone row with one guarded `DELETE`: `gone_since`
+  must still equal the expected one, the row must not be pending, and
+  `touched_at` must be unset or before `reconcile_from`. The FTS trigger
+  removes the search entry. In the same transaction it writes the audit
+  entry and adds 1 to the account's `resync.pruned_total` (`INSERT … ON
+  CONFLICT DO UPDATE`), so a run cut after removing rows still counts
+  them. When the `DELETE` removes nothing it writes nothing and returns
+  `false`.
+- `mark_gone` sets `gone_since` when it is unset and `(locked,
+  locked_remote)` still hold the expected pair; no audit entry.
 - The audit entry's `actor.detail` is stored in `actor_detail` as a JSON
   object and read back (keys come back sorted).
 
@@ -234,3 +247,21 @@ environment variable.
 `classify` once true; `start` keeps an earlier `started_at`; `done`
 clears the request only when it was made at or before the run's start,
 so a request made during a run stays.
+
+The last prune (0015) is kept in columns, not JSON, for the `CHECK` on
+the status: `prune_status` (`done`, `suspended` or `skipped`),
+`prune_at`, `prune_kept`, `prune_missing`, `prune_removed`,
+`prune_waiting`, `prune_accepted` (nullable) and `pruned_total` (`NOT
+NULL DEFAULT 0`). `start` and `done` leave them alone.
+
+- `pruned` writes the status, time and the four counts; never
+  `pruned_total`, which each removal counts itself, and never the
+  state's `accepted`: it sets `prune_accepted` to `NULL` only when told
+  to clear it.
+- `accept_prune` stores the confirmed number in `prune_accepted` when
+  the stored prune is `suspended` with that many missing mails, and
+  writes its audit entry in the same transaction; otherwise it writes
+  nothing and returns `false`.
+- `get` returns the prune state, with `pruned_total` as its `total`,
+  once `prune_status` is set; `None` before. A first run cut after
+  removing rows leaves `None` until a run ends: its total shows then.

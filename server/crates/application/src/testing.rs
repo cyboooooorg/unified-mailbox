@@ -1513,7 +1513,7 @@ mod tests {
             location: Location::Inbox,
             is_read: None,
             received_at: Utc.with_ymd_and_hms(2026, 1, 2, 1, 0, 0).unwrap(),
-            gone: false,
+            gone_since: None,
         };
         assert!(
             mails
@@ -1527,7 +1527,7 @@ mod tests {
             [ids[0]]
         );
         let second = mails.inventory_rows(a, Some(ids[0]), 1).await.unwrap();
-        assert!(second[0].stored.gone);
+        assert!(second[0].stored.is_gone());
         assert_eq!(page(second), [ids[2]]);
         assert_eq!(
             page(mails.inventory_rows(a, Some(ids[2]), 1).await.unwrap()),
@@ -2053,9 +2053,16 @@ pub fn idle_gate() -> std::sync::Arc<crate::ClassifierGate> {
     ))
 }
 
+/// The pruned total of each account (the resync state's `pruned_total`):
+/// [`InMemoryMails::prune`] counts each removal, [`InMemoryResync`]
+/// reports it. [`InMemoryMails::with_resync`] makes both share one.
+pub type PrunedTotals = std::sync::Arc<Mutex<HashMap<AccountId, u64>>>;
+
 #[derive(Debug, Default)]
 struct MailsState {
     next_id: i64,
+    /// Bumped by `prune`; shared with an `InMemoryResync` when linked.
+    totals: PrunedTotals,
     rows: Vec<(MailId, NewMail, Option<ActionResult>)>,
     audit: Vec<AuditEntry>,
     fail_next: Option<RepositoryError>,
@@ -2111,6 +2118,21 @@ pub struct InMemoryMails(Mutex<MailsState>);
 impl InMemoryMails {
     pub fn new() -> std::sync::Arc<InMemoryMails> {
         std::sync::Arc::new(InMemoryMails::default())
+    }
+
+    /// Mails whose `prune` counts in `resync`'s pruned totals, as the
+    /// SQLite adapter writes both tables in one transaction.
+    pub fn with_resync(resync: &InMemoryResync) -> std::sync::Arc<InMemoryMails> {
+        let mails = InMemoryMails::default();
+        mails.0.lock().unwrap().totals = resync.pruned_totals.clone();
+        std::sync::Arc::new(mails)
+    }
+
+    /// The rows `prune` removed for the account.
+    pub fn pruned_total(&self, account: AccountId) -> u64 {
+        let totals = self.0.lock().unwrap().totals.clone();
+        let total = totals.lock().unwrap().get(&account).copied();
+        total.unwrap_or(0)
     }
 
     /// Fails the next call, whichever it is, once.
@@ -2455,7 +2477,7 @@ impl MailRepository for InMemoryMails {
                     location: now.location.clone(),
                     is_read: now.is_read,
                     received_at: mail.meta.received_at,
-                    gone: now.gone_since.is_some(),
+                    gone_since: now.gone_since,
                 },
                 subject: mail.meta.subject.clone(),
                 touched_at: now.touched_at,
@@ -2500,7 +2522,7 @@ impl MailRepository for InMemoryMails {
                     location: now.location.clone(),
                     is_read: now.is_read,
                     received_at: mail.meta.received_at,
-                    gone: now.gone_since.is_some(),
+                    gone_since: now.gone_since,
                 },
                 subject: mail.meta.subject.clone(),
                 touched_at: now.touched_at,
@@ -2665,6 +2687,65 @@ impl MailRepository for InMemoryMails {
             state.audit.push(entry);
         }
         Ok(true)
+    }
+
+    async fn prune(
+        &self,
+        id: MailId,
+        expected_gone_since: DateTime<Utc>,
+        reconcile_from: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let Some(index) = state.rows.iter().position(|(row_id, _, _)| *row_id == id) else {
+            return Ok(false);
+        };
+        let (_, mail, result) = &state.rows[index];
+        let pending = result.is_none() && mail.action_status == Some(domain::ActionStatus::Pending);
+        let account = mail.meta.account;
+        let now = &state.current[&id];
+        if pending
+            || now.gone_since != Some(expected_gone_since)
+            || now.touched_at.is_some_and(|t| t >= reconcile_from)
+        {
+            return Ok(false);
+        }
+        state.rows.remove(index);
+        state.current.remove(&id);
+        state.locks.remove(&id);
+        state.audit.push(audit);
+        *state.totals.lock().unwrap().entry(account).or_default() += 1;
+        Ok(true)
+    }
+
+    async fn mark_gone(
+        &self,
+        id: MailId,
+        at: DateTime<Utc>,
+        expected_locked: (bool, bool),
+    ) -> Result<bool, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let lock = state
+            .rows
+            .iter()
+            .find(|(row_id, _, _)| *row_id == id)
+            .map(|(_, mail, _)| state.lock_of(id, mail));
+        if lock != Some(expected_locked) {
+            return Ok(false);
+        }
+        match state.current.get_mut(&id) {
+            Some(now) if now.gone_since.is_none() => {
+                now.gone_since = Some(at);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 }
 
@@ -3285,10 +3366,14 @@ impl ports::SyncStateRepository for InMemorySyncState {
 }
 
 /// A [`ports::ResyncRepository`] in memory, with the SQLite adapter's
-/// rules: the default state until written.
+/// rules: the default state until written. The prune's `total` comes from
+/// the shared [`PrunedTotals`] (see [`InMemoryMails::with_resync`]).
 #[derive(Debug, Default)]
 pub struct InMemoryResync {
     states: Mutex<HashMap<AccountId, domain::ResyncState>>,
+    pruned_totals: PrunedTotals,
+    /// The entries `accept_prune` wrote, oldest first.
+    audit: Mutex<Vec<AuditEntry>>,
     fail_next: Mutex<Option<RepositoryError>>,
     fail_next_request: Mutex<Option<RepositoryError>>,
 }
@@ -3298,14 +3383,31 @@ impl InMemoryResync {
         std::sync::Arc::new(InMemoryResync::default())
     }
 
-    /// The stored state, the default one when nothing was written.
+    /// The stored state, the default one when nothing was written, with
+    /// the account's pruned total in its prune state.
     pub fn state(&self, account: AccountId) -> domain::ResyncState {
-        self.states
+        let mut state = self
+            .states
             .lock()
             .unwrap()
             .get(&account)
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(prune) = &mut state.prune {
+            prune.total = self.pruned_total(account);
+        }
+        state
+    }
+
+    /// The rows pruned for the account, as `pruned_total` stores them.
+    pub fn pruned_total(&self, account: AccountId) -> u64 {
+        let total = self.pruned_totals.lock().unwrap().get(&account).copied();
+        total.unwrap_or(0)
+    }
+
+    /// The audit entries `accept_prune` wrote, oldest first.
+    pub fn audit(&self) -> Vec<AuditEntry> {
+        self.audit.lock().unwrap().clone()
     }
 
     /// Makes the next `get` fail with `error`, once.
@@ -3319,8 +3421,14 @@ impl InMemoryResync {
     }
 
     /// Replaces the stored state, as the inventory step would set
-    /// `inventoried_at`.
+    /// `inventoried_at`. A prune state also sets the pruned total.
     pub fn set(&self, account: AccountId, state: domain::ResyncState) {
+        if let Some(prune) = &state.prune {
+            self.pruned_totals
+                .lock()
+                .unwrap()
+                .insert(account, prune.total);
+        }
         self.states.lock().unwrap().insert(account, state);
     }
 }
@@ -3406,6 +3514,45 @@ impl ports::ResyncRepository for InMemoryResync {
             state.classify = false;
         }
         Ok(())
+    }
+
+    async fn pruned(
+        &self,
+        account: AccountId,
+        prune: &domain::PruneState,
+        clear_accepted: bool,
+    ) -> Result<(), RepositoryError> {
+        let mut map = self.states.lock().unwrap();
+        let state = map.entry(account).or_default();
+        let accepted = match &state.prune {
+            Some(old) if !clear_accepted => old.accepted,
+            _ => None,
+        };
+        // The total is read from the shared count, never written here.
+        state.prune = Some(domain::PruneState {
+            accepted,
+            total: 0,
+            ..prune.clone()
+        });
+        Ok(())
+    }
+
+    async fn accept_prune(
+        &self,
+        account: AccountId,
+        expected_missing: u64,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
+        let mut map = self.states.lock().unwrap();
+        let Some(prune) = map.get_mut(&account).and_then(|s| s.prune.as_mut()) else {
+            return Ok(false);
+        };
+        if prune.status != domain::PruneStatus::Suspended || prune.missing != expected_missing {
+            return Ok(false);
+        }
+        prune.accepted = Some(expected_missing);
+        self.audit.lock().unwrap().push(audit);
+        Ok(true)
     }
 }
 
@@ -3614,5 +3761,167 @@ mod label_fakes_tests {
         repo.start(a, t0()).await.unwrap();
         repo.inventoried(a, t0()).await.unwrap();
         assert_eq!(repo.state(a).inventoried_at, Some(t0()));
+    }
+
+    fn pruned_entry() -> AuditEntry {
+        AuditEntry::new(
+            t0(),
+            &domain::Actor::system(domain::SystemTask::Prune),
+            domain::Resource::Mail,
+            domain::AuditAction::Pruned,
+        )
+    }
+
+    fn gone(repo: &InMemoryMails, id: MailId, since: DateTime<Utc>) {
+        repo.0
+            .lock()
+            .unwrap()
+            .current
+            .get_mut(&id)
+            .unwrap()
+            .gone_since = Some(since);
+    }
+
+    #[tokio::test]
+    async fn prune_checks_its_guards_and_counts_in_the_linked_resync() {
+        let resync = InMemoryResync::new();
+        let repo = InMemoryMails::with_resync(&resync);
+        let a = AccountId::new(1);
+        let rf = t0() + TimeDelta::hours(15);
+        let old = t0() + TimeDelta::hours(1);
+        // Another `gone_since`, and not gone at all.
+        let other = store(&repo, "m1", Location::Inbox).await;
+        gone(&repo, other, t0());
+        assert!(!repo.prune(other, old, rf, pruned_entry()).await.unwrap());
+        let back = store(&repo, "m2", Location::Inbox).await;
+        assert!(!repo.prune(back, old, rf, pruned_entry()).await.unwrap());
+        // Pending.
+        let pending = NewMail {
+            action: Some(domain::PlannedAction::Junk),
+            action_status: Some(ActionStatus::Pending),
+            ..new_mail("m3", Location::Inbox)
+        };
+        let Inserted::Stored(pending) = repo.insert(pending, None).await.unwrap() else {
+            panic!("not stored");
+        };
+        gone(&repo, pending, old);
+        assert!(!repo.prune(pending, old, rf, pruned_entry()).await.unwrap());
+        // Touched at `reconcile_from`.
+        let touched = store(&repo, "m4", Location::Inbox).await;
+        repo.0
+            .lock()
+            .unwrap()
+            .current
+            .get_mut(&touched)
+            .unwrap()
+            .touched_at = Some(rf);
+        gone(&repo, touched, old);
+        assert!(!repo.prune(touched, old, rf, pruned_entry()).await.unwrap());
+        assert_eq!(repo.rows().len(), 4);
+        assert!(repo.audit().is_empty());
+        assert_eq!(repo.pruned_total(a), 0);
+
+        // Touched before: removed, audited, counted where the resync
+        // reports it once a run wrote a status.
+        let later = rf + TimeDelta::hours(1);
+        assert!(
+            repo.prune(touched, old, later, pruned_entry())
+                .await
+                .unwrap()
+        );
+        assert!(repo.now(touched).is_none());
+        assert_eq!(repo.rows().len(), 3);
+        assert_eq!(repo.audit(), vec![pruned_entry()]);
+        assert_eq!(repo.pruned_total(a), 1);
+        assert_eq!(resync.get(a).await.unwrap().prune, None);
+        let state = domain::PruneState {
+            status: domain::PruneStatus::Done,
+            at: later,
+            kept: 3,
+            missing: 1,
+            removed: 1,
+            waiting: 0,
+            accepted: None,
+            total: 0,
+        };
+        resync.pruned(a, &state, false).await.unwrap();
+        assert_eq!(resync.get(a).await.unwrap().prune.unwrap().total, 1);
+        // Not linked: the mails keep their own count.
+        let alone = InMemoryMails::new();
+        let id = store(&alone, "m1", Location::Inbox).await;
+        gone(&alone, id, old);
+        assert!(alone.prune(id, old, rf, pruned_entry()).await.unwrap());
+        assert_eq!(alone.pruned_total(a), 1);
+        assert_eq!(repo.pruned_total(a), 1);
+    }
+
+    #[tokio::test]
+    async fn mark_gone_sets_once_and_checks_lock_state() {
+        let repo = InMemoryMails::new();
+        let id = store(&repo, "m1", Location::Inbox).await;
+        repo.set_lock(id, false, true);
+        assert!(!repo.mark_gone(id, t0(), (false, false)).await.unwrap());
+        assert_eq!(repo.now(id).unwrap().gone_since, None);
+        assert!(repo.mark_gone(id, t0(), (false, true)).await.unwrap());
+        assert_eq!(repo.now(id).unwrap().gone_since, Some(t0()));
+        let later = t0() + TimeDelta::hours(1);
+        assert!(!repo.mark_gone(id, later, (false, true)).await.unwrap());
+        assert_eq!(repo.now(id).unwrap().gone_since, Some(t0()));
+        assert!(repo.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pruned_keeps_total_and_accepted_unless_cleared() {
+        let repo = InMemoryResync::new();
+        let a = AccountId::new(1);
+        let entry = pruned_entry();
+        assert!(!repo.accept_prune(a, 40, entry.clone()).await.unwrap());
+        let suspended = domain::PruneState {
+            status: domain::PruneStatus::Suspended,
+            at: t0(),
+            kept: 200,
+            missing: 40,
+            removed: 0,
+            waiting: 0,
+            accepted: Some(7),
+            total: 9,
+        };
+        repo.start(a, t0()).await.unwrap();
+        repo.pruned(a, &suspended, false).await.unwrap();
+        // Neither `accepted` nor `total` is written.
+        assert_eq!(
+            repo.state(a).prune,
+            Some(domain::PruneState {
+                accepted: None,
+                total: 0,
+                ..suspended.clone()
+            })
+        );
+        assert!(!repo.accept_prune(a, 39, entry.clone()).await.unwrap());
+        assert!(repo.audit().is_empty());
+        assert!(repo.accept_prune(a, 40, entry.clone()).await.unwrap());
+        assert_eq!(repo.audit(), vec![entry.clone()]);
+        assert_eq!(repo.state(a).prune.unwrap().accepted, Some(40));
+        // `start` and `done` keep it.
+        repo.done(a, t0()).await.unwrap();
+        repo.start(a, t0()).await.unwrap();
+        assert_eq!(repo.state(a).prune.unwrap().accepted, Some(40));
+        let done = domain::PruneState {
+            status: domain::PruneStatus::Done,
+            ..suspended.clone()
+        };
+        repo.pruned(a, &done, false).await.unwrap();
+        assert_eq!(repo.state(a).prune.unwrap().accepted, Some(40));
+        assert!(!repo.accept_prune(a, 40, entry).await.unwrap());
+        assert_eq!(repo.audit().len(), 1);
+        repo.pruned(a, &done, true).await.unwrap();
+        assert_eq!(repo.state(a).prune.unwrap().accepted, None);
+        // `set` round-trips, total included.
+        let state = ResyncState {
+            prune: Some(suspended.clone()),
+            ..ResyncState::default()
+        };
+        repo.set(a, state.clone());
+        assert_eq!(repo.get(a).await.unwrap(), state);
     }
 }

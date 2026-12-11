@@ -294,13 +294,12 @@ once, without waiting for the next cycle.
   read but no lock is written to it (the change goes out once the mode
   is active); the webmail's changes are still taken. A Gmail listing
   cut at 100,000 locked mails never unlocks anything: a mail missing
-  from it is left as it is. A mail the reconciliation marked gone is
-  skipped, so a locked mail deleted for good while it was stored in the
-  inbox or the junk folder and received in the last 2 days is not read
-  as unlocked. Any other locked mail deleted for good (an older one, or
-  one archived, filed or trashed first) still reads as unlocked, until
-  the prune (#32). A listing or a write that fails shows as
-  `locks_failed`.
+  from it is left as it is. A locked mail missing from a complete
+  listing is looked up in the mailbox first: it is unlocked only when
+  the mailbox still has it. A locked mail deleted for good is marked
+  gone and keeps its lock, with no `unlocked` entry (at most 50 lookups
+  per pass; the others wait for the next one). A listing or a write
+  that fails shows as `locks_failed`.
 - A full resync takes the mailbox back to what it really holds. The
   incremental pass above only sees the last 2 days of the inbox and the
   junk folder; the full resync covers every mail, whatever its age or
@@ -323,8 +322,49 @@ once, without waiting for the next cycle.
   inventories the mailbox from label-filtered listings, without
   fetching a single mail: about 2,000 quota units, one to two minutes,
   for 100,000 mails. The inventory writes nothing to the mailbox and
-  runs the same in dry-run mode; removing gone mails from the index is
-  the prune (#32).
+  runs the same in dry-run mode.
+- The full resync ends the inventory with the prune, which removes gone
+  mails from the index. A mail leaves the index only when it is no longer
+  in the mailbox: the mailbox is never touched (a mail is never
+  deleted from it, whatever the mode), only the server's row, its search
+  entry and its place in lists and counts go, with one `pruned` entry in
+  the audit log (actor `system`, task `prune`). It takes two complete
+  inventories to get there:
+  - the first that no longer lists the mail marks it gone (or the
+    incremental pass did, see above), which starts a 12 hour delay;
+  - a later complete inventory, at least 12 hours after, that still
+    does not list it removes it. A mail listed again in between is not
+    gone any more and starts over if it vanishes again.
+  An inventory that failed, came back empty or did not reach every
+  mail removes nothing (one whose locations or read states were cut
+  still does: only presence counts), and neither does a row the
+  server changed after the inventory started or one with an action
+  pending. The default daily schedule therefore removes a mail about a
+  day after the mailbox lost it.
+  A breaker protects against a wrong inventory (a mailbox listing that
+  comes back short): when more than 10 % of the
+  account's mails outside trash and junk are missing, and at least 20
+  of them are, the prune is suspended for that account. Nothing is
+  marked gone and nothing is removed; moves and read states are still
+  taken, and the sync goes on. It is checked again at every run and
+  lets go by itself once the missing mails are listed again. If the mails
+  really are gone (a large clean-up of the mailbox), confirm it with
+  `POST /api/v1/sync/resync` and the body `{"confirm_prune": true}`: the
+  confirmation accepts the missing mails the suspended run saw (the
+  number is `accepted`), the resync marks them gone, and they are
+  removed after the 12 hour delay at a later complete inventory. More
+  missing mails than were accepted suspend it again.
+  Each account keeps the state of its last prune run, shown as `prune`
+  in `GET /accounts` (`null` before the first run): `status` is `done`,
+  `suspended` (breaker) or `skipped` (the inventory failed, came back empty
+  or did not reach every mail, so nothing was concluded; a pass the
+  provider or a stop cut short writes no state); `at` is when it ended; `kept`
+  counts the stored mails outside trash and junk, `missing` those of
+  them the inventory did not list; `removed` the rows this run removed;
+  `waiting` the gone rows still within the delay; `accepted` the
+  confirmed number or `null`; `total` the rows removed over the
+  account's life. The server sends no text: the client words it. No
+  notification is sent when the breaker trips yet.
 - The full resync ends with the label check, which brings the
   `Mailbot/<tag>` labels and the database back in line (the `Mailbot/*`
   labels are the [Tags](#tags)). It looks at every stored mail received
@@ -397,17 +437,24 @@ Four routes, under `/api/v1`, all need the bearer token:
   dry-run mode did not re-apply; a mail classified in dry-run counts
   `classified` only) and `label_failed` (failed writes,
   fetches or label listings, and mails the classifier rejected or gave
-  up on). They add up over the whole run, whatever the number of cycles
+  up on). The prune adds `pruned` (rows removed from the index),
+  `prune_waiting` (gone rows still within the 12 hour delay) and
+  `prune_suspended` (accounts whose prune the breaker suspended). They
+  add up over the whole run, whatever the number of cycles
   the check takes, and the check handles each mail once per run. One
   exception: a mail classified in a pass whose label write then ends
   the pass (the mailbox asks to reconnect or is unavailable) is counted
-  `classified` in that pass and `labeled` in the next one. A request
+  `classified` in that pass and `labeled` in the next one. The
+  request takes an optional body `{"confirm_prune": true}`, which
+  accepts the missing mails of every account whose prune is suspended
+  (`prune` of `GET /accounts`) before the resync starts; each
+  confirmation is audited by the device, and the delay and inventory
+  checks still apply. A request
   made while a resync runs starts another one after it.
 
 Every change of the status sends a `sync_changed` event. Not yet
-synced: the Sent folder; removing gone mails from the index; push
-instead of polling. What changed in the webmail to older mails, or to
-mails outside the inbox and the junk folder, is picked up by the next
+synced: the Sent folder; push instead of polling. What changed in the webmail to older mails, or
+to mails outside the inbox and the junk folder, is picked up by the next
 full resync, within `RESYNC_INTERVAL_HOURS`, or at once on request.
 
 ### Classify on a Claude subscription
@@ -474,7 +521,8 @@ The mailboxes the server sorts. Every route is under `/api/v1` and needs
 the bearer token.
 
 - `GET /accounts` lists the accounts (`status` is `connected` or
-  `needs_reconnect`, `last_error` a snake_case code or `null`) and
+  `needs_reconnect`, `last_error` a snake_case code or `null`, `prune`
+  the state of the last prune run, see [Sync](#sync)) and
   `connectable`, the providers configured with OAuth (`["gmail"]` once
   the Google variables are set).
 - `POST /accounts/connect` with `{"provider": "gmail"}` returns
