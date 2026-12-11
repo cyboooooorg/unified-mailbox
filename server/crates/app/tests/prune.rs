@@ -152,6 +152,7 @@ async fn env() -> Env {
         sync_policy: application::testing::sync_policy(),
         sync: Arc::<SyncRuntime>::default(),
         waker: Arc::new(RecordingWaker::new()),
+        resync_waker: Arc::new(RecordingWaker::new()),
     };
     let upserted = store
         .upsert_connected(

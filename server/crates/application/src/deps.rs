@@ -75,4 +75,6 @@ pub struct Deps {
     pub sync: Arc<SyncRuntime>,
     /// Wakes the sync loop out of its wait.
     pub waker: Arc<dyn SyncWaker>,
+    /// Wakes the resync loop out of its wait.
+    pub resync_waker: Arc<dyn SyncWaker>,
 }

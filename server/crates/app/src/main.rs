@@ -4,6 +4,7 @@
 mod cli;
 mod config;
 mod env;
+mod resync;
 mod sync;
 mod system;
 
@@ -140,8 +141,9 @@ async fn main() -> ExitCode {
             }
         }
     }
-    // Shared by the sync loop and the waker the use cases call.
+    // Shared by each loop and the waker the use cases call.
     let sync_wake = Arc::new(tokio::sync::Notify::new());
+    let resync_wake = Arc::new(tokio::sync::Notify::new());
     let deps = Deps {
         repo: store.clone(),
         clock,
@@ -173,10 +175,11 @@ async fn main() -> ExitCode {
         sync_policy: config.sync,
         sync: Arc::default(),
         waker: Arc::new(system::NotifyWaker(sync_wake.clone())),
+        resync_waker: Arc::new(system::NotifyWaker(resync_wake.clone())),
     };
 
     let code = match command {
-        Command::Serve => serve(&config, deps, sync_wake).await,
+        Command::Serve => serve(&config, deps, sync_wake, resync_wake).await,
         Command::PairCode => pair_code(deps).await,
     };
     store.close().await;
@@ -225,7 +228,12 @@ async fn startup_mode(settings: &dyn SettingsRepository, default: Mode) -> Start
     }
 }
 
-async fn serve(config: &Config, deps: Deps, sync_wake: Arc<tokio::sync::Notify>) -> ExitCode {
+async fn serve(
+    config: &Config,
+    deps: Deps,
+    sync_wake: Arc<tokio::sync::Notify>,
+    resync_wake: Arc<tokio::sync::Notify>,
+) -> ExitCode {
     let listener = match tokio::net::TcpListener::bind(config.listen_addr).await {
         Ok(listener) => listener,
         Err(err) => {
@@ -296,9 +304,11 @@ async fn serve(config: &Config, deps: Deps, sync_wake: Arc<tokio::sync::Notify>)
     if let Some(dir) = &config.client_dir {
         tracing::info!(client_dir = %dir.display(), "serving the web client");
     }
-    // After `SeedTags` and the resumed removals: the first cycle runs at
-    // once, and sees the tags and the accounts as they now stand.
+    // After `SeedTags` and the resumed removals: the first cycle and the
+    // first resync round run at once, and see the tags and the accounts
+    // as they now stand.
     let sync = sync::spawn_sync(deps.clone(), sync_wake, shutdown_rx.clone());
+    let resync = resync::spawn_resync(deps.clone(), resync_wake, shutdown_rx.clone());
     let retry = tokio::spawn(retry_job_ends(deps.clone(), JOB_ENDS_RETRY));
     let purge = tokio::spawn(purge_audit_daily(deps.clone(), AUDIT_PURGE_PERIOD));
     let app = http_api::router_with_client(
@@ -312,11 +322,16 @@ async fn serve(config: &Config, deps: Deps, sync_wake: Arc<tokio::sync::Notify>)
         })
         .await;
     purge.abort();
-    // Not aborted: the loop ends its wait, or gives the cycle under way
-    // its grace (`sync::STOP_GRACE`) to finish the mails in flight. Before
-    // the last flush of the job ends, so that a sync job's end is in it.
-    if sync.await.is_err() {
+    // Not aborted: each loop ends its wait, or gives the cycle or round
+    // under way its grace (`sync::STOP_GRACE`) to finish the mails in
+    // flight; both graces run at once. Before the last flush of the job
+    // ends, so that a sync or resync job's end is in it.
+    let (sync, resync) = tokio::join!(sync, resync);
+    if sync.is_err() {
         tracing::warn!("the sync loop panicked");
+    }
+    if resync.is_err() {
+        tracing::warn!("the resync loop panicked");
     }
     stop_retrying_job_ends(&retry, deps).await;
     match served {
@@ -641,6 +656,7 @@ mod tests {
             sync_policy: application::testing::sync_policy(),
             sync: Default::default(),
             waker: Arc::new(application::testing::RecordingWaker::new()),
+            resync_waker: Arc::new(application::testing::RecordingWaker::new()),
         };
         (deps, jobs)
     }

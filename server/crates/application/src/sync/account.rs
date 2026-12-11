@@ -1334,6 +1334,7 @@ pub(crate) mod tests {
             sync_policy: policy,
             sync: Arc::default(),
             waker: std::sync::Arc::new(crate::testing::RecordingWaker::new()),
+            resync_waker: std::sync::Arc::new(crate::testing::RecordingWaker::new()),
         };
         let account = futures_util::FutureExt::now_or_never(connect(&accounts, "me@example.test"))
             .expect("the in-memory repository answers at once");

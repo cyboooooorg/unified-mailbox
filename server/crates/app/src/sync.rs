@@ -1,6 +1,8 @@
 //! The sync loop: when the cycles run. `SyncAll` (in `application`) does
-//! the work of one cycle; this module owns the timing: the poll interval,
-//! the backlog delay, the pause, the wakes and the graceful stop.
+//! the work of one cycle, the incremental pass of every account; this
+//! module owns the timing: the poll interval, the backlog delay, the
+//! pause, the wakes and the graceful stop. The full passes run apart, in
+//! the resync loop ([`crate::resync`]), which reuses this timing.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -16,21 +18,27 @@ use tokio::task::JoinHandle;
 
 use crate::system::WatchStop;
 
-/// The wait between two cycles while a backlog remains.
+/// The wait between two cycles (or two resync rounds) while a backlog
+/// remains.
 pub const BACKLOG_DELAY: Duration = Duration::from_secs(2);
 
-/// How long a cycle running at shutdown may take to finish the mails in
-/// flight before it is dropped.
+/// How long a cycle (or a resync round) running at shutdown may take to
+/// finish the mails in flight before it is dropped.
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// Starts the sync loop and the task that wakes it for a new account.
+///
+/// Each cycle runs the incremental pass of every account whose lock is
+/// free: an account busy with its full pass in the resync loop is skipped
+/// for that cycle, and a full pass never delays a cycle.
 ///
 /// The first cycle runs at once unless the sync is paused. Then the loop
 /// waits `BACKLOG_DELAY` while a backlog remains, the poll interval
 /// otherwise, and forever while paused; a wake on `notify` (a manual
 /// request, the pause lifted, a new account) cuts the wait short. The
-/// pause always wins: only a requested sync, or a requested resync no
-/// cycle took yet, runs while paused.
+/// pause always wins: only a requested sync runs while paused. A new
+/// account wakes the resync loop too (`Deps::resync_waker`): it is due
+/// for its first full pass.
 ///
 /// Once `true` is sent on `shutdown` (or its sender is gone) the loop ends
 /// its wait at once and starts no new cycle, even with a wake pending (a
@@ -91,18 +99,10 @@ async fn run(deps: Deps, notify: Arc<Notify>, mut shutdown: watch::Receiver<bool
                 break;
             }
             // The pause may have been set during the wait; only a
-            // requested sync, or a requested resync no cycle took yet,
-            // runs while paused. A resync its first cycle did not finish
-            // waits for the resume.
+            // requested sync runs while paused (a requested resync is the
+            // resync loop's).
             paused = read_paused(&deps, paused).await;
-            let requested = deps.sync.waiting.lock().unwrap().is_some()
-                || deps
-                    .sync
-                    .resync_jobs
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|job| !job.started);
+            let requested = deps.sync.waiting.lock().unwrap().is_some();
             if paused && !(matches!(woken, Woken::Notified) && requested) {
                 continue;
             }
@@ -110,7 +110,11 @@ async fn run(deps: Deps, notify: Arc<Notify>, mut shutdown: watch::Receiver<bool
         wait_first = true;
         deps.sync.set_next_sync(None);
         let job = deps.sync.take_waiting();
-        match within_grace(cycle(&deps, job, &stop), &mut shutdown).await {
+        let cut = Cut {
+            code: "sync_cut",
+            message: "sync: cycle dropped at shutdown",
+        };
+        match within_grace(cycle(&deps, job, &stop), &mut shutdown, cut).await {
             Some(left) => backlog = left,
             None => break,
         }
@@ -120,20 +124,29 @@ async fn run(deps: Deps, notify: Arc<Notify>, mut shutdown: watch::Receiver<bool
     tracing::info!("sync loop stopped");
 }
 
-/// Runs `cycle` to its end, unless the shutdown comes first: then the
-/// cycle (whose stop signal is the same channel) gets `STOP_GRACE` to
-/// end. `None` when the shutdown came, whether the cycle ended or not.
-async fn within_grace<F: Future<Output = bool>>(
-    cycle: F,
+/// The warning logged when work under way is dropped at shutdown.
+#[derive(Clone, Copy)]
+pub(crate) struct Cut {
+    pub(crate) code: &'static str,
+    pub(crate) message: &'static str,
+}
+
+/// Runs `work` (a cycle or a resync round) to its end, unless the
+/// shutdown comes first: then the work (whose stop signal is the same
+/// channel) gets `STOP_GRACE` to end, and is dropped with `cut` logged
+/// past it. `None` when the shutdown came, whether the work ended or not.
+pub(crate) async fn within_grace<F: Future<Output = bool>>(
+    work: F,
     shutdown: &mut watch::Receiver<bool>,
+    cut: Cut,
 ) -> Option<bool> {
-    let mut cycle = std::pin::pin!(cycle);
+    let mut work = std::pin::pin!(work);
     tokio::select! {
-        backlog = &mut cycle => return Some(backlog),
+        backlog = &mut work => return Some(backlog),
         () = shutdown_signaled(shutdown) => {}
     }
-    if tokio::time::timeout(STOP_GRACE, cycle).await.is_err() {
-        tracing::warn!(code = "sync_cut", "sync: cycle dropped at shutdown");
+    if tokio::time::timeout(STOP_GRACE, work).await.is_err() {
+        tracing::warn!(code = cut.code, "{}", cut.message);
     }
     None
 }
@@ -161,7 +174,7 @@ async fn cycle(deps: &Deps, job: Option<JobHandle>, stop: &WatchStop) -> bool {
 }
 
 /// Reads the stored pause; on a read error, logs it and keeps `previous`.
-async fn read_paused(deps: &Deps, previous: bool) -> bool {
+pub(crate) async fn read_paused(deps: &Deps, previous: bool) -> bool {
     match deps.settings.sync_paused().await {
         Ok(paused) => paused,
         Err(_) => {
@@ -171,7 +184,7 @@ async fn read_paused(deps: &Deps, previous: bool) -> bool {
     }
 }
 
-async fn sleep_or_forever(wait: Option<Duration>) {
+pub(crate) async fn sleep_or_forever(wait: Option<Duration>) {
     match wait {
         Some(wait) => tokio::time::sleep(wait).await,
         None => std::future::pending().await,
@@ -179,14 +192,17 @@ async fn sleep_or_forever(wait: Option<Duration>) {
 }
 
 /// Resolves once `true` is sent on the channel or its sender is gone.
-async fn shutdown_signaled(shutdown: &mut watch::Receiver<bool>) {
+pub(crate) async fn shutdown_signaled(shutdown: &mut watch::Receiver<bool>) {
     let _ = shutdown.wait_for(|stop| *stop).await;
 }
 
-/// Wakes the loop on `AccountsChanged` (or a lag, which may have hidden
+/// Wakes both loops on `AccountsChanged` (or a lag, which may have hidden
 /// one) when a connected account was never synced and never failed, and
 /// its provider is configured: a new account the cycle will sync, not one
-/// whose first pass failed nor one it would skip.
+/// whose first pass failed nor one it would skip. The sync loop through
+/// `notify`, the resync loop through `Deps::resync_waker`: the account is
+/// due for its first full pass too, and whichever loop takes its lock
+/// first runs first.
 async fn wake_on_new_accounts(
     deps: Deps,
     notify: Arc<Notify>,
@@ -209,6 +225,7 @@ async fn wake_on_new_accounts(
                 });
                 if new {
                     notify.notify_one();
+                    deps.resync_waker.wake();
                 }
             }
             Err(_) => tracing::warn!(code = "storage", "sync: accounts not listed for a wake"),
@@ -217,13 +234,14 @@ async fn wake_on_new_accounts(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use application::sync::{RequestResync, RequestSync, ResyncJob, SetSyncPaused};
+    use application::sync::{RequestResync, RequestSync, SetSyncPaused};
     use application::testing::{
-        FakeMailConnector, FixedClock, InMemoryAccounts, InMemoryJobs, InMemorySettings, SeqSecrets,
+        FakeMailConnector, FixedClock, InMemoryAccounts, InMemoryJobs, InMemoryResync,
+        InMemorySettings, SeqSecrets,
     };
     use application::{GetJob, UnsavedJobEnds};
     use async_trait::async_trait;
@@ -242,13 +260,15 @@ mod tests {
 
     /// A mailbox that lists the given inbox ids and answers every fetch
     /// with `NotFound` (the mail is ignored, never stored), after
-    /// `fetch_delay`. Counts its listings and fetches.
+    /// `fetch_delay`; its inventory (a full pass) answers after
+    /// `inventory_delay`. Counts its listings and fetches.
     #[derive(Default)]
-    struct CountingProvider {
-        inbox: Mutex<Vec<&'static str>>,
-        fetch_delay: Mutex<Duration>,
-        fetched: AtomicUsize,
-        lists: Mutex<Vec<ListScope>>,
+    pub(crate) struct CountingProvider {
+        pub(crate) inbox: Mutex<Vec<&'static str>>,
+        pub(crate) fetch_delay: Mutex<Duration>,
+        pub(crate) inventory_delay: Mutex<Duration>,
+        pub(crate) fetched: AtomicUsize,
+        pub(crate) lists: Mutex<Vec<ListScope>>,
     }
 
     #[async_trait]
@@ -341,6 +361,10 @@ mod tests {
         }
 
         async fn inventory(&self, _limit: usize) -> Result<ports::Inventory, MailProviderError> {
+            let delay = *self.inventory_delay.lock().unwrap();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             Ok(ports::Inventory {
                 mails: Vec::new(),
                 complete: domain::InventoryComplete {
@@ -356,27 +380,33 @@ mod tests {
         }
     }
 
-    struct Setup {
-        deps: Deps,
-        notify: Arc<Notify>,
-        shutdown: watch::Sender<bool>,
-        provider: Arc<CountingProvider>,
-        connector: Arc<FakeMailConnector>,
-        accounts: Arc<InMemoryAccounts>,
-        settings: Arc<InMemorySettings>,
+    pub(crate) struct Setup {
+        pub(crate) deps: Deps,
+        /// The sync loop's.
+        pub(crate) notify: Arc<Notify>,
+        /// The resync loop's, behind `Deps::resync_waker`.
+        pub(crate) resync_notify: Arc<Notify>,
+        pub(crate) shutdown: watch::Sender<bool>,
+        pub(crate) provider: Arc<CountingProvider>,
+        pub(crate) connector: Arc<FakeMailConnector>,
+        pub(crate) accounts: Arc<InMemoryAccounts>,
+        pub(crate) settings: Arc<InMemorySettings>,
+        pub(crate) resync: Arc<InMemoryResync>,
     }
 
-    fn t0() -> DateTime<Utc> {
+    pub(crate) fn t0() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
     }
 
     /// No account; a real bus, so that the wake task gets the events.
-    fn setup() -> Setup {
+    pub(crate) fn setup() -> Setup {
         let provider = Arc::new(CountingProvider::default());
         let connector = Arc::new(FakeMailConnector::over(provider.clone()));
         let accounts = InMemoryAccounts::new();
         let settings = Arc::new(InMemorySettings::new());
+        let resync = InMemoryResync::new();
         let notify = Arc::new(Notify::new());
+        let resync_notify = Arc::new(Notify::new());
         let deps = Deps {
             repo: Arc::new(application::testing::InMemoryDevices::new()),
             clock: Arc::new(FixedClock::new(t0())),
@@ -410,25 +440,28 @@ mod tests {
             classifier_identity: application::testing::classifier_identity(),
             mail_failures: Default::default(),
             sync_state: application::testing::InMemorySyncState::new(),
-            resync: application::testing::InMemoryResync::new(),
+            resync: resync.clone(),
             sync_policy: application::testing::sync_policy(),
             sync: Default::default(),
             waker: Arc::new(NotifyWaker(notify.clone())),
+            resync_waker: Arc::new(NotifyWaker(resync_notify.clone())),
         };
         let (shutdown, _) = watch::channel(false);
         Setup {
             deps,
             notify,
+            resync_notify,
             shutdown,
             provider,
             connector,
             accounts,
             settings,
+            resync,
         }
     }
 
     impl Setup {
-        fn spawn(&self) -> JoinHandle<()> {
+        pub(crate) fn spawn(&self) -> JoinHandle<()> {
             spawn_sync(
                 self.deps.clone(),
                 self.notify.clone(),
@@ -437,11 +470,11 @@ mod tests {
         }
 
         /// Passes run so far: one per cycle with one account.
-        fn cycles(&self) -> usize {
+        pub(crate) fn cycles(&self) -> usize {
             self.connector.opened().len()
         }
 
-        async fn connect(&self, email: &str) -> AccountId {
+        pub(crate) async fn connect(&self, email: &str) -> AccountId {
             let audit = AuditEntry::new(
                 t0(),
                 &Actor::system(SystemTask::Sync),
@@ -467,19 +500,19 @@ mod tests {
 
         /// More unknown mails than one pass takes: every cycle leaves a
         /// backlog (the fetches never store them).
-        fn backlog(&mut self) {
+        pub(crate) fn backlog(&mut self) {
             *self.provider.inbox.lock().unwrap() = vec!["m1", "m2"];
             self.deps.sync_policy.index_per_cycle = 1;
         }
 
-        async fn pause(&self, paused: bool) {
+        pub(crate) async fn pause(&self, paused: bool) {
             SetSyncPaused::new(self.deps.clone())
                 .execute(&Actor::system(SystemTask::Sync), paused)
                 .await
                 .unwrap();
         }
 
-        async fn job_status(&self, id: JobId) -> JobStatus {
+        pub(crate) async fn job_status(&self, id: JobId) -> JobStatus {
             GetJob::new(self.deps.clone())
                 .execute(id)
                 .await
@@ -494,13 +527,13 @@ mod tests {
     }
 
     /// Lets the spawned tasks run while the paused clock stands still.
-    async fn settle() {
+    pub(crate) async fn settle() {
         for _ in 0..50 {
             tokio::task::yield_now().await;
         }
     }
 
-    async fn advance(by: Duration) {
+    pub(crate) async fn advance(by: Duration) {
         tokio::time::advance(by).await;
         settle().await;
     }
@@ -594,7 +627,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn request_while_paused_runs_a_cycle() {
+    async fn requested_resync_while_paused_runs_no_cycle() {
         let s = setup();
         s.connect("first@example.test").await;
         s.pause(true).await;
@@ -602,48 +635,15 @@ mod tests {
         settle().await;
         assert_eq!(s.cycles(), 0);
 
-        let id = RequestResync::new(s.deps.clone())
-            .execute(&domain::Actor::system(domain::SystemTask::Sync), false)
+        RequestResync::new(s.deps.clone())
+            .execute(&Actor::system(SystemTask::Sync), false)
             .await
             .unwrap();
-        settle().await;
-        assert_eq!(s.cycles(), 1);
-        // The cycle runs incremental passes only: the job waits for a
-        // resync round (`ResyncAll`), which this loop does not run.
-        assert_eq!(s.job_status(id).await, JobStatus::Running);
-        // Still paused: nothing more.
-        advance(Duration::from_secs(600)).await;
-        assert_eq!(s.cycles(), 1);
-        task.abort();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn started_resync_job_waits_for_the_resume() {
-        let s = setup();
-        let account = s.connect("first@example.test").await;
-        s.pause(true).await;
-        let task = s.spawn();
-        settle().await;
-        // A job a cycle took and did not finish.
-        let kind = domain::JobKind::new(domain::JobKind::RESYNC).unwrap();
-        let job = application::StartJob::new(s.deps.clone())
-            .execute(kind, Some(1))
-            .await
-            .unwrap()
-            .start();
-        s.deps.sync.resync_jobs.lock().unwrap().push(ResyncJob {
-            created_at: t0(),
-            started: true,
-            pending: [account].into_iter().collect(),
-            total: 1,
-            job,
-        });
+        // Another wake (a new account) lands while the job waits for its
+        // round: the resync is the resync loop's, no cycle runs for it.
         s.notify.notify_one();
         settle().await;
         assert_eq!(s.cycles(), 0);
-        s.pause(false).await;
-        settle().await;
-        assert_eq!(s.cycles(), 1);
         task.abort();
     }
 
@@ -687,14 +687,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn new_account_wakes_the_loop() {
+    async fn new_account_wakes_both_loops() {
+        use futures_util::FutureExt;
+
         let s = setup();
         let task = s.spawn();
         settle().await;
+        assert!(s.resync_notify.notified().now_or_never().is_none());
         s.connect("first@example.test").await;
         s.deps.events.publish(Event::AccountsChanged);
         settle().await;
         assert_eq!(s.cycles(), 1);
+        // The resync loop's wake is stored until it waits.
+        assert!(s.resync_notify.notified().now_or_never().is_some());
         task.abort();
     }
 

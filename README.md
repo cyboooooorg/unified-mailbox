@@ -248,7 +248,10 @@ The server polls every connected account on its own, every
 `POLL_INTERVAL` seconds, from startup (the first cycle runs at once).
 Accounts sync side by side, at most 8 mails at once across them, and one
 account's failure never stops the others. A new account is synced at
-once, without waiting for the next cycle.
+once, without waiting for the next cycle. The sync cycle runs only the
+incremental pass described below; the full resync runs in a loop of its
+own, so it never delays the sync of the other accounts nor a manual
+sync.
 
 - Each pass finishes the actions a crash left pending, then reads the
   inbox and the junk folder and stores the mails it does not know yet,
@@ -305,8 +308,15 @@ once, without waiting for the next cycle.
   junk folder; the full resync covers every mail, whatever its age or
   place. It runs once per account every `RESYNC_INTERVAL_HOURS` (24 by
   default; `0` turns the schedule off) and on request
-  (`POST /api/v1/sync/resync`, below): the next sync cycle gives a due
-  account a full pass instead of the incremental one.
+  (`POST /api/v1/sync/resync`, below). It runs in its own loop, apart
+  from the sync cycle: the next resync round, at once for a request or
+  a new account and every `POLL_INTERVAL` otherwise (2 seconds while a
+  backlog remains), gives every due account its full pass, side by
+  side. A full pass never delays the sync of the other accounts nor a
+  manual sync. The account itself gets no incremental pass while its
+  full pass runs: its new mails arrive at the end of it, which lists
+  the window itself (one to two minutes late, once a day, for that
+  account only).
   It relists the whole index window (`INDEX_DAYS` and `BACKFILL_DAYS`,
   `JUNK_DAYS`) and reconciles and indexes it like a normal pass. Then it
   takes an inventory of the whole mailbox, every mail id with its place
@@ -392,32 +402,35 @@ once, without waiting for the next cycle.
   writes count; dry-run simulates without limit) and classifies at most
   `INDEX_PER_CYCLE` mails. A failed write or fetch counts `label_failed`
   and uses up no cap. When a cap is reached with mails left, the check
-  continues at the next cycle, after `POLL_INTERVAL`, with fresh
+  continues at the next resync round, after `POLL_INTERVAL`, with fresh
   listings; a resumed pass lists like an incremental one. A paused or
-  unavailable classifier also waits for the next cycle, and so does a
+  unavailable classifier also waits for the next round, and so does a
   mail the classifier failed on and may retry; a mail it rejects, or
   gives up on after three tries, counts `label_failed` and the check
   moves on. The check walks the mails once per run: it remembers the
   last mail it handled and resumes after it, so a mail is asked about
   at most once per run (besides those retries). A classifier still
   paused when a resync that classifies resumes skips the check for
-  that cycle, without listing the labels. A spent monthly
+  that round, without listing the labels. A spent monthly
   budget ends the check instead: the mails left are counted
   `unclassified` and the resync is done, so the daily one goes on; a
   later manual resync takes them. A label listing that fails or is cut
   at its cap never reads a mail as unlabelled. On Gmail, the check adds
   one listing per tag: about 1,000 quota units for ten `Mailbot/*`
   labels on 100,000 mails, and 5 units per re-applied label.
-- The sync stops cleanly with the server: mails in flight get up to 10
-  seconds to finish, the others are picked up at the next start. A pass
-  cut by the stop leaves `last_sync_at` and `last_error` as they were.
+- The sync and the resync stop cleanly with the server: mails in
+  flight get up to 10 seconds to finish, the others are picked up at the
+  next start. A pass cut by the stop leaves `last_sync_at` and
+  `last_error` as they were; a cut full pass resumes at its phase.
 
 Four routes, under `/api/v1`, all need the bearer token:
 
-- `GET /sync` returns `paused`, `running` (a cycle is under way) and
-  `next_sync_at` (`null` while paused or running).
+- `GET /sync` returns `paused`, `running` (a sync cycle is under way; a
+  resync round does not count) and `next_sync_at` (`null` while paused
+  or running).
 - `PUT /sync/paused` with `{"paused": true}` pauses the automatic sync
-  for every device, `false` resumes it and runs a cycle at once. The
+  for every device, the sync and the resync alike; `false` resumes it
+  and runs a sync cycle and a resync round at once. The
   pause is stored, survives a restart and is audited as a `setting`
   entry.
 - `POST /sync` asks for a sync now, also while paused, and answers `202`
@@ -440,7 +453,7 @@ Four routes, under `/api/v1`, all need the bearer token:
   up on). The prune adds `pruned` (rows removed from the index),
   `prune_waiting` (gone rows still within the 12 hour delay) and
   `prune_suspended` (accounts whose prune the breaker suspended). They
-  add up over the whole run, whatever the number of cycles
+  add up over the whole run, whatever the number of rounds
   the check takes, and the check handles each mail once per run. One
   exception: a mail classified in a pass whose label write then ends
   the pass (the mailbox asks to reconnect or is unavailable) is counted
@@ -450,7 +463,9 @@ Four routes, under `/api/v1`, all need the bearer token:
   (`prune` of `GET /accounts`) before the resync starts; each
   confirmation is audited by the device, and the delay and inventory
   checks still apply. A request
-  made while a resync runs starts another one after it.
+  made while a resync runs starts another one after it. While paused,
+  a request runs one resync round; a run that round did not finish
+  waits for the resume.
 
 Every change of the status sends a `sync_changed` event. Not yet
 synced: the Sent folder; push instead of polling. What changed in the webmail to older mails, or

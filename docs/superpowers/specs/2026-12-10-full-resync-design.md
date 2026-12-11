@@ -328,8 +328,9 @@ account gets a full pass (`SyncAccount` with `PassKind::Full`), the
 others the incremental pass. Accounts stay concurrent, but the cycle
 waits for every pass: an account's full pass (one to two minutes for
 100,000 mails, once a day) delays the next cycle of the other accounts
-and a manual sync. Moving the inventory out of the cycle is left to
-#124.
+and a manual sync. The full passes have since moved out of the cycle,
+into a resync loop of their own: see
+`2026-12-11-resync-outside-cycle-design.md` (#124).
 
 #### Full pass (`SyncAccount`, `PassKind::Full`)
 
