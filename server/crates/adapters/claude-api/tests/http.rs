@@ -250,6 +250,15 @@ async fn permanent_flag_by_status() {
         };
         assert_eq!(permanent, expected, "status {status}");
     }
+    // A 400 that is not about credit is a bad request: rejected, never
+    // an unavailable classifier.
+    assert!(
+        matches!(
+            run(400, ERROR_INVALID).await,
+            Err(ClassifierError::Rejected { .. })
+        ),
+        "plain 400: expected Rejected"
+    );
 }
 
 #[tokio::test]

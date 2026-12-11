@@ -64,7 +64,9 @@ pub trait ResyncRepository: Send + Sync {
     ) -> Result<(), RepositoryError>;
 
     /// Clears `label_stalled_since` of every account, never the
-    /// abandon: a restart does not know how long the classifier was down.
+    /// abandon: called when the user lifts the sync pause, so the first
+    /// round after a long pause does not end a check that had just
+    /// started waiting.
     async fn clear_label_stalls(&self) -> Result<(), RepositoryError>;
 
     /// Ends the run begun at `started_at`: records it as the last one,

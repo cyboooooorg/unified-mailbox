@@ -3407,6 +3407,7 @@ pub struct InMemoryResync {
     fail_next: Mutex<Option<RepositoryError>>,
     fail_next_request: Mutex<Option<RepositoryError>>,
     fail_next_start: Mutex<Option<RepositoryError>>,
+    fail_next_clear_label_stalls: Mutex<Option<RepositoryError>>,
 }
 
 impl InMemoryResync {
@@ -3454,6 +3455,11 @@ impl InMemoryResync {
     /// Makes the next `start` fail with `error`, once.
     pub fn fail_next_start(&self, error: RepositoryError) {
         *self.fail_next_start.lock().unwrap() = Some(error);
+    }
+
+    /// Makes the next `clear_label_stalls` fail with `error`, once.
+    pub fn fail_next_clear_label_stalls(&self, error: RepositoryError) {
+        *self.fail_next_clear_label_stalls.lock().unwrap() = Some(error);
     }
 
     /// Replaces the stored state, as the inventory step would set
@@ -3564,6 +3570,9 @@ impl ports::ResyncRepository for InMemoryResync {
     }
 
     async fn clear_label_stalls(&self) -> Result<(), RepositoryError> {
+        if let Some(error) = self.fail_next_clear_label_stalls.lock().unwrap().take() {
+            return Err(error);
+        }
         for state in self.states.lock().unwrap().values_mut() {
             state.label_stalled_since = None;
         }

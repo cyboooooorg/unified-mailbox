@@ -138,7 +138,10 @@ enum Step {
 /// since [`LabelStall::since`] without classifying a mail this pass.
 /// Given up, the walk goes on as after a spent budget: adoptions and
 /// relabels apply, every mail that needs the classifier counts
-/// `unclassified`, and later passes of the run do the same.
+/// `unclassified`, and later passes of the run do the same. Blocked at
+/// the start, the walk does not ask the classifier and gives up only at
+/// the first mail that needs it: a window with none ends `Done` with
+/// nothing given up.
 ///
 /// Nothing is ever moved. Writes are compare-and-set on the stored
 /// category: a change made meanwhile wins. A cut listing concludes
@@ -165,12 +168,15 @@ impl LabelCheck {
         stop: &dyn StopSignal,
     ) -> Result<(LabelOutcome, LabelStall), RepositoryError> {
         let deps = &self.0;
+        let mut pending = None;
         if classify
             && stall.abandon.is_none()
             && let Some(pause) = deps.classifier.pause()
         {
             match give_up(deps, Some(pause), stall.since, 0) {
-                Some(abandon) => stall.abandon = Some(abandon),
+                // Walked without the classifier; given up only once a
+                // mail needs it.
+                Some(abandon) => pending = Some(abandon),
                 None => {
                     // Nothing past the first mail to classify could be
                     // done: not even the listing is worth its cost.
@@ -179,7 +185,7 @@ impl LabelCheck {
                 }
             }
         }
-        let (outcome, stall) = Run::start(deps, account, provider, classify, after, stall)
+        let (outcome, stall) = Run::start(deps, account, provider, classify, after, stall, pending)
             .await?
             .finish(stop)
             .await?;
@@ -241,6 +247,10 @@ struct Run<'a> {
     /// The run's stall: once `abandon` is set, the mails left are
     /// counted `unclassified` too.
     stall: LabelStall,
+    /// Blocked at the start past the wait: the walk does not ask the
+    /// classifier, and gives up (moves this into `stall.abandon`) at the
+    /// first mail that needs it.
+    pending: Option<LabelAbandon>,
     /// The walk stopped because of the classifier.
     blocked: bool,
     /// The last mail handled.
@@ -258,6 +268,7 @@ impl<'a> Run<'a> {
         classify: bool,
         after: Option<MailId>,
         stall: LabelStall,
+        pending: Option<LabelAbandon>,
     ) -> Result<Run<'a>, RepositoryError> {
         let mode = EffectiveMode::new(deps.clone()).execute().await?;
         let tags = deps.tags.list().await?;
@@ -275,6 +286,7 @@ impl<'a> Run<'a> {
             classifications: 0,
             spent: false,
             stall,
+            pending,
             blocked: false,
             after,
             carried: None,
@@ -445,6 +457,9 @@ impl<'a> Run<'a> {
     }
 
     async fn classify(&mut self, row: &LabelRow) -> Result<Step, RepositoryError> {
+        if let Some(abandon) = self.pending.take() {
+            self.stall.abandon = Some(abandon);
+        }
         if self.spent || self.stall.abandon.is_some() {
             self.counts.unclassified += 1;
             return Ok(Step::Next);
@@ -1247,6 +1262,22 @@ pub(crate) mod tests {
         );
         assert_eq!(f.classifier.requests().len(), before);
         assert!(given_up(AbandonCause::Permanent)(&stall), "{stall:?}");
+    }
+
+    #[tokio::test]
+    async fn blocked_at_start_without_mail_to_classify_does_not_give_up() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("news"), Some("news")).await;
+        f.classifier.push(refused_for_good());
+        f.pause_classifier().await;
+        let before = f.classifier.requests().len();
+        for given in [LabelStall::default(), waiting_since(7)] {
+            let (outcome, stall) = run_stalled(&f, true, None, given.clone()).await;
+            assert!(matches!(outcome, LabelOutcome::Done(_)), "{outcome:?}");
+            assert_eq!(stall, given);
+        }
+        assert_eq!(f.classifier.requests().len(), before);
     }
 
     #[tokio::test]

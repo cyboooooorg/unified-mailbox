@@ -89,7 +89,8 @@ coded_enum! {
         Locked => "locked",
         Unlocked => "unlocked",
         Pruned => "pruned",
-        /// The classifier gave up on mails a resync asked it about.
+        /// A resync's label check gave up on the classifier, refusing
+        /// for good or unavailable too long: its mails stay unclassified.
         ClassificationAbandoned => "classification_abandoned",
     }
 }

@@ -77,8 +77,14 @@ impl SetSyncPaused {
                 deps.sync.set_next_sync(None);
             } else {
                 // The first round after a long pause must not end a check
-                // that had just started waiting.
-                deps.resync.clear_label_stalls().await?;
+                // that had just started waiting. The setting is saved: a
+                // failure here must not leave the loops asleep.
+                if deps.resync.clear_label_stalls().await.is_err() {
+                    warn!(
+                        code = "label_stalls_not_cleared",
+                        "sync: label check stalls not cleared"
+                    );
+                }
                 deps.waker.wake();
                 deps.resync_waker.wake();
             }
@@ -394,6 +400,21 @@ mod tests {
                 ..before
             }
         );
+    }
+
+    #[tokio::test]
+    async fn lifting_the_pause_wakes_even_when_the_stalls_are_not_cleared() {
+        let (f, waker, resync_waker, _) = setup_both();
+        let set = SetSyncPaused::new(f.deps.clone());
+        set.execute(&actor(), true).await.unwrap();
+        let before = stalled(&f);
+        f.resync
+            .fail_next_clear_label_stalls(ports::RepositoryError("invented failure".into()));
+        let status = set.execute(&actor(), false).await.unwrap();
+        assert!(!status.paused);
+        assert_eq!((waker.wakes(), resync_waker.wakes()), (1, 1));
+        assert_eq!(changed(&f), 2);
+        assert_eq!(f.resync.state(f.id()), before);
     }
 
     #[tokio::test]
