@@ -1,4 +1,5 @@
-//! `SyncRuntime`: what the sync loop keeps in memory, shared through
+//! `SyncRuntime`: what the sync and resync loops keep in memory (the
+//! sync cycle, the resync rounds, the per-account locks), shared through
 //! `Deps`.
 
 use std::collections::{HashMap, HashSet};
@@ -14,7 +15,8 @@ use crate::jobs::{JobHandle, RunningJob};
 /// Mails processed at once across all accounts.
 pub const MAX_MAILS_IN_FLIGHT: usize = 8;
 
-/// The sync loop's in-memory state, lost on restart.
+/// The in-memory state of the sync and resync loops (the sync cycle,
+/// the resync rounds, the per-account locks), lost on restart.
 #[derive(Debug)]
 pub struct SyncRuntime {
     /// One permit per mail being processed, across all accounts: a pass
