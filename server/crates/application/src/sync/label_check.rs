@@ -526,11 +526,16 @@ impl<'a> Run<'a> {
             return Ok(Step::Stop);
         }
         // Read again, as before a label write: the row may have moved,
-        // left or got an action pending since its page was read.
+        // left, got an action pending or been classified by another
+        // writer since its page was read.
         let Some(target) = self.deps.mails.label_target(row.id).await? else {
             return Ok(Step::Next);
         };
-        if target.gone || target.pending || target.location == Location::Trash {
+        if target.gone
+            || target.pending
+            || target.location == Location::Trash
+            || target.category.is_some()
+        {
             return Ok(Step::Next);
         }
         // One sync slot per mail, as indexing takes, from the fetch to
@@ -2149,6 +2154,14 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn no_classification_of_a_row_moved_to_the_trash_since() {
         not_classified_when(|mails, id| mails.edit(id, |_, now| now.location = Location::Trash))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn no_classification_of_a_row_categorised_since() {
+        // Another writer classified it: a Claude call would be paid for
+        // nothing.
+        not_classified_when(|mails, id| mails.edit(id, |mail, _| mail.category = tagged("news")))
             .await;
     }
 

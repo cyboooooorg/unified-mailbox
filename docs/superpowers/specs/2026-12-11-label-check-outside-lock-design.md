@@ -152,9 +152,10 @@ ceiling.
   `Classify` is not subject to this rule: the check stored that
   category itself (compare-and-set on `category IS NULL`).
   Before the fetch of a `Classify` step, the row is re-read too: gone,
-  deleted, pending or in the trash, it is skipped (no fetch, no
-  classifier call, nothing counted); otherwise it is fetched, and its
-  failures keyed, with its current `provider_id`.
+  deleted, pending, in the trash, or already given a category by
+  another writer (a Claude call would be paid for nothing), it is
+  skipped (no fetch, no classifier call, nothing counted); otherwise it
+  is fetched, and its failures keyed, with its current `provider_id`.
   Accepted windows: a mail moved by the user (reconciliation does not
   set `touched_at`) between the `tagged` listing and its page read can
   still get a redundant, idempotent `set_tag`, counted `labeled`; and a
@@ -294,8 +295,9 @@ hold a provider call, `FixedClock`).
     mail the check classified is labelled whatever its `touched_at`;
   - unchanged row → written as today.
 - Re-read before a classification: a `provider_id` changed after the
-  page read → fetched with the new id; gone, deleted, pending or in
-  the trash since → no fetch, no classifier call, nothing counted.
+  page read → fetched with the new id; gone, deleted, pending, in the
+  trash or categorised since → no fetch, no classifier call, nothing
+  counted.
 - Ceiling: a row inserted after the ceiling was read (from inside
   `tagged`) is not walked by that pass; the next pass walks it and
   finds its label (`Nothing`).
