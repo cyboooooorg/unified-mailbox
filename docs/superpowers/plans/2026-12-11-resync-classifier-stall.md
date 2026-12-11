@@ -47,7 +47,7 @@ PR closes #128.
    count the abandon once. Test in task 3.
 2. A request made during a given-up run: `done` keeps it, the next run
    starts fresh and must not inherit `label_abandoned` or
-   `label_stalled_since`. Test in task 1 (SQLite and fake `start`).
+   `label_stalled_since`. Test in task 1 (SQLite).
 3. A restart while stalled: the gate's pause is lost but
    `label_stalled_since` is stored; the first blocked stop after it
    gives up when past the bound. Covered by task 3's "at the bound"
@@ -85,16 +85,17 @@ Model: sonnet.
 // domain::resync
 pub enum AbandonCause { Permanent, Stalled }       // codes "permanent", "stalled"
 impl AbandonCause { pub fn code(self) -> &'static str; pub fn from_code(&str) -> Option<Self> }
-pub struct Abandoned { pub cause: AbandonCause, pub detail: Option<String> }
+pub struct LabelAbandon { pub cause: AbandonCause, pub detail: Option<String> }
+// Not to be confused with ResyncStatus::Abandoned (an account that cannot be read).
 // ResyncState gains:
 pub label_stalled_since: Option<DateTime<Utc>>,
-pub label_abandoned: Option<Abandoned>,
+pub label_abandoned: Option<LabelAbandon>,
 // domain::audit: AuditAction::ClassificationAbandoned => "classification_abandoned"
 // domain::sync::SyncPolicy gains: pub label_stall: Duration
 
 // ports::ResyncRepository
 async fn label_stalled(&self, account: AccountId, since: Option<DateTime<Utc>>) -> Result<(), RepositoryError>;
-async fn label_abandoned(&self, account: AccountId, abandoned: &Abandoned) -> Result<(), RepositoryError>;
+async fn label_abandoned(&self, account: AccountId, abandon: &LabelAbandon) -> Result<(), RepositoryError>;
 async fn clear_label_stalls(&self) -> Result<(), RepositoryError>;
 async fn done(&self, account: AccountId, started_at: DateTime<Utc>, audit: Option<AuditEntry>) -> Result<(), RepositoryError>;
 ```
@@ -112,20 +113,21 @@ follows the same rules and pushes the entry to its `audit` vector.
     (add to the existing round-trip lists in `audit.rs`).
   - sqlite (`adapters/sqlite/src/resync.rs` tests):
     `label_stall_and_abandon_round_trip` (start, `label_stalled(Some(t))`,
-    `label_abandoned(&Abandoned { cause: Permanent, detail:
+    `label_abandoned(&LabelAbandon { cause: Permanent, detail:
     Some("http 401 authentication_error".into()) })`, `get` returns
     both); `label_stall_writes_nothing_without_a_run`;
     `done_clears_stall_and_abandon_and_writes_the_audit` (entry listed
     by `AuditLog::list`, action `classification_abandoned`);
-    `fresh_start_clears_stall_and_abandon` (state left by a run whose
-    request came during it: `done`, then `start` → both `None`);
+    `request_during_a_given_up_run_starts_a_clean_run` (run started,
+    stall and abandon stored, `request` after `started_at`, `done`,
+    then `start` → the request is kept, both fields `None`);
     `clear_label_stalls_keeps_abandon` (two accounts).
   - same cases for `InMemoryResync` only where application tests rely
     on them (one test: `done` with `Some(audit)` records it).
   - config: `label_stall_defaults_to_6_hours`, bounds `1` and `168`
     accepted, `0` and `169` rejected (follow the
     `RESYNC_INTERVAL_HOURS` tests, `config.rs:1080-1120`).
-- [ ] **Step 2:** `cargo test -p sqlite -p domain -p app` → the new
+- [ ] **Step 2:** `cargo test -p sqlite -p domain -p app` (run from `server/`) → the new
   tests fail to compile or fail.
 - [ ] **Step 3: Implement.** Migration adds three nullable `TEXT`
   columns (timestamps encoded as the other `resync` timestamps). Add
@@ -169,7 +171,8 @@ impl ClassifierGate { pub fn pause(&self) -> Option<Pause> }  // only while unti
 `PauseState` gains `permanent: bool`, `detail: Option<String>`:
 `on_failure` takes them from the error (`Failed`: `permanent: false`,
 its detail); `on_success` clears them only when it clears
-`paused_until` (a running pause keeps its cause).
+`paused_until` (a running pause keeps its cause). Concurrent failures
+of several accounts share the gate: the latest error sets the cause.
 
 Permanent: claude-api 401, 403, 400 credit balance,
 `anthropic_api_key_missing`. claude-code `claude_code_token_missing`,
@@ -182,7 +185,8 @@ and 403. Everything else that maps to `Unavailable` is transient.
     credit 400 → `true`; 429, 503, 529 → `false`; missing key → `true`;
     unreachable → `false`.
   - claude-code (mapping unit tests): token missing, API key source,
-    `authentication_failed`, `billing_error`, status 401 → `true`;
+    `authentication_failed`, `billing_error`, statuses 401 and 403 →
+    `true`;
     usage limit, timeout, status 529 → `false`.
   - gate: `permanent_error_pauses_with_its_cause` (`pause()` →
     `permanent: true`, detail equals the error's detail);
@@ -220,46 +224,53 @@ Model: opus (sync state machine across passes).
   `label_abandoned`, repository methods, `SyncPolicy.label_stall`,
   `AuditAction::ClassificationAbandoned`), task 2
   (`ClassifierGate::pause()`).
-- Produces: `LabelCheck::execute(&self, account, provider, classify,
-  after, stall: LabelStall, stop) -> Result<LabelOutcome,
-  RepositoryError>` where `LabelStall { since: Option<DateTime<Utc>>,
-  abandoned: Option<Abandoned> }` is passed in and each `LabelOutcome`
-  variant's counts carry the updated `LabelStall` (shape left to the
-  implementer; the full pass must get back the new `since` and the
-  newly decided `Abandoned`).
+- Produces: `pub(crate) struct LabelStall { since: Option<DateTime<Utc>>,
+  abandon: Option<LabelAbandon> }` (in `label_check.rs`, `Clone,
+  Debug, Default, PartialEq, Eq`) and `LabelCheck::execute(&self,
+  account, provider, classify, after, stall: LabelStall, stop) ->
+  Result<(LabelOutcome, LabelStall), RepositoryError>`: the stall as it
+  stands after the pass. `LabelOutcome` and `LabelCounts` are
+  unchanged. The label check writes nothing to `ResyncRepository`; the
+  full pass stores what changed.
 
 Rules (spec, "the label check"), for `classify = true`:
 
-- Given up (`abandoned` set on entry or decided in this pass): never
+- Given up (`abandon` set on entry or decided in this pass): never
   call the classifier; mails needing it take the spent-budget branch
   (`unclassified += 1`, `Step::Next`). A paused classifier at the start
   does not skip the check when given up.
 - Blocked stop = paused at the start of the pass, or
   `Judged::Defer(DeferReason::Paused { .. } | DeferReason::Unavailable)`.
   `Storage` and `FailedRetry` are not blocked stops.
-- On a blocked stop, read `deps.classifier.pause()`: give up with
+- On a blocked stop, read `deps.classifier.pause()` (`None`, a pause
+  already over, counts as transient with no detail): give up with
   `Permanent` when `permanent`; with `Stalled` when `since` is set,
   this pass classified no mail, and `now - since >= label_stall`.
-  Giving up stores the `Abandoned` (with the pause's `detail`) via
-  `resync.label_abandoned` before going on, then: at the start, runs
-  the walk; mid-walk, the deferred mail takes the spent branch and the
-  walk goes on.
+  Giving up sets `stall.abandon` (with the pause's `detail`), then: at
+  the start, runs the walk; mid-walk, the deferred mail takes the
+  spent branch and the walk goes on.
 - Otherwise `Continue` as today, with `since` = `now` if this pass
   classified a mail or `since` was `None`, else unchanged.
 - A pass with no blocked stop: `since` cleared if it classified a mail,
   else unchanged.
 
 Full pass (`SyncAccount::label_check`): read `deps.resync.get(id)` for
-the `LabelStall`; store a changed `since` with `label_stalled`. On
-`Done` with an `Abandoned` (stored or new): build the audit entry
+the `LabelStall` given to the check. After it, when the run is not
+done: store a changed `since` with `label_stalled`, and a newly decided
+`abandon` with `label_abandoned` (before `label_progress`, so a pass
+cut or ended after giving up resumes given up). On `Done` with an
+`abandon` (stored or new): build the audit entry
 (global constraints; `resource_id`/`resource_label`/`account_id` as in
 `mark_for_reconnect.rs:27-43`; `unclassified` = this pass's count),
-`done(id, started_at, Some(entry))`, `warn!(account, cause,
-"label_check_abandoned")`, report `label_abandoned = true`. Else
-`done(id, started_at, None)`.
+`done(id, started_at, Some(entry))`, a `warn!` in the existing style
+(`account = id.get(), cause, code = "label_check_abandoned",
+"sync: label check abandoned"`), and `ResyncCounts.label_abandoned =
+true` (a `bool`, like `inventory_cut`). Else `done(id, started_at,
+None)`.
 
-`SetSyncPaused`: on paused → not paused, `resync.clear_label_stalls()`
-before the wakes.
+`SetSyncPaused`: in the existing branch where
+`settings.set_sync_paused` reports a change and `paused` is false,
+call `resync.clear_label_stalls()` before the wakes.
 
 - [ ] **Step 1: Failing tests** (`label_check.rs`, using `FixedClock`
   and the classifier fakes; bound = `SyncPolicy.label_stall`, set to
@@ -271,7 +282,7 @@ before the wakes.
   - `blocked_at_the_bound_walks_without_the_classifier`: paused,
     `since = now - 6h`, window with one row to adopt, one to relabel,
     two to classify → `Done`, `adopted 1`, `labeled 1`,
-    `unclassified 2`, zero classifier requests, `Abandoned { Stalled,
+    `unclassified 2`, zero classifier requests, `LabelAbandon { Stalled,
     detail }`.
   - `unavailable_mid_walk_at_the_bound_counts_the_rest`: paused
     classifier not set, `since = now - 7h`, first call `Unavailable`
@@ -284,13 +295,17 @@ before the wakes.
   - `progress_resets_the_wait`: `since = now - 7h`, first mail
     classified, second `Unavailable` → `Continue`, `since == now`, not
     given up.
-  - `failed_retry_and_storage_do_not_count`: `Defer(FailedRetry)` with
+  - `failed_retry_does_not_count` and `spend_storage_error_does_not_count`:
+    `Defer(FailedRetry)` (a `Failed` with tries left), then
+    `Defer(Storage)` (the spend repository failing), each with
     `since = now - 7h` → `Continue`, `since` unchanged, not given up.
-  - `given_up_run_never_calls_the_classifier`: `abandoned` set on
+  - `given_up_run_never_calls_the_classifier`: `abandon` set on
     entry, classifier healthy → zero requests, rest `unclassified`.
   - `given_up_pass_stopped_at_the_relabel_cap_resumes_given_up`:
-    give up, stop at `RELABEL_PER_PASS` → `Continue` with the
-    `Abandoned`; next pass with it → `Done`, zero requests.
+    permanent error on the first mail, then `RELABEL_PER_PASS + 1`
+    rows to relabel (as in `stop_at_a_cap_leaves_the_rest_unvisited`)
+    → `Continue` with `stall.abandon` set; next pass with that stall,
+    classifier healthy → `Done`, zero requests.
   - `daily_check_ignores_the_stall`: `classify = false`, `since` past
     the bound → unchanged behavior, `since` untouched.
 - [ ] **Step 2: Failing tests** (`resync_all.rs`, end to end with
@@ -304,9 +319,13 @@ before the wakes.
     cleared.
   - `refused_key_ends_the_run_in_its_first_round`: permanent
     `Unavailable` → job finished in round 1, `cause permanent`.
-  - `given_up_run_counts_the_abandon_once` (two passes, relabel cap).
+  - `given_up_run_counts_the_abandon_once`: the pass that gives up is
+    cut (stop signal) before the end of the window → job open,
+    `label_abandoned` stored, counter 0; next round → `Done`, counter
+    `label_abandoned 1`, one audit entry.
 - [ ] **Step 3: Failing tests** (`control.rs`):
-  `lifting_the_pause_clears_the_stalls`; `pausing_keeps_the_stalls`.
+  `lifting_the_pause_clears_the_stalls`; `pausing_keeps_the_stalls`;
+  `lifting_an_absent_pause_keeps_the_stalls` (no change reported).
 - [ ] **Step 4:** `cargo test -p application sync` → fail.
 - [ ] **Step 5: Implement** per the rules above. Update the doc
   comments of `LabelOutcome::Continue`, `LabelCheck::execute` and

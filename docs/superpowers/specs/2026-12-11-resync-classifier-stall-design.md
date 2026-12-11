@@ -174,7 +174,8 @@ line, other assistant errors and other statuses.
 
 - `PauseState` remembers, with `paused_until`, the cause of the last
   failure: `permanent: bool` and its `detail` code, set by `on_failure`
-  from the error (`Failed` is transient), cleared by `on_success`. A
+  from the error (`Failed` is transient), cleared by `on_success` only
+  with a pause that is over (a running pause keeps its cause). A
   transient failure after a permanent one makes the pause transient
   (the latest error wins).
 - `pub fn pause(&self) -> Option<Pause>` with `Pause { until, permanent,
@@ -213,8 +214,10 @@ classifies (`classify = true`):
   walks the window as usual, without calling the classifier. Mid-walk:
   the mail that was deferred and every later mail that needs the
   classifier take the spent-budget branch (`unclassified += 1`,
-  `Step::Next`). The cause (`Permanent` or `Stalled`) is stored with
-  `resync.label_abandoned(account, cause)` as soon as it is decided.
+  `Step::Next`). The check returns the cause (`Permanent` or
+  `Stalled`) with its outcome; the full pass stores it with
+  `resync.label_abandoned` when the run is not done (the label check
+  itself writes nothing to the run state).
   The pass then ends as any other: `Done` at the end of the window, or
   `Continue`, `Cut`, `Ended` before it, the next pass resuming in the
   given-up mode.
@@ -225,7 +228,9 @@ classifies (`classify = true`):
 
 - Passes `state.label_stalled_since` and `state.label_abandoned` to the
   check, stores the new `stalled_since` through
-  `resync.label_stalled(account, since)` when it changed.
+  `resync.label_stalled(account, since)` when it changed, and a newly
+  decided cause with `resync.label_abandoned` when the pass did not
+  reach `done`, before `label_progress`.
 - On `Done` with an abandon cause (stored or decided in this pass): `resync.done(account, started_at,
   Some(audit))`, the audit entry built as below, then a `warn`
   (`label_check_abandoned`, account id, cause). Without one:
@@ -248,7 +253,7 @@ Lifting the pause (paused → not paused) calls
 ### `ports`: `ResyncRepository`
 
 - `label_stalled(account, since: Option<DateTime<Utc>>)`.
-- `label_abandoned(account, cause: AbandonCause, detail: &str)`.
+- `label_abandoned(account, abandon: &LabelAbandon)`.
 - `clear_label_stalls()`: every account.
 - `done(account, started_at, audit: Option<AuditEntry>)`: the entry is
   written in the same transaction.
@@ -256,7 +261,7 @@ Lifting the pause (paused → not paused) calls
 ### `domain`
 
 - `ResyncState.label_stalled_since: Option<DateTime<Utc>>` and
-  `label_abandoned: Option<Abandoned { cause: AbandonCause, detail }>`;
+  `label_abandoned: Option<LabelAbandon { cause: AbandonCause, detail }>`;
   `AbandonCause { Permanent, Stalled }` with codes.
 - `AuditAction::ClassificationAbandoned`.
 
