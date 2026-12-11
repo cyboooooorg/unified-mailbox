@@ -180,8 +180,11 @@ ceiling.
   `resync` row. One label check per account at a time is guaranteed by
   the resync loop: one round at a time, one pass per account in a
   round, and the round awaits every pass (`join_all`) before the next.
-  No second lock and no compare-and-set on the cursor; a test pins the
-  guarantee.
+  No second lock and no compare-and-set on the cursor. A test pins that
+  the incremental pass leaves the `resync` row alone
+  (`incremental_pass_leaves_the_label_check_state_alone`); one check
+  per account at a time is structural (the resync loop runs one round
+  at a time and the round awaits every pass) and no new test pins it.
 - **The indexing backlog condition stays**: the check runs only when
   the locked part of the pass left no indexing backlog, as today.
 - **Shutdown**: unchanged. A stop during the check cuts it (`Cut`,
@@ -277,9 +280,9 @@ hold a provider call, `FixedClock`).
 - Pass record order: the full pass's `record_sync` is written before
   the check starts (a check held in a provider call sees the account's
   `last_sync_at` already set by the pass).
-- Single writer: an incremental pass run during the check leaves
-  `label_after`, `label_stalled_since` and the abandon columns as the
-  check left them.
+- Single writer: a check that stalls on its classifier leaves the
+  same resync state, compared whole (cursor, stall, abandon columns
+  and the rest), whether or not an incremental pass ran during it.
 - Re-read before a label write, each skip rule reached:
   - the row's `provider_id` changed after `label_rows` read it → the
     label is written with the new id;
