@@ -10,7 +10,9 @@ use futures_util::future::join_all;
 use ports::{RepositoryError, StopSignal};
 use tracing::{info, warn};
 
-use super::account::{FullPhase, PassKind, ResyncCounts, ResyncReport, ResyncStatus, SyncAccount};
+use super::account::{
+    FullPhase, PassKind, PassReport, ResyncCounts, ResyncReport, ResyncStatus, SyncAccount,
+};
 use super::all::waiting;
 use crate::Deps;
 use crate::jobs::{Progress, RunningJob};
@@ -30,7 +32,10 @@ pub struct RoundReport {
 /// Each pass first waits for the account's lock
 /// (`SyncRuntime::account`), held by the account's incremental pass when
 /// one runs, and holds it to its end: the sync cycle skips the account
-/// meanwhile, the other accounts keep their incremental passes.
+/// meanwhile, the other accounts keep their incremental passes. The
+/// resync state is read once the lock is held, so that a request made
+/// while the pass waited is taken (its classifier included); a stop
+/// raised meanwhile leaves the account without a pass.
 ///
 /// The accounts being removed are not listed, and those whose provider
 /// asked to wait (`SyncRuntime::retry_at` in the future) are left for a
@@ -57,56 +62,70 @@ impl ResyncAll {
         let listed = deps.accounts.list().await.inspect_err(|_| {
             warn!(code = "storage", "resync: accounts not listed");
         })?;
-        let now = deps.clock.now();
-        let waiting = waiting(&deps.sync, now);
-        let mut failed = HashSet::new();
-        let mut planned = Vec::new();
-        for account in listed.iter().filter(|a| !waiting.contains(&a.id)) {
-            match self.kind(account, now).await {
-                Ok(Some(kind)) => planned.push((account, kind)),
-                Ok(None) => {}
-                Err(_) => {
-                    warn!(
-                        account = account.id.get(),
-                        code = "storage",
-                        "resync: resync state not read"
-                    );
-                    failed.insert(account.id);
-                }
-            }
-        }
-
+        let waiting = waiting(&deps.sync, deps.clock.now());
         let sync = SyncAccount::new(deps.clone());
-        let passes = join_all(planned.iter().map(|&(account, kind)| {
-            let sync = &sync;
-            async move {
-                let _held = deps.sync.account(account.id).await;
-                (account.id, sync.execute(account, kind, None, stop).await)
-            }
-        }))
+        let outcomes = join_all(listed.iter().filter(|a| !waiting.contains(&a.id)).map(
+            |account| {
+                let sync = &sync;
+                async move {
+                    let _held = deps.sync.account(account.id).await;
+                    // Read once the lock is held: the incremental pass
+                    // waited for may have outlived a stop or a request.
+                    if stop.stopped() {
+                        return (account.id, Outcome::Skipped);
+                    }
+                    let kind = match self.kind(account, deps.clock.now()).await {
+                        Ok(Some(kind)) => kind,
+                        Ok(None) => return (account.id, Outcome::Skipped),
+                        Err(_) => {
+                            warn!(
+                                account = account.id.get(),
+                                code = "storage",
+                                "resync: resync state not read"
+                            );
+                            return (account.id, Outcome::Failed);
+                        }
+                    };
+                    match sync.execute(account, kind, None, stop).await {
+                        Ok(report) => (account.id, Outcome::Ran(Box::new(report))),
+                        Err(_) => {
+                            warn!(
+                                account = account.id.get(),
+                                code = "storage",
+                                "resync: pass failed"
+                            );
+                            (account.id, Outcome::Failed)
+                        }
+                    }
+                }
+            },
+        ))
         .await;
 
+        let mut passes = 0;
         let mut backlog = false;
+        let mut failed = HashSet::new();
         let mut resyncs = HashMap::new();
-        for (id, result) in passes {
-            match result {
-                Ok(report) => {
+        for (id, outcome) in outcomes {
+            match outcome {
+                Outcome::Ran(report) => {
+                    passes += 1;
                     if let Some(resync) = report.resync {
                         resyncs.insert(id, resync);
                     }
                     backlog |= report.backlog;
                 }
-                Err(_) => {
-                    warn!(account = id.get(), code = "storage", "resync: pass failed");
+                Outcome::Failed => {
                     failed.insert(id);
                 }
+                Outcome::Skipped => {}
             }
         }
         let present: HashSet<AccountId> = listed.iter().map(|a| a.id).chain(waiting).collect();
         self.follow_resync_jobs(&present, &resyncs, &failed).await;
-        if !planned.is_empty() {
+        if passes > 0 {
             info!(
-                accounts = planned.len(),
+                accounts = passes,
                 backlog,
                 duration_ms = (deps.clock.now() - started).num_milliseconds(),
                 "resync: round ended"
@@ -210,6 +229,17 @@ impl ResyncAll {
             label_after: started_at.and(state.label_after),
         }))
     }
+}
+
+/// What a round did with one account.
+enum Outcome {
+    /// Its full pass ran.
+    Ran(Box<PassReport>),
+    /// No pass: its run is idle, or the round was stopped while it
+    /// waited for the account's lock.
+    Skipped,
+    /// Its resync state could not be read, or its pass failed on storage.
+    Failed,
 }
 
 /// What a round reports to a resync job.
@@ -1772,5 +1802,49 @@ mod tests {
             ]
         );
         assert_eq!(f.resync.state(first).last_done_at, Some(t0()));
+    }
+
+    #[tokio::test]
+    async fn request_made_while_the_pass_waits_classifies() {
+        let f = checking().await;
+        let mail = stored(&f, "m1", None, None).await;
+        // An incremental pass holds the lock of the account, due by the
+        // interval (no request: no classifier).
+        let held = f.deps.sync.try_account(f.id()).unwrap();
+        let resync = ResyncAll::new(f.deps.clone());
+        let stop = StopFlag::new();
+        let mut run = Box::pin(resync.execute(&stop));
+        for _ in 0..10 {
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            tokio::task::yield_now().await;
+        }
+        // The user asks for a resync while the pass waits.
+        let id = request(&f).await;
+        f.classifier.push(answer("work"));
+        drop(held);
+        run.await.unwrap();
+        assert_eq!(f.classifier.requests().len(), 1);
+        assert_eq!(category(&f, mail), tagged("work"));
+        let job = job(&f, id).await;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!(job.progress.counters["classified"], 1);
+    }
+
+    #[tokio::test]
+    async fn stop_raised_while_the_pass_waits_starts_no_pass() {
+        let f = fixture();
+        let held = f.deps.sync.try_account(f.id()).unwrap();
+        let resync = ResyncAll::new(f.deps.clone());
+        let stop = StopFlag::new();
+        let mut run = Box::pin(resync.execute(&stop));
+        for _ in 0..10 {
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            tokio::task::yield_now().await;
+        }
+        stop.stop();
+        drop(held);
+        assert_eq!(run.await.unwrap(), RoundReport::default());
+        assert!(f.calls().is_empty(), "{:?}", f.calls());
+        assert_eq!(f.resync.state(f.id()), ResyncState::default());
     }
 }

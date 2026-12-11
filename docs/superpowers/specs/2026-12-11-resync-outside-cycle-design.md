@@ -97,9 +97,15 @@ The user chose 2, moving the whole full pass.
 - **The whole full pass moves**, unchanged: `SyncAccount::execute` with
   `PassKind::Full` (window listing, indexing, inventory and prune, label
   check, lock mirror). While its full pass runs, the account gets no
-  incremental pass; its new mails arrive at the end of the full pass,
-  which lists the window itself (one to two minutes late, once a day,
-  for that account only).
+  incremental pass. The full pass lists the window at its start, so a
+  mail that arrives during the inventory or the label check waits for
+  the account's next pass (one to two minutes late, once a day, for
+  that account only, when there is nothing to classify). A requested
+  resync's label check classifies up to `INDEX_PER_CYCLE` mails per
+  pass under the account's lock: it can hold the account's sync for
+  much longer than the inventory (tens of minutes on a large backlog
+  of unclassified mails), round after round until the check is done.
+  Accepted as is.
 - **One lock per account** in `SyncRuntime`, held for the whole pass,
   incremental or full. The sync cycle skips an account whose lock is
   held; the resync round waits for it (an incremental pass takes
@@ -152,13 +158,15 @@ round:
 2. `accounts.list()`; an error fails the round (logged
    `code="storage"`), the jobs are untouched.
 3. Leaves the accounts waiting on `retry_at`, as `SyncAll` does.
-4. For each other account, reads its `ResyncState`; `Idle` → no pass;
-   a read error → no pass, warn `code="storage"`, and counted as a
-   storage failure for the jobs (below).
-5. The accounts with a phase other than `Idle` run concurrently
-   (`join_all`): each awaits its lock, then `SyncAccount::execute(account,
-   PassKind::Full { .. }, None, stop)`. The `PassKind` mapping is
-   today's `SyncAll::kind`, moved.
+4. The other accounts run concurrently (`join_all`): each awaits its
+   lock, then, holding it, checks `stop` (raised → no pass), and reads
+   its `ResyncState` at the current time: `Idle` → no pass; a read
+   error → no pass, warn `code="storage"`, and counted as a storage
+   failure for the jobs (below). Reading the state only once the lock
+   is held takes a request made while the pass waited for an
+   incremental pass, its `classify` included.
+5. Otherwise `SyncAccount::execute(account, PassKind::Full { .. }, None,
+   stop)`. The `PassKind` mapping is today's `SyncAll::kind`, moved.
 6. `follow_resync_jobs(present, reports, failed)`: today's rules, plus
    a failed step for an account in `failed` (pass `Err`, or state read
    error) when the job is `started`.
@@ -235,7 +243,8 @@ No network, invented data; `FakeMailProvider` with a gate on
     check, jobs), unchanged in what they expect;
   - an `Idle` account gets no pass;
   - a full pass waits for the lock held by an incremental pass, then
-    runs;
+    runs; a resync requested while it waits classifies; a stop raised
+    while it waits leaves the account without a pass;
   - a pass failing on storage in a started job → failed step, job ends;
     the run stays persisted; in a job not yet started → no step;
   - a resync state read failure → same failed step.
