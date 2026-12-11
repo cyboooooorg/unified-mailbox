@@ -1133,6 +1133,9 @@ pub(crate) mod tests {
         /// yields), and records whether it did.
         pub(crate) list_gate: Mutex<Option<Box<dyn Fn() -> bool + Send>>>,
         pub(crate) list_released: AtomicBool,
+        /// Makes `inventory` wait the same way.
+        pub(crate) inventory_gate: Mutex<Option<Box<dyn Fn() -> bool + Send>>>,
+        pub(crate) inventory_released: AtomicBool,
     }
 
     impl HookedProvider {
@@ -1145,6 +1148,8 @@ pub(crate) mod tests {
                 on_fetch: Mutex::new(None),
                 list_gate: Mutex::new(None),
                 list_released: AtomicBool::new(false),
+                inventory_gate: Mutex::new(None),
+                inventory_released: AtomicBool::new(false),
             })
         }
 
@@ -1231,6 +1236,16 @@ pub(crate) mod tests {
         }
 
         async fn inventory(&self, limit: usize) -> Result<ports::Inventory, MailProviderError> {
+            if self.inventory_gate.lock().unwrap().is_some() {
+                for _ in 0..200 {
+                    let open = (self.inventory_gate.lock().unwrap().as_ref().unwrap())();
+                    if open {
+                        self.inventory_released.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
             self.inner.inventory(limit).await
         }
 
@@ -1319,6 +1334,7 @@ pub(crate) mod tests {
             sync_policy: policy,
             sync: Arc::default(),
             waker: std::sync::Arc::new(crate::testing::RecordingWaker::new()),
+            resync_waker: std::sync::Arc::new(crate::testing::RecordingWaker::new()),
         };
         let account = futures_util::FutureExt::now_or_never(connect(&accounts, "me@example.test"))
             .expect("the in-memory repository answers at once");

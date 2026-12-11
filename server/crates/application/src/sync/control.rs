@@ -1,4 +1,5 @@
-//! Pause, manual sync and status: what the client drives the loop with.
+//! Pause, manual sync and resync, and status: what the client drives the
+//! sync and resync loops with.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -58,7 +59,8 @@ impl SetSyncPaused {
     /// The adapter decides whether the value changes and writes the audit
     /// entry. A change publishes [`Event::SyncChanged`]; pausing clears
     /// the next sync time (no cycle is due while paused), lifting the
-    /// pause wakes the loop. Returns the status after the change.
+    /// pause wakes both loops, the sync loop and the resync loop. Returns
+    /// the status after the change.
     pub async fn execute(
         &self,
         actor: &Actor,
@@ -73,6 +75,7 @@ impl SetSyncPaused {
                 deps.sync.set_next_sync(None);
             } else {
                 deps.waker.wake();
+                deps.resync_waker.wake();
             }
             deps.events.publish(Event::SyncChanged);
         }
@@ -90,7 +93,8 @@ impl RequestSync {
 
     /// Requests share one job until a cycle takes it
     /// ([`SyncRuntime::take_waiting`](super::SyncRuntime::take_waiting)):
-    /// the waiting job's id, or a new job's. Wakes the loop either way.
+    /// the waiting job's id, or a new job's. Wakes the sync loop either
+    /// way.
     pub async fn execute(&self) -> Result<JobId, RepositoryError> {
         let deps = &self.0;
         let id = {
@@ -123,12 +127,12 @@ impl RequestResync {
     }
 
     /// Records a request (`classify` on) for every listed account and
-    /// returns the job that follows them: the last job when no cycle
-    /// started since it was made (the accounts join it), a new one
-    /// otherwise. Wakes the loop, which runs a cycle for it even while
-    /// paused. The job takes one step per account, when the account's
-    /// first run started after the job ends; it succeeds once every
-    /// account is done.
+    /// returns the job that follows them: the last job when no resync
+    /// round started since it was made (the accounts join it), a new one
+    /// otherwise. Wakes the resync loop (not the sync loop), which runs a
+    /// round for it even while paused. The job takes one step per account,
+    /// when the account's first run started after the job ends; it
+    /// succeeds once every account is done.
     ///
     /// The job is registered before the requests are recorded, so that a
     /// run ending in between still counts for it. An account whose
@@ -184,7 +188,7 @@ impl RequestResync {
             }
             Ok(id)
         };
-        deps.waker.wake();
+        deps.resync_waker.wake();
         result
     }
 
@@ -225,8 +229,8 @@ impl RequestResync {
         }
     }
 
-    /// Adds `accounts` to the last job when no cycle started since it was
-    /// made, or starts a new job for them.
+    /// Adds `accounts` to the last job when no resync round started since
+    /// it was made, or starts a new job for them.
     async fn register(
         &self,
         accounts: &[AccountId],
@@ -282,12 +286,25 @@ mod tests {
     use crate::testing::{InMemorySettings, RecordingWaker};
 
     fn setup() -> (Fixture, Arc<RecordingWaker>, Arc<InMemorySettings>) {
+        let (f, waker, _, settings) = setup_both();
+        (f, waker, settings)
+    }
+
+    /// As `setup`, with the resync loop's waker too.
+    fn setup_both() -> (
+        Fixture,
+        Arc<RecordingWaker>,
+        Arc<RecordingWaker>,
+        Arc<InMemorySettings>,
+    ) {
         let mut f = fixture();
         let waker = Arc::new(RecordingWaker::new());
+        let resync_waker = Arc::new(RecordingWaker::new());
         let settings = Arc::new(InMemorySettings::new());
         f.deps.waker = waker.clone();
+        f.deps.resync_waker = resync_waker.clone();
         f.deps.settings = settings.clone();
-        (f, waker, settings)
+        (f, waker, resync_waker, settings)
     }
 
     fn actor() -> Actor {
@@ -460,14 +477,46 @@ mod tests {
 
     #[tokio::test]
     async fn resync_request_wakes_without_audit() {
-        let (f, waker, settings) = setup();
+        let (f, _, resync_waker, settings) = setup_both();
         RequestResync::new(f.deps.clone())
             .execute(&actor(), false)
             .await
             .unwrap();
-        assert_eq!(waker.wakes(), 1);
+        assert_eq!(resync_waker.wakes(), 1);
         assert!(settings.audit_entries().is_empty());
         assert!(f.mails.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn resync_request_wakes_the_resync_loop() {
+        let (f, waker, resync_waker, _) = setup_both();
+        RequestResync::new(f.deps.clone())
+            .execute(&actor(), false)
+            .await
+            .unwrap();
+        assert_eq!(resync_waker.wakes(), 1);
+        assert_eq!(waker.wakes(), 0);
+    }
+
+    #[tokio::test]
+    async fn sync_request_wakes_the_sync_loop_only() {
+        let (f, waker, resync_waker, _) = setup_both();
+        RequestSync::new(f.deps.clone()).execute().await.unwrap();
+        assert_eq!(waker.wakes(), 1);
+        assert_eq!(resync_waker.wakes(), 0);
+    }
+
+    #[tokio::test]
+    async fn lifting_the_pause_wakes_both_loops() {
+        let (f, waker, resync_waker, _) = setup_both();
+        let set = SetSyncPaused::new(f.deps.clone());
+        set.execute(&actor(), true).await.unwrap();
+        assert_eq!((waker.wakes(), resync_waker.wakes()), (0, 0));
+        set.execute(&actor(), false).await.unwrap();
+        assert_eq!((waker.wakes(), resync_waker.wakes()), (1, 1));
+        // Resuming when not paused wakes neither.
+        set.execute(&actor(), false).await.unwrap();
+        assert_eq!((waker.wakes(), resync_waker.wakes()), (1, 1));
     }
 
     fn prune_state(status: domain::PruneStatus, missing: u64) -> domain::PruneState {

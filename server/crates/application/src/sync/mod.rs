@@ -1,7 +1,10 @@
 //! The sync loop: what it does for the mails of one account.
 //!
 //! - [`account`]: [`SyncAccount`], one pass on one account.
-//! - [`all`]: [`SyncAll`], one cycle over every account.
+//! - [`all`]: [`SyncAll`], one cycle of incremental passes over every
+//!   account.
+//! - [`resync_all`]: [`ResyncAll`], one round of full passes, apart from
+//!   the cycle.
 //! - [`inventory`]: `InventoryReconcile`, every stored mail follows the
 //!   mailbox's inventory (the full pass).
 //! - [`label_check`]: `LabelCheck`, the mailbox labels follow the stored
@@ -10,7 +13,8 @@
 //! - [`reconcile`]: `Reconcile`, the database follows the mailbox.
 //! - [`resume`]: [`ResumePendingAction`], the actions a crash left
 //!   pending.
-//! - [`runtime`]: [`SyncRuntime`], the loop's in-memory state.
+//! - [`runtime`]: [`SyncRuntime`], the loops' in-memory state and the
+//!   per-account pass locks.
 
 /// The job kind of a requested sync.
 pub const SYNC_JOB: &str = "sync";
@@ -23,6 +27,7 @@ pub(crate) mod label_check;
 pub(crate) mod locks;
 pub mod reconcile;
 pub mod resume;
+pub mod resync_all;
 pub mod runtime;
 
 pub use account::{
@@ -33,4 +38,5 @@ pub use control::{GetSyncStatus, RequestResync, RequestSync, SetSyncPaused, Sync
 pub use label_check::LabelCounts;
 pub use reconcile::{LOCATE_PER_PASS, ReconcileCounts};
 pub use resume::{ResumeError, ResumePendingAction, Resumed};
-pub use runtime::{ResyncJob, SyncRuntime};
+pub use resync_all::{ResyncAll, RoundReport};
+pub use runtime::{AccountGuard, ResyncJob, SyncRuntime};

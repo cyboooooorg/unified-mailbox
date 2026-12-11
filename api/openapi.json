@@ -1312,7 +1312,7 @@
     },
     "/api/v1/sync/resync": {
       "post": {
-        "summary": "Asks for a full resync of every account: each re-reads its mailbox's\ninventory on its next cycle, even while the sync is paused, then\nchecks its labels, classifying the mails stored without a category.\nRequests made before a cycle starts share one job, which takes one\nstep per account and sums the accounts' counters (`new`, `moved`,\n`read`, `gone`, `back`, `inventory_cut`, `inventory_failed`,\n`labeled`, `adopted`, `classified`, `unclassified`, `simulated`,\n`label_failed`, then the prune's: `pruned` (rows removed from the\nindex), `prune_waiting` (gone rows still within the 12 hour delay) and\n`prune_suspended` (accounts whose prune the breaker suspended)):\nfollow it with the `job` events and `GET /api/v1/jobs/{id}`.",
+        "summary": "Asks for a full resync of every account: each re-reads its mailbox's\ninventory in the next resync round, even while the sync is paused,\nthen checks its labels, classifying the mails stored without a\ncategory. Requests made before a resync round starts share one job, which takes one\nstep per account and sums the accounts' counters (`new`, `moved`,\n`read`, `gone`, `back`, `inventory_cut`, `inventory_failed`,\n`labeled`, `adopted`, `classified`, `unclassified`, `simulated`,\n`label_failed`, then the prune's: `pruned` (rows removed from the\nindex), `prune_waiting` (gone rows still within the 12 hour delay) and\n`prune_suspended` (accounts whose prune the breaker suspended)):\nfollow it with the `job` events and `GET /api/v1/jobs/{id}`.",
         "description": "The optional body `{\"confirm_prune\": true}` accepts, before the\nrequest, the missing mails of every account whose last prune is\n`suspended` (see `prune` of an account): one audited confirmation per\nsuch account, by this device. The 12 hour delay and the inventory\nchecks still apply, and a run that finds more missing mails than were\naccepted suspends again. Without a body, or with `false`, nothing is\naccepted.",
         "operationId": "request_resync",
         "requestBody": {
@@ -2962,7 +2962,7 @@
           },
           "running": {
             "type": "boolean",
-            "description": "A cycle is running."
+            "description": "A sync cycle (the incremental passes) is running. A resync round\nrunning on its own does not count."
           }
         }
       },

@@ -1,5 +1,5 @@
 //! The prune of gone mails, end to end: the real SQLite store, the real
-//! use cases (`RequestResync`, `SyncAll`, `ListAccounts`) and a fake
+//! use cases (`RequestResync`, `ResyncAll`, `SyncAll`, `ListAccounts`) and a fake
 //! mailbox whose inventory the test controls, with a clock moved by hand.
 //!
 //! Expected behavior comes from the spec
@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Once};
 
-use application::sync::{RequestResync, SyncAll, SyncRuntime};
+use application::sync::{RequestResync, ResyncAll, SyncAll, SyncRuntime};
 use application::testing::{
     FakeMailConnector, FakeMailProvider, FakeSleeper, FixedClock, RecordingBus, RecordingWaker,
     SleepMode, StopFlag, idle_gate,
@@ -152,6 +152,7 @@ async fn env() -> Env {
         sync_policy: application::testing::sync_policy(),
         sync: Arc::<SyncRuntime>::default(),
         waker: Arc::new(RecordingWaker::new()),
+        resync_waker: Arc::new(RecordingWaker::new()),
     };
     let upserted = store
         .upsert_connected(
@@ -248,7 +249,7 @@ impl Env {
         };
     }
 
-    /// One full resync request and the cycle that runs it.
+    /// One full resync request and the resync round that runs it.
     async fn resync(&self, confirm_prune: bool) {
         let device = Actor::device(
             DeviceId::new(1),
@@ -258,11 +259,19 @@ impl Env {
             .execute(&device, confirm_prune)
             .await
             .unwrap();
-        self.cycle().await;
+        self.round().await;
     }
 
-    /// One sync cycle: incremental for an account with no resync asked
-    /// for or due.
+    /// One resync round: the full pass of an account whose run is due or
+    /// under way.
+    async fn round(&self) {
+        ResyncAll::new(self.deps.clone())
+            .execute(&StopFlag::new())
+            .await
+            .unwrap();
+    }
+
+    /// One sync cycle: incremental passes only.
     async fn cycle(&self) {
         SyncAll::new(self.deps.clone())
             .execute(None, &StopFlag::new())
@@ -392,9 +401,9 @@ async fn mail_is_removed_only_after_the_delay() {
 #[tokio::test]
 async fn deleted_locked_mail_is_marked_gone_not_unlocked() {
     let env = env().await;
-    // A first cycle ends the due run: the next cycle is incremental, so
-    // only the lock mirror can see the absence.
-    env.cycle().await;
+    // A first round ends the due run; the cycle is incremental, so only
+    // the lock mirror can see the absence.
+    env.round().await;
     env.seed(Seed {
         locked: true,
         ..Seed::inbox("lock01")
