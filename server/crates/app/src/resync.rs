@@ -346,6 +346,32 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn shutdown_with_a_pending_wake_starts_no_round() {
+        // Were the shutdown not checked first, a round would start in
+        // some of these tries.
+        for _ in 0..20 {
+            let s = setup();
+            s.connect("first@example.test").await;
+            let task = s.spawn_resync();
+            settle().await;
+            assert_eq!(s.passes(), 1);
+
+            // A request and the shutdown land in the same wait.
+            let id = s.request().await;
+            s.shutdown.send(true).unwrap();
+            settle().await;
+            assert!(task.is_finished());
+            assert_eq!(s.passes(), 1);
+            // No round took the job: it is left running, for
+            // `RecoverJobs` at the next start.
+            assert_eq!(s.job_status(id).await, JobStatus::Running);
+            let jobs = s.deps.sync.resync_jobs.lock().unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert!(!jobs[0].started);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn shutdown_drops_the_round_after_ten_seconds() {
         capture_logs();
         let s = setup();

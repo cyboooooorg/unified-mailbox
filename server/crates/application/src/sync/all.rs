@@ -443,6 +443,25 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn pass_holds_its_account_lock_to_its_end() {
+        let f = fixture();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sync = f.deps.sync.clone();
+        let id = f.id();
+        let record = seen.clone();
+        *f.hooked.list_gate.lock().unwrap() = Some(Box::new(move || {
+            record.lock().unwrap().push(sync.try_account(id).is_none());
+            true
+        }));
+        cycle(&f).await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert!(!seen.is_empty());
+        assert!(seen.iter().all(|&busy| busy), "{seen:?}");
+        // Released once the pass ended.
+        assert!(f.deps.sync.try_account(id).is_some());
+    }
+
+    #[tokio::test]
     async fn unconfigured_providers_are_reported_once_each() {
         let f = fixture();
         let configured = MailConnectors::default().with(
