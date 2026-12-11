@@ -36,6 +36,19 @@ pub enum GateError {
 struct PauseState {
     paused_until: Option<DateTime<Utc>>,
     delay: Option<TimeDelta>,
+    /// The cause of the running pause: the latest failure sets it.
+    permanent: bool,
+    detail: Option<String>,
+}
+
+/// A running pause and why it started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pause {
+    pub until: DateTime<Utc>,
+    /// The condition will not pass by itself (the key, the account or
+    /// the credit must change); the gate pauses either way.
+    pub permanent: bool,
+    pub detail: Option<String>,
 }
 
 /// The classifier behind a pause and a monthly budget.
@@ -109,11 +122,16 @@ impl ClassifierGate {
                 Err(GateError::Classifier(error))
             }
             Err(error) => {
-                let retry_at = match &error {
-                    ClassifierError::Unavailable { retry_at, .. } => *retry_at,
-                    _ => None,
+                let (retry_at, permanent, detail) = match &error {
+                    ClassifierError::Unavailable {
+                        retry_at,
+                        permanent,
+                        detail,
+                    } => (*retry_at, *permanent, detail.clone()),
+                    ClassifierError::Failed { detail } => (None, false, detail.clone()),
+                    ClassifierError::Rejected { detail, .. } => (None, false, detail.clone()),
                 };
-                let until = self.on_failure(self.clock.now(), retry_at);
+                let until = self.on_failure(self.clock.now(), retry_at, permanent, detail);
                 warn!(%until, %error, "classifier paused after a failure");
                 Err(GateError::Classifier(error))
             }
@@ -122,7 +140,19 @@ impl ClassifierGate {
 
     /// The pause end, only when in the future.
     pub fn paused_until(&self) -> Option<DateTime<Utc>> {
-        self.pause_end_after(self.clock.now())
+        self.pause().map(|pause| pause.until)
+    }
+
+    /// The running pause with its cause, only while it is in the future.
+    pub fn pause(&self) -> Option<Pause> {
+        let now = self.clock.now();
+        let state = self.pause.lock().unwrap();
+        let until = state.paused_until.filter(|until| *until > now)?;
+        Some(Pause {
+            until,
+            permanent: state.permanent,
+            detail: state.detail.clone(),
+        })
     }
 
     pub fn budget(&self) -> Budget {
@@ -140,10 +170,20 @@ impl ClassifierGate {
         let mut state = self.pause.lock().unwrap();
         state.delay = None;
         state.paused_until = state.paused_until.filter(|until| *until > now);
+        if state.paused_until.is_none() {
+            state.permanent = false;
+            state.detail = None;
+        }
     }
 
     /// Starts or extends the pause; returns its end.
-    fn on_failure(&self, now: DateTime<Utc>, retry_at: Option<DateTime<Utc>>) -> DateTime<Utc> {
+    fn on_failure(
+        &self,
+        now: DateTime<Utc>,
+        retry_at: Option<DateTime<Utc>>,
+        permanent: bool,
+        detail: String,
+    ) -> DateTime<Utc> {
         let mut state = self.pause.lock().unwrap();
         let delay = next_delay(state.delay);
         state.delay = Some(delay);
@@ -151,6 +191,8 @@ impl ClassifierGate {
         // A call that was already in flight must not shorten a pause.
         let until = state.paused_until.map_or(end, |existing| existing.max(end));
         state.paused_until = Some(until);
+        state.permanent = permanent;
+        state.detail = Some(detail);
         until
     }
 
@@ -299,6 +341,7 @@ mod tests {
         Err(ClassifierError::Unavailable {
             detail: "overloaded".to_owned(),
             retry_at,
+            permanent: false,
         })
     }
 
@@ -488,17 +531,92 @@ mod tests {
         f.classifier.push(Err(ClassifierError::Unavailable {
             detail: "anthropic_api_key_missing".to_owned(),
             retry_at: None,
+            permanent: true,
         }));
         let _ = f.gate.classify(&request()).await;
         assert_eq!(f.gate.paused_until(), Some(t0() + minutes(1)));
+    }
+
+    fn unavailable_with(
+        detail: &str,
+        permanent: bool,
+    ) -> Result<ClassifierOutcome, ClassifierError> {
+        Err(ClassifierError::Unavailable {
+            detail: detail.to_owned(),
+            retry_at: None,
+            permanent,
+        })
+    }
+
+    #[tokio::test]
+    async fn permanent_error_pauses_with_its_cause() {
+        let f = fixture();
+        f.classifier.push(unavailable_with("http 401", true));
+        let _ = f.gate.classify(&request()).await;
+        let pause = f.gate.pause().unwrap();
+        assert!(pause.permanent);
+        assert_eq!(pause.detail.as_deref(), Some("http 401"));
+        assert_eq!(pause.until, t0() + minutes(1));
+    }
+
+    #[tokio::test]
+    async fn later_transient_failure_makes_the_pause_transient() {
+        let f = fixture();
+        f.classifier.push(unavailable_with("http 401", true));
+        let _ = f.gate.classify(&request()).await;
+        f.clock.advance(minutes(1));
+        f.classifier.push(unavailable_with("http 529", false));
+        let _ = f.gate.classify(&request()).await;
+        let pause = f.gate.pause().unwrap();
+        assert!(!pause.permanent);
+        assert_eq!(pause.detail.as_deref(), Some("http 529"));
+    }
+
+    #[tokio::test]
+    async fn success_after_the_pause_clears_the_cause() {
+        let f = fixture();
+        f.classifier.push(unavailable_with("http 401", true));
+        let _ = f.gate.classify(&request()).await;
+        f.clock.advance(minutes(1));
+        f.classifier.push(classified(1));
+        f.gate.classify(&request()).await.unwrap();
+        assert_eq!(f.gate.pause(), None);
+        let state = f.gate.pause.lock().unwrap();
+        assert!(!state.permanent);
+        assert_eq!(state.detail, None);
+    }
+
+    #[test]
+    fn success_during_a_running_pause_keeps_its_cause() {
+        let f = fixture();
+        let now = t0();
+        f.gate.on_failure(now, None, true, "http 403".into());
+        f.gate.on_success(now);
+        let pause = f.gate.pause().unwrap();
+        assert!(pause.permanent);
+        assert_eq!(pause.detail.as_deref(), Some("http 403"));
+    }
+
+    #[tokio::test]
+    async fn failed_pause_is_transient() {
+        let f = fixture();
+        f.classifier.push(unavailable_with("http 401", true));
+        let _ = f.gate.classify(&request()).await;
+        f.clock.advance(minutes(1));
+        f.classifier.push(failed());
+        let _ = f.gate.classify(&request()).await;
+        let pause = f.gate.pause().unwrap();
+        assert!(!pause.permanent);
+        assert_eq!(pause.detail.as_deref(), Some("boom"));
     }
 
     #[test]
     fn concurrent_failure_keeps_the_longer_pause() {
         let f = fixture();
         let now = t0();
-        f.gate.on_failure(now, Some(now + TimeDelta::hours(3)));
-        f.gate.on_failure(now, None);
+        f.gate
+            .on_failure(now, Some(now + TimeDelta::hours(3)), false, "x".into());
+        f.gate.on_failure(now, None, false, "x".into());
         assert_eq!(f.gate.paused_until(), Some(now + TimeDelta::hours(3)));
     }
 
@@ -680,19 +798,20 @@ mod tests {
     fn success_in_flight_keeps_a_future_pause() {
         let f = fixture();
         let now = t0();
-        f.gate.on_failure(now, Some(now + TimeDelta::hours(3)));
+        f.gate
+            .on_failure(now, Some(now + TimeDelta::hours(3)), false, "x".into());
         f.gate.on_success(now);
         assert_eq!(f.gate.paused_until(), Some(now + TimeDelta::hours(3)));
         // The delay was reset: the next failure after the pause lasts 1 min.
         let later = now + TimeDelta::hours(3);
-        f.gate.on_failure(later, None);
+        f.gate.on_failure(later, None, false, "x".into());
         assert_eq!(f.gate.paused_until(), Some(later + minutes(1)));
     }
 
     #[test]
     fn success_clears_a_past_pause() {
         let f = fixture();
-        f.gate.on_failure(t0(), None);
+        f.gate.on_failure(t0(), None, false, "x".into());
         f.gate.on_success(t0() + minutes(5));
         assert_eq!(f.gate.paused_until(), None);
     }
@@ -709,7 +828,10 @@ mod tests {
             _request: &ClassifyRequest,
         ) -> Result<ClassifierOutcome, ClassifierError> {
             // Another call fails while this one is in flight.
-            self.gate.get().unwrap().on_failure(t0(), Some(self.until));
+            self.gate
+                .get()
+                .unwrap()
+                .on_failure(t0(), Some(self.until), false, "x".into());
             classified(1)
         }
     }
@@ -757,7 +879,7 @@ mod tests {
     async fn pause_is_checked_before_the_budget() {
         let f = fixture();
         seed(&f, december(), 2_000_000_000);
-        f.gate.on_failure(t0(), None);
+        f.gate.on_failure(t0(), None, false, "x".into());
         match f.gate.classify(&request()).await {
             Err(GateError::Paused { until }) => assert_eq!(until, t0() + minutes(1)),
             other => panic!("expected Paused, got {other:?}"),

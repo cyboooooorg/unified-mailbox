@@ -212,6 +212,7 @@ mod tests {
         f.classifier.push(Err(ClassifierError::Unavailable {
             detail: "overloaded".to_owned(),
             retry_at: None,
+            permanent: false,
         }));
         let _ = f.gate.classify(&request()).await;
         let view = f.status.execute().await.unwrap();

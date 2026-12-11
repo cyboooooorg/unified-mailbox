@@ -91,7 +91,7 @@ counts.
 
 | Before or around the run | Result |
 | --- | --- |
-| no `token` | `Unavailable` `claude_code_token_missing`, nothing started |
+| no `token` | `Unavailable` (permanent) `claude_code_token_missing`, nothing started |
 | no tags | `Failed` `classifier_no_tags`, nothing started |
 | the program cannot start | `Unavailable` `claude_code_spawn` |
 | `timeout` elapsed before a `result` line | `Unavailable` `claude_code_timeout` |
@@ -105,17 +105,23 @@ the `result` line. Unknown and non-JSON lines are ignored.
 absent or not `none`: the CLI would bill an API key, so the process is
 killed.
 
+`Unavailable` is transient unless marked permanent: then its `permanent`
+flag is set, meaning the token, the account or the credit must change
+(the gate pauses either way).
+
 `outcome(run, tags)` maps the run to the port's result. `detail` holds
 codes only, never mail content, stderr or the token.
 
 | Run | Result |
 | --- | --- |
-| `init` source not `none`, or no `init` line before the `result` | `Unavailable` `claude_code_api_key_source` (fail closed) |
+| `init` source not `none`, or no `init` line before the `result` | `Unavailable` (permanent) `claude_code_api_key_source` (fail closed) |
 | rejected rate-limit event, or assistant error `rate_limit` | `Unavailable` `claude_code_usage_limit`, `retry_at` from `resetsAt` (none when it is not a valid Unix time) |
 | assistant error `invalid_request` | `Rejected` `claude_code_invalid_request` |
+| assistant error `authentication_failed` or `billing_error` | `Unavailable` (permanent) `claude_code_<error>` |
 | another assistant error | `Unavailable` `claude_code_<error>` |
 | no `result` line | `Unavailable` `claude_code_no_result` |
 | error `result`, status 400, 413, 422 | `Rejected` `claude_code_api_<status>` |
+| error `result`, status 401 or 403 | `Unavailable` (permanent) `claude_code_api_<status>` |
 | error `result`, another status | `Unavailable` `claude_code_api_<status>`, or `claude_code_api_error` |
 | `error_during_execution` | `Failed` `claude_code_execution` |
 | `error_max_structured_output_retries`, `error_max_turns` | `Rejected` `claude_code_structured_output`, with usage |

@@ -1098,6 +1098,7 @@ pub(crate) mod tests {
         Err(ClassifierError::Unavailable {
             detail: "overloaded".to_owned(),
             retry_at: None,
+            permanent: false,
         })
     }
 

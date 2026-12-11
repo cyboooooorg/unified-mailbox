@@ -1581,6 +1581,7 @@ mod tests {
         let unavailable = Err(ClassifierError::Unavailable {
             detail: "down".to_owned(),
             retry_at: None,
+            permanent: false,
         });
         classifier.push(refused.clone());
         classifier.push(unavailable.clone());

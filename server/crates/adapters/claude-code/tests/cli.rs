@@ -193,6 +193,13 @@ async fn timeout_kills_the_child() {
     let started = Instant::now();
     let result = classify(config).await;
     assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(matches!(
+        &result,
+        Err(ClassifierError::Unavailable {
+            permanent: false,
+            ..
+        })
+    ));
     assert_eq!(unavailable_detail(result), "claude_code_timeout");
     assert!(!alive(dir.path()));
 }
@@ -223,10 +230,11 @@ async fn no_token_spawns_nothing() {
     let dir = home(Some(CLASSIFICATION), &[]);
     let mut config = config(dir.path());
     config.token = None;
-    assert_eq!(
-        unavailable_detail(classify(config).await),
-        "claude_code_token_missing"
-    );
+    assert!(matches!(
+        classify(config).await,
+        Err(ClassifierError::Unavailable { detail, permanent: true, .. })
+            if detail == "claude_code_token_missing"
+    ));
     assert!(!dir.path().join("ran").exists());
 }
 

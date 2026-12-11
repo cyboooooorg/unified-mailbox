@@ -936,6 +936,7 @@ pub(crate) mod tests {
         f.classifier.push(Err(ClassifierError::Unavailable {
             detail: "overloaded".to_owned(),
             retry_at: None,
+            permanent: false,
         }));
         let outcome = run(&f, true).await;
         assert!(

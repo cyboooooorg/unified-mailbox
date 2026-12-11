@@ -235,6 +235,24 @@ async fn status_mapping() {
 }
 
 #[tokio::test]
+async fn permanent_flag_by_status() {
+    let cases = [
+        (400, ERROR_CREDIT, true),
+        (401, ERROR_INVALID, true),
+        (403, ERROR_INVALID, true),
+        (429, ERROR_INVALID, false),
+        (503, ERROR_OVERLOADED, false),
+        (529, ERROR_OVERLOADED, false),
+    ];
+    for (status, body, expected) in cases {
+        let Err(ClassifierError::Unavailable { permanent, .. }) = run(status, body).await else {
+            panic!("status {status}: expected Unavailable");
+        };
+        assert_eq!(permanent, expected, "status {status}");
+    }
+}
+
+#[tokio::test]
 async fn detail_names_status_and_error_type() {
     let Err(ClassifierError::Unavailable { detail, .. }) = run(529, ERROR_OVERLOADED).await else {
         panic!("expected Unavailable");
@@ -324,6 +342,7 @@ async fn missing_key_sends_nothing() {
         Err(ClassifierError::Unavailable {
             detail: "anthropic_api_key_missing".into(),
             retry_at: None,
+            permanent: true,
         })
     );
     assert!(server.received_requests().await.unwrap().is_empty());
@@ -459,6 +478,7 @@ async fn connection_refused_is_unavailable() {
         Err(ClassifierError::Unavailable {
             detail: "claude_api_unreachable".into(),
             retry_at: None,
+            permanent: false,
         })
     );
 }
