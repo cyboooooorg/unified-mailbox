@@ -20,6 +20,7 @@ use super::label_check::{LabelCheck, LabelCounts, LabelOutcome, LabelStall};
 use super::locks::{LockOutcome, MirrorLocks};
 use super::reconcile::{Reconcile, ReconcileCounts, ReconcileOutcome};
 use super::resume::{ResumeError, ResumePendingAction};
+use super::runtime::AccountGuard;
 use crate::Deps;
 use crate::accounts::MarkForReconnect;
 use crate::jobs::Progress;
@@ -235,6 +236,18 @@ impl Pass {
         })
     }
 
+    /// Whether the label check runs, after the pass record: a run past
+    /// its inventory, a pass neither ended nor cut, no indexing backlog.
+    fn label_check_due(&self) -> bool {
+        self.end.is_none()
+            && !self.cut
+            && !self.report.backlog
+            && self
+                .full
+                .as_ref()
+                .is_some_and(|full| full.phase == FullPhase::LabelCheck)
+    }
+
     fn end_with(&mut self, end: End) {
         if self
             .end
@@ -244,6 +257,15 @@ impl Pass {
             self.end = Some(end);
         }
     }
+}
+
+/// What the locked part of a pass left for the rest of it.
+enum Run {
+    /// The account could not be opened (no credentials, or its provider
+    /// is not configured): nothing to record.
+    Unopened,
+    /// The pass ran, with the provider when it opened.
+    Ran(Option<Arc<dyn MailProvider>>),
 }
 
 /// What became of one mail of a batch.
@@ -345,7 +367,10 @@ struct Tally {
 /// stored mails with both listings ([`Reconcile`]), stores the mails it
 /// does not know yet through [`ProcessMail`] (a listing error ends the
 /// pass before any reconciliation or indexing), mirrors the locks
-/// ([`MirrorLocks`]), and records the pass on the account.
+/// ([`MirrorLocks`]), and records the pass on the account. A full pass
+/// then runs its label check ([`LabelCheck`]), after the pass record and,
+/// through [`execute_holding`](Self::execute_holding), outside the
+/// account's lock.
 ///
 /// A folder not fully indexed yet is listed over its whole window
 /// (`SyncPolicy::window`), a complete one over the last 2 days, from
@@ -378,18 +403,54 @@ impl SyncAccount {
     /// inventory ([`InventoryReconcile`]) and records it
     /// (`ResyncRepository::inventoried`), also when the inventory was cut
     /// or failed. In [`FullPhase::LabelCheck`] it lists, reconciles and
-    /// indexes as the incremental pass. Then, once inventoried and when
-    /// indexing left no backlog, it checks the labels ([`LabelCheck`]) and
-    /// ends the run (`ResyncRepository::done`); a cap reached leaves the
-    /// check to the next cycle. A cut or an unavailable provider leaves
-    /// the run to resume on a later cycle, at its phase; its outcome is
-    /// in [`PassReport::resync`].
+    /// indexes as the incremental pass. Then it mirrors the locks and
+    /// records the pass on the account, and only then, once inventoried
+    /// and when indexing left no backlog (and the pass neither ended nor
+    /// was cut), it checks the labels ([`LabelCheck`]) and ends the run
+    /// (`ResyncRepository::done`); a cap reached leaves the check to the
+    /// next cycle. A cut or an unavailable provider leaves the run to
+    /// resume on a later cycle, at its phase; its outcome is in
+    /// [`PassReport::resync`]. A provider error during the check writes
+    /// no second pass record: a `Reconnect` marks the account, an
+    /// `Unavailable` keeps its `retry_at`.
     pub async fn execute(
         &self,
         account: &Account,
         kind: PassKind,
         progress: Option<&Progress>,
         stop: &dyn StopSignal,
+    ) -> Result<PassReport, RepositoryError> {
+        self.pass(account, kind, progress, stop, None).await
+    }
+
+    /// As [`execute`](Self::execute), for a pass run under the account's
+    /// lock (`SyncRuntime::account`): `held` is dropped once the pass is
+    /// recorded, before the label check. The lock covers the listing,
+    /// the reconciliation, the indexing, the inventory, the lock mirror
+    /// and the pass record, which an incremental pass of the account must
+    /// not run beside; the label check runs released, so that the
+    /// account's incremental passes go on during it.
+    pub async fn execute_holding(
+        &self,
+        account: &Account,
+        kind: PassKind,
+        progress: Option<&Progress>,
+        stop: &dyn StopSignal,
+        held: AccountGuard,
+    ) -> Result<PassReport, RepositoryError> {
+        self.pass(account, kind, progress, stop, Some(held)).await
+    }
+
+    /// The pass: its locked part (`run`, then the pass record), `held`
+    /// dropped, then the label check when it is due. The resync's report
+    /// is made once both ran.
+    async fn pass(
+        &self,
+        account: &Account,
+        kind: PassKind,
+        progress: Option<&Progress>,
+        stop: &dyn StopSignal,
+        held: Option<AccountGuard>,
     ) -> Result<PassReport, RepositoryError> {
         let mut pass = Pass {
             full: match kind {
@@ -412,50 +473,65 @@ impl SyncAccount {
             },
             ..Pass::default()
         };
-        let opened = self.run(account, progress, stop, &mut pass).await?;
-        let resync = pass.resync(!opened, self.0.clock.now());
-        let mut report = if opened {
-            self.finish(account, pass).await?
-        } else {
-            pass.report
+        let provider = match self.run(account, progress, stop, &mut pass).await? {
+            Run::Unopened => {
+                let mut report = pass.report;
+                report.resync = pass.resync(true, self.0.clock.now());
+                return Ok(report);
+            }
+            Run::Ran(provider) => provider,
         };
-        report.resync = resync;
+        let mut report = self.finish(account, &pass).await?;
+        drop(held);
+        if let Some(provider) = provider
+            && pass.label_check_due()
+        {
+            self.label_check(account, provider.as_ref(), stop, &mut pass)
+                .await?;
+            // `finish` ran: the account is marked here, and nothing more
+            // is recorded (`ended_by` kept an `Unavailable`'s `retry_at`).
+            if let Some(End::Reconnect(code)) = &pass.end {
+                MarkForReconnect::new(self.0.clone())
+                    .execute(account.id, code)
+                    .await?;
+            }
+        }
+        report.resync = pass.resync(false, self.0.clock.now());
         Ok(report)
     }
 
-    /// The pass itself. `false`: the account could not be opened (no
-    /// credentials, or its provider is not configured), nothing to
-    /// record.
+    /// The locked part of the pass, up to the lock mirror; the label
+    /// check is left to [`pass`](Self::pass).
     async fn run(
         &self,
         account: &Account,
         progress: Option<&Progress>,
         stop: &dyn StopSignal,
         pass: &mut Pass,
-    ) -> Result<bool, RepositoryError> {
+    ) -> Result<Run, RepositoryError> {
         let deps = &self.0;
         let id = account.id;
         let credentials = match deps.accounts.credentials(id).await {
             Ok(Some(credentials)) => credentials,
             // Needs a reconnection: nothing to read.
-            Ok(None) => return Ok(false),
+            Ok(None) => return Ok(Run::Unopened),
             Err(CredentialsError::Undecryptable) => {
                 pass.end = Some(End::Reconnect("secret_undecryptable".to_owned()));
-                return Ok(true);
+                return Ok(Run::Ran(None));
             }
             Err(CredentialsError::Repository(error)) => return Err(error),
         };
         // `SyncAll` skips and reports the providers that are not wired,
         // once per cycle: nothing to say here.
         let Some(entry) = deps.mail.get(account.provider) else {
-            return Ok(false);
+            return Ok(Run::Unopened);
         };
 
         let provider = match entry.connector.open(id, credentials).await {
             Ok(provider) => provider,
             Err(error) => {
                 pass.end_with(self.ended_by(id, error));
-                return Ok(true);
+                return Ok(Run::Ran(None));
             }
         };
 
@@ -527,17 +603,6 @@ impl SyncAccount {
             self.inventory(account, provider.as_ref(), stop, pass)
                 .await?;
         }
-        if pass.end.is_none()
-            && !pass.cut
-            && !pass.report.backlog
-            && pass
-                .full
-                .as_ref()
-                .is_some_and(|full| full.phase == FullPhase::LabelCheck)
-        {
-            self.label_check(account, provider.as_ref(), stop, pass)
-                .await?;
-        }
         if pass.end.is_none() && !pass.cut {
             match MirrorLocks::new(deps.clone())
                 .execute(account, provider.as_ref(), stop)
@@ -548,7 +613,7 @@ impl SyncAccount {
                 LockOutcome::Cut => pass.cut = true,
             }
         }
-        Ok(true)
+        Ok(Run::Ran(Some(provider)))
     }
 
     /// The full pass's inventory: every stored mail follows the mailbox,
@@ -1006,7 +1071,7 @@ impl SyncAccount {
     }
 
     /// Step 4: marks the account, or records the pass on it.
-    async fn finish(&self, account: &Account, pass: Pass) -> Result<PassReport, RepositoryError> {
+    async fn finish(&self, account: &Account, pass: &Pass) -> Result<PassReport, RepositoryError> {
         let deps = &self.0;
         let id = account.id;
         let code = match &pass.end {
@@ -1203,7 +1268,12 @@ pub(crate) mod tests {
         pub(crate) inventory_released: AtomicBool,
         /// Run once, right after the next `tagged` listing is taken.
         pub(crate) after_tagged: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// Makes `fetch` of a mail wait, yielding, until it answers true
+        /// for that mail (at most 1,000 yields).
+        pub(crate) fetch_gate: Mutex<Option<FetchGate>>,
     }
+
+    pub(crate) type FetchGate = Box<dyn Fn(&ProviderMailId) -> bool + Send>;
 
     impl HookedProvider {
         pub(crate) fn new(inner: Arc<FakeMailProvider>) -> Arc<HookedProvider> {
@@ -1218,6 +1288,7 @@ pub(crate) mod tests {
                 inventory_gate: Mutex::new(None),
                 inventory_released: AtomicBool::new(false),
                 after_tagged: Mutex::new(None),
+                fetch_gate: Mutex::new(None),
             })
         }
 
@@ -1250,6 +1321,14 @@ pub(crate) mod tests {
         async fn fetch(&self, id: &ProviderMailId) -> Result<FetchedMail, MailProviderError> {
             if let Some(hook) = self.on_fetch.lock().unwrap().as_ref() {
                 hook();
+            }
+            if self.fetch_gate.lock().unwrap().is_some() {
+                for _ in 0..1_000 {
+                    if (self.fetch_gate.lock().unwrap().as_ref().unwrap())(id) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
             }
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(now, Ordering::SeqCst);

@@ -105,11 +105,14 @@ The user chose 2, moving the whole full pass.
   pass under the account's lock: it can hold the account's sync for
   much longer than the inventory (tens of minutes on a large backlog
   of unclassified mails), round after round until the check is done.
-  Accepted as is.
+  Accepted as is. Superseded by #140
+  (`2026-12-11-label-check-outside-lock-design.md`): the label check
+  now runs after the pass record, without the lock.
 - **One lock per account** in `SyncRuntime`, held for the whole pass,
   incremental or full. The sync cycle skips an account whose lock is
   held; the resync round waits for it (an incremental pass takes
-  seconds).
+  seconds). Since #140 a full pass holds it up to its pass record only
+  (`2026-12-11-label-check-outside-lock-design.md`).
 - **An account due or running a resync keeps its incremental passes**
   whenever its lock is free: a run waiting in `LabelCheck` (backlog,
   paused classifier) may last days.

@@ -314,15 +314,14 @@ sync.
   a new account and every `POLL_INTERVAL` otherwise (2 seconds while a
   backlog remains), gives every due account its full pass, side by
   side. A full pass never delays the sync of the other accounts nor a
-  manual sync. The account itself gets no incremental pass while its
-  full pass runs. The full pass lists the window at its start, so a
-  mail that arrives during its inventory or label check waits for the
-  account's next pass (usually one to two minutes late, once a day,
-  for that account only). A requested resync is longer: its label
-  check classifies up to `INDEX_PER_CYCLE` mails per pass while it
-  holds the account, which can stop the account's sync for much longer
-  than the inventory (tens of minutes on a large backlog of
-  unclassified mails), round after round until the check is done.
+  manual sync. The account itself gets no incremental pass during its
+  full pass's listing, indexing and inventory: a mail that arrives
+  meanwhile waits for the account's next pass (usually one to two
+  minutes late, once a day, for that account only). The label check
+  comes after: the account's incremental passes go on during it, so a
+  requested resync that classifies a large backlog of unclassified
+  mails (up to `INDEX_PER_CYCLE` per pass, round after round) does not
+  delay the account's new mail.
   It relists the whole index window (`INDEX_DAYS` and `BACKFILL_DAYS`,
   `JUNK_DAYS`) and reconciles and indexes it like a normal pass. Then it
   takes an inventory of the whole mailbox, every mail id with its place
