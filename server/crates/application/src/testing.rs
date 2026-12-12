@@ -1702,6 +1702,7 @@ mod tests {
                 classified_at: None,
                 usage: None,
                 ai_outcome: domain::AiOutcome::NotAsked,
+                ai_tried_at: None,
                 action: status.map(|_| domain::PlannedAction::Archive),
                 action_status: status,
             }
@@ -2304,6 +2305,8 @@ struct MailsState {
     /// Run once, the lock released, right after the next `label_rows`
     /// returns.
     after_label_rows: Option<MailsHook>,
+    /// Fails the next `remember_rejection` only, once.
+    fail_next_remember: Option<RepositoryError>,
 }
 
 /// A change made to [`InMemoryMails`] by a hook, as a concurrent writer
@@ -2433,6 +2436,37 @@ impl InMemoryMails {
     /// writer racing the label check between its page read and a write.
     pub fn after_label_rows(&self, hook: impl FnOnce(&InMemoryMails) + Send + 'static) {
         self.0.lock().unwrap().after_label_rows = Some(MailsHook(Box::new(hook)));
+    }
+
+    /// Fails the next `remember_rejection` once, whatever other calls
+    /// come before it.
+    pub fn fail_next_remember(&self, error: RepositoryError) {
+        self.0.lock().unwrap().fail_next_remember = Some(error);
+    }
+
+    /// The row's classifier memory: its `ai_outcome` and `ai_tried_at`.
+    /// `None` when the row is not stored.
+    pub fn ai_memory(&self, id: MailId) -> Option<(domain::AiOutcome, Option<DateTime<Utc>>)> {
+        let state = self.0.lock().unwrap();
+        state
+            .rows
+            .iter()
+            .find(|(row, _, _)| *row == id)
+            .map(|(_, mail, _)| (mail.ai_outcome, mail.ai_tried_at))
+    }
+
+    /// Sets the row's `ai_outcome` and `ai_tried_at`, as an earlier
+    /// rejection would have. Panics when the row is not stored.
+    pub fn set_ai_memory(
+        &self,
+        id: MailId,
+        outcome: domain::AiOutcome,
+        tried_at: Option<DateTime<Utc>>,
+    ) {
+        self.edit(id, |mail, _| {
+            mail.ai_outcome = outcome;
+            mail.ai_tried_at = tried_at;
+        });
     }
 
     /// Changes a stored row in place: its insert and its current state.
@@ -2823,6 +2857,8 @@ impl MailRepository for InMemoryMails {
                 location: now.location.clone(),
                 category: mail.category.clone(),
                 subject: mail.meta.subject.clone(),
+                ai_outcome: Some(mail.ai_outcome),
+                ai_tried_at: mail.ai_tried_at,
             });
         }
         rows.sort_by_key(|r| r.id.get());
@@ -2928,6 +2964,55 @@ impl MailRepository for InMemoryMails {
         mail.ai_outcome = answer.ai_outcome;
         if let Some(entry) = audit {
             state.audit.push(entry);
+        }
+        Ok(true)
+    }
+
+    /// As the SQLite adapter, but a row without usage that gains tokens
+    /// takes `usage`'s billing (a `StoredUsage` cannot hold tokens
+    /// without one); the model is never written.
+    async fn remember_rejection(
+        &self,
+        id: MailId,
+        outcome: domain::AiOutcome,
+        at: DateTime<Utc>,
+        usage: Option<ports::StoredUsage>,
+    ) -> Result<bool, RepositoryError> {
+        debug_assert!(
+            matches!(
+                outcome,
+                domain::AiOutcome::Rejected | domain::AiOutcome::Failed
+            ),
+            "remember_rejection takes Rejected or Failed, got {outcome:?}"
+        );
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next_remember.take() {
+            return Err(error);
+        }
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let Some((_, mail, _)) = state.rows.iter_mut().find(|(row_id, _, _)| *row_id == id) else {
+            return Ok(false);
+        };
+        if mail.category.is_some() {
+            return Ok(false);
+        }
+        mail.ai_outcome = outcome;
+        mail.ai_tried_at = Some(at);
+        if let Some(added) = usage {
+            match mail.usage.as_mut() {
+                Some(stored) => {
+                    stored.input_tokens += added.input_tokens;
+                    stored.output_tokens += added.output_tokens;
+                }
+                None => {
+                    mail.usage = Some(ports::StoredUsage {
+                        model: None,
+                        ..added
+                    });
+                }
+            }
         }
         Ok(true)
     }
@@ -3996,6 +4081,7 @@ mod label_fakes_tests {
                 billing: Billing::Api,
             }),
             ai_outcome: AiOutcome::NotAsked,
+            ai_tried_at: None,
             action: None,
             action_status: None::<ActionStatus>,
         }
@@ -4192,6 +4278,138 @@ mod label_fakes_tests {
         assert_eq!((usage.input_tokens, usage.output_tokens), (107, 23));
         assert!(!repo.store_classification(id, answer, None).await.unwrap());
         assert_eq!(repo.rows()[0].1.usage.as_ref().unwrap().input_tokens, 107);
+    }
+
+    fn rejection_usage() -> Option<StoredUsage> {
+        Some(StoredUsage {
+            model: Some("invented-model".into()),
+            input_tokens: 10,
+            output_tokens: 5,
+            billing: Billing::Subscription,
+        })
+    }
+
+    #[tokio::test]
+    async fn remember_rejection_marks_an_uncategorised_mail() {
+        let repo = InMemoryMails::new();
+        let id = store(&repo, "m1", Location::Inbox).await;
+        let at = t0() + TimeDelta::hours(2);
+        assert!(
+            repo.remember_rejection(id, AiOutcome::Rejected, at, rejection_usage())
+                .await
+                .unwrap()
+        );
+        assert_eq!(repo.ai_memory(id), Some((AiOutcome::Rejected, Some(at))));
+        let row = repo.rows()[0].1.clone();
+        assert_eq!(row.category, None);
+        assert_eq!(row.classified_at, None);
+        // Tokens added; model and billing left alone.
+        assert_eq!(
+            row.usage,
+            Some(StoredUsage {
+                model: None,
+                input_tokens: 17,
+                output_tokens: 8,
+                billing: Billing::Api,
+            })
+        );
+        assert!(repo.audit().is_empty());
+        // A row without usage gains the tokens, never the model.
+        let bare = NewMail {
+            usage: None,
+            ..new_mail("m2", Location::Inbox)
+        };
+        let Inserted::Stored(bare) = repo.insert(bare, None).await.unwrap() else {
+            panic!("not stored");
+        };
+        assert!(
+            repo.remember_rejection(bare, AiOutcome::Failed, at, rejection_usage())
+                .await
+                .unwrap()
+        );
+        let usage = repo.rows()[1].1.usage.clone().unwrap();
+        assert_eq!(
+            (usage.model, usage.input_tokens, usage.output_tokens),
+            (None, 10, 5)
+        );
+        assert_eq!(repo.ai_memory(bare), Some((AiOutcome::Failed, Some(at))));
+    }
+
+    #[tokio::test]
+    async fn remember_rejection_leaves_a_categorised_mail() {
+        let repo = InMemoryMails::new();
+        let classified = NewMail {
+            category: Some(Category::Unknown),
+            ai_outcome: AiOutcome::Refused,
+            ..new_mail("m1", Location::Inbox)
+        };
+        let Inserted::Stored(id) = repo.insert(classified, None).await.unwrap() else {
+            panic!("not stored");
+        };
+        assert!(
+            !repo
+                .remember_rejection(id, AiOutcome::Rejected, t0(), rejection_usage())
+                .await
+                .unwrap()
+        );
+        assert_eq!(repo.ai_memory(id), Some((AiOutcome::Refused, None)));
+        assert_eq!(repo.rows()[0].1.usage.as_ref().unwrap().input_tokens, 7);
+    }
+
+    #[tokio::test]
+    async fn remember_rejection_unknown_id() {
+        let repo = InMemoryMails::new();
+        assert!(
+            !repo
+                .remember_rejection(MailId::new(99), AiOutcome::Failed, t0(), None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(repo.ai_memory(MailId::new(99)), None);
+    }
+
+    #[tokio::test]
+    async fn fail_next_remember_fails_only_remember_rejection() {
+        let repo = InMemoryMails::new();
+        let id = store(&repo, "m1", Location::Inbox).await;
+        repo.fail_next_remember(RepositoryError("boom".into()));
+        assert!(repo.label_target(id).await.unwrap().is_some());
+        assert!(
+            repo.remember_rejection(id, AiOutcome::Rejected, t0(), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(repo.ai_memory(id), Some((AiOutcome::NotAsked, None)));
+        // Once only.
+        assert!(
+            repo.remember_rejection(id, AiOutcome::Rejected, t0(), None)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn label_rows_carries_the_seeded_memory() {
+        let repo = InMemoryMails::new();
+        let seeded = store(&repo, "m1", Location::Inbox).await;
+        let fresh = store(&repo, "m2", Location::Inbox).await;
+        let at = t0() + TimeDelta::hours(1);
+        repo.set_ai_memory(seeded, AiOutcome::Failed, Some(at));
+        let rows = repo
+            .label_rows(AccountId::new(1), t0(), None, MailId::new(i64::MAX), 10)
+            .await
+            .unwrap();
+        let seen: Vec<_> = rows
+            .iter()
+            .map(|r| (r.id, r.ai_outcome, r.ai_tried_at))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (seeded, Some(AiOutcome::Failed), Some(at)),
+                (fresh, Some(AiOutcome::NotAsked), None),
+            ]
+        );
     }
 
     #[tokio::test]

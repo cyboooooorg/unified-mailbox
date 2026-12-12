@@ -918,6 +918,7 @@ pub(crate) mod tests {
             classified_at: None,
             usage: None,
             ai_outcome: AiOutcome::NotAsked,
+            ai_tried_at: None,
             action: None,
             action_status: None,
         };
@@ -2448,6 +2449,7 @@ pub(crate) mod tests {
                     classified_at: None,
                     usage: None,
                     ai_outcome: AiOutcome::NotAsked,
+                    ai_tried_at: None,
                     action: None,
                     action_status: None,
                 };
