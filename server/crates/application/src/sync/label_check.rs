@@ -25,7 +25,7 @@ use crate::settings::{EffectiveLanguage, EffectiveMode};
 pub(crate) const RELABEL_PER_PASS: usize = 500;
 
 /// Stored rows read and checked at a time.
-const PAGE: usize = 1_000;
+pub(crate) const PAGE: usize = 1_000;
 
 /// What one label check did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -458,7 +458,9 @@ impl<'a> Run<'a> {
     /// sync pause: the stored stall is read again, becomes the pass's own
     /// (both `stall.since` and `read_since`, so [`Run::finish`] restarts
     /// the wait from `now` and [`Run::save`] writes it), and decides
-    /// whether the abandon is still due. `None`: it is not.
+    /// whether the abandon is still due. `None`: it is not. Still due,
+    /// the abandon given is kept, with the detail of the pause it was
+    /// decided on (that pause may have ended since).
     ///
     /// The pass never wrote the stall itself before a `Stalled` abandon
     /// (`give_up` returns one only when it classified nothing), so the
@@ -479,7 +481,12 @@ impl<'a> Run<'a> {
             .label_stalled_since;
         self.stall.since = since;
         self.read_since = since;
-        Ok(give_up(self.deps, pause, since, self.counts.classified))
+        Ok(
+            match give_up(self.deps, pause, since, self.counts.classified) {
+                Some(again) if again.cause == AbandonCause::Stalled => Some(abandon),
+                other => other,
+            },
+        )
     }
 
     /// Walks the rows after the cursor, a page at a time, and stores a
@@ -2874,7 +2881,7 @@ pub(crate) mod tests {
     // Stop (#147): the check reads the stop before each row and before
     // asking the classifier, so a shutdown ends it within the grace.
 
-    /// Raised once `raised` answers true.
+    /// Raised once its closure answers true.
     struct StopWhen(Box<dyn Fn() -> bool + Send + Sync>);
 
     impl StopSignal for StopWhen {
@@ -2932,6 +2939,33 @@ pub(crate) mod tests {
             "{calls:?}"
         );
         assert_eq!(f.resync.state(f.id()).label_after, Some(first));
+    }
+
+    #[tokio::test]
+    async fn stop_at_the_end_of_a_page_reads_no_next_page() {
+        let f = checking().await;
+        started(&f).await;
+        for i in 0..PAGE - 1 {
+            stored(&f, &format!("m{i}"), tagged("work"), Some("work")).await;
+        }
+        // The last row of the page is the only label written.
+        let last = stored(&f, "last", tagged("work"), None).await;
+        stored(&f, "next", tagged("news"), None).await;
+        let provider = f.provider.clone();
+        let stop = StopWhen(Box::new(move || {
+            provider.calls().iter().any(|c| c.starts_with("set_tag"))
+        }));
+        let next_page = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let read = next_page.clone();
+        f.mails.after_label_rows(move |mails| {
+            mails.after_label_rows(move |_| read.store(true, std::sync::atomic::Ordering::SeqCst));
+        });
+        let (outcome, _) = resume_with(&f, false, &stop).await.unwrap();
+        assert!(matches!(outcome, LabelOutcome::Cut(..)), "{outcome:?}");
+        // Seen at the top of the next page, before reading it.
+        assert!(!next_page.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(set_tags(&f), ["set_tag last Some(\"work\")"]);
+        assert_eq!(f.resync.state(f.id()).label_after, Some(last));
     }
 
     #[tokio::test]
@@ -3089,6 +3123,49 @@ pub(crate) mod tests {
         assert!(given_up(AbandonCause::Stalled)(&stall), "{stall:?}");
         assert_eq!(f.classifier.requests().len(), 1);
         assert_eq!(category(&f, second), None);
+    }
+
+    #[tokio::test]
+    async fn pending_abandon_keeps_its_detail_once_the_pause_is_over() {
+        let f = checking().await;
+        stalled_at_the_bound(&f).await;
+        f.pause_classifier().await;
+        let detail = f.deps.classifier.pause().unwrap().detail;
+        assert!(detail.is_some());
+        let id = stored(&f, "m1", None, None).await;
+        // The classifier's pause ends during the listing; the stall is
+        // still at the bound.
+        let clock = f.clock.clone();
+        *f.hooked.after_tagged.lock().unwrap() =
+            Some(Box::new(move || clock.set(t0() + TimeDelta::hours(1))));
+        let (outcome, stall) = resume(&f, true).await.unwrap();
+        assert!(f.deps.classifier.pause().is_none());
+        assert!(matches!(outcome, LabelOutcome::Done(_)), "{outcome:?}");
+        assert_eq!(
+            stall.abandon,
+            Some(LabelAbandon {
+                cause: AbandonCause::Stalled,
+                detail,
+            })
+        );
+        assert_eq!(category(&f, id), None);
+    }
+
+    #[tokio::test]
+    async fn permanent_abandon_is_not_re_read() {
+        let f = checking().await;
+        started(&f).await;
+        stored(&f, "m1", None, None).await;
+        stored(&f, "m2", None, None).await;
+        f.classifier.push(refused_for_good());
+        // A re-read would fail the pass.
+        let resync = f.resync.clone();
+        *f.hooked.on_fetch.lock().unwrap() = Some(Box::new(move || {
+            resync.fail_next(boom());
+        }));
+        let (outcome, stall) = resume(&f, true).await.unwrap();
+        assert!(matches!(outcome, LabelOutcome::Done(_)), "{outcome:?}");
+        assert!(given_up(AbandonCause::Permanent)(&stall), "{stall:?}");
     }
 
     #[tokio::test]
