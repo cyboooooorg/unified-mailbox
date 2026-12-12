@@ -1154,3 +1154,50 @@ async fn migration_keeps_existing_rows() {
     assert_eq!(resync, 0);
     store.close().await;
 }
+
+#[tokio::test]
+async fn migration_0017_keeps_rejected_mails_without_a_date() {
+    use chrono::{TimeZone, Utc};
+    use domain::{AccountId, AiOutcome, MailId};
+    use ports::MailRepository;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    database_at_version(&dir, 16).await;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(crate::store::config(&dir).database)
+        .foreign_keys(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let a = account(&pool, "gmail", "bob@example.test").await.unwrap();
+    let rejected = mail(&pool, a, &[("ai_outcome", "'rejected'")])
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let store = crate::store::Store::open(crate::store::config(&dir))
+        .await
+        .unwrap();
+    let tried: Option<String> = sqlx::query_scalar("SELECT ai_tried_at FROM mails WHERE id = ?")
+        .bind(rejected)
+        .fetch_one(store.read())
+        .await
+        .unwrap();
+    assert_eq!(tried, None);
+    let since = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let rows = store
+        .label_rows(AccountId::new(a), since, None, MailId::new(i64::MAX), 10)
+        .await
+        .unwrap();
+    let seen: Vec<_> = rows
+        .iter()
+        .map(|r| (r.id, r.ai_outcome, r.ai_tried_at))
+        .collect();
+    assert_eq!(
+        seen,
+        [(MailId::new(rejected), Some(AiOutcome::Rejected), None)]
+    );
+    store.close().await;
+}

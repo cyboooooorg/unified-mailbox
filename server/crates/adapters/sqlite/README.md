@@ -71,6 +71,8 @@ environment variable.
 - 0016 rebuilds `audit` again with the `classification_abandoned` action
   added, and adds the classifier stall columns of `resync` (see Resync
   state).
+- 0017 adds `mails.ai_tried_at`: when a classification of the mail was
+  last rejected or given up (see Processed mails). No backfill.
 - `build.rs` makes cargo rebuild the crate when a migration file is
   added, since `sqlx::migrate!` does not watch the directory on stable.
 
@@ -215,6 +217,16 @@ environment variable.
   CONFLICT DO UPDATE`), so a run cut after removing rows still counts
   them. When the `DELETE` removes nothing it writes nothing and returns
   `false`.
+- `ai_tried_at` (0017) is when a classification of the mail was last
+  rejected or given up (`ai_outcome` `rejected` or `failed`). `insert`
+  writes it from `NewMail` (`ProcessMail` sets it at arrival for those
+  two outcomes); `label_rows` returns it with `ai_outcome`, so the label
+  check of a full resync can skip a mail it asked about recently.
+- `remember_rejection` is a compare-and-set on `category IS NULL`: it
+  sets `ai_outcome` (`rejected` or `failed` only) and `ai_tried_at`, and
+  adds the call's tokens as `store_classification` does, leaving the
+  model and billing alone. No audit entry: the category does not change.
+  It returns whether a row changed.
 - `mark_gone` sets `gone_since` when it is unset and `(locked,
   locked_remote)` still hold the expected pair; no audit entry.
 - The audit entry's `actor.detail` is stored in `actor_detail` as a JSON

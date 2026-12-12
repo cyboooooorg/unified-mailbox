@@ -114,6 +114,7 @@ from (`server/.env` with the command above) to start.
 | `INDEX_PER_CYCLE` | `200` | Mails indexed per sync cycle at most (1 to 5000). |
 | `RESYNC_INTERVAL_HOURS` | `24` | Hours between two full resyncs of an account (0 to 168, 0 = only on request). See [Sync](#sync). |
 | `LABEL_STALL_HOURS` | `6` | Hours a requested resync waits for an unavailable classifier before ending its label check without it (1 to 168). See [Sync](#sync). |
+| `LABEL_RETRY_DAYS` | `30` | Days a requested resync leaves a mail whose classification Claude rejected or failed before asking again (1 to 365). See [Sync](#sync). |
 | `CLAUDE_BUDGET` | `0` | Whole US dollars per UTC month the classifier may spend through the API (0 to 1000, 0 = unlimited). Counted from the price table of the adapter; calls made on a Claude subscription (`claude-code`) are not counted. |
 | `CLASSIFIER_BACKEND` | `anthropic-api` | Which classifier runs: `anthropic-api` (Claude through the Messages API) or `claude-code` (the Claude Code CLI, on a subscription; see [Classify on a Claude subscription](#classify-on-a-claude-subscription)). |
 | `CLAUDE_MODEL` | `claude-haiku-5-5` | Model that classifies: `claude-haiku-5-5`, `claude-sonnet-5-5` or `claude-opus-5-5`. |
@@ -403,24 +404,26 @@ sync.
   Labels are written only where [Mode](#mode) allows: in dry-run mode a
   lost label is counted `simulated` instead of written, and a
   classification is stored but its label is not.
-  A pass re-applies at most 500 labels per account (only successful
-  writes count; dry-run simulates without limit) and classifies at most
+  A pass re-applies at most 500 labels per account (only successful writes
+  count; dry-run simulates without limit) and classifies at most
   `INDEX_PER_CYCLE` mails. A failed write or fetch counts `label_failed` and
-  uses up no cap. When a cap is reached with mails left, the check continues
-  at the next resync round, after `POLL_INTERVAL`, with fresh listings; a
-  resumed pass lists like an incremental one. A paused or unavailable
-  classifier also waits for the next round, and so does a mail the
-  classifier failed on and may retry; a mail it rejects, or gives up on
-  after three tries, counts `label_failed` and the check moves on. The check
-  walks the mails once per run: it remembers the last mail it handled and
-  resumes after it, so a mail is asked about at most once per run (besides
-  those retries). It saves that place after each mail it asks Claude about
-  and after each page of mails, so a crash or a storage error costs at most
-  the mail in flight. A classifier still paused when a resync that
-  classifies resumes skips the check for that round, without listing the
-  labels. A spent monthly budget ends the check instead: the mails left are
-  counted `unclassified` and the resync is done, so the daily one goes on; a
-  later manual resync takes them.
+  uses up no cap. When a cap is reached with mails left, the check continues at
+  the next resync round, after `POLL_INTERVAL`, with fresh listings; a resumed
+  pass lists like an incremental one. A paused or unavailable classifier also
+  waits for the next round, and so does a mail the classifier failed on and may
+  retry; a mail it rejects, or gives up on after three tries, counts
+  `label_failed` and the check moves on. A mail whose classification Claude
+  rejected (unreadable answer, category outside the tags) or failed three times
+  is not asked again for `LABEL_RETRY_DAYS` (30 days by default); it counts
+  `unclassified` meanwhile. The check walks the mails once per run: it remembers
+  the last mail it handled and resumes after it, so a mail is asked about at
+  most once per run (besides those retries). It saves that place after each mail
+  it asks Claude about and after each page of mails, so a crash or a storage
+  error costs at most the mail in flight. A classifier still paused when a
+  resync that classifies resumes skips the check for that round, without listing
+  the labels. A spent monthly budget ends the check instead, before it fetches
+  any mail for the classifier: the mails left are counted `unclassified` and the
+  resync is done, so the daily one goes on; a later manual resync takes them.
   The wait for the classifier is bounded too. A requested resync ends
   its check, with the rest counted `unclassified`, at once when the
   classifier fails for good (key refused, credit exhausted, key or
