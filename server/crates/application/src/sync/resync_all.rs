@@ -1819,8 +1819,8 @@ mod tests {
         assert_eq!(f.resync.state(f.id()).label_after, Some(first));
     }
 
-    /// Raises the stop once a mail was adopted: after the check's first
-    /// page.
+    /// Raises the stop once the check's first page (1,000 mails) was
+    /// adopted: the check reads it before each row.
     struct StopOnAdopted(Arc<crate::testing::InMemoryMails>);
 
     impl StopSignal for StopOnAdopted {
@@ -1828,7 +1828,9 @@ mod tests {
             self.0
                 .rows()
                 .iter()
-                .any(|(_, mail, _)| mail.category.is_some())
+                .filter(|(_, mail, _)| mail.category.is_some())
+                .count()
+                >= 1_000
         }
     }
 
