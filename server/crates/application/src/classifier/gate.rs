@@ -159,6 +159,16 @@ impl ClassifierGate {
         self.budget
     }
 
+    /// Whether the month's budget is spent, read only: nothing is
+    /// published or marked. `Ok(false)` without a limit, without reading.
+    pub async fn budget_spent(&self) -> Result<bool, RepositoryError> {
+        if self.budget.limit().is_none() {
+            return Ok(false);
+        }
+        let spent = self.spend.spend(Month::of(self.clock.now())).await?;
+        Ok(self.budget.level(spent.spent) == domain::BudgetLevel::Reached)
+    }
+
     fn pause_end_after(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         let state = self.pause.lock().unwrap();
         state.paused_until.filter(|until| *until > now)
@@ -779,6 +789,40 @@ mod tests {
             Ok(ClassifierOutcome::Classified { .. })
         ));
         assert!(alerts(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn budget_spent_without_limit_reads_nothing() {
+        let f = fixture_with(Budget::Unlimited);
+        f.spend.fail_reads();
+        assert!(!f.gate.budget_spent().await.unwrap());
+        assert_eq!(f.spend.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn budget_spent_below_the_limit() {
+        let f = fixture();
+        seed(&f, december(), 999_999_999);
+        assert!(!f.gate.budget_spent().await.unwrap());
+        assert_eq!(f.spend.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn budget_spent_at_the_limit() {
+        let f = fixture();
+        seed(&f, december(), 1_000_000_000);
+        assert!(f.gate.budget_spent().await.unwrap());
+        // One read: no mark, no event.
+        assert_eq!(f.spend.calls(), 1);
+        assert_eq!(f.spend.get(december()).reached_at, None);
+        assert!(alerts(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn budget_spent_storage_error() {
+        let f = fixture();
+        f.spend.fail_reads();
+        assert!(f.gate.budget_spent().await.is_err());
     }
 
     #[tokio::test]

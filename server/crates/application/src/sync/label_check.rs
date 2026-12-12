@@ -221,10 +221,15 @@ impl LabelCheck {
                 }
             }
         }
-        let (outcome, stall) = Run::start(deps, account, provider, classify, after, stall, pending)
-            .await?
-            .finish(stop)
-            .await?;
+        let mut run = Run::start(deps, account, provider, classify, after, stall, pending).await?;
+        // With the budget spent, no mail is fetched for the classifier.
+        if classify && run.stall.abandon.is_none() && run.pending.is_none() {
+            match deps.classifier.budget_spent().await {
+                Ok(spent) => run.spent = spent,
+                Err(err) => warn!(%err, "classifier budget not read"),
+            }
+        }
+        let (outcome, stall) = run.finish(stop).await?;
         let counts = outcome.counts();
         if !counts.is_zero() {
             info!(
@@ -1448,7 +1453,42 @@ pub(crate) mod tests {
         );
         assert!(f.classifier.requests().is_empty());
         assert_eq!((category(&f, one), category(&f, two)), (None, None));
-        // The budget is read once: the second mail is not fetched.
+        // The budget is read before the walk: no mail is fetched.
+        assert_eq!(
+            f.calls().iter().filter(|c| c.starts_with("fetch")).count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn budget_read_error_walks_as_before() {
+        let mut f = checking().await;
+        let spend = Arc::new(InMemoryClassifierSpend::new());
+        spend.set(
+            Month::of(t0()),
+            MonthSpend {
+                spent: Cost::from_nanodollars(1_000_000_000),
+                ..MonthSpend::default()
+            },
+        );
+        spend.fail_next_read();
+        f.deps.classifier = Arc::new(ClassifierGate::new(
+            f.classifier.clone(),
+            f.clock.clone(),
+            spend,
+            f.bus.clone(),
+            Budget::from_dollars(1).unwrap(),
+        ));
+        stored(&f, "m1", None, None).await;
+        stored(&f, "m2", None, None).await;
+        let counts = done(&f, true).await;
+        assert_eq!(
+            counts,
+            LabelCounts {
+                unclassified: 2,
+                ..LabelCounts::default()
+            }
+        );
         assert_eq!(
             f.calls().iter().filter(|c| c.starts_with("fetch")).count(),
             1

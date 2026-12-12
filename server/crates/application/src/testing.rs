@@ -621,6 +621,7 @@ struct SpendState {
     months: HashMap<Month, MonthSpend>,
     calls: usize,
     fail_reads: bool,
+    fail_next_read: bool,
     fail_adds: bool,
     fail_marks: bool,
 }
@@ -637,6 +638,11 @@ impl InMemoryClassifierSpend {
     /// Makes every `spend` fail.
     pub fn fail_reads(&self) {
         self.0.lock().unwrap().fail_reads = true;
+    }
+
+    /// Makes the next `spend` fail, once.
+    pub fn fail_next_read(&self) {
+        self.0.lock().unwrap().fail_next_read = true;
     }
 
     /// Makes every `add` fail.
@@ -676,7 +682,7 @@ impl ClassifierSpendRepository for InMemoryClassifierSpend {
     async fn spend(&self, month: Month) -> Result<MonthSpend, RepositoryError> {
         let mut state = self.0.lock().unwrap();
         state.calls += 1;
-        if state.fail_reads {
+        if state.fail_reads || std::mem::take(&mut state.fail_next_read) {
             return Err(RepositoryError("spend read failed".into()));
         }
         Ok(state.months.get(&month).cloned().unwrap_or_default())

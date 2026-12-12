@@ -423,7 +423,8 @@ sync.
   and after each page of mails, so a crash or a storage error costs at most
   the mail in flight. A classifier still paused when a resync that
   classifies resumes skips the check for that round, without listing the
-  labels. A spent monthly budget ends the check instead: the mails left are
+  labels. A spent monthly budget ends the check instead, before it fetches any mail
+  for the classifier: the mails left are
   counted `unclassified` and the resync is done, so the daily one goes on; a
   later manual resync takes them.
   The wait for the classifier is bounded too. A requested resync ends
