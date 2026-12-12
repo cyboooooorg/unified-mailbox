@@ -429,7 +429,8 @@ sync.
   network). The hours measure how long the classifier has been
   blocked, not the length of the check, so a long check that makes
   progress is never cut; the time the sync is paused does not count,
-  and lifting the pause restarts the wait. The check counts
+  and lifting the pause restarts the wait, also for a check under
+  way. The check counts
   `label_abandoned` once for the account and the audit log gets a
   `classification_abandoned` entry (actor `system:sync`, details
   `cause` (`permanent` or `stalled`), `unclassified` and `classifier`),

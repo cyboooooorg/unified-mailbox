@@ -145,6 +145,9 @@ not exist yet.
   bound apart, during one pause, with the classifier down, end the
   check (call made at the branch review: the user asked again). A
   failure to clear the stalls is logged and does not stop the wakes.
+  A check under way re-reads the stall before giving up, so the lift
+  restarts its wait too
+  (`2026-12-12-label-check-stop-and-stall-design.md`, #146).
 - **The end:** the walk goes on in "no classifier" mode, the way it
   does after a spent budget: adoptions and relabels apply, every mail
   that needed the classifier counts `unclassified`, the run reaches
