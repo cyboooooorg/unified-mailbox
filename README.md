@@ -429,7 +429,8 @@ sync.
   network). The hours measure how long the classifier has been
   blocked, not the length of the check, so a long check that makes
   progress is never cut; the time the sync is paused does not count,
-  and lifting the pause restarts the wait. The check counts
+  and lifting the pause restarts the wait, also for a check under
+  way. The check counts
   `label_abandoned` once for the account and the audit log gets a
   `classification_abandoned` entry (actor `system:sync`, details
   `cause` (`permanent` or `stalled`), `unclassified` and `classifier`),
@@ -440,7 +441,9 @@ sync.
 - The sync and the resync stop cleanly with the server: mails in
   flight get up to 10 seconds to finish, the others are picked up at the
   next start. A pass cut by the stop leaves `last_sync_at` and
-  `last_error` as they were; a cut full pass resumes at its phase.
+  `last_error` as they were; a cut full pass resumes at its phase. The
+  label check of a resync stops before its next mail, and does not ask
+  Claude about a mail it has fetched once the stop is raised.
 
 Four routes, under `/api/v1`, all need the bearer token:
 

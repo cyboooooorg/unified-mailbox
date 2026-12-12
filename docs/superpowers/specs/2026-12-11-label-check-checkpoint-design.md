@@ -60,7 +60,8 @@ Two subtler losses come with it:
   memory, reported when the pass returns (see Decisions: counters).
 - Reading the stop signal per row instead of per page (shutdown within
   `STOP_GRACE` during a page full of classifier calls). Left as an
-  issue (see Issues).
+  issue (see Issues). Done in
+  `2026-12-12-label-check-stop-and-stall-design.md` (#147).
 - Persisting the per-mail failure counts (`MailFailures`, three tries):
   they stay in memory.
 - Any change to the check's rules, caps, steps, the API, the contract

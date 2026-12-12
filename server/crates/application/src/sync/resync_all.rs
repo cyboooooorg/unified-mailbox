@@ -735,8 +735,8 @@ mod tests {
 
     // The label check, last phase of the run.
 
-    use crate::sync::label_check::RELABEL_PER_PASS;
     use crate::sync::label_check::tests::{answer, category, checking, set_tags, stored, tagged};
+    use crate::sync::label_check::{PAGE, RELABEL_PER_PASS};
 
     fn tagged_calls(f: &Fixture) -> usize {
         f.calls().iter().filter(|c| c.starts_with("tagged")).count()
@@ -1819,8 +1819,8 @@ mod tests {
         assert_eq!(f.resync.state(f.id()).label_after, Some(first));
     }
 
-    /// Raises the stop once a mail was adopted: after the check's first
-    /// page.
+    /// Raises the stop once the check's first page (1,000 mails) was
+    /// adopted: the check reads it before each row.
     struct StopOnAdopted(Arc<crate::testing::InMemoryMails>);
 
     impl StopSignal for StopOnAdopted {
@@ -1828,25 +1828,27 @@ mod tests {
             self.0
                 .rows()
                 .iter()
-                .any(|(_, mail, _)| mail.category.is_some())
+                .filter(|(_, mail, _)| mail.category.is_some())
+                .count()
+                >= PAGE
         }
     }
 
     #[tokio::test]
     async fn stop_after_a_page_keeps_the_cursor_at_the_last_mail_handled() {
         let f = checking().await;
-        // One page of 1,000 mails, then one more.
+        // One page of mails, then one more.
         let mut ids = Vec::new();
-        for i in 0..1_001 {
+        for i in 0..=PAGE {
             ids.push(stored(&f, &format!("m{i}"), None, Some("news")).await);
         }
         let stop = StopOnAdopted(f.mails.clone());
         let report = pass_with(&f, due(), &stop).await;
         assert_ne!(report.resync.unwrap().status, ResyncStatus::Done);
         assert_run_kept(&f);
-        assert_eq!(f.resync.state(f.id()).label_after, Some(ids[999]));
-        assert_eq!(category(&f, ids[999]), tagged("news"));
-        assert_eq!(category(&f, ids[1_000]), None);
+        assert_eq!(f.resync.state(f.id()).label_after, Some(ids[PAGE - 1]));
+        assert_eq!(category(&f, ids[PAGE - 1]), tagged("news"));
+        assert_eq!(category(&f, ids[PAGE]), None);
     }
 
     #[tokio::test]
