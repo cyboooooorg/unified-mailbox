@@ -3928,6 +3928,7 @@ pub fn sync_policy() -> domain::SyncPolicy {
         index_per_cycle: 200,
         resync_interval: Some(std::time::Duration::from_secs(24 * 3600)),
         label_stall: std::time::Duration::from_secs(6 * 3600),
+        label_retry: std::time::Duration::from_secs(30 * 86_400),
     }
 }
 

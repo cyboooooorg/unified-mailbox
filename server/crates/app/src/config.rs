@@ -35,7 +35,7 @@ const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8000";
 
 /// Every variable [`Config::from_vars`] reads. A process variable of one
 /// of these names whose value is not valid UTF-8 is an error, not skipped.
-pub const KNOWN_VARIABLES: [&str; 29] = [
+pub const KNOWN_VARIABLES: [&str; 30] = [
     "DATA_DIR",
     "KEY_FILE",
     "DRY_RUN",
@@ -65,6 +65,7 @@ pub const KNOWN_VARIABLES: [&str; 29] = [
     "INDEX_PER_CYCLE",
     "RESYNC_INTERVAL_HOURS",
     "LABEL_STALL_HOURS",
+    "LABEL_RETRY_DAYS",
 ];
 
 /// Everything the server reads from its configuration.
@@ -184,6 +185,9 @@ impl Config {
             },
             label_stall: Duration::from_secs(
                 u64::from(parser.bounded("LABEL_STALL_HOURS", 6, 1..=168)) * 3600,
+            ),
+            label_retry: Duration::from_secs(
+                u64::from(parser.bounded("LABEL_RETRY_DAYS", 30, 1..=365)) * 86_400,
             ),
         };
 
@@ -1139,6 +1143,25 @@ mod tests {
             let errs = errors(&[("LABEL_STALL_HOURS", value)]);
             assert_eq!(errs.len(), 1, "{value}");
             assert_eq!(errs[0].variable, "LABEL_STALL_HOURS");
+        }
+    }
+
+    #[test]
+    fn label_retry_defaults_to_30_days() {
+        let config = Config::from_vars(&vars(&[])).unwrap();
+        assert_eq!(config.sync.label_retry, Duration::from_secs(30 * 86_400));
+    }
+
+    #[test]
+    fn label_retry_bounds() {
+        for (value, days) in [("1", 1), ("365", 365)] {
+            let config = Config::from_vars(&vars(&[("LABEL_RETRY_DAYS", value)])).unwrap();
+            assert_eq!(config.sync.label_retry, Duration::from_secs(days * 86_400));
+        }
+        for value in ["0", "366", "abc"] {
+            let errs = errors(&[("LABEL_RETRY_DAYS", value)]);
+            assert_eq!(errs.len(), 1, "{value}");
+            assert_eq!(errs[0].variable, "LABEL_RETRY_DAYS");
         }
     }
 

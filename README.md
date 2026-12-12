@@ -114,6 +114,7 @@ from (`server/.env` with the command above) to start.
 | `INDEX_PER_CYCLE` | `200` | Mails indexed per sync cycle at most (1 to 5000). |
 | `RESYNC_INTERVAL_HOURS` | `24` | Hours between two full resyncs of an account (0 to 168, 0 = only on request). See [Sync](#sync). |
 | `LABEL_STALL_HOURS` | `6` | Hours a requested resync waits for an unavailable classifier before ending its label check without it (1 to 168). See [Sync](#sync). |
+| `LABEL_RETRY_DAYS` | `30` | Days a requested resync leaves a mail whose classification Claude rejected or failed before asking again (1 to 365). See [Sync](#sync). |
 | `CLAUDE_BUDGET` | `0` | Whole US dollars per UTC month the classifier may spend through the API (0 to 1000, 0 = unlimited). Counted from the price table of the adapter; calls made on a Claude subscription (`claude-code`) are not counted. |
 | `CLASSIFIER_BACKEND` | `anthropic-api` | Which classifier runs: `anthropic-api` (Claude through the Messages API) or `claude-code` (the Claude Code CLI, on a subscription; see [Classify on a Claude subscription](#classify-on-a-claude-subscription)). |
 | `CLAUDE_MODEL` | `claude-haiku-5-5` | Model that classifies: `claude-haiku-5-5`, `claude-sonnet-5-5` or `claude-opus-5-5`. |

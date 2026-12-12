@@ -531,7 +531,7 @@ impl<'a> Run<'a> {
                     &self.tags,
                     complete,
                 );
-                let step = label_check_step(row.category.as_ref(), &found, self.classify);
+                let step = label_check_step(row.category.as_ref(), &found, self.classify, false);
                 let calls = self.classifications;
                 match self.step(row, step, stop).await? {
                     Step::Next => {
