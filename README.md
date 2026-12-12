@@ -412,7 +412,11 @@ sync.
   resumed pass lists like an incremental one. A paused or unavailable
   classifier also waits for the next round, and so does a mail the
   classifier failed on and may retry; a mail it rejects, or gives up on
-  after three tries, counts `label_failed` and the check moves on. The check
+  after three tries, counts `label_failed` and the check moves on. A mail
+  whose classification Claude rejected (unreadable answer, category
+  outside the tags) or failed three times is not asked again for
+  `LABEL_RETRY_DAYS` (30 days by default); it counts `unclassified`
+  meanwhile. The check
   walks the mails once per run: it remembers the last mail it handled and
   resumes after it, so a mail is asked about at most once per run (besides
   those retries). It saves that place after each mail it asks Claude about

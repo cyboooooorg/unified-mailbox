@@ -358,6 +358,9 @@ into a resync loop of their own: see
    indexes, then checks. `provider.tagged(all keys)`; rows through
    `label_rows` over `max(window(inbox), window(junk))`;
    `label_check_step`:
+   (a mail whose classification was rejected or given up is not asked
+   again for `LABEL_RETRY_DAYS`: see
+   `2026-12-12-label-check-remember-rejections-design.md`)
    - `Adopt(key)`: category written, actor `mailbox`, action
      `classified`, changes `category` before → after; no entry when the
      row had no category (Mailbot's split);
