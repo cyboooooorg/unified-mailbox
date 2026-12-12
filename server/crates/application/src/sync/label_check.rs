@@ -184,6 +184,11 @@ impl LabelCheck {
     /// classifier is paused included; a pass `Done` writes nothing, and
     /// ending the run (`done`) is left to the caller. A checkpoint that
     /// fails fails the pass, the previous one standing.
+    ///
+    /// When `classify` is set and no abandon is stored or pending, the
+    /// classifier's budget is read before the walk: a spent budget counts
+    /// the mails that need the classifier `unclassified`, with no fetch;
+    /// a read error is logged and the walk goes on.
     pub(crate) async fn execute(
         &self,
         account: &Account,
@@ -693,6 +698,11 @@ impl<'a> Run<'a> {
     /// [`LabelCheck`]). The stop is read once more after the fetch and
     /// before asking the classifier: a stop then returns [`Step::Cut`],
     /// the fetched mail dropped and nothing counted.
+    ///
+    /// A `Rejected` or `Failed` answer is remembered on the mail, with the
+    /// tokens it billed, through `remember_rejection` (see
+    /// [`ports::MailRepository::remember_rejection`]); a failure of that write
+    /// fails the pass.
     ///
     /// A `Stalled` abandon, decided at the start of the pass (`pending`)
     /// or on a classifier deferring as paused or unavailable, is taken
@@ -1415,12 +1425,104 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn failing_remember_rejection_fails_the_pass() {
         let f = checking().await;
-        stored(&f, "m1", None, None).await;
+        let first = stored(&f, "m1", None, Some("news")).await;
+        stored(&f, "m2", None, None).await;
         started(&f).await;
+        stored_checkpoint(
+            &f,
+            domain::LabelCheckpoint {
+                after: Some(first),
+                ..domain::LabelCheckpoint::default()
+            },
+        )
+        .await;
         f.classifier.push(rejected());
         f.mails.fail_next_remember(RepositoryError("boom".into()));
         assert!(resume(&f, true).await.is_err());
-        assert_eq!(f.resync.state(f.id()).label_after, None);
+        // The checkpoint stays where it was: the failing mail is asked
+        // again, never skipped.
+        assert_eq!(f.resync.state(f.id()).label_after, Some(first));
+    }
+
+    #[tokio::test]
+    async fn rejected_answer_usage_is_stored_on_the_mail() {
+        let f = checking().await;
+        stored(&f, "m1", None, None).await;
+        assert!(f.mails.rows()[0].1.usage.is_none());
+        f.classifier.push(Err(ClassifierError::Rejected {
+            detail: "bad".to_owned(),
+            usage: Some(Usage {
+                input_tokens: 123,
+                output_tokens: 45,
+                ..usage()
+            }),
+        }));
+        done(&f, true).await;
+        let stored = f.mails.rows()[0].1.usage.clone().unwrap();
+        assert_eq!((stored.input_tokens, stored.output_tokens), (123, 45));
+    }
+
+    /// A gate whose month is already spent; returns its spend store.
+    fn spent_gate(f: &mut Fixture) -> Arc<InMemoryClassifierSpend> {
+        let spend = Arc::new(InMemoryClassifierSpend::new());
+        spend.set(
+            Month::of(t0()),
+            MonthSpend {
+                spent: Cost::from_nanodollars(1_000_000_000),
+                ..MonthSpend::default()
+            },
+        );
+        f.deps.classifier = Arc::new(ClassifierGate::new(
+            f.classifier.clone(),
+            f.clock.clone(),
+            spend.clone(),
+            f.bus.clone(),
+            Budget::from_dollars(1).unwrap(),
+        ));
+        spend
+    }
+
+    #[tokio::test]
+    async fn budget_is_not_read_when_the_pass_does_not_classify() {
+        let mut f = checking().await;
+        let spend = spent_gate(&mut f);
+        stored(&f, "m1", None, None).await;
+        done(&f, false).await;
+        assert_eq!(spend.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn budget_is_not_read_when_an_abandon_is_stored() {
+        let mut f = checking().await;
+        let spend = spent_gate(&mut f);
+        stored(&f, "m1", None, None).await;
+        let stall = LabelStall {
+            since: None,
+            abandon: Some(LabelAbandon {
+                cause: AbandonCause::Permanent,
+                detail: None,
+            }),
+        };
+        run_stalled(&f, true, None, stall).await;
+        assert_eq!(spend.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn budget_is_not_read_when_the_classifier_is_permanently_paused() {
+        let mut f = checking().await;
+        let spend = spent_gate(&mut f);
+        stored(&f, "m1", None, None).await;
+        // A spent budget refuses before the call: pause with a fresh month,
+        // then spend it.
+        let month = Month::of(t0());
+        let spent = spend.get(month);
+        spend.set(month, MonthSpend::default());
+        f.classifier.push(refused_for_good());
+        f.pause_classifier().await;
+        spend.set(month, spent);
+        let before = spend.calls();
+        run_stalled(&f, true, None, LabelStall::default()).await;
+        assert_eq!(spend.calls(), before);
     }
 
     #[tokio::test]
