@@ -213,6 +213,10 @@ impl ProcessMail {
                 .as_ref()
                 .map(|usage| stored_usage(&deps.classifier_identity, usage)),
             ai_outcome: judgment.outcome,
+            // Remembered from arrival, so the label check of a full
+            // resync does not ask again before the retry delay.
+            ai_tried_at: matches!(judgment.outcome, AiOutcome::Rejected | AiOutcome::Failed)
+                .then_some(now),
             action,
             action_status,
         };
@@ -589,6 +593,7 @@ mod tests {
                         classified_at: None,
                         usage: None,
                         ai_outcome: AiOutcome::NotAsked,
+                        ai_tried_at: None,
                         action: None,
                         action_status: None,
                     },
@@ -1055,6 +1060,59 @@ mod tests {
         assert_eq!(stored_of(&processed), (AiOutcome::Failed, None, None));
         assert!(f.mails.audit().is_empty());
         assert_eq!(f.mails.rows()[0].1.category, None);
+    }
+
+    #[tokio::test]
+    async fn rejected_at_arrival_is_remembered() {
+        let f = fixture();
+        f.classifier.push(Err(ClassifierError::Rejected {
+            detail: "unreadable".to_owned(),
+            usage: Some(usage(None)),
+        }));
+        f.run().await;
+        let row = &f.mails.rows()[0].1;
+        assert_eq!(row.ai_outcome, AiOutcome::Rejected);
+        assert_eq!(row.ai_tried_at, Some(t0()));
+    }
+
+    #[tokio::test]
+    async fn given_up_at_arrival_is_remembered() {
+        let f = fixture();
+        for _ in 0..3 {
+            f.classifier.push(failed());
+        }
+        f.run().await;
+        f.clock.advance(TimeDelta::days(1));
+        f.run().await;
+        f.clock.advance(TimeDelta::days(1));
+        f.run().await;
+        let row = &f.mails.rows()[0].1;
+        assert_eq!(row.ai_outcome, AiOutcome::Failed);
+        assert_eq!(row.ai_tried_at, Some(t0() + TimeDelta::days(2)));
+    }
+
+    #[tokio::test]
+    async fn classified_at_arrival_has_no_try_date() {
+        let f = fixture();
+        f.classifier.push(answer("work", 0));
+        f.run().await;
+        let f_refused = fixture();
+        f_refused.classifier.push(Ok(ClassifierOutcome::NoAnswer {
+            kind: NoAnswer::Refused,
+            usage: usage(None),
+        }));
+        f_refused.run().await;
+        let f_not_asked = fixture();
+        f_not_asked.process("m1", false).await.unwrap();
+        for (f, outcome) in [
+            (&f, AiOutcome::Classified),
+            (&f_refused, AiOutcome::Refused),
+            (&f_not_asked, AiOutcome::NotAsked),
+        ] {
+            let row = &f.mails.rows()[0].1;
+            assert_eq!(row.ai_outcome, outcome);
+            assert_eq!(row.ai_tried_at, None);
+        }
     }
 
     #[tokio::test]

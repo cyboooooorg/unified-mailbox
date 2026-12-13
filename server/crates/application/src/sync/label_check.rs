@@ -7,7 +7,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
     AbandonCause, Account, ActionOrigin, Actor, AiOutcome, AuditAction, AuditEntry, AuditValue,
     Category, Changes, LabelAbandon, LabelCheckpoint, LabelStep, Location, MailId, ProviderMailId,
-    Resource, SyncFolder, TagKey, box_tag, label_check_step,
+    Resource, SyncFolder, TagKey, box_tag, label_check_step, rejection_remembered,
 };
 use ports::{
     LabelRow, MailProvider, MailProviderError, RepositoryError, StopSignal, StoredClassification,
@@ -123,7 +123,11 @@ enum Step {
 ///   stored in dry-run too, its label written only when
 ///   [`ActionOrigin::Reclassify`] applies and the mail is not in the
 ///   trash. A spent budget counts the rest `unclassified`; a rejected
-///   mail, or one the classifier gave up on, counts `label_failed`.
+///   mail, or one the classifier gave up on, counts `label_failed` and is
+///   remembered ([`ports::MailRepository::remember_rejection`]): the
+///   next runs count it `unclassified` without asking, until
+///   [`SyncPolicy::label_retry`](domain::SyncPolicy::label_retry) has
+///   passed.
 ///
 /// The walk stops at a cap, or when the classifier cannot answer now
 /// (paused, unavailable, its spend unreadable, or failing on a mail with
@@ -180,6 +184,11 @@ impl LabelCheck {
     /// classifier is paused included; a pass `Done` writes nothing, and
     /// ending the run (`done`) is left to the caller. A checkpoint that
     /// fails fails the pass, the previous one standing.
+    ///
+    /// When `classify` is set and no abandon is stored or pending, the
+    /// classifier's budget is read before the walk: a spent budget counts
+    /// the mails that need the classifier `unclassified`, with no fetch;
+    /// a read error is logged and the walk goes on.
     pub(crate) async fn execute(
         &self,
         account: &Account,
@@ -217,10 +226,15 @@ impl LabelCheck {
                 }
             }
         }
-        let (outcome, stall) = Run::start(deps, account, provider, classify, after, stall, pending)
-            .await?
-            .finish(stop)
-            .await?;
+        let mut run = Run::start(deps, account, provider, classify, after, stall, pending).await?;
+        // With the budget spent, no mail is fetched for the classifier.
+        if classify && run.stall.abandon.is_none() && run.pending.is_none() {
+            match deps.classifier.budget_spent().await {
+                Ok(spent) => run.spent = spent,
+                Err(err) => warn!(%err, "classifier budget not read"),
+            }
+        }
+        let (outcome, stall) = run.finish(stop).await?;
         let counts = outcome.counts();
         if !counts.is_zero() {
             info!(
@@ -531,7 +545,15 @@ impl<'a> Run<'a> {
                     &self.tags,
                     complete,
                 );
-                let step = label_check_step(row.category.as_ref(), &found, self.classify);
+                let remembered = rejection_remembered(
+                    row.ai_outcome,
+                    row.ai_tried_at,
+                    self.deps.clock.now(),
+                    TimeDelta::from_std(self.deps.sync_policy.label_retry)
+                        .unwrap_or(TimeDelta::MAX),
+                );
+                let step =
+                    label_check_step(row.category.as_ref(), &found, self.classify, remembered);
                 let calls = self.classifications;
                 match self.step(row, step, stop).await? {
                     Step::Next => {
@@ -677,6 +699,11 @@ impl<'a> Run<'a> {
     /// before asking the classifier: a stop then returns [`Step::Cut`],
     /// the fetched mail dropped and nothing counted.
     ///
+    /// A `Rejected` or `Failed` answer is remembered on the mail, with the
+    /// tokens it billed, through `remember_rejection` (see
+    /// [`ports::MailRepository::remember_rejection`]); a failure of that write
+    /// fails the pass.
+    ///
     /// A `Stalled` abandon, decided at the start of the pass (`pending`)
     /// or on a classifier deferring as paused or unavailable, is taken
     /// only once the stored stall, read again, still reaches the bound
@@ -784,10 +811,18 @@ impl<'a> Run<'a> {
                 return Ok(Step::Next);
             }
             (outcome, _) => {
-                // Rejected, or given up on: asked, counted, not again
-                // this run.
+                // Rejected, or given up on: asked, counted, remembered
+                // for `label_retry`, not again this run.
                 if matches!(outcome, AiOutcome::Rejected | AiOutcome::Failed) {
                     self.classifications += 1;
+                    let usage = judgment
+                        .usage
+                        .as_ref()
+                        .map(|usage| stored_usage(&self.deps.classifier_identity, usage));
+                    self.deps
+                        .mails
+                        .remember_rejection(row.id, outcome, self.deps.clock.now(), usage)
+                        .await?;
                 }
                 self.counts.label_failed += 1;
                 return Ok(Step::Next);
@@ -918,6 +953,7 @@ pub(crate) mod tests {
             classified_at: None,
             usage: None,
             ai_outcome: AiOutcome::NotAsked,
+            ai_tried_at: None,
             action: None,
             action_status: None,
         };
@@ -1276,6 +1312,219 @@ pub(crate) mod tests {
         );
     }
 
+    // Rejections remembered between runs (#127).
+
+    fn fetches(f: &Fixture) -> usize {
+        f.calls().iter().filter(|c| c.starts_with("fetch")).count()
+    }
+
+    fn unclassified_only(n: u64) -> LabelCounts {
+        LabelCounts {
+            unclassified: n,
+            ..LabelCounts::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_mail_is_not_asked_next_run() {
+        let f = checking().await;
+        let id = stored(&f, "m1", None, None).await;
+        f.classifier.push(rejected());
+        let counts = done(&f, true).await;
+        assert_eq!(counts.label_failed, 1);
+        assert_eq!(
+            f.mails.ai_memory(id),
+            Some((AiOutcome::Rejected, Some(t0())))
+        );
+        let (requests, fetched) = (f.classifier.requests().len(), fetches(&f));
+        assert_eq!(done(&f, true).await, unclassified_only(1));
+        assert_eq!(f.classifier.requests().len(), requests);
+        assert_eq!(fetches(&f), fetched);
+    }
+
+    #[tokio::test]
+    async fn given_up_mail_is_not_asked_next_run() {
+        let f = checking().await;
+        let id = stored(&f, "m1", None, None).await;
+        // Two tries failed already: the third gives up.
+        for _ in 0..2 {
+            f.deps
+                .mail_failures
+                .record((f.id(), ProviderMailId::new("m1").unwrap()));
+        }
+        f.classifier.push(Err(ClassifierError::Failed {
+            detail: "boom".to_owned(),
+        }));
+        let counts = done(&f, true).await;
+        assert_eq!(counts.label_failed, 1);
+        assert_eq!(f.mails.ai_memory(id), Some((AiOutcome::Failed, Some(t0()))));
+        // The failure paused the classifier: let the pause pass.
+        f.clock.set(t0() + TimeDelta::days(1));
+        let (requests, fetched) = (f.classifier.requests().len(), fetches(&f));
+        assert_eq!(done(&f, true).await, unclassified_only(1));
+        assert_eq!(f.classifier.requests().len(), requests);
+        assert_eq!(fetches(&f), fetched);
+    }
+
+    #[tokio::test]
+    async fn rejected_mail_is_asked_after_the_delay() {
+        let f = checking().await;
+        stored(&f, "m1", None, None).await;
+        f.classifier.push(rejected());
+        done(&f, true).await;
+        f.clock.set(t0() + TimeDelta::days(30));
+        f.classifier.push(answer("work"));
+        let counts = done(&f, true).await;
+        assert_eq!(counts.classified, 1);
+        assert_eq!(f.classifier.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn remembered_mail_with_a_label_is_adopted() {
+        let f = checking().await;
+        let id = stored(&f, "m1", None, Some("news")).await;
+        f.mails.set_ai_memory(id, AiOutcome::Rejected, Some(t0()));
+        let counts = done(&f, true).await;
+        assert_eq!(counts.adopted, 1);
+        assert_eq!(category(&f, id), tagged("news"));
+        assert!(f.classifier.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejected_without_date_is_asked_once() {
+        let f = checking().await;
+        let id = stored(&f, "m1", None, None).await;
+        f.mails.set_ai_memory(id, AiOutcome::Rejected, None);
+        f.classifier.push(rejected());
+        done(&f, true).await;
+        assert_eq!(f.classifier.requests().len(), 1);
+        assert_eq!(
+            f.mails.ai_memory(id),
+            Some((AiOutcome::Rejected, Some(t0())))
+        );
+        assert_eq!(done(&f, true).await, unclassified_only(1));
+        assert_eq!(f.classifier.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn over_budget_and_not_asked_rows_are_asked() {
+        let f = checking().await;
+        let over = stored(&f, "m1", None, None).await;
+        let never = stored(&f, "m2", None, None).await;
+        f.mails
+            .set_ai_memory(over, AiOutcome::OverBudget, Some(t0()));
+        f.mails
+            .set_ai_memory(never, AiOutcome::NotAsked, Some(t0()));
+        f.classifier.push(answer("work"));
+        f.classifier.push(answer("news"));
+        let counts = done(&f, true).await;
+        assert_eq!(counts.classified, 2);
+        assert_eq!(f.classifier.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn failing_remember_rejection_fails_the_pass() {
+        let f = checking().await;
+        let first = stored(&f, "m1", None, Some("news")).await;
+        stored(&f, "m2", None, None).await;
+        started(&f).await;
+        stored_checkpoint(
+            &f,
+            domain::LabelCheckpoint {
+                after: Some(first),
+                ..domain::LabelCheckpoint::default()
+            },
+        )
+        .await;
+        f.classifier.push(rejected());
+        f.mails.fail_next_remember(RepositoryError("boom".into()));
+        assert!(resume(&f, true).await.is_err());
+        // The checkpoint stays where it was: the failing mail is asked
+        // again, never skipped.
+        assert_eq!(f.resync.state(f.id()).label_after, Some(first));
+    }
+
+    #[tokio::test]
+    async fn rejected_answer_usage_is_stored_on_the_mail() {
+        let f = checking().await;
+        stored(&f, "m1", None, None).await;
+        assert!(f.mails.rows()[0].1.usage.is_none());
+        f.classifier.push(Err(ClassifierError::Rejected {
+            detail: "bad".to_owned(),
+            usage: Some(Usage {
+                input_tokens: 123,
+                output_tokens: 45,
+                ..usage()
+            }),
+        }));
+        done(&f, true).await;
+        let stored = f.mails.rows()[0].1.usage.clone().unwrap();
+        assert_eq!((stored.input_tokens, stored.output_tokens), (123, 45));
+    }
+
+    /// A gate whose month is already spent; returns its spend store.
+    fn spent_gate(f: &mut Fixture) -> Arc<InMemoryClassifierSpend> {
+        let spend = Arc::new(InMemoryClassifierSpend::new());
+        spend.set(
+            Month::of(t0()),
+            MonthSpend {
+                spent: Cost::from_nanodollars(1_000_000_000),
+                ..MonthSpend::default()
+            },
+        );
+        f.deps.classifier = Arc::new(ClassifierGate::new(
+            f.classifier.clone(),
+            f.clock.clone(),
+            spend.clone(),
+            f.bus.clone(),
+            Budget::from_dollars(1).unwrap(),
+        ));
+        spend
+    }
+
+    #[tokio::test]
+    async fn budget_is_not_read_when_the_pass_does_not_classify() {
+        let mut f = checking().await;
+        let spend = spent_gate(&mut f);
+        stored(&f, "m1", None, None).await;
+        done(&f, false).await;
+        assert_eq!(spend.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn budget_is_not_read_when_an_abandon_is_stored() {
+        let mut f = checking().await;
+        let spend = spent_gate(&mut f);
+        stored(&f, "m1", None, None).await;
+        let stall = LabelStall {
+            since: None,
+            abandon: Some(LabelAbandon {
+                cause: AbandonCause::Permanent,
+                detail: None,
+            }),
+        };
+        run_stalled(&f, true, None, stall).await;
+        assert_eq!(spend.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn budget_is_not_read_when_the_classifier_is_permanently_paused() {
+        let mut f = checking().await;
+        let spend = spent_gate(&mut f);
+        stored(&f, "m1", None, None).await;
+        // A spent budget refuses before the call: pause with a fresh month,
+        // then spend it.
+        let month = Month::of(t0());
+        let spent = spend.get(month);
+        spend.set(month, MonthSpend::default());
+        f.classifier.push(refused_for_good());
+        f.pause_classifier().await;
+        spend.set(month, spent);
+        let before = spend.calls();
+        run_stalled(&f, true, None, LabelStall::default()).await;
+        assert_eq!(spend.calls(), before);
+    }
+
     #[tokio::test]
     async fn over_budget_counts_unclassified_and_ends() {
         let mut f = checking().await;
@@ -1306,7 +1555,42 @@ pub(crate) mod tests {
         );
         assert!(f.classifier.requests().is_empty());
         assert_eq!((category(&f, one), category(&f, two)), (None, None));
-        // The budget is read once: the second mail is not fetched.
+        // The budget is read before the walk: no mail is fetched.
+        assert_eq!(
+            f.calls().iter().filter(|c| c.starts_with("fetch")).count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn budget_read_error_walks_as_before() {
+        let mut f = checking().await;
+        let spend = Arc::new(InMemoryClassifierSpend::new());
+        spend.set(
+            Month::of(t0()),
+            MonthSpend {
+                spent: Cost::from_nanodollars(1_000_000_000),
+                ..MonthSpend::default()
+            },
+        );
+        spend.fail_next_read();
+        f.deps.classifier = Arc::new(ClassifierGate::new(
+            f.classifier.clone(),
+            f.clock.clone(),
+            spend,
+            f.bus.clone(),
+            Budget::from_dollars(1).unwrap(),
+        ));
+        stored(&f, "m1", None, None).await;
+        stored(&f, "m2", None, None).await;
+        let counts = done(&f, true).await;
+        assert_eq!(
+            counts,
+            LabelCounts {
+                unclassified: 2,
+                ..LabelCounts::default()
+            }
+        );
         assert_eq!(
             f.calls().iter().filter(|c| c.starts_with("fetch")).count(),
             1
@@ -2448,6 +2732,7 @@ pub(crate) mod tests {
                     classified_at: None,
                     usage: None,
                     ai_outcome: AiOutcome::NotAsked,
+                    ai_tried_at: None,
                     action: None,
                     action_status: None,
                 };

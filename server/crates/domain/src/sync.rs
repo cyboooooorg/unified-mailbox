@@ -57,6 +57,9 @@ pub struct SyncPolicy {
     /// How long a requested resync waits for an unavailable classifier
     /// before its label check goes on without it.
     pub label_stall: Duration,
+    /// How long a requested resync leaves a mail whose classification the
+    /// classifier rejected or failed before asking again.
+    pub label_retry: Duration,
 }
 
 impl SyncPolicy {
@@ -93,6 +96,7 @@ mod tests {
             index_per_cycle: 200,
             resync_interval: Some(Duration::from_secs(24 * 3600)),
             label_stall: Duration::from_secs(6 * 3600),
+            label_retry: Duration::from_secs(30 * 86_400),
         }
     }
 

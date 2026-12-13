@@ -7,12 +7,12 @@ use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, AuditEntry, Category, Location, MailId, MailUpdate, MessageKey, PlannedAction,
-    ProviderMailId, Stored, TagKey,
+    AccountId, AiOutcome, AuditEntry, Category, Location, MailId, MailUpdate, MessageKey,
+    PlannedAction, ProviderMailId, Stored, TagKey,
 };
 use ports::{
     ActionResult, Inserted, LabelRow, LabelTarget, LockState, MailRepository, NewMail, PendingMail,
-    ReconcileRow, RecordError, RepositoryError, StoredClassification,
+    ReconcileRow, RecordError, RepositoryError, StoredClassification, StoredUsage,
 };
 use sqlx::SqliteConnection;
 
@@ -212,9 +212,10 @@ impl MailRepository for Store {
              sender, sender_name, recipients, subject, dmarc_passed, body, location, \
              folder_path, source, is_read, locked, locked_remote, category, priority, \
              needs_reply, is_phishing, spam_confidence, summary, reason, classified_at, \
-             model, input_tokens, output_tokens, billing, ai_outcome, action, action_status) \
+             model, input_tokens, output_tokens, billing, ai_outcome, ai_tried_at, action, \
+             action_status) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-             ?, ?, ?, ?, ?, ?, ?, ?) \
+             ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT (account_id, provider_id) DO NOTHING RETURNING id",
         )
         .bind(meta.account.get())
@@ -247,6 +248,7 @@ impl MailRepository for Store {
         .bind(usage.map_or(0, |u| u.output_tokens as i64))
         .bind(usage.map(|u| u.billing.as_code()))
         .bind(mail.ai_outcome.code())
+        .bind(mail.ai_tried_at.map(to_db))
         .bind(mail.action.map(|a| a.code()))
         .bind(mail.action_status.map(|s| s.code()))
         .fetch_optional(&mut *tx)
@@ -459,10 +461,13 @@ impl MailRepository for Store {
             Option<String>,
             Option<String>,
             String,
+            Option<String>,
+            Option<String>,
         );
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT id, provider_id, message_key, location, folder_path, category, subject \
+            "SELECT id, provider_id, message_key, location, folder_path, category, subject, \
+             ai_outcome, ai_tried_at \
              FROM mails WHERE account_id = ? AND received_at >= ? AND location <> 'trash' \
              AND gone_since IS NULL AND action_status IS NOT 'pending' AND id > ? AND id <= ? \
              ORDER BY id LIMIT ?",
@@ -477,7 +482,7 @@ impl MailRepository for Store {
         .map_err(fail)?;
         rows.into_iter()
             .map(
-                |(id, provider_id, key, location, path, category, subject)| {
+                |(id, provider_id, key, location, path, category, subject, outcome, tried_at)| {
                     Ok(LabelRow {
                         id: MailId::new(id),
                         provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
@@ -486,6 +491,21 @@ impl MailRepository for Store {
                             .map_err(fail)?,
                         category: category.as_deref().map(category_from_code).transpose()?,
                         subject,
+                        ai_outcome: outcome
+                            .as_deref()
+                            .map(|code| {
+                                AiOutcome::from_code(code).ok_or_else(|| {
+                                    RepositoryError("stored ai_outcome is invalid".into())
+                                })
+                            })
+                            .transpose()?,
+                        ai_tried_at: tried_at
+                            .as_deref()
+                            .map(|raw| {
+                                from_db(raw)
+                                    .ok_or_else(|| RepositoryError("stored time is invalid".into()))
+                            })
+                            .transpose()?,
                     })
                 },
             )
@@ -612,6 +632,35 @@ impl MailRepository for Store {
         }
         tx.commit().await.map_err(fail)?;
         Ok(true)
+    }
+
+    async fn remember_rejection(
+        &self,
+        id: MailId,
+        outcome: AiOutcome,
+        at: DateTime<Utc>,
+        usage: Option<StoredUsage>,
+    ) -> Result<bool, RepositoryError> {
+        debug_assert!(
+            matches!(outcome, AiOutcome::Rejected | AiOutcome::Failed),
+            "remember_rejection takes Rejected or Failed, got {outcome:?}"
+        );
+        let usage = usage.as_ref();
+        let changed = sqlx::query(
+            "UPDATE mails SET ai_outcome = ?, ai_tried_at = ?, \
+             input_tokens = input_tokens + ?, output_tokens = output_tokens + ? \
+             WHERE id = ? AND category IS NULL",
+        )
+        .bind(outcome.code())
+        .bind(to_db(at))
+        .bind(usage.map_or(0, |u| u.input_tokens as i64))
+        .bind(usage.map_or(0, |u| u.output_tokens as i64))
+        .bind(id.get())
+        .execute(self.write())
+        .await
+        .map_err(fail)?
+        .rows_affected();
+        Ok(changed > 0)
     }
 
     async fn reconcile(
@@ -812,6 +861,7 @@ mod tests {
                 billing: Billing::Api,
             }),
             ai_outcome: AiOutcome::Classified,
+            ai_tried_at: None,
             action: Some(PlannedAction::Junk),
             action_status: Some(ActionStatus::Pending),
         }
@@ -1968,6 +2018,189 @@ mod tests {
                 .await
                 .unwrap()
         );
+        store.close().await;
+    }
+
+    fn rejection_usage() -> Option<StoredUsage> {
+        Some(StoredUsage {
+            model: Some("model-b".into()),
+            input_tokens: 10,
+            output_tokens: 5,
+            billing: Billing::Subscription,
+        })
+    }
+
+    #[tokio::test]
+    async fn remember_rejection_marks_an_uncategorised_mail() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored_plain(&store, a, "m1").await;
+        sqlx::query("UPDATE mails SET input_tokens = 7, output_tokens = 3 WHERE id = ?")
+            .bind(id.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        let at = t0() + chrono::TimeDelta::hours(2);
+        assert!(
+            store
+                .remember_rejection(id, AiOutcome::Rejected, at, rejection_usage())
+                .await
+                .unwrap()
+        );
+        type Row = (
+            Option<String>,
+            String,
+            Option<String>,
+            i64,
+            i64,
+            Option<String>,
+            Option<String>,
+        );
+        let row: Row = sqlx::query_as(
+            "SELECT category, ai_outcome, ai_tried_at, input_tokens, output_tokens, model, \
+             billing FROM mails WHERE id = ?",
+        )
+        .bind(id.get())
+        .fetch_one(store.read())
+        .await
+        .unwrap();
+        // Model and billing are left alone: the mail stays unclassified.
+        assert_eq!(
+            row,
+            (None, "rejected".into(), Some(to_db(at)), 17, 8, None, None)
+        );
+        assert_eq!(audit_count(&store).await, 0);
+        // Given up later: the outcome and date are replaced, tokens added.
+        let later = at + chrono::TimeDelta::hours(1);
+        assert!(
+            store
+                .remember_rejection(id, AiOutcome::Failed, later, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            column(&store, id, "ai_outcome").await.as_deref(),
+            Some("failed")
+        );
+        assert_eq!(column(&store, id, "ai_tried_at").await, Some(to_db(later)));
+        let tokens: (i64, i64) =
+            sqlx::query_as("SELECT input_tokens, output_tokens FROM mails WHERE id = ?")
+                .bind(id.get())
+                .fetch_one(store.read())
+                .await
+                .unwrap();
+        assert_eq!(tokens, (17, 8));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn remember_rejection_leaves_a_categorised_mail() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        assert!(
+            !store
+                .remember_rejection(id, AiOutcome::Rejected, t0(), rejection_usage())
+                .await
+                .unwrap()
+        );
+        let row: (String, String, Option<String>, i64, i64) = sqlx::query_as(
+            "SELECT category, ai_outcome, ai_tried_at, input_tokens, output_tokens \
+             FROM mails WHERE id = ?",
+        )
+        .bind(id.get())
+        .fetch_one(store.read())
+        .await
+        .unwrap();
+        assert_eq!(row, ("spam".into(), "classified".into(), None, 120, 30));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn remember_rejection_unknown_id() {
+        let (store, _dir, _a) = store_with_account().await;
+        assert!(
+            !store
+                .remember_rejection(MailId::new(999), AiOutcome::Failed, t0(), None)
+                .await
+                .unwrap()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn label_rows_carries_the_outcome_and_date() {
+        let (store, _dir, a) = store_with_account().await;
+        let remembered = stored_plain(&store, a, "m1").await;
+        let fresh = stored_plain(&store, a, "m2").await;
+        let at = t0() + chrono::TimeDelta::hours(2);
+        assert!(
+            store
+                .remember_rejection(remembered, AiOutcome::Rejected, at, None)
+                .await
+                .unwrap()
+        );
+        let rows = store
+            .label_rows(
+                a,
+                t0() - chrono::TimeDelta::days(1),
+                None,
+                MailId::new(i64::MAX),
+                10,
+            )
+            .await
+            .unwrap();
+        let seen: Vec<_> = rows
+            .iter()
+            .map(|r| (r.id, r.ai_outcome, r.ai_tried_at))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (remembered, Some(AiOutcome::Rejected), Some(at)),
+                (fresh, Some(AiOutcome::NotAsked), None),
+            ]
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn label_rows_reads_a_missing_outcome_as_none() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored_plain(&store, a, "m1").await;
+        // A mail stored before outcomes were recorded (migration 0009).
+        sqlx::query("UPDATE mails SET ai_outcome = NULL WHERE id = ?")
+            .bind(id.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        let rows = store
+            .label_rows(
+                a,
+                t0() - chrono::TimeDelta::days(1),
+                None,
+                MailId::new(i64::MAX),
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows[0].ai_outcome, None);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn insert_stores_ai_tried_at() {
+        let (store, _dir, a) = store_with_account().await;
+        let at = t0() + chrono::TimeDelta::minutes(5);
+        let mail = NewMail {
+            ai_outcome: AiOutcome::Rejected,
+            ai_tried_at: Some(at),
+            ..unclassified(a, "m1")
+        };
+        let Inserted::Stored(id) = store.insert(mail, None).await.unwrap() else {
+            panic!("not stored");
+        };
+        assert_eq!(column(&store, id, "ai_tried_at").await, Some(to_db(at)));
+        let plain = stored_plain(&store, a, "m2").await;
+        assert_eq!(column(&store, plain, "ai_tried_at").await, None);
         store.close().await;
     }
 

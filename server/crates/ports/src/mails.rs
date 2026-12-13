@@ -45,6 +45,9 @@ pub struct NewMail {
     pub classified_at: Option<DateTime<Utc>>,
     pub usage: Option<StoredUsage>,
     pub ai_outcome: AiOutcome,
+    /// When a classification of the mail was last rejected or given up:
+    /// set when `ai_outcome` is `Rejected` or `Failed`, `None` otherwise.
+    pub ai_tried_at: Option<DateTime<Utc>>,
     pub action: Option<PlannedAction>,
     pub action_status: Option<ActionStatus>,
 }
@@ -119,6 +122,12 @@ pub struct LabelRow {
     /// `None` when the mail was never classified.
     pub category: Option<Category>,
     pub subject: String,
+    /// What happened the last time the classifier was asked about the
+    /// mail; `None` for a mail stored before outcomes were recorded.
+    pub ai_outcome: Option<AiOutcome>,
+    /// When a classification of the mail was last rejected or given up;
+    /// `None` when none was.
+    pub ai_tried_at: Option<DateTime<Utc>>,
 }
 
 /// A stored mail as the label check re-reads it just before it fetches a
@@ -311,6 +320,21 @@ pub trait MailRepository: Send + Sync {
         id: MailId,
         answer: StoredClassification,
         audit: Option<AuditEntry>,
+    ) -> Result<bool, RepositoryError>;
+
+    /// Remembers that a classification of a mail that has no category
+    /// yet was rejected or given up: sets `ai_outcome` to `outcome` and
+    /// `ai_tried_at` to `at`, and adds the tokens of `usage` to the
+    /// stored ones (the model and billing columns are left alone). Only
+    /// [`AiOutcome::Rejected`] and [`AiOutcome::Failed`] are valid
+    /// outcomes. No audit entry. Returns whether the row changed: `false`
+    /// when the mail was categorised meanwhile or is gone.
+    async fn remember_rejection(
+        &self,
+        id: MailId,
+        outcome: AiOutcome,
+        at: DateTime<Utc>,
+        usage: Option<StoredUsage>,
     ) -> Result<bool, RepositoryError>;
 
     /// Removes the row when it is still gone since `expected_gone_since`,

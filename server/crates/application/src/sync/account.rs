@@ -3127,6 +3127,7 @@ pub(crate) mod tests {
             classified_at: None,
             usage: None,
             ai_outcome: AiOutcome::NotAsked,
+            ai_tried_at: None,
             action: status.map(|_| PlannedAction::Archive),
             action_status: status,
         };

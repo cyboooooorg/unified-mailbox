@@ -1,7 +1,9 @@
 //! The label check of a full resync: what to do about the tag a mail
 //! carries in the mailbox, from the tag the server stored for it.
 
-use crate::{Category, Tag, TagKey};
+use chrono::{DateTime, TimeDelta, Utc};
+
+use crate::{AiOutcome, Category, Tag, TagKey};
 
 /// The tag a mail carries in the mailbox.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,12 +30,28 @@ pub enum LabelStep {
     Classify,
 }
 
+/// Whether the classifier's last answer about a mail is remembered: it
+/// rejected the classification or gave up (`Rejected`, `Failed`) less than
+/// `retry` before `now`. Any other outcome, or no date, is forgotten.
+pub fn rejection_remembered(
+    outcome: Option<AiOutcome>,
+    tried_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    retry: TimeDelta,
+) -> bool {
+    matches!(outcome, Some(AiOutcome::Rejected | AiOutcome::Failed))
+        && tried_at.is_some_and(|at| now - at < retry)
+}
+
 /// The step for a mail from its stored `category`, the tag it carries in
-/// the mailbox and whether the run classifies.
+/// the mailbox, whether the run classifies and whether the classifier's
+/// rejection of the mail is `remembered` (see [`rejection_remembered`]):
+/// an untagged, unclassified mail that is remembered is not asked again.
 pub fn label_check_step(
     category: Option<&Category>,
     box_tag: &BoxTag,
     classify: bool,
+    remembered: bool,
 ) -> LabelStep {
     match (box_tag, category) {
         (BoxTag::Unknown, _) => LabelStep::Nothing,
@@ -41,7 +59,7 @@ pub fn label_check_step(
         (BoxTag::Tagged(_), Some(Category::Tag(_))) => LabelStep::Nothing,
         (BoxTag::Untagged, Some(Category::Unknown)) => LabelStep::Nothing,
         (BoxTag::Untagged, Some(Category::Tag(key))) => LabelStep::Relabel(key.clone()),
-        (BoxTag::Untagged, None) if classify => LabelStep::Classify,
+        (BoxTag::Untagged, None) if classify && !remembered => LabelStep::Classify,
         (BoxTag::Untagged, None) => LabelStep::Unclassified,
     }
 }
@@ -87,11 +105,11 @@ mod tests {
     fn tagged_without_category_is_adopted() {
         let t = BoxTag::Tagged(k("news"));
         assert_eq!(
-            label_check_step(None, &t, false),
+            label_check_step(None, &t, false, false),
             LabelStep::Adopt(k("news"))
         );
         assert_eq!(
-            label_check_step(None, &t, true),
+            label_check_step(None, &t, true, false),
             LabelStep::Adopt(k("news"))
         );
     }
@@ -100,7 +118,7 @@ mod tests {
     fn tagged_with_unknown_category_is_adopted() {
         let t = BoxTag::Tagged(k("news"));
         assert_eq!(
-            label_check_step(Some(&Category::Unknown), &t, false),
+            label_check_step(Some(&Category::Unknown), &t, false, false),
             LabelStep::Adopt(k("news"))
         );
     }
@@ -109,7 +127,7 @@ mod tests {
     fn tagged_with_a_category_is_left_alone() {
         let t = BoxTag::Tagged(k("work"));
         assert_eq!(
-            label_check_step(Some(&news()), &t, true),
+            label_check_step(Some(&news()), &t, true, false),
             LabelStep::Nothing
         );
     }
@@ -117,7 +135,7 @@ mod tests {
     #[test]
     fn untagged_unknown_category_is_left_alone() {
         assert_eq!(
-            label_check_step(Some(&Category::Unknown), &BoxTag::Untagged, true),
+            label_check_step(Some(&Category::Unknown), &BoxTag::Untagged, true, false),
             LabelStep::Nothing
         );
     }
@@ -126,7 +144,7 @@ mod tests {
     fn untagged_with_a_tag_is_relabelled() {
         let work = Category::Tag(k("work"));
         assert_eq!(
-            label_check_step(Some(&work), &BoxTag::Untagged, false),
+            label_check_step(Some(&work), &BoxTag::Untagged, false, false),
             LabelStep::Relabel(k("work"))
         );
     }
@@ -134,7 +152,7 @@ mod tests {
     #[test]
     fn untagged_unclassified_is_classified_when_asked() {
         assert_eq!(
-            label_check_step(None, &BoxTag::Untagged, true),
+            label_check_step(None, &BoxTag::Untagged, true, false),
             LabelStep::Classify
         );
     }
@@ -142,7 +160,7 @@ mod tests {
     #[test]
     fn untagged_unclassified_is_counted_when_not_asked() {
         assert_eq!(
-            label_check_step(None, &BoxTag::Untagged, false),
+            label_check_step(None, &BoxTag::Untagged, false, false),
             LabelStep::Unclassified
         );
     }
@@ -152,11 +170,104 @@ mod tests {
         for category in [None, Some(news()), Some(Category::Unknown)] {
             for classify in [false, true] {
                 assert_eq!(
-                    label_check_step(category.as_ref(), &BoxTag::Unknown, classify),
+                    label_check_step(category.as_ref(), &BoxTag::Unknown, classify, false),
                     LabelStep::Nothing
                 );
             }
         }
+    }
+
+    fn now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-03-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn rejection_remembered_within_the_delay() {
+        let retry = TimeDelta::days(30);
+        for outcome in [AiOutcome::Rejected, AiOutcome::Failed] {
+            assert!(rejection_remembered(
+                Some(outcome),
+                Some(now() - TimeDelta::days(29)),
+                now(),
+                retry
+            ));
+        }
+    }
+
+    #[test]
+    fn rejection_forgotten_at_the_delay() {
+        let retry = TimeDelta::days(30);
+        for days in [30, 31] {
+            assert!(!rejection_remembered(
+                Some(AiOutcome::Rejected),
+                Some(now() - TimeDelta::days(days)),
+                now(),
+                retry
+            ));
+        }
+    }
+
+    #[test]
+    fn rejection_needs_a_date() {
+        assert!(!rejection_remembered(
+            Some(AiOutcome::Rejected),
+            None,
+            now(),
+            TimeDelta::days(30)
+        ));
+    }
+
+    #[test]
+    fn other_outcomes_are_not_remembered() {
+        let recent = Some(now() - TimeDelta::days(1));
+        for outcome in [
+            Some(AiOutcome::NotAsked),
+            Some(AiOutcome::OverBudget),
+            Some(AiOutcome::Classified),
+            Some(AiOutcome::Refused),
+            Some(AiOutcome::Truncated),
+            Some(AiOutcome::Adopted),
+            None,
+        ] {
+            assert!(
+                !rejection_remembered(outcome, recent, now(), TimeDelta::days(30)),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remembered_untagged_mail_is_unclassified() {
+        assert_eq!(
+            label_check_step(None, &BoxTag::Untagged, true, true),
+            LabelStep::Unclassified
+        );
+        assert_eq!(
+            label_check_step(None, &BoxTag::Untagged, true, false),
+            LabelStep::Classify
+        );
+    }
+
+    #[test]
+    fn remembered_ignored_elsewhere() {
+        assert_eq!(
+            label_check_step(None, &BoxTag::Tagged(k("news")), true, true),
+            LabelStep::Adopt(k("news"))
+        );
+        assert_eq!(
+            label_check_step(Some(&news()), &BoxTag::Untagged, true, true),
+            LabelStep::Relabel(k("news"))
+        );
+        assert_eq!(
+            label_check_step(Some(&Category::Unknown), &BoxTag::Untagged, true, true),
+            LabelStep::Nothing
+        );
+        assert_eq!(
+            label_check_step(None, &BoxTag::Unknown, true, true),
+            LabelStep::Nothing
+        );
     }
 
     #[test]
