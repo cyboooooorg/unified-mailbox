@@ -29,6 +29,7 @@
 //!   the mailbox after a change made in the webmail.
 //! - [`prune`]: the rules that remove mails the provider no longer has
 //!   from the index: the delay and the breaker.
+//! - [`received`]: [`received_at`], the plausible reception date of a mail.
 //! - [`resync`]: [`ResyncState`], when an account's full resync runs.
 //! - [`label_check`]: [`label_check_step`], what the label check does
 //!   about the tag a mail carries in the mailbox.
@@ -56,6 +57,7 @@ pub mod mail;
 pub mod moves;
 pub mod processing;
 pub mod prune;
+pub mod received;
 pub mod reconcile;
 pub mod resync;
 pub mod sender;
@@ -78,6 +80,7 @@ pub use mail::*;
 pub use moves::*;
 pub use processing::*;
 pub use prune::*;
+pub use received::*;
 pub use reconcile::*;
 pub use resync::*;
 pub use sender::*;
