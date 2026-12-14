@@ -7,11 +7,12 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use domain::{
     Account, Actor, AuditAction, AuditEntry, Details, Inventoried, InventoryComplete, MessageKey,
     ProviderMailId, PruneState, PruneStatus, ReconcileStep, Resource, SystemTask, breaker,
-    counts_for_breaker, inventory_step,
+    counts_for_breaker, inventory_step, is_plausible_received, received_floor,
 };
 use ports::{MailProvider, MailProviderError, ReconcileRow, RepositoryError, StopSignal};
 use tracing::{info, warn};
 
+use super::account::error_code;
 use super::reconcile::{ReconcileCounts, write};
 use crate::Deps;
 
@@ -33,6 +34,9 @@ pub(crate) struct InventoryCounts {
     pub(crate) failed: bool,
     /// What the prune did.
     pub(crate) prune: PruneCounts,
+    /// Stored reception dates below the plausible floor that were
+    /// replaced by the provider's.
+    pub(crate) dates_repaired: usize,
 }
 
 /// What the prune of one inventory reconciliation did.
@@ -256,6 +260,14 @@ impl InventoryReconcile {
                 "sync: gone mails pruned"
             );
         }
+        if counts.dates_repaired > 0 {
+            info!(
+                account = account.id.get(),
+                repaired = counts.dates_repaired,
+                code = "received_at_repaired",
+                "sync: reception dates repaired"
+            );
+        }
         Ok(outcome)
     }
 
@@ -403,6 +415,36 @@ impl InventoryReconcile {
                         }
                     }
                     ReconcileStep::Nothing | ReconcileStep::Locate => {}
+                }
+                if !pruned
+                    && let Some(entry) = found
+                    && !row.stored.is_gone()
+                    && !is_plausible_received(row.stored.received_at, deps.clock.now())
+                {
+                    // The provider id of the matched entry: the stored
+                    // one may be stale.
+                    match provider.fetch(&entry.provider_id).await {
+                        Ok(fetched) if fetched.meta.received_at != row.stored.received_at => {
+                            if deps
+                                .mails
+                                .repair_received_at(
+                                    row.id,
+                                    fetched.meta.received_at,
+                                    received_floor(),
+                                )
+                                .await?
+                            {
+                                counts.dates_repaired += 1;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => warn!(
+                            account = account.id.get(),
+                            code = "received_at_repair_failed",
+                            error = error_code(&error),
+                            "sync: reception date not repaired"
+                        ),
+                    }
                 }
                 if pruned {
                     counts.prune.pruned += 1;
@@ -1618,5 +1660,158 @@ mod tests {
         let counts = done(&f).await;
         assert!(!stored(&f, id));
         assert_eq!(counts.prune.pruned, 1);
+    }
+
+    fn epoch() -> DateTime<Utc> {
+        DateTime::<Utc>::UNIX_EPOCH
+    }
+
+    fn fixed() -> DateTime<Utc> {
+        t0() - hours(24 * 9)
+    }
+
+    fn stored_date(f: &Fixture, id: MailId) -> DateTime<Utc> {
+        f.mails
+            .rows()
+            .into_iter()
+            .find(|(row_id, _, _)| *row_id == id)
+            .unwrap()
+            .1
+            .meta
+            .received_at
+    }
+
+    fn fetches(f: &Fixture) -> Vec<String> {
+        f.calls()
+            .into_iter()
+            .filter(|c| c.starts_with("fetch"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn implausible_matched_row_is_refetched_and_repaired() {
+        let f = reconciling().await;
+        let id = seed(&f, "m1", Location::Inbox, epoch()).await;
+        f.provider.set_box_received_at("m1", fixed());
+        let counts = done(&f).await;
+        assert_eq!(fetches(&f).len(), 1);
+        assert!(fetches(&f)[0].contains("m1"));
+        assert_eq!(stored_date(&f, id), fixed());
+        assert_eq!(counts.dates_repaired, 1);
+    }
+
+    #[tokio::test]
+    async fn plausible_row_is_not_fetched() {
+        let f = reconciling().await;
+        seed(&f, "m1", Location::Inbox, t0() - hours(24 * 7)).await;
+        let counts = done(&f).await;
+        assert!(fetches(&f).is_empty());
+        assert_eq!(counts.dates_repaired, 0);
+    }
+
+    #[tokio::test]
+    async fn unmatched_implausible_row_is_not_fetched() {
+        let f = reconciling().await;
+        seed(&f, "m1", Location::Inbox, epoch()).await;
+        f.provider.remove_from_box("m1");
+        done(&f).await;
+        assert!(fetches(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn gone_implausible_row_is_not_fetched() {
+        for matched in [true, false] {
+            let f = reconciling().await;
+            let id = seed(&f, "m1", Location::Inbox, epoch()).await;
+            mark(&f, id, t0() - hours(1)).await;
+            if !matched {
+                f.provider.remove_from_box("m1");
+            }
+            done(&f).await;
+            assert!(fetches(&f).is_empty(), "matched: {matched}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pruned_row_is_not_fetched() {
+        let (f, ids) = inbox_rows(3).await;
+        let old = seed_keyed(
+            &f,
+            "old",
+            Location::Inbox,
+            epoch(),
+            Some(false),
+            None,
+            Some(key(9)),
+        )
+        .await;
+        mark(&f, old, t0() - hours(13)).await;
+        f.provider.remove_from_box("old");
+        let counts = done(&f).await;
+        assert_eq!(counts.prune.pruned, 1);
+        assert!(!stored(&f, old));
+        assert!(fetches(&f).is_empty());
+        assert_eq!(ids.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn repair_fetches_the_mailbox_id() {
+        let f = reconciling().await;
+        let k = domain::MessageKey::new("<k@example.test>").unwrap();
+        let id = seed_keyed(
+            &f,
+            "old",
+            Location::Inbox,
+            epoch(),
+            Some(false),
+            None,
+            Some(k.clone()),
+        )
+        .await;
+        f.provider.remove_from_box("old");
+        let mut moved = crate::sync::account::tests::mail("new", Location::Inbox, fixed());
+        moved.meta.is_read = Some(false);
+        moved.message_key = Some(k);
+        f.provider.insert(moved);
+        let counts = done(&f).await;
+        let calls = fetches(&f);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].contains("new"), "{calls:?}");
+        assert_eq!(stored_date(&f, id), fixed());
+        assert_eq!(counts.dates_repaired, 1);
+    }
+
+    #[tokio::test]
+    async fn failed_repair_fetch_logs_and_continues() {
+        capture_warnings();
+        let f = reconciling().await;
+        let bad = seed(&f, "badmail7", Location::Inbox, epoch()).await;
+        let other = seed(&f, "m2", Location::Inbox, t0() - hours(24 * 30)).await;
+        f.provider.set_box_location("m2", Location::Archive);
+        f.provider.fail_on(
+            "fetch badmail7",
+            MailProviderError::Failed {
+                detail: "boom".to_owned(),
+            },
+        );
+        let counts = done(&f).await;
+        assert!(!counts.failed);
+        assert_eq!(counts.dates_repaired, 0);
+        assert_eq!(stored_date(&f, bad), epoch());
+        assert_eq!(row(&f, other).location, Location::Archive);
+        let logs = logs();
+        assert!(logs.contains("received_at_repair_failed"), "{logs}");
+        assert!(logs.contains("boom"), "{logs}");
+        assert!(!logs.contains("badmail7"), "no mail id in the log: {logs}");
+    }
+
+    #[tokio::test]
+    async fn same_date_is_not_counted() {
+        let f = reconciling().await;
+        let id = seed(&f, "m1", Location::Inbox, epoch()).await;
+        let counts = done(&f).await;
+        assert_eq!(fetches(&f).len(), 1);
+        assert_eq!(stored_date(&f, id), epoch());
+        assert_eq!(counts.dates_repaired, 0);
     }
 }

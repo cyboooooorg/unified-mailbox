@@ -2011,6 +2011,18 @@ impl FakeMailProvider {
         mail.meta.location = location;
     }
 
+    /// Changes the reception date of a stored mail without recording a
+    /// call: what the provider now reports for it.
+    pub fn set_box_received_at(&self, id: &str, received_at: DateTime<Utc>) {
+        let mut state = self.0.lock().unwrap();
+        let mail = state
+            .mails
+            .iter_mut()
+            .find(|m| m.meta.provider_id.as_str() == id)
+            .expect("set_box_received_at: unknown mail");
+        mail.meta.received_at = received_at;
+    }
+
     /// Changes the read flag of a stored mail without recording a call:
     /// a change made in the webmail.
     pub fn set_box_read(&self, id: &str, read: bool) {
