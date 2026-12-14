@@ -114,7 +114,8 @@ In `message::parse`:
 
 In `sync/inventory.rs`, in the row loop, for a row that the inventory
 matched to a mailbox entry, that is not gone, and whose stored
-`received_at` fails `is_plausible_received(_, now)`:
+`received_at` is below `received_floor()` (a stored future date is not a
+trigger: the repair would be refused by the floor guard every time):
 
 1. `provider.fetch` with the provider id of the matched mailbox entry,
    not the stored one: a row matched by message key may carry a stale
@@ -126,12 +127,17 @@ matched to a mailbox entry, that is not gone, and whose stored
    `received_at_repair_failed`, the account id and the error code, and
    the row is skipped: the next inventory tries again. It does not mark
    the inventory failed, and it does not change the row's other steps
-   (update, prune) in that pass.
+   (update, prune) in that pass. On `Unavailable` or `Reconnect` the
+   provider fails every fetch: no further repair fetch runs in that
+   pass (reconcile and prune of the other rows continue, the pass
+   outcome is unchanged, the regular sync handles the account), and the
+   warning is logged once;
+4. each repair fetch holds one sync slot, as the label check does.
 
 The repair runs after the row's reconcile step, whatever that step
 did (`Nothing`, `Locate`, an `Update` written or refused by the
-`reconcile_from` guard), and is skipped only when the row was pruned in
-the same pass.
+`reconcile_from` guard). A pruned row always had `gone_since`, so the
+`is_gone` guard already excludes it.
 
 The re-fetch goes through `message::parse`, so it logs
 `received_at_fallback` again when it falls back; that is acceptable (one
@@ -173,7 +179,8 @@ no test for it).
 - `gmail` (`tests/read.rs`, `fetch_edited` on `message_plain.json`):
   `internalDate` `"0"` with no `Date` header gives `now`; `"0"` with a
   valid `Date` gives that date in UTC; `"0"` with an invalid `Date`
-  gives `now`; `internalDate` missing gives the `Date`; a `Date` in the
+  gives `now`; `internalDate` missing, non-numeric (`"abc"`) or a JSON number gives the
+  `Date`; a padded `Date` value is read; a `Date` in the
   future gives `now`; a valid `internalDate` wins over a different
   `Date`; the fallback log carries the source and no mail id. The
   fixtures' `internalDate` (2026-01-01T12:00Z) is twelve hours after the
@@ -181,8 +188,12 @@ no test for it).
   passing.
 - `application` (inventory): a matched 1970 row is fetched and its date
   rewritten; a row with a plausible date is not fetched; a gone or
-  unmatched 1970 row is not fetched; a failed fetch logs and leaves the
-  row and the rest of the pass untouched.
+  unmatched 1970 row is not fetched; a matched row stored in the future is
+  not fetched; a failed fetch logs and leaves the row and the rest of
+  the pass untouched; an `Unavailable` fetch stops the repairs (one
+  fetch for two 1970 rows, other rows still reconciled, one warning);
+  the repair runs after an `Update` that is written and after one
+  refused by the `reconcile_from` guard.
 - `sqlite`: `repair_received_at` rewrites a row below the floor and
   returns `true`; leaves a row at or above the floor and returns
   `false`.
