@@ -272,7 +272,7 @@ impl MailProvider for GmailProvider {
             .filter(|l| !is_system_id(l))
             .collect();
         let labels = self.labels.labels_of(&user_ids).await?;
-        message::parse(self.account, id, &value, &labels)
+        message::parse(self.account, id, &value, &labels, self.api.now())
     }
 
     async fn locate(&self, id: &ProviderMailId) -> Result<Location, MailProviderError> {

@@ -107,7 +107,7 @@ and the tests named below:
 - Labels found ignoring case; `labels.create` never retried.
 - Folders as `/`-nested labels, each level created.
 - The move semantics above, including untrash followed by rescue.
-- Read state from the `UNREAD` label; date from `internalDate`.
+- Read state from the `UNREAD` label.
 - Polling (#18); the port does not assume push.
 - The DMARC rule, unchanged.
 - The `includeSpamTrash` rule (junk listing, presence listing,
@@ -115,6 +115,8 @@ and the tests named below:
 
 ### Changed from Mailbot
 
+- Date from `internalDate`, falling back to the `Date` header then first
+  seen (`2026-12-14-received-at-fallback-design.md`).
 - Credentials: only the refresh token and its granted scope are stored,
   encrypted by the existing `accounts.credentials` mechanism (#11). The
   client secret comes from the configuration, never from the database.
