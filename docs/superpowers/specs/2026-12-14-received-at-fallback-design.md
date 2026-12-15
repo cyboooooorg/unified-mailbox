@@ -76,7 +76,9 @@ The user chose A.
 
 ## Design
 
-Amended by `2026-12-15-received-at-followups-design.md`: the `Date` header is no longer a source (#151).
+Amended by `2026-12-15-received-at-followups-design.md`: the `Date`
+header is no longer a source (#151), and stored dates beyond the
+ceiling are repaired (#152).
 
 ### `domain`: the plausibility rule
 

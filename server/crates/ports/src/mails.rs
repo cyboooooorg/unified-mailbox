@@ -351,14 +351,15 @@ pub trait MailRepository: Send + Sync {
         audit: AuditEntry,
     ) -> Result<bool, RepositoryError>;
 
-    /// Rewrites the reception date of a row whose stored date is before
-    /// `floor`. Returns whether the row changed. No audit entry: the date
+    /// Rewrites the reception date of a row stored before `floor` or
+    /// after `ceiling`. Returns whether the row changed. No audit entry: the date
     /// is not a user-visible action.
     async fn repair_received_at(
         &self,
         id: MailId,
         received_at: DateTime<Utc>,
         floor: DateTime<Utc>,
+        ceiling: DateTime<Utc>,
     ) -> Result<bool, RepositoryError>;
 
     /// Sets `gone_since` to `at` when it is unset and the lock columns

@@ -3127,13 +3127,16 @@ impl MailRepository for InMemoryMails {
         id: MailId,
         received_at: DateTime<Utc>,
         floor: DateTime<Utc>,
+        ceiling: DateTime<Utc>,
     ) -> Result<bool, RepositoryError> {
         let mut state = self.0.lock().unwrap();
         if let Some(error) = state.fail_next.take() {
             return Err(error);
         }
         match state.rows.iter_mut().find(|(row_id, _, _)| *row_id == id) {
-            Some((_, mail, _)) if mail.meta.received_at < floor => {
+            Some((_, mail, _))
+                if mail.meta.received_at < floor || mail.meta.received_at > ceiling =>
+            {
                 mail.meta.received_at = received_at;
                 Ok(true)
             }
@@ -4578,10 +4581,11 @@ mod label_fakes_tests {
     }
 
     #[tokio::test]
-    async fn repair_received_at_rewrites_only_a_row_below_the_floor() {
+    async fn repair_received_at_rewrites_only_a_row_outside_the_bounds() {
         let repo = InMemoryMails::new();
         let fixed = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
         let floor = domain::received_floor();
+        let ceiling = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
         let broken = NewMail {
             meta: MailMeta {
                 received_at: DateTime::<Utc>::UNIX_EPOCH,
@@ -4592,7 +4596,11 @@ mod label_fakes_tests {
         let Inserted::Stored(broken) = repo.insert(broken, None).await.unwrap() else {
             panic!("not stored");
         };
-        assert!(repo.repair_received_at(broken, fixed, floor).await.unwrap());
+        assert!(
+            repo.repair_received_at(broken, fixed, floor, ceiling)
+                .await
+                .unwrap()
+        );
         assert_eq!(received(&repo, broken), fixed);
         let plausible = NewMail {
             meta: MailMeta {
@@ -4606,7 +4614,7 @@ mod label_fakes_tests {
         };
         assert!(
             !repo
-                .repair_received_at(plausible, fixed, floor)
+                .repair_received_at(plausible, fixed, floor, ceiling)
                 .await
                 .unwrap()
         );
@@ -4614,6 +4622,22 @@ mod label_fakes_tests {
             received(&repo, plausible),
             Utc.with_ymd_and_hms(2025, 12, 31, 0, 0, 0).unwrap()
         );
+        let future = NewMail {
+            meta: MailMeta {
+                received_at: Utc.with_ymd_and_hms(2026, 7, 1, 0, 0, 0).unwrap(),
+                ..new_mail("m3", Location::Inbox).meta
+            },
+            ..new_mail("m3", Location::Inbox)
+        };
+        let Inserted::Stored(future) = repo.insert(future, None).await.unwrap() else {
+            panic!("not stored");
+        };
+        assert!(
+            repo.repair_received_at(future, fixed, floor, ceiling)
+                .await
+                .unwrap()
+        );
+        assert_eq!(received(&repo, future), fixed);
         assert!(repo.audit().is_empty());
     }
 
