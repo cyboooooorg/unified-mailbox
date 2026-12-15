@@ -31,8 +31,8 @@ design.
   if plausible, else the time the mail was first seen.
 - The inventory repairs a stored date that is implausible on either
   side: below the floor or beyond now plus the margin.
-- `MailProviderError::detail` is documented as a machine code that never
-  holds mail content.
+- `MailProviderError::detail` stays a machine code that never holds mail
+  content (already documented; checked against the Gmail adapter).
 - The repair loop's untested branches get tests.
 
 ## Non-goals
@@ -99,12 +99,12 @@ fetch rule are the same rule.
   `UPDATE mails SET received_at = ? WHERE id = ? AND (received_at < ? OR received_at > ?)`.
   The guard keeps it idempotent; both bounds are compared in the stored
   fixed-width format (`to_db`).
-- `MailProviderError`: a doc comment states that every `detail` is a
-  short machine code (such as `gmail_http_503`), never mail content, an
-  address or a token, because it is logged. Audit of today's adapter:
-  Gmail builds only fixed codes, and Google's `reason` passes through
-  `is_code` (ASCII alphanumeric and `_`, 64 characters at most). No code
-  change.
+- `MailProviderError`: its doc comment
+  (`ports/src/mail_provider.rs:131`) already states that `detail` is a
+  code for logs that never holds mail content or a secret. Audit of
+  today's adapter: Gmail builds only fixed codes, and Google's `reason`
+  passes through `is_code` (ASCII alphanumeric and `_`, 64 characters at
+  most). No change.
 
 ## Tests
 
@@ -143,7 +143,6 @@ Invented data only. Expected behavior comes from this spec.
 - `server/crates/adapters/gmail/README.md` (about line 135): no header
   fallback.
 - `server/crates/adapters/sqlite/README.md` (`repair_received_at`).
-- The `MailProviderError` doc comment.
 
 ## Left to the builder
 
