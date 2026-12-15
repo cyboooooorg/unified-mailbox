@@ -336,9 +336,14 @@ sync.
   from a cut list of ids, no place changes from a cut label listing,
   and the job reports it. Gmail
   inventories the mailbox from label-filtered listings, without
-  fetching a single mail: about 2,000 quota units, one to two minutes,
-  for 100,000 mails. The inventory writes nothing to the mailbox and
-  runs the same in dry-run mode.
+  fetching a mail to reconcile it: about 2,000 quota units, one to two
+  minutes, for 100,000 mails. The one exception is a stored mail dated
+  before 2000-01-01 (a reception date Gmail once reported as the epoch):
+  the inventory fetches it again, one at a time, to repair its date,
+  and stops repairing for the pass if the provider is unavailable. A
+  repaired mail enters the recent windows, so the label check reaches
+  it. The inventory writes nothing to the mailbox and runs the same in
+  dry-run mode.
 - The full resync ends the inventory with the prune, which removes gone
   mails from the index. A mail leaves the index only when it is no longer
   in the mailbox: the mailbox is never touched (a mail is never

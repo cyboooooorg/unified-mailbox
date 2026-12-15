@@ -6,10 +6,10 @@
 
 use base64::Engine;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, EmailAddress, FolderPath, Location, MailMeta, MessageKey, ProviderMailId, ThreadId,
-    dmarc,
+    AccountId, EmailAddress, FolderPath, Location, MailMeta, MessageKey, ProviderMailId,
+    ReceivedSource, ThreadId, dmarc,
 };
 use ports::{FetchedMail, MailProviderError};
 use serde_json::Value;
@@ -30,15 +30,27 @@ pub(crate) fn parse(
     id: &ProviderMailId,
     message: &Value,
     labels: &[Label],
+    now: DateTime<Utc>,
 ) -> Result<FetchedMail, MailProviderError> {
     let payload = message.get("payload").ok_or_else(unreadable)?;
     let headers = headers_of(payload);
-    let received_at = message
+    let provider = message
         .get("internalDate")
         .and_then(Value::as_str)
         .and_then(|ms| ms.parse::<i64>().ok())
-        .and_then(DateTime::from_timestamp_millis)
-        .ok_or_else(unreadable)?;
+        .and_then(DateTime::from_timestamp_millis);
+    let from_header = header(&headers, "date")
+        .and_then(|value| DateTime::parse_from_rfc2822(value.trim()).ok())
+        .map(|date| date.with_timezone(&Utc));
+    let (received_at, source) = domain::received_at(provider, from_header, now);
+    if source != ReceivedSource::Provider {
+        tracing::info!(
+            account = account.get(),
+            source = source.code(),
+            code = "received_at_fallback",
+            "gmail: reception date fallback"
+        );
+    }
     let label_ids: Vec<&str> = message
         .get("labelIds")
         .and_then(Value::as_array)

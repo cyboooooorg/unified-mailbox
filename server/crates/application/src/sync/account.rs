@@ -1115,7 +1115,7 @@ fn scope(folder: SyncFolder) -> ListScope {
 }
 
 /// A provider error's code for the logs: its `detail`, never content.
-fn error_code(error: &MailProviderError) -> &str {
+pub(super) fn error_code(error: &MailProviderError) -> &str {
     match error {
         MailProviderError::Unavailable { detail, .. }
         | MailProviderError::Reconnect { detail }

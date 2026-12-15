@@ -292,6 +292,10 @@ impl Api {
         Ok(Self { core, tokens })
     }
 
+    pub(crate) fn now(&self) -> DateTime<Utc> {
+        self.core.now()
+    }
+
     pub(crate) fn config(&self) -> &GmailConfig {
         &self.core.config
     }

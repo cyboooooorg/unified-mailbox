@@ -198,8 +198,10 @@ are unchanged; only their place in the pass moves.
 ### `domain`
 
 - Dates: `received_at` is the provider's date (Gmail `internalDate`,
-  `server/crates/adapters/gmail/src/message.rs:36`), the date Gmail's
-  `after:` filters on, so the window and the listing agree.
+  read in `server/crates/adapters/gmail/src/message.rs`, `parse`), the
+  date Gmail's `after:` filters on, so the window and the listing agree.
+  When `internalDate` is missing or implausible it falls back as the
+  2026-12-14 spec says (`Date` header, then first seen).
 - `reconcile_step(row: &ReconcileRow, seen: Option<&Seen>, absence:
   Absence) -> ReconcileStep`, pure:
   - `seen` is the row's entry in the listings (location, read state,

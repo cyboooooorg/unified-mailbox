@@ -128,6 +128,18 @@ first. A move out of a folder (`from` is `Location::Folder`) removes that
 folder's label, unless it is the target, so that `fetch` reports the new
 place; the mail's other user labels stay.
 
+## Reception date
+
+`received_at` is Gmail's `internalDate` (the date its `after:` filter
+uses) when it is plausible: a decimal string of milliseconds, from
+2000-01-01 up to one day ahead of the clock. Otherwise (missing, not a
+string, not a number, `0`, negative, outside that range) the adapter
+falls back, in this order, to the `Date` header when it parses and is
+plausible, then to the time of the fetch ("first seen"). Each fallback
+logs `info` with the code `received_at_fallback`, the account id and the
+source (`date_header` or `first_seen`), never a mail id or a header
+value.
+
 ## Retries
 
 Idempotent calls (list, get, modify, trash, untrash, `labels.list`, token
