@@ -19,12 +19,12 @@ Worktree: `~/Developer/Cyboooooorg/um-fix-received-at-followups`, branch `fix/re
 - Chain: provider date if plausible, else `(now, FirstSeen)`. No `Date` header source.
 - Logs carry no mail id, no header value, no mail content.
 - Invented test data only; no network.
-- Commits follow Conventional Commits, scopes from CLAUDE.md, with the session's attribution footer.
+- Commits follow Conventional Commits, scopes from CLAUDE.md, with the session's attribution footer after the `Closes:`/`Refs:` footer.
+- Run cargo commands from `server/` in the worktree.
 
 ## Review Focus
 
 - A row stored exactly at the ceiling (now + 1 day) must not be fetched: pinned by the sqlite "at the ceiling" case and the inventory "inside the margin" case.
-- A future row whose refetch gives the same stored date must not count: covered by the existing `same_date_is_not_counted` logic (equal dates skip the write).
 - A stored date compared as text: `to_db` is fixed-width (`YYYY-MM-DDTHH:MM:SS.mmmZ`), so `>` on text matches `>` on instants; the sqlite ceiling test pins it.
 - A forged plausible old header with `internalDate` 0 must give `now` (the #151 case): Task 1 test.
 - `NotFound` must not stop later repairs, `Reconnect` must: Task 3 tests.
@@ -38,7 +38,7 @@ Worktree: `~/Developer/Cyboooooorg/um-fix-received-at-followups`, branch `fix/re
 - Modify: `adapters/gmail/src/message.rs:37-53`
 - Modify: `adapters/gmail/tests/read.rs:1245-1360` (reception date tests)
 - Modify: `adapters/gmail/tests/received_log.rs:41-87`
-- Modify: `adapters/gmail/README.md` ("Reception date", ~line 130)
+- Modify: `adapters/gmail/README.md` ("Reception date", lines 132-141)
 - Modify: `docs/superpowers/specs/2026-12-14-received-at-fallback-design.md` (one line under "Design", pointing to the new spec for the header)
 
 **Interfaces:**
@@ -62,7 +62,7 @@ Worktree: `~/Developer/Cyboooooorg/um-fix-received-at-followups`, branch `fix/re
   - `numeric_internal_date_is_missing`: for `json!(0)` and `json!(1_767_268_800_000_i64)`, with and without the header, `== now()`.
   - Keep `internal_date_zero_without_date_header_is_now`, `negative_internal_date_is_missing`, `valid_internal_date_wins_over_date_header` unchanged.
   - Delete `internal_date_zero_uses_the_date_header`, `internal_date_zero_with_an_invalid_date_header_is_now`, `missing_internal_date_uses_the_date_header`, `padded_date_header_is_read`, `future_date_header_is_now`, `date_header_with_a_comment`.
-- [ ] **Step 6:** In `received_log.rs`, `fallback_is_logged_without_mail_id` keeps the `"0"` internalDate and the `Date` header, and asserts: `received_at == Utc.with_ymd_and_hms(2026,1,1,0,0,0)` (the test clock, `now()`), logs contain `received_at_fallback` and `first_seen`, not `date_header`, not `m1`, not `31 Dec`.
+- [ ] **Step 6:** In `received_log.rs`, `fallback_is_logged_without_mail_id` keeps the `"0"` internalDate and the `Date` header, and asserts: `received_at == now()` (`tests/common/mod.rs:28`, 2026-01-01T00:00Z), logs contain `received_at_fallback` and `first_seen`, not `date_header`, not `m1`, not `31 Dec`.
 - [ ] **Step 7:** `cargo test -p gmail` → FAIL (compile error on `received_at` arity).
 - [ ] **Step 8:** In `message.rs::parse`, remove the `from_header` read and call `domain::received_at(provider, now)`. Keep the `received_at_fallback` log as is. Remove the `DateTime::parse_from_rfc2822` import if unused.
 - [ ] **Step 9:** `cargo test -p domain -p gmail` → PASS.
@@ -79,24 +79,24 @@ git commit -m "fix(gmail): never take the reception date from the Date header" -
 **Files:**
 - Modify: `ports/src/mails.rs:354-362` (`repair_received_at` signature and doc)
 - Modify: `adapters/sqlite/src/mails.rs:766-784` and its tests at ~2809-2870
-- Modify: `application/src/testing.rs:3125-3145` (fake) and its test at ~4581
-- Modify: `application/src/sync/inventory.rs:379`, `:420-442`, tests ~1853
+- Modify: `application/src/testing.rs:3125-3145` (fake) and its test at ~4581 (two calls, 4595 and 4609)
+- Modify: `application/src/sync/inventory.rs:7-11` (domain import), `:379`, `:420-442`, tests ~1853
 - Modify: `adapters/sqlite/README.md:220`, `README.md:340-345`, spec #133 (same amendment line, extend it)
 
 **Interfaces:**
 - Consumes: `domain::received_ceiling(now)`, `domain::is_plausible_received(at, now)` (Task 1).
 - Produces: `async fn repair_received_at(&self, id: MailId, received_at: DateTime<Utc>, floor: DateTime<Utc>, ceiling: DateTime<Utc>) -> Result<bool, RepositoryError>`; rewrites only while the stored date is `< floor` or `> ceiling`.
 
-- [ ] **Step 1: sqlite tests**: update the four existing calls to pass `ceiling = day(2026, 6, 1)` (any fixed date after the rows). Add:
+- [ ] **Step 1: sqlite tests** (`mails.rs` ~2804-2870, helper `day(y, m, d)`): update the four existing calls to pass `ceiling = day(2026, 6, 1)` (after every row they store, so their outcome is unchanged). Add, seeding rows the way `repair_received_at_rewrites_a_row_below_the_floor` does:
   - `repair_received_at_rewrites_a_row_above_the_ceiling`: row stored at `day(2026,7,1)`, ceiling `day(2026,6,1)` → `true`, stored date becomes `day(2026,1,1)`.
   - `repair_received_at_leaves_a_row_at_the_ceiling`: row at `day(2026,6,1)`, ceiling `day(2026,6,1)` → `false`, unchanged.
 - [ ] **Step 2: fake test** (`testing.rs` ~4581): pass the ceiling; add a row above it that is rewritten (`true`).
 - [ ] **Step 3: inventory tests**:
   - Replace `future_dated_row_is_not_fetched` with `future_dated_row_is_refetched_and_repaired`: seed `m1` at `t0() + hours(24 * 30)`, `set_box_received_at("m1", fixed())` → one fetch, stored date `fixed()`, `dates_repaired == 1`.
   - `row_inside_the_margin_is_not_fetched`: seed at `t0() + hours(12)` → no fetch, `dates_repaired == 0`.
-- [ ] **Step 4:** `cargo test -p sqlite -p application repair` and `cargo test -p application inventory` → FAIL (arity, behavior).
+- [ ] **Step 4:** `cd server && cargo test -p sqlite repair_received_at` and `cargo test -p application` → FAIL (arity, then behavior).
 - [ ] **Step 5:** Port: new signature; doc: "rewrites the date of a row stored before `floor` or after `ceiling`". SQLite: `UPDATE mails SET received_at = ? WHERE id = ? AND (received_at < ? OR received_at > ?)`, binding `to_db(floor)`, `to_db(ceiling)`. Fake: same guard.
-- [ ] **Step 6:** Inventory: next to `repair_stopped` (line 379), compute `let ceiling = received_ceiling(reconcile_from);` (the pass's clock reading, line 284). The condition becomes `!is_plausible_received(row.stored.received_at, reconcile_from)`; the call passes `received_floor(), ceiling`.
+- [ ] **Step 6:** Inventory: import `is_plausible_received` and `received_ceiling` from `domain` (line 7-11). Next to `repair_stopped` (line 379), compute `let ceiling = received_ceiling(reconcile_from);` (`reconcile_from` is the pass's clock reading, line 284, `t0()` in tests). The condition becomes `!is_plausible_received(row.stored.received_at, reconcile_from)`; the call passes `received_floor(), ceiling`.
 - [ ] **Step 7:** `cd server && cargo test -p ports -p sqlite -p application` → PASS.
 - [ ] **Step 8:** Docs: sqlite README — "only while it is strictly before the floor or strictly after the ceiling (rows at either bound are kept)". Root README (~line 340): "a stored mail dated before 2000-01-01 or more than a day ahead". #133 spec amendment line: add "and stored dates beyond the ceiling are repaired (#152)".
 - [ ] **Step 9: Commit**
@@ -119,8 +119,9 @@ git commit -m "fix(app): repair stored reception dates in the future" -m "The in
 - [ ] **Step 1: Write the tests**:
   - `refused_repair_is_not_counted`: seed `m1` at `epoch()`, `set_box_received_at("m1", fixed())`, `f.mails.refuse_repairs()` → one fetch, `stored_date == epoch()`, `dates_repaired == 0`.
   - `reconnect_repair_fetch_stops_the_repairs`: same shape as `unavailable_repair_fetch_stops_the_repairs` with `MailProviderError::Reconnect { detail: "revoked".to_owned() }` → one fetch, both dates still `epoch()`, `m3` reconciled to `Archive`, exactly one `received_at_repair_failed`.
-  - `not_found_repair_fetch_continues`: `capture_warnings()`; seed `m1` and `m2` at `epoch()`, `set_box_received_at("m2", fixed())`, `fail_on("fetch m1", MailProviderError::NotFound)` → two fetches, `m1` still `epoch()`, `m2` is `fixed()`, `dates_repaired == 1`, logs contain `received_at_repair_failed` and `not_found` once.
-- [ ] **Step 2:** `cargo test -p application inventory` → FAIL (`refuse_repairs` missing).
+  - `not_found_repair_fetch_continues`: `capture_warnings()`; seed `m1` and `m2` at `epoch()`, `set_box_received_at("m2", fixed())`, `fail_on("fetch m1", MailProviderError::NotFound)` → two fetches, `m1` still `epoch()`, `m2` is `fixed()`, `dates_repaired == 1`, `logs.matches("received_at_repair_failed").count() == 1`, logs contain `not_found`.
+  - Note: `fail_on` matches a call prefix and fires once (`testing.rs:1892-1900`); `capture_warnings` records `warn` and above for the current thread (`sync/account.rs:2788`).
+- [ ] **Step 2:** `cd server && cargo test -p application inventory` → FAIL (`refuse_repairs` missing).
 - [ ] **Step 3:** Add `refuse_repairs` to the fake (a `bool` in its state checked before the guard).
 - [ ] **Step 4:** `cargo test -p application inventory` → PASS. Check each test fails when its branch is broken: temporarily make `repair_stopped` ignore `Reconnect`, then make `NotFound` stop, then count `dates_repaired` regardless of the return value; each must fail one test. Revert.
 - [ ] **Step 5: Commit**
