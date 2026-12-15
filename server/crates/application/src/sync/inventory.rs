@@ -1860,6 +1860,10 @@ mod tests {
         assert_eq!(fetches(&f).len(), 1);
         assert_eq!(stored_date(&f, id), fixed());
         assert_eq!(counts.dates_repaired, 1);
+        assert_eq!(
+            f.mails.repair_bounds(),
+            vec![(domain::received_floor(), t0() + hours(24))]
+        );
     }
 
     #[tokio::test]
@@ -1920,5 +1924,69 @@ mod tests {
         assert_eq!(fetches(&f).len(), 1);
         assert_eq!(stored_date(&f, id), epoch());
         assert_eq!(counts.dates_repaired, 0);
+    }
+
+    #[tokio::test]
+    async fn refused_repair_is_not_counted() {
+        let f = reconciling().await;
+        let id = seed(&f, "m1", Location::Inbox, epoch()).await;
+        f.provider.set_box_received_at("m1", fixed());
+        f.mails.refuse_repairs();
+        let counts = done(&f).await;
+        assert_eq!(fetches(&f).len(), 1);
+        assert_eq!(stored_date(&f, id), epoch());
+        assert_eq!(counts.dates_repaired, 0);
+    }
+
+    #[tokio::test]
+    async fn reconnect_repair_fetch_stops_the_repairs() {
+        capture_warnings();
+        let f = reconciling().await;
+        let first = seed(&f, "m1", Location::Inbox, epoch()).await;
+        let second = seed(&f, "m2", Location::Inbox, epoch()).await;
+        let third = seed(&f, "m3", Location::Inbox, t0() - hours(24 * 30)).await;
+        f.provider.set_box_received_at("m1", fixed());
+        f.provider.set_box_received_at("m2", fixed());
+        f.provider.set_box_location("m3", Location::Archive);
+        f.provider.fail_on(
+            "fetch",
+            MailProviderError::Reconnect {
+                detail: "revoked".to_owned(),
+            },
+        );
+        let counts = done(&f).await;
+        assert_eq!(fetches(&f).len(), 1, "{:?}", fetches(&f));
+        assert_eq!(counts.dates_repaired, 0);
+        assert_eq!(stored_date(&f, first), epoch());
+        assert_eq!(stored_date(&f, second), epoch());
+        assert_eq!(row(&f, third).location, Location::Archive);
+        let logs = logs();
+        assert_eq!(
+            logs.matches("received_at_repair_failed").count(),
+            1,
+            "{logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn not_found_repair_fetch_continues() {
+        capture_warnings();
+        let f = reconciling().await;
+        let first = seed(&f, "m1", Location::Inbox, epoch()).await;
+        let second = seed(&f, "m2", Location::Inbox, epoch()).await;
+        f.provider.set_box_received_at("m2", fixed());
+        f.provider.fail_on("fetch m1", MailProviderError::NotFound);
+        let counts = done(&f).await;
+        assert_eq!(fetches(&f).len(), 2, "{:?}", fetches(&f));
+        assert_eq!(stored_date(&f, first), epoch());
+        assert_eq!(stored_date(&f, second), fixed());
+        assert_eq!(counts.dates_repaired, 1);
+        let logs = logs();
+        assert_eq!(
+            logs.matches("received_at_repair_failed").count(),
+            1,
+            "{logs}"
+        );
+        assert!(logs.contains("not_found"), "{logs}");
     }
 }

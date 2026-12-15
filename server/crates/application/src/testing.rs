@@ -2306,6 +2306,10 @@ struct MailsState {
     gone: Vec<AccountId>,
     vanish_on_record: bool,
     already_known_on_insert: bool,
+    /// Set by `refuse_repairs`: `repair_received_at` answers `false`.
+    refuse_repairs: bool,
+    /// `(floor, ceiling)` of every `repair_received_at` call, in order.
+    repair_bounds: Vec<(DateTime<Utc>, DateTime<Utc>)>,
     /// Rows set with `set_pending`, replacing the derived ones by id.
     pending: Vec<PendingMail>,
     /// Every `record_action` that was accepted, in order.
@@ -2390,6 +2394,17 @@ impl InMemoryMails {
     /// Fails the next call, whichever it is, once.
     pub fn fail_next(&self, error: RepositoryError) {
         self.0.lock().unwrap().fail_next = Some(error);
+    }
+
+    /// Every later `repair_received_at` answers `Ok(false)` without
+    /// writing, as when the guard refuses the row.
+    pub fn refuse_repairs(&self) {
+        self.0.lock().unwrap().refuse_repairs = true;
+    }
+
+    /// The `(floor, ceiling)` of each `repair_received_at` call.
+    pub fn repair_bounds(&self) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+        self.0.lock().unwrap().repair_bounds.clone()
     }
 
     /// The account counts as deleted: every insert for it returns
@@ -3132,6 +3147,10 @@ impl MailRepository for InMemoryMails {
         let mut state = self.0.lock().unwrap();
         if let Some(error) = state.fail_next.take() {
             return Err(error);
+        }
+        state.repair_bounds.push((floor, ceiling));
+        if state.refuse_repairs {
+            return Ok(false);
         }
         match state.rows.iter_mut().find(|(row_id, _, _)| *row_id == id) {
             Some((_, mail, _))
