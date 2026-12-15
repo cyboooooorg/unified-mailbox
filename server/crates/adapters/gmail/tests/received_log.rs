@@ -77,11 +77,12 @@ async fn fallback_is_logged_without_mail_id() {
 
     assert_eq!(
         mail.meta.received_at,
-        Utc.with_ymd_and_hms(2025, 12, 31, 9, 0, 0).unwrap()
+        Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
     );
     let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("received_at_fallback"), "{logs}");
-    assert!(logs.contains("date_header"), "{logs}");
+    assert!(logs.contains("first_seen"), "{logs}");
+    assert!(!logs.contains("date_header"), "{logs}");
     assert!(!logs.contains("m1"), "no mail id in the log: {logs}");
     assert!(
         !logs.contains("31 Dec"),

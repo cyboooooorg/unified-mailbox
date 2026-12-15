@@ -134,11 +134,10 @@ place; the mail's other user labels stay.
 uses) when it is plausible: a decimal string of milliseconds, from
 2000-01-01 up to one day ahead of the clock. Otherwise (missing, not a
 string, not a number, `0`, negative, outside that range) the adapter
-falls back, in this order, to the `Date` header when it parses and is
-plausible, then to the time of the fetch ("first seen"). Each fallback
-logs `info` with the code `received_at_fallback`, the account id and the
-source (`date_header` or `first_seen`), never a mail id or a header
-value.
+uses the time of the fetch ("first seen"). The `Date` header is written
+by the sender and never used. Each fallback logs `info` with the code
+`received_at_fallback`, the account id and the source (`first_seen`),
+never a mail id or a header value.
 
 ## Retries
 

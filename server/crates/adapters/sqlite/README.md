@@ -218,9 +218,10 @@ environment variable.
   them. When the `DELETE` removes nothing it writes nothing and returns
   `false`.
 - `repair_received_at` rewrites a stored reception date with one
-  guarded `UPDATE`, only while it is strictly before the given floor (a
-  row at the floor is kept), so it is idempotent. Both dates are bound
-  as `to_db` text. No audit entry; returns whether the row changed.
+  guarded `UPDATE`, only while it is strictly before the floor or
+  strictly after the ceiling (rows at either bound are kept), so it is
+  idempotent. All dates are bound as `to_db` text. No audit entry;
+  returns whether the row changed.
 - `ai_tried_at` (0017) is when a classification of the mail was last
   rejected or given up (`ai_outcome` `rejected` or `failed`). `insert`
   writes it from `NewMail` (`ProcessMail` sets it at arrival for those

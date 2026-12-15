@@ -768,18 +768,22 @@ impl MailRepository for Store {
         id: MailId,
         received_at: DateTime<Utc>,
         floor: DateTime<Utc>,
+        ceiling: DateTime<Utc>,
     ) -> Result<bool, RepositoryError> {
-        // Both sides are `to_db` text (fixed width, `Z`): the text
+        // All sides are `to_db` text (fixed width, `Z`): the text
         // comparison orders them as instants.
-        let changed =
-            sqlx::query("UPDATE mails SET received_at = ? WHERE id = ? AND received_at < ?")
-                .bind(to_db(received_at))
-                .bind(id.get())
-                .bind(to_db(floor))
-                .execute(self.write())
-                .await
-                .map_err(fail)?
-                .rows_affected();
+        let changed = sqlx::query(
+            "UPDATE mails SET received_at = ? WHERE id = ? \
+             AND (received_at < ? OR received_at > ?)",
+        )
+        .bind(to_db(received_at))
+        .bind(id.get())
+        .bind(to_db(floor))
+        .bind(to_db(ceiling))
+        .execute(self.write())
+        .await
+        .map_err(fail)?
+        .rows_affected();
         Ok(changed > 0)
     }
 
@@ -2811,7 +2815,12 @@ mod tests {
         let id = settled(&store, a, "m1").await;
         set_received(&store, id, "1970-01-01T00:00:00.000Z").await;
         let changed = store
-            .repair_received_at(id, day(2026, 1, 1), domain::received_floor())
+            .repair_received_at(
+                id,
+                day(2026, 1, 1),
+                domain::received_floor(),
+                day(2026, 6, 1),
+            )
             .await
             .unwrap();
         assert!(changed);
@@ -2829,7 +2838,12 @@ mod tests {
         let id = settled(&store, a, "m1").await;
         set_received(&store, id, "2025-12-31T00:00:00.000Z").await;
         let changed = store
-            .repair_received_at(id, day(2026, 1, 1), domain::received_floor())
+            .repair_received_at(
+                id,
+                day(2026, 1, 1),
+                domain::received_floor(),
+                day(2026, 6, 1),
+            )
             .await
             .unwrap();
         assert!(!changed);
@@ -2846,7 +2860,12 @@ mod tests {
         let id = settled(&store, a, "m1").await;
         set_received(&store, id, "2000-01-01T00:00:00.000Z").await;
         let changed = store
-            .repair_received_at(id, day(2026, 1, 1), domain::received_floor())
+            .repair_received_at(
+                id,
+                day(2026, 1, 1),
+                domain::received_floor(),
+                day(2026, 6, 1),
+            )
             .await
             .unwrap();
         assert!(!changed);
@@ -2858,10 +2877,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repair_received_at_rewrites_a_row_above_the_ceiling() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = settled(&store, a, "m1").await;
+        set_received(&store, id, "2026-07-01T00:00:00.000Z").await;
+        let changed = store
+            .repair_received_at(
+                id,
+                day(2026, 1, 1),
+                domain::received_floor(),
+                day(2026, 6, 1),
+            )
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_eq!(
+            column(&store, id, "received_at").await.as_deref(),
+            Some("2026-01-01T00:00:00.000Z")
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn repair_received_at_leaves_a_row_at_the_ceiling() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = settled(&store, a, "m1").await;
+        set_received(&store, id, "2026-06-01T00:00:00.000Z").await;
+        let changed = store
+            .repair_received_at(
+                id,
+                day(2026, 1, 1),
+                domain::received_floor(),
+                day(2026, 6, 1),
+            )
+            .await
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(
+            column(&store, id, "received_at").await.as_deref(),
+            Some("2026-06-01T00:00:00.000Z")
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn repair_received_at_on_an_unknown_id_is_false() {
         let (store, _dir, _a) = store_with_account().await;
         let changed = store
-            .repair_received_at(MailId::new(42), day(2026, 1, 1), domain::received_floor())
+            .repair_received_at(
+                MailId::new(42),
+                day(2026, 1, 1),
+                domain::received_floor(),
+                day(2026, 6, 1),
+            )
             .await
             .unwrap();
         assert!(!changed);

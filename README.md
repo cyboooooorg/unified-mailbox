@@ -338,9 +338,10 @@ sync.
   inventories the mailbox from label-filtered listings, without
   fetching a mail to reconcile it: about 2,000 quota units, one to two
   minutes, for 100,000 mails. The one exception is a stored mail dated
-  before 2000-01-01 (a reception date Gmail once reported as the epoch):
-  the inventory fetches it again, one at a time, to repair its date,
-  and stops repairing for the pass if the provider is unavailable. A
+  before 2000-01-01 (a reception date Gmail once reported as the epoch)
+  or more than a day ahead: the inventory fetches it again, one at a
+  time, to repair its date, and stops repairing for the pass if the
+  provider is unavailable or asks to reconnect. A
   repaired mail enters the recent windows, so the label check reaches
   it. The inventory writes nothing to the mailbox and runs the same in
   dry-run mode.

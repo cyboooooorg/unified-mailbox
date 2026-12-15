@@ -39,10 +39,7 @@ pub(crate) fn parse(
         .and_then(Value::as_str)
         .and_then(|ms| ms.parse::<i64>().ok())
         .and_then(DateTime::from_timestamp_millis);
-    let from_header = header(&headers, "date")
-        .and_then(|value| DateTime::parse_from_rfc2822(value.trim()).ok())
-        .map(|date| date.with_timezone(&Utc));
-    let (received_at, source) = domain::received_at(provider, from_header, now);
+    let (received_at, source) = domain::received_at(provider, now);
     if source != ReceivedSource::Provider {
         tracing::info!(
             account = account.get(),
