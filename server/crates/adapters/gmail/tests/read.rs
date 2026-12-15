@@ -1284,37 +1284,21 @@ async fn internal_date_zero_without_date_header_is_now() {
 }
 
 #[tokio::test]
-async fn internal_date_zero_uses_the_date_header() {
-    let got = received(Some("0"), Some("Wed, 31 Dec 2025 10:00:00 +0100")).await;
-    assert_eq!(got, at(2025, 12, 31, 9));
+async fn internal_date_zero_ignores_a_plausible_date_header() {
+    let got = received(Some("0"), Some("Thu, 1 Jan 2015 10:00:00 +0000")).await;
+    assert_eq!(got, now());
 }
 
 #[tokio::test]
-async fn internal_date_zero_with_an_invalid_date_header_is_now() {
-    assert_eq!(received(Some("0"), Some("not a date")).await, now());
-}
-
-#[tokio::test]
-async fn missing_internal_date_uses_the_date_header() {
+async fn missing_internal_date_ignores_the_date_header() {
     let got = received(None, Some("Wed, 31 Dec 2025 10:00:00 +0100")).await;
-    assert_eq!(got, at(2025, 12, 31, 9));
-}
-
-#[tokio::test]
-async fn negative_internal_date_is_missing() {
-    assert_eq!(received(Some("-1"), None).await, now());
-}
-
-#[tokio::test]
-async fn padded_date_header_is_read() {
-    let got = received(Some("0"), Some("  Wed, 31 Dec 2025 10:00:00 +0100  ")).await;
-    assert_eq!(got, at(2025, 12, 31, 9));
+    assert_eq!(got, now());
 }
 
 #[tokio::test]
 async fn non_numeric_internal_date_is_missing() {
     let header = Some("Wed, 31 Dec 2025 10:00:00 +0100");
-    assert_eq!(received(Some("abc"), header).await, at(2025, 12, 31, 9));
+    assert_eq!(received(Some("abc"), header).await, now());
     assert_eq!(received(Some("abc"), None).await, now());
 }
 
@@ -1322,25 +1306,14 @@ async fn non_numeric_internal_date_is_missing() {
 async fn numeric_internal_date_is_missing() {
     let header = Some("Wed, 31 Dec 2025 10:00:00 +0100");
     for value in [json!(0), json!(1_767_268_800_000_i64)] {
-        assert_eq!(
-            received_raw(Some(value.clone()), header).await,
-            at(2025, 12, 31, 9),
-            "{value}"
-        );
+        assert_eq!(received_raw(Some(value.clone()), header).await, now());
         assert_eq!(received_raw(Some(value), None).await, now());
     }
 }
 
 #[tokio::test]
-async fn future_date_header_is_now() {
-    let got = received(Some("0"), Some("Fri, 1 Jan 2027 00:00:00 +0000")).await;
-    assert_eq!(got, now());
-}
-
-#[tokio::test]
-async fn date_header_with_a_comment() {
-    let got = received(Some("0"), Some("Wed, 31 Dec 2025 10:00:00 +0100 (CET)")).await;
-    assert_eq!(got, at(2025, 12, 31, 9));
+async fn negative_internal_date_is_missing() {
+    assert_eq!(received(Some("-1"), None).await, now());
 }
 
 #[tokio::test]

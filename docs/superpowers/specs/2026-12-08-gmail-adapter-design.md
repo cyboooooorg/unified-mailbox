@@ -115,8 +115,10 @@ and the tests named below:
 
 ### Changed from Mailbot
 
-- Date from `internalDate`, falling back to the `Date` header then first
-  seen (`2026-12-14-received-at-fallback-design.md`).
+- Date from `internalDate`, falling back to first seen
+  (`2026-12-14-received-at-fallback-design.md`, amended by
+  `2026-12-15-received-at-followups-design.md`: the sender's `Date`
+  header is never used).
 - Credentials: only the refresh token and its granted scope are stored,
   encrypted by the existing `accounts.credentials` mechanism (#11). The
   client secret comes from the configuration, never from the database.

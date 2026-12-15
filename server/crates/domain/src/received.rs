@@ -1,9 +1,9 @@
 //! Reception date: which date a mail is stored with.
 //!
 //! A provider may return a bogus date (Gmail can send `internalDate` 0,
-//! which would file the mail in 1970). [`received_at`] takes the first
-//! plausible date among the provider's, the `Date` header's and the
-//! time the mail was first seen.
+//! which would file the mail in 1970). [`received_at`] takes the
+//! provider's date when plausible, else the time the mail was first
+//! seen; the `Date` header is the sender's and never used.
 
 use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 
@@ -20,7 +20,12 @@ pub fn received_floor() -> DateTime<Utc> {
 /// Whether `at` lies between the floor and `now` plus the margin, both
 /// bounds inclusive.
 pub fn is_plausible_received(at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
-    at >= received_floor() && at <= now + RECEIVED_FUTURE_MARGIN
+    at >= received_floor() && at <= received_ceiling(now)
+}
+
+/// Latest plausible reception date: `now` plus the margin, inclusive.
+pub fn received_ceiling(now: DateTime<Utc>) -> DateTime<Utc> {
+    now + RECEIVED_FUTURE_MARGIN
 }
 
 /// Where a stored reception date came from.
@@ -28,8 +33,6 @@ pub fn is_plausible_received(at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
 pub enum ReceivedSource {
     /// The provider's own date.
     Provider,
-    /// The mail's `Date` header.
-    DateHeader,
     /// No plausible date: the time the server first saw the mail.
     FirstSeen,
 }
@@ -39,25 +42,19 @@ impl ReceivedSource {
     pub fn code(self) -> &'static str {
         match self {
             Self::Provider => "provider",
-            Self::DateHeader => "date_header",
             Self::FirstSeen => "first_seen",
         }
     }
 }
 
-/// Pick the reception date: the provider's, else the `Date` header's,
-/// else `now`, taking the first one that is plausible.
+/// Pick the reception date: the provider's when plausible, else `now`.
 pub fn received_at(
     provider: Option<DateTime<Utc>>,
-    header: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> (DateTime<Utc>, ReceivedSource) {
-    if let Some(at) = provider.filter(|at| is_plausible_received(*at, now)) {
-        (at, ReceivedSource::Provider)
-    } else if let Some(at) = header.filter(|at| is_plausible_received(*at, now)) {
-        (at, ReceivedSource::DateHeader)
-    } else {
-        (now, ReceivedSource::FirstSeen)
+    match provider.filter(|at| is_plausible_received(*at, now)) {
+        Some(at) => (at, ReceivedSource::Provider),
+        None => (now, ReceivedSource::FirstSeen),
     }
 }
 
@@ -75,41 +72,36 @@ mod tests {
 
     #[test]
     fn plausible_provider_date_wins() {
-        let (p, h) = (at(2026, 5, 31), at(2026, 5, 1));
         assert_eq!(
-            received_at(Some(p), Some(h), now()),
-            (p, ReceivedSource::Provider)
+            received_at(Some(at(2026, 5, 31)), now()),
+            (at(2026, 5, 31), ReceivedSource::Provider)
         );
     }
 
     #[test]
-    fn epoch_provider_falls_back_to_header() {
-        let h = at(2026, 5, 1);
+    fn epoch_provider_gives_now() {
         assert_eq!(
-            received_at(Some(at(1970, 1, 1)), Some(h), now()),
-            (h, ReceivedSource::DateHeader)
-        );
-    }
-
-    #[test]
-    fn missing_provider_falls_back_to_header() {
-        let h = at(2026, 5, 1);
-        assert_eq!(
-            received_at(None, Some(h), now()),
-            (h, ReceivedSource::DateHeader)
-        );
-    }
-
-    #[test]
-    fn nothing_plausible_gives_now() {
-        assert_eq!(
-            received_at(Some(at(1970, 1, 1)), Some(at(2027, 1, 1)), now()),
+            received_at(Some(at(1970, 1, 1)), now()),
             (now(), ReceivedSource::FirstSeen)
         );
+    }
+
+    #[test]
+    fn missing_provider_gives_now() {
+        assert_eq!(received_at(None, now()), (now(), ReceivedSource::FirstSeen));
+    }
+
+    #[test]
+    fn future_provider_gives_now() {
         assert_eq!(
-            received_at(None, None, now()),
+            received_at(Some(at(2027, 1, 1)), now()),
             (now(), ReceivedSource::FirstSeen)
         );
+    }
+
+    #[test]
+    fn ceiling_is_now_plus_margin() {
+        assert_eq!(received_ceiling(now()), now() + RECEIVED_FUTURE_MARGIN);
     }
 
     #[test]
@@ -133,7 +125,6 @@ mod tests {
     #[test]
     fn source_codes() {
         assert_eq!(ReceivedSource::Provider.code(), "provider");
-        assert_eq!(ReceivedSource::DateHeader.code(), "date_header");
         assert_eq!(ReceivedSource::FirstSeen.code(), "first_seen");
     }
 }
