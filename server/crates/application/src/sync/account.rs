@@ -70,12 +70,15 @@ pub enum PassKind {
     /// label check. `started_at`: `None` when the run is due and starts
     /// in this pass, `Some(t)` when the run started at `t` resumes.
     /// `classify`: the label check classifies the mails stored without a
-    /// category (a requested run). `label_after`: the last mail the run's
+    /// category (a requested run). `sync_labels`: the label check also
+    /// walks the mails outside the window and replaces the labels that
+    /// disagree with the stored category (a label sync). `label_after`: the last mail the run's
     /// label check handled, where it resumes.
     Full {
         started_at: Option<DateTime<Utc>>,
         phase: FullPhase,
         classify: bool,
+        sync_labels: bool,
         label_after: Option<MailId>,
     },
 }
@@ -181,6 +184,8 @@ struct FullRun {
     phase: FullPhase,
     /// The label check classifies the mails without a category.
     classify: bool,
+    /// The label check is a label sync.
+    sync_labels: bool,
     /// Where the run's label check resumes.
     label_after: Option<MailId>,
     /// The inventory's counts (the listings' are in the report).
@@ -459,11 +464,13 @@ impl SyncAccount {
                     started_at,
                     phase,
                     classify,
+                    sync_labels,
                     label_after,
                 } => Some(FullRun {
                     started_at,
                     phase,
                     classify,
+                    sync_labels,
                     label_after,
                     inventory: Default::default(),
                     labels: LabelCounts::default(),
@@ -691,6 +698,7 @@ impl SyncAccount {
                 account,
                 provider,
                 full.classify,
+                full.sync_labels,
                 full.label_after,
                 stored,
                 stop,

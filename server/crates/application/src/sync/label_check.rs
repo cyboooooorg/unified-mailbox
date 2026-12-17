@@ -32,6 +32,9 @@ pub(crate) const PAGE: usize = 1_000;
 pub struct LabelCounts {
     /// Labels applied again, or written after a classification.
     pub labeled: u64,
+    /// Labels replaced because they disagreed with the stored category
+    /// (a label sync).
+    pub relabeled: u64,
     /// Mailbox labels taken as the stored category.
     pub adopted: u64,
     /// Mails classified by Claude, refusals included.
@@ -106,7 +109,8 @@ enum Step {
 }
 
 /// Checks the mailbox labels of an account's mails received in the
-/// window (the larger of the inbox and junk ones), from one listing of
+/// window (the larger of the inbox and junk ones; with `sync`, the whole
+/// index), from one listing of
 /// the live tags' labels ([`MailProvider::tagged`]) and the stored rows
 /// ([`ports::MailRepository::label_rows`]) after the run's cursor, with
 /// [`label_check_step`]:
@@ -117,6 +121,13 @@ enum Step {
 ///   dry-run ([`ActionOrigin::LabelCheck`]), at most
 ///   [`RELABEL_PER_PASS`] written per pass; no audit entry, the
 ///   database does not change;
+/// - with `sync` (a label sync, requested for the run), the stored
+///   category wins over a live label that differs: the label is replaced
+///   ([`LabelStep::Replace`], counted `relabeled`), and the labels
+///   written are never simulated, dry-run or not
+///   ([`ActionOrigin::LabelSync`]); both kinds of write count toward
+///   [`RELABEL_PER_PASS`]. Outside the window, a mail without a category
+///   is only adopted when labelled, never classified;
 /// - a mail without a category, when `classify`, is fetched and
 ///   classified through the gate, at most `index_per_cycle` classifier
 ///   calls per pass, one sync slot held per mail; the classification is
@@ -189,11 +200,13 @@ impl LabelCheck {
     /// classifier's budget is read before the walk: a spent budget counts
     /// the mails that need the classifier `unclassified`, with no fetch;
     /// a read error is logged and the walk goes on.
+    #[allow(clippy::too_many_arguments)] // the run's flags and cursor, as stored
     pub(crate) async fn execute(
         &self,
         account: &Account,
         provider: &dyn MailProvider,
         classify: bool,
+        sync: bool,
         after: Option<MailId>,
         mut stall: LabelStall,
         stop: &dyn StopSignal,
@@ -226,7 +239,10 @@ impl LabelCheck {
                 }
             }
         }
-        let mut run = Run::start(deps, account, provider, classify, after, stall, pending).await?;
+        let mut run = Run::start(
+            deps, account, provider, classify, sync, after, stall, pending,
+        )
+        .await?;
         // With the budget spent, no mail is fetched for the classifier.
         if classify && run.stall.abandon.is_none() && run.pending.is_none() {
             match deps.classifier.budget_spent().await {
@@ -240,6 +256,8 @@ impl LabelCheck {
             info!(
                 account = account.id.get(),
                 labeled = counts.labeled,
+                relabeled = counts.relabeled,
+                sync,
                 adopted = counts.adopted,
                 classified = counts.classified,
                 unclassified = counts.unclassified,
@@ -286,6 +304,9 @@ struct Run<'a> {
     account: &'a Account,
     provider: &'a dyn MailProvider,
     classify: bool,
+    /// A label sync: the whole index is walked and the labels that
+    /// disagree are replaced.
+    sync: bool,
     mode: domain::Mode,
     tags: Vec<domain::Tag>,
     language: domain::Language,
@@ -327,11 +348,13 @@ struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
+    #[allow(clippy::too_many_arguments)] // the run's flags and cursor, as stored
     async fn start(
         deps: &'a Deps,
         account: &'a Account,
         provider: &'a dyn MailProvider,
         classify: bool,
+        sync: bool,
         after: Option<MailId>,
         stall: LabelStall,
         pending: Option<LabelAbandon>,
@@ -346,6 +369,7 @@ impl<'a> Run<'a> {
             account,
             provider,
             classify,
+            sync,
             mode,
             tags,
             language,
@@ -534,7 +558,13 @@ impl<'a> Run<'a> {
             let rows = self
                 .deps
                 .mails
-                .label_rows(self.account.id, Some(since), self.after, up_to, PAGE)
+                .label_rows(
+                    self.account.id,
+                    (!self.sync).then_some(since),
+                    self.after,
+                    up_to,
+                    PAGE,
+                )
                 .await?;
             for row in &rows {
                 if stop.stopped() {
@@ -555,7 +585,11 @@ impl<'a> Run<'a> {
                 let step = label_check_step(
                     row.category.as_ref(),
                     &found,
-                    LabelScope::check(self.classify),
+                    LabelScope {
+                        classify: self.classify,
+                        sync: self.sync,
+                        in_window: row.received_at >= since,
+                    },
                     remembered,
                 );
                 let calls = self.classifications;
@@ -597,8 +631,8 @@ impl<'a> Run<'a> {
                 self.adopt(row, key).await?;
                 Ok(Step::Next)
             }
-            LabelStep::Replace(_) => Ok(Step::Next),
-            LabelStep::Relabel(key) => self.relabel(row, &key).await,
+            LabelStep::Replace(key) => self.relabel(row, &key, true).await,
+            LabelStep::Relabel(key) => self.relabel(row, &key, false).await,
             LabelStep::Classify => self.classify(row, stop).await,
         }
     }
@@ -631,11 +665,21 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
-    async fn relabel(&mut self, row: &LabelRow, key: &TagKey) -> Result<Step, RepositoryError> {
+    async fn relabel(
+        &mut self,
+        row: &LabelRow,
+        key: &TagKey,
+        replace: bool,
+    ) -> Result<Step, RepositoryError> {
         if !self.tags.iter().any(|tag| &tag.key == key) {
             return Ok(Step::Next);
         }
-        if !self.mode.applies(ActionOrigin::LabelCheck) {
+        let origin = if self.sync {
+            ActionOrigin::LabelSync
+        } else {
+            ActionOrigin::LabelCheck
+        };
+        if !self.mode.applies(origin) {
             self.counts.simulated += 1;
             return Ok(Step::Next);
         }
@@ -644,15 +688,18 @@ impl<'a> Run<'a> {
         }
         // Only a written label counts toward the cap: a failed or skipped
         // write does not, and the walk moves on.
-        let labeled = self.counts.labeled;
-        let step = self.label(row.id, key, Some(self.listed_at)).await?;
-        if self.counts.labeled > labeled {
+        let written = self.counts.labeled + self.counts.relabeled;
+        let step = self
+            .label(row.id, key, Some(self.listed_at), replace)
+            .await?;
+        if self.counts.labeled + self.counts.relabeled > written {
             self.relabels += 1;
         }
         Ok(step)
     }
 
-    /// Writes the label of `key` on the mail `id`: counted `labeled`, or
+    /// Writes the label of `key` on the mail `id`: counted `labeled`
+    /// (`relabeled` when `replace`: it replaces another label), or
     /// `label_failed`.
     ///
     /// The check runs beside the account's incremental passes, so the row
@@ -672,6 +719,7 @@ impl<'a> Run<'a> {
         id: MailId,
         key: &TagKey,
         listed: Option<DateTime<Utc>>,
+        replace: bool,
     ) -> Result<Step, RepositoryError> {
         let Some(target) = self.deps.mails.label_target(id).await? else {
             return Ok(Step::Next);
@@ -688,6 +736,7 @@ impl<'a> Run<'a> {
             return Ok(Step::Next);
         }
         match self.provider.set_tag(&target.provider_id, Some(key)).await {
+            Ok(()) if replace => self.counts.relabeled += 1,
             Ok(()) => self.counts.labeled += 1,
             Err(
                 error @ (MailProviderError::Reconnect { .. }
@@ -867,7 +916,7 @@ impl<'a> Run<'a> {
                 if fetched.meta.location != Location::Trash
                     && self.mode.applies(ActionOrigin::Reclassify) =>
             {
-                self.label(row.id, &key, None).await
+                self.label(row.id, &key, None, false).await
             }
             _ => Ok(Step::Next),
         }
@@ -1050,6 +1099,17 @@ pub(crate) mod tests {
         stall: LabelStall,
         stop: &StopFlag,
     ) -> (LabelOutcome, LabelStall) {
+        run_sync_stalled_with(f, classify, false, after, stall, stop).await
+    }
+
+    async fn run_sync_stalled_with(
+        f: &Fixture,
+        classify: bool,
+        sync: bool,
+        after: Option<MailId>,
+        stall: LabelStall,
+        stop: &StopFlag,
+    ) -> (LabelOutcome, LabelStall) {
         // The run state holds the stall given, as the full pass
         // guarantees (it reads the state just before the check): a
         // stalled abandon re-reads it.
@@ -1059,7 +1119,15 @@ pub(crate) mod tests {
         state.label_abandoned = stall.abandon.clone();
         f.resync.set(f.id(), state);
         LabelCheck::new(f.deps.clone())
-            .execute(&f.account, f.hooked.as_ref(), classify, after, stall, stop)
+            .execute(
+                &f.account,
+                f.hooked.as_ref(),
+                classify,
+                sync,
+                after,
+                stall,
+                stop,
+            )
             .await
             .unwrap()
     }
@@ -1069,6 +1137,31 @@ pub(crate) mod tests {
             LabelOutcome::Done(counts) => counts,
             other => panic!("not done: {other:?}"),
         }
+    }
+
+    async fn run_sync(f: &Fixture, classify: bool) -> LabelOutcome {
+        run_sync_stalled_with(
+            f,
+            classify,
+            true,
+            None,
+            LabelStall::default(),
+            &StopFlag::new(),
+        )
+        .await
+        .0
+    }
+
+    async fn done_sync(f: &Fixture, classify: bool) -> LabelCounts {
+        match run_sync(f, classify).await {
+            LabelOutcome::Done(counts) => counts,
+            other => panic!("not done: {other:?}"),
+        }
+    }
+
+    /// Well outside every window.
+    fn old() -> DateTime<Utc> {
+        t0() - TimeDelta::days(3_650)
     }
 
     fn logs() -> String {
@@ -1159,6 +1252,175 @@ pub(crate) mod tests {
             counts,
             LabelCounts {
                 simulated: 1,
+                ..LabelCounts::default()
+            }
+        );
+    }
+
+    // The label sync: the whole index, the stored category wins.
+
+    #[tokio::test]
+    async fn sync_replaces_an_old_disagreeing_label() {
+        let f = checking().await;
+        let id = stored_at(&f, "m1", tagged("news"), Some("work"), old()).await;
+        let counts = done_sync(&f, false).await;
+        assert_eq!(set_tags(&f), ["set_tag m1 Some(\"news\")"]);
+        assert_eq!(
+            counts,
+            LabelCounts {
+                relabeled: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert_eq!(category(&f, id), tagged("news"));
+        assert!(f.mails.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sync_labels_an_old_unlabelled_mail() {
+        let f = checking().await;
+        stored_at(&f, "m1", tagged("work"), None, old()).await;
+        let counts = done_sync(&f, false).await;
+        assert_eq!(set_tags(&f), ["set_tag m1 Some(\"work\")"]);
+        assert_eq!(
+            counts,
+            LabelCounts {
+                labeled: 1,
+                ..LabelCounts::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_adopts_an_old_label() {
+        let f = checking().await;
+        let id = stored_at(&f, "m1", None, Some("work"), old()).await;
+        let counts = done_sync(&f, false).await;
+        assert_eq!(
+            counts,
+            LabelCounts {
+                adopted: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert_eq!(category(&f, id), tagged("work"));
+    }
+
+    #[tokio::test]
+    async fn sync_writes_in_dry_run() {
+        let f = checking().await;
+        f.settings.store_mode(Mode::DryRun);
+        stored_at(&f, "m1", tagged("news"), Some("work"), old()).await;
+        stored_at(&f, "m2", tagged("work"), None, old()).await;
+        let counts = done_sync(&f, false).await;
+        assert_eq!(set_tags(&f).len(), 2);
+        assert_eq!(
+            counts,
+            LabelCounts {
+                relabeled: 1,
+                labeled: 1,
+                ..LabelCounts::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_leaves_an_old_unclassified_mail() {
+        let f = checking().await;
+        stored_at(&f, "m1", None, None, old()).await;
+        let counts = done_sync(&f, true).await;
+        assert!(f.classifier.requests().is_empty());
+        assert_eq!(counts, LabelCounts::default());
+    }
+
+    #[tokio::test]
+    async fn sync_classifies_inside_the_window() {
+        let f = checking().await;
+        stored(&f, "m1", None, None).await;
+        f.classifier.push(answer("work"));
+        let counts = done_sync(&f, true).await;
+        assert_eq!(counts.classified, 1);
+    }
+
+    #[tokio::test]
+    async fn sync_cap_counts_both_kinds() {
+        let f = checking().await;
+        for i in 0..300 {
+            stored_at(&f, &format!("r{i}"), tagged("news"), Some("work"), old()).await;
+        }
+        for i in 0..201 {
+            stored_at(&f, &format!("l{i}"), tagged("work"), None, old()).await;
+        }
+        let outcome = run_sync(&f, false).await;
+        let LabelOutcome::Continue(counts) = outcome else {
+            panic!("not continued: {outcome:?}");
+        };
+        assert_eq!(counts.relabeled, 300);
+        assert_eq!(counts.labeled, 200);
+        assert_eq!(set_tags(&f).len(), RELABEL_PER_PASS);
+        assert_eq!(f.resync.state(f.id()).label_after, Some(MailId::new(500)));
+        let counts = done_sync_after(&f, MailId::new(500)).await;
+        assert_eq!(counts.labeled, 1);
+        assert_eq!(set_tags(&f).len(), RELABEL_PER_PASS + 1);
+    }
+
+    async fn done_sync_after(f: &Fixture, after: MailId) -> LabelCounts {
+        match run_sync_stalled_with(
+            f,
+            false,
+            true,
+            Some(after),
+            LabelStall::default(),
+            &StopFlag::new(),
+        )
+        .await
+        .0
+        {
+            LabelOutcome::Done(counts) => counts,
+            other => panic!("not done: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_replace_failure_goes_on() {
+        let f = checking().await;
+        stored_at(&f, "m1", tagged("news"), Some("work"), old()).await;
+        stored_at(&f, "m2", tagged("work"), Some("news"), old()).await;
+        f.provider.fail_on("set_tag", failed());
+        let counts = done_sync(&f, false).await;
+        assert_eq!(
+            counts,
+            LabelCounts {
+                label_failed: 1,
+                relabeled: 1,
+                ..LabelCounts::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_replace_skips_a_row_changed_since_listing() {
+        let f = checking().await;
+        let id = stored_at(&f, "m1", tagged("news"), Some("work"), old()).await;
+        f.mails.after_label_rows(move |mails| {
+            mails.edit(id, |mail, _| mail.category = tagged("work"));
+        });
+        let counts = done_sync(&f, false).await;
+        assert!(set_tags(&f).is_empty());
+        assert_eq!(counts, LabelCounts::default());
+    }
+
+    #[tokio::test]
+    async fn sync_dead_label() {
+        let f = checking().await;
+        stored_at(&f, "m1", tagged("work"), Some("old"), old()).await;
+        stored_at(&f, "m2", None, Some("old"), old()).await;
+        let counts = done_sync(&f, false).await;
+        assert_eq!(set_tags(&f), ["set_tag m1 Some(\"work\")"]);
+        assert_eq!(
+            counts,
+            LabelCounts {
+                labeled: 1,
                 ..LabelCounts::default()
             }
         );
@@ -2833,6 +3095,7 @@ pub(crate) mod tests {
                 &f.account,
                 f.hooked.as_ref(),
                 classify,
+                false,
                 state.label_after,
                 stall,
                 stop,

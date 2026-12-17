@@ -227,10 +227,18 @@ impl ResyncAll {
             ResyncPhase::Inventory { started_at } => (Some(started_at), FullPhase::Inventory),
             ResyncPhase::LabelCheck { started_at } => (Some(started_at), FullPhase::LabelCheck),
         };
+        // A run under way keeps the flag it started with: a sync
+        // requested since waits for the next run.
+        let sync_labels = if started_at.is_some() {
+            state.run_sync_labels
+        } else {
+            state.sync_labels
+        };
         Ok(Some(PassKind::Full {
             started_at,
             phase,
             classify,
+            sync_labels,
             // A run that starts now starts its check from the first mail.
             label_after: started_at.and(state.label_after),
         }))
@@ -271,6 +279,7 @@ async fn count(progress: &Progress, counts: &ResyncCounts) {
         ("prune_waiting", counts.prune_waiting),
         ("prune_suspended", u64::from(counts.prune_suspended)),
         ("labeled", labels.labeled),
+        ("relabeled", labels.relabeled),
         ("adopted", labels.adopted),
         ("classified", labels.classified),
         ("unclassified", labels.unclassified),
@@ -338,6 +347,7 @@ mod tests {
             started_at: None,
             phase: FullPhase::Inventory,
             classify: false,
+            sync_labels: false,
             label_after: None,
         }
     }
@@ -647,6 +657,7 @@ mod tests {
                 started_at: Some(started),
                 phase: FullPhase::Inventory,
                 classify: false,
+                sync_labels: false,
                 label_after: None,
             },
         )
@@ -748,6 +759,7 @@ mod tests {
             started_at: Some(started_at),
             phase: FullPhase::LabelCheck,
             classify,
+            sync_labels: false,
             label_after: None,
         }
     }
@@ -916,6 +928,7 @@ mod tests {
                 started_at: Some(t0()),
                 phase: FullPhase::LabelCheck,
                 classify: false,
+                sync_labels: false,
                 label_after: Some(last),
             }
         );
@@ -962,6 +975,7 @@ mod tests {
                 started_at: None,
                 phase: FullPhase::Inventory,
                 classify: false,
+                sync_labels: false,
                 label_after: None,
             }
         );
@@ -979,6 +993,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn kind_takes_the_run_flag_once_started() {
+        let f = checking().await;
+        let state = |started_at| ResyncState {
+            started_at,
+            requested_at: Some(t0() - hours(1)),
+            run_sync_labels: false,
+            sync_labels: true,
+            ..ResyncState::default()
+        };
+        // A run under way keeps the flag it started with.
+        f.resync.set(f.id(), state(Some(t0() - hours(3))));
+        let PassKind::Full { sync_labels, .. } = kind(&f).await else {
+            panic!("not a full pass");
+        };
+        assert!(!sync_labels);
+        // A run due from the request takes the requested one.
+        f.resync.set(f.id(), state(None));
+        let PassKind::Full { sync_labels, .. } = kind(&f).await else {
+            panic!("not a full pass");
+        };
+        assert!(sync_labels);
+    }
+
+    #[tokio::test]
+    async fn job_counts_the_labels_a_sync_replaced() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("news"), Some("work")).await;
+        f.resync.set(
+            f.id(),
+            ResyncState {
+                last_done_at: Some(t0() - hours(1)),
+                ..ResyncState::default()
+            },
+        );
+        let id = request(&f).await;
+        let mut state = f.resync.state(f.id());
+        state.sync_labels = true;
+        f.resync.set(f.id(), state);
+        round(&f).await.unwrap();
+        let counters = &job(&f, id).await.progress.counters;
+        assert_eq!(counters["relabeled"], 1);
+        assert_eq!(counters["labeled"], 0);
+        assert_eq!(set_tags(&f), ["set_tag m1 Some(\"news\")"]);
+    }
+
+    #[tokio::test]
     async fn requested_run_classifies_from_its_first_pass() {
         let f = checking().await;
         f.resync.request(f.id(), t0(), true, false).await.unwrap();
@@ -988,6 +1048,7 @@ mod tests {
                 started_at: None,
                 phase: FullPhase::Inventory,
                 classify: true,
+                sync_labels: false,
                 label_after: None,
             }
         );
@@ -1172,6 +1233,7 @@ mod tests {
             "prune_waiting",
             "prune_suspended",
             "adopted",
+            "relabeled",
             "unclassified",
             "simulated",
             "label_failed",
@@ -1486,6 +1548,7 @@ mod tests {
                 started_at: Some(t0() - hours(2)),
                 phase: FullPhase::LabelCheck,
                 classify: false,
+                sync_labels: false,
                 label_after: Some(done),
             }
         );
