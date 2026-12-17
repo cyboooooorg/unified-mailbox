@@ -148,6 +148,77 @@ async fn request_resync_without_body_still_202() {
     assert_eq!(res.status(), 202);
     let res = post_resync_with(&h, &token, r#"{"confirm_prune":"yes"}"#).await;
     assert_eq!(res.status(), 422);
+    let res = post_resync_with(&h, &token, r#"{"sync_labels":"yes"}"#).await;
+    assert_eq!(res.status(), 422);
+}
+
+async fn add_account(accounts: &application::testing::InMemoryAccounts) -> domain::AccountId {
+    let at = chrono::Utc::now();
+    let actor = domain::Actor::system(domain::SystemTask::Sync);
+    let ports::Upserted::Added(id) = accounts
+        .upsert_connected(
+            domain::ProviderKind::Gmail,
+            &domain::EmailAddress::parse("alice@example.test").unwrap(),
+            &ports::ProviderCredentials::new(ports::Secret::new("token-a".to_owned())),
+            at,
+            domain::AuditEntry::new(
+                at,
+                &actor,
+                domain::Resource::Account,
+                domain::AuditAction::Added,
+            ),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("not added");
+    };
+    id
+}
+
+#[tokio::test]
+async fn request_resync_stores_sync_labels_only_when_asked() {
+    let (h, accounts, _) = common::harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let id = add_account(&accounts).await;
+    send_auth(&h.router, "POST", RESYNC, &token).await;
+    post_resync_with(&h, &token, "{}").await;
+    post_resync_with(&h, &token, r#"{"sync_labels":false}"#).await;
+    assert!(!h.resync.state(id).sync_labels);
+    let res = post_resync_with(&h, &token, r#"{"sync_labels":true}"#).await;
+    assert_eq!(res.status(), 202);
+    let state = h.resync.state(id);
+    assert!(state.sync_labels);
+    assert_eq!(state.prune, None);
+}
+
+#[tokio::test]
+async fn request_resync_with_both_options_applies_both() {
+    let (h, accounts, _) = common::harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let id = add_account(&accounts).await;
+    let at = chrono::Utc::now();
+    h.resync.set(
+        id,
+        domain::ResyncState {
+            prune: Some(domain::PruneState {
+                status: domain::PruneStatus::Suspended,
+                at,
+                kept: 200,
+                missing: 25,
+                removed: 0,
+                waiting: 0,
+                accepted: None,
+                total: 0,
+            }),
+            ..Default::default()
+        },
+    );
+    let res = post_resync_with(&h, &token, r#"{"confirm_prune":true,"sync_labels":true}"#).await;
+    assert_eq!(res.status(), 202);
+    let state = h.resync.state(id);
+    assert!(state.sync_labels);
+    assert_eq!(state.prune.unwrap().accepted, Some(25));
 }
 
 #[tokio::test]

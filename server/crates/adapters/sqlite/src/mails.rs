@@ -448,7 +448,7 @@ impl MailRepository for Store {
     async fn label_rows(
         &self,
         account: AccountId,
-        since: DateTime<Utc>,
+        since: Option<DateTime<Utc>>,
         after: Option<MailId>,
         up_to: MailId,
         limit: usize,
@@ -463,17 +463,19 @@ impl MailRepository for Store {
             String,
             Option<String>,
             Option<String>,
+            String,
         );
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT id, provider_id, message_key, location, folder_path, category, subject, \
-             ai_outcome, ai_tried_at \
-             FROM mails WHERE account_id = ? AND received_at >= ? AND location <> 'trash' \
-             AND gone_since IS NULL AND action_status IS NOT 'pending' AND id > ? AND id <= ? \
-             ORDER BY id LIMIT ?",
+             ai_outcome, ai_tried_at, received_at \
+             FROM mails WHERE account_id = ?1 AND (?2 IS NULL OR received_at >= ?2) \
+             AND location <> 'trash' AND gone_since IS NULL \
+             AND action_status IS NOT 'pending' AND id > ?3 AND id <= ?4 \
+             ORDER BY id LIMIT ?5",
         )
         .bind(account.get())
-        .bind(to_db(since))
+        .bind(since.map(to_db))
         .bind(after.map_or(0, |id| id.get()))
         .bind(up_to.get())
         .bind(limit)
@@ -482,7 +484,18 @@ impl MailRepository for Store {
         .map_err(fail)?;
         rows.into_iter()
             .map(
-                |(id, provider_id, key, location, path, category, subject, outcome, tried_at)| {
+                |(
+                    id,
+                    provider_id,
+                    key,
+                    location,
+                    path,
+                    category,
+                    subject,
+                    outcome,
+                    tried_at,
+                    received_at,
+                )| {
                     Ok(LabelRow {
                         id: MailId::new(id),
                         provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
@@ -506,6 +519,8 @@ impl MailRepository for Store {
                                     .ok_or_else(|| RepositoryError("stored time is invalid".into()))
                             })
                             .transpose()?,
+                        received_at: from_db(&received_at)
+                            .ok_or_else(|| RepositoryError("stored time is invalid".into()))?,
                     })
                 },
             )
@@ -1736,7 +1751,7 @@ mod tests {
             .unwrap();
         let since = t0() - chrono::TimeDelta::days(1);
         let rows = store
-            .label_rows(a, since, None, MailId::new(i64::MAX), 100)
+            .label_rows(a, Some(since), None, MailId::new(i64::MAX), 100)
             .await
             .unwrap();
         let seen: Vec<_> = rows.iter().map(|r| (r.id, r.category.clone())).collect();
@@ -1759,7 +1774,7 @@ mod tests {
         let _ = (pending, foreign);
 
         let first = store
-            .label_rows(a, since, None, MailId::new(i64::MAX), 2)
+            .label_rows(a, Some(since), None, MailId::new(i64::MAX), 2)
             .await
             .unwrap();
         assert_eq!(
@@ -1767,7 +1782,7 @@ mod tests {
             [inbox, archive]
         );
         let second = store
-            .label_rows(a, since, Some(archive), MailId::new(i64::MAX), 2)
+            .label_rows(a, Some(since), Some(archive), MailId::new(i64::MAX), 2)
             .await
             .unwrap();
         assert_eq!(
@@ -1776,11 +1791,65 @@ mod tests {
         );
         assert!(
             store
-                .label_rows(a, since, Some(junk), MailId::new(i64::MAX), 2)
+                .label_rows(a, Some(since), Some(junk), MailId::new(i64::MAX), 2)
                 .await
                 .unwrap()
                 .is_empty()
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn label_rows_without_since_reads_the_whole_index() {
+        let (store, _dir, a) = store_with_account().await;
+        let ancient = stored_plain(&store, a, "ancient").await;
+        let recent = stored_plain(&store, a, "recent").await;
+        let trash = stored_plain(&store, a, "trash").await;
+        let gone = stored_plain(&store, a, "gone").await;
+        let _pending = stored(&store, a, "pending").await;
+        let now = t0();
+        for (id, age) in [(ancient, 3650), (recent, 1), (trash, 3650), (gone, 3650)] {
+            sqlx::query("UPDATE mails SET received_at = ? WHERE id = ?")
+                .bind(to_db(now - chrono::TimeDelta::days(age)))
+                .bind(id.get())
+                .execute(store.write())
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE mails SET location = 'trash' WHERE id = ?")
+            .bind(trash.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE mails SET gone_since = ? WHERE id = ?")
+            .bind(to_db(now))
+            .bind(gone.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        let all = store
+            .label_rows(a, None, None, MailId::new(i64::MAX), 100)
+            .await
+            .unwrap();
+        let seen: Vec<_> = all.iter().map(|r| (r.id, r.received_at)).collect();
+        assert_eq!(
+            seen,
+            [
+                (ancient, now - chrono::TimeDelta::days(3650)),
+                (recent, now - chrono::TimeDelta::days(1)),
+            ]
+        );
+        let windowed = store
+            .label_rows(
+                a,
+                Some(now - chrono::TimeDelta::days(30)),
+                None,
+                MailId::new(i64::MAX),
+                100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(windowed.iter().map(|r| r.id).collect::<Vec<_>>(), [recent]);
         store.close().await;
     }
 
@@ -1791,7 +1860,10 @@ mod tests {
         let second = stored_plain(&store, a, "b").await;
         let _third = stored_plain(&store, a, "c").await;
         let since = t0() - chrono::TimeDelta::days(1);
-        let rows = store.label_rows(a, since, None, second, 10).await.unwrap();
+        let rows = store
+            .label_rows(a, Some(since), None, second, 10)
+            .await
+            .unwrap();
         assert_eq!(
             rows.iter().map(|r| r.id).collect::<Vec<_>>(),
             [first, second]
@@ -2165,7 +2237,7 @@ mod tests {
         let rows = store
             .label_rows(
                 a,
-                t0() - chrono::TimeDelta::days(1),
+                Some(t0() - chrono::TimeDelta::days(1)),
                 None,
                 MailId::new(i64::MAX),
                 10,
@@ -2199,7 +2271,7 @@ mod tests {
         let rows = store
             .label_rows(
                 a,
-                t0() - chrono::TimeDelta::days(1),
+                Some(t0() - chrono::TimeDelta::days(1)),
                 None,
                 MailId::new(i64::MAX),
                 10,

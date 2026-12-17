@@ -128,6 +128,8 @@ pub struct LabelRow {
     /// When a classification of the mail was last rejected or given up;
     /// `None` when none was.
     pub ai_tried_at: Option<DateTime<Utc>>,
+    /// When the mail was received.
+    pub received_at: DateTime<Utc>,
 }
 
 /// A stored mail as the label check re-reads it just before it fetches a
@@ -269,12 +271,12 @@ pub trait MailRepository: Send + Sync {
     /// One page of the mails the label check looks at, in id order, at
     /// most `limit`, with an id greater than `after` and at most
     /// `up_to` (the pass's ceiling, see [`MailRepository::last_id`]):
-    /// received at or after `since`, outside the trash, not gone, not
-    /// pending.
+    /// received at or after `since` (`None`: the whole index, no bound),
+    /// outside the trash, not gone, not pending.
     async fn label_rows(
         &self,
         account: AccountId,
-        since: DateTime<Utc>,
+        since: Option<DateTime<Utc>>,
         after: Option<MailId>,
         up_to: MailId,
         limit: usize,

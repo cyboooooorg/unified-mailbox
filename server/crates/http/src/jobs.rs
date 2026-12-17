@@ -56,7 +56,9 @@ pub struct JobDto {
     /// `read`, `gone`, `back` (mail state taken from the mailbox),
     /// `inventory_cut` and `inventory_failed` (accounts whose inventory
     /// was cut or failed, per pass), then the label check's: `labeled`
-    /// (labels written again or after a classification), `adopted`
+    /// (labels written again or after a classification), `relabeled`
+    /// (labels a label sync replaced because they disagreed with the
+    /// stored category), `adopted`
     /// (mailbox labels taken as the category), `classified`,
     /// `unclassified` (mails left without a classification), `simulated`
     /// (labels dry-run did not write), `label_failed` and

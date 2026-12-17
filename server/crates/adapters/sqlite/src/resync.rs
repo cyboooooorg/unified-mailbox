@@ -72,6 +72,8 @@ impl ResyncRepository for Store {
         struct Row {
             requested_at: Option<String>,
             classify: bool,
+            sync_labels: bool,
+            run_sync_labels: bool,
             started_at: Option<String>,
             inventoried_at: Option<String>,
             last_done_at: Option<String>,
@@ -89,7 +91,7 @@ impl ResyncRepository for Store {
             label_abandon_detail: Option<String>,
         }
         let row: Option<Row> = sqlx::query_as(
-            "SELECT requested_at, classify, started_at, inventoried_at, last_done_at, \
+            "SELECT requested_at, classify, sync_labels, run_sync_labels, started_at, inventoried_at, last_done_at, \
              label_after, prune_status, prune_at, prune_kept, prune_missing, prune_removed, \
              prune_waiting, prune_accepted, pruned_total, label_stalled_since, \
              label_abandon_cause, label_abandon_detail \
@@ -131,6 +133,8 @@ impl ResyncRepository for Store {
                         .ok_or_else(|| RepositoryError("stored abandon cause is invalid".into()))
                 })
                 .transpose()?,
+            sync_labels: row.sync_labels,
+            run_sync_labels: row.run_sync_labels,
         })
     }
 
@@ -139,27 +143,33 @@ impl ResyncRepository for Store {
         account: AccountId,
         at: DateTime<Utc>,
         classify: bool,
+        sync_labels: bool,
     ) -> Result<(), RepositoryError> {
         // `SELECT … WHERE EXISTS`: an account deleted meanwhile is a no-op,
         // not a foreign key error.
         sqlx::query(
-            "INSERT INTO resync (account_id, requested_at, classify) \
-             SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ?1) \
+            "INSERT INTO resync (account_id, requested_at, classify, sync_labels) \
+             SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ?1) \
              ON CONFLICT (account_id) DO UPDATE SET \
              requested_at = excluded.requested_at, \
-             classify = classify OR excluded.classify",
+             classify = classify OR excluded.classify, \
+             sync_labels = sync_labels OR excluded.sync_labels",
         )
         .bind(account.get())
         .bind(to_db(at))
         .bind(classify)
+        .bind(sync_labels)
         .execute(self.write())
         .await
         .map_err(fail)?;
         Ok(())
     }
 
-    async fn start(&self, account: AccountId, at: DateTime<Utc>) -> Result<(), RepositoryError> {
-        sqlx::query(
+    async fn start(&self, account: AccountId, at: DateTime<Utc>) -> Result<bool, RepositoryError> {
+        // Every right-hand side reads the row as it was: the request's
+        // flag moves into the run, and `RETURNING` gives the run's flag.
+        // An account deleted meanwhile inserts nothing and returns no row.
+        let run: Option<(bool,)> = sqlx::query_as(
             "INSERT INTO resync (account_id, started_at) \
              SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ?1) \
              ON CONFLICT (account_id) DO UPDATE SET \
@@ -170,14 +180,18 @@ impl ResyncRepository for Store {
              ELSE label_abandon_cause END, \
              label_abandon_detail = CASE WHEN started_at IS NULL THEN NULL \
              ELSE label_abandon_detail END, \
-             started_at = coalesce(started_at, excluded.started_at)",
+             run_sync_labels = CASE WHEN started_at IS NULL THEN sync_labels \
+             ELSE run_sync_labels END, \
+             sync_labels = CASE WHEN started_at IS NULL THEN 0 ELSE sync_labels END, \
+             started_at = coalesce(started_at, excluded.started_at) \
+             RETURNING run_sync_labels",
         )
         .bind(account.get())
         .bind(to_db(at))
-        .execute(self.write())
+        .fetch_optional(self.write())
         .await
         .map_err(fail)?;
-        Ok(())
+        Ok(run.is_some_and(|(flag,)| flag))
     }
 
     async fn inventoried(
@@ -250,7 +264,7 @@ impl ResyncRepository for Store {
         sqlx::query(
             "UPDATE resync SET last_done_at = ?2, started_at = NULL, inventoried_at = NULL, \
              label_after = NULL, label_stalled_since = NULL, label_abandon_cause = NULL, \
-             label_abandon_detail = NULL, \
+             label_abandon_detail = NULL, run_sync_labels = 0, \
              classify = CASE WHEN requested_at <= ?2 THEN 0 ELSE classify END, \
              requested_at = CASE WHEN requested_at <= ?2 THEN NULL ELSE requested_at END \
              WHERE account_id = ?1",
@@ -357,7 +371,7 @@ mod tests {
     #[tokio::test]
     async fn request_then_start_then_done_clears_the_request() {
         let (store, _dir, a) = store_with_account().await;
-        store.request(a, at(1), true).await.unwrap();
+        store.request(a, at(1), true, false).await.unwrap();
         store.start(a, at(2)).await.unwrap();
         assert_eq!(
             store.get(a).await.unwrap(),
@@ -420,7 +434,7 @@ mod tests {
         store.label_checkpoint(a, &full).await.unwrap();
         assert_eq!(store.get(a).await.unwrap(), ResyncState::default());
         // A request alone is not a run.
-        store.request(a, at(1), false).await.unwrap();
+        store.request(a, at(1), false, false).await.unwrap();
         store.label_checkpoint(a, &full).await.unwrap();
         let state = store.get(a).await.unwrap();
         assert_eq!(state.label_after, None);
@@ -561,7 +575,7 @@ mod tests {
         let (store, _dir, a) = store_with_account().await;
         store.start(a, at(1)).await.unwrap();
         stall_and_abandon(&store, a, at(2)).await;
-        store.request(a, at(3), true).await.unwrap();
+        store.request(a, at(3), true, false).await.unwrap();
         store.done(a, at(1), None).await.unwrap();
         store.start(a, at(4)).await.unwrap();
         let state = store.get(a).await.unwrap();
@@ -656,7 +670,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.get(a).await.unwrap(), ResyncState::default());
-        store.request(a, at(1), false).await.unwrap();
+        store.request(a, at(1), false, false).await.unwrap();
         store
             .label_checkpoint(a, &checkpoint(Some(7), None, None))
             .await
@@ -704,7 +718,7 @@ mod tests {
         store.inventoried(a, at(2)).await.unwrap();
         assert_eq!(store.get(a).await.unwrap(), ResyncState::default());
         // A requested but not started run is not a run either.
-        store.request(a, at(3), false).await.unwrap();
+        store.request(a, at(3), false, false).await.unwrap();
         store.inventoried(a, at(4)).await.unwrap();
         assert_eq!(store.get(a).await.unwrap().inventoried_at, None);
         store.close().await;
@@ -714,7 +728,7 @@ mod tests {
     async fn done_keeps_a_request_made_during_the_run() {
         let (store, _dir, a) = store_with_account().await;
         store.start(a, at(1)).await.unwrap();
-        store.request(a, at(2), true).await.unwrap();
+        store.request(a, at(2), true, false).await.unwrap();
         store.done(a, at(1), None).await.unwrap();
         assert_eq!(
             store.get(a).await.unwrap(),
@@ -731,7 +745,7 @@ mod tests {
     #[tokio::test]
     async fn done_clears_a_request_made_at_the_start() {
         let (store, _dir, a) = store_with_account().await;
-        store.request(a, at(1), true).await.unwrap();
+        store.request(a, at(1), true, false).await.unwrap();
         store.start(a, at(1)).await.unwrap();
         store.done(a, at(1), None).await.unwrap();
         let state = store.get(a).await.unwrap();
@@ -743,8 +757,8 @@ mod tests {
     #[tokio::test]
     async fn request_keeps_classify_true() {
         let (store, _dir, a) = store_with_account().await;
-        store.request(a, at(1), true).await.unwrap();
-        store.request(a, at(2), false).await.unwrap();
+        store.request(a, at(1), true, false).await.unwrap();
+        store.request(a, at(2), false, false).await.unwrap();
         let state = store.get(a).await.unwrap();
         assert!(state.classify);
         assert_eq!(state.requested_at, Some(at(2)));
@@ -752,9 +766,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_keeps_sync_labels_once_true() {
+        let (store, _dir, a) = store_with_account().await;
+        store.request(a, at(1), false, true).await.unwrap();
+        store.request(a, at(2), false, false).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert!(state.sync_labels);
+        assert!(!state.classify);
+        assert_eq!(state.requested_at, Some(at(2)));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn start_moves_the_sync_request_into_the_run() {
+        let (store, _dir, a) = store_with_account().await;
+        store.request(a, at(0), false, true).await.unwrap();
+        assert!(!store.get(a).await.unwrap().run_sync_labels);
+        assert!(store.start(a, at(1)).await.unwrap());
+        let state = store.get(a).await.unwrap();
+        assert!(state.run_sync_labels);
+        assert!(!state.sync_labels);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn start_without_a_sync_request_returns_false() {
+        let (store, _dir, a) = store_with_account().await;
+        store.request(a, at(0), false, false).await.unwrap();
+        assert!(!store.start(a, at(1)).await.unwrap());
+        // No row yet: the insert path.
+        let (store2, _dir2, b) = store_with_account().await;
+        assert!(!store2.start(b, at(1)).await.unwrap());
+        store.close().await;
+        store2.close().await;
+    }
+
+    #[tokio::test]
+    async fn start_during_a_run_returns_the_run_flag() {
+        let (store, _dir, a) = store_with_account().await;
+        store.request(a, at(0), false, true).await.unwrap();
+        assert!(store.start(a, at(1)).await.unwrap());
+        // A plain request, then a second start: the run keeps its flag.
+        store.request(a, at(2), false, false).await.unwrap();
+        assert!(store.start(a, at(3)).await.unwrap());
+        store.done(a, at(1), None).await.unwrap();
+        // A plain run: false even though an earlier run synced.
+        store.request(a, at(4), false, false).await.unwrap();
+        assert!(!store.start(a, at(5)).await.unwrap());
+        assert!(!store.start(a, at(6)).await.unwrap());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn sync_request_during_a_run_waits_for_the_next() {
+        let (store, _dir, a) = store_with_account().await;
+        store.request(a, at(0), false, false).await.unwrap();
+        assert!(!store.start(a, at(1)).await.unwrap());
+        store.request(a, at(2), false, true).await.unwrap();
+        // The run in progress stays plain; the request is kept.
+        assert!(!store.start(a, at(3)).await.unwrap());
+        let state = store.get(a).await.unwrap();
+        assert!(!state.run_sync_labels);
+        assert!(state.sync_labels);
+        store.done(a, at(1), None).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert!(!state.run_sync_labels);
+        assert!(state.sync_labels);
+        assert!(store.start(a, at(4)).await.unwrap());
+        let state = store.get(a).await.unwrap();
+        assert!(state.run_sync_labels);
+        assert!(!state.sync_labels);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn plain_request_during_a_sync_run_does_not_sync_the_next() {
+        let (store, _dir, a) = store_with_account().await;
+        store.request(a, at(0), false, true).await.unwrap();
+        assert!(store.start(a, at(1)).await.unwrap());
+        store.request(a, at(2), false, false).await.unwrap();
+        store.done(a, at(1), None).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert!(!state.sync_labels);
+        assert_eq!(state.requested_at, Some(at(2)));
+        assert!(!store.start(a, at(3)).await.unwrap());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn done_clears_the_run_flag() {
+        let (store, _dir, a) = store_with_account().await;
+        store.request(a, at(0), false, true).await.unwrap();
+        store.start(a, at(1)).await.unwrap();
+        store.done(a, at(1), None).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert!(!state.sync_labels);
+        assert!(!state.run_sync_labels);
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn row_removed_with_its_account() {
         let (store, _dir, a) = store_with_account().await;
-        store.request(a, at(1), false).await.unwrap();
+        store.request(a, at(1), false, false).await.unwrap();
         sqlx::query("DELETE FROM accounts WHERE id = ?")
             .bind(a.get())
             .execute(store.write())
@@ -766,7 +880,7 @@ mod tests {
             .unwrap();
         assert_eq!(count, 0);
         // A write for the missing account does nothing.
-        store.request(a, at(2), true).await.unwrap();
+        store.request(a, at(2), true, false).await.unwrap();
         store.start(a, at(2)).await.unwrap();
         assert_eq!(store.get(a).await.unwrap(), ResyncState::default());
         store.close().await;

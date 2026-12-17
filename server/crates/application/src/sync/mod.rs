@@ -34,7 +34,9 @@ pub use account::{
     FullPhase, PassKind, PassReport, ResyncCounts, ResyncReport, ResyncStatus, SyncAccount,
 };
 pub use all::{CycleReport, SyncAll};
-pub use control::{GetSyncStatus, RequestResync, RequestSync, SetSyncPaused, SyncStatus};
+pub use control::{
+    GetSyncStatus, RequestResync, RequestSync, ResyncOptions, SetSyncPaused, SyncStatus,
+};
 pub use label_check::LabelCounts;
 pub use reconcile::{LOCATE_PER_PASS, ReconcileCounts};
 pub use resume::{ResumeError, ResumePendingAction, Resumed};

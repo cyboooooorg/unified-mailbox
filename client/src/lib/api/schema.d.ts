@@ -377,7 +377,8 @@ export interface paths {
          *     category. Requests made before a resync round starts share one job, which takes one
          *     step per account and sums the accounts' counters (`new`, `moved`,
          *     `read`, `gone`, `back`, `inventory_cut`, `inventory_failed`,
-         *     `labeled`, `adopted`, `classified`, `unclassified`, `simulated`,
+         *     `labeled`, `relabeled` (labels replaced because they disagreed with
+         *     the stored category), `adopted`, `classified`, `unclassified`, `simulated`,
          *     `label_failed`, `label_abandoned` (accounts whose label check ended
          *     without the classifier), then the prune's: `pruned` (rows removed from the
          *     index), `prune_waiting` (gone rows still within the 12 hour delay) and
@@ -390,6 +391,12 @@ export interface paths {
          *     checks still apply, and a run that finds more missing mails than were
          *     accepted suspends again. Without a body, or with `false`, nothing is
          *     accepted.
+         *
+         *     The optional body `{"sync_labels": true}` makes the label check walk
+         *     every stored mail outside the trash and the gone mails, the stored
+         *     category replacing a label that disagrees with it. It writes in dry-run
+         *     too, sets at most 500 labels per pass and resumes over the next passes.
+         *     A request made during a run applies to the next run.
          */
         post: operations["request_resync"];
         delete?: never;
@@ -775,7 +782,9 @@ export interface components {
              *     `read`, `gone`, `back` (mail state taken from the mailbox),
              *     `inventory_cut` and `inventory_failed` (accounts whose inventory
              *     was cut or failed, per pass), then the label check's: `labeled`
-             *     (labels written again or after a classification), `adopted`
+             *     (labels written again or after a classification), `relabeled`
+             *     (labels a label sync replaced because they disagreed with the
+             *     stored category), `adopted`
              *     (mailbox labels taken as the category), `classified`,
              *     `unclassified` (mails left without a classification), `simulated`
              *     (labels dry-run did not write), `label_failed` and
@@ -954,6 +963,12 @@ export interface components {
              *     `false`.
              */
             confirm_prune?: boolean;
+            /**
+             * @description Make the label check walk every stored mail outside the trash
+             *     and the gone mails, and replace the label that disagrees with the
+             *     stored category. Defaults to `false`.
+             */
+            sync_labels?: boolean;
         };
         /** @description The pause to set. */
         SyncPausedDto: {

@@ -305,11 +305,13 @@ mod tests {
         .unwrap();
         // Forget the last migration so the next open runs it again: the
         // check only follows a start that applied a migration. Undo the
-        // column 0017 adds first: `ADD COLUMN` cannot run twice.
-        sqlx::query("ALTER TABLE mails DROP COLUMN ai_tried_at")
-            .execute(&mut *conn)
-            .await
-            .unwrap();
+        // columns 0018 adds first: `ADD COLUMN` cannot run twice.
+        for column in ["sync_labels", "run_sync_labels"] {
+            sqlx::query(&format!("ALTER TABLE resync DROP COLUMN {column}"))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
         sqlx::query(
             "DELETE FROM _sqlx_migrations WHERE version = (SELECT max(version) FROM _sqlx_migrations)",
         )

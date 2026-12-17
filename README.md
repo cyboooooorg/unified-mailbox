@@ -474,7 +474,9 @@ Four routes, under `/api/v1`, all need the bearer token:
   (marked gone), `back` (gone mails found again), `inventory_cut`
   (accounts whose inventory hit its cap) and `inventory_failed`
   (accounts whose inventory failed). The label check adds `labeled`
-  (labels re-applied), `adopted` (categories taken from a label),
+  (labels re-applied), `relabeled` (labels replaced because they
+  disagreed with the stored category, see the label sync below),
+  `adopted` (categories taken from a label),
   `classified` (mails classified by Claude), `unclassified` (mails left
   without a category: by an automatic resync, which never asks Claude,
   because the budget is spent, or because the classifier stayed
@@ -496,8 +498,19 @@ Four routes, under `/api/v1`, all need the bearer token:
   accepts the missing mails of every account whose prune is suspended
   (`prune` of `GET /accounts`) before the resync starts; each
   confirmation is audited by the device, and the delay and inventory
-  checks still apply. A request
-  made while a resync runs starts another one after it. While paused,
+  checks still apply. A second optional field, `{"sync_labels": true}`,
+  adds the label sync to the label check: it walks every stored mail
+  outside the trash and the gone mails, whatever its age, and the
+  stored category replaces a label that disagrees with it (counted
+  `relabeled`). It writes labels in dry-run mode too, because the
+  request is the user's own, and it sets at most 500 labels per pass
+  (`labeled` and `relabeled` together); the next passes resume the walk
+  until it is done. The two fields can be sent together, and without
+  `sync_labels` the label check is unchanged. A request
+  made while a resync runs starts another one after it, and a
+  `sync_labels` request made during a run applies to the next run, not
+  to the one in progress; a request without it never turns a sync run's
+  successor into a sync. While paused,
   a request runs one resync round; a run that round did not finish
   waits for the resume.
 

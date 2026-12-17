@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Once};
 
-use application::sync::{RequestResync, ResyncAll, SyncAll, SyncRuntime};
+use application::sync::{RequestResync, ResyncAll, ResyncOptions, SyncAll, SyncRuntime};
 use application::testing::{
     FakeMailConnector, FakeMailProvider, FakeSleeper, FixedClock, RecordingBus, RecordingWaker,
     SleepMode, StopFlag, idle_gate,
@@ -257,7 +257,13 @@ impl Env {
             &DeviceName::new("Invented phone").unwrap(),
         );
         RequestResync::new(self.deps.clone())
-            .execute(&device, confirm_prune)
+            .execute(
+                &device,
+                ResyncOptions {
+                    confirm_prune,
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
         self.round().await;

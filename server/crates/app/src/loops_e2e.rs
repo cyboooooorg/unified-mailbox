@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use application::sync::{RequestResync, RequestSync, SetSyncPaused, SyncRuntime};
+use application::sync::{RequestResync, RequestSync, ResyncOptions, SetSyncPaused, SyncRuntime};
 use application::testing::{FakeMailProvider, FixedClock, SeqSecrets};
 use application::{
     Deps, GetJob, MailConnectorEntry, MailConnectors, MailFailures, PendingAuthorizations,
@@ -454,7 +454,7 @@ impl Env {
 async fn a_blocked_full_pass_delays_neither_new_mail_nor_a_manual_sync() {
     let e = env(2).await;
     let job = RequestResync::new(e.deps.clone())
-        .execute(&Actor::system(SystemTask::Sync), false)
+        .execute(&Actor::system(SystemTask::Sync), ResyncOptions::default())
         .await
         .unwrap();
     let (sync, resync) = e.spawn();
@@ -509,7 +509,7 @@ async fn while_paused_a_requested_resync_runs_one_round_and_no_cycle() {
     assert_eq!(e.opens(e.a), 0, "paused: no pass at start");
 
     let job = RequestResync::new(e.deps.clone())
-        .execute(&Actor::system(SystemTask::Sync), false)
+        .execute(&Actor::system(SystemTask::Sync), ResyncOptions::default())
         .await
         .unwrap();
     wait_until("the resync job", MAX, || async {
@@ -531,7 +531,7 @@ async fn shutdown_cuts_a_blocked_full_pass_after_the_grace() {
     capture_logs();
     let e = env(2).await;
     let job = RequestResync::new(e.deps.clone())
-        .execute(&Actor::system(SystemTask::Sync), false)
+        .execute(&Actor::system(SystemTask::Sync), ResyncOptions::default())
         .await
         .unwrap();
     let (sync, resync) = e.spawn();
@@ -587,7 +587,7 @@ async fn a_label_check_in_progress_delays_no_new_mail_of_its_account() {
         has_unsubscribe: false,
     });
     let job = RequestResync::new(e.deps.clone())
-        .execute(&Actor::system(SystemTask::Sync), false)
+        .execute(&Actor::system(SystemTask::Sync), ResyncOptions::default())
         .await
         .unwrap();
     let (sync, resync) = e.spawn();

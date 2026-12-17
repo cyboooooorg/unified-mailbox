@@ -1188,7 +1188,13 @@ async fn migration_0017_keeps_rejected_mails_without_a_date() {
     assert_eq!(tried, None);
     let since = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
     let rows = store
-        .label_rows(AccountId::new(a), since, None, MailId::new(i64::MAX), 10)
+        .label_rows(
+            AccountId::new(a),
+            Some(since),
+            None,
+            MailId::new(i64::MAX),
+            10,
+        )
         .await
         .unwrap();
     let seen: Vec<_> = rows
