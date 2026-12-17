@@ -1059,11 +1059,14 @@ mod tests {
     use domain::{Job, JobId, JobStatus};
     use ports::{JobRepository, MailRepository};
 
-    use crate::sync::control::RequestResync;
+    use crate::sync::control::{RequestResync, ResyncOptions};
 
     async fn request(f: &Fixture) -> JobId {
         RequestResync::new(f.deps.clone())
-            .execute(&Actor::system(domain::SystemTask::Sync), false)
+            .execute(
+                &Actor::system(domain::SystemTask::Sync),
+                ResyncOptions::default(),
+            )
             .await
             .unwrap()
     }
@@ -1403,7 +1406,10 @@ mod tests {
         let f = fixture();
         f.resync.fail_next_request(RepositoryError("disk".into()));
         let id = RequestResync::new(f.deps.clone())
-            .execute(&Actor::system(domain::SystemTask::Sync), false)
+            .execute(
+                &Actor::system(domain::SystemTask::Sync),
+                ResyncOptions::default(),
+            )
             .await
             .unwrap();
         assert_eq!(f.jobs.list_running().await.unwrap()[0].id, id);

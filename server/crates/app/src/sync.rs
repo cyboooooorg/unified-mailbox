@@ -238,7 +238,7 @@ pub(crate) mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use application::sync::{RequestResync, RequestSync, SetSyncPaused};
+    use application::sync::{RequestResync, RequestSync, ResyncOptions, SetSyncPaused};
     use application::testing::{
         FakeMailConnector, FixedClock, InMemoryAccounts, InMemoryJobs, InMemoryResync,
         InMemorySettings, SeqSecrets,
@@ -636,7 +636,7 @@ pub(crate) mod tests {
         assert_eq!(s.cycles(), 0);
 
         RequestResync::new(s.deps.clone())
-            .execute(&Actor::system(SystemTask::Sync), false)
+            .execute(&Actor::system(SystemTask::Sync), ResyncOptions::default())
             .await
             .unwrap();
         // Another wake (a new account) lands while the job waits for its

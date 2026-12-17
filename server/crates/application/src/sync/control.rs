@@ -132,6 +132,17 @@ impl RequestSync {
 /// follow.
 pub struct RequestResync(Deps);
 
+/// What a resync request asks for besides the inventory re-read and the
+/// classification of the mails stored without a category.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResyncOptions {
+    /// Accept the missing mails of every suspended prune.
+    pub confirm_prune: bool,
+    /// Make the label check walk the whole index and replace the labels
+    /// that disagree with the stored category.
+    pub sync_labels: bool,
+}
+
 impl RequestResync {
     pub fn new(deps: Deps) -> Self {
         RequestResync(deps)
@@ -151,7 +162,11 @@ impl RequestResync {
     /// logged); the job's id is returned all the same, so the caller can
     /// follow it.
     ///
-    /// With `confirm_prune`, each listed account whose last prune is
+    /// With `options.sync_labels`, the request also asks the label check
+    /// to walk every stored mail (the account's next run, or the one
+    /// after when a run is in progress).
+    ///
+    /// With `options.confirm_prune`, each listed account whose last prune is
     /// `Suspended` first accepts the number of missing mails it shows
     /// ([`ResyncRepository::accept_prune`](ports::ResyncRepository::accept_prune)),
     /// audited as `actor`'s; the other accounts are untouched. A failure
@@ -159,14 +174,14 @@ impl RequestResync {
     pub async fn execute(
         &self,
         actor: &Actor,
-        confirm_prune: bool,
+        options: ResyncOptions,
     ) -> Result<JobId, RepositoryError> {
         let deps = &self.0;
         let result = {
             let _serial = deps.sync.request.lock().await;
             let now = deps.clock.now();
             let listed = deps.accounts.list().await?;
-            if confirm_prune {
+            if options.confirm_prune {
                 for account in &listed {
                     self.accept_prune(account, actor, now).await;
                 }
@@ -177,7 +192,7 @@ impl RequestResync {
             for &account in &accounts {
                 if deps
                     .resync
-                    .request(account, now, true, false)
+                    .request(account, now, true, options.sync_labels)
                     .await
                     .is_err()
                 {
@@ -564,7 +579,7 @@ mod tests {
     async fn resync_request_wakes_without_audit() {
         let (f, _, resync_waker, settings) = setup_both();
         RequestResync::new(f.deps.clone())
-            .execute(&actor(), false)
+            .execute(&actor(), ResyncOptions::default())
             .await
             .unwrap();
         assert_eq!(resync_waker.wakes(), 1);
@@ -576,7 +591,7 @@ mod tests {
     async fn resync_request_wakes_the_resync_loop() {
         let (f, waker, resync_waker, _) = setup_both();
         RequestResync::new(f.deps.clone())
-            .execute(&actor(), false)
+            .execute(&actor(), ResyncOptions::default())
             .await
             .unwrap();
         assert_eq!(resync_waker.wakes(), 1);
@@ -658,7 +673,13 @@ mod tests {
             },
         );
         let id = RequestResync::new(f.deps.clone())
-            .execute(&device_actor(), true)
+            .execute(
+                &device_actor(),
+                ResyncOptions {
+                    confirm_prune: true,
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
         assert_eq!(f.resync.state(suspended).prune.unwrap().accepted, Some(25));
@@ -715,7 +736,13 @@ mod tests {
             },
         );
         RequestResync::new(f.deps.clone())
-            .execute(&device_actor(), true)
+            .execute(
+                &device_actor(),
+                ResyncOptions {
+                    confirm_prune: true,
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
         assert_eq!(f.resync.state(f.id()).prune.unwrap().accepted, Some(25));
@@ -723,11 +750,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_with_sync_labels_stores_it() {
+        let (f, _, _) = setup();
+        RequestResync::new(f.deps.clone())
+            .execute(
+                &device_actor(),
+                ResyncOptions {
+                    sync_labels: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(f.resync.state(f.id()).sync_labels);
+    }
+
+    #[tokio::test]
+    async fn request_without_sync_labels_does_not_store_it() {
+        let (f, _, _) = setup();
+        RequestResync::new(f.deps.clone())
+            .execute(&device_actor(), ResyncOptions::default())
+            .await
+            .unwrap();
+        let state = f.resync.state(f.id());
+        assert!(state.requested_at.is_some());
+        assert!(!state.sync_labels);
+    }
+
+    #[tokio::test]
     async fn no_confirm_accepts_nothing() {
         let (f, _, _) = setup();
         let (suspended, _) = two_accounts(&f).await;
         RequestResync::new(f.deps.clone())
-            .execute(&device_actor(), false)
+            .execute(&device_actor(), ResyncOptions::default())
             .await
             .unwrap();
         assert_eq!(f.resync.state(suspended).prune.unwrap().accepted, None);

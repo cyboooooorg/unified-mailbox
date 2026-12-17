@@ -123,7 +123,7 @@ async fn round(deps: &Deps, stop: &WatchStop) -> bool {
 mod tests {
     use std::time::Duration;
 
-    use application::sync::{RequestResync, ResyncJob};
+    use application::sync::{RequestResync, ResyncJob, ResyncOptions};
     use domain::{AccountId, Actor, JobStatus, SystemTask};
 
     use super::*;
@@ -160,7 +160,7 @@ mod tests {
 
         async fn request(&self) -> domain::JobId {
             RequestResync::new(self.deps.clone())
-                .execute(&Actor::system(SystemTask::Sync), false)
+                .execute(&Actor::system(SystemTask::Sync), ResyncOptions::default())
                 .await
                 .unwrap()
         }

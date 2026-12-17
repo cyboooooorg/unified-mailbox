@@ -1,7 +1,7 @@
 //! Sync routes: the status of the loop, its pause, a manual sync and a
 //! full resync.
 
-use application::sync::SyncStatus;
+use application::sync::{ResyncOptions, SyncStatus};
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -111,6 +111,11 @@ pub struct ResyncRequest {
     /// `false`.
     #[serde(default)]
     pub confirm_prune: bool,
+    /// Make the label check walk every stored mail outside the trash
+    /// and the gone mails, and replace the label that disagrees with the
+    /// stored category. Defaults to `false`.
+    #[serde(default)]
+    pub sync_labels: bool,
 }
 
 /// Asks for a full resync of every account: each re-reads its mailbox's
@@ -119,7 +124,8 @@ pub struct ResyncRequest {
 /// category. Requests made before a resync round starts share one job, which takes one
 /// step per account and sums the accounts' counters (`new`, `moved`,
 /// `read`, `gone`, `back`, `inventory_cut`, `inventory_failed`,
-/// `labeled`, `adopted`, `classified`, `unclassified`, `simulated`,
+/// `labeled`, `relabeled` (labels replaced because they disagreed with
+/// the stored category), `adopted`, `classified`, `unclassified`, `simulated`,
 /// `label_failed`, `label_abandoned` (accounts whose label check ended
 /// without the classifier), then the prune's: `pruned` (rows removed from the
 /// index), `prune_waiting` (gone rows still within the 12 hour delay) and
@@ -133,6 +139,12 @@ pub struct ResyncRequest {
 /// checks still apply, and a run that finds more missing mails than were
 /// accepted suspends again. Without a body, or with `false`, nothing is
 /// accepted.
+///
+/// The optional body `{"sync_labels": true}` makes the label check walk
+/// every stored mail outside the trash and the gone mails, the stored
+/// category replacing a label that disagrees with it. It writes in dry-run
+/// too, sets at most 500 labels per pass and resumes over the next passes.
+/// A request made during a run applies to the next run.
 #[utoipa::path(post, path = "/sync/resync", operation_id = "request_resync",
     request_body(content = ResyncRequest, description = "Optional"),
     responses(
@@ -145,10 +157,13 @@ async fn request_resync(
     State(state): State<AppState>,
     body: Option<ApiJson<ResyncRequest>>,
 ) -> Result<(StatusCode, Json<JobStartedDto>), ApiError> {
-    let confirm_prune = body.is_some_and(|ApiJson(body)| body.confirm_prune);
+    let options = body.map_or_else(ResyncOptions::default, |ApiJson(body)| ResyncOptions {
+        confirm_prune: body.confirm_prune,
+        sync_labels: body.sync_labels,
+    });
     let id = state
         .request_resync
-        .execute(&device.actor(), confirm_prune)
+        .execute(&device.actor(), options)
         .await?;
     Ok((
         StatusCode::ACCEPTED,
