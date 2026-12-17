@@ -72,6 +72,8 @@ impl ResyncRepository for Store {
         struct Row {
             requested_at: Option<String>,
             classify: bool,
+            sync_labels: bool,
+            run_sync_labels: bool,
             started_at: Option<String>,
             inventoried_at: Option<String>,
             last_done_at: Option<String>,
@@ -89,7 +91,7 @@ impl ResyncRepository for Store {
             label_abandon_detail: Option<String>,
         }
         let row: Option<Row> = sqlx::query_as(
-            "SELECT requested_at, classify, started_at, inventoried_at, last_done_at, \
+            "SELECT requested_at, classify, sync_labels, run_sync_labels, started_at, inventoried_at, last_done_at, \
              label_after, prune_status, prune_at, prune_kept, prune_missing, prune_removed, \
              prune_waiting, prune_accepted, pruned_total, label_stalled_since, \
              label_abandon_cause, label_abandon_detail \
@@ -131,9 +133,8 @@ impl ResyncRepository for Store {
                         .ok_or_else(|| RepositoryError("stored abandon cause is invalid".into()))
                 })
                 .transpose()?,
-            // Stored by the next task; no column yet.
-            sync_labels: false,
-            run_sync_labels: false,
+            sync_labels: row.sync_labels,
+            run_sync_labels: row.run_sync_labels,
         })
     }
 
@@ -142,19 +143,22 @@ impl ResyncRepository for Store {
         account: AccountId,
         at: DateTime<Utc>,
         classify: bool,
+        sync_labels: bool,
     ) -> Result<(), RepositoryError> {
         // `SELECT … WHERE EXISTS`: an account deleted meanwhile is a no-op,
         // not a foreign key error.
         sqlx::query(
-            "INSERT INTO resync (account_id, requested_at, classify) \
-             SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ?1) \
+            "INSERT INTO resync (account_id, requested_at, classify, sync_labels) \
+             SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ?1) \
              ON CONFLICT (account_id) DO UPDATE SET \
              requested_at = excluded.requested_at, \
-             classify = classify OR excluded.classify",
+             classify = classify OR excluded.classify, \
+             sync_labels = sync_labels OR excluded.sync_labels",
         )
         .bind(account.get())
         .bind(to_db(at))
         .bind(classify)
+        .bind(sync_labels)
         .execute(self.write())
         .await
         .map_err(fail)?;
@@ -173,6 +177,8 @@ impl ResyncRepository for Store {
              ELSE label_abandon_cause END, \
              label_abandon_detail = CASE WHEN started_at IS NULL THEN NULL \
              ELSE label_abandon_detail END, \
+             run_sync_labels = CASE WHEN started_at IS NULL THEN sync_labels \
+             ELSE run_sync_labels END, \
              started_at = coalesce(started_at, excluded.started_at)",
         )
         .bind(account.get())
@@ -253,8 +259,9 @@ impl ResyncRepository for Store {
         sqlx::query(
             "UPDATE resync SET last_done_at = ?2, started_at = NULL, inventoried_at = NULL, \
              label_after = NULL, label_stalled_since = NULL, label_abandon_cause = NULL, \
-             label_abandon_detail = NULL, \
+             label_abandon_detail = NULL, run_sync_labels = 0, \
              classify = CASE WHEN requested_at <= ?2 THEN 0 ELSE classify END, \
+             sync_labels = CASE WHEN requested_at <= ?2 THEN 0 ELSE sync_labels END, \
              requested_at = CASE WHEN requested_at <= ?2 THEN NULL ELSE requested_at END \
              WHERE account_id = ?1",
         )
@@ -360,7 +367,7 @@ mod tests {
     #[tokio::test]
     async fn request_then_start_then_done_clears_the_request() {
         let (store, _dir, a) = store_with_account().await;
-        store.request(a, at(1), true).await.unwrap();
+        store.request(a, at(1), true, false).await.unwrap();
         store.start(a, at(2)).await.unwrap();
         assert_eq!(
             store.get(a).await.unwrap(),
@@ -423,7 +430,7 @@ mod tests {
         store.label_checkpoint(a, &full).await.unwrap();
         assert_eq!(store.get(a).await.unwrap(), ResyncState::default());
         // A request alone is not a run.
-        store.request(a, at(1), false).await.unwrap();
+        store.request(a, at(1), false, false).await.unwrap();
         store.label_checkpoint(a, &full).await.unwrap();
         let state = store.get(a).await.unwrap();
         assert_eq!(state.label_after, None);
@@ -564,7 +571,7 @@ mod tests {
         let (store, _dir, a) = store_with_account().await;
         store.start(a, at(1)).await.unwrap();
         stall_and_abandon(&store, a, at(2)).await;
-        store.request(a, at(3), true).await.unwrap();
+        store.request(a, at(3), true, false).await.unwrap();
         store.done(a, at(1), None).await.unwrap();
         store.start(a, at(4)).await.unwrap();
         let state = store.get(a).await.unwrap();
@@ -659,7 +666,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.get(a).await.unwrap(), ResyncState::default());
-        store.request(a, at(1), false).await.unwrap();
+        store.request(a, at(1), false, false).await.unwrap();
         store
             .label_checkpoint(a, &checkpoint(Some(7), None, None))
             .await
@@ -707,7 +714,7 @@ mod tests {
         store.inventoried(a, at(2)).await.unwrap();
         assert_eq!(store.get(a).await.unwrap(), ResyncState::default());
         // A requested but not started run is not a run either.
-        store.request(a, at(3), false).await.unwrap();
+        store.request(a, at(3), false, false).await.unwrap();
         store.inventoried(a, at(4)).await.unwrap();
         assert_eq!(store.get(a).await.unwrap().inventoried_at, None);
         store.close().await;
@@ -717,7 +724,7 @@ mod tests {
     async fn done_keeps_a_request_made_during_the_run() {
         let (store, _dir, a) = store_with_account().await;
         store.start(a, at(1)).await.unwrap();
-        store.request(a, at(2), true).await.unwrap();
+        store.request(a, at(2), true, false).await.unwrap();
         store.done(a, at(1), None).await.unwrap();
         assert_eq!(
             store.get(a).await.unwrap(),
@@ -734,7 +741,7 @@ mod tests {
     #[tokio::test]
     async fn done_clears_a_request_made_at_the_start() {
         let (store, _dir, a) = store_with_account().await;
-        store.request(a, at(1), true).await.unwrap();
+        store.request(a, at(1), true, false).await.unwrap();
         store.start(a, at(1)).await.unwrap();
         store.done(a, at(1), None).await.unwrap();
         let state = store.get(a).await.unwrap();
@@ -746,8 +753,8 @@ mod tests {
     #[tokio::test]
     async fn request_keeps_classify_true() {
         let (store, _dir, a) = store_with_account().await;
-        store.request(a, at(1), true).await.unwrap();
-        store.request(a, at(2), false).await.unwrap();
+        store.request(a, at(1), true, false).await.unwrap();
+        store.request(a, at(2), false, false).await.unwrap();
         let state = store.get(a).await.unwrap();
         assert!(state.classify);
         assert_eq!(state.requested_at, Some(at(2)));
@@ -755,9 +762,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_keeps_sync_labels_once_true() {
+        let (store, _dir, a) = store_with_account().await;
+        store.request(a, at(1), false, true).await.unwrap();
+        store.request(a, at(2), false, false).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert!(state.sync_labels);
+        assert!(!state.classify);
+        assert_eq!(state.requested_at, Some(at(2)));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn start_fixes_the_run_sync_flag() {
+        let (store, _dir, a) = store_with_account().await;
+        store.request(a, at(0), false, true).await.unwrap();
+        assert!(!store.get(a).await.unwrap().run_sync_labels);
+        store.start(a, at(1)).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert!(state.run_sync_labels);
+        assert!(state.sync_labels);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn sync_request_during_a_run_waits_for_the_next() {
+        let (store, _dir, a) = store_with_account().await;
+        store.request(a, at(0), false, false).await.unwrap();
+        store.start(a, at(1)).await.unwrap();
+        store.request(a, at(2), false, true).await.unwrap();
+        store.start(a, at(3)).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert!(!state.run_sync_labels);
+        assert!(state.sync_labels);
+        store.done(a, at(1), None).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert!(!state.run_sync_labels);
+        assert!(state.sync_labels);
+        store.start(a, at(4)).await.unwrap();
+        assert!(store.get(a).await.unwrap().run_sync_labels);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn done_clears_a_sync_request_made_before_the_run() {
+        let (store, _dir, a) = store_with_account().await;
+        store.request(a, at(0), false, true).await.unwrap();
+        store.start(a, at(1)).await.unwrap();
+        store.done(a, at(1), None).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert!(!state.sync_labels);
+        assert!(!state.run_sync_labels);
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn row_removed_with_its_account() {
         let (store, _dir, a) = store_with_account().await;
-        store.request(a, at(1), false).await.unwrap();
+        store.request(a, at(1), false, false).await.unwrap();
         sqlx::query("DELETE FROM accounts WHERE id = ?")
             .bind(a.get())
             .execute(store.write())
@@ -769,7 +831,7 @@ mod tests {
             .unwrap();
         assert_eq!(count, 0);
         // A write for the missing account does nothing.
-        store.request(a, at(2), true).await.unwrap();
+        store.request(a, at(2), true, false).await.unwrap();
         store.start(a, at(2)).await.unwrap();
         assert_eq!(store.get(a).await.unwrap(), ResyncState::default());
         store.close().await;

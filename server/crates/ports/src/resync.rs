@@ -13,18 +13,22 @@ pub trait ResyncRepository: Send + Sync {
     /// with the account's pruned total.
     async fn get(&self, account: AccountId) -> Result<ResyncState, RepositoryError>;
 
-    /// Records a request at `at`. `classify` is kept once true: an
-    /// automatic request never lowers a manual one.
+    /// Records a request at `at`. `classify` and `sync_labels` are each
+    /// kept once true: an automatic request never lowers a manual one.
+    /// `sync_labels` asks the run to check the labels of the whole
+    /// index, not only the sync window.
     async fn request(
         &self,
         account: AccountId,
         at: DateTime<Utc>,
         classify: bool,
+        sync_labels: bool,
     ) -> Result<(), RepositoryError>;
 
     /// Marks a run as started at `at`, with no label check cursor,
-    /// unless one is already in progress (its cursor is kept). The prune
-    /// state is left alone.
+    /// unless one is already in progress (its cursor is kept). A new run
+    /// fixes `run_sync_labels` to the stored `sync_labels`; a run in
+    /// progress keeps its own. The prune state is left alone.
     async fn start(&self, account: AccountId, at: DateTime<Utc>) -> Result<(), RepositoryError>;
 
     /// Records that the run's inventory is complete, at `at`: only when
@@ -54,9 +58,9 @@ pub trait ResyncRepository: Send + Sync {
     /// Ends the run begun at `started_at`: records it as the last one,
     /// clears the run's markers, the label check cursor, stall and
     /// abandon, writes `audit` (when given) in the same transaction, and clears
-    /// the request and its `classify` only when it was made at or before
-    /// `started_at` (a request made during the run stays). The prune
-    /// state is left alone.
+    /// the request, its `classify` and its `sync_labels` only when it was
+    /// made at or before `started_at` (a request made during the run
+    /// stays), and clears `run_sync_labels`. The prune state is left alone.
     async fn done(
         &self,
         account: AccountId,

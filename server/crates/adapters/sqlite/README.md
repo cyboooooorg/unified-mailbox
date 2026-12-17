@@ -272,6 +272,17 @@ environment variable.
 clears the request only when it was made at or before the run's start,
 so a request made during a run stays.
 
+The label sync option (0018) adds two flags: `sync_labels`, the
+request to check the labels of the whole index, and `run_sync_labels`,
+what the run in progress was started with. `request` keeps `sync_labels`
+once true; `start` copies it into `run_sync_labels` only when it begins
+a run (a run in progress keeps its own), so a request made during a run
+waits for the next one; `done` clears `run_sync_labels`, and
+`sync_labels` together with `classify` (request made at or before the
+run's start). `label_rows` takes an optional `since`: `None` reads the
+whole index with no `received_at` bound, and every row carries its
+`received_at`.
+
 The last prune (0015) is kept in columns, not JSON, for the `CHECK` on
 the status: `prune_status` (`done`, `suspended` or `skipped`),
 `prune_at`, `prune_kept`, `prune_missing`, `prune_removed`,

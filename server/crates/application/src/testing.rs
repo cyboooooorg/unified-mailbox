@@ -1427,7 +1427,7 @@ mod tests {
         use ports::ResyncRepository;
         let repo = InMemoryResync::new();
         let a = AccountId::new(1);
-        repo.request(a, at(1), true).await.unwrap();
+        repo.request(a, at(1), true, false).await.unwrap();
         repo.start(a, at(2)).await.unwrap();
         repo.start(a, at(3)).await.unwrap();
         assert_eq!(repo.state(a).started_at, Some(at(2)));
@@ -1657,7 +1657,7 @@ mod tests {
         let repo = InMemoryResync::new();
         let a = AccountId::new(1);
         repo.start(a, at(1)).await.unwrap();
-        repo.request(a, at(2), true).await.unwrap();
+        repo.request(a, at(2), true, false).await.unwrap();
         repo.done(a, at(1), None).await.unwrap();
         assert_eq!(
             repo.state(a),
@@ -1675,7 +1675,7 @@ mod tests {
         use ports::ResyncRepository;
         let repo = InMemoryResync::new();
         let a = AccountId::new(1);
-        repo.request(a, at(1), true).await.unwrap();
+        repo.request(a, at(1), true, false).await.unwrap();
         repo.start(a, at(1)).await.unwrap();
         repo.done(a, at(1), None).await.unwrap();
         assert_eq!(repo.state(a).requested_at, None);
@@ -1687,8 +1687,8 @@ mod tests {
         use ports::ResyncRepository;
         let repo = InMemoryResync::new();
         let a = AccountId::new(1);
-        repo.request(a, at(1), true).await.unwrap();
-        repo.request(a, at(2), false).await.unwrap();
+        repo.request(a, at(1), true, false).await.unwrap();
+        repo.request(a, at(2), false, false).await.unwrap();
         assert!(repo.state(a).classify);
         assert_eq!(repo.state(a).requested_at, Some(at(2)));
     }
@@ -2859,7 +2859,7 @@ impl MailRepository for InMemoryMails {
     async fn label_rows(
         &self,
         account: AccountId,
-        since: DateTime<Utc>,
+        since: Option<DateTime<Utc>>,
         after: Option<MailId>,
         up_to: MailId,
         limit: usize,
@@ -2877,7 +2877,7 @@ impl MailRepository for InMemoryMails {
                 || pending
                 || now.gone_since.is_some()
                 || now.location == Location::Trash
-                || mail.meta.received_at < since
+                || since.is_some_and(|since| mail.meta.received_at < since)
                 || after.is_some_and(|after| id.get() <= after.get())
                 || id.get() > up_to.get()
             {
@@ -2892,6 +2892,7 @@ impl MailRepository for InMemoryMails {
                 subject: mail.meta.subject.clone(),
                 ai_outcome: Some(mail.ai_outcome),
                 ai_tried_at: mail.ai_tried_at,
+                received_at: mail.meta.received_at,
             });
         }
         rows.sort_by_key(|r| r.id.get());
@@ -3919,6 +3920,7 @@ impl ports::ResyncRepository for InMemoryResync {
         account: AccountId,
         at: DateTime<Utc>,
         classify: bool,
+        sync_labels: bool,
     ) -> Result<(), RepositoryError> {
         if let Some(error) = self.fail_next_request.lock().unwrap().take() {
             return Err(error);
@@ -3927,6 +3929,7 @@ impl ports::ResyncRepository for InMemoryResync {
         let state = map.entry(account).or_default();
         state.requested_at = Some(at);
         state.classify |= classify;
+        state.sync_labels |= sync_labels;
         Ok(())
     }
 
@@ -3938,6 +3941,7 @@ impl ports::ResyncRepository for InMemoryResync {
         let state = map.entry(account).or_default();
         if state.started_at.is_none() {
             state.started_at = Some(at);
+            state.run_sync_labels = state.sync_labels;
             state.label_after = None;
             state.label_stalled_since = None;
             state.label_abandoned = None;
@@ -4008,6 +4012,7 @@ impl ports::ResyncRepository for InMemoryResync {
         state.last_done_at = Some(started_at);
         state.started_at = None;
         state.inventoried_at = None;
+        state.run_sync_labels = false;
         state.label_after = None;
         state.label_stalled_since = None;
         state.label_abandoned = None;
@@ -4017,6 +4022,7 @@ impl ports::ResyncRepository for InMemoryResync {
         if state.requested_at.is_some_and(|at| at <= started_at) {
             state.requested_at = None;
             state.classify = false;
+            state.sync_labels = false;
         }
         Ok(())
     }
@@ -4173,7 +4179,7 @@ mod label_fakes_tests {
             .gone_since = Some(t0());
         let account = AccountId::new(1);
         let rows = repo
-            .label_rows(account, t0(), None, MailId::new(i64::MAX), 10)
+            .label_rows(account, Some(t0()), None, MailId::new(i64::MAX), 10)
             .await
             .unwrap();
         assert_eq!(
@@ -4181,22 +4187,53 @@ mod label_fakes_tests {
             [inbox, archive]
         );
         let page = repo
-            .label_rows(account, t0(), Some(inbox), MailId::new(i64::MAX), 1)
+            .label_rows(account, Some(t0()), Some(inbox), MailId::new(i64::MAX), 1)
             .await
             .unwrap();
         assert_eq!(page.iter().map(|r| r.id).collect::<Vec<_>>(), [archive]);
         let later = t0() + chrono::TimeDelta::seconds(1);
         assert!(
-            repo.label_rows(account, later, None, MailId::new(i64::MAX), 10)
+            repo.label_rows(account, Some(later), None, MailId::new(i64::MAX), 10)
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            repo.label_rows(AccountId::new(2), t0(), None, MailId::new(i64::MAX), 10)
-                .await
-                .unwrap()
-                .is_empty()
+            repo.label_rows(
+                AccountId::new(2),
+                Some(t0()),
+                None,
+                MailId::new(i64::MAX),
+                10
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn label_rows_without_since_has_no_date_bound() {
+        let repo = InMemoryMails::new();
+        let inbox = store(&repo, "m1", Location::Inbox).await;
+        let later = t0() + chrono::TimeDelta::seconds(1);
+        let rows = repo
+            .label_rows(AccountId::new(1), None, None, MailId::new(i64::MAX), 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [inbox]);
+        assert_eq!(rows[0].received_at, t0());
+        assert!(
+            repo.label_rows(
+                AccountId::new(1),
+                Some(later),
+                None,
+                MailId::new(i64::MAX),
+                10
+            )
+            .await
+            .unwrap()
+            .is_empty()
         );
     }
 
@@ -4207,7 +4244,7 @@ mod label_fakes_tests {
         let second = store(&repo, "m2", Location::Inbox).await;
         let _third = store(&repo, "m3", Location::Inbox).await;
         let rows = repo
-            .label_rows(AccountId::new(1), t0(), None, second, 10)
+            .label_rows(AccountId::new(1), Some(t0()), None, second, 10)
             .await
             .unwrap();
         assert_eq!(
@@ -4455,7 +4492,13 @@ mod label_fakes_tests {
         let at = t0() + TimeDelta::hours(1);
         repo.set_ai_memory(seeded, AiOutcome::Failed, Some(at));
         let rows = repo
-            .label_rows(AccountId::new(1), t0(), None, MailId::new(i64::MAX), 10)
+            .label_rows(
+                AccountId::new(1),
+                Some(t0()),
+                None,
+                MailId::new(i64::MAX),
+                10,
+            )
             .await
             .unwrap();
         let seen: Vec<_> = rows

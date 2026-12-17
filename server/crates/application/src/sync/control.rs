@@ -175,7 +175,12 @@ impl RequestResync {
             let (id, progress) = self.register(&accounts, now).await?;
             let mut failed = Vec::new();
             for &account in &accounts {
-                if deps.resync.request(account, now, true).await.is_err() {
+                if deps
+                    .resync
+                    .request(account, now, true, false)
+                    .await
+                    .is_err()
+                {
                     failed.push(account);
                 }
             }

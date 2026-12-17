@@ -661,7 +661,7 @@ mod tests {
         let t1 = t0() - hours(2);
         let t2 = t0() - hours(1);
         f.resync.start(f.id(), t1).await.unwrap();
-        f.resync.request(f.id(), t2, false).await.unwrap();
+        f.resync.request(f.id(), t2, false, false).await.unwrap();
         round(&f).await.unwrap();
         assert_eq!(inventories(&f), 1);
         let state = f.resync.state(f.id());
@@ -682,7 +682,7 @@ mod tests {
         f.deps.sync_policy.resync_interval = None;
         round(&f).await.unwrap();
         assert_eq!(inventories(&f), 0);
-        f.resync.request(f.id(), t0(), false).await.unwrap();
+        f.resync.request(f.id(), t0(), false, false).await.unwrap();
         round(&f).await.unwrap();
         assert_eq!(inventories(&f), 1);
     }
@@ -942,7 +942,7 @@ mod tests {
             },
         );
         assert_eq!(kind(&f).await, checking_labels(started, false));
-        f.resync.request(f.id(), t0(), true).await.unwrap();
+        f.resync.request(f.id(), t0(), true, false).await.unwrap();
         assert_eq!(kind(&f).await, checking_labels(started, true));
         f.classifier.push(answer("work"));
         round(&f).await.unwrap();
@@ -981,7 +981,7 @@ mod tests {
     #[tokio::test]
     async fn requested_run_classifies_from_its_first_pass() {
         let f = checking().await;
-        f.resync.request(f.id(), t0(), true).await.unwrap();
+        f.resync.request(f.id(), t0(), true, false).await.unwrap();
         assert_eq!(
             kind(&f).await,
             PassKind::Full {

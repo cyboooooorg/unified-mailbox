@@ -534,7 +534,7 @@ impl<'a> Run<'a> {
             let rows = self
                 .deps
                 .mails
-                .label_rows(self.account.id, since, self.after, up_to, PAGE)
+                .label_rows(self.account.id, Some(since), self.after, up_to, PAGE)
                 .await?;
             for row in &rows {
                 if stop.stopped() {
