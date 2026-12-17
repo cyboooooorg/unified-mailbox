@@ -263,17 +263,17 @@ pub trait MailProvider: Send + Sync {
     /// mail appears once; the caller tells live keys from the label of a
     /// deleted tag.
     ///
-    /// A provider may cap the listing (Gmail: 100,000 ids per tag label);
-    /// a listing cut by its cap is returned as far as it goes and logged
-    /// as a warning, without mail ids, and `complete` is `false`: a mail
-    /// absent from such a listing may carry a tag, and the caller
-    /// concludes nothing for it.
+    /// A provider may cap the listing (Gmail: 1,000,000 ids per listing,
+    /// the tag labels together); a listing cut by its cap is returned as
+    /// far as it goes and logged as a warning, without mail ids, and
+    /// `complete` is `false`: a mail absent from such a listing may carry
+    /// a tag, and the caller concludes nothing for it.
     async fn tagged(&self) -> Result<Tagged, MailProviderError>;
 
     /// The ids of the locked mails, wherever they are: inbox, archive,
     /// spam and trash.
     ///
-    /// A provider may cap the listing (Gmail: 100,000 ids); a listing cut
+    /// A provider may cap the listing (Gmail: 1,000,000 ids); a listing cut
     /// by its cap is returned as far as it goes with `complete: false`
     /// and logged as a warning, without mail ids. A caller must not treat
     /// an absent id as unlocked when the listing is not complete.

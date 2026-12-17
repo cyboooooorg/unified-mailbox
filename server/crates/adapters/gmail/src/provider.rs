@@ -21,9 +21,11 @@ use crate::{GmailConnector, StoredCredentials, message};
 
 /// Gmail's page size limit for `messages.list`.
 const PAGE_SIZE: usize = 500;
-/// How many ids `tagged` and `locked_ids` read per label; past it the
-/// listing is cut and a warning logged.
-const LABEL_LIMIT: usize = 100_000;
+/// How many ids `tagged` (all its labels together) and `locked_ids`
+/// read per listing; past it the listing is cut and a warning logged.
+/// At 5 quota units per page of 500, a listing costs about 10,000 units
+/// at the guard.
+const LISTING_LIMIT: usize = 1_000_000;
 /// Gmail's `batchModify` limit of ids per call.
 const BATCH_LIMIT: usize = 1_000;
 const MESSAGES_PATH: &str = "gmail/v1/users/me/messages";
@@ -244,21 +246,27 @@ impl GmailProvider {
         self.send(request).await.map(|_| ())
     }
 
-    async fn ids_of_label(&self, label_id: &str) -> Result<(Vec<String>, bool), MailProviderError> {
+    /// The ids under `label_id`, at most `limit`; `false` when the label
+    /// has more. The caller logs a cut.
+    async fn ids_of_label(
+        &self,
+        label_id: &str,
+        limit: usize,
+    ) -> Result<(Vec<String>, bool), MailProviderError> {
         let query = ListQuery {
             q: None,
             label_id: Some(label_id.to_owned()),
             include_spam_trash: true,
         };
-        let (ids, complete) = self.list_ids(&query, LABEL_LIMIT).await?;
-        if !complete {
-            tracing::warn!(
-                account = self.account.get(),
-                limit = LABEL_LIMIT,
-                "gmail_label_listing_cut"
-            );
-        }
-        Ok((ids, complete))
+        self.list_ids(&query, limit).await
+    }
+
+    fn log_listing_cut(&self) {
+        tracing::warn!(
+            account = self.account.get(),
+            limit = LISTING_LIMIT,
+            "gmail_label_listing_cut"
+        );
     }
 }
 
@@ -434,9 +442,14 @@ impl MailProvider for GmailProvider {
         let mut at: HashMap<String, usize> = HashMap::new();
         let mut tagged: Vec<(ProviderMailId, Vec<String>)> = Vec::new();
         let mut complete = true;
+        let mut left = LISTING_LIMIT;
         for (label, key) in self.labels.tag_labels().await? {
-            let (ids, label_complete) = self.ids_of_label(&label.id).await?;
-            complete &= label_complete;
+            if left == 0 {
+                complete = false;
+                break;
+            }
+            let (ids, label_complete) = self.ids_of_label(&label.id, left).await?;
+            left -= ids.len();
             for id in ids {
                 let Ok(mail_id) = ProviderMailId::new(id.as_str()) else {
                     continue;
@@ -449,6 +462,13 @@ impl MailProvider for GmailProvider {
                     }
                 }
             }
+            if !label_complete {
+                complete = false;
+                break;
+            }
+        }
+        if !complete {
+            self.log_listing_cut();
         }
         Ok(Tagged {
             items: tagged,
@@ -463,7 +483,10 @@ impl MailProvider for GmailProvider {
                 complete: true,
             });
         };
-        let (ids, complete) = self.ids_of_label(&lock).await?;
+        let (ids, complete) = self.ids_of_label(&lock, LISTING_LIMIT).await?;
+        if !complete {
+            self.log_listing_cut();
+        }
         Ok(LockedIds {
             ids: ids
                 .into_iter()

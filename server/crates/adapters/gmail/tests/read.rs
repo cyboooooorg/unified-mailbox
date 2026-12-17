@@ -1022,18 +1022,103 @@ async fn tagged_reports_every_tag_of_a_mail() {
     }
 }
 
+/// 500 distinct invented ids, the page every long listing repeats.
+fn long_page(prefix: &str) -> String {
+    let page: Vec<String> = (0..500).map(|i| format!("{prefix}{i:03x}")).collect();
+    let page: Vec<&str> = page.iter().map(String::as_str).collect();
+    ids_with_token(&page, "next")
+}
+
+/// Lists `label` as `pages` pages of the same 500 ids chained by
+/// tokens, the last one without a token; `pages: None` never ends.
+async fn mount_long_label(server: &MockServer, label: &str, prefix: &str, pages: Option<u64>) {
+    let with_token = long_page(prefix);
+    let mut last: Value = serde_json::from_str(&with_token).unwrap();
+    last.as_object_mut().unwrap().remove("nextPageToken");
+    let first = Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param("labelIds", label))
+        .and(query_param_is_missing("pageToken"))
+        .respond_with(json(200, &with_token));
+    first.mount(server).await;
+    let mut more = Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param("labelIds", label))
+        .and(query_param("pageToken", "next"))
+        .respond_with(json(200, &with_token))
+        .with_priority(1);
+    if let Some(pages) = pages {
+        more = more.up_to_n_times(pages - 2);
+        Mock::given(method("GET"))
+            .and(path(LIST_PATH))
+            .and(query_param("labelIds", label))
+            .and(query_param("pageToken", "next"))
+            .respond_with(json(200, &last.to_string()))
+            .with_priority(2)
+            .mount(server)
+            .await;
+    }
+    more.mount(server).await;
+}
+
+fn capture_logs() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    (logs, guard)
+}
+
+fn logged(logs: &LogBuffer) -> String {
+    String::from_utf8(logs.0.lock().unwrap().clone()).unwrap()
+}
+
+async fn requests_for(env: &Env, label: &str) -> usize {
+    env.server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r.url
+                .query()
+                .is_some_and(|q| q.contains(&format!("labelIds={label}")))
+        })
+        .count()
+}
+
 #[tokio::test]
-async fn tagged_reports_a_cut_label() {
+async fn tagged_reads_a_label_past_100_000() {
+    let (logs, _guard) = capture_logs();
     let env = env().await;
     let provider = open(&env).await;
     mount_labels(&env.server).await;
-    // The tag label `Label_9` has more pages than the 100,000-id cap.
-    let page: Vec<String> = (0..500).map(|i| format!("tg{i:03x}")).collect();
-    let page: Vec<&str> = page.iter().map(String::as_str).collect();
+    // 203 pages: 101,500 ids read, past the former 100,000 cut.
+    mount_long_label(&env.server, "Label_9", "tg", Some(203)).await;
+    mount_empty_label_listings(&env.server).await;
+
+    let tagged = provider.tagged().await.unwrap();
+
+    assert!(tagged.complete);
+    assert_eq!(tagged.items.len(), 500);
+    assert_eq!(requests_for(&env, "Label_9").await, 203);
+    assert!(logged(&logs).is_empty());
+}
+
+#[tokio::test]
+async fn tagged_stops_at_the_listing_guard() {
+    let (logs, _guard) = capture_logs();
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+    mount_long_label(&env.server, "Label_9", "tg", None).await;
     Mock::given(method("GET"))
         .and(path(LIST_PATH))
-        .and(query_param("labelIds", "Label_9"))
-        .respond_with(json(200, &ids_with_token(&page, "next")))
+        .and(query_param("labelIds", "Label_10"))
+        .respond_with(json(200, "{}"))
+        .expect(0)
         .mount(&env.server)
         .await;
     mount_empty_label_listings(&env.server).await;
@@ -1043,6 +1128,50 @@ async fn tagged_reports_a_cut_label() {
     // The mock repeats its page: `tagged` keeps each id once.
     assert_eq!(tagged.items.len(), 500);
     assert!(!tagged.complete);
+    let logs = logged(&logs);
+    assert_eq!(logs.matches("gmail_label_listing_cut").count(), 1, "{logs}");
+    assert!(!logs.contains("tg0"), "no mail id in the log: {logs}");
+}
+
+#[tokio::test]
+async fn tagged_spent_guard_with_labels_left_is_cut() {
+    let (logs, _guard) = capture_logs();
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+    // Exactly 1,000,000 ids read, the last page without a token.
+    mount_long_label(&env.server, "Label_9", "tg", Some(2_000)).await;
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param("labelIds", "Label_10"))
+        .respond_with(json(200, "{}"))
+        .expect(0)
+        .mount(&env.server)
+        .await;
+    mount_empty_label_listings(&env.server).await;
+
+    let tagged = provider.tagged().await.unwrap();
+
+    assert!(!tagged.complete);
+    let logs = logged(&logs);
+    assert_eq!(logs.matches("gmail_label_listing_cut").count(), 1, "{logs}");
+}
+
+#[tokio::test]
+async fn tagged_guard_reached_on_the_last_label_is_complete() {
+    let (logs, _guard) = capture_logs();
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+    // `Label_13` sorts last among the tag labels.
+    mount_long_label(&env.server, "Label_13", "tg", Some(2_000)).await;
+    mount_empty_label_listings(&env.server).await;
+
+    let tagged = provider.tagged().await.unwrap();
+
+    assert!(tagged.complete);
+    assert_eq!(tagged.items.len(), 500);
+    assert!(logged(&logs).is_empty());
 }
 
 #[tokio::test]
@@ -1199,32 +1328,32 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
 }
 
 #[tokio::test]
-async fn locked_ids_cut_at_the_cap_is_logged() {
-    let logs = LogBuffer::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(logs.clone())
-        .with_max_level(tracing::Level::WARN)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+async fn locked_ids_reads_past_100_000() {
     let env = env().await;
     let provider = open(&env).await;
     mount_labels(&env.server).await;
-    // The lock label `Label_11` has more pages than the 100,000-id cap.
-    let page: Vec<String> = (0..500).map(|i| format!("lk{i:03x}")).collect();
-    let page: Vec<&str> = page.iter().map(String::as_str).collect();
-    Mock::given(method("GET"))
-        .and(path(LIST_PATH))
-        .and(query_param("labelIds", "Label_11"))
-        .respond_with(json(200, &ids_with_token(&page, "next")))
-        .mount(&env.server)
-        .await;
+    mount_long_label(&env.server, "Label_11", "lk", Some(203)).await;
 
     let locked = provider.locked_ids().await.unwrap();
 
-    assert_eq!(locked.ids.len(), 100_000);
+    assert_eq!(locked.ids.len(), 101_500);
+    assert!(locked.complete);
+}
+
+#[tokio::test]
+async fn locked_ids_stops_at_the_listing_guard() {
+    let (logs, _guard) = capture_logs();
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+    mount_long_label(&env.server, "Label_11", "lk", None).await;
+
+    let locked = provider.locked_ids().await.unwrap();
+
+    assert_eq!(locked.ids.len(), 1_000_000);
     assert!(!locked.complete);
-    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-    assert!(logs.contains("gmail_label_listing_cut"), "{logs}");
+    let logs = logged(&logs);
+    assert_eq!(logs.matches("gmail_label_listing_cut").count(), 1, "{logs}");
     assert!(!logs.contains("lk0"), "no mail id in the log: {logs}");
 }
 

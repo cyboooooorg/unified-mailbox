@@ -298,7 +298,7 @@ sync.
   server is written to the mailbox. In dry-run mode the mailbox is
   read but no lock is written to it (the change goes out once the mode
   is active); the webmail's changes are still taken. A Gmail listing
-  cut at 100,000 locked mails never unlocks anything: a mail missing
+  cut at the guard of 1,000,000 ids never unlocks anything: a mail missing
   from it is left as it is. A locked mail missing from a complete
   listing is looked up in the mailbox first: it is unlocked only when
   the mailbox still has it. A locked mail deleted for good is marked
@@ -450,7 +450,7 @@ sync.
   `classification_abandoned` entry (actor `system:sync`, details
   `cause` (`permanent` or `stalled`), `unclassified` and `classifier`),
   so the daily resync can start again. A label listing that fails or is cut
-  at its cap never reads a mail as unlabelled. On Gmail, the check adds
+  at the listing guard (1,000,000 ids) never reads a mail as unlabelled. On Gmail, the check adds
   one listing per tag: about 1,000 quota units for ten `Mailbot/*`
   labels on 100,000 mails, and 5 units per re-applied label.
 - The sync and the resync stop cleanly with the server: mails in

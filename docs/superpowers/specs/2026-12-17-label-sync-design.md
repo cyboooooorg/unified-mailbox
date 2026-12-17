@@ -235,7 +235,7 @@ pass was a sync.
 
 ## Bounds and quota
 
-Gmail costs: `messages.list` and `messages.modify` 5 units each; 15,000
+Gmail costs: `messages.list` and `messages.modify` 5 units each; 6,000
 units per user per minute. The listing pages hold 500 ids; the label
 list is cached.
 
@@ -253,9 +253,9 @@ list is cached.
 - Known limit lifted: `tagged()` now reports every tag key of a mail,
   so the sync cleans a mail carrying its category's label and another
   one; see `2026-12-17-label-listing-limits-design.md`.
-- Known limit, unchanged: a label on more than 100,000 mails
-  (`LABEL_LIMIT`) cuts the listing; unlisted mails read as `Unknown`
-  and are left.
+- Known limit: a listing cut at the guard of 1,000,000 ids
+  (`LISTING_LIMIT`; see `2026-12-17-label-listing-limits-design.md`)
+  leaves the unlisted mails as `Unknown`, and they are left.
 
 ## Tests
 

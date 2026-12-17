@@ -87,20 +87,21 @@ The adapter writes only these labels, creating them on first use:
 Only names starting with `Mailbot/`, and `Mailbot` itself, are the
 tool's own: `folders()` lists every other user label.
 
-`tagged` and `locked_ids` read at most 100,000 ids per label. A label
-with more is cut there and logged as the warning
-`gmail_label_listing_cut`, with the account id and the cap, never a mail
-id.
+`tagged` and `locked_ids` read at most 1,000,000 ids per listing: the
+tag labels together for `tagged`, the lock label alone for `locked_ids`.
+Pages hold 500 ids at 5 quota units each, so a listing costs about
+10,000 units at the guard. A listing that reaches it is cut and logged
+once as the warning `gmail_label_listing_cut`, with the account id and
+the guard, never a mail id.
 
 `locked_ids` returns the ids with a `complete` flag: `false` when the
-label was cut at the cap, so a caller does not read an absent id as
+listing was cut at the guard, so a caller does not read an absent id as
 unlocked.
 
-`tagged` returns the same flag: `false` when any tag label was cut at the
-cap, so a caller does not read a mail absent from the listing as untagged.
-A mail under several `Mailbot/*` labels is returned once, with the first
-one (in name order) whose key is among the keys asked, else the first
-one.
+`tagged` returns the same flag: `false` when the guard cut a tag label
+or left a tag label unread, so a caller does not read a mail absent
+from the listing as untagged. A mail under several `Mailbot/*` labels is
+returned once, with the key of each.
 
 `inventory(limit)` lists every message id of the mailbox with its place
 and read state, without fetching a mail: one `messages.list` per
