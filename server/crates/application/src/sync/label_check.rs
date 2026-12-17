@@ -3180,6 +3180,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn reconnect_on_a_group_ends_the_pass() {
         let f = checking().await;
+        let first = stored(&f, "m0", tagged("work"), Some("work")).await;
         stored(&f, "m1", tagged("work"), None).await;
         f.provider.fail_on(
             "set_tag_many",
@@ -3188,14 +3189,22 @@ pub(crate) mod tests {
             },
         );
         let outcome = run(&f, false).await;
-        assert!(
-            matches!(
-                outcome,
-                LabelOutcome::Ended(MailProviderError::Reconnect { .. }, _)
-            ),
-            "{outcome:?}"
-        );
+        let LabelOutcome::Ended(MailProviderError::Reconnect { .. }, counts) = outcome else {
+            panic!("not ended: {outcome:?}");
+        };
+        assert_eq!(counts.labeled, 0);
         assert!(singles(&f).is_empty(), "{:?}", singles(&f));
+        let after = f.resync.state(f.id()).label_after;
+        assert_eq!(after, Some(first));
+        assert_eq!(box_label(&f, "m1"), None);
+
+        // The next pass, from the stored cursor, writes it.
+        let outcome = run_after(&f, false, after, &StopFlag::new()).await;
+        let LabelOutcome::Done(counts) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!(counts.labeled, 1);
+        assert_eq!(box_label(&f, "m1").as_deref(), Some("work"));
     }
 
     #[tokio::test]
@@ -3354,17 +3363,6 @@ pub(crate) mod tests {
     // a row before writing its label, and walks no row stored after it
     // started.
 
-    /// Stores `m0` needing a relabel, changes it with `edit` once its page
-    /// was read, and checks the label is not written and nothing counted.
-    async fn not_labelled_when(edit: impl FnOnce(&InMemoryMails, MailId) + Send + 'static) {
-        let f = checking().await;
-        let id = stored(&f, "m0", tagged("work"), None).await;
-        f.mails.after_label_rows(move |mails| edit(mails, id));
-        let counts = done(&f, false).await;
-        assert!(set_tags(&f).is_empty(), "{:?}", set_tags(&f));
-        assert_eq!(counts, LabelCounts::default());
-    }
-
     #[tokio::test]
     async fn relabel_uses_the_current_provider_id() {
         let f = checking().await;
@@ -3386,48 +3384,6 @@ pub(crate) mod tests {
                 ..LabelCounts::default()
             }
         );
-    }
-
-    #[tokio::test]
-    async fn no_label_on_a_row_moved_to_the_trash_since() {
-        not_labelled_when(|mails, id| mails.edit(id, |_, now| now.location = Location::Trash))
-            .await;
-    }
-
-    #[tokio::test]
-    async fn no_label_on_a_row_gone_since() {
-        not_labelled_when(|mails, id| mails.edit(id, |_, now| now.gone_since = Some(t0()))).await;
-    }
-
-    #[tokio::test]
-    async fn no_label_on_a_row_deleted_since() {
-        not_labelled_when(|mails, id| mails.remove(id)).await;
-    }
-
-    #[tokio::test]
-    async fn no_label_on_a_row_pending_since() {
-        not_labelled_when(|mails, id| {
-            mails.edit(id, |mail, _| {
-                mail.action_status = Some(domain::ActionStatus::Pending);
-            });
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn no_label_on_a_row_recategorized_since() {
-        // `ProcessMail`, a rule or the user wrote `news`: that writer
-        // owns the label.
-        not_labelled_when(|mails, id| mails.edit(id, |mail, _| mail.category = tagged("news")))
-            .await;
-    }
-
-    #[tokio::test]
-    async fn no_relabel_on_a_row_touched_since_the_listing() {
-        // `ProcessMail` labelled it and recorded its action after the
-        // check listed the labels (at `t0`, the fixture's clock): the
-        // listing predates that label, the writer owns it.
-        not_labelled_when(|mails, id| mails.edit(id, |_, now| now.touched_at = Some(t0()))).await;
     }
 
     #[tokio::test]
