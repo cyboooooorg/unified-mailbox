@@ -683,3 +683,193 @@ async fn no_delete_is_ever_called() {
     provider.set_read(&mail(), true).await.unwrap();
     provider.set_read(&mail(), false).await.unwrap();
 }
+
+const BATCH_PATH: &str = "/gmail/v1/users/me/messages/batchModify";
+
+fn ids(count: usize) -> Vec<ProviderMailId> {
+    (0..count)
+        .map(|n| ProviderMailId::new(format!("m{n}")).unwrap())
+        .collect()
+}
+
+/// `batchModify` expecting exactly `body`, once, answering 204.
+async fn expect_batch_modify(server: &MockServer, body: Value) {
+    Mock::given(method("POST"))
+        .and(path(BATCH_PATH))
+        .and(body_json(body))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+async fn batch_bodies(server: &MockServer) -> Vec<Value> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == BATCH_PATH)
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn set_tag_many_sends_one_batch_modify() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server, LABELS).await;
+    expect_no_modify(&env.server).await;
+    expect_batch_modify(
+        &env.server,
+        json!({
+            "ids": ["m0", "m1"],
+            "addLabelIds": ["Label_9"],
+            "removeLabelIds": ["Label_10", "Label_13"],
+        }),
+    )
+    .await;
+
+    provider.set_tag_many(&ids(2), &tag("news")).await.unwrap();
+}
+
+#[tokio::test]
+async fn set_tag_many_creates_a_missing_tag_label() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server, LABELS).await;
+    Mock::given(method("POST"))
+        .and(path(LABELS_PATH))
+        .respond_with(json(
+            200,
+            r#"{"id":"Label_40","name":"Mailbot/personal","type":"user"}"#,
+        ))
+        .expect(1)
+        .mount(&env.server)
+        .await;
+    expect_batch_modify(
+        &env.server,
+        json!({
+            "ids": ["m0", "m1"],
+            "addLabelIds": ["Label_40"],
+            "removeLabelIds": ["Label_9", "Label_10", "Label_13"],
+        }),
+    )
+    .await;
+
+    provider
+        .set_tag_many(&ids(2), &tag("personal"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn set_tag_many_without_ids_sends_nothing() {
+    let env = env().await;
+    let provider = open(&env).await;
+
+    provider.set_tag_many(&[], &tag("news")).await.unwrap();
+
+    let requests = env.server.received_requests().await.unwrap();
+    assert!(requests.iter().all(|r| r.url.path() == "/token"));
+    assert!(post_paths(&env.server).await.is_empty());
+}
+
+#[tokio::test]
+async fn set_tag_many_splits_past_a_thousand() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server, LABELS).await;
+    Mock::given(method("POST"))
+        .and(path(BATCH_PATH))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&env.server)
+        .await;
+
+    provider
+        .set_tag_many(&ids(1_001), &tag("news"))
+        .await
+        .unwrap();
+
+    let bodies = batch_bodies(&env.server).await;
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0]["ids"].as_array().unwrap().len(), 1_000);
+    assert_eq!(bodies[0]["ids"][0], "m0");
+    assert_eq!(bodies[0]["ids"][999], "m999");
+    assert_eq!(bodies[1]["ids"], json!(["m1000"]));
+}
+
+#[tokio::test]
+async fn set_tag_many_sends_exactly_a_thousand_in_one_call() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server, LABELS).await;
+    Mock::given(method("POST"))
+        .and(path(BATCH_PATH))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&env.server)
+        .await;
+
+    provider
+        .set_tag_many(&ids(1_000), &tag("news"))
+        .await
+        .unwrap();
+
+    let bodies = batch_bodies(&env.server).await;
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["ids"].as_array().unwrap().len(), 1_000);
+}
+
+#[tokio::test]
+async fn set_tag_many_bad_id_is_not_found_without_a_request() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server, LABELS).await;
+    let bad = vec![mail(), ProviderMailId::new("a/b").unwrap()];
+
+    let result = provider.set_tag_many(&bad, &tag("news")).await;
+
+    assert!(matches!(result, Err(MailProviderError::NotFound)));
+    assert!(post_paths(&env.server).await.is_empty());
+}
+
+#[tokio::test]
+async fn set_tag_many_retries_a_rate_limit() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server, LABELS).await;
+    Mock::given(method("POST"))
+        .and(path(BATCH_PATH))
+        .respond_with(json(429, "{}"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&env.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(BATCH_PATH))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&env.server)
+        .await;
+
+    provider.set_tag_many(&ids(2), &tag("news")).await.unwrap();
+
+    assert_eq!(batch_bodies(&env.server).await.len(), 2);
+}
+
+#[tokio::test]
+async fn set_tag_many_stops_at_the_first_failed_chunk() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server, LABELS).await;
+    Mock::given(method("POST"))
+        .and(path(BATCH_PATH))
+        .respond_with(json(400, "{}"))
+        .mount(&env.server)
+        .await;
+
+    let result = provider.set_tag_many(&ids(1_001), &tag("news")).await;
+
+    assert!(matches!(result, Err(MailProviderError::Rejected { .. })));
+    assert_eq!(batch_bodies(&env.server).await.len(), 1);
+}
