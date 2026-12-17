@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
     AbandonCause, Account, ActionOrigin, Actor, AiOutcome, AuditAction, AuditEntry, AuditValue,
-    Category, Changes, LabelAbandon, LabelCheckpoint, LabelStep, Location, MailId, ProviderMailId,
-    Resource, SyncFolder, TagKey, box_tag, label_check_step, rejection_remembered,
+    Category, Changes, LabelAbandon, LabelCheckpoint, LabelScope, LabelStep, Location, MailId,
+    ProviderMailId, Resource, SyncFolder, TagKey, box_tag, label_check_step, rejection_remembered,
 };
 use ports::{
     LabelRow, MailProvider, MailProviderError, RepositoryError, StopSignal, StoredClassification,
@@ -552,8 +552,12 @@ impl<'a> Run<'a> {
                     TimeDelta::from_std(self.deps.sync_policy.label_retry)
                         .unwrap_or(TimeDelta::MAX),
                 );
-                let step =
-                    label_check_step(row.category.as_ref(), &found, self.classify, remembered);
+                let step = label_check_step(
+                    row.category.as_ref(),
+                    &found,
+                    LabelScope::check(self.classify),
+                    remembered,
+                );
                 let calls = self.classifications;
                 match self.step(row, step, stop).await? {
                     Step::Next => {
@@ -593,6 +597,7 @@ impl<'a> Run<'a> {
                 self.adopt(row, key).await?;
                 Ok(Step::Next)
             }
+            LabelStep::Replace(_) => Ok(Step::Next),
             LabelStep::Relabel(key) => self.relabel(row, &key).await,
             LabelStep::Classify => self.classify(row, stop).await,
         }

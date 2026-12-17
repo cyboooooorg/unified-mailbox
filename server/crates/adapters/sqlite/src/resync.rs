@@ -131,6 +131,9 @@ impl ResyncRepository for Store {
                         .ok_or_else(|| RepositoryError("stored abandon cause is invalid".into()))
                 })
                 .transpose()?,
+            // Stored by the next task; no column yet.
+            sync_labels: false,
+            run_sync_labels: false,
         })
     }
 

@@ -31,6 +31,10 @@ pub struct ResyncState {
     /// Why the label check of the run in progress stopped asking the
     /// classifier; `None` while it still does.
     pub label_abandoned: Option<LabelAbandon>,
+    /// The waiting request asks for a label sync.
+    pub sync_labels: bool,
+    /// The run in progress is a label sync.
+    pub run_sync_labels: bool,
 }
 
 /// Why a label check stopped asking the classifier. Not to be confused
