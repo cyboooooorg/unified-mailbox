@@ -714,7 +714,9 @@ impl<'a> Run<'a> {
                     return Ok(LabelOutcome::Cut(self.counts));
                 }
                 let found = box_tag(
-                    carried.get(&row.provider_id).map(String::as_str),
+                    carried
+                        .get(&row.provider_id)
+                        .map_or(&[][..], std::slice::from_ref),
                     &self.tags,
                     complete,
                 );
