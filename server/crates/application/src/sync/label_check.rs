@@ -160,9 +160,9 @@ enum Step {
 /// to the settled cursor (below) and stores how far it walked (the walked
 /// mark, [`domain::ResyncState::label_walked`]): the next pass replays
 /// the rows up to the mark, doing only their relabel (buffered and
-/// counted as usual; refused by the mode, it counts nothing), with no
-/// adoption, classification or other count, since the earlier pass did
-/// those. A replayed row whose write failed in a group settled before the
+/// counted as usual, `simulated` when the mode now refuses it: the
+/// earlier pass buffered it and counted nothing), with no adoption,
+/// classification or other count, since the earlier pass did those. A replayed row whose write failed in a group settled before the
 /// rewind was counted `label_failed` then, and again if it fails again.
 /// A classifier paused when a classifying check
 /// starts skips the pass without listing the labels, unless the check
@@ -401,8 +401,6 @@ struct Run<'a> {
     /// The walked mark the run state holds: the one given, then the last
     /// one written.
     stored_walked: Option<MailId>,
-    /// The row being stepped is replayed.
-    replaying: bool,
     /// The stall the run state held when the pass started.
     read_since: Option<DateTime<Utc>>,
     /// The stall last written this pass, if any.
@@ -461,7 +459,6 @@ impl<'a> Run<'a> {
             walked,
             reach: walked,
             stored_walked: walked,
-            replaying: false,
             read_since,
             written_since: None,
             abandon_stored,
@@ -741,12 +738,12 @@ impl<'a> Run<'a> {
                 // Walked by an earlier pass of the run, which counted it:
                 // only its relabel, maybe dropped with that pass's
                 // buffer, is done again.
-                self.replaying = self
+                let replaying = self
                     .walked
                     .is_some_and(|walked| row.id.get() <= walked.get());
                 let step = match step {
                     LabelStep::Relabel(_) | LabelStep::Replace(_) => step,
-                    _ if self.replaying => LabelStep::Nothing,
+                    _ if replaying => LabelStep::Nothing,
                     _ => step,
                 };
                 let calls = self.classifications;
@@ -848,10 +845,7 @@ impl<'a> Run<'a> {
             ActionOrigin::LabelCheck
         };
         if !self.mode.applies(origin) {
-            // A replayed row was counted by the pass that walked it.
-            if !self.replaying {
-                self.counts.simulated += 1;
-            }
+            self.counts.simulated += 1;
             return Ok(Step::Next);
         }
         let buffered: usize = self.buffer.values().map(Vec::len).sum();
@@ -4430,18 +4424,20 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn replayed_relabel_refused_by_the_mode_counts_nothing() {
+    async fn replayed_relabel_refused_by_the_mode_counts_simulated() {
         let f = checking().await;
         started(&f).await;
         stored(&f, "m1", tagged("work"), None).await;
         stored(&f, "m2", tagged("news"), Some("news")).await;
         f.provider.fail_on("set_tag_many", unavailable(None));
         let (outcome, _) = resume(&f, false).await.unwrap();
-        assert!(matches!(outcome, LabelOutcome::Ended(..)), "{outcome:?}");
-        // Dry-run from the next pass; a mail stored since, past the
-        // walked mark, is walked for the first time.
+        let LabelOutcome::Ended(_, first) = outcome else {
+            panic!("not ended: {outcome:?}");
+        };
+        // m1 was buffered, then dropped: counted nowhere yet.
+        assert_eq!(first, LabelCounts::default());
+        // The user switches to dry-run before the next pass.
         f.settings.store_mode(Mode::DryRun);
-        stored(&f, "m3", tagged("work"), None).await;
 
         let (outcome, _) = resume(&f, false).await.unwrap();
         let LabelOutcome::Done(second) = outcome else {
@@ -4454,7 +4450,7 @@ pub(crate) mod tests {
                 ..LabelCounts::default()
             }
         );
-        assert!(set_tags(&f).iter().all(|c| !c.contains("m3")));
+        assert_eq!(box_label(&f, "m1"), None);
     }
 
     #[tokio::test]

@@ -118,8 +118,8 @@ Decided with the user on 2026-12-17, one question at a time.
    user as the one sensible way.
 6. **Counters of rows walked again** (decided after the branch review).
    A rewind (below) makes the next pass walk rows the cut pass already
-   counted, so `unclassified`, `simulated` and fetch `label_failed`
-   would count twice.
+   counted, so `unclassified` and fetch `label_failed` would count
+   twice.
    - Chosen: the checkpoint also stores how far the walk went
      (`label_walked`); the rows up to it are replayed, doing only their
      pending relabel and counting nothing else. Counters stay exact, at
@@ -276,8 +276,10 @@ into the provider's limit is the adapter's job.
   - Every other step changes and counts nothing: `Unclassified` is not
     counted, `Adopt` and `Classify` are skipped (the earlier pass
     adopted, classified, or counted the row).
-  - A replayed relabel that `Mode::applies` refuses counts nothing (the
-    earlier pass counted it `simulated`).
+  - A replayed relabel that `Mode::applies` refuses counts `simulated`,
+    like any other row: within one pass the mode and the origin are
+    fixed, so the earlier pass buffered it and counted nothing (the
+    mode was switched to dry-run between the passes).
   - Once the stored cursor reaches `walked`, the field is cleared; it is
     cleared too when the run's label check ends or a new run starts,
     like the cursor.
@@ -407,8 +409,9 @@ label check, which keep their cases.
   - a stop raised before a group call ends the walk `Cut` with no call;
   - replay: after a pass ended with rows buffered and unclassified rows
     behind them, the next pass writes the buffered rows and the job's
-    `unclassified` counts each mail once; same for `simulated` in
-    dry-run; a replayed row is not adopted or sent to Claude again; the
+    `unclassified` counts each mail once; a replayed relabel refused by
+    a mode switched to dry-run between the passes counts `simulated`
+    once; a replayed row is not adopted or sent to Claude again; the
     stored `walked` is cleared once the cursor reaches it;
   - `sqlite`: the migration adds the column, a checkpoint writes and
     reads `label_walked`, and a new run clears it;

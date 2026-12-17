@@ -428,7 +428,7 @@ sync.
   it asks Claude about and after each page of mails, so a crash or a storage
   error costs at most the mail in flight. The saved place never passes a mail
   whose label is still waiting for its group: a pass stopped, or ended by
-  Gmail, before writing a group goes back to the first mail of that group,
+  the provider, before writing a group goes back to the first mail of that group,
   and also saves how far it went. The next pass walks the mails up to there
   again only to write their labels: it does not adopt, fetch, classify or
   count them a second time. A classifier still paused when a
