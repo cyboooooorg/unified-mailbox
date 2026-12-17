@@ -873,3 +873,26 @@ async fn set_tag_many_stops_at_the_first_failed_chunk() {
     assert!(matches!(result, Err(MailProviderError::Rejected { .. })));
     assert_eq!(batch_bodies(&env.server).await.len(), 1);
 }
+
+#[tokio::test]
+async fn set_tag_many_unauthorized_twice_is_reconnect() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server, LABELS).await;
+    Mock::given(method("POST"))
+        .and(path(BATCH_PATH))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&env.server)
+        .await;
+
+    let result = provider.set_tag_many(&ids(2), &tag("news")).await;
+
+    assert_eq!(
+        result,
+        Err(MailProviderError::Reconnect {
+            detail: "gmail_unauthorized".into()
+        })
+    );
+    // Once, then once more after the token refresh.
+    assert_eq!(batch_bodies(&env.server).await.len(), 2);
+}
