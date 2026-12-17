@@ -1897,10 +1897,11 @@ mod tests {
     #[tokio::test]
     async fn label_write_reconnect_keeps_the_run_and_its_cursor() {
         let f = checking().await;
-        let first = stored(&f, "m1", tagged("work"), None).await;
+        // m1 needs nothing; m2's group fails: the cursor stays before it.
+        let first = stored(&f, "m1", tagged("work"), Some("work")).await;
         stored(&f, "m2", tagged("work"), None).await;
         f.provider.fail_on(
-            "set_tag m2",
+            "set_tag_many",
             MailProviderError::Reconnect {
                 detail: "token_expired".to_owned(),
             },
@@ -1959,8 +1960,15 @@ mod tests {
         let f = checking().await;
         stored(&f, "m1", tagged("work"), None).await;
         stored(&f, "m2", tagged("news"), None).await;
+        // The `news` group fails, then m2 alone in the per-mail retry.
         f.provider.fail_on(
-            "set_tag",
+            "set_tag_many news",
+            MailProviderError::Failed {
+                detail: "boom".to_owned(),
+            },
+        );
+        f.provider.fail_on(
+            "set_tag m2",
             MailProviderError::Failed {
                 detail: "boom".to_owned(),
             },
@@ -2338,10 +2346,11 @@ mod tests {
     #[tokio::test]
     async fn reconnect_during_the_label_check_marks_the_account() {
         let f = checking().await;
-        let first = stored(&f, "m1", tagged("work"), None).await;
+        // m1 needs nothing; m2's group fails: the cursor stays before it.
+        let first = stored(&f, "m1", tagged("work"), Some("work")).await;
         stored(&f, "m2", tagged("work"), None).await;
         f.provider.fail_on(
-            "set_tag m2",
+            "set_tag_many",
             MailProviderError::Reconnect {
                 detail: "token_expired".to_owned(),
             },
@@ -2360,11 +2369,12 @@ mod tests {
     #[tokio::test]
     async fn unavailable_during_the_label_check_sets_retry_at() {
         let f = checking().await;
-        let first = stored(&f, "m1", tagged("work"), None).await;
+        // m1 needs nothing; m2's group fails: the cursor stays before it.
+        let first = stored(&f, "m1", tagged("work"), Some("work")).await;
         stored(&f, "m2", tagged("work"), None).await;
         let retry_at = t0() + hours(1);
         f.provider
-            .fail_on("set_tag m2", unavailable(Some(retry_at)));
+            .fail_on("set_tag_many", unavailable(Some(retry_at)));
         let report = pass(&f, due()).await;
         assert_eq!(report.resync.unwrap().status, ResyncStatus::Pending);
         assert_run_kept(&f);
