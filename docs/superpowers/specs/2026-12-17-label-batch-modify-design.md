@@ -45,8 +45,10 @@ and the number of passes, with no change to what gets written.
   default that loops over `set_tag`; their adapters may override it
   (Graph `$batch`, IMAP `UID STORE` over a set) when they come (#27,
   #28).
-- No API change: no new route, DTO, counter or SSE event.
-  `api/openapi.json` does not change.
+- No API change: no new route, DTO, counter or SSE event. Only the
+  description of `POST /api/v1/sync/resync` changes (its cap of 500
+  becomes 5,000), regenerated into `api/openapi.json` and the client's
+  types.
 
 ## Anti-goals
 
@@ -114,6 +116,19 @@ Decided with the user on 2026-12-17, one question at a time.
    tag K adds `Mailbot/K` and removes every other tag label, like
    `set_tag` today; the lock label is never touched. Agreed with the
    user as the one sensible way.
+6. **Counters of rows walked again** (decided after the branch review).
+   A rewind (below) makes the next pass walk rows the cut pass already
+   counted, so `unclassified`, `simulated` and fetch `label_failed`
+   would count twice.
+   - Chosen: the checkpoint also stores how far the walk went
+     (`label_walked`); the rows up to it are replayed, doing only their
+     pending relabel and counting nothing else. Counters stay exact, at
+     the cost of a migration.
+   - Rejected: documenting the overcount as a known limit (contradicts
+     "counters keep their meaning"; outages and restarts are common on a
+     large sync); flushing when the oldest buffered row is a page behind
+     (bounds the overcount without removing it, and costs quota on a
+     sparse mailbox).
 
 ## Decisions
 
@@ -211,10 +226,16 @@ into the provider's limit is the adapter's job.
   4. On `Reconnect` or `Unavailable`: the pass ends (`Step::Ended`),
      nothing counted for this group or the tags not yet flushed.
   5. On any other error: retry each mail of the group with `set_tag`.
+     Before each one, the row is read again (`label_target`) and the
+     guards of step 1 applied again, with its current provider id: the
+     retry can last minutes. A row the guards now skip counts nothing.
      `Ok` counts `labeled` or `relabeled`; `Reconnect` or `Unavailable`
      ends the pass; any other error counts `label_failed`. The stop
      signal is read before each mail of the retry: a stop ends the walk
      `Cut`, the mails already written stay counted.
+
+  The stop signal is also read before each group call (step 2): a stop
+  ends the walk `Cut`, the group left in the buffer.
 - **When to flush.** When a tag's buffer reaches 1,000 rows (the Gmail
   limit, so one call per flush and tag), at the cap (above), and at
   every end of the walk that is not `Cut` or `Ended`: `Done`, and every
@@ -243,10 +264,42 @@ into the provider's limit is the adapter's job.
   pins the settled cursor, so a pass killed or stopped late walks again
   from that row. The walk again reads local SQLite only, no provider
   call beyond the listing every pass already makes.
+- **Replay after a rewind.** Every checkpoint also stores `walked`, the
+  last row the walk passed (`after`), when the settled cursor is behind
+  it, and clears it otherwise. The next pass reads it with the cursor.
+  A row with an id up to `walked` is replayed: it was already handled
+  and counted by an earlier pass, except for its relabel, which may
+  have been dropped with the buffer.
+  - `LabelStep::Relabel` and `Replace` act as usual: buffered, written
+    at flush, counted `labeled` / `relabeled` / `label_failed`. A row
+    already written reads as tagged and is `Nothing`.
+  - Every other step changes and counts nothing: `Unclassified` is not
+    counted, `Adopt` and `Classify` are skipped (the earlier pass
+    adopted, classified, or counted the row).
+  - A replayed relabel that `Mode::applies` refuses counts nothing (the
+    earlier pass counted it `simulated`).
+  - Once the stored cursor reaches `walked`, the field is cleared; it is
+    cleared too when the run's label check ends or a new run starts,
+    like the cursor.
+  - Known limit: a replayed row whose write failed in a tag flushed
+    before the rewind was counted `label_failed` then, and is counted
+    again if it fails again.
 - The `touched_since` guard keeps the pass's `listed_at` as its bound,
   however long a row stayed in the buffer.
 - The `classify` path keeps calling `label()` and `set_tag` for its one
   mail, unchanged, outside the buffer and the cap.
+
+### `domain`, `ports`, `sqlite`: the walked mark
+
+- The run state carrying `label_after` (`domain/src/resync.rs`) gains
+  `label_walked: Option<MailId>`, and `ports::LabelCheckpoint` gains the
+  matching field, written like the other checkpoint fields (only when
+  it changes).
+- Migration `0019_label_walked.sql`:
+  `ALTER TABLE resync ADD COLUMN label_walked INTEGER;` (no foreign key,
+  like `label_after`). The sqlite adapter reads and writes it wherever
+  it does `label_after`, and clears both together.
+- The in-memory fake of the resync repository follows.
 
 ### Fakes and wrappers
 
@@ -349,6 +402,16 @@ label check, which keep their cases.
     `Ended`, the stored cursor is before the second tag's earliest row;
   - a stop during the per-mail retry ends the walk `Cut`, the mails
     already written counted;
+  - a row changed between the group failure and its per-mail retry is
+    not written and counts nothing;
+  - a stop raised before a group call ends the walk `Cut` with no call;
+  - replay: after a pass ended with rows buffered and unclassified rows
+    behind them, the next pass writes the buffered rows and the job's
+    `unclassified` counts each mail once; same for `simulated` in
+    dry-run; a replayed row is not adopted or sent to Claude again; the
+    stored `walked` is cleared once the cursor reaches it;
+  - `sqlite`: the migration adds the column, a checkpoint writes and
+    reads `label_walked`, and a new run clears it;
   - a checkpoint after a classifier call, with rows buffered before it,
     stores the settled cursor;
   - dry-run: rows are counted `simulated`, nothing buffered, no call;
@@ -363,9 +426,17 @@ label check, which keep their cases.
 - `README.md`: the label check paragraph (cap of 500 becomes 5,000,
   writes grouped per tag) and the resync paragraph on `sync_labels`
   (cap).
+- `README.md`: the paragraph on how the check walks the mails once per
+  run and resumes (rewind to the settled cursor, replay without
+  counting twice).
 - Doc comments: `RELABEL_PER_PASS` and the label check's module and walk
-  docs (buffer, settled cursor), `MailProvider::set_tag_many`.
-- No API documentation change.
+  docs (buffer, settled cursor, replay), `MailProvider::set_tag_many`,
+  `LabelCheckpoint`.
+- `server/crates/adapters/sqlite/README.md`: the new column, as the
+  other migrations are listed.
+- API: the description of `POST /api/v1/sync/resync` (cap 5,000).
+- The default `set_tag_many` is tested in `application`
+  (`testing.rs`), not `ports`: `ports` has no async test runtime.
 
 ## Left to other issues
 
