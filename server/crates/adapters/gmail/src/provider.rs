@@ -444,10 +444,7 @@ impl MailProvider for GmailProvider {
         let mut complete = true;
         let mut left = LISTING_LIMIT;
         for (label, key) in self.labels.tag_labels().await? {
-            if left == 0 {
-                complete = false;
-                break;
-            }
+            // With nothing left `list_ids` sends nothing and reports a cut.
             let (ids, label_complete) = self.ids_of_label(&label.id, left).await?;
             left -= ids.len();
             for id in ids {
