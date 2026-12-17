@@ -1354,6 +1354,14 @@ pub(crate) mod tests {
             self.inner.set_tag(id, tag).await
         }
 
+        async fn set_tag_many(
+            &self,
+            ids: &[ProviderMailId],
+            tag: &TagKey,
+        ) -> Result<(), MailProviderError> {
+            self.inner.set_tag_many(ids, tag).await
+        }
+
         async fn set_locked(
             &self,
             id: &ProviderMailId,

@@ -233,6 +233,23 @@ pub trait MailProvider: Send + Sync {
         tag: Option<&TagKey>,
     ) -> Result<(), MailProviderError>;
 
+    /// Sets `tag` on every mail of `ids`, replacing any other tag of the
+    /// tool on them, as `set_tag` does for one mail. All or nothing as far
+    /// as the caller knows: an error says nothing about which mails were
+    /// written, and the caller may retry them one by one. Empty `ids`:
+    /// `Ok(())` with no call. The default loops over `set_tag` and stops
+    /// at the first error.
+    async fn set_tag_many(
+        &self,
+        ids: &[ProviderMailId],
+        tag: &TagKey,
+    ) -> Result<(), MailProviderError> {
+        for id in ids {
+            self.set_tag(id, Some(tag)).await?;
+        }
+        Ok(())
+    }
+
     /// Locks or unlocks a mail: a locked mail is never moved by a rule or
     /// a classification.
     async fn set_locked(&self, id: &ProviderMailId, locked: bool) -> Result<(), MailProviderError>;
