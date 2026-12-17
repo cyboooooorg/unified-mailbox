@@ -257,8 +257,10 @@ into the provider's limit is the adapter's job.
   id exists (`NotFound` otherwise, before any change) and sets the tag
   on all of them.
 - The wrappers forward the new method to the inner provider rather than
-  using the default: `HookedProvider` (`sync/account.rs`), `Gated`
-  (`app/src/loops_e2e.rs`), `CountingProvider` (`app/src/sync.rs`).
+  using the default: `HookedProvider` (`sync/account.rs`) and `Gated`
+  (`app/src/loops_e2e.rs`). `CountingProvider` (`app/src/sync.rs`) is a
+  stub whose `set_tag` answers `NotFound`, not a wrapper: it keeps the
+  default.
 
 ### Job counters and API
 
