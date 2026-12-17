@@ -1,7 +1,7 @@
 //! `LabelCheck`: the mailbox labels of the window follow the stored
 //! classifications (the second phase of a full resync).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
@@ -10,7 +10,8 @@ use domain::{
     ProviderMailId, Resource, SyncFolder, TagKey, box_tag, label_check_step, rejection_remembered,
 };
 use ports::{
-    LabelRow, MailProvider, MailProviderError, RepositoryError, StopSignal, StoredClassification,
+    LabelRow, LabelTarget, MailProvider, MailProviderError, RepositoryError, StopSignal,
+    StoredClassification,
 };
 use tracing::{info, warn};
 
@@ -21,11 +22,17 @@ use crate::mails::DeferReason;
 use crate::mails::judge::{Judged, classified_entry, classify_request, judge, stored_usage};
 use crate::settings::{EffectiveLanguage, EffectiveMode};
 
-/// Most labels applied again per pass and account.
-pub(crate) const RELABEL_PER_PASS: usize = 500;
+/// Most labels applied again per pass and account: written ones only, a
+/// failed or skipped write does not count.
+pub(crate) const RELABEL_PER_PASS: usize = 5_000;
 
 /// Stored rows read and checked at a time.
 pub(crate) const PAGE: usize = 1_000;
+
+/// Most labels written in one grouped write
+/// ([`MailProvider::set_tag_many`]): the Gmail `batchModify` limit. A
+/// tag's buffer is written as soon as it holds that many rows.
+const GROUP: usize = 1_000;
 
 /// What one label check did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -119,8 +126,13 @@ enum Step {
 ///   adopted (an `Unknown` one audited by the `mailbox` actor);
 /// - a stored category whose label is missing is applied again, unless
 ///   dry-run ([`ActionOrigin::LabelCheck`]), at most
-///   [`RELABEL_PER_PASS`] written per pass; no audit entry, the
-///   database does not change;
+///   [`RELABEL_PER_PASS`] (5,000) written per pass; no audit entry, the
+///   database does not change. These labels are written in groups, one
+///   per tag ([`MailProvider::set_tag_many`], at most [`GROUP`] mails a
+///   call): each row waits in its tag's buffer, which spans pages, and
+///   is written when the buffer is full, at the cap, and at the end of a
+///   walk `Done` or stopped (`Continue`). A group that fails is retried
+///   one mail at a time;
 /// - with `sync` (a label sync, requested for the run), the stored
 ///   category wins over a live label that differs: the label is replaced
 ///   ([`LabelStep::Replace`], counted `relabeled`), and the labels
@@ -144,7 +156,15 @@ enum Step {
 /// (paused, unavailable, its spend unreadable, or failing on a mail with
 /// tries left), and returns the last mail handled: the next pass resumes
 /// after it, so each mail is handled once per run, and counted once
-/// unless its pass failed. A classifier paused when a classifying check
+/// unless its pass failed. A pass that ends with labels unwritten rewinds
+/// to the settled cursor (below) and stores how far it walked (the walked
+/// mark, [`domain::ResyncState::label_walked`]): the next pass replays
+/// the rows up to the mark, doing only their relabel (buffered and
+/// counted as usual, `simulated` when the mode now refuses it: the
+/// earlier pass buffered it and counted nothing), with no adoption,
+/// classification or other count, since the earlier pass did those. A replayed row whose write failed in a group settled before the
+/// rewind was counted `label_failed` then, and again if it fails again.
+/// A classifier paused when a classifying check
 /// starts skips the pass without listing the labels, unless the check
 /// gives up on it.
 ///
@@ -152,7 +172,13 @@ enum Step {
 /// ([`ports::ResyncRepository::label_checkpoint`]: cursor, stall and
 /// abandon together) after each mail it asked the classifier about, after
 /// each full page and at the end of every pass not `Done`: a pass that
-/// fails, is killed or is dropped loses at most the mail in flight.
+/// fails, is killed or is dropped loses at most the mail in flight. The
+/// cursor stored is the settled one ([`Run::cursor`]): it never passes a
+/// row whose label waits in the buffer. A pass `Cut` or `Ended` drops the
+/// buffer unwritten, and the next pass walks those rows again (a label
+/// written meanwhile then reads as present), replaying them. The walked
+/// mark is written with the checkpoints when it changes, and cleared once
+/// the stored cursor reaches it.
 ///
 /// A stop because of the classifier (paused at the start, or deferring
 /// as paused or unavailable) is a blocked stop; one on its spend or on a
@@ -171,10 +197,11 @@ enum Step {
 /// account lock. It walks only the mails stored when it started (an id
 /// ceiling read before the listing: a mail stored afterwards was labelled
 /// when stored, maybe after the listing was taken, and waits for the next
-/// pass), and reads each row again right before writing its label
-/// (`label`): the current provider id is written to, and a row gone, in
-/// the trash, with an action pending, or recategorized meanwhile is left
-/// to whoever changed it.
+/// pass), and reads each row again right before writing its label (at
+/// the flush of its group for a relabel, see [`writable`]): the current
+/// provider id is written to, and a row gone, in the trash, with an
+/// action pending, recategorized or touched since the listing meanwhile
+/// is left to whoever changed it.
 ///
 /// Nothing is ever moved. Writes are compare-and-set on the stored
 /// category: a change made meanwhile wins. A cut listing concludes
@@ -208,6 +235,7 @@ impl LabelCheck {
         classify: bool,
         sync: bool,
         after: Option<MailId>,
+        walked: Option<MailId>,
         mut stall: LabelStall,
         stop: &dyn StopSignal,
     ) -> Result<(LabelOutcome, LabelStall), RepositoryError> {
@@ -240,7 +268,7 @@ impl LabelCheck {
             }
         }
         let mut run = Run::start(
-            deps, account, provider, classify, sync, after, stall, pending,
+            deps, account, provider, classify, sync, after, walked, stall, pending,
         )
         .await?;
         // With the budget spent, no mail is fetched for the classifier.
@@ -298,6 +326,38 @@ fn give_up(
     Some(LabelAbandon { cause, detail })
 }
 
+/// Whether the label of `key` may be written on a row, read again right
+/// before the write. The check runs beside the account's incremental
+/// passes, so the row may have changed since its page was read: the write
+/// is skipped when the row is gone, in the trash, has an action pending,
+/// or no longer has the category `key` (whoever changed it owns the
+/// label).
+///
+/// A relabel passes `listed`, when the label listing was asked for: a row
+/// the server acted on at or after it (`touched_at`) was labelled by that
+/// writer after the listing, which cannot show it, and is skipped too,
+/// however long it waited in the buffer. The label of a mail the check
+/// just classified passes `None`: the check stored that category itself.
+fn writable(target: &LabelTarget, key: &TagKey, listed: Option<DateTime<Utc>>) -> bool {
+    let touched_since =
+        listed.is_some_and(|listed| target.touched_at.is_some_and(|touched| touched >= listed));
+    !(target.gone
+        || target.pending
+        || target.location == Location::Trash
+        || target.category.as_ref() != Some(&Category::Tag(key.clone()))
+        || touched_since)
+}
+
+/// A row whose label waits in the buffer for its grouped write.
+struct Buffered {
+    id: MailId,
+    /// It replaces another label: counted `relabeled`, else `labeled`.
+    replace: bool,
+    /// The cursor just before the row when it was buffered: where the
+    /// next pass resumes while the row's write is not settled.
+    before: Option<MailId>,
+}
+
 /// One label check in progress.
 struct Run<'a> {
     deps: &'a Deps,
@@ -324,11 +384,23 @@ struct Run<'a> {
     pending: Option<LabelAbandon>,
     /// The walk stopped because of the classifier.
     blocked: bool,
-    /// The last mail handled.
+    /// The last mail handled (passed by the walk), buffered or not: see
+    /// [`Run::cursor`] for the one stored.
     after: Option<MailId>,
+    /// Relabels waiting for their grouped write, per tag, in walk order;
+    /// written in tag key order.
+    buffer: BTreeMap<TagKey, Vec<Buffered>>,
     /// The cursor the run state holds: the one given, then the last one
     /// written.
     stored_after: Option<MailId>,
+    /// The last row an earlier pass of the run walked, past the cursor
+    /// given: the rows up to it are replayed ([`Run::walk`]).
+    walked: Option<MailId>,
+    /// The furthest row walked so far, this pass or an earlier one.
+    reach: Option<MailId>,
+    /// The walked mark the run state holds: the one given, then the last
+    /// one written.
+    stored_walked: Option<MailId>,
     /// The stall the run state held when the pass started.
     read_since: Option<DateTime<Utc>>,
     /// The stall last written this pass, if any.
@@ -356,6 +428,7 @@ impl<'a> Run<'a> {
         classify: bool,
         sync: bool,
         after: Option<MailId>,
+        walked: Option<MailId>,
         stall: LabelStall,
         pending: Option<LabelAbandon>,
     ) -> Result<Run<'a>, RepositoryError> {
@@ -381,7 +454,11 @@ impl<'a> Run<'a> {
             pending,
             blocked: false,
             after,
+            buffer: BTreeMap::new(),
             stored_after: after,
+            walked,
+            reach: walked,
+            stored_walked: walked,
             read_since,
             written_since: None,
             abandon_stored,
@@ -426,6 +503,7 @@ impl<'a> Run<'a> {
         stop: &dyn StopSignal,
     ) -> Result<(LabelOutcome, LabelStall), RepositoryError> {
         let outcome = self.walk(stop).await?;
+        let outcome = self.settle(outcome, stop).await?;
         if self.classify && self.stall.abandon.is_none() {
             let progressed = self.counts.classified > 0;
             if self.blocked {
@@ -440,6 +518,59 @@ impl<'a> Run<'a> {
             self.save(self.stall.since).await?;
         }
         Ok((outcome, self.stall))
+    }
+
+    /// Settles the buffer once the walk returned. A walk `Done`, or
+    /// stopped (`Continue`), writes it: a write that ends the pass turns
+    /// the outcome into `Ended`, a stop during a per-mail retry into
+    /// `Cut`, the tags written before staying counted. A walk `Cut` or
+    /// `Ended` writes nothing. Either way, what is left in the buffer is
+    /// dropped and the cursor brought back before it, so the end-of-pass
+    /// checkpoint stores the settled cursor and the next pass walks those
+    /// rows again.
+    async fn settle(
+        &mut self,
+        outcome: LabelOutcome,
+        stop: &dyn StopSignal,
+    ) -> Result<LabelOutcome, RepositoryError> {
+        let outcome = match outcome {
+            LabelOutcome::Done(_) | LabelOutcome::Continue(_) => match self.flush(stop).await? {
+                Step::Next | Step::Stop => match outcome {
+                    LabelOutcome::Done(_) => LabelOutcome::Done(self.counts),
+                    _ => LabelOutcome::Continue(self.counts),
+                },
+                Step::Ended(error) => LabelOutcome::Ended(error, self.counts),
+                Step::Cut => LabelOutcome::Cut(self.counts),
+            },
+            LabelOutcome::Ended(error, _) => LabelOutcome::Ended(error, self.counts),
+            LabelOutcome::Cut(_) => LabelOutcome::Cut(self.counts),
+        };
+        self.after = self.cursor();
+        self.buffer.clear();
+        Ok(outcome)
+    }
+
+    /// The settled cursor: just before the earliest row still in any
+    /// tag's buffer (rows are walked in ascending id), or the last row
+    /// handled when the buffer is empty. Every checkpoint stores it, so a
+    /// stored cursor never passes a row whose write is not settled.
+    fn cursor(&self) -> Option<MailId> {
+        self.buffer
+            .values()
+            .filter_map(|rows| rows.first())
+            .min_by_key(|row| row.id.get())
+            .map_or(self.after, |row| row.before)
+    }
+
+    /// How far the run's walk went, when the settled cursor is behind it:
+    /// the next pass replays the rows up to it. `None` once the cursor
+    /// reaches it.
+    fn walked_mark(&self) -> Option<MailId> {
+        let reach = self.reach?;
+        match self.cursor() {
+            Some(cursor) if cursor.get() >= reach.get() => None,
+            _ => Some(reach),
+        }
     }
 
     /// The stall a checkpoint during the walk carries: cleared once this
@@ -461,10 +592,15 @@ impl<'a> Run<'a> {
     /// undone), the abandon once taken and not yet stored. Every mail
     /// skipped for an abandon is behind a checkpoint that carries it. An
     /// abandon decided but not taken (`pending`) is not written: no mail
-    /// was skipped for it. Nothing is written when nothing changed.
+    /// was skipped for it. The walked mark ([`Run::walked_mark`]) is
+    /// written when it changes. Nothing is written when nothing changed.
     async fn save(&mut self, since: Option<DateTime<Utc>>) -> Result<(), RepositoryError> {
+        let walked = self.walked_mark();
         let checkpoint = LabelCheckpoint {
-            after: self.after.filter(|&after| Some(after) != self.stored_after),
+            walked: (walked != self.stored_walked).then_some(walked),
+            after: self
+                .cursor()
+                .filter(|&after| Some(after) != self.stored_after),
             stalled_since: (since != self.read_since && self.written_since != Some(since))
                 .then_some(since),
             abandon: if self.abandon_stored {
@@ -480,6 +616,9 @@ impl<'a> Run<'a> {
             .resync
             .label_checkpoint(self.account.id, &checkpoint)
             .await?;
+        if let Some(walked) = checkpoint.walked {
+            self.stored_walked = walked;
+        }
         if checkpoint.after.is_some() {
             self.stored_after = checkpoint.after;
         }
@@ -531,11 +670,15 @@ impl<'a> Run<'a> {
     /// checkpoint after each row that cost a classifier call and after
     /// each full page: a pass that fails or is killed loses at most the
     /// row in flight, for every row that cost one. A row stopped or
-    /// ended on is not passed.
+    /// ended on is not passed. The checkpoints store the settled cursor
+    /// ([`Run::cursor`]), never past a buffered relabel; the buffer left
+    /// when the walk returns is settled by [`Run::settle`].
     ///
     /// The stop is read before each page and before each row (and by
-    /// [`Run::classify`] before it asks the classifier): a stop ends the
-    /// walk `Cut` within one row, the cursor on the last row handled.
+    /// [`Run::classify`] before it asks the classifier, and by
+    /// [`Run::flush_tag`] before each mail of a per-mail retry): a stop
+    /// ends the walk `Cut` within one row, the buffer dropped and the
+    /// cursor brought back to the settled one.
     async fn walk(&mut self, stop: &dyn StopSignal) -> Result<LabelOutcome, RepositoryError> {
         if let Some(error) = self.ended.take() {
             return Ok(LabelOutcome::Ended(error, self.counts));
@@ -592,10 +735,24 @@ impl<'a> Run<'a> {
                     },
                     remembered,
                 );
+                // Walked by an earlier pass of the run, which counted it:
+                // only its relabel, maybe dropped with that pass's
+                // buffer, is done again.
+                let replaying = self
+                    .walked
+                    .is_some_and(|walked| row.id.get() <= walked.get());
+                let step = match step {
+                    LabelStep::Relabel(_) | LabelStep::Replace(_) => step,
+                    _ if replaying => LabelStep::Nothing,
+                    _ => step,
+                };
                 let calls = self.classifications;
                 match self.step(row, step, stop).await? {
                     Step::Next => {
                         self.after = Some(row.id);
+                        if self.reach.is_none_or(|reach| reach.get() < row.id.get()) {
+                            self.reach = Some(row.id);
+                        }
                         if self.classifications > calls {
                             self.save(self.walk_since()).await?;
                         }
@@ -631,8 +788,8 @@ impl<'a> Run<'a> {
                 self.adopt(row, key).await?;
                 Ok(Step::Next)
             }
-            LabelStep::Replace(key) => self.relabel(row, &key, true).await,
-            LabelStep::Relabel(key) => self.relabel(row, &key, false).await,
+            LabelStep::Replace(key) => self.relabel(row, &key, true, stop).await,
+            LabelStep::Relabel(key) => self.relabel(row, &key, false, stop).await,
             LabelStep::Classify => self.classify(row, stop).await,
         }
     }
@@ -665,11 +822,19 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
+    /// Buffers the label of `key` for `row`, to be written with the rest
+    /// of the tag's group ([`Run::flush_tag`]), unless the tag is no
+    /// longer live or the mode simulates it. At the cap (written labels
+    /// and buffered rows together), the buffer is written first; when
+    /// the written labels still reach it, the row is not passed
+    /// (`Step::Stop`). A tag whose buffer reaches [`GROUP`] rows is
+    /// written at once.
     async fn relabel(
         &mut self,
         row: &LabelRow,
         key: &TagKey,
         replace: bool,
+        stop: &dyn StopSignal,
     ) -> Result<Step, RepositoryError> {
         if !self.tags.iter().any(|tag| &tag.key == key) {
             return Ok(Step::Next);
@@ -683,60 +848,144 @@ impl<'a> Run<'a> {
             self.counts.simulated += 1;
             return Ok(Step::Next);
         }
-        if self.relabels >= RELABEL_PER_PASS {
-            return Ok(Step::Stop);
+        let buffered: usize = self.buffer.values().map(Vec::len).sum();
+        if self.relabels + buffered >= RELABEL_PER_PASS {
+            // Only a written label counts toward the cap: failed or
+            // skipped writes free room for more rows.
+            match self.flush(stop).await? {
+                Step::Next => {}
+                other => return Ok(other),
+            }
+            if self.relabels >= RELABEL_PER_PASS {
+                return Ok(Step::Stop);
+            }
         }
-        // Only a written label counts toward the cap: a failed or skipped
-        // write does not, and the walk moves on.
-        let written = self.counts.labeled + self.counts.relabeled;
-        let step = self
-            .label(row.id, key, Some(self.listed_at), replace)
-            .await?;
-        if self.counts.labeled + self.counts.relabeled > written {
-            self.relabels += 1;
+        let rows = self.buffer.entry(key.clone()).or_default();
+        rows.push(Buffered {
+            id: row.id,
+            replace,
+            before: self.after,
+        });
+        if rows.len() >= GROUP {
+            return self.flush_tag(key, stop).await;
         }
-        Ok(step)
+        Ok(Step::Next)
     }
 
-    /// Writes the label of `key` on the mail `id`: counted `labeled`
-    /// (`relabeled` when `replace`: it replaces another label), or
-    /// `label_failed`.
+    /// Writes every tag's buffer, in tag key order: `Step::Next` once all
+    /// are written, else the first `Step::Ended` or `Step::Cut`, the tags
+    /// after it left in the buffer.
+    async fn flush(&mut self, stop: &dyn StopSignal) -> Result<Step, RepositoryError> {
+        let keys: Vec<TagKey> = self.buffer.keys().cloned().collect();
+        for key in keys {
+            match self.flush_tag(&key, stop).await? {
+                Step::Next => {}
+                other => return Ok(other),
+            }
+        }
+        Ok(Step::Next)
+    }
+
+    /// Writes the buffer of `key` in one grouped write. Each row is read
+    /// again first and dropped, counting nothing, when [`writable`] says
+    /// so; the rest are written with their current provider ids. The stop
+    /// is read before the call: a stop ends the walk `Cut`, the group
+    /// left in the buffer. Written,
+    /// each counts `labeled` or `relabeled`, and toward the cap.
     ///
-    /// The check runs beside the account's incremental passes, so the row
-    /// read with its page may have changed since: it is read again right
-    /// before the write, and the label is written with its current
-    /// provider id. The write is skipped, and nothing counted, when the
-    /// row is gone or deleted, in the trash, has an action pending, or no
-    /// longer has the category `key`: whoever changed it owns the label.
-    ///
-    /// A relabel passes `listed`, when the label listing was asked for:
-    /// a row the server acted on at or after it (`touched_at`) was
-    /// labelled by that writer after the listing, which cannot show it,
-    /// and is skipped too. The label of a mail the check just classified
-    /// passes `None`: the check stored that category itself.
-    async fn label(
+    /// A `Reconnect` or `Unavailable` ends the pass, nothing counted for
+    /// the group. Any other error retries each mail alone with
+    /// [`MailProvider::set_tag`], each row read again and checked by
+    /// [`writable`] first (a row now skipped counts nothing), with its
+    /// current provider id, the stop read before each: a stop ends
+    /// the walk `Cut`, `Reconnect` or `Unavailable` the pass, any other
+    /// error counts `label_failed`. The tag's rows leave the buffer only
+    /// when the group is settled (`Step::Next`): otherwise they stay, and
+    /// [`Run::cursor`] still points before them.
+    async fn flush_tag(
         &mut self,
-        id: MailId,
         key: &TagKey,
-        listed: Option<DateTime<Utc>>,
-        replace: bool,
+        stop: &dyn StopSignal,
     ) -> Result<Step, RepositoryError> {
+        let Some(rows) = self.buffer.get(key) else {
+            return Ok(Step::Next);
+        };
+        let ids: Vec<(MailId, bool)> = rows.iter().map(|row| (row.id, row.replace)).collect();
+        let mut group = Vec::with_capacity(ids.len());
+        for (id, replace) in ids {
+            if let Some(target) = self.deps.mails.label_target(id).await?
+                && writable(&target, key, Some(self.listed_at))
+            {
+                group.push((id, target.provider_id, replace));
+            }
+        }
+        if !group.is_empty() {
+            if stop.stopped() {
+                return Ok(Step::Cut);
+            }
+            let provider_ids: Vec<ProviderMailId> =
+                group.iter().map(|(_, id, _)| id.clone()).collect();
+            match self.provider.set_tag_many(&provider_ids, key).await {
+                Ok(()) => {
+                    for (_, _, replace) in &group {
+                        self.count_written(*replace);
+                    }
+                }
+                Err(
+                    error @ (MailProviderError::Reconnect { .. }
+                    | MailProviderError::Unavailable { .. }),
+                ) => return Ok(Step::Ended(error)),
+                Err(_) => {
+                    for (id, _, replace) in &group {
+                        if stop.stopped() {
+                            return Ok(Step::Cut);
+                        }
+                        // The retry can last minutes: read the row again.
+                        let Some(target) = self.deps.mails.label_target(*id).await? else {
+                            continue;
+                        };
+                        if !writable(&target, key, Some(self.listed_at)) {
+                            continue;
+                        }
+                        match self.provider.set_tag(&target.provider_id, Some(key)).await {
+                            Ok(()) => self.count_written(*replace),
+                            Err(
+                                error @ (MailProviderError::Reconnect { .. }
+                                | MailProviderError::Unavailable { .. }),
+                            ) => return Ok(Step::Ended(error)),
+                            Err(_) => self.counts.label_failed += 1,
+                        }
+                    }
+                }
+            }
+        }
+        self.buffer.remove(key);
+        Ok(Step::Next)
+    }
+
+    /// Counts a label the flush wrote, toward the cap too.
+    fn count_written(&mut self, replace: bool) {
+        if replace {
+            self.counts.relabeled += 1;
+        } else {
+            self.counts.labeled += 1;
+        }
+        self.relabels += 1;
+    }
+
+    /// Writes the label of `key` on the mail `id` the check just
+    /// classified, with a single write: counted `labeled`, or
+    /// `label_failed`. The row is read again first, and the write skipped
+    /// when [`writable`] says so; the check stored the category itself,
+    /// so no listing bound applies.
+    async fn label(&mut self, id: MailId, key: &TagKey) -> Result<Step, RepositoryError> {
         let Some(target) = self.deps.mails.label_target(id).await? else {
             return Ok(Step::Next);
         };
-        let expected = Category::Tag(key.clone());
-        let touched_since =
-            listed.is_some_and(|listed| target.touched_at.is_some_and(|touched| touched >= listed));
-        if target.gone
-            || target.pending
-            || target.location == Location::Trash
-            || target.category.as_ref() != Some(&expected)
-            || touched_since
-        {
+        if !writable(&target, key, None) {
             return Ok(Step::Next);
         }
         match self.provider.set_tag(&target.provider_id, Some(key)).await {
-            Ok(()) if replace => self.counts.relabeled += 1,
             Ok(()) => self.counts.labeled += 1,
             Err(
                 error @ (MailProviderError::Reconnect { .. }
@@ -916,7 +1165,7 @@ impl<'a> Run<'a> {
                 if fetched.meta.location != Location::Trash
                     && self.mode.applies(ActionOrigin::Reclassify) =>
             {
-                self.label(row.id, &key, None, false).await
+                self.label(row.id, &key).await
             }
             _ => Ok(Step::Next),
         }
@@ -1026,11 +1275,46 @@ pub(crate) mod tests {
             .expect("stored")
     }
 
+    /// The label writes attempted, one line per mail: each grouped
+    /// `set_tag_many <tag> a,b` line is listed as `set_tag a Some("<tag>")`,
+    /// `set_tag b Some("<tag>")`. Failed writes are listed too (a failed
+    /// group and its per-mail retries both appear): written mails are
+    /// asserted through the counters and the fake's tags.
     pub(crate) fn set_tags(f: &Fixture) -> Vec<String> {
         f.calls()
             .into_iter()
-            .filter(|c| c.starts_with("set_tag"))
+            .flat_map(|c| match c.strip_prefix("set_tag_many ") {
+                Some(rest) => {
+                    let (tag, ids) = rest.split_once(' ').expect("a tag and ids");
+                    ids.split(',')
+                        .map(|id| format!("set_tag {id} Some({tag:?})"))
+                        .collect()
+                }
+                None if c.starts_with("set_tag ") => vec![c],
+                None => Vec::new(),
+            })
             .collect()
+    }
+
+    /// The grouped label writes, as the fake records them.
+    pub(crate) fn batches(f: &Fixture) -> Vec<String> {
+        f.calls()
+            .into_iter()
+            .filter(|c| c.starts_with("set_tag_many "))
+            .collect()
+    }
+
+    /// The single label writes (`set_tag`), as the fake records them.
+    fn singles(f: &Fixture) -> Vec<String> {
+        f.calls()
+            .into_iter()
+            .filter(|c| c.starts_with("set_tag "))
+            .collect()
+    }
+
+    /// The box label the fake holds for `id`.
+    fn box_label(f: &Fixture, id: &str) -> Option<String> {
+        f.provider.mail(id).expect("in the box").tag
     }
 
     pub(crate) fn answer(tag: &str) -> Result<ClassifierOutcome, ClassifierError> {
@@ -1117,6 +1401,7 @@ pub(crate) mod tests {
         let mut state = f.resync.state(f.id());
         state.label_stalled_since = stall.since;
         state.label_abandoned = stall.abandon.clone();
+        let walked = state.label_walked;
         f.resync.set(f.id(), state);
         LabelCheck::new(f.deps.clone())
             .execute(
@@ -1125,6 +1410,7 @@ pub(crate) mod tests {
                 classify,
                 sync,
                 after,
+                walked,
                 stall,
                 stop,
             )
@@ -1345,21 +1631,24 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn sync_cap_counts_both_kinds() {
         let f = checking().await;
-        for i in 0..300 {
+        for i in 0..3_000 {
             stored_at(&f, &format!("r{i}"), tagged("news"), Some("work"), old()).await;
         }
-        for i in 0..201 {
+        for i in 0..2_001 {
             stored_at(&f, &format!("l{i}"), tagged("work"), None, old()).await;
         }
         let outcome = run_sync(&f, false).await;
         let LabelOutcome::Continue(counts) = outcome else {
             panic!("not continued: {outcome:?}");
         };
-        assert_eq!(counts.relabeled, 300);
-        assert_eq!(counts.labeled, 200);
+        assert_eq!(counts.relabeled, 3_000);
+        assert_eq!(counts.labeled, 2_000);
         assert_eq!(set_tags(&f).len(), RELABEL_PER_PASS);
-        assert_eq!(f.resync.state(f.id()).label_after, Some(MailId::new(500)));
-        let counts = done_sync_after(&f, MailId::new(500)).await;
+        assert_eq!(
+            f.resync.state(f.id()).label_after,
+            Some(MailId::new(RELABEL_PER_PASS as i64))
+        );
+        let counts = done_sync_after(&f, MailId::new(RELABEL_PER_PASS as i64)).await;
         assert_eq!(counts.labeled, 1);
         assert_eq!(set_tags(&f).len(), RELABEL_PER_PASS + 1);
     }
@@ -1386,7 +1675,9 @@ pub(crate) mod tests {
         let f = checking().await;
         stored_at(&f, "m1", tagged("news"), Some("work"), old()).await;
         stored_at(&f, "m2", tagged("work"), Some("news"), old()).await;
-        f.provider.fail_on("set_tag", failed());
+        // The `news` group fails, then m1 alone in the per-mail retry.
+        f.provider.fail_on("set_tag_many news", failed());
+        f.provider.fail_on("set_tag m1", failed());
         let counts = done_sync(&f, false).await;
         assert_eq!(
             counts,
@@ -2366,7 +2657,9 @@ pub(crate) mod tests {
         let f = checking().await;
         stored(&f, "m1", tagged("work"), None).await;
         stored(&f, "m2", tagged("news"), None).await;
-        f.provider.fail_on("set_tag", failed());
+        // The `work` group fails, then m1 alone in the per-mail retry.
+        f.provider.fail_on("set_tag_many work", failed());
+        f.provider.fail_on("set_tag m1", failed());
         let counts = done(&f, false).await;
         assert_eq!(
             counts,
@@ -2376,8 +2669,10 @@ pub(crate) mod tests {
                 ..LabelCounts::default()
             }
         );
-        assert_eq!(set_tags(&f).len(), 2);
-        assert_eq!(f.provider.mail("m2").unwrap().tag.as_deref(), Some("news"));
+        // m2's group, m1's group, m1's retry.
+        assert_eq!(set_tags(&f).len(), 3);
+        assert_eq!(box_label(&f, "m2").as_deref(), Some("news"));
+        assert_eq!(box_label(&f, "m1"), None);
     }
 
     #[tokio::test]
@@ -2385,7 +2680,7 @@ pub(crate) mod tests {
         let f = checking().await;
         stored(&f, "m1", tagged("work"), None).await;
         stored(&f, "m2", tagged("news"), None).await;
-        f.provider.fail_on("set_tag", unavailable(None));
+        f.provider.fail_on("set_tag_many", unavailable(None));
         let outcome = run(&f, false).await;
         assert!(
             matches!(
@@ -2402,7 +2697,7 @@ pub(crate) mod tests {
         let f = checking().await;
         let id = stored(&f, "m1", None, None).await;
         f.classifier.push(answer("work"));
-        f.provider.fail_on("set_tag", failed());
+        f.provider.fail_on("set_tag ", failed());
         let counts = done(&f, true).await;
         assert_eq!(category(&f, id), tagged("work"));
         assert_eq!(
@@ -2476,6 +2771,9 @@ pub(crate) mod tests {
         };
         assert_eq!(counts.labeled, RELABEL_PER_PASS as u64);
         assert_eq!(set_tags(&f).len(), RELABEL_PER_PASS);
+        // Full groups only.
+        assert_eq!(batches(&f).len(), RELABEL_PER_PASS / GROUP);
+        assert!(singles(&f).is_empty());
         // The last mail labelled: the next pass resumes after it.
         assert_eq!(
             f.resync.state(f.id()).label_after,
@@ -2523,20 +2821,27 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn failed_labels_stay_out_of_the_relabel_cap() {
         let f = checking().await;
-        // Three rows past the cap; the first two writes fail.
+        // Three rows past the cap; the first group fails, then the first
+        // two writes of its per-mail retry.
         for i in 0..RELABEL_PER_PASS + 3 {
             stored(&f, &format!("m{i}"), tagged("work"), None).await;
         }
-        f.provider.fail_on("set_tag", failed());
-        f.provider.fail_on("set_tag", failed());
+        f.provider.fail_on("set_tag_many", failed());
+        f.provider.fail_on("set_tag ", failed());
+        f.provider.fail_on("set_tag ", failed());
         let outcome = run(&f, false).await;
         let LabelOutcome::Continue(counts) = outcome else {
             panic!("not continued: {outcome:?}");
         };
-        // A cap spent by the failures would stop at 498 labels.
+        // A cap spent by the failures would stop at 4,998 labels.
         assert_eq!(counts.labeled, RELABEL_PER_PASS as u64);
         assert_eq!(counts.label_failed, 2);
-        assert_eq!(set_tags(&f).len(), RELABEL_PER_PASS + 2);
+        assert_eq!(box_label(&f, "m0"), None);
+        assert_eq!(box_label(&f, "m1"), None);
+        assert_eq!(
+            box_label(&f, &format!("m{}", RELABEL_PER_PASS + 1)).as_deref(),
+            Some("work")
+        );
         assert_eq!(
             f.provider
                 .mail(&format!("m{}", RELABEL_PER_PASS + 2))
@@ -2745,20 +3050,374 @@ pub(crate) mod tests {
         assert_eq!(counts.labeled, 1);
     }
 
-    // The check runs beside the account's incremental passes: it re-reads
-    // a row before writing its label, and walks no row stored after it
-    // started.
+    // Grouped writes (#122): relabels wait in a buffer per tag, written
+    // with one `set_tag_many` per group.
 
-    /// Stores `m0` needing a relabel, changes it with `edit` once its page
-    /// was read, and checks the label is not written and nothing counted.
-    async fn not_labelled_when(edit: impl FnOnce(&InMemoryMails, MailId) + Send + 'static) {
+    #[tokio::test]
+    async fn relabels_of_one_tag_make_one_group() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("work"), None).await;
+        let counts = done(&f, false).await;
+        assert_eq!(batches(&f), ["set_tag_many work m1,m2"]);
+        assert!(singles(&f).is_empty(), "{:?}", singles(&f));
+        assert_eq!(
+            counts,
+            LabelCounts {
+                labeled: 2,
+                ..LabelCounts::default()
+            }
+        );
+        assert_eq!(box_label(&f, "m1").as_deref(), Some("work"));
+        assert_eq!(box_label(&f, "m2").as_deref(), Some("work"));
+    }
+
+    #[tokio::test]
+    async fn two_tags_make_two_groups() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("news"), None).await;
+        stored(&f, "m3", tagged("work"), None).await;
+        let counts = done(&f, false).await;
+        assert_eq!(
+            batches(&f),
+            ["set_tag_many news m2", "set_tag_many work m1,m3"]
+        );
+        assert!(singles(&f).is_empty(), "{:?}", singles(&f));
+        assert_eq!(counts.labeled, 3);
+    }
+
+    #[tokio::test]
+    async fn buffer_spans_pages() {
+        let f = checking().await;
+        stored(&f, "m0", tagged("work"), None).await;
+        for i in 1..PAGE {
+            stored(&f, &format!("m{i}"), tagged("work"), Some("work")).await;
+        }
+        stored(&f, &format!("m{PAGE}"), tagged("work"), None).await;
+        let counts = done(&f, false).await;
+        assert_eq!(batches(&f), [format!("set_tag_many work m0,m{PAGE}")]);
+        assert_eq!(counts.labeled, 2);
+    }
+
+    #[tokio::test]
+    async fn full_group_is_flushed_before_the_end() {
+        let f = checking().await;
+        for i in 0..=GROUP {
+            stored(&f, &format!("m{i}"), tagged("work"), None).await;
+        }
+        let counts = done(&f, false).await;
+        let lines = batches(&f);
+        assert_eq!(lines.len(), 2, "{} lines", lines.len());
+        let full = lines[0].strip_prefix("set_tag_many work ").unwrap();
+        assert_eq!(full.split(',').count(), GROUP);
+        assert_eq!(lines[1], format!("set_tag_many work m{GROUP}"));
+        assert_eq!(counts.labeled, GROUP as u64 + 1);
+    }
+
+    #[tokio::test]
+    async fn full_group_is_written_during_the_walk() {
+        let f = checking().await;
+        started(&f).await;
+        let mut ids = Vec::new();
+        for i in 0..=GROUP {
+            ids.push(stored(&f, &format!("m{i}"), tagged("work"), None).await);
+        }
+        // The server stops once a group is written: seen before the next
+        // row, so the group was written while the walk went on.
+        let provider = f.provider.clone();
+        let stop = StopWhen(Box::new(move || {
+            provider
+                .calls()
+                .iter()
+                .any(|c| c.starts_with("set_tag_many"))
+        }));
+        let (outcome, _) = resume_with(&f, false, &stop).await.unwrap();
+        let LabelOutcome::Cut(counts) = outcome else {
+            panic!("not cut: {outcome:?}");
+        };
+        assert_eq!(counts.labeled, GROUP as u64);
+        assert_eq!(batches(&f).len(), 1);
+        assert_eq!(box_label(&f, &format!("m{GROUP}")), None);
+        assert_eq!(f.resync.state(f.id()).label_after, Some(ids[GROUP - 1]));
+    }
+
+    #[tokio::test]
+    async fn mixed_group_counts_each_kind() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("work"), Some("news")).await;
+        let counts = done_sync(&f, false).await;
+        assert_eq!(batches(&f), ["set_tag_many work m1,m2"]);
+        assert_eq!(
+            counts,
+            LabelCounts {
+                labeled: 1,
+                relabeled: 1,
+                ..LabelCounts::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_group_retries_each_mail() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("work"), None).await;
+        stored(&f, "m3", tagged("work"), None).await;
+        f.provider.fail_on("set_tag_many", failed());
+        f.provider.fail_on("set_tag m2", failed());
+        let counts = done(&f, false).await;
+        assert_eq!(batches(&f), ["set_tag_many work m1,m2,m3"]);
+        assert_eq!(
+            singles(&f),
+            [
+                "set_tag m1 Some(\"work\")",
+                "set_tag m2 Some(\"work\")",
+                "set_tag m3 Some(\"work\")",
+            ]
+        );
+        assert_eq!(
+            counts,
+            LabelCounts {
+                labeled: 2,
+                label_failed: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert_eq!(box_label(&f, "m1").as_deref(), Some("work"));
+        assert_eq!(box_label(&f, "m2"), None);
+        assert_eq!(box_label(&f, "m3").as_deref(), Some("work"));
+    }
+
+    #[tokio::test]
+    async fn rejected_group_retries_each_mail() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("work"), None).await;
+        f.provider.fail_on(
+            "set_tag_many",
+            MailProviderError::Rejected {
+                detail: "invented".to_owned(),
+            },
+        );
+        let counts = done(&f, false).await;
+        assert_eq!(singles(&f).len(), 2);
+        assert_eq!(counts.labeled, 2);
+        assert_eq!(counts.label_failed, 0);
+    }
+
+    #[tokio::test]
+    async fn unavailable_group_ends_and_keeps_the_rows() {
+        let f = checking().await;
+        let first = stored(&f, "m0", tagged("work"), Some("work")).await;
+        stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("work"), None).await;
+        f.provider.fail_on("set_tag_many", unavailable(None));
+        let outcome = run(&f, false).await;
+        let LabelOutcome::Ended(MailProviderError::Unavailable { .. }, counts) = outcome else {
+            panic!("not ended: {outcome:?}");
+        };
+        assert_eq!(counts.labeled, 0);
+        let after = f.resync.state(f.id()).label_after;
+        assert_eq!(after, Some(first));
+        assert_eq!(box_label(&f, "m1"), None);
+
+        // The next pass, from the stored cursor, writes them.
+        let outcome = run_after(&f, false, after, &StopFlag::new()).await;
+        let LabelOutcome::Done(counts) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!(counts.labeled, 2);
+        assert_eq!(box_label(&f, "m1").as_deref(), Some("work"));
+        assert_eq!(box_label(&f, "m2").as_deref(), Some("work"));
+    }
+
+    #[tokio::test]
+    async fn reconnect_on_a_group_ends_the_pass() {
+        let f = checking().await;
+        let first = stored(&f, "m0", tagged("work"), Some("work")).await;
+        stored(&f, "m1", tagged("work"), None).await;
+        f.provider.fail_on(
+            "set_tag_many",
+            MailProviderError::Reconnect {
+                detail: "token_expired".to_owned(),
+            },
+        );
+        let outcome = run(&f, false).await;
+        let LabelOutcome::Ended(MailProviderError::Reconnect { .. }, counts) = outcome else {
+            panic!("not ended: {outcome:?}");
+        };
+        assert_eq!(counts.labeled, 0);
+        assert!(singles(&f).is_empty(), "{:?}", singles(&f));
+        let after = f.resync.state(f.id()).label_after;
+        assert_eq!(after, Some(first));
+        assert_eq!(box_label(&f, "m1"), None);
+
+        // The next pass, from the stored cursor, writes it.
+        let outcome = run_after(&f, false, after, &StopFlag::new()).await;
+        let LabelOutcome::Done(counts) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!(counts.labeled, 1);
+        assert_eq!(box_label(&f, "m1").as_deref(), Some("work"));
+    }
+
+    #[tokio::test]
+    async fn retry_hitting_unavailable_ends_the_pass() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("work"), None).await;
+        f.provider.fail_on("set_tag_many", failed());
+        f.provider.fail_on("set_tag m1", unavailable(None));
+        let outcome = run(&f, false).await;
+        assert!(
+            matches!(
+                outcome,
+                LabelOutcome::Ended(MailProviderError::Unavailable { .. }, _)
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(batches(&f), ["set_tag_many work m1,m2"]);
+        assert_eq!(singles(&f), ["set_tag m1 Some(\"work\")"]);
+    }
+
+    #[tokio::test]
+    async fn end_flush_unavailable_on_second_tag_keeps_the_first() {
+        let f = checking().await;
+        let first = stored(&f, "m1", tagged("news"), None).await;
+        stored(&f, "m2", tagged("work"), None).await;
+        // Flushed in tag order: `news`, then `work`.
+        f.provider.fail_on("set_tag_many work", unavailable(None));
+        let outcome = run(&f, false).await;
+        let LabelOutcome::Ended(MailProviderError::Unavailable { .. }, counts) = outcome else {
+            panic!("not ended: {outcome:?}");
+        };
+        assert_eq!(counts.labeled, 1);
+        assert_eq!(box_label(&f, "m1").as_deref(), Some("news"));
+        assert_eq!(box_label(&f, "m2"), None);
+        // Before the `work` group's earliest row.
+        assert_eq!(f.resync.state(f.id()).label_after, Some(first));
+    }
+
+    #[tokio::test]
+    async fn index_cap_flushes_before_continue() {
+        let mut f = checking().await;
+        f.deps.sync_policy.index_per_cycle = 1;
+        stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", None, None).await;
+        stored(&f, "m3", None, None).await;
+        f.classifier.push(answer("news"));
+        let outcome = run(&f, true).await;
+        assert!(matches!(outcome, LabelOutcome::Continue(_)), "{outcome:?}");
+        assert_eq!(batches(&f), ["set_tag_many work m1"]);
+        assert_eq!(box_label(&f, "m1").as_deref(), Some("work"));
+    }
+
+    #[tokio::test]
+    async fn deferring_classifier_flushes_before_continue() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", None, None).await;
+        f.classifier.push(transient());
+        let outcome = run(&f, true).await;
+        let LabelOutcome::Continue(counts) = outcome else {
+            panic!("not continued: {outcome:?}");
+        };
+        assert_eq!(counts.labeled, 1);
+        assert_eq!(batches(&f), ["set_tag_many work m1"]);
+    }
+
+    #[tokio::test]
+    async fn classify_path_still_writes_one_label() {
+        let f = checking().await;
+        stored(&f, "m1", None, None).await;
+        f.classifier.push(answer("work"));
+        let counts = done(&f, true).await;
+        assert_eq!(singles(&f), ["set_tag m1 Some(\"work\")"]);
+        assert!(batches(&f).is_empty(), "{:?}", batches(&f));
+        assert_eq!(counts.labeled, 1);
+    }
+
+    #[tokio::test]
+    async fn dry_run_buffers_nothing() {
+        let f = checking().await;
+        f.settings.store_mode(Mode::DryRun);
+        stored(&f, "m1", tagged("work"), None).await;
+        let counts = done(&f, false).await;
+        assert_eq!(counts.simulated, 1);
+        assert!(set_tags(&f).is_empty(), "{:?}", set_tags(&f));
+    }
+
+    /// Stores `m0` needing a relabel, then a page of rows needing
+    /// nothing, and changes `m0` with `edit` once the second page is
+    /// read, after `m0` was buffered: the guards run again at the flush.
+    async fn not_labelled_when_buffered(
+        edit: impl FnOnce(&InMemoryMails, MailId) + Send + 'static,
+    ) {
         let f = checking().await;
         let id = stored(&f, "m0", tagged("work"), None).await;
-        f.mails.after_label_rows(move |mails| edit(mails, id));
+        for i in 1..=PAGE {
+            stored(&f, &format!("m{i}"), tagged("news"), Some("news")).await;
+        }
+        f.mails.after_label_rows(move |mails| {
+            mails.after_label_rows(move |mails| edit(mails, id));
+        });
         let counts = done(&f, false).await;
         assert!(set_tags(&f).is_empty(), "{:?}", set_tags(&f));
         assert_eq!(counts, LabelCounts::default());
     }
+
+    #[tokio::test]
+    async fn flush_skips_a_row_moved_to_the_trash_since() {
+        not_labelled_when_buffered(|mails, id| {
+            mails.edit(id, |_, now| now.location = Location::Trash)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn flush_skips_a_row_gone_since() {
+        not_labelled_when_buffered(|mails, id| {
+            mails.edit(id, |_, now| now.gone_since = Some(t0()))
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn flush_skips_a_row_deleted_since() {
+        not_labelled_when_buffered(|mails, id| mails.remove(id)).await;
+    }
+
+    #[tokio::test]
+    async fn flush_skips_a_row_pending_since() {
+        not_labelled_when_buffered(|mails, id| {
+            mails.edit(id, |mail, _| {
+                mail.action_status = Some(domain::ActionStatus::Pending);
+            });
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn flush_skips_a_row_reclassified_since() {
+        not_labelled_when_buffered(|mails, id| {
+            mails.edit(id, |mail, _| mail.category = tagged("news"))
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn flush_skips_a_row_touched_since_listing() {
+        not_labelled_when_buffered(|mails, id| {
+            mails.edit(id, |_, now| now.touched_at = Some(t0()))
+        })
+        .await;
+    }
+
+    // The check runs beside the account's incremental passes: it re-reads
+    // a row before writing its label, and walks no row stored after it
+    // started.
 
     #[tokio::test]
     async fn relabel_uses_the_current_provider_id() {
@@ -2781,48 +3440,6 @@ pub(crate) mod tests {
                 ..LabelCounts::default()
             }
         );
-    }
-
-    #[tokio::test]
-    async fn no_label_on_a_row_moved_to_the_trash_since() {
-        not_labelled_when(|mails, id| mails.edit(id, |_, now| now.location = Location::Trash))
-            .await;
-    }
-
-    #[tokio::test]
-    async fn no_label_on_a_row_gone_since() {
-        not_labelled_when(|mails, id| mails.edit(id, |_, now| now.gone_since = Some(t0()))).await;
-    }
-
-    #[tokio::test]
-    async fn no_label_on_a_row_deleted_since() {
-        not_labelled_when(|mails, id| mails.remove(id)).await;
-    }
-
-    #[tokio::test]
-    async fn no_label_on_a_row_pending_since() {
-        not_labelled_when(|mails, id| {
-            mails.edit(id, |mail, _| {
-                mail.action_status = Some(domain::ActionStatus::Pending);
-            });
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn no_label_on_a_row_recategorized_since() {
-        // `ProcessMail`, a rule or the user wrote `news`: that writer
-        // owns the label.
-        not_labelled_when(|mails, id| mails.edit(id, |mail, _| mail.category = tagged("news")))
-            .await;
-    }
-
-    #[tokio::test]
-    async fn no_relabel_on_a_row_touched_since_the_listing() {
-        // `ProcessMail` labelled it and recorded its action after the
-        // check listed the labels (at `t0`, the fixture's clock): the
-        // listing predates that label, the writer owns it.
-        not_labelled_when(|mails, id| mails.edit(id, |_, now| now.touched_at = Some(t0()))).await;
     }
 
     #[tokio::test]
@@ -3097,6 +3714,7 @@ pub(crate) mod tests {
                 classify,
                 false,
                 state.label_after,
+                state.label_walked,
                 stall,
                 stop,
             )
@@ -3392,6 +4010,7 @@ pub(crate) mod tests {
         let written = f.resync.written_checkpoints();
         assert_eq!(written.len(), before + 3, "{written:?}");
         let cleared = domain::LabelCheckpoint {
+            walked: None,
             after: Some(ids[0]),
             stalled_since: Some(None),
             abandon: None,
@@ -3501,9 +4120,11 @@ pub(crate) mod tests {
         for i in 0..PAGE - 1 {
             stored(&f, &format!("m{i}"), tagged("work"), Some("work")).await;
         }
-        // The last row of the page is the only label written.
-        let last = stored(&f, "last", tagged("work"), None).await;
+        // The last row of the page is the only label written: classified,
+        // its label written right away (a relabel waits in the buffer).
+        let last = stored(&f, "last", None, None).await;
         stored(&f, "next", tagged("news"), None).await;
+        f.classifier.push(answer("work"));
         let provider = f.provider.clone();
         let stop = StopWhen(Box::new(move || {
             provider.calls().iter().any(|c| c.starts_with("set_tag"))
@@ -3513,7 +4134,7 @@ pub(crate) mod tests {
         f.mails.after_label_rows(move |mails| {
             mails.after_label_rows(move |_| read.store(true, std::sync::atomic::Ordering::SeqCst));
         });
-        let (outcome, _) = resume_with(&f, false, &stop).await.unwrap();
+        let (outcome, _) = resume_with(&f, true, &stop).await.unwrap();
         assert!(matches!(outcome, LabelOutcome::Cut(..)), "{outcome:?}");
         // Seen at the top of the next page, before reading it.
         assert!(!next_page.load(std::sync::atomic::Ordering::SeqCst));
@@ -3521,22 +4142,168 @@ pub(crate) mod tests {
         assert_eq!(f.resync.state(f.id()).label_after, Some(last));
     }
 
+    /// Raised from the `n`th read (from 1): the walk reads the stop
+    /// before each page and before each row.
+    fn stop_at_read(n: usize) -> StopWhen {
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        StopWhen(Box::new(move || {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 >= n
+        }))
+    }
+
     #[tokio::test]
-    async fn stop_between_relabels() {
+    async fn cut_with_a_buffer_writes_nothing() {
+        let f = checking().await;
+        started(&f).await;
+        let first = stored(&f, "m0", tagged("work"), Some("work")).await;
+        stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("news"), None).await;
+        stored(&f, "m3", tagged("work"), None).await;
+        // Reads: the page, m0, m1, m2, then m3.
+        let (outcome, _) = resume_with(&f, false, &stop_at_read(5)).await.unwrap();
+        let LabelOutcome::Cut(counts) = outcome else {
+            panic!("not cut: {outcome:?}");
+        };
+        assert_eq!(counts, LabelCounts::default());
+        assert!(set_tags(&f).is_empty(), "{:?}", set_tags(&f));
+        // Before the first buffered row: the next pass walks m1 and m2
+        // again.
+        assert_eq!(f.resync.state(f.id()).label_after, Some(first));
+    }
+
+    #[tokio::test]
+    async fn cut_with_first_row_buffered_keeps_no_cursor() {
         let f = checking().await;
         started(&f).await;
         let first = stored(&f, "m1", tagged("work"), None).await;
         stored(&f, "m2", tagged("work"), None).await;
-        stored(&f, "m3", tagged("news"), None).await;
-        // The server stops once the first label is written.
+        // Reads: the page, m1, then m2.
+        let (outcome, _) = resume_with(&f, false, &stop_at_read(3)).await.unwrap();
+        assert!(matches!(outcome, LabelOutcome::Cut(..)), "{outcome:?}");
+        assert!(set_tags(&f).is_empty(), "{:?}", set_tags(&f));
+        // No cursor; only the walked mark, m1, which the next pass
+        // replays.
+        assert_eq!(
+            f.resync.written_checkpoints(),
+            [domain::LabelCheckpoint {
+                walked: Some(Some(first)),
+                ..domain::LabelCheckpoint::default()
+            }]
+        );
+        assert_eq!(f.resync.state(f.id()).label_after, None);
+    }
+
+    #[tokio::test]
+    async fn stop_during_retry_is_cut() {
+        let f = checking().await;
+        started(&f).await;
+        stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("work"), None).await;
+        f.provider.fail_on("set_tag_many", failed());
+        // The server stops once m1 is written by the retry.
         let provider = f.provider.clone();
         let stop = StopWhen(Box::new(move || {
-            provider.calls().iter().any(|c| c.starts_with("set_tag"))
+            provider.calls().iter().any(|c| c.starts_with("set_tag m1"))
         }));
         let (outcome, _) = resume_with(&f, false, &stop).await.unwrap();
-        assert!(matches!(outcome, LabelOutcome::Cut(..)), "{outcome:?}");
-        assert_eq!(set_tags(&f), ["set_tag m1 Some(\"work\")"]);
-        assert_eq!(f.resync.state(f.id()).label_after, Some(first));
+        let LabelOutcome::Cut(counts) = outcome else {
+            panic!("not cut: {outcome:?}");
+        };
+        assert_eq!(counts.labeled, 1);
+        assert_eq!(batches(&f), ["set_tag_many work m1,m2"]);
+        assert_eq!(singles(&f), ["set_tag m1 Some(\"work\")"]);
+        assert_eq!(box_label(&f, "m2"), None);
+    }
+
+    #[tokio::test]
+    async fn retry_reads_each_row_again() {
+        let f = checking().await;
+        started(&f).await;
+        let one = stored(&f, "m1", tagged("work"), None).await;
+        let two = stored(&f, "m2", tagged("work"), None).await;
+        f.provider.fail_on("set_tag_many", failed());
+        // Once the group failed, and before its retry: m1 moves (a new
+        // provider id), m2 goes to the trash.
+        let provider = f.provider.clone();
+        let mails = f.mails.clone();
+        let changed = std::sync::atomic::AtomicBool::new(false);
+        let stop = StopWhen(Box::new(move || {
+            if provider
+                .calls()
+                .iter()
+                .any(|c| c.starts_with("set_tag_many"))
+                && !changed.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                provider.insert(mail("m1-new", Location::Inbox, received()));
+                mails.edit(one, |_, now| {
+                    now.provider_id = ProviderMailId::new("m1-new").unwrap()
+                });
+                mails.edit(two, |_, now| now.location = Location::Trash);
+            }
+            false
+        }));
+        let (outcome, _) = resume_with(&f, false, &stop).await.unwrap();
+        let LabelOutcome::Done(counts) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!(singles(&f), ["set_tag m1-new Some(\"work\")"]);
+        assert_eq!(
+            counts,
+            LabelCounts {
+                labeled: 1,
+                ..LabelCounts::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_before_a_group_call_is_cut() {
+        let f = checking().await;
+        started(&f).await;
+        stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("work"), None).await;
+        // Reads: the page, m1, m2, then before the group call.
+        let (outcome, _) = resume_with(&f, false, &stop_at_read(4)).await.unwrap();
+        let LabelOutcome::Cut(counts) = outcome else {
+            panic!("not cut: {outcome:?}");
+        };
+        assert_eq!(counts, LabelCounts::default());
+        assert!(set_tags(&f).is_empty(), "{:?}", set_tags(&f));
+        assert_eq!(f.resync.state(f.id()).label_after, None);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_after_classifier_uses_the_settled_cursor() {
+        let f = checking().await;
+        started(&f).await;
+        let first = stored(&f, "m0", tagged("work"), Some("work")).await;
+        stored(&f, "m1", tagged("work"), None).await;
+        let classified = stored(&f, "m2", None, None).await;
+        stored(&f, "m3", tagged("news"), Some("news")).await;
+        f.classifier.push(answer("news"));
+        // The stored cursor at each read of the stop.
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let resync = f.resync.clone();
+        let account = f.id();
+        let stop = StopWhen(Box::new(move || {
+            record
+                .lock()
+                .unwrap()
+                .push(resync.state(account).label_after);
+            false
+        }));
+        let (outcome, _) = resume_with(&f, true, &stop).await.unwrap();
+        assert!(matches!(outcome, LabelOutcome::Done(_)), "{outcome:?}");
+        // Reads: the page, m0, m1, m2 (and again before its classifier
+        // call), then m3, after m2's checkpoint, then before the group
+        // call.
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 7, "{seen:?}");
+        // m1, buffered, is not passed: m2's checkpoint stores m0.
+        assert_eq!(seen[5], Some(first));
+        assert_ne!(seen[5], Some(classified));
+        assert_eq!(batches(&f), ["set_tag_many work m1"]);
     }
 
     #[tokio::test]
@@ -3570,6 +4337,155 @@ pub(crate) mod tests {
         );
         assert_eq!(state.label_after, Some(first));
         assert_eq!(f.classifier.requests().len(), before);
+    }
+
+    // Replay (#122): rows walked again after a rewind only do their
+    // relabel, counting nothing else.
+
+    #[tokio::test]
+    async fn rewound_pass_counts_unclassified_once() {
+        let f = checking().await;
+        started(&f).await;
+        stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", None, None).await;
+        let last = stored(&f, "m3", None, None).await;
+        f.provider.fail_on("set_tag_many", unavailable(None));
+        let (outcome, _) = resume(&f, false).await.unwrap();
+        let LabelOutcome::Ended(_, first) = outcome else {
+            panic!("not ended: {outcome:?}");
+        };
+        assert_eq!(
+            first,
+            LabelCounts {
+                unclassified: 2,
+                ..LabelCounts::default()
+            }
+        );
+        let state = f.resync.state(f.id());
+        // Rewound before m1, walked up to m3.
+        assert_eq!(state.label_after, None);
+        assert_eq!(state.label_walked, Some(last));
+
+        let (outcome, _) = resume(&f, false).await.unwrap();
+        let LabelOutcome::Done(second) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!(
+            second,
+            LabelCounts {
+                labeled: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert_eq!(box_label(&f, "m1").as_deref(), Some("work"));
+    }
+
+    #[tokio::test]
+    async fn replayed_row_is_not_fetched_or_adopted_again() {
+        let f = checking().await;
+        started(&f).await;
+        stored(&f, "m1", tagged("work"), None).await;
+        let failing = stored(&f, "m2", None, None).await;
+        let adopted = stored(&f, "m3", None, Some("news")).await;
+        f.provider.fail_on("fetch", failed());
+        f.provider.fail_on("set_tag_many", unavailable(None));
+        let (outcome, _) = resume(&f, true).await.unwrap();
+        let LabelOutcome::Ended(_, first) = outcome else {
+            panic!("not ended: {outcome:?}");
+        };
+        assert_eq!(
+            first,
+            LabelCounts {
+                label_failed: 1,
+                adopted: 1,
+                ..LabelCounts::default()
+            }
+        );
+        // The adoption is undone meanwhile: a replay leaves it alone.
+        f.mails.edit(adopted, |mail, _| mail.category = None);
+
+        f.classifier.push(answer("work"));
+        let (outcome, _) = resume(&f, true).await.unwrap();
+        let LabelOutcome::Done(second) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!(
+            second,
+            LabelCounts {
+                labeled: 1,
+                ..LabelCounts::default()
+            }
+        );
+        let fetches = f.calls().iter().filter(|c| c.starts_with("fetch")).count();
+        assert_eq!(fetches, 1);
+        assert!(f.classifier.requests().is_empty());
+        assert_eq!(category(&f, failing), None);
+        assert_eq!(category(&f, adopted), None);
+    }
+
+    #[tokio::test]
+    async fn replayed_relabel_refused_by_the_mode_counts_simulated() {
+        let f = checking().await;
+        started(&f).await;
+        stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("news"), Some("news")).await;
+        f.provider.fail_on("set_tag_many", unavailable(None));
+        let (outcome, _) = resume(&f, false).await.unwrap();
+        let LabelOutcome::Ended(_, first) = outcome else {
+            panic!("not ended: {outcome:?}");
+        };
+        // m1 was buffered, then dropped: counted nowhere yet.
+        assert_eq!(first, LabelCounts::default());
+        // The user switches to dry-run before the next pass.
+        f.settings.store_mode(Mode::DryRun);
+
+        let (outcome, _) = resume(&f, false).await.unwrap();
+        let LabelOutcome::Done(second) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!(
+            second,
+            LabelCounts {
+                simulated: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert_eq!(box_label(&f, "m1"), None);
+    }
+
+    #[tokio::test]
+    async fn walked_mark_is_cleared_once_the_cursor_reaches_it() {
+        let mut f = checking().await;
+        f.deps.sync_policy.index_per_cycle = 1;
+        started(&f).await;
+        stored(&f, "m1", tagged("work"), None).await;
+        let walked = stored(&f, "m2", None, None).await;
+        f.provider.fail_on("set_tag_many", unavailable(None));
+        let (outcome, _) = resume(&f, false).await.unwrap();
+        assert!(matches!(outcome, LabelOutcome::Ended(..)), "{outcome:?}");
+        assert_eq!(f.resync.state(f.id()).label_walked, Some(walked));
+
+        // The next pass classifies: m2, replayed, is not sent to Claude;
+        // m3 is, and m4 waits for the classifier cap.
+        let classified = stored(&f, "m3", None, None).await;
+        stored(&f, "m4", None, None).await;
+        f.classifier.push(answer("news"));
+        let (outcome, _) = resume(&f, true).await.unwrap();
+        let LabelOutcome::Continue(second) = outcome else {
+            panic!("not continued: {outcome:?}");
+        };
+        assert_eq!(
+            second,
+            LabelCounts {
+                labeled: 2,
+                classified: 1,
+                ..LabelCounts::default()
+            }
+        );
+        assert_eq!(f.classifier.requests().len(), 1);
+        let state = f.resync.state(f.id());
+        assert_eq!(state.label_after, Some(classified));
+        assert_eq!(state.label_walked, None);
     }
 
     // Stale stall (#146): a stalled abandon re-reads the stored stall,

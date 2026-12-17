@@ -1219,6 +1219,153 @@ mod tests {
         );
     }
 
+    /// Forwards every `MailProvider` method to the fake but `set_tag_many`,
+    /// so the trait default runs.
+    struct LoopOnly<'a>(&'a FakeMailProvider);
+
+    #[async_trait]
+    impl ports::MailProvider for LoopOnly<'_> {
+        async fn list(
+            &self,
+            scope: ports::ListScope,
+            since: DateTime<Utc>,
+            limit: usize,
+        ) -> Result<ports::Listing, ports::MailProviderError> {
+            self.0.list(scope, since, limit).await
+        }
+        async fn fetch(
+            &self,
+            id: &ProviderMailId,
+        ) -> Result<ports::FetchedMail, ports::MailProviderError> {
+            self.0.fetch(id).await
+        }
+        async fn locate(&self, id: &ProviderMailId) -> Result<Location, ports::MailProviderError> {
+            self.0.locate(id).await
+        }
+        async fn move_to(
+            &self,
+            id: &ProviderMailId,
+            from: &Location,
+            to: &domain::Move,
+        ) -> Result<ProviderMailId, ports::MailProviderError> {
+            self.0.move_to(id, from, to).await
+        }
+        async fn set_tag(
+            &self,
+            id: &ProviderMailId,
+            tag: Option<&TagKey>,
+        ) -> Result<(), ports::MailProviderError> {
+            self.0.set_tag(id, tag).await
+        }
+        async fn set_locked(
+            &self,
+            id: &ProviderMailId,
+            locked: bool,
+        ) -> Result<(), ports::MailProviderError> {
+            self.0.set_locked(id, locked).await
+        }
+        async fn set_read(
+            &self,
+            id: &ProviderMailId,
+            read: bool,
+        ) -> Result<(), ports::MailProviderError> {
+            self.0.set_read(id, read).await
+        }
+        async fn tagged(&self, keys: &[TagKey]) -> Result<ports::Tagged, ports::MailProviderError> {
+            self.0.tagged(keys).await
+        }
+        async fn locked_ids(&self) -> Result<ports::LockedIds, ports::MailProviderError> {
+            self.0.locked_ids().await
+        }
+        async fn inventory(
+            &self,
+            limit: usize,
+        ) -> Result<ports::Inventory, ports::MailProviderError> {
+            self.0.inventory(limit).await
+        }
+        async fn folders(&self) -> Result<Vec<domain::FolderPath>, ports::MailProviderError> {
+            self.0.folders().await
+        }
+    }
+
+    fn pid(id: &str) -> ProviderMailId {
+        ProviderMailId::new(id).unwrap()
+    }
+
+    fn key(key: &str) -> TagKey {
+        TagKey::from_stored(key).unwrap()
+    }
+
+    #[tokio::test]
+    async fn default_set_tag_many_loops_and_stops_at_the_first_error() {
+        use ports::MailProvider;
+        let inner = FakeMailProvider::new();
+        for (id, hour) in [("m1", 1), ("m2", 2), ("m3", 3)] {
+            inner.insert(fetched(id, hour, Location::Inbox));
+        }
+        inner.fail_on(
+            "set_tag m2",
+            ports::MailProviderError::Failed { detail: "x".into() },
+        );
+        let result = LoopOnly(&inner)
+            .set_tag_many(&[pid("m1"), pid("m2"), pid("m3")], &key("work"))
+            .await;
+        assert!(matches!(
+            result,
+            Err(ports::MailProviderError::Failed { .. })
+        ));
+        assert_eq!(
+            inner.calls(),
+            ["set_tag m1 Some(\"work\")", "set_tag m2 Some(\"work\")"]
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_set_tag_many_records_one_call_and_tags_all() {
+        use ports::MailProvider;
+        let provider = FakeMailProvider::new();
+        provider.insert(fetched("m1", 1, Location::Inbox));
+        provider.insert(fetched("m2", 2, Location::Inbox));
+        provider
+            .set_tag_many(&[pid("m1"), pid("m2")], &key("work"))
+            .await
+            .unwrap();
+        assert_eq!(provider.calls(), ["set_tag_many work m1,m2"]);
+        assert_eq!(provider.mail("m1").unwrap().tag.as_deref(), Some("work"));
+        assert_eq!(provider.mail("m2").unwrap().tag.as_deref(), Some("work"));
+    }
+
+    #[tokio::test]
+    async fn fake_set_tag_many_unknown_id_changes_nothing() {
+        use ports::MailProvider;
+        let provider = FakeMailProvider::new();
+        provider.insert(fetched("m1", 1, Location::Inbox));
+        let result = provider
+            .set_tag_many(&[pid("m1"), pid("zz")], &key("work"))
+            .await;
+        assert_eq!(result, Err(ports::MailProviderError::NotFound));
+        assert_eq!(provider.mail("m1").unwrap().tag, None);
+    }
+
+    #[tokio::test]
+    async fn fake_set_tag_many_empty_ids_is_a_no_op() {
+        use ports::MailProvider;
+        let provider = FakeMailProvider::new();
+        provider.set_tag_many(&[], &key("work")).await.unwrap();
+        assert!(provider.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fake_set_tag_many_honors_fail_on() {
+        use ports::MailProvider;
+        let provider = FakeMailProvider::new();
+        provider.insert(fetched("m1", 1, Location::Inbox));
+        provider.fail_on("set_tag_many", ports::MailProviderError::NotFound);
+        let result = provider.set_tag_many(&[pid("m1")], &key("work")).await;
+        assert_eq!(result, Err(ports::MailProviderError::NotFound));
+        assert_eq!(provider.mail("m1").unwrap().tag, None);
+    }
+
     #[tokio::test]
     async fn fake_mail_writes_update_the_state() {
         use ports::MailProvider;
@@ -1399,6 +1546,7 @@ mod tests {
         repo.label_checkpoint(
             a,
             &domain::LabelCheckpoint {
+                walked: None,
                 after: None,
                 stalled_since: Some(Some(at(2))),
                 abandon: Some(domain::LabelAbandon {
@@ -1486,6 +1634,7 @@ mod tests {
         let repo = InMemoryResync::new();
         let a = AccountId::new(1);
         let full = domain::LabelCheckpoint {
+            walked: None,
             after: Some(MailId::new(7)),
             stalled_since: Some(Some(at(2))),
             abandon: Some(abandon(domain::AbandonCause::Permanent, Some("401"))),
@@ -1513,6 +1662,7 @@ mod tests {
         let a = AccountId::new(1);
         repo.start(a, at(1)).await.unwrap();
         let full = domain::LabelCheckpoint {
+            walked: None,
             after: Some(MailId::new(7)),
             stalled_since: Some(Some(at(2))),
             abandon: Some(abandon(domain::AbandonCause::Permanent, None)),
@@ -1628,6 +1778,7 @@ mod tests {
         let repo = InMemoryResync::new();
         let a = AccountId::new(1);
         let checkpoint = domain::LabelCheckpoint {
+            walked: None,
             after: Some(MailId::new(3)),
             stalled_since: Some(Some(at(1))),
             abandon: Some(abandon(domain::AbandonCause::Permanent, None)),
@@ -1643,6 +1794,7 @@ mod tests {
         let a = AccountId::new(1);
         repo.start(a, at(1)).await.unwrap();
         let first = domain::LabelCheckpoint {
+            walked: None,
             after: Some(MailId::new(3)),
             stalled_since: Some(Some(at(1))),
             abandon: None,
@@ -2153,6 +2305,31 @@ impl ports::MailProvider for FakeMailProvider {
         let tag = tag.map(|t| t.as_str().to_owned());
         state.enter(format!("set_tag {} {tag:?}", id.as_str()))?;
         state.find(id)?.tag = tag;
+        Ok(())
+    }
+
+    async fn set_tag_many(
+        &self,
+        ids: &[ProviderMailId],
+        tag: &TagKey,
+    ) -> Result<(), ports::MailProviderError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.0.lock().unwrap();
+        let listed = ids
+            .iter()
+            .map(ProviderMailId::as_str)
+            .collect::<Vec<_>>()
+            .join(",");
+        state.enter(format!("set_tag_many {} {listed}", tag.as_str()))?;
+        // Look every id up first, so an unknown one changes nothing.
+        for id in ids {
+            state.find(id)?;
+        }
+        for id in ids {
+            state.find(id)?.tag = Some(tag.as_str().to_owned());
+        }
         Ok(())
     }
 
@@ -3969,6 +4146,7 @@ impl ports::ResyncRepository for InMemoryResync {
             state.run_sync_labels = state.sync_labels;
             state.sync_labels = false;
             state.label_after = None;
+            state.label_walked = None;
             state.label_stalled_since = None;
             state.label_abandoned = None;
         }
@@ -4005,6 +4183,9 @@ impl ports::ResyncRepository for InMemoryResync {
             if let Some(after) = checkpoint.after {
                 state.label_after = Some(after);
             }
+            if let Some(walked) = checkpoint.walked {
+                state.label_walked = walked;
+            }
             if let Some(since) = checkpoint.stalled_since {
                 state.label_stalled_since = since;
             }
@@ -4040,6 +4221,7 @@ impl ports::ResyncRepository for InMemoryResync {
         state.inventoried_at = None;
         state.run_sync_labels = false;
         state.label_after = None;
+        state.label_walked = None;
         state.label_stalled_since = None;
         state.label_abandoned = None;
         if let Some(entry) = audit {

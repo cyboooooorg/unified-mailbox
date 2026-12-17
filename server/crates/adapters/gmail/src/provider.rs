@@ -24,6 +24,8 @@ const PAGE_SIZE: usize = 500;
 /// How many ids `tagged` and `locked_ids` read per label; past it the
 /// listing is cut and a warning logged.
 const LABEL_LIMIT: usize = 100_000;
+/// Gmail's `batchModify` limit of ids per call.
+const BATCH_LIMIT: usize = 1_000;
 const MESSAGES_PATH: &str = "gmail/v1/users/me/messages";
 
 /// The ids go into URL paths: Gmail's are hexadecimal, anything else is
@@ -209,6 +211,31 @@ impl GmailProvider {
         self.send(request).await.map(|_| ())
     }
 
+    /// The labels to add and to remove to give a mail `tag` (or none):
+    /// every other tag of the tool goes, the lock stays.
+    async fn tag_change(
+        &self,
+        tag: Option<&TagKey>,
+    ) -> Result<(Vec<String>, Vec<String>), MailProviderError> {
+        let add = match tag {
+            Some(key) => Some(
+                self.labels
+                    .ensure(&format!("Mailbot/{}", key.as_str()))
+                    .await?,
+            ),
+            None => None,
+        };
+        let remove = self
+            .labels
+            .tag_labels()
+            .await?
+            .into_iter()
+            .map(|(label, _)| label.id)
+            .filter(|label| Some(label) != add.as_ref())
+            .collect();
+        Ok((add.into_iter().collect(), remove))
+    }
+
     /// `messages.trash` or `messages.untrash` (idempotent, no body).
     async fn trash_call(&self, id: &ProviderMailId, verb: &str) -> Result<(), MailProviderError> {
         let id = path_id(id)?;
@@ -343,24 +370,42 @@ impl MailProvider for GmailProvider {
         id: &ProviderMailId,
         tag: Option<&TagKey>,
     ) -> Result<(), MailProviderError> {
-        let add = match tag {
-            Some(key) => Some(
-                self.labels
-                    .ensure(&format!("Mailbot/{}", key.as_str()))
-                    .await?,
-            ),
-            None => None,
-        };
-        // Every other tag of the tool goes, the lock stays.
-        let remove = self
-            .labels
-            .tag_labels()
-            .await?
-            .into_iter()
-            .map(|(label, _)| label.id)
-            .filter(|label| Some(label) != add.as_ref())
-            .collect();
-        self.modify(id, add.into_iter().collect(), remove).await
+        let (add, remove) = self.tag_change(tag).await?;
+        self.modify(id, add, remove).await
+    }
+
+    /// One `messages.batchModify` per `BATCH_LIMIT` ids (idempotent); the
+    /// first failed chunk ends the call.
+    async fn set_tag_many(
+        &self,
+        ids: &[ProviderMailId],
+        tag: &TagKey,
+    ) -> Result<(), MailProviderError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let ids = ids
+            .iter()
+            .map(path_id)
+            .collect::<Result<Vec<&str>, MailProviderError>>()?;
+        let (add, remove) = self.tag_change(Some(tag)).await?;
+        for chunk in ids.chunks(BATCH_LIMIT) {
+            tracing::debug!(
+                account = self.account.get(),
+                tag = tag.as_str(),
+                ids = chunk.len(),
+                "gmail_batch_modify"
+            );
+            let mut request = RequestSpec::get(format!("{MESSAGES_PATH}/batchModify"));
+            request.method = Method::POST;
+            request.body = Some(json!({
+                "ids": chunk,
+                "addLabelIds": add,
+                "removeLabelIds": remove,
+            }));
+            self.send(request).await?;
+        }
+        Ok(())
     }
 
     async fn set_locked(&self, id: &ProviderMailId, locked: bool) -> Result<(), MailProviderError> {

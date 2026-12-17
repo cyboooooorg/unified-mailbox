@@ -410,8 +410,9 @@ sync.
   Labels are written only where [Mode](#mode) allows: in dry-run mode a
   lost label is counted `simulated` instead of written, and a
   classification is stored but its label is not.
-  A pass re-applies at most 500 labels per account (only successful writes
-  count; dry-run simulates without limit) and classifies at most
+  A pass re-applies at most 5,000 labels per account (only successful writes
+  count; dry-run simulates without limit), written in groups per tag (one
+  Gmail `batchModify` per 1,000 mails), and classifies at most
   `INDEX_PER_CYCLE` mails. A failed write or fetch counts `label_failed` and
   uses up no cap. When a cap is reached with mails left, the check continues at
   the next resync round, after `POLL_INTERVAL`, with fresh listings; a resumed
@@ -425,7 +426,12 @@ sync.
   the last mail it handled and resumes after it, so a mail is asked about at
   most once per run (besides those retries). It saves that place after each mail
   it asks Claude about and after each page of mails, so a crash or a storage
-  error costs at most the mail in flight. A classifier still paused when a
+  error costs at most the mail in flight. The saved place never passes a mail
+  whose label is still waiting for its group: a pass stopped, or ended by
+  the provider, before writing a group goes back to the first mail of that group,
+  and also saves how far it went. The next pass walks the mails up to there
+  again only to write their labels: it does not adopt, fetch, classify or
+  count them a second time. A classifier still paused when a
   resync that classifies resumes skips the check for that round, without listing
   the labels. A spent monthly budget ends the check instead, before it fetches
   any mail for the classifier: the mails left are counted `unclassified` and the
@@ -503,8 +509,9 @@ Four routes, under `/api/v1`, all need the bearer token:
   outside the trash and the gone mails, whatever its age, and the
   stored category replaces a label that disagrees with it (counted
   `relabeled`). It writes labels in dry-run mode too, because the
-  request is the user's own, and it sets at most 500 labels per pass
-  (`labeled` and `relabeled` together); the next passes resume the walk
+  request is the user's own, and it sets at most 5,000 labels per pass
+  (`labeled` and `relabeled` together), written in groups per tag like
+  the label check's; the next passes resume the walk
   until it is done. The two fields can be sent together, and without
   `sync_labels` the label check is unchanged. A request
   made while a resync runs starts another one after it, and a

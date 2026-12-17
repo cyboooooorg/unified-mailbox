@@ -23,6 +23,11 @@ pub struct ResyncState {
     /// The last mail the label check of the run in progress handled:
     /// the next pass resumes after it.
     pub label_after: Option<MailId>,
+    /// The last mail the label check of the run in progress walked, when
+    /// `label_after` is behind it (a pass ended with labels left
+    /// unwritten): the next pass walks the mails up to it again only for
+    /// their labels, counting nothing else. `None` otherwise.
+    pub label_walked: Option<MailId>,
     /// How the last prune ended; `None` until a run writes one.
     pub prune: Option<PruneState>,
     /// Since when the label check of the run in progress waits for an
@@ -84,12 +89,19 @@ pub struct LabelCheckpoint {
     pub stalled_since: Option<Option<DateTime<Utc>>>,
     /// `None`, or an abandon already stored: keep the stored one.
     pub abandon: Option<LabelAbandon>,
+    /// How far the walk went, when the cursor is behind it (see
+    /// [`ResyncState::label_walked`]). `None`: keep the stored mark;
+    /// `Some(None)` clears it.
+    pub walked: Option<Option<MailId>>,
 }
 
 impl LabelCheckpoint {
-    /// Whether it changes nothing (all three fields are `None`).
+    /// Whether it changes nothing (every field is `None`).
     pub fn is_empty(&self) -> bool {
-        self.after.is_none() && self.stalled_since.is_none() && self.abandon.is_none()
+        self.after.is_none()
+            && self.stalled_since.is_none()
+            && self.abandon.is_none()
+            && self.walked.is_none()
     }
 }
 
