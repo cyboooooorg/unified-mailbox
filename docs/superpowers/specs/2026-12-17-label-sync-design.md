@@ -184,9 +184,14 @@ Decided with the user on 2026-12-17, one question at a time.
 - A run's scope is fixed when it starts: a request with `sync_labels`
   made while a run without it is in progress applies to the next run,
   never to the remaining walk of the current one (its cursor would
-  skip the older rows). `done` clears the flag of the run it ends, not
-  that of a request still waiting. How the requested flag and the
-  run's flag are stored is the builder's call.
+  skip the older rows). The request's flag moves into the run when it
+  starts: `start` sets `run_sync_labels = sync_labels` and resets
+  `sync_labels`, then returns the run's flag, which the pass takes as
+  its own so the pass and the stored run never disagree. A run in
+  progress changes no flag. `done` clears `run_sync_labels` and never
+  touches `sync_labels`. So a sync requested during a run applies to
+  the next run, and a plain request during a sync run never turns the
+  next run into a sync.
 
 ### `application`
 

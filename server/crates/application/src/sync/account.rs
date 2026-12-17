@@ -550,7 +550,9 @@ impl SyncAccount {
             && full.started_at.is_none()
         {
             let now = deps.clock.now();
-            deps.resync.start(id, now).await?;
+            // The run's flag is the stored one, read as the run starts: a
+            // sync requested since `kind` still applies to this pass.
+            full.sync_labels = deps.resync.start(id, now).await?;
             full.started_at = Some(now);
         }
         // The stale-listing guard: a row the server touches from now on

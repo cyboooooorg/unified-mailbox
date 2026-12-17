@@ -1441,6 +1441,31 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn in_memory_resync_sync_request_during_a_run_waits_for_the_next() {
+        use ports::ResyncRepository;
+        let repo = InMemoryResync::new();
+        let a = AccountId::new(1);
+        repo.request(a, at(0), false, true).await.unwrap();
+        assert!(repo.start(a, at(1)).await.unwrap());
+        assert!(!repo.state(a).sync_labels);
+        // A plain request during the sync run does not sync the next.
+        repo.request(a, at(2), false, false).await.unwrap();
+        assert!(repo.start(a, at(3)).await.unwrap());
+        repo.done(a, at(1), None).await.unwrap();
+        assert!(!repo.state(a).run_sync_labels);
+        assert!(!repo.start(a, at(4)).await.unwrap());
+        repo.done(a, at(4), None).await.unwrap();
+        // A sync requested during a plain run waits for the next one.
+        repo.request(a, at(5), false, false).await.unwrap();
+        assert!(!repo.start(a, at(6)).await.unwrap());
+        repo.request(a, at(7), false, true).await.unwrap();
+        assert!(!repo.start(a, at(8)).await.unwrap());
+        repo.done(a, at(6), None).await.unwrap();
+        assert!(repo.state(a).sync_labels);
+        assert!(repo.start(a, at(9)).await.unwrap());
+    }
+
     fn cursor(after: i64) -> domain::LabelCheckpoint {
         domain::LabelCheckpoint {
             after: Some(MailId::new(after)),
@@ -3933,7 +3958,7 @@ impl ports::ResyncRepository for InMemoryResync {
         Ok(())
     }
 
-    async fn start(&self, account: AccountId, at: DateTime<Utc>) -> Result<(), RepositoryError> {
+    async fn start(&self, account: AccountId, at: DateTime<Utc>) -> Result<bool, RepositoryError> {
         if let Some(error) = self.fail_next_start.lock().unwrap().take() {
             return Err(error);
         }
@@ -3942,11 +3967,12 @@ impl ports::ResyncRepository for InMemoryResync {
         if state.started_at.is_none() {
             state.started_at = Some(at);
             state.run_sync_labels = state.sync_labels;
+            state.sync_labels = false;
             state.label_after = None;
             state.label_stalled_since = None;
             state.label_abandoned = None;
         }
-        Ok(())
+        Ok(state.run_sync_labels)
     }
 
     async fn inventoried(
@@ -4022,7 +4048,6 @@ impl ports::ResyncRepository for InMemoryResync {
         if state.requested_at.is_some_and(|at| at <= started_at) {
             state.requested_at = None;
             state.classify = false;
-            state.sync_labels = false;
         }
         Ok(())
     }

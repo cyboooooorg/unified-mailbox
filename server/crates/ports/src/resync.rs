@@ -27,9 +27,12 @@ pub trait ResyncRepository: Send + Sync {
 
     /// Marks a run as started at `at`, with no label check cursor,
     /// unless one is already in progress (its cursor is kept). A new run
-    /// fixes `run_sync_labels` to the stored `sync_labels`; a run in
-    /// progress keeps its own. The prune state is left alone.
-    async fn start(&self, account: AccountId, at: DateTime<Utc>) -> Result<(), RepositoryError>;
+    /// takes the request's `sync_labels` as its own `run_sync_labels`
+    /// and resets the request's flag: a sync requested later waits for
+    /// the next run. A run in progress changes no flag. Returns the
+    /// run's `run_sync_labels` (false when the account has no row). The
+    /// prune state is left alone.
+    async fn start(&self, account: AccountId, at: DateTime<Utc>) -> Result<bool, RepositoryError>;
 
     /// Records that the run's inventory is complete, at `at`: only when
     /// a run is in progress (`started_at` set), else nothing changes.
@@ -58,9 +61,11 @@ pub trait ResyncRepository: Send + Sync {
     /// Ends the run begun at `started_at`: records it as the last one,
     /// clears the run's markers, the label check cursor, stall and
     /// abandon, writes `audit` (when given) in the same transaction, and clears
-    /// the request, its `classify` and its `sync_labels` only when it was
-    /// made at or before `started_at` (a request made during the run
-    /// stays), and clears `run_sync_labels`. The prune state is left alone.
+    /// the request and its `classify` only when it was made at or
+    /// before `started_at` (a request made during the run stays), and
+    /// clears `run_sync_labels`. It never touches `sync_labels`: the
+    /// flag of a request still waiting moved out at `start` or was set
+    /// since. The prune state is left alone.
     async fn done(
         &self,
         account: AccountId,

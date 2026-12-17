@@ -172,10 +172,12 @@ Existing tests switch their `classify` argument to
   - `ResyncRepository::request(&self, account: AccountId, at:
     DateTime<Utc>, classify: bool, sync_labels: bool)` — both flags
     kept once true.
-  - `start` copies `sync_labels` into `run_sync_labels` when it starts a
-    run (`started_at IS NULL`), keeps it when a run is in progress.
-  - `done` clears `run_sync_labels`, and clears `sync_labels` only with
-    `classify` (request made at or before `started_at`).
+  - `start(..) -> Result<bool, _>`: when it starts a run (`started_at IS
+    NULL`) it moves `sync_labels` into `run_sync_labels` and resets
+    `sync_labels`; a run in progress changes no flag. It returns the
+    run's `run_sync_labels` (false without a row), and the pass takes
+    it as its own flag.
+  - `done` clears `run_sync_labels` and never touches `sync_labels`.
   - `LabelRow { .., pub received_at: DateTime<Utc> }`.
   - `MailRepository::label_rows(&self, account: AccountId, since:
     Option<DateTime<Utc>>, after: Option<MailId>, up_to: MailId, limit:
@@ -195,15 +197,19 @@ ALTER TABLE resync ADD COLUMN run_sync_labels INTEGER NOT NULL DEFAULT 0
   data):
   - `request_keeps_sync_labels_once_true`: `request(a, t0, false, true)`
     then `request(a, t1, false, false)` → `get(a).sync_labels == true`.
-  - `start_fixes_the_run_sync_flag`: request with sync, `start(a, t1)` →
-    `run_sync_labels == true`.
+  - `start_moves_the_sync_request_into_the_run`: request with sync,
+    `start(a, t1)` returns true → `run_sync_labels == true`,
+    `sync_labels == false`.
   - `sync_request_during_a_run_waits_for_the_next`: `request(a, t0,
     false, false)`, `start(a, t1)`, `request(a, t2, false, true)`,
     `start(a, t3)` → `run_sync_labels == false`, `sync_labels == true`;
     `done(a, t1, None)` → `run_sync_labels == false`, `sync_labels ==
-    true`; `start(a, t4)` → `run_sync_labels == true`.
-  - `done_clears_a_sync_request_made_before_the_run`: request with sync
-    at t0, `start(a, t1)`, `done(a, t1, None)` → both `false`.
+    true`; `start(a, t4)` returns true → `run_sync_labels == true`.
+  - `plain_request_during_a_sync_run_does_not_sync_the_next`: sync
+    request t0, `start(a, t1)`, plain request t2, `done(a, t1, None)`,
+    `start(a, t3)` returns false.
+  - `done_clears_the_run_flag`: request with sync at t0, `start(a, t1)`,
+    `done(a, t1, None)` → both `false`.
   - `label_rows_without_since_reads_the_whole_index`: rows received
     3,650 days and 1 day before now, one in trash, one gone, one
     pending; `label_rows(a, None, …)` returns the two live rows in id

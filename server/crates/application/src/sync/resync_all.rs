@@ -1017,6 +1017,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_requested_after_kind_runs_in_the_same_pass() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("news"), Some("work")).await;
+        // The kind was built before the request: no sync.
+        f.resync.set(f.id(), ResyncState::default());
+        let kind = kind(&f).await;
+        assert!(matches!(
+            kind,
+            PassKind::Full {
+                sync_labels: false,
+                ..
+            }
+        ));
+        // The request lands between the kind and the start of the run.
+        f.resync.request(f.id(), t0(), false, true).await.unwrap();
+        let report = pass(&f, kind).await;
+        assert_eq!(report.resync.unwrap().counts.labels.relabeled, 1);
+        assert_eq!(set_tags(&f), ["set_tag m1 Some(\"news\")"]);
+        assert!(!f.resync.state(f.id()).sync_labels);
+    }
+
+    #[tokio::test]
     async fn job_counts_the_labels_a_sync_replaced() {
         let f = checking().await;
         stored(&f, "m1", tagged("news"), Some("work")).await;

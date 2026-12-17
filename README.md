@@ -509,7 +509,8 @@ Four routes, under `/api/v1`, all need the bearer token:
   `sync_labels` the label check is unchanged. A request
   made while a resync runs starts another one after it, and a
   `sync_labels` request made during a run applies to the next run, not
-  to the one in progress. While paused,
+  to the one in progress; a request without it never turns a sync run's
+  successor into a sync. While paused,
   a request runs one resync round; a run that round did not finish
   waits for the resume.
 
