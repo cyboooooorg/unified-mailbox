@@ -63,8 +63,11 @@ generated types.
 - Modify: `server/crates/domain/src/label_check.rs` (enum `LabelStep`,
   `label_check_step`, tests)
 - Modify: `server/crates/domain/src/resync.rs` (`ResyncState`)
-- Modify: `server/crates/domain/src/lib.rs` (re-export `LabelScope` if
-  the module's items are re-exported there)
+- Modify: `server/crates/application/src/sync/label_check.rs` (call site
+  of `label_check_step` and the `match` in `Run::step` only)
+
+`domain/src/lib.rs` already re-exports `label_check::*`: `LabelScope`
+needs no new `use`.
 
 **Interfaces:**
 
@@ -135,10 +138,13 @@ Existing tests switch their `classify` argument to
   comments (`LabelStep::Replace`, the function's rules). Add the two
   `ResyncState` fields with doc comments; `Default` gives `false`.
 
-- [ ] **Step 4: Run** `cargo test -p domain` — expected: PASS. Other
-  crates will not compile yet; fix only call sites of
-  `label_check_step` (`application/src/sync/label_check.rs:277`, pass
-  `LabelScope::check(self.classify)`) so `cargo build` passes.
+- [ ] **Step 4: Run** `cargo test -p domain` — expected: PASS. Then
+  keep the workspace compiling, changing no behavior: at
+  `application/src/sync/label_check.rs:277` pass
+  `LabelScope::check(self.classify)`, and give the exhaustive `match`
+  in `Run::step` an arm `LabelStep::Replace(_) => Ok(Step::Next)`
+  (unreachable until Task 3 sets `sync`; Task 3 replaces it). Run
+  `cargo test -p application` — expected: PASS.
 
 - [ ] **Step 5: Commit** `feat(domain): add the label sync step`.
 
@@ -204,15 +210,18 @@ ALTER TABLE resync ADD COLUMN run_sync_labels INTEGER NOT NULL DEFAULT 0
     order with their `received_at`; `label_rows(a, Some(now - 30 days),
     …)` returns the recent one only.
 
-- [ ] **Step 2: Run** `cargo test -p sqlite resync label_rows` —
-  expected: compile failure.
+- [ ] **Step 2: Run** `cargo test -p sqlite` — expected: compile
+  failure.
 
 - [ ] **Step 3: Implement** the migration, port signatures and docs,
   SQL (`AND (?2 IS NULL OR received_at >= ?2)` or two statements, the
   builder's call; select `received_at`), `get` reading both columns,
   the in-memory fakes matching the same rules, and every caller
   (`control.rs:178` passes `false` for now; tests pass `false` /
-  `Some(since)`).
+  `Some(since)`). `ResyncState` literals that name every field
+  (`adapters/sqlite/src/resync.rs` tests around lines 364, 382, 721,
+  `application/src/testing.rs` around 1437, 1564, 1581) get the two new
+  fields, `false` unless the test is about them.
 
 - [ ] **Step 4: Run** `cargo test -p sqlite -p application` — expected:
   PASS.
@@ -231,6 +240,10 @@ ALTER TABLE resync ADD COLUMN run_sync_labels INTEGER NOT NULL DEFAULT 0
   (`PassKind::Full`, `FullRun`, `label_check`)
 - Modify: `server/crates/application/src/sync/resync_all.rs` (`kind`,
   `count`, tests)
+
+`PassKind::Full { .. }` is built or matched in about ten places
+(`grep -rn "PassKind::Full {" server/crates`): each gets
+`sync_labels`, `false` in existing tests.
 
 **Interfaces:**
 
@@ -276,15 +289,19 @@ ALTER TABLE resync ADD COLUMN run_sync_labels INTEGER NOT NULL DEFAULT 0
   - `sync_replace_skips_a_row_changed_since_listing`: via
     `after_label_rows`, change m1's category to `work` → no write,
     counts zero.
-  - `sync_dead_label`: category `work` with label `old` (no live tag)
-    → `labeled: 1`; no category with label `old` → nothing.
-  - In `resync_all.rs`: `kind_takes_the_run_flag_once_started` (state
-    started, `run_sync_labels false`, `sync_labels true` →
-    `sync_labels: false` in the pass kind; not started → `true`), and
+  - `sync_dead_label`: both mails at `old()`, `done_sync(f, false)`:
+    category `work` with label `old` (no live tag) → `labeled: 1`; no
+    category with label `old` → nothing written, nothing else counted
+    (inside the window it would count `unclassified`, hence `old()`).
+  - In `resync_all.rs`: `kind_takes_the_run_flag_once_started`, state
+    set with `f.resync.set(id, ResyncState { .. })`: `started_at:
+    Some(t0)`, `requested_at: Some(t1)`, `run_sync_labels: false`,
+    `sync_labels: true` → the pass kind has `sync_labels: false`; with
+    `started_at: None` (due from the request) → `true`. And the job's
     `counters` include `relabeled`.
 
-- [ ] **Step 2: Run** `cargo test -p application label_check
-  resync_all` — expected: compile failure.
+- [ ] **Step 2: Run** `cargo test -p application sync::` — expected:
+  compile failure.
 
 - [ ] **Step 3: Implement.**
   - `Run` keeps `sync`; `walk` computes `since` as today and asks
@@ -297,8 +314,12 @@ ALTER TABLE resync ADD COLUMN run_sync_labels INTEGER NOT NULL DEFAULT 0
     ActionOrigin::LabelCheck }`; cap counts any successful write; the
     success bumps `labeled` for `Relabel`, `relabeled` for `Replace`
     (pass which one to `label`, or let `label` return whether it wrote;
-    the builder's call). The label write after a classification is
+    the builder's call). The cap detection today compares
+    `counts.labeled` before and after the write: it must see a
+    `relabeled` write too. The label write after a classification is
     untouched.
+  - Replace Task 1's placeholder arm `LabelStep::Replace(_) =>
+    Ok(Step::Next)`.
   - The end-of-pass log adds `relabeled` and `sync`.
   - Update the doc comments of `LabelCheck`, `LabelCounts`,
     `PassKind::Full`.
@@ -315,8 +336,10 @@ ALTER TABLE resync ADD COLUMN run_sync_labels INTEGER NOT NULL DEFAULT 0
 - Modify: `server/crates/application/src/sync/control.rs`
   (`RequestResync::execute`, tests)
 - Modify: `server/crates/http/src/sync.rs` (`ResyncRequest`, handler,
-  endpoint doc, tests)
-- Modify: `server/crates/app/src/resync.rs` if it calls `execute`
+  endpoint doc)
+- Test: `server/crates/http/tests/sync.rs` (next to
+  `request_resync_with_confirm_prune_accepts`, harness
+  `common::harness_with_accounts`, state through `h.resync`)
 - Regenerate: `api/openapi.json`, `client/src/lib/api/schema.d.ts`
 - Modify: `README.md` (resync section around lines 370 and 490: the
   option, dry-run, cap and resumption, the `relabeled` counter)
@@ -335,12 +358,14 @@ ALTER TABLE resync ADD COLUMN run_sync_labels INTEGER NOT NULL DEFAULT 0
 - [ ] **Step 1: Write the failing tests.**
   - `control.rs`: `request_with_sync_labels_stores_it` →
     `f.resync.state(id).sync_labels`; without it → `false`.
-  - `http/src/sync.rs`: body `{"sync_labels": true}` reaches the use
-    case (stored flag true); no body and `{}` → false; `{"confirm_prune":
-    true, "sync_labels": true}` → both.
+  - `http/tests/sync.rs`: body `{"sync_labels": true}` reaches the use
+    case (the account's stored `sync_labels` true); no body and `{}` →
+    false; `{"confirm_prune": true, "sync_labels": true}` → both the
+    prune accepted and the flag stored; `{"sync_labels": "yes"}` → 422,
+    as the `confirm_prune` case at line 149.
 
 - [ ] **Step 2: Run** `cargo test -p application control` and `cargo
-  test -p http-api sync` — expected: compile failure.
+  test -p http-api --test sync` — expected: compile failure.
 
 - [ ] **Step 3: Implement** `ResyncOptions`, the handler mapping, and
   the endpoint doc: add `relabeled` (labels replaced because they
@@ -352,7 +377,7 @@ ALTER TABLE resync ADD COLUMN run_sync_labels INTEGER NOT NULL DEFAULT 0
   applies to the next run.
 
 - [ ] **Step 4: Regenerate and check.** `mise run openapi`, then
-  `cd client && npm run generate`; then `mise run ci`. Expected: green;
+  `cd client && npm ci && npm run generate`; then `mise run ci`. Expected: green;
   `git diff api/openapi.json` shows only the `sync_labels` property and
   the description.
 
