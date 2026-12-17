@@ -395,7 +395,7 @@ export interface paths {
          *     The optional body `{"sync_labels": true}` makes the label check walk
          *     every stored mail outside the trash and the gone mails, the stored
          *     category replacing a label that disagrees with it. It writes in dry-run
-         *     too, sets at most 500 labels per pass and resumes over the next passes.
+         *     too, sets at most 5,000 labels per pass and resumes over the next passes.
          *     A request made during a run applies to the next run.
          */
         post: operations["request_resync"];
