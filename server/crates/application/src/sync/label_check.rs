@@ -834,7 +834,9 @@ impl<'a> Run<'a> {
 
     /// Writes the buffer of `key` in one grouped write. Each row is read
     /// again first and dropped, counting nothing, when [`writable`] says
-    /// so; the rest are written with their current provider ids. Written,
+    /// so; the rest are written with their current provider ids. The stop
+    /// is read before the call: a stop ends the walk `Cut`, the group
+    /// left in the buffer. Written,
     /// each counts `labeled` or `relabeled`, and toward the cap.
     ///
     /// A `Reconnect` or `Unavailable` ends the pass, nothing counted for
@@ -864,6 +866,9 @@ impl<'a> Run<'a> {
             }
         }
         if !group.is_empty() {
+            if stop.stopped() {
+                return Ok(Step::Cut);
+            }
             let provider_ids: Vec<ProviderMailId> =
                 group.iter().map(|(_, id, _)| id.clone()).collect();
             match self.provider.set_tag_many(&provider_ids, key).await {
@@ -4230,6 +4235,22 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn stop_before_a_group_call_is_cut() {
+        let f = checking().await;
+        started(&f).await;
+        stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("work"), None).await;
+        // Reads: the page, m1, m2, then before the group call.
+        let (outcome, _) = resume_with(&f, false, &stop_at_read(4)).await.unwrap();
+        let LabelOutcome::Cut(counts) = outcome else {
+            panic!("not cut: {outcome:?}");
+        };
+        assert_eq!(counts, LabelCounts::default());
+        assert!(set_tags(&f).is_empty(), "{:?}", set_tags(&f));
+        assert_eq!(f.resync.state(f.id()).label_after, None);
+    }
+
+    #[tokio::test]
     async fn checkpoint_after_classifier_uses_the_settled_cursor() {
         let f = checking().await;
         started(&f).await;
@@ -4253,9 +4274,10 @@ pub(crate) mod tests {
         let (outcome, _) = resume_with(&f, true, &stop).await.unwrap();
         assert!(matches!(outcome, LabelOutcome::Done(_)), "{outcome:?}");
         // Reads: the page, m0, m1, m2 (and again before its classifier
-        // call), then m3, after m2's checkpoint.
+        // call), then m3, after m2's checkpoint, then before the group
+        // call.
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 6, "{seen:?}");
+        assert_eq!(seen.len(), 7, "{seen:?}");
         // m1, buffered, is not passed: m2's checkpoint stores m0.
         assert_eq!(seen[5], Some(first));
         assert_ne!(seen[5], Some(classified));
