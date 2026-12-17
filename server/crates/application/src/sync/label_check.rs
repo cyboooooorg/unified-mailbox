@@ -1747,7 +1747,9 @@ pub(crate) mod tests {
     async fn check_without_sync_leaves_several_tags() {
         for (main, extra) in [("news", "work"), ("work", "news")] {
             let f = checking().await;
-            stored_with_two_tags(&f, "news", main, extra).await;
+            // In the plain check's window, so the row is walked.
+            stored_at(&f, "m1", tagged("news"), Some(main), received()).await;
+            f.provider.add_tag("m1", extra);
             let counts = done(&f, true).await;
             assert!(set_tags(&f).is_empty());
             assert_eq!(counts, LabelCounts::default());

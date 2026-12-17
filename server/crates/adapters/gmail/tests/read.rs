@@ -997,8 +997,11 @@ fn keys_per_mail(tagged: &ports::Tagged) -> Vec<(&str, Vec<&str>)> {
 
 #[tokio::test]
 async fn tagged_reports_every_tag_of_a_mail() {
-    // The same sets whichever label sorts first.
-    for (first, second) in [("archive-old", "news"), ("a-news", "zz-old")] {
+    // The same sets whichever label sorts first carries the second mail.
+    for (first, second, first_ids, second_ids) in [
+        ("archive-old", "news", &["m1", "m2"][..], &["m1"][..]),
+        ("a-news", "zz-old", &["m1"][..], &["m1", "m2"][..]),
+    ] {
         let env = env().await;
         let provider = open(&env).await;
         let labels = json!({"labels": [
@@ -1011,14 +1014,19 @@ async fn tagged_reports_every_tag_of_a_mail() {
             .respond_with(json(200, &labels))
             .mount(&env.server)
             .await;
-        mount_label_listing(&env.server, "Label_20", &["m1", "m2"], false).await;
-        mount_label_listing(&env.server, "Label_21", &["m1"], false).await;
+        mount_label_listing(&env.server, "Label_20", first_ids, false).await;
+        mount_label_listing(&env.server, "Label_21", second_ids, false).await;
 
         let tagged = provider.tagged().await.unwrap();
 
         let mut both = vec![first, second];
         both.sort_unstable();
-        assert_eq!(keys_per_mail(&tagged), [("m1", both), ("m2", vec![first])]);
+        let owner = if first_ids.contains(&"m2") {
+            first
+        } else {
+            second
+        };
+        assert_eq!(keys_per_mail(&tagged), [("m1", both), ("m2", vec![owner])]);
     }
 }
 
@@ -1155,6 +1163,24 @@ async fn tagged_spent_guard_with_labels_left_is_cut() {
     assert!(!tagged.complete);
     let logs = logged(&logs);
     assert_eq!(logs.matches("gmail_label_listing_cut").count(), 1, "{logs}");
+}
+
+#[tokio::test]
+async fn tagged_shares_the_guard_across_labels() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+    // 1,200 pages = 600,000 ids on the first label, which ends; the
+    // second has 400,000 ids of budget left, so 800 pages, then a cut.
+    mount_long_label(&env.server, "Label_9", "ta", Some(1_200)).await;
+    mount_long_label(&env.server, "Label_10", "tb", Some(1_200)).await;
+    mount_empty_label_listings(&env.server).await;
+
+    let tagged = provider.tagged().await.unwrap();
+
+    assert!(!tagged.complete);
+    assert_eq!(requests_for(&env, "Label_9").await, 1_200);
+    assert_eq!(requests_for(&env, "Label_10").await, 800);
 }
 
 #[tokio::test]
