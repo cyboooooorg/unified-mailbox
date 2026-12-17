@@ -243,7 +243,10 @@ list is cached.
 |---|---|---|
 | `tagged()` listing (500 ids a page, about one page more per label) | ~200 | ~1,000 |
 | Writes, at the cap | 500 `modify` | 2,500 |
-| Total | | ~3,500, about 23 % of a minute's budget |
+| Total | | ~3,500, about 58 % of a minute's budget |
+
+The writes are now grouped with `batchModify`; see
+`2026-12-17-label-batch-modify-design.md` for the current write figures.
 
 - Worst case, 100,000 mails to rewrite: 200 passes, about 3 h 20 at one
   pass a minute (`POLL_INTERVAL` 60 s), about 700,000 units in all, of

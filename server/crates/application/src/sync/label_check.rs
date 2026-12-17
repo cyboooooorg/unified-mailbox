@@ -53,6 +53,8 @@ pub struct LabelCounts {
     pub simulated: u64,
     /// Listings, fetches, classifications or label writes that failed.
     pub label_failed: u64,
+    /// The tag listing was cut: mails absent from it were left.
+    pub label_listing_cut: bool,
 }
 
 impl LabelCounts {
@@ -291,6 +293,7 @@ impl LabelCheck {
                 unclassified = counts.unclassified,
                 simulated = counts.simulated,
                 label_failed = counts.label_failed,
+                label_listing_cut = counts.label_listing_cut,
                 "sync: labels checked"
             );
         }
@@ -474,6 +477,7 @@ impl<'a> Run<'a> {
         run.listed_at = deps.clock.now();
         match provider.tagged().await {
             Ok(tagged) => {
+                run.counts.label_listing_cut = !tagged.complete;
                 run.carried = Some((tagged.items.into_iter().collect(), tagged.complete));
             }
             Err(
@@ -2766,9 +2770,18 @@ pub(crate) mod tests {
             counts,
             LabelCounts {
                 adopted: 1,
+                label_listing_cut: true,
                 ..LabelCounts::default()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn complete_tag_listing_is_not_cut() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        let counts = done(&f, false).await;
+        assert!(!counts.label_listing_cut);
     }
 
     #[tokio::test]
