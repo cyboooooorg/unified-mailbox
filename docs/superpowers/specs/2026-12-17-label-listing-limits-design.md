@@ -103,7 +103,7 @@ The cut:
 
 1. **Page to the end, with a global guard and a counter** (chosen).
    Removes the per-label cap; a guard of 1,000,000 ids per listing
-   bounds memory (about 60 MB at worst); hitting it sets
+   bounds memory (about 250 MB at peak); hitting it sets
    `label_listing_cut`.
 2. Keep 100,000 per label and add the counter. No cost change, but large
    mailboxes stay partially synced on every pass.
@@ -121,6 +121,9 @@ The cut:
 
 - Every tool label of a mail is read (Mailbot: one per mail, the last
   listed).
+- Without the label sync, an unclassified mail carrying several live
+  labels is left (not adopted, classified or counted); Mailbot adopted
+  the one label it read.
 - With the label sync, a mail carrying several live labels is rewritten
   to its category's label even when that label is among them.
 - The Gmail listing is not cut per label; a global guard of 1,000,000
@@ -233,8 +236,10 @@ stay until the classifier answers.
 - `LabelCounts` gains `label_listing_cut: bool`, set by `Run::start`.
 - `resync_all::count()` adds it to the job's counters under
   `label_listing_cut`, as `u64::from(..)` like `inventory_cut`: a full
-  pass runs the label check once per account, so the job's value is the
-  number of accounts whose listing was cut.
+  pass runs the label check once per account, but a run can take several
+  passes (a cap continues at the next round, listing again), so the
+  job's value is the number of passes whose listing was cut, as
+  `inventory_cut` counts per pass.
 - The counter docs in `http/src/jobs.rs` and `http/src/sync.rs` list it;
   `api/openapi.json` and the client's generated types are regenerated
   (text only, no schema change: counters are a string-keyed map).
@@ -264,8 +269,9 @@ Gmail costs: `messages.list` 5 units per page of 500 ids. Per-user limit:
   limit.
 - Writes: unchanged, at most 5,000 per pass (cleaning included), about
   250 units with `batchModify`.
-- Memory: about 50 to 60 bytes per listed mail, about 60 MB at the
-  guard.
+- Memory: about 250 MB at peak at the guard: each id is held twice, a
+  key `String` per mail, and two maps are alive in `Run::start`. Still
+  bounded.
 - The cost that grows is time: about 200 calls per 100,000 listed ids on
   every pass.
 
@@ -309,7 +315,7 @@ Expected behavior comes from Mailbot (one tool label after a write),
     window is classified and labeled once; outside the window, left;
     nothing is adopted in either mode;
   - a cut listing sets `label_listing_cut` and the job counter counts
-    one per cut account; a complete one leaves it at 0;
+    one per cut pass; a complete one leaves it at 0;
   - replay: a `Several` row under `label_walked` is replayed (its
     `Replace` kept) and not counted twice.
 

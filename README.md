@@ -398,6 +398,9 @@ sync.
     actor as `classified` when the mail had a category; nothing to log
     when it had none). A label whose tag no longer exists counts as no
     label;
+  - without the label sync, an unclassified mail carrying several live
+    labels is left: not adopted, not classified, not counted (Mailbot
+    adopted the one label it read);
   - a mail with a category but without its label, because the label was
     removed in the webmail, gets the label back. The database does not
     change, so nothing is logged;
@@ -490,8 +493,9 @@ Four routes, under `/api/v1`, all need the bearer token:
   dry-run mode did not re-apply; a mail classified in dry-run counts
   `classified` only) and `label_failed` (failed writes,
   fetches or label listings, and mails the classifier rejected or gave
-  up on), `label_listing_cut` (accounts whose tag listing was cut, so
-  the mails absent from it were left until a complete listing) and
+  up on), `label_listing_cut` (label check passes whose tag listing was
+  cut, so the mails absent from it were left until a complete listing;
+  a run can take several passes, each listing again) and
   `label_abandoned` (accounts whose label check ended without
   the classifier, see above). The prune adds `pruned` (rows removed
   from the index),
@@ -510,8 +514,9 @@ Four routes, under `/api/v1`, all need the bearer token:
   adds the label sync to the label check: it walks every stored mail
   outside the trash and the gone mails, whatever its age, and the
   stored category replaces a label that disagrees with it (counted
-  `relabeled`); a mail carrying several `Mailbot/*` labels is rewritten
-  to its category's label the same way, and without `sync_labels` such
+  `relabeled`); a mail carrying several live `Mailbot/*` labels is
+  rewritten to its category's label the same way (a label of a deleted
+  tag next to the category's is left), and without `sync_labels` such
   a mail is left as it is. It writes labels in dry-run mode too,
   because the request is the user's own, and it sets at most 5,000 labels per pass
   (`labeled` and `relabeled` together), written in groups per tag like

@@ -62,8 +62,9 @@ pub struct JobDto {
     /// (mailbox labels taken as the category), `classified`,
     /// `unclassified` (mails left without a classification), `simulated`
     /// (labels dry-run did not write), `label_failed`,
-    /// `label_listing_cut` (accounts whose tag listing was cut, so the
-    /// mails absent from it were left, per pass) and
+    /// `label_listing_cut` (label check passes whose tag listing was
+    /// cut, so the mails absent from it were left; a run can take
+    /// several passes, each listing again) and
     /// `label_abandoned` (accounts whose label check ended without the
     /// classifier), then the prune's: `pruned` (rows removed from the index), `prune_waiting`
     /// (gone rows still within the delay) and `prune_suspended`

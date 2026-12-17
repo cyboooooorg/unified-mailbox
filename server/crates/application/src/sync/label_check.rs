@@ -53,7 +53,8 @@ pub struct LabelCounts {
     pub simulated: u64,
     /// Listings, fetches, classifications or label writes that failed.
     pub label_failed: u64,
-    /// The tag listing was cut: mails absent from it were left.
+    /// The tag listing of this pass was cut: mails absent from it were
+    /// left. A run can take several passes, each listing again.
     pub label_listing_cut: bool,
 }
 
@@ -125,7 +126,9 @@ enum Step {
 /// [`label_check_step`]:
 ///
 /// - a live label on a mail without a category, or with `Unknown`, is
-///   adopted (an `Unknown` one audited by the `mailbox` actor);
+///   adopted (an `Unknown` one audited by the `mailbox` actor); without
+///   `sync`, a mail without a category that carries several live labels
+///   is left: not adopted, not classified, not counted;
 /// - a stored category whose label is missing is applied again, unless
 ///   dry-run ([`ActionOrigin::LabelCheck`]), at most
 ///   [`RELABEL_PER_PASS`] (5,000) written per pass; no audit entry, the

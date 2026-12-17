@@ -126,8 +126,9 @@ pub struct ResyncRequest {
 /// `read`, `gone`, `back`, `inventory_cut`, `inventory_failed`,
 /// `labeled`, `relabeled` (labels replaced because they disagreed with
 /// the stored category), `adopted`, `classified`, `unclassified`, `simulated`,
-/// `label_failed`, `label_listing_cut` (accounts whose tag listing was
-/// cut, so the mails absent from it were left), `label_abandoned`
+/// `label_failed`, `label_listing_cut` (label check passes whose tag
+/// listing was cut, so the mails absent from it were left; a run can
+/// take several passes), `label_abandoned`
 /// (accounts whose label check ended without the classifier), then the prune's: `pruned` (rows removed from the
 /// index), `prune_waiting` (gone rows still within the 12 hour delay) and
 /// `prune_suspended` (accounts whose prune the breaker suspended)):
