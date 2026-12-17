@@ -426,7 +426,12 @@ sync.
   the last mail it handled and resumes after it, so a mail is asked about at
   most once per run (besides those retries). It saves that place after each mail
   it asks Claude about and after each page of mails, so a crash or a storage
-  error costs at most the mail in flight. A classifier still paused when a
+  error costs at most the mail in flight. The saved place never passes a mail
+  whose label is still waiting for its group: a pass stopped, or ended by
+  Gmail, before writing a group goes back to the first mail of that group,
+  and also saves how far it went. The next pass walks the mails up to there
+  again only to write their labels: it does not adopt, fetch, classify or
+  count them a second time. A classifier still paused when a
   resync that classifies resumes skips the check for that round, without listing
   the labels. A spent monthly budget ends the check instead, before it fetches
   any mail for the classifier: the mails left are counted `unclassified` and the

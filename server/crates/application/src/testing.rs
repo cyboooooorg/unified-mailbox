@@ -1546,6 +1546,7 @@ mod tests {
         repo.label_checkpoint(
             a,
             &domain::LabelCheckpoint {
+                walked: None,
                 after: None,
                 stalled_since: Some(Some(at(2))),
                 abandon: Some(domain::LabelAbandon {
@@ -1633,6 +1634,7 @@ mod tests {
         let repo = InMemoryResync::new();
         let a = AccountId::new(1);
         let full = domain::LabelCheckpoint {
+            walked: None,
             after: Some(MailId::new(7)),
             stalled_since: Some(Some(at(2))),
             abandon: Some(abandon(domain::AbandonCause::Permanent, Some("401"))),
@@ -1660,6 +1662,7 @@ mod tests {
         let a = AccountId::new(1);
         repo.start(a, at(1)).await.unwrap();
         let full = domain::LabelCheckpoint {
+            walked: None,
             after: Some(MailId::new(7)),
             stalled_since: Some(Some(at(2))),
             abandon: Some(abandon(domain::AbandonCause::Permanent, None)),
@@ -1775,6 +1778,7 @@ mod tests {
         let repo = InMemoryResync::new();
         let a = AccountId::new(1);
         let checkpoint = domain::LabelCheckpoint {
+            walked: None,
             after: Some(MailId::new(3)),
             stalled_since: Some(Some(at(1))),
             abandon: Some(abandon(domain::AbandonCause::Permanent, None)),
@@ -1790,6 +1794,7 @@ mod tests {
         let a = AccountId::new(1);
         repo.start(a, at(1)).await.unwrap();
         let first = domain::LabelCheckpoint {
+            walked: None,
             after: Some(MailId::new(3)),
             stalled_since: Some(Some(at(1))),
             abandon: None,
@@ -4141,6 +4146,7 @@ impl ports::ResyncRepository for InMemoryResync {
             state.run_sync_labels = state.sync_labels;
             state.sync_labels = false;
             state.label_after = None;
+            state.label_walked = None;
             state.label_stalled_since = None;
             state.label_abandoned = None;
         }
@@ -4177,6 +4183,9 @@ impl ports::ResyncRepository for InMemoryResync {
             if let Some(after) = checkpoint.after {
                 state.label_after = Some(after);
             }
+            if let Some(walked) = checkpoint.walked {
+                state.label_walked = walked;
+            }
             if let Some(since) = checkpoint.stalled_since {
                 state.label_stalled_since = since;
             }
@@ -4212,6 +4221,7 @@ impl ports::ResyncRepository for InMemoryResync {
         state.inventoried_at = None;
         state.run_sync_labels = false;
         state.label_after = None;
+        state.label_walked = None;
         state.label_stalled_since = None;
         state.label_abandoned = None;
         if let Some(entry) = audit {

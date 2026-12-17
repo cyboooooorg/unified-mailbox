@@ -702,6 +702,7 @@ impl SyncAccount {
                 full.classify,
                 full.sync_labels,
                 full.label_after,
+                state.label_walked,
                 stored,
                 stop,
             )

@@ -78,6 +78,7 @@ impl ResyncRepository for Store {
             inventoried_at: Option<String>,
             last_done_at: Option<String>,
             label_after: Option<i64>,
+            label_walked: Option<i64>,
             prune_status: Option<String>,
             prune_at: Option<String>,
             prune_kept: Option<i64>,
@@ -92,7 +93,7 @@ impl ResyncRepository for Store {
         }
         let row: Option<Row> = sqlx::query_as(
             "SELECT requested_at, classify, sync_labels, run_sync_labels, started_at, inventoried_at, last_done_at, \
-             label_after, prune_status, prune_at, prune_kept, prune_missing, prune_removed, \
+             label_after, label_walked, prune_status, prune_at, prune_kept, prune_missing, prune_removed, \
              prune_waiting, prune_accepted, pruned_total, label_stalled_since, \
              label_abandon_cause, label_abandon_detail \
              FROM resync WHERE account_id = ?",
@@ -111,6 +112,7 @@ impl ResyncRepository for Store {
             inventoried_at: time(row.inventoried_at)?,
             last_done_at: time(row.last_done_at)?,
             label_after: row.label_after.map(MailId::new),
+            label_walked: row.label_walked.map(MailId::new),
             prune: prune_state((
                 row.prune_status,
                 row.prune_at,
@@ -174,6 +176,7 @@ impl ResyncRepository for Store {
              SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ?1) \
              ON CONFLICT (account_id) DO UPDATE SET \
              label_after = CASE WHEN started_at IS NULL THEN NULL ELSE label_after END, \
+             label_walked = CASE WHEN started_at IS NULL THEN NULL ELSE label_walked END, \
              label_stalled_since = CASE WHEN started_at IS NULL THEN NULL \
              ELSE label_stalled_since END, \
              label_abandon_cause = CASE WHEN started_at IS NULL THEN NULL \
@@ -224,7 +227,8 @@ impl ResyncRepository for Store {
              label_stalled_since = CASE WHEN ?2 THEN ?3 ELSE label_stalled_since END, \
              label_abandon_detail = CASE WHEN label_abandon_cause IS NULL AND ?4 IS NOT NULL \
              THEN ?5 ELSE label_abandon_detail END, \
-             label_abandon_cause = COALESCE(label_abandon_cause, ?4) \
+             label_abandon_cause = COALESCE(label_abandon_cause, ?4), \
+             label_walked = CASE WHEN ?7 THEN ?8 ELSE label_walked END \
              WHERE account_id = ?6 AND started_at IS NOT NULL",
         )
         .bind(checkpoint.after.map(|after| after.get()))
@@ -238,6 +242,8 @@ impl ResyncRepository for Store {
                 .and_then(|a| a.detail.as_deref()),
         )
         .bind(account.get())
+        .bind(checkpoint.walked.is_some())
+        .bind(checkpoint.walked.flatten().map(|walked| walked.get()))
         .execute(self.write())
         .await
         .map_err(fail)?;
@@ -263,7 +269,8 @@ impl ResyncRepository for Store {
         // decided before `requested_at` is cleared.
         sqlx::query(
             "UPDATE resync SET last_done_at = ?2, started_at = NULL, inventoried_at = NULL, \
-             label_after = NULL, label_stalled_since = NULL, label_abandon_cause = NULL, \
+             label_after = NULL, label_walked = NULL, label_stalled_since = NULL, \
+             label_abandon_cause = NULL, \
              label_abandon_detail = NULL, run_sync_labels = 0, \
              classify = CASE WHEN requested_at <= ?2 THEN 0 ELSE classify END, \
              requested_at = CASE WHEN requested_at <= ?2 THEN NULL ELSE requested_at END \
@@ -417,6 +424,7 @@ mod tests {
             after: after.map(MailId::new),
             stalled_since,
             abandon,
+            walked: None,
         }
     }
 
@@ -694,6 +702,71 @@ mod tests {
         );
         store.done(a, at(2), None).await.unwrap();
         assert_eq!(store.get(a).await.unwrap().label_after, None);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn walked_mark_is_written_kept_and_cleared() {
+        let (store, _dir, a) = store_with_account().await;
+        store.start(a, at(1)).await.unwrap();
+        let walked = |mark: Option<Option<i64>>| LabelCheckpoint {
+            walked: mark.map(|mark| mark.map(MailId::new)),
+            ..LabelCheckpoint::default()
+        };
+        store
+            .label_checkpoint(a, &walked(Some(Some(9))))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get(a).await.unwrap().label_walked,
+            Some(MailId::new(9))
+        );
+        // `None` keeps it, alongside another field.
+        store
+            .label_checkpoint(a, &checkpoint(Some(3), None, None))
+            .await
+            .unwrap();
+        let state = store.get(a).await.unwrap();
+        assert_eq!(state.label_walked, Some(MailId::new(9)));
+        assert_eq!(state.label_after, Some(MailId::new(3)));
+        // `Some(None)` clears it.
+        store
+            .label_checkpoint(a, &walked(Some(None)))
+            .await
+            .unwrap();
+        assert_eq!(store.get(a).await.unwrap().label_walked, None);
+        // The end of the run clears it with the cursor.
+        store
+            .label_checkpoint(a, &walked(Some(Some(9))))
+            .await
+            .unwrap();
+        store.done(a, at(1), None).await.unwrap();
+        let state = store.get(a).await.unwrap();
+        assert_eq!(state.label_walked, None);
+        assert_eq!(state.label_after, None);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn start_of_a_new_run_clears_a_stale_walked_mark() {
+        let (store, _dir, a) = store_with_account().await;
+        store.start(a, at(1)).await.unwrap();
+        sqlx::query("UPDATE resync SET started_at = NULL, label_walked = 9")
+            .execute(store.write())
+            .await
+            .unwrap();
+        store.start(a, at(2)).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap().label_walked, None);
+        // A run that resumes keeps it.
+        sqlx::query("UPDATE resync SET label_walked = 9")
+            .execute(store.write())
+            .await
+            .unwrap();
+        store.start(a, at(3)).await.unwrap();
+        assert_eq!(
+            store.get(a).await.unwrap().label_walked,
+            Some(MailId::new(9))
+        );
         store.close().await;
     }
 

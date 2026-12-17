@@ -305,8 +305,8 @@ mod tests {
         .unwrap();
         // Forget the last migration so the next open runs it again: the
         // check only follows a start that applied a migration. Undo the
-        // columns 0018 adds first: `ADD COLUMN` cannot run twice.
-        for column in ["sync_labels", "run_sync_labels"] {
+        // column 0019 adds first: `ADD COLUMN` cannot run twice.
+        for column in ["label_walked"] {
             sqlx::query(&format!("ALTER TABLE resync DROP COLUMN {column}"))
                 .execute(&mut *conn)
                 .await

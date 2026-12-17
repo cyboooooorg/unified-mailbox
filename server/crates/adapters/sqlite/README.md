@@ -73,6 +73,8 @@ environment variable.
   state).
 - 0017 adds `mails.ai_tried_at`: when a classification of the mail was
   last rejected or given up (see Processed mails). No backfill.
+- 0019 adds `resync.label_walked` (see Resync state). No backfill: a run
+  in progress resumes without a mark.
 - `build.rs` makes cargo rebuild the crate when a migration file is
   added, since `sqlx::migrate!` does not watch the directory on stable.
 
@@ -280,9 +282,17 @@ a run (it resets `sync_labels`, and a run in progress changes no flag)
 and returns the run's flag, so a request made during a run waits for
 the next one and a plain request during a sync run never makes the next
 run a sync; `done` clears `run_sync_labels` and leaves `sync_labels`
-alone. `label_rows` takes an optional `since`: `None` reads the
-whole index with no `received_at` bound, and every row carries its
-`received_at`.
+alone.
+
+The walked mark (0019), `label_walked`, is how far the label check of the
+run in progress went when its cursor `label_after` is behind it (a pass
+that ended with labels unwritten); no foreign key, like `label_after`.
+`label_checkpoint` writes it when the checkpoint carries it
+(`Some(None)` clears it); `start` of a new run and `done` clear it with
+the cursor.
+
+`label_rows` takes an optional `since`: `None` reads the whole index
+with no `received_at` bound, and every row carries its `received_at`.
 
 The last prune (0015) is kept in columns, not JSON, for the `CHECK` on
 the status: `prune_status` (`done`, `suspended` or `skipped`),
