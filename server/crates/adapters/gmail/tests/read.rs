@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use chrono::{TimeZone, Utc};
 use common::*;
-use domain::{AccountId, FolderPath, Location, ProviderMailId, TagKey};
+use domain::{AccountId, FolderPath, Location, ProviderMailId};
 use ports::{ListScope, MailConnector, MailProvider, MailProviderError};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path, query_param, query_param_is_missing};
@@ -968,51 +968,58 @@ async fn tagged_lists_each_mailbot_label() {
         mock.respond_with(json(200, &page)).mount(&env.server).await;
     }
 
-    let tagged = provider.tagged(&[]).await.unwrap();
+    let tagged = provider.tagged().await.unwrap();
 
     assert!(tagged.complete);
-    let tagged: Vec<(&str, &str)> = tagged
-        .items
-        .iter()
-        .map(|(id, key)| (id.as_str(), key.as_str()))
-        .collect();
-    // `b` carries two tags: it is returned once, with the first in name
-    // order.
     assert_eq!(
-        tagged,
-        [("a", "news"), ("b", "news"), ("c", "news"), ("d", "work")]
+        keys_per_mail(&tagged),
+        [
+            ("a", vec!["news"]),
+            ("b", vec!["news", "work"]),
+            ("c", vec!["news"]),
+            ("d", vec!["work"]),
+        ]
     );
 }
 
-#[tokio::test]
-async fn tagged_prefers_a_live_tag_when_a_mail_carries_two() {
-    let env = env().await;
-    let provider = open(&env).await;
-    // `Mailbot/archive-old` sorts first, but its tag no longer exists.
-    let labels = json!({"labels": [
-        {"id": "Label_20", "name": "Mailbot/archive-old", "type": "user"},
-        {"id": "Label_21", "name": "Mailbot/news", "type": "user"},
-    ]})
-    .to_string();
-    Mock::given(method("GET"))
-        .and(path(LABELS_PATH))
-        .respond_with(json(200, &labels))
-        .mount(&env.server)
-        .await;
-    mount_label_listing(&env.server, "Label_20", &["m1", "m2"], false).await;
-    mount_label_listing(&env.server, "Label_21", &["m1"], false).await;
-
-    let news = TagKey::from_stored("news").unwrap();
-    let tagged = provider.tagged(&[news]).await.unwrap();
-
-    let tagged: Vec<(&str, &str)> = tagged
+/// `(id, sorted keys)` of every listed mail, in listing order.
+fn keys_per_mail(tagged: &ports::Tagged) -> Vec<(&str, Vec<&str>)> {
+    tagged
         .items
         .iter()
-        .map(|(id, key)| (id.as_str(), key.as_str()))
-        .collect();
-    // `m2` carries only the dead label: returned with it, as the caller
-    // reads it as no tag.
-    assert_eq!(tagged, [("m1", "news"), ("m2", "archive-old")]);
+        .map(|(id, keys)| {
+            let mut keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+            keys.sort_unstable();
+            (id.as_str(), keys)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn tagged_reports_every_tag_of_a_mail() {
+    // The same sets whichever label sorts first.
+    for (first, second) in [("archive-old", "news"), ("a-news", "zz-old")] {
+        let env = env().await;
+        let provider = open(&env).await;
+        let labels = json!({"labels": [
+            {"id": "Label_20", "name": format!("Mailbot/{first}"), "type": "user"},
+            {"id": "Label_21", "name": format!("Mailbot/{second}"), "type": "user"},
+        ]})
+        .to_string();
+        Mock::given(method("GET"))
+            .and(path(LABELS_PATH))
+            .respond_with(json(200, &labels))
+            .mount(&env.server)
+            .await;
+        mount_label_listing(&env.server, "Label_20", &["m1", "m2"], false).await;
+        mount_label_listing(&env.server, "Label_21", &["m1"], false).await;
+
+        let tagged = provider.tagged().await.unwrap();
+
+        let mut both = vec![first, second];
+        both.sort_unstable();
+        assert_eq!(keys_per_mail(&tagged), [("m1", both), ("m2", vec![first])]);
+    }
 }
 
 #[tokio::test]
@@ -1031,7 +1038,7 @@ async fn tagged_reports_a_cut_label() {
         .await;
     mount_empty_label_listings(&env.server).await;
 
-    let tagged = provider.tagged(&[]).await.unwrap();
+    let tagged = provider.tagged().await.unwrap();
 
     // The mock repeats its page: `tagged` keeps each id once.
     assert_eq!(tagged.items.len(), 500);
@@ -1046,7 +1053,7 @@ async fn tagged_under_the_cap_is_complete() {
     mount_label_listing(&env.server, "Label_9", &["t1", "t2"], false).await;
     mount_empty_label_listings(&env.server).await;
 
-    let tagged = provider.tagged(&[]).await.unwrap();
+    let tagged = provider.tagged().await.unwrap();
 
     assert_eq!(tagged.items.len(), 2);
     assert!(tagged.complete);

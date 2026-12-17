@@ -508,8 +508,10 @@ Four routes, under `/api/v1`, all need the bearer token:
   adds the label sync to the label check: it walks every stored mail
   outside the trash and the gone mails, whatever its age, and the
   stored category replaces a label that disagrees with it (counted
-  `relabeled`). It writes labels in dry-run mode too, because the
-  request is the user's own, and it sets at most 5,000 labels per pass
+  `relabeled`); a mail carrying several `Mailbot/*` labels is rewritten
+  to its category's label the same way, and without `sync_labels` such
+  a mail is left as it is. It writes labels in dry-run mode too,
+  because the request is the user's own, and it sets at most 5,000 labels per pass
   (`labeled` and `relabeled` together), written in groups per tag like
   the label check's; the next passes resume the walk
   until it is done. The two fields can be sent together, and without

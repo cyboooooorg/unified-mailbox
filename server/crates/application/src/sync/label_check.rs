@@ -415,7 +415,7 @@ struct Run<'a> {
     /// after it may carry a label the listing does not show.
     listed_at: DateTime<Utc>,
     /// Set when the listing was read; `None` when it failed.
-    carried: Option<(HashMap<ProviderMailId, String>, bool)>,
+    carried: Option<(HashMap<ProviderMailId, Vec<String>>, bool)>,
     ended: Option<MailProviderError>,
 }
 
@@ -471,9 +471,8 @@ impl<'a> Run<'a> {
         // incremental pass is labelled by it, and the listing may predate
         // that label. Left to the next pass, whose listing follows it.
         run.up_to = deps.mails.last_id(account.id).await?;
-        let keys: Vec<TagKey> = run.tags.iter().map(|tag| tag.key.clone()).collect();
         run.listed_at = deps.clock.now();
-        match provider.tagged(&keys).await {
+        match provider.tagged().await {
             Ok(tagged) => {
                 run.carried = Some((tagged.items.into_iter().collect(), tagged.complete));
             }
@@ -714,9 +713,7 @@ impl<'a> Run<'a> {
                     return Ok(LabelOutcome::Cut(self.counts));
                 }
                 let found = box_tag(
-                    carried
-                        .get(&row.provider_id)
-                        .map_or(&[][..], std::slice::from_ref),
+                    carried.get(&row.provider_id).map_or(&[][..], Vec::as_slice),
                     &self.tags,
                     complete,
                 );
@@ -1208,11 +1205,11 @@ pub(crate) mod tests {
         t0() - TimeDelta::days(1)
     }
 
-    /// A fixture whose live tags are `news` and `work`.
+    /// A fixture whose live tags are `news`, `work` and `perso`.
     pub(crate) async fn checking() -> Fixture {
         let mut f = fixture();
         let tags = Arc::new(InMemoryTags::new());
-        let live: Vec<Tag> = ["news", "work"]
+        let live: Vec<Tag> = ["news", "work", "perso"]
             .into_iter()
             .map(|k| Tag {
                 key: key(k),
@@ -1701,6 +1698,163 @@ pub(crate) mod tests {
         let counts = done_sync(&f, false).await;
         assert!(set_tags(&f).is_empty());
         assert_eq!(counts, LabelCounts::default());
+    }
+
+    // Several tags on one mail: the label sync rewrites them to the
+    // category's label; the plain check leaves them.
+
+    /// Stores an old `m1` with category `category`, box `main`
+    /// and the extra tag `extra`.
+    async fn stored_with_two_tags(f: &Fixture, category: &str, main: &str, extra: &str) -> MailId {
+        let id = stored_at(f, "m1", tagged(category), Some(main), old()).await;
+        f.provider.add_tag("m1", extra);
+        id
+    }
+
+    fn relabeled_once() -> LabelCounts {
+        LabelCounts {
+            relabeled: 1,
+            ..LabelCounts::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_cleans_a_mail_carrying_its_tag_and_another() {
+        for (main, extra) in [("news", "work"), ("work", "news")] {
+            let f = checking().await;
+            stored_with_two_tags(&f, "news", main, extra).await;
+            let counts = done_sync(&f, false).await;
+            assert!(f.calls().contains(&"set_tag_many news m1".to_owned()));
+            assert_eq!(f.provider.tags("m1"), ["news"]);
+            assert_eq!(counts, relabeled_once());
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_replaces_two_other_tags() {
+        let f = checking().await;
+        stored_with_two_tags(&f, "news", "work", "perso").await;
+        let counts = done_sync(&f, false).await;
+        assert_eq!(f.provider.tags("m1"), ["news"]);
+        assert_eq!(counts, relabeled_once());
+    }
+
+    #[tokio::test]
+    async fn check_without_sync_leaves_several_tags() {
+        for (main, extra) in [("news", "work"), ("work", "news")] {
+            let f = checking().await;
+            stored_with_two_tags(&f, "news", main, extra).await;
+            let counts = done(&f, true).await;
+            assert!(set_tags(&f).is_empty());
+            assert_eq!(counts, LabelCounts::default());
+            assert_eq!(f.provider.tags("m1"), ["news", "work"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_classifies_an_unclassified_mail_with_several_tags() {
+        let f = checking().await;
+        let id = stored(&f, "m1", None, Some("news")).await;
+        f.provider.add_tag("m1", "work");
+        f.classifier.push(answer("perso"));
+        let counts = done_sync(&f, true).await;
+        assert_eq!(f.classifier.requests().len(), 1);
+        assert_eq!(set_tags(&f), ["set_tag m1 Some(\"perso\")"]);
+        assert_eq!(f.provider.tags("m1"), ["perso"]);
+        assert_eq!(category(&f, id), tagged("perso"));
+        assert_eq!(counts.classified, 1);
+        assert_eq!(counts.adopted, 0);
+    }
+
+    #[tokio::test]
+    async fn several_tags_are_never_adopted() {
+        // Outside the window with the sync: nothing asks Claude.
+        let f = checking().await;
+        let id = stored_at(&f, "m1", None, Some("news"), old()).await;
+        f.provider.add_tag("m1", "work");
+        let counts = done_sync(&f, true).await;
+        assert_eq!(category(&f, id), None);
+        assert!(f.calls().iter().all(|c| !c.starts_with("set_tag")));
+        assert!(f.classifier.requests().is_empty());
+        assert_eq!(counts.adopted, 0);
+        // In the window without the sync: nothing is adopted either.
+        let f = checking().await;
+        let id = stored(&f, "m1", None, Some("news")).await;
+        f.provider.add_tag("m1", "work");
+        let counts = done(&f, false).await;
+        assert_eq!(category(&f, id), None);
+        assert!(f.calls().iter().all(|c| !c.starts_with("set_tag")));
+        assert!(f.classifier.requests().is_empty());
+        assert_eq!(counts.adopted, 0);
+    }
+
+    #[tokio::test]
+    async fn sync_leaves_several_tags_with_an_unknown_category() {
+        let f = checking().await;
+        let id = stored_at(&f, "m1", Some(Category::Unknown), Some("news"), old()).await;
+        f.provider.add_tag("m1", "work");
+        let counts = done_sync(&f, false).await;
+        assert_eq!(category(&f, id), Some(Category::Unknown));
+        assert!(f.calls().iter().all(|c| !c.starts_with("set_tag")));
+        assert_eq!(counts, LabelCounts::default());
+        assert_eq!(f.provider.tags("m1"), ["news", "work"]);
+    }
+
+    #[tokio::test]
+    async fn dry_run_sync_still_cleans_several_tags() {
+        let f = checking().await;
+        f.settings.store_mode(Mode::DryRun);
+        stored_with_two_tags(&f, "news", "news", "work").await;
+        let counts = done_sync(&f, false).await;
+        assert_eq!(f.provider.tags("m1"), ["news"]);
+        assert_eq!(counts, relabeled_once());
+    }
+
+    #[tokio::test]
+    async fn sync_skips_several_tags_changed_since_the_listing() {
+        let f = checking().await;
+        let id = stored_with_two_tags(&f, "news", "news", "work").await;
+        f.mails.after_label_rows(move |mails| {
+            mails.edit(id, |mail, _| mail.category = tagged("perso"));
+        });
+        let counts = done_sync(&f, false).await;
+        assert!(set_tags(&f).is_empty());
+        assert_eq!(counts, LabelCounts::default());
+        assert_eq!(f.provider.tags("m1"), ["news", "work"]);
+    }
+
+    #[tokio::test]
+    async fn replayed_several_tags_keep_their_replace() {
+        let f = checking().await;
+        started(&f).await;
+        stored(&f, "m1", tagged("news"), Some("news")).await;
+        f.provider.add_tag("m1", "work");
+        let failing = stored(&f, "m2", None, Some("news")).await;
+        f.provider.add_tag("m2", "work");
+        f.provider.fail_on("fetch", failed());
+        f.provider.fail_on("set_tag_many", unavailable(None));
+        let (outcome, _) = resume_mode(&f, true, true, &StopFlag::new()).await.unwrap();
+        let LabelOutcome::Ended(_, first) = outcome else {
+            panic!("not ended: {outcome:?}");
+        };
+        // m1's buffer was dropped: counted nowhere.
+        assert_eq!(
+            first,
+            LabelCounts {
+                label_failed: 1,
+                ..LabelCounts::default()
+            }
+        );
+
+        let (outcome, _) = resume_mode(&f, true, true, &StopFlag::new()).await.unwrap();
+        let LabelOutcome::Done(second) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!(second, relabeled_once());
+        assert_eq!(f.provider.tags("m1"), ["news"]);
+        assert!(f.classifier.requests().is_empty());
+        assert_eq!(category(&f, failing), None);
+        assert_eq!(f.provider.tags("m2"), ["news", "work"]);
     }
 
     #[tokio::test]
@@ -3704,6 +3858,16 @@ pub(crate) mod tests {
         classify: bool,
         stop: &dyn StopSignal,
     ) -> Result<(LabelOutcome, LabelStall), RepositoryError> {
+        resume_mode(f, classify, false, stop).await
+    }
+
+    /// [`resume`] as the label sync (`sync`) or the plain check.
+    async fn resume_mode(
+        f: &Fixture,
+        classify: bool,
+        sync: bool,
+        stop: &dyn StopSignal,
+    ) -> Result<(LabelOutcome, LabelStall), RepositoryError> {
         let state = f.resync.state(f.id());
         let stall = LabelStall {
             since: state.label_stalled_since,
@@ -3714,7 +3878,7 @@ pub(crate) mod tests {
                 &f.account,
                 f.hooked.as_ref(),
                 classify,
-                false,
+                sync,
                 state.label_after,
                 state.label_walked,
                 stall,

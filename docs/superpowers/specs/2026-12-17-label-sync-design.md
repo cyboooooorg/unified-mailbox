@@ -250,11 +250,9 @@ list is cached.
   which about 200,000 for the listing redone every pass.
 - Usual case, a few hundred disagreements: one pass, 1,000 to 3,500
   units.
-- Known limit, unchanged: `tagged()` reports one live label per mail.
-  A mail carrying its category's label and another live one may read
-  either way, so the extra label is removed or left depending on label
-  order. Cleaning several live labels is out of scope; tests assert
-  neither outcome.
+- Known limit lifted: `tagged()` now reports every tag key of a mail,
+  so the sync cleans a mail carrying its category's label and another
+  one; see `2026-12-17-label-listing-limits-design.md`.
 - Known limit, unchanged: a label on more than 100,000 mails
   (`LABEL_LIMIT`) cuts the listing; unlisted mails read as `Unknown`
   and are left.
