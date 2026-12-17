@@ -839,7 +839,9 @@ impl<'a> Run<'a> {
     ///
     /// A `Reconnect` or `Unavailable` ends the pass, nothing counted for
     /// the group. Any other error retries each mail alone with
-    /// [`MailProvider::set_tag`], the stop read before each: a stop ends
+    /// [`MailProvider::set_tag`], each row read again and checked by
+    /// [`writable`] first (a row now skipped counts nothing), with its
+    /// current provider id, the stop read before each: a stop ends
     /// the walk `Cut`, `Reconnect` or `Unavailable` the pass, any other
     /// error counts `label_failed`. The tag's rows leave the buffer only
     /// when the group is settled (`Step::Next`): otherwise they stay, and
@@ -858,15 +860,15 @@ impl<'a> Run<'a> {
             if let Some(target) = self.deps.mails.label_target(id).await?
                 && writable(&target, key, Some(self.listed_at))
             {
-                group.push((target.provider_id, replace));
+                group.push((id, target.provider_id, replace));
             }
         }
         if !group.is_empty() {
             let provider_ids: Vec<ProviderMailId> =
-                group.iter().map(|(id, _)| id.clone()).collect();
+                group.iter().map(|(_, id, _)| id.clone()).collect();
             match self.provider.set_tag_many(&provider_ids, key).await {
                 Ok(()) => {
-                    for (_, replace) in &group {
+                    for (_, _, replace) in &group {
                         self.count_written(*replace);
                     }
                 }
@@ -875,11 +877,18 @@ impl<'a> Run<'a> {
                     | MailProviderError::Unavailable { .. }),
                 ) => return Ok(Step::Ended(error)),
                 Err(_) => {
-                    for (provider_id, replace) in &group {
+                    for (id, _, replace) in &group {
                         if stop.stopped() {
                             return Ok(Step::Cut);
                         }
-                        match self.provider.set_tag(provider_id, Some(key)).await {
+                        // The retry can last minutes: read the row again.
+                        let Some(target) = self.deps.mails.label_target(*id).await? else {
+                            continue;
+                        };
+                        if !writable(&target, key, Some(self.listed_at)) {
+                            continue;
+                        }
+                        match self.provider.set_tag(&target.provider_id, Some(key)).await {
                             Ok(()) => self.count_written(*replace),
                             Err(
                                 error @ (MailProviderError::Reconnect { .. }
@@ -4177,6 +4186,47 @@ pub(crate) mod tests {
         assert_eq!(batches(&f), ["set_tag_many work m1,m2"]);
         assert_eq!(singles(&f), ["set_tag m1 Some(\"work\")"]);
         assert_eq!(box_label(&f, "m2"), None);
+    }
+
+    #[tokio::test]
+    async fn retry_reads_each_row_again() {
+        let f = checking().await;
+        started(&f).await;
+        let one = stored(&f, "m1", tagged("work"), None).await;
+        let two = stored(&f, "m2", tagged("work"), None).await;
+        f.provider.fail_on("set_tag_many", failed());
+        // Once the group failed, and before its retry: m1 moves (a new
+        // provider id), m2 goes to the trash.
+        let provider = f.provider.clone();
+        let mails = f.mails.clone();
+        let changed = std::sync::atomic::AtomicBool::new(false);
+        let stop = StopWhen(Box::new(move || {
+            if provider
+                .calls()
+                .iter()
+                .any(|c| c.starts_with("set_tag_many"))
+                && !changed.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                provider.insert(mail("m1-new", Location::Inbox, received()));
+                mails.edit(one, |_, now| {
+                    now.provider_id = ProviderMailId::new("m1-new").unwrap()
+                });
+                mails.edit(two, |_, now| now.location = Location::Trash);
+            }
+            false
+        }));
+        let (outcome, _) = resume_with(&f, false, &stop).await.unwrap();
+        let LabelOutcome::Done(counts) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!(singles(&f), ["set_tag m1-new Some(\"work\")"]);
+        assert_eq!(
+            counts,
+            LabelCounts {
+                labeled: 1,
+                ..LabelCounts::default()
+            }
+        );
     }
 
     #[tokio::test]
