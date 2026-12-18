@@ -24,7 +24,9 @@ use super::runtime::AccountGuard;
 use crate::Deps;
 use crate::accounts::MarkForReconnect;
 use crate::jobs::Progress;
-use crate::mails::{MailToProcess, ProcessError, ProcessMail, Processed};
+use crate::mails::{
+    IndexSentMail, Indexed, MailToProcess, ProcessError, ProcessMail, Processed, SentMailToIndex,
+};
 
 /// Days listed again on every pass once a folder is fully indexed.
 const INCREMENTAL_DAYS: i64 = 2;
@@ -40,6 +42,9 @@ const MAILS_IN_FLIGHT_PER_ACCOUNT: usize = 4;
 pub struct PassReport {
     /// Mails stored, a failed action included.
     pub processed: u64,
+    /// Sent mails stored (read, unclassified): not part of `processed`,
+    /// which counts the received mail the resync reports as new.
+    pub sent: u64,
     /// Mails whose processing or action failed, and pending actions that
     /// could not be resumed.
     pub failed: u64,
@@ -173,6 +178,10 @@ struct Pass {
     cut: bool,
     /// The full resync this pass runs, if any.
     full: Option<FullRun>,
+    /// The pass lists the folders as the full pass does, fixed before
+    /// the first listing: the inventory moves the run to its next phase
+    /// meanwhile, and the Sent folder is listed after it.
+    lists_full: bool,
 }
 
 /// The full resync run of a pass.
@@ -203,9 +212,7 @@ impl Pass {
     /// larger window, without locating the mails they miss. A run past
     /// its inventory lists as the incremental pass.
     fn full_listing(&self) -> bool {
-        self.full
-            .as_ref()
-            .is_some_and(|full| full.phase == FullPhase::Inventory)
+        self.lists_full
     }
 
     /// The resync's report: `skipped` when the account could not be
@@ -305,12 +312,29 @@ impl Outcome {
                 _ => Outcome::StoredFailed,
             },
             Ok(Processed::Stored { .. }) => Outcome::Stored,
-            Err(ProcessError::Provider(MailProviderError::NotFound)) => Outcome::Ignored,
-            Err(ProcessError::Provider(
+            Err(error) => Outcome::of_error(error, account),
+        }
+    }
+
+    /// As [`of`](Self::of), for a sent mail: a mail the inbox or junk
+    /// pass owns, or one stored meanwhile, is nothing to count.
+    fn of_sent(result: Result<Indexed, ProcessError>, account: AccountId) -> Outcome {
+        match result {
+            Ok(Indexed::Stored(_)) => Outcome::Stored,
+            Ok(Indexed::AlreadyKnown | Indexed::NotSent) => Outcome::Ignored,
+            Ok(Indexed::AccountGone) => Outcome::Gone,
+            Err(error) => Outcome::of_error(error, account),
+        }
+    }
+
+    fn of_error(error: ProcessError, account: AccountId) -> Outcome {
+        match error {
+            ProcessError::Provider(MailProviderError::NotFound) => Outcome::Ignored,
+            ProcessError::Provider(
                 error @ (MailProviderError::Reconnect { .. }
                 | MailProviderError::Unavailable { .. }),
-            )) => Outcome::Provider(error),
-            Err(ProcessError::Provider(error)) => {
+            ) => Outcome::Provider(error),
+            ProcessError::Provider(error) => {
                 warn!(
                     account = account.get(),
                     code = error_code(&error),
@@ -318,7 +342,7 @@ impl Outcome {
                 );
                 Outcome::Failed
             }
-            Err(ProcessError::Storage(_)) => {
+            ProcessError::Storage(_) => {
                 warn!(
                     account = account.get(),
                     code = "storage",
@@ -372,7 +396,10 @@ struct Tally {
 /// stored mails with both listings ([`Reconcile`]), stores the mails it
 /// does not know yet through [`ProcessMail`] (a listing error ends the
 /// pass before any reconciliation or indexing), mirrors the locks
-/// ([`MirrorLocks`]), and records the pass on the account. A full pass
+/// ([`MirrorLocks`]), reads the Sent folder last and stores its unknown
+/// mails through [`IndexSentMail`] (read, unclassified, never reconciled;
+/// a listing error other than `Reconnect` or `Unavailable` is logged and
+/// skips the folder), and records the pass on the account. A full pass
 /// then runs its label check ([`LabelCheck`]), after the pass record and,
 /// through [`execute_holding`](Self::execute_holding), outside the
 /// account's lock.
@@ -558,6 +585,10 @@ impl SyncAccount {
         // The stale-listing guard: a row the server touches from now on
         // keeps the server's state.
         let reconcile_from = deps.clock.now();
+        pass.lists_full = pass
+            .full
+            .as_ref()
+            .is_some_and(|full| full.phase == FullPhase::Inventory);
         let mut listed = Vec::new();
         for folder in SyncFolder::all() {
             if pass.end.is_some() {
@@ -620,6 +651,19 @@ impl SyncAccount {
                 LockOutcome::Done { failed } => pass.report.locks_failed = failed,
                 LockOutcome::Ended(error) => pass.end_with(self.ended_by(id, error)),
                 LockOutcome::Cut => pass.cut = true,
+            }
+        }
+        // The Sent folder comes last: what the user wrote never delays
+        // the received mail, and its listing is not reconciled.
+        if pass.end.is_none() && !pass.cut {
+            if stop.stopped() {
+                pass.cut = true;
+            } else if let Some(listing) = self
+                .list_folder(id, &provider, SyncFolder::Sent, pass)
+                .await?
+            {
+                self.index_folder(id, &provider, listing, progress, stop, pass)
+                    .await?;
             }
         }
         Ok(Run::Ran(Some(provider)))
@@ -847,6 +891,24 @@ impl SyncAccount {
 
         let listing = match provider.list(scope(folder), since, limit).await {
             Ok(listing) => listing,
+            Err(
+                error @ (MailProviderError::Reconnect { .. }
+                | MailProviderError::Unavailable { .. }),
+            ) => {
+                pass.end_with(self.ended_by(id, error));
+                return Ok(None);
+            }
+            // The Sent folder is not essential: any other error skips it
+            // for this pass and leaves the mailbox's sync state alone.
+            Err(error) if folder == SyncFolder::Sent => {
+                warn!(
+                    account = id.get(),
+                    code = "sync_sent_listing_failed",
+                    error = error_code(&error),
+                    "sync: sent folder not listed"
+                );
+                return Ok(None);
+            }
             Err(error) => {
                 pass.end_with(self.ended_by(id, error));
                 return Ok(None);
@@ -922,11 +984,15 @@ impl SyncAccount {
             }
         } else {
             let ask_since = now - policy.ask_window(folder);
-            self.batch(id, provider, batch, ask_since, progress, stop, pass)
+            self.batch(id, provider, folder, batch, ask_since, progress, stop, pass)
                 .await
         };
 
-        pass.report.processed += tally.processed;
+        if folder == SyncFolder::Sent {
+            pass.report.sent += tally.processed;
+        } else {
+            pass.report.processed += tally.processed;
+        }
         pass.report.failed += tally.failed;
         pass.report.deferred += tally.deferred;
         if tally.skipped > 0 && stop.stopped() {
@@ -982,6 +1048,7 @@ impl SyncAccount {
         &self,
         id: AccountId,
         provider: &Arc<dyn MailProvider>,
+        folder: SyncFolder,
         batch: Vec<domain::ProviderMailId>,
         ask_since: DateTime<Utc>,
         progress: Option<&Progress>,
@@ -990,11 +1057,12 @@ impl SyncAccount {
     ) -> Tally {
         let deps = &self.0;
         let process = ProcessMail::new(deps.clone());
+        let index_sent = IndexSentMail::new(deps.clone());
         let halt = AtomicBool::new(false);
         let taking = || !stop.stopped() && !halt.load(Ordering::SeqCst);
         let outcomes: Vec<Outcome> = stream::iter(batch)
             .map(|mail| {
-                let (process, halt, taking) = (&process, &halt, &taking);
+                let (process, index_sent, halt, taking) = (&process, &index_sent, &halt, &taking);
                 async move {
                     if !taking() {
                         return Outcome::Skipped;
@@ -1004,16 +1072,27 @@ impl SyncAccount {
                     if !taking() {
                         return Outcome::Skipped;
                     }
-                    let result = process
-                        .execute(MailToProcess {
-                            account: id,
-                            provider: provider.clone(),
-                            id: mail,
-                            ask_since,
-                        })
-                        .await;
+                    let outcome = if folder == SyncFolder::Sent {
+                        let result = index_sent
+                            .execute(SentMailToIndex {
+                                account: id,
+                                provider: provider.clone(),
+                                id: mail,
+                            })
+                            .await;
+                        Outcome::of_sent(result, id)
+                    } else {
+                        let result = process
+                            .execute(MailToProcess {
+                                account: id,
+                                provider: provider.clone(),
+                                id: mail,
+                                ask_since,
+                            })
+                            .await;
+                        Outcome::of(result, id)
+                    };
                     drop(permit);
-                    let outcome = Outcome::of(result, id);
                     if outcome.ends_pass() {
                         halt.store(true, Ordering::SeqCst);
                     }
@@ -1590,6 +1669,10 @@ pub(crate) mod tests {
                 .unwrap();
             self.state
                 .set_days(self.id(), SyncFolder::Junk, 30)
+                .await
+                .unwrap();
+            self.state
+                .set_days(self.id(), SyncFolder::Sent, 90)
                 .await
                 .unwrap();
         }
@@ -3710,5 +3793,214 @@ pub(crate) mod tests {
         assert_eq!(f.fetches(), 0);
         assert!(!f.calls().iter().any(|c| c == "locked_ids"));
         assert_eq!(f.accounts.synced(f.id()), before);
+    }
+
+    // The Sent folder.
+
+    fn full_inventory() -> PassKind {
+        PassKind::Full {
+            started_at: None,
+            phase: FullPhase::Inventory,
+            classify: false,
+            sync_labels: false,
+            label_after: None,
+        }
+    }
+
+    fn full_label_check(classify: bool) -> PassKind {
+        let started = t0() - hours(1);
+        PassKind::Full {
+            started_at: Some(started),
+            phase: FullPhase::LabelCheck,
+            classify,
+            sync_labels: false,
+            label_after: None,
+        }
+    }
+
+    async fn full_pass(f: &Fixture, kind: PassKind) -> PassReport {
+        SyncAccount::new(f.deps.clone())
+            .execute(&f.account, kind, None, &StopFlag::new())
+            .await
+            .unwrap()
+    }
+
+    fn position(f: &Fixture, prefix: &str) -> usize {
+        f.calls()
+            .iter()
+            .position(|c| c.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no call {prefix}: {:?}", f.calls()))
+    }
+
+    #[tokio::test]
+    async fn pass_indexes_sent_mail_last() {
+        let f = fixture();
+        f.add("i", Location::Inbox, t0() - days(3));
+        f.add("s", Location::Sent, t0() - days(4));
+        f.classifier.push(answer("work", 0));
+        let report = f.pass().await;
+        assert_eq!(report.processed, 1);
+        assert_eq!(report.sent, 1);
+        assert_eq!(f.stored(), ["i", "s"]);
+        assert!(position(&f, "fetch i") < position(&f, "list Sent"));
+        let rows = f.mails.rows();
+        let sent = rows
+            .iter()
+            .find(|(_, m, _)| m.meta.provider_id.as_str() == "s")
+            .unwrap();
+        assert_eq!(sent.1.source, Location::Sent);
+        assert_eq!(f.state.state(f.id(), SyncFolder::Sent).days, 90);
+    }
+
+    #[tokio::test]
+    async fn sent_listing_is_incremental_once_covered() {
+        let f = fixture();
+        f.complete().await;
+        f.pass().await;
+        assert_eq!(
+            f.lists("Sent"),
+            [format!("list Sent {} 500", t0() - days(2))]
+        );
+    }
+
+    #[tokio::test]
+    async fn sent_backlog_keeps_the_window_open() {
+        let f = fixture_with(SyncPolicy {
+            index_per_cycle: 2,
+            ..crate::testing::sync_policy()
+        });
+        for i in 0..3 {
+            f.add(&format!("s{i}"), Location::Sent, t0() - days(3 + i));
+        }
+        let report = f.pass().await;
+        assert_eq!(report.sent, 2);
+        assert!(report.backlog);
+        assert_eq!(f.stored().len(), 2);
+        assert_eq!(f.state.state(f.id(), SyncFolder::Sent).days, 0);
+    }
+
+    #[tokio::test]
+    async fn sent_listing_reconnect_ends_the_pass_after_the_inbox() {
+        let f = fixture();
+        f.add("i", Location::Inbox, t0() - days(3));
+        f.classifier.push(answer("work", 0));
+        f.provider.fail_on("list Sent", reconnect());
+        f.pass().await;
+        assert_eq!(f.stored(), ["i"]);
+        assert_marked(&f, "token_expired").await;
+    }
+
+    #[tokio::test]
+    async fn sent_listing_unavailable_ends_the_pass_after_the_inbox() {
+        let f = fixture();
+        f.add("i", Location::Inbox, t0() - days(3));
+        f.classifier.push(answer("work", 0));
+        f.provider.fail_on("list Sent", unavailable(None));
+        f.pass().await;
+        assert_eq!(f.stored(), ["i"]);
+        assert_eq!(last_error(&f).as_deref(), Some("provider_unavailable"));
+    }
+
+    #[tokio::test]
+    async fn sent_listing_not_found_is_logged_and_the_pass_goes_on() {
+        capture_warnings();
+        let f = fixture();
+        f.add("i", Location::Inbox, t0() - days(3));
+        f.classifier.push(answer("work", 0));
+        f.provider.fail_on("list Sent", MailProviderError::NotFound);
+        f.pass().await;
+        assert_eq!(f.stored(), ["i"]);
+        assert_eq!(last_error(&f), None);
+        assert_eq!(f.state.state(f.id(), SyncFolder::Sent).days, 0);
+        let logs = LOGS.with(|logs| String::from_utf8(logs.borrow().clone()).unwrap());
+        assert!(logs.contains("sync_sent_listing_failed"), "{logs}");
+
+        // A full run in its label check still checks the labels.
+        let f = fixture();
+        f.provider.fail_on("list Sent", MailProviderError::NotFound);
+        f.add("i", Location::Inbox, t0() - days(3));
+        f.classifier.push(answer("work", 0));
+        let report = full_pass(&f, full_label_check(false)).await;
+        let resync = report.resync.unwrap();
+        assert_eq!(resync.status, ResyncStatus::Done);
+        assert!(f.calls().iter().any(|c| c.starts_with("tagged")));
+    }
+
+    #[tokio::test]
+    async fn ended_or_cut_pass_does_not_list_sent() {
+        let f = fixture();
+        f.provider.fail_on("list Inbox", unavailable(None));
+        f.pass().await;
+        assert!(f.lists("Sent").is_empty());
+
+        let f = fixture();
+        f.add("i", Location::Inbox, t0() - days(3));
+        let stop = Arc::new(StopFlag::new());
+        let raised = stop.clone();
+        *f.hooked.on_fetch.lock().unwrap() = Some(Box::new(move || raised.stop()));
+        f.pass_with(&stop).await;
+        assert_eq!(f.fetches(), 1);
+        assert!(f.lists("Sent").is_empty());
+    }
+
+    #[tokio::test]
+    async fn sent_mail_is_stored_while_the_classifier_is_paused() {
+        let f = fixture();
+        f.pause_classifier().await;
+        f.add("i", Location::Inbox, t0() - days(1));
+        f.add("s", Location::Sent, t0() - days(1));
+        let report = f.pass().await;
+        assert_eq!(report.deferred, 1);
+        assert_eq!(report.sent, 1);
+        assert_eq!(f.stored(), ["s"]);
+    }
+
+    #[tokio::test]
+    async fn sent_listing_is_not_reconciled() {
+        let f = reconciling().await;
+        let id = seed_with(&f, "s", Location::Sent, t0() - days(3), Some(true), None).await;
+        let report = f.pass().await;
+        assert_eq!(report.reconciled, ReconcileCounts::default());
+        assert_eq!(report.sent, 0);
+        let now = row(&f, id);
+        assert_eq!(now.is_read, Some(true));
+        assert_eq!(now.location, Location::Sent);
+        assert_eq!(now.gone_since, None);
+    }
+
+    #[tokio::test]
+    async fn full_pass_lists_sent_over_the_full_window() {
+        let f = fixture();
+        f.complete().await;
+        full_pass(&f, full_inventory()).await;
+        assert_eq!(
+            f.lists("Sent"),
+            [format!("list Sent {} 20000", t0() - days(90))]
+        );
+    }
+
+    #[tokio::test]
+    async fn self_sent_mail_is_left_to_the_inbox_pass() {
+        let f = fixture();
+        f.add("s", Location::Sent, t0() - days(3));
+        let provider = f.provider.clone();
+        *f.hooked.on_fetch.lock().unwrap() = Some(Box::new(move || {
+            provider.set_box_location("s", Location::Inbox)
+        }));
+        let report = f.pass().await;
+        assert_eq!(report.sent, 0);
+        assert!(f.stored().is_empty());
+    }
+
+    #[tokio::test]
+    async fn requested_resync_does_not_classify_sent_mails() {
+        let f = reconciling().await;
+        seed_with(&f, "s", Location::Sent, t0() - days(1), Some(true), None).await;
+        let report = full_pass(&f, full_label_check(true)).await;
+        assert!(f.classifier.requests().is_empty());
+        let resync = report.resync.unwrap();
+        assert_eq!(resync.status, ResyncStatus::Done);
+        assert_eq!(resync.counts.labels.unclassified, 0);
+        assert_eq!(resync.counts.labels.classified, 0);
     }
 }

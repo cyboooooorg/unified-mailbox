@@ -119,6 +119,7 @@ impl SyncAll {
             match result {
                 Ok(report) => {
                     total.processed += report.processed;
+                    total.sent += report.sent;
                     total.failed += report.failed;
                     total.deferred += report.deferred;
                     total.backlog |= report.backlog;
@@ -130,6 +131,7 @@ impl SyncAll {
             accounts = due.len() - busy,
             busy,
             processed = total.processed,
+            sent = total.sent,
             deferred = total.deferred,
             failed = total.failed,
             backlog = total.backlog,

@@ -110,8 +110,8 @@ from (`server/.env` with the command above) to start.
 | `POLL_INTERVAL` | `60` | Seconds between two sync cycles (15 to 3600). |
 | `BACKFILL_DAYS` | `3` | Days of inbox mail the classifier is asked about (0 to 90, 0 = none). |
 | `JUNK_DAYS` | `30` | Days of junk mail the sync loop reads (1 to 90). |
-| `INDEX_DAYS` | `90` | Days of inbox mail indexed without classification (1 to 3650). The inbox is read over the larger of `INDEX_DAYS` and `BACKFILL_DAYS`. |
-| `INDEX_PER_CYCLE` | `200` | Mails indexed per sync cycle at most (1 to 5000). |
+| `INDEX_DAYS` | `90` | Days of inbox mail indexed without classification (1 to 3650). The inbox and the Sent folder are read over the larger of `INDEX_DAYS` and `BACKFILL_DAYS`. |
+| `INDEX_PER_CYCLE` | `200` | Mails indexed per sync cycle at most, per folder: inbox, junk and Sent (1 to 5000). |
 | `RESYNC_INTERVAL_HOURS` | `24` | Hours between two full resyncs of an account (0 to 168, 0 = only on request). See [Sync](#sync). |
 | `LABEL_STALL_HOURS` | `6` | Hours a requested resync waits for an unavailable classifier before ending its label check without it (1 to 168). See [Sync](#sync). |
 | `LABEL_RETRY_DAYS` | `30` | Days a requested resync leaves a mail whose classification Claude rejected or failed before asking again (1 to 365). See [Sync](#sync). |
@@ -236,8 +236,8 @@ The month turns at 00:00 UTC.
   without a category.
 - The code decides the move from the classification, never the model:
   junk at or above `SPAM_THRESHOLD`, archive for `ARCHIVE_CATEGORIES`,
-  and, while `PROTECT_KNOWN_SENDERS` is on, senders the mailbox already
-  knows (and whose mail passed DMARC) are spared junk.
+  and, while `PROTECT_KNOWN_SENDERS` is on, known senders (a sender the
+  user wrote to, whose mail passed DMARC) are spared junk.
 - The decision is stored first, then applied (tag, then move), and the
   audit log records the classification and the move.
 - In dry-run mode the decision is stored as `simulated` and the mailbox
@@ -262,6 +262,20 @@ sync.
   over `JUNK_DAYS`. Once a folder is fully read, later passes list only
   its last 2 days. While mails remain over the cap, the next cycle
   starts after 2 seconds instead of `POLL_INTERVAL`.
+- The Sent folder is read last, once the pass has stored the inbox and
+  junk mail, the reconciliation and the lock mirror are done (and, in a
+  full pass, the inventory), over the same window as the inbox and with
+  the same cap. Its mails are stored read, without classification and
+  without any action, so that the thread view and the known-sender check
+  see what the user wrote; they are not counted among the pass's new
+  mails, never reconciled with the mailbox's listing (the full resync's
+  inventory still follows them) and never classified, even by a
+  requested resync. A mail listed there that turns out to be in the
+  inbox (sent to oneself) is left to the inbox pass. A Sent listing
+  that fails other than by an unavailable provider or a reconnection
+  (`sync_sent_listing_failed` in the logs) is skipped for the pass,
+  which goes on; an unavailable provider or a reconnection ends the
+  pass as for the other folders.
 - Between reading and storing, every pass reconciles the database with
   the mailbox over what it just listed (the last 2 days once a folder
   is fully read): the mailbox wins. A stored mail read, unread or moved
