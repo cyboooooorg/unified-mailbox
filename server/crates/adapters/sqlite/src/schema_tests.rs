@@ -324,7 +324,7 @@ async fn every_settled_code_is_accepted() {
         .await
         .unwrap();
     }
-    for source in ["inbox", "junk"] {
+    for source in ["inbox", "junk", "sent"] {
         mail(w, a, &[("source", &format!("'{source}'"))])
             .await
             .unwrap();

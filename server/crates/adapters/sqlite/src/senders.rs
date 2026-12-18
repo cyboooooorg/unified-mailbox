@@ -103,11 +103,16 @@ impl TrustedSenderRepository for Store {
 /// to the sent clause, the judged mail is never a sent mail), `?4` the
 /// number of legitimate mails that makes a sender known.
 ///
+/// The sent clause reads the source, not the location: a mail the user
+/// sent stays one after it is moved to a folder or the trash, and a
+/// received mail moved into the Sent folder never makes its recipients
+/// known (#30).
+///
 /// The mails of an account being removed (`removing_at` set) never count:
 /// the account is gone for every reader while its mails are deleted.
 const IS_KNOWN: &str = "SELECT EXISTS (
     SELECT 1 FROM mails m, json_each(m.recipients) r
-    WHERE m.location = 'sent' AND lower(r.value) = ?1
+    WHERE m.source = 'sent' AND lower(r.value) = ?1
       AND m.account_id NOT IN (SELECT id FROM accounts WHERE removing_at IS NOT NULL))
   OR EXISTS (
     SELECT 1 FROM mails WHERE sender = ?1 COLLATE NOCASE AND review = 'rescued'
@@ -385,6 +390,7 @@ mod tests {
             acc,
             &[
                 ("location", "'sent'"),
+                ("source", "'sent'"),
                 (
                     "recipients",
                     r#"'["papa@example.com","other@example.org"]'"#,
@@ -407,12 +413,57 @@ mod tests {
             acc,
             &[
                 ("location", "'sent'"),
+                ("source", "'sent'"),
                 ("recipients", r#"'["Papa@Example.com"]'"#),
             ],
         )
         .await
         .unwrap();
         assert!(known(&store, "papa@example.com").await);
+    }
+
+    /// A mail the user sent stays theirs wherever it was moved since:
+    /// the source decides, not the location (#30).
+    #[tokio::test]
+    async fn written_to_reads_the_sent_source() {
+        let recipients = r#"'["papa@example.test","other@example.test"]'"#;
+        for (location, path) in [
+            ("'sent'", "NULL"),
+            ("'folder'", "'Invented/Folder'"),
+            ("'trash'", "NULL"),
+        ] {
+            let (store, _dir) = test_store().await;
+            let acc = one_account(&store).await;
+            mail(
+                store.write(),
+                acc,
+                &[
+                    ("location", location),
+                    ("folder_path", path),
+                    ("source", "'sent'"),
+                    ("recipients", recipients),
+                ],
+            )
+            .await
+            .unwrap();
+            assert!(known(&store, "papa@example.test").await, "{location}");
+            assert!(!known(&store, "apapa@example.test").await, "{location}");
+        }
+        let (store, _dir) = test_store().await;
+        let acc = one_account(&store).await;
+        mail(
+            store.write(),
+            acc,
+            &[
+                ("location", "'sent'"),
+                ("source", "'inbox'"),
+                ("recipients", recipients),
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(!known(&store, "papa@example.test").await);
+        assert!(!known(&store, "other@example.test").await);
     }
 
     #[tokio::test]
@@ -566,6 +617,7 @@ mod tests {
             acc,
             &[
                 ("location", "'sent'"),
+                ("source", "'sent'"),
                 ("recipients", r#"'["sent@example.com"]'"#),
             ],
         )

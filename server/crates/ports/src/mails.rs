@@ -34,7 +34,8 @@ pub struct NewMail {
     pub message_key: Option<MessageKey>,
     /// Already cut to 50,000 characters.
     pub body: String,
-    /// Where the mail was when it was processed: Inbox or Junk only.
+    /// Where the mail was when it was processed: Inbox or Junk, or Sent
+    /// for a mail the user sent, stored without classification (#30).
     pub source: Location,
     /// `Some(Unknown)` for a refusal, `Some(Tag)` for an adopted or
     /// classified mail, `None` otherwise.
@@ -272,7 +273,8 @@ pub trait MailRepository: Send + Sync {
     /// most `limit`, with an id greater than `after` and at most
     /// `up_to` (the pass's ceiling, see [`MailRepository::last_id`]):
     /// received at or after `since` (`None`: the whole index, no bound),
-    /// outside the trash, not gone, not pending.
+    /// outside the trash, not gone, not pending, not sent by the user
+    /// (`source` Sent: never classified, nothing to bring back).
     async fn label_rows(
         &self,
         account: AccountId,
