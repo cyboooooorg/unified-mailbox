@@ -858,7 +858,9 @@ impl SyncAccount {
     }
 
     /// Step 3: lists one folder. `None`: the listing failed and ended the
-    /// pass. A full listing ([`Pass::full_listing`]) is over the larger of
+    /// pass; for the Sent folder, an error other than a reconnection or an
+    /// unavailable provider is logged and returns `None` without ending
+    /// the pass. A full listing ([`Pass::full_listing`]) is over the larger of
     /// both folders' windows, at most `FULL_LIMIT` mails, whatever the
     /// folder's state.
     async fn list_folder(
@@ -1346,6 +1348,8 @@ pub(crate) mod tests {
         pub(crate) inventory_released: AtomicBool,
         /// Run once, right after the next `tagged` listing is taken.
         pub(crate) after_tagged: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// Run once, right after the next `locked_ids` listing is taken.
+        pub(crate) after_locked: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// Makes `fetch` of a mail wait, yielding, until it answers true
         /// for that mail (at most 1,000 yields).
         pub(crate) fetch_gate: Mutex<Option<FetchGate>>,
@@ -1366,6 +1370,7 @@ pub(crate) mod tests {
                 inventory_gate: Mutex::new(None),
                 inventory_released: AtomicBool::new(false),
                 after_tagged: Mutex::new(None),
+                after_locked: Mutex::new(None),
                 fetch_gate: Mutex::new(None),
             })
         }
@@ -1470,7 +1475,12 @@ pub(crate) mod tests {
         }
 
         async fn locked_ids(&self) -> Result<ports::LockedIds, MailProviderError> {
-            self.inner.locked_ids().await
+            let listed = self.inner.locked_ids().await;
+            let hook = self.after_locked.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            listed
         }
 
         async fn inventory(&self, limit: usize) -> Result<ports::Inventory, MailProviderError> {
@@ -3902,18 +3912,25 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn sent_listing_not_found_is_logged_and_the_pass_goes_on() {
+    async fn sent_listing_failure_is_logged_and_the_pass_goes_on() {
         capture_warnings();
-        let f = fixture();
-        f.add("i", Location::Inbox, t0() - days(3));
-        f.classifier.push(answer("work", 0));
-        f.provider.fail_on("list Sent", MailProviderError::NotFound);
-        f.pass().await;
-        assert_eq!(f.stored(), ["i"]);
-        assert_eq!(last_error(&f), None);
-        assert_eq!(f.state.state(f.id(), SyncFolder::Sent).days, 0);
-        let logs = LOGS.with(|logs| String::from_utf8(logs.borrow().clone()).unwrap());
-        assert!(logs.contains("sync_sent_listing_failed"), "{logs}");
+        for error in [
+            MailProviderError::NotFound,
+            MailProviderError::Failed {
+                detail: "invented failure".into(),
+            },
+        ] {
+            let f = fixture();
+            f.add("i", Location::Inbox, t0() - days(3));
+            f.classifier.push(answer("work", 0));
+            f.provider.fail_on("list Sent", error);
+            f.pass().await;
+            assert_eq!(f.stored(), ["i"]);
+            assert_eq!(last_error(&f), None);
+            assert_eq!(f.state.state(f.id(), SyncFolder::Sent).days, 0);
+            let logs = LOGS.with(|logs| String::from_utf8(logs.borrow().clone()).unwrap());
+            assert!(logs.contains("sync_sent_listing_failed"), "{logs}");
+        }
 
         // A full run in its label check still checks the labels.
         let f = fixture();
@@ -3924,6 +3941,21 @@ pub(crate) mod tests {
         let resync = report.resync.unwrap();
         assert_eq!(resync.status, ResyncStatus::Done);
         assert!(f.calls().iter().any(|c| c.starts_with("tagged")));
+    }
+
+    #[tokio::test]
+    async fn stop_after_the_lock_mirror_does_not_list_sent() {
+        let f = fixture();
+        f.add("i", Location::Inbox, t0() - days(3));
+        f.classifier.push(answer("work", 0));
+        let stop = Arc::new(StopFlag::new());
+        let raised = stop.clone();
+        *f.hooked.after_locked.lock().unwrap() = Some(Box::new(move || raised.stop()));
+        f.pass_with(&stop).await;
+        assert_eq!(f.stored(), ["i"]);
+        assert!(f.lists("Sent").is_empty());
+        // The pass was cut, so it is not recorded.
+        assert_eq!(f.accounts.synced(f.id()).0, None);
     }
 
     #[tokio::test]
