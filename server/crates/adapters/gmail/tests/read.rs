@@ -982,17 +982,42 @@ async fn tagged_lists_each_mailbot_label() {
     );
 }
 
-/// `(id, sorted keys)` of every listed mail, in listing order.
+/// `(id, sorted keys)` of every listed mail, sorted by id.
 fn keys_per_mail(tagged: &ports::Tagged) -> Vec<(&str, Vec<&str>)> {
-    tagged
-        .items
-        .iter()
-        .map(|(id, keys)| {
-            let mut keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let mut per_mail: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    for (key, ids) in &tagged.keys {
+        for id in ids {
+            per_mail.entry(id.as_str()).or_default().push(key);
+        }
+    }
+    per_mail
+        .into_iter()
+        .map(|(id, mut keys)| {
             keys.sort_unstable();
-            (id.as_str(), keys)
+            (id, keys)
         })
         .collect()
+}
+
+/// How many distinct mails the listing holds.
+fn listed(tagged: &ports::Tagged) -> usize {
+    tagged
+        .keys
+        .iter()
+        .flat_map(|(_, ids)| ids)
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+}
+
+/// The set of `key`, which the listing must hold once.
+fn set_of<'a>(
+    tagged: &'a ports::Tagged,
+    key: &str,
+) -> &'a std::collections::HashSet<ProviderMailId> {
+    let mut sets = tagged.keys.iter().filter(|(k, _)| k == key);
+    let (_, set) = sets.next().expect("no set for the key");
+    assert!(sets.next().is_none(), "two sets for {key}");
+    set
 }
 
 #[tokio::test]
@@ -1110,7 +1135,7 @@ async fn tagged_reads_a_label_past_100_000() {
     let tagged = provider.tagged().await.unwrap();
 
     assert!(tagged.complete);
-    assert_eq!(tagged.items.len(), 500);
+    assert_eq!(listed(&tagged), 500);
     assert_eq!(requests_for(&env, "Label_9").await, 203);
     assert!(logged(&logs).is_empty());
 }
@@ -1133,8 +1158,9 @@ async fn tagged_stops_at_the_listing_guard() {
 
     let tagged = provider.tagged().await.unwrap();
 
-    // The mock repeats its page: `tagged` keeps each id once.
-    assert_eq!(tagged.items.len(), 500);
+    // The mock repeats its page: `tagged` keeps each id once, and the
+    // set being read at the cut keeps what was read (Label_9 is `news`).
+    assert_eq!(set_of(&tagged, "news").len(), 500);
     assert!(!tagged.complete);
     let logs = logged(&logs);
     assert_eq!(logs.matches("gmail_label_listing_cut").count(), 1, "{logs}");
@@ -1161,6 +1187,11 @@ async fn tagged_spent_guard_with_labels_left_is_cut() {
     let tagged = provider.tagged().await.unwrap();
 
     assert!(!tagged.complete);
+    // `work` is cut with no budget left, an empty set; the labels after
+    // it are not listed at all.
+    let keys: Vec<&str> = tagged.keys.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(keys, ["news", "work"]);
+    assert!(set_of(&tagged, "work").is_empty());
     let logs = logged(&logs);
     assert_eq!(logs.matches("gmail_label_listing_cut").count(), 1, "{logs}");
 }
@@ -1196,8 +1227,22 @@ async fn tagged_guard_reached_on_the_last_label_is_complete() {
     let tagged = provider.tagged().await.unwrap();
 
     assert!(tagged.complete);
-    assert_eq!(tagged.items.len(), 500);
+    assert_eq!(listed(&tagged), 500);
     assert!(logged(&logs).is_empty());
+}
+
+#[tokio::test]
+async fn tagged_skips_an_empty_id() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+    mount_label_listing(&env.server, "Label_9", &["t1", ""], false).await;
+    mount_empty_label_listings(&env.server).await;
+
+    let tagged = provider.tagged().await.unwrap();
+
+    assert_eq!(keys_per_mail(&tagged), [("t1", vec!["news"])]);
+    assert!(tagged.complete);
 }
 
 #[tokio::test]
@@ -1210,7 +1255,7 @@ async fn tagged_under_the_cap_is_complete() {
 
     let tagged = provider.tagged().await.unwrap();
 
-    assert_eq!(tagged.items.len(), 2);
+    assert_eq!(listed(&tagged), 2);
     assert!(tagged.complete);
 }
 
@@ -1231,6 +1276,20 @@ async fn locked_ids_lists_the_lock_label() {
 
     let ids: Vec<&str> = locked.ids.iter().map(|i| i.as_str()).collect();
     assert_eq!(ids, ["x", "y"]);
+}
+
+#[tokio::test]
+async fn locked_ids_skips_an_empty_id() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+    mount_label_listing(&env.server, "Label_11", &["x", ""], false).await;
+
+    let locked = provider.locked_ids().await.unwrap();
+
+    let ids: Vec<&str> = locked.ids.iter().map(|i| i.as_str()).collect();
+    assert_eq!(ids, ["x"]);
+    assert!(locked.complete);
 }
 
 #[tokio::test]

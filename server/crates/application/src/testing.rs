@@ -2,7 +2,7 @@
 //! the `testing` feature, for other crates' tests. Never used in the
 //! server binary.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -1388,21 +1388,33 @@ mod tests {
         assert_eq!(
             fake.tagged().await.unwrap(),
             ports::Tagged {
-                items: vec![(id.clone(), vec!["work".to_owned()])],
+                keys: vec![("work".to_owned(), HashSet::from([id.clone()]))],
                 complete: true
             }
         );
         fake.add_tag("m1", "news");
         assert_eq!(fake.tags("m1"), ["news", "work"]);
         assert_eq!(
-            fake.tagged().await.unwrap().items,
-            vec![(id.clone(), vec!["work".to_owned(), "news".to_owned()])]
+            fake.tagged().await.unwrap().keys,
+            vec![
+                ("work".to_owned(), HashSet::from([id.clone()])),
+                ("news".to_owned(), HashSet::from([id.clone()])),
+            ]
+        );
+        fake.add_tag("m1", "Work");
+        assert_eq!(
+            fake.tagged().await.unwrap().keys.len(),
+            3,
+            "keys differing in case are two sets"
         );
         fake.set_tag(&id, Some(&key)).await.unwrap();
         assert_eq!(fake.tags("m1"), ["work"]);
         fake.cut_tagged();
         let cut = fake.tagged().await.unwrap();
-        assert_eq!(cut.items, vec![(id.clone(), vec!["work".to_owned()])]);
+        assert_eq!(
+            cut.keys,
+            vec![("work".to_owned(), HashSet::from([id.clone()]))]
+        );
         assert!(!cut.complete);
         assert_eq!(
             fake.locked_ids().await.unwrap(),
@@ -2460,28 +2472,23 @@ impl ports::MailProvider for FakeMailProvider {
     async fn tagged(&self) -> Result<ports::Tagged, ports::MailProviderError> {
         let mut state = self.0.lock().unwrap();
         state.enter("tagged".to_owned())?;
-        let items = state
-            .mails
-            .iter()
-            .filter_map(|m| {
-                let id = &m.meta.provider_id;
-                let tags: Vec<String> = m
-                    .tag
-                    .iter()
-                    .cloned()
-                    .chain(
-                        state
-                            .extra_tags
-                            .get(id.as_str())
-                            .cloned()
-                            .unwrap_or_default(),
-                    )
-                    .collect();
-                (!tags.is_empty()).then(|| (id.clone(), tags))
-            })
-            .collect();
+        // One set per distinct tag string, in first-seen order: the main
+        // tag of each mail, then its extra tags.
+        let mut keys: Vec<(String, HashSet<ProviderMailId>)> = Vec::new();
+        for m in &state.mails {
+            let id = &m.meta.provider_id;
+            let extra = state.extra_tags.get(id.as_str());
+            for tag in m.tag.iter().chain(extra.into_iter().flatten()) {
+                match keys.iter_mut().find(|(key, _)| key == tag) {
+                    Some((_, ids)) => {
+                        ids.insert(id.clone());
+                    }
+                    None => keys.push((tag.clone(), HashSet::from([id.clone()]))),
+                }
+            }
+        }
         let complete = !std::mem::take(&mut state.cut_tagged);
-        Ok(ports::Tagged { items, complete })
+        Ok(ports::Tagged { keys, complete })
     }
 
     async fn locked_ids(&self) -> Result<ports::LockedIds, ports::MailProviderError> {

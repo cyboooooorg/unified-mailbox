@@ -9,6 +9,7 @@
 //!
 //! Errors carry codes in `detail`, never mail content or a secret.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -83,15 +84,22 @@ pub struct LockedIds {
     pub complete: bool,
 }
 
-/// The mails that carry a tool tag, with every key each carries, live or
-/// not: a mail carrying several tags has several keys.
+/// The mails under each tool label read: a key, and the mails that
+/// carry it. A mail carrying several tags is in several sets.
+///
+/// One set per label, rather than keys per mail, holds each id once:
+/// the listing reaches 1,000,000 ids at Gmail's guard.
 ///
 /// No `Default`: an empty default would read as a complete listing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tagged {
-    pub items: Vec<(ProviderMailId, Vec<String>)>,
+    /// One entry per tool label read, in reading order. Two labels
+    /// whose keys differ only in case are two entries; the caller
+    /// compares keys as `box_tag` does.
+    pub keys: Vec<(String, HashSet<ProviderMailId>)>,
     /// `false` when the provider cut the listing: a mail absent from
-    /// `items` may carry a tag, so the caller concludes nothing for it.
+    /// every set may carry a tag, and the caller concludes nothing for
+    /// it.
     pub complete: bool,
 }
 
@@ -261,15 +269,21 @@ pub trait MailProvider: Send + Sync {
     /// Marks a mail read or unread.
     async fn set_read(&self, id: &ProviderMailId, read: bool) -> Result<(), MailProviderError>;
 
-    /// The mails that carry a tool tag, live or not, with every key each
-    /// carries, wherever they are: inbox, archive, spam and trash. Each
-    /// mail appears once; the caller tells live keys from the label of a
-    /// deleted tag.
+    /// The mails that carry a tool tag, live or not, wherever they are:
+    /// inbox, archive, spam and trash; the caller tells live keys from
+    /// the label of a deleted tag.
+    ///
+    /// Every adapter lists per tool label (Gmail: a label; Outlook: a
+    /// category; IMAP: a keyword or a folder) and returns one set per
+    /// label read, the mails under it each once. A label with no mail
+    /// may be left out or given an empty set: the caller reads both the
+    /// same.
     ///
     /// A provider may cap the listing (Gmail: 1,000,000 ids per listing,
     /// the tag labels together); a listing cut by its cap is returned as
-    /// far as it goes and logged as a warning, without mail ids, and
-    /// `complete` is `false`: a mail absent from such a listing may carry
+    /// far as it goes (the set being read when the cap is hit included)
+    /// and logged as a warning, without mail ids, and `complete` is
+    /// `false`: a mail absent from such a listing may carry
     /// a tag, and the caller concludes nothing for it.
     async fn tagged(&self) -> Result<Tagged, MailProviderError>;
 

@@ -24,7 +24,9 @@ const PAGE_SIZE: usize = 500;
 /// How many ids `tagged` (all its labels together) and `locked_ids`
 /// read per listing; past it the listing is cut and a warning logged.
 /// At 5 quota units per page of 500, a listing costs about 10,000 units
-/// at the guard.
+/// at the guard. `tagged` holds each id once, in a set per tag label:
+/// about 110 MB at peak at the guard (measured by
+/// `tests/listing_memory.rs`).
 const LISTING_LIMIT: usize = 1_000_000;
 /// Gmail's `batchModify` limit of ids per call.
 const BATCH_LIMIT: usize = 1_000;
@@ -115,12 +117,27 @@ impl GmailProvider {
         limit: usize,
     ) -> Result<(Vec<String>, bool), MailProviderError> {
         let mut ids: Vec<String> = Vec::new();
+        let (_, complete) = self.each_id(query, limit, |id| ids.push(id)).await?;
+        Ok((ids, complete))
+    }
+
+    /// Hands each id matching `query` to `on_id` as its page arrives,
+    /// newest first, at most `limit`: nothing holds the whole listing.
+    /// Returns how many ids were handed over and whether that is all of
+    /// them; `limit == 0` sends nothing and reports a cut.
+    async fn each_id(
+        &self,
+        query: &ListQuery,
+        limit: usize,
+        mut on_id: impl FnMut(String) + Send,
+    ) -> Result<(usize, bool), MailProviderError> {
         if limit == 0 {
-            return Ok((ids, false));
+            return Ok((0, false));
         }
+        let mut read = 0;
         let mut token: Option<String> = None;
         loop {
-            let remaining = limit - ids.len();
+            let remaining = limit - read;
             let mut request = RequestSpec::get(MESSAGES_PATH);
             request
                 .query
@@ -145,25 +162,30 @@ impl GmailProvider {
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            ids.extend(
-                found
-                    .iter()
-                    .filter_map(|m| m.get("id")?.as_str().map(str::to_owned)),
-            );
+            // A page longer than asked is cut to the limit, and so is the
+            // listing.
+            let mut over = false;
+            for id in found.iter().filter_map(|m| m.get("id")?.as_str()) {
+                if read == limit {
+                    over = true;
+                    break;
+                }
+                on_id(id.to_owned());
+                read += 1;
+            }
+            if over {
+                return Ok((read, false));
+            }
             token = page
                 .get("nextPageToken")
                 .and_then(Value::as_str)
                 .filter(|t| !t.is_empty())
                 .map(str::to_owned);
-            if ids.len() > limit {
-                ids.truncate(limit);
-                return Ok((ids, false));
-            }
             if token.is_none() {
-                return Ok((ids, true));
+                return Ok((read, true));
             }
-            if ids.len() == limit {
-                return Ok((ids, false));
+            if read == limit {
+                return Ok((read, false));
             }
         }
     }
@@ -246,19 +268,21 @@ impl GmailProvider {
         self.send(request).await.map(|_| ())
     }
 
-    /// The ids under `label_id`, at most `limit`; `false` when the label
-    /// has more. The caller logs a cut.
-    async fn ids_of_label(
+    /// Hands the ids under `label_id` to `on_id`, at most `limit`;
+    /// returns how many and `false` when the label has more. The caller
+    /// logs a cut.
+    async fn each_id_of_label(
         &self,
         label_id: &str,
         limit: usize,
-    ) -> Result<(Vec<String>, bool), MailProviderError> {
+        on_id: impl FnMut(String) + Send,
+    ) -> Result<(usize, bool), MailProviderError> {
         let query = ListQuery {
             q: None,
             label_id: Some(label_id.to_owned()),
             include_spam_trash: true,
         };
-        self.list_ids(&query, limit).await
+        self.each_id(&query, limit, on_id).await
     }
 
     fn log_listing_cut(&self) {
@@ -442,27 +466,23 @@ impl MailProvider for GmailProvider {
     }
 
     async fn tagged(&self) -> Result<Tagged, MailProviderError> {
-        // Each id once, with the key of every tag label it is under.
-        let mut at: HashMap<String, usize> = HashMap::new();
-        let mut tagged: Vec<(ProviderMailId, Vec<String>)> = Vec::new();
+        // One set per tag label, filled as its pages arrive: each id is
+        // held once, never a whole label's list besides.
+        let mut keys: Vec<(String, HashSet<ProviderMailId>)> = Vec::new();
         let mut complete = true;
         let mut left = LISTING_LIMIT;
         for (label, key) in self.labels.tag_labels().await? {
-            // With nothing left `list_ids` sends nothing and reports a cut.
-            let (ids, label_complete) = self.ids_of_label(&label.id, left).await?;
-            left -= ids.len();
-            for id in ids {
-                let Ok(mail_id) = ProviderMailId::new(id.as_str()) else {
-                    continue;
-                };
-                match at.get(&id) {
-                    Some(&i) => tagged[i].1.push(key.clone()),
-                    None => {
-                        at.insert(id, tagged.len());
-                        tagged.push((mail_id, vec![key.clone()]));
+            let mut ids: HashSet<ProviderMailId> = HashSet::new();
+            // With nothing left `each_id` sends nothing and reports a cut.
+            let (read, label_complete) = self
+                .each_id_of_label(&label.id, left, |id| {
+                    if let Ok(id) = ProviderMailId::new(id) {
+                        ids.insert(id);
                     }
-                }
-            }
+                })
+                .await?;
+            left -= read;
+            keys.push((key, ids));
             if !label_complete {
                 complete = false;
                 break;
@@ -471,10 +491,7 @@ impl MailProvider for GmailProvider {
         if !complete {
             self.log_listing_cut();
         }
-        Ok(Tagged {
-            items: tagged,
-            complete,
-        })
+        Ok(Tagged { keys, complete })
     }
 
     async fn locked_ids(&self) -> Result<LockedIds, MailProviderError> {
@@ -484,17 +501,16 @@ impl MailProvider for GmailProvider {
                 complete: true,
             });
         };
-        let (ids, complete) = self.ids_of_label(&lock, LISTING_LIMIT).await?;
+        let mut ids: Vec<ProviderMailId> = Vec::new();
+        let (_, complete) = self
+            .each_id_of_label(&lock, LISTING_LIMIT, |id| {
+                ids.extend(ProviderMailId::new(id).ok());
+            })
+            .await?;
         if !complete {
             self.log_listing_cut();
         }
-        Ok(LockedIds {
-            ids: ids
-                .into_iter()
-                .filter_map(|id| ProviderMailId::new(id).ok())
-                .collect(),
-            complete,
-        })
+        Ok(LockedIds { ids, complete })
     }
 
     async fn inventory(&self, limit: usize) -> Result<Inventory, MailProviderError> {

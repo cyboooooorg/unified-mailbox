@@ -1,7 +1,7 @@
 //! `LabelCheck`: the mailbox labels of the window follow the stored
 //! classifications (the second phase of a full resync).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
@@ -11,7 +11,7 @@ use domain::{
 };
 use ports::{
     LabelRow, LabelTarget, MailProvider, MailProviderError, RepositoryError, StopSignal,
-    StoredClassification,
+    StoredClassification, Tagged,
 };
 use tracing::{info, warn};
 
@@ -436,7 +436,7 @@ struct Run<'a> {
     /// after it may carry a label the listing does not show.
     listed_at: DateTime<Utc>,
     /// Set when the listing was read; `None` when it failed.
-    carried: Option<(HashMap<ProviderMailId, Vec<String>>, bool)>,
+    carried: Option<Tagged>,
     ended: Option<MailProviderError>,
 }
 
@@ -499,7 +499,7 @@ impl<'a> Run<'a> {
         match provider.tagged().await {
             Ok(tagged) => {
                 run.counts.label_listing_cut = !tagged.complete;
-                run.carried = Some((tagged.items.into_iter().collect(), tagged.complete));
+                run.carried = Some(tagged);
             }
             Err(
                 error @ (MailProviderError::Reconnect { .. }
@@ -724,7 +724,7 @@ impl<'a> Run<'a> {
         if let Some(error) = self.ended.take() {
             return Ok(LabelOutcome::Ended(error, self.counts));
         }
-        let Some((carried, complete)) = self.carried.take() else {
+        let Some(listing) = self.carried.take() else {
             return Ok(LabelOutcome::Done(self.counts));
         };
         let Some(up_to) = self.up_to else {
@@ -754,11 +754,15 @@ impl<'a> Run<'a> {
                 if stop.stopped() {
                     return Ok(LabelOutcome::Cut(self.counts));
                 }
-                let found = box_tag(
-                    carried.get(&row.provider_id).map_or(&[][..], Vec::as_slice),
-                    &self.tags,
-                    complete,
-                );
+                // The keys of every label the mail is under: none or one
+                // almost always.
+                let keys: Vec<String> = listing
+                    .keys
+                    .iter()
+                    .filter(|(_, ids)| ids.contains(&row.provider_id))
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                let found = box_tag(&keys, &self.tags, listing.complete);
                 let remembered = rejection_remembered(
                     row.ai_outcome,
                     row.ai_tried_at,
@@ -1822,6 +1826,18 @@ pub(crate) mod tests {
         assert_eq!(category(&f, id), tagged("perso"));
         assert_eq!(counts.classified, 1);
         assert_eq!(counts.adopted, 0);
+    }
+
+    #[tokio::test]
+    async fn keys_differing_in_case_read_as_one_tag() {
+        // Two labels, `news` and `News`, are two sets of the listing: the
+        // walk passes both keys and they fold into one tag.
+        let f = checking().await;
+        let id = stored(&f, "m1", None, Some("news")).await;
+        f.provider.add_tag("m1", "News");
+        let counts = done(&f, false).await;
+        assert_eq!(category(&f, id), tagged("news"));
+        assert_eq!(counts.adopted, 1);
     }
 
     #[tokio::test]

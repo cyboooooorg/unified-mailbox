@@ -272,7 +272,8 @@ Gmail costs: `messages.list` 5 units per page of 500 ids. Per-user limit:
   250 units with `batchModify`.
 - Memory: about 250 MB at peak at the guard: each id is held twice, a
   key `String` per mail, and two maps are alive in `Run::start`. Still
-  bounded.
+  bounded. Lowered to about 110 MB by
+  `2026-12-18-label-listing-memory-design.md` (#160).
 - The cost that grows is time: about 200 calls per 100,000 listed ids on
   every pass.
 
