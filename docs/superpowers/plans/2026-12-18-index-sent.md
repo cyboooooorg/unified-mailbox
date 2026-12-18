@@ -318,8 +318,9 @@ impl IndexSentMail {
     located there.
   - `all.rs`: the cycle total sums `sent` (extend the existing total
     test).
-  - `app/src/sync.rs:753-757`: the listing assertion becomes
-    `[Inbox, Junk, Sent]`.
+  - `app/src/sync.rs:753-757`: no change. That test stops the server
+    during the inbox fetch, so the pass never reaches Sent and the
+    listing assertion keeps `[Inbox, Junk]`.
 - [ ] **Step 2: Run** `cargo test -p application sync::` and
   `cargo test -p app`. Expected: the new tests FAIL.
 - [ ] **Step 3: Implement**

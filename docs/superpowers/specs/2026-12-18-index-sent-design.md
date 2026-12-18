@@ -199,7 +199,10 @@ decides nothing.
 - `Store::open` already turns foreign keys off around the migrations
   and runs `PRAGMA foreign_key_check` after (`store.rs:111-133`), as for
   `0008_accounts`.
-- `IS_KNOWN`: the sent clause matches `m.source = 'sent'`.
+- `IS_KNOWN`: the sent clause matches `m.source = 'sent'`. A partial
+  index, `mails_sent ON mails (source) WHERE source = 'sent'`, lets
+  SQLite search that clause instead of scanning `mails`; the rebuild
+  creates it with the others.
 - `label_rows`: adds `AND source <> 'sent'`.
 
 ### `application`
@@ -266,7 +269,12 @@ pub async fn execute(&self, mail: SentMailToIndex) -> Result<Indexed, ProcessErr
   it is drained, a full run's label check waits (`label_check_due`):
   accepted, it only happens while the first window is indexed.
 - A full listing (full resync, inventory phase) lists Sent over the
-  same window as the other folders.
+  same window as the other folders. The listing mode is fixed before
+  the inventory moves the phase on (`Pass.lists_full`), so a full pass
+  lists Sent over the full window.
+- A stop raised during the Sent phase cuts the pass like any stop, so
+  `finish` does not record the pass (`last_sync_at` unchanged).
+  Accepted: the mails are stored and the next pass records.
 - A Sent listing cut, an error or a stop follows `list_folder`'s
   existing rules.
 
@@ -314,7 +322,9 @@ Expected behavior from Mailbot and this spec.
     exact address (`apapa@example.test` does not match
     `papa@example.test`), from Mailbot's test;
   - `label_rows` returns no `source = 'sent'` row.
-- `app`: the e2e listing assertion (`app/src/sync.rs`) includes Sent.
+- `app`: the e2e listing assertion (`app/src/sync.rs`) stops the server
+  during the inbox fetch, so the pass never reaches Sent and the
+  assertion keeps `[Inbox, Junk]`.
 
 ## Documentation
 
