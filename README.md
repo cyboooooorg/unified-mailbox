@@ -416,7 +416,10 @@ sync.
   A pass re-applies at most 5,000 labels per account (only successful writes
   count; dry-run simulates without limit), written in groups per tag (one
   Gmail `batchModify` per 1,000 mails), and classifies at most
-  `INDEX_PER_CYCLE` mails. A failed write or fetch counts `label_failed` and
+  `INDEX_PER_CYCLE` mails. Gmail's `batchModify` ignores an id that no longer
+  exists (a mail deleted for good between the listing and the write; a mail in
+  the trash still exists), so such a mail counts as written for that pass and
+  the next sync marks it gone. A failed write or fetch counts `label_failed` and
   uses up no cap. When a cap is reached with mails left, the check continues at
   the next resync round, after `POLL_INTERVAL`, with fresh listings; a resumed
   pass lists like an incremental one. A paused or unavailable classifier also
