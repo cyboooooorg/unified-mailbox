@@ -357,10 +357,11 @@ Today: ~3,500 per pass for 500 writes.
 - Failed group: the per-mail retry costs 5 units per mail of the group,
   at most 5,000 for a group of 1,000. Rare; Gmail answers 429 past the
   limit and the pass ends as `Unavailable` if retries fail.
-- Known limit: if Gmail ignores an id that no longer exists instead of
-  failing the group, that mail is counted as written. The sync marks it
-  gone at its next listing; the counter is off by those mails for one
-  pass.
+- Known limit: Gmail ignores an id that no longer exists instead of
+  failing the group, so that mail is counted as written. The sync marks
+  it gone at its next listing; the counter is off by those mails for one
+  pass. Observed on 2026-12-18; accepted, see
+  `2026-12-18-label-counters-design.md`.
 
 ## Tests
 

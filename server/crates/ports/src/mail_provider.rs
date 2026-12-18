@@ -237,7 +237,10 @@ pub trait MailProvider: Send + Sync {
     /// Sets `tag` on every mail of `ids`, replacing any other tag of the
     /// tool on them, as `set_tag` does for one mail. All or nothing as far
     /// as the caller knows: an error says nothing about which mails were
-    /// written, and the caller may retry them one by one. Empty `ids`:
+    /// written, and the caller may retry them one by one. An
+    /// implementation need not report an id the provider ignored (Gmail
+    /// ignores a deleted mail where `set_tag` answers `NotFound`); the
+    /// mail counts as written until the next sync. Empty `ids`:
     /// `Ok(())` with no call. The default loops over `set_tag` and stops
     /// at the first error.
     async fn set_tag_many(
