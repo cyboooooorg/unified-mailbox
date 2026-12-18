@@ -2141,6 +2141,8 @@ struct MailState {
     cut_inventory: Option<domain::InventoryComplete>,
     /// Every `list` answers `complete: false`.
     cut_listings: bool,
+    /// Provider ids whose read state `list` reports as unknown.
+    unknown_read: std::collections::HashSet<String>,
 }
 
 impl MailState {
@@ -2175,13 +2177,18 @@ impl MailState {
     fn listing(&self, mut kept: Vec<&ports::FetchedMail>, limit: usize) -> ports::Listing {
         kept.sort_by_key(|a| std::cmp::Reverse(a.meta.received_at));
         let complete = kept.len() <= limit && !self.cut_listings;
+        let unknown = &self.unknown_read;
         let items = kept
             .into_iter()
             .take(limit)
             .map(|m| ports::Listed {
                 id: m.meta.provider_id.clone(),
                 key: m.message_key.clone(),
-                is_read: m.meta.is_read.unwrap_or(false),
+                is_read: if unknown.contains(m.meta.provider_id.as_str()) {
+                    None
+                } else {
+                    Some(m.meta.is_read.unwrap_or(false))
+                },
             })
             .collect();
         ports::Listing { items, complete }
@@ -2322,6 +2329,20 @@ impl FakeMailProvider {
             .find(|m| m.meta.provider_id.as_str() == id)
             .expect("set_box_read: unknown mail");
         mail.meta.is_read = Some(read);
+    }
+
+    /// From now on `list` reports the read state of a stored mail as
+    /// unknown, as a Gmail listing whose unread listing was cut does.
+    pub fn set_box_read_unknown(&self, id: &str) {
+        let mut state = self.0.lock().unwrap();
+        assert!(
+            state
+                .mails
+                .iter()
+                .any(|m| m.meta.provider_id.as_str() == id),
+            "set_box_read_unknown: unknown mail"
+        );
+        state.unknown_read.insert(id.to_owned());
     }
 
     /// Removes a stored mail without recording a call: deleted for good

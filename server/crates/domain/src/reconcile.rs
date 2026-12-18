@@ -46,7 +46,9 @@ pub struct Seen {
     pub key: Option<MessageKey>,
     /// `Inbox` or `Junk`: the folders that are listed.
     pub location: Location,
-    pub is_read: bool,
+    /// `None` when the provider could not tell it: the stored read
+    /// state is kept.
+    pub is_read: Option<bool>,
 }
 
 /// What a mail missing from the listings tells.
@@ -124,7 +126,8 @@ pub fn absence(stored: &Stored, listings_complete: bool, covered: DateTime<Utc>)
 ///
 /// With an entry: an update of what differs, `Nothing` when all agree.
 /// A mail back from `Junk` to `Inbox` is marked `Rescued`; a listed mail
-/// is no longer gone. Without an entry: a conclusive absence asks to
+/// is no longer gone. An entry whose read state is unknown leaves the
+/// stored one as it is. Without an entry: a conclusive absence asks to
 /// locate the mail, otherwise nothing is said.
 pub fn reconcile_step(stored: &Stored, seen: Option<&Seen>, absence: Absence) -> ReconcileStep {
     let Some(seen) = seen else {
@@ -138,8 +141,10 @@ pub fn reconcile_step(stored: &Stored, seen: Option<&Seen>, absence: Absence) ->
         update.location = Some(seen.location.clone());
         update.review = rescued(&stored.location, &seen.location);
     }
-    if stored.is_read != Some(seen.is_read) {
-        update.is_read = Some(seen.is_read);
+    if let Some(is_read) = seen.is_read
+        && stored.is_read != Some(is_read)
+    {
+        update.is_read = Some(is_read);
     }
     if seen.provider_id != stored.provider_id {
         update.provider_id = Some(seen.provider_id.clone());
@@ -322,7 +327,7 @@ mod tests {
             provider_id: id("m1"),
             key: Some(key("<a@example.test>")),
             location,
-            is_read: false,
+            is_read: Some(false),
         }
     }
 
@@ -529,7 +534,7 @@ mod tests {
     #[test]
     fn read_in_the_box() {
         let mut s = seen(Location::Inbox);
-        s.is_read = true;
+        s.is_read = Some(true);
         let u = update(step(&stored(Location::Inbox), &s));
         assert_eq!(
             u,
@@ -538,6 +543,28 @@ mod tests {
                 ..MailUpdate::default()
             }
         );
+    }
+
+    #[test]
+    fn unknown_read_state_writes_nothing() {
+        let mut s = seen(Location::Inbox);
+        s.is_read = None;
+        let mut st = stored(Location::Inbox);
+        st.is_read = Some(true);
+        assert_eq!(step(&st, &s), ReconcileStep::Nothing);
+        st.is_read = None;
+        assert_eq!(step(&st, &s), ReconcileStep::Nothing);
+    }
+
+    #[test]
+    fn unknown_read_state_keeps_other_updates() {
+        let mut s = seen(Location::Junk);
+        s.is_read = None;
+        let mut st = stored(Location::Inbox);
+        st.is_read = Some(true);
+        let u = update(step(&st, &s));
+        assert_eq!(u.location, Some(Location::Junk));
+        assert_eq!(u.is_read, None);
     }
 
     #[test]
@@ -619,7 +646,7 @@ mod tests {
         let mut m = stored(Location::Inbox);
         m.is_read = Some(true);
         let mut s = seen(Location::Inbox);
-        s.is_read = true;
+        s.is_read = Some(true);
         assert_eq!(
             super::reconcile_step(&m, Some(&s), Absence::Conclusive),
             ReconcileStep::Nothing
@@ -728,7 +755,7 @@ mod tests {
             provider_id: id(id_),
             key: k.map(key),
             location: Location::Inbox,
-            is_read: false,
+            is_read: Some(false),
         }
     }
 

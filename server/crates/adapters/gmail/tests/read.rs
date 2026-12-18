@@ -210,12 +210,12 @@ async fn unread_listing_has_the_same_limit() {
 
     let listing = provider.list(ListScope::Inbox, since(), 2).await.unwrap();
 
-    let read: Vec<(&str, bool)> = listing
+    let read: Vec<(&str, Option<bool>)> = listing
         .items
         .iter()
         .map(|i| (i.id.as_str(), i.is_read))
         .collect();
-    assert_eq!(read, [("a", false), ("b", true)]);
+    assert_eq!(read, [("a", Some(false)), ("b", Some(true))]);
     assert!(!listing.complete);
 }
 
@@ -310,12 +310,15 @@ async fn list_marks_unread_from_second_listing() {
 
     let listing = provider.list(ListScope::Inbox, since(), 10).await.unwrap();
 
-    let read: Vec<(&str, bool)> = listing
+    let read: Vec<(&str, Option<bool>)> = listing
         .items
         .iter()
         .map(|i| (i.id.as_str(), i.is_read))
         .collect();
-    assert_eq!(read, [("a", true), ("b", false), ("c", true)]);
+    assert_eq!(
+        read,
+        [("a", Some(true)), ("b", Some(false)), ("c", Some(true))]
+    );
     assert!(listing.items.iter().all(|i| i.key.is_none()));
 }
 

@@ -61,7 +61,10 @@ pub struct Listed {
     pub id: ProviderMailId,
     /// The Message-ID, when the provider lists it without a fetch.
     pub key: Option<MessageKey>,
-    pub is_read: bool,
+    /// The read state, `None` when the provider could not tell it (for
+    /// Gmail: absent from a cut unread listing). The caller keeps what
+    /// it stored.
+    pub is_read: Option<bool>,
 }
 
 /// A listing, newest first.
@@ -69,7 +72,9 @@ pub struct Listed {
 pub struct Listing {
     pub items: Vec<Listed>,
     /// `false` when the provider had more mail than `limit`: the caller
-    /// must not conclude that a mail missing from `items` is gone.
+    /// must not conclude that a mail missing from `items` is gone. It
+    /// covers presence only: the read state is per item
+    /// ([`Listed::is_read`]).
     pub complete: bool,
 }
 

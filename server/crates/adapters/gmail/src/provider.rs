@@ -210,7 +210,7 @@ impl GmailProvider {
                 Some(Listed {
                     id: ProviderMailId::new(id.as_str()).ok()?,
                     key: None,
-                    is_read: !unread.contains(id.as_str()),
+                    is_read: Some(!unread.contains(id.as_str())),
                 })
             })
             .collect();

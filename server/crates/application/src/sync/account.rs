@@ -3251,6 +3251,23 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_box_read_state_keeps_the_stored_one() {
+        let f = reconciling().await;
+        // Stored unread, read in the box, but the listing cannot tell.
+        let known = seed(&f, "m1", Location::Inbox, t0() - hours(1)).await;
+        f.provider.set_box_read("m1", true);
+        f.provider.set_box_read_unknown("m1");
+        // Stored without a read state: not learned from an unknown one.
+        let unknown = seed_with(&f, "m2", Location::Inbox, t0() - hours(1), None, None).await;
+        f.provider.set_box_read_unknown("m2");
+        let report = f.pass().await;
+        assert_eq!(row(&f, known).is_read, Some(false));
+        assert_eq!(row(&f, unknown).is_read, None);
+        assert_eq!(report.reconciled, ReconcileCounts::default());
+        assert!(f.mails.audit().is_empty());
+    }
+
+    #[tokio::test]
     async fn unknown_read_state_is_written_not_counted() {
         let f = reconciling().await;
         let id = seed_with(&f, "m1", Location::Inbox, t0() - hours(1), None, None).await;
