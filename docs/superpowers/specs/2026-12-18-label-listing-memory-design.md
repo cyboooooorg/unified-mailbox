@@ -178,12 +178,12 @@ allocates during the measure:
 - A wiremock responder that serves pages of distinct ids derived from
   the page token, ending after a given count; the existing mock repeats
   the same 500 ids and measures nothing.
-- 100,000 ids under one tag label: start the profiler, call
-  `tagged()`, read the peak, divide by the ids.
+- 20,000 ids under one tag label: start the profiler, call
+  `tagged()`, read the peak, divide by the ids. (100,000 ids take 25 s
+  under dhat in a debug build; 20,000 take about 5 s and still tell the
+  shapes apart: 240 bytes per id before, 102 after.)
   Assert it stays under a budget per id that today's code exceeds
-  (today about 200 bytes per id in the adapter, the rest of the 250 MB
-  being `Run::start`'s map; the budget starts at about 150 bytes and is
-  calibrated by the builder: the test must fail on `main` and pass after
+  (the budget is 150 bytes: the test fails on `main` and passes after
   the change, with room for noise).
 - The same at 1,000,000 ids, `#[ignore]`, printing without asserting
   (a hash table's bytes per id step with its capacity), run by hand to
@@ -195,10 +195,13 @@ anything: it moves the `Tagged` it receives, which the review checks.
 
 ## Bounds
 
-- Memory at the guard: about 80 MB at rest (the sets: about 2^21
-  buckets of 25 bytes per million ids at worst, plus one 16-byte id
-  each) and about 110 MB at peak while a set grows (old and new tables
-  alive during a resize). The rest of the server is unchanged.
+- Memory at the guard, measured by `tests/listing_memory.rs` at
+  1,000,000 ids: the adapter's peak falls from 254 MB to 111 MB (the
+  set: 2^21 buckets of 25 bytes, old and new tables alive during a
+  resize, one 16-byte id each, plus a page in flight). The issue's
+  250 MB was an estimate of the whole; the adapter alone was already
+  past it, and `Run::start` added its map on top. `Run::start` now
+  adds nothing.
 - Quota and time: unchanged (the same requests in the same order).
 
 ## Tests

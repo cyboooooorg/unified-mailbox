@@ -98,7 +98,11 @@ tag labels together for `tagged`, the lock label alone for `locked_ids`.
 Pages hold 500 ids at 5 quota units each, so a listing costs about
 10,000 units at the guard. A listing that reaches it is cut and logged
 once as the warning `gmail_label_listing_cut`, with the account id and
-the guard, never a mail id.
+the guard, never a mail id. `tagged` holds each listed id once, in a
+set per tag label: about 110 MB at peak at the guard
+(`tests/listing_memory.rs` measures it, its 1,000,000 id variant run by
+hand with `cargo test -p gmail --test listing_memory -- --ignored
+--nocapture`).
 
 `locked_ids` returns the ids with a `complete` flag: `false` when the
 listing was cut at the guard, so a caller does not read an absent id as
