@@ -493,8 +493,10 @@ Four routes, under `/api/v1`, all need the bearer token:
   dry-run mode did not re-apply; a mail classified in dry-run counts
   `classified` only) and `label_failed` (failed writes,
   fetches or label listings, and mails the classifier rejected or gave
-  up on), `label_listing_cut` (label check passes whose tag listing was
-  cut, so the mails absent from it were left until a complete listing;
+  up on; a mail whose label write failed is counted once per run and
+  not written again until the next run, even when a later pass of the
+  run walks it again), `label_listing_cut` (label check passes whose
+  tag listing was cut, so the mails absent from it were left until a complete listing;
   a run can take several passes, each listing again) and
   `label_abandoned` (accounts whose label check ended without
   the classifier, see above). The prune adds `pruned` (rows removed

@@ -285,7 +285,8 @@ into the provider's limit is the adapter's job.
     like the cursor.
   - Known limit: a replayed row whose write failed in a tag flushed
     before the rewind was counted `label_failed` then, and is counted
-    again if it fails again.
+    again if it fails again. Fixed by `2026-12-18-label-counters-design.md`
+    (#158).
 - The `touched_since` guard keeps the pass's `listed_at` as its bound,
   however long a row stayed in the buffer.
 - The `classify` path keeps calling `label()` and `set_tag` for its one
