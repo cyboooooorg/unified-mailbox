@@ -235,7 +235,7 @@ pass was a sync.
 
 ## Bounds and quota
 
-Gmail costs: `messages.list` and `messages.modify` 5 units each; 15,000
+Gmail costs: `messages.list` and `messages.modify` 5 units each; 6,000
 units per user per minute. The listing pages hold 500 ids; the label
 list is cached.
 
@@ -243,21 +243,22 @@ list is cached.
 |---|---|---|
 | `tagged()` listing (500 ids a page, about one page more per label) | ~200 | ~1,000 |
 | Writes, at the cap | 500 `modify` | 2,500 |
-| Total | | ~3,500, about 23 % of a minute's budget |
+| Total | | ~3,500, about 58 % of a minute's budget |
+
+The writes are now grouped with `batchModify`; see
+`2026-12-17-label-batch-modify-design.md` for the current write figures.
 
 - Worst case, 100,000 mails to rewrite: 200 passes, about 3 h 20 at one
   pass a minute (`POLL_INTERVAL` 60 s), about 700,000 units in all, of
   which about 200,000 for the listing redone every pass.
 - Usual case, a few hundred disagreements: one pass, 1,000 to 3,500
   units.
-- Known limit, unchanged: `tagged()` reports one live label per mail.
-  A mail carrying its category's label and another live one may read
-  either way, so the extra label is removed or left depending on label
-  order. Cleaning several live labels is out of scope; tests assert
-  neither outcome.
-- Known limit, unchanged: a label on more than 100,000 mails
-  (`LABEL_LIMIT`) cuts the listing; unlisted mails read as `Unknown`
-  and are left.
+- Known limit lifted: `tagged()` now reports every tag key of a mail,
+  so the sync cleans a mail carrying its category's label and another
+  one; see `2026-12-17-label-listing-limits-design.md`.
+- Known limit: a listing cut at the guard of 1,000,000 ids
+  (`LISTING_LIMIT`; see `2026-12-17-label-listing-limits-design.md`)
+  leaves the unlisted mails as `Unknown`, and they are left.
 
 ## Tests
 

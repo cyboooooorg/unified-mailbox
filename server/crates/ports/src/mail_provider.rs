@@ -83,12 +83,13 @@ pub struct LockedIds {
     pub complete: bool,
 }
 
-/// The mails that carry a tag, with the key each carries.
+/// The mails that carry a tool tag, with every key each carries, live or
+/// not: a mail carrying several tags has several keys.
 ///
 /// No `Default`: an empty default would read as a complete listing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tagged {
-    pub items: Vec<(ProviderMailId, String)>,
+    pub items: Vec<(ProviderMailId, Vec<String>)>,
     /// `false` when the provider cut the listing: a mail absent from
     /// `items` may carry a tag, so the caller concludes nothing for it.
     pub complete: bool,
@@ -257,23 +258,22 @@ pub trait MailProvider: Send + Sync {
     /// Marks a mail read or unread.
     async fn set_read(&self, id: &ProviderMailId, read: bool) -> Result<(), MailProviderError>;
 
-    /// The mails that carry a tag among `keys`, with the key each carries,
-    /// wherever they are: inbox, archive, spam and trash. Each mail
-    /// appears once; a mail carrying several tags gets one of `keys`
-    /// (case-insensitive) when it carries one, so the label of a deleted
-    /// tag never hides a live one.
+    /// The mails that carry a tool tag, live or not, with every key each
+    /// carries, wherever they are: inbox, archive, spam and trash. Each
+    /// mail appears once; the caller tells live keys from the label of a
+    /// deleted tag.
     ///
-    /// A provider may cap the listing (Gmail: 100,000 ids per tag label);
-    /// a listing cut by its cap is returned as far as it goes and logged
-    /// as a warning, without mail ids, and `complete` is `false`: a mail
-    /// absent from such a listing may carry a tag, and the caller
-    /// concludes nothing for it.
-    async fn tagged(&self, keys: &[TagKey]) -> Result<Tagged, MailProviderError>;
+    /// A provider may cap the listing (Gmail: 1,000,000 ids per listing,
+    /// the tag labels together); a listing cut by its cap is returned as
+    /// far as it goes and logged as a warning, without mail ids, and
+    /// `complete` is `false`: a mail absent from such a listing may carry
+    /// a tag, and the caller concludes nothing for it.
+    async fn tagged(&self) -> Result<Tagged, MailProviderError>;
 
     /// The ids of the locked mails, wherever they are: inbox, archive,
     /// spam and trash.
     ///
-    /// A provider may cap the listing (Gmail: 100,000 ids); a listing cut
+    /// A provider may cap the listing (Gmail: 1,000,000 ids); a listing cut
     /// by its cap is returned as far as it goes with `complete: false`
     /// and logged as a warning, without mail ids. A caller must not treat
     /// an absent id as unlocked when the listing is not complete.

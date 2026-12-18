@@ -298,7 +298,7 @@ sync.
   server is written to the mailbox. In dry-run mode the mailbox is
   read but no lock is written to it (the change goes out once the mode
   is active); the webmail's changes are still taken. A Gmail listing
-  cut at 100,000 locked mails never unlocks anything: a mail missing
+  cut at the guard of 1,000,000 ids never unlocks anything: a mail missing
   from it is left as it is. A locked mail missing from a complete
   listing is looked up in the mailbox first: it is unlocked only when
   the mailbox still has it. A locked mail deleted for good is marked
@@ -398,6 +398,9 @@ sync.
     actor as `classified` when the mail had a category; nothing to log
     when it had none). A label whose tag no longer exists counts as no
     label;
+  - without the label sync, an unclassified mail carrying several live
+    labels is left: not adopted, not classified, not counted (Mailbot
+    adopted the one label it read);
   - a mail with a category but without its label, because the label was
     removed in the webmail, gets the label back. The database does not
     change, so nothing is logged;
@@ -450,7 +453,7 @@ sync.
   `classification_abandoned` entry (actor `system:sync`, details
   `cause` (`permanent` or `stalled`), `unclassified` and `classifier`),
   so the daily resync can start again. A label listing that fails or is cut
-  at its cap never reads a mail as unlabelled. On Gmail, the check adds
+  at the listing guard (1,000,000 ids) never reads a mail as unlabelled. On Gmail, the check adds
   one listing per tag: about 1,000 quota units for ten `Mailbot/*`
   labels on 100,000 mails, and 5 units per re-applied label.
 - The sync and the resync stop cleanly with the server: mails in
@@ -490,7 +493,10 @@ Four routes, under `/api/v1`, all need the bearer token:
   dry-run mode did not re-apply; a mail classified in dry-run counts
   `classified` only) and `label_failed` (failed writes,
   fetches or label listings, and mails the classifier rejected or gave
-  up on) and `label_abandoned` (accounts whose label check ended without
+  up on), `label_listing_cut` (label check passes whose tag listing was
+  cut, so the mails absent from it were left until a complete listing;
+  a run can take several passes, each listing again) and
+  `label_abandoned` (accounts whose label check ended without
   the classifier, see above). The prune adds `pruned` (rows removed
   from the index),
   `prune_waiting` (gone rows still within the 12 hour delay) and
@@ -508,8 +514,11 @@ Four routes, under `/api/v1`, all need the bearer token:
   adds the label sync to the label check: it walks every stored mail
   outside the trash and the gone mails, whatever its age, and the
   stored category replaces a label that disagrees with it (counted
-  `relabeled`). It writes labels in dry-run mode too, because the
-  request is the user's own, and it sets at most 5,000 labels per pass
+  `relabeled`); a mail carrying several live `Mailbot/*` labels is
+  rewritten to its category's label the same way (a label of a deleted
+  tag next to the category's is left), and without `sync_labels` such
+  a mail is left as it is. It writes labels in dry-run mode too,
+  because the request is the user's own, and it sets at most 5,000 labels per pass
   (`labeled` and `relabeled` together), written in groups per tag like
   the label check's; the next passes resume the walk
   until it is done. The two fields can be sent together, and without

@@ -285,6 +285,7 @@ async fn count(progress: &Progress, counts: &ResyncCounts) {
         ("unclassified", labels.unclassified),
         ("simulated", labels.simulated),
         ("label_failed", labels.label_failed),
+        ("label_listing_cut", u64::from(labels.label_listing_cut)),
         ("label_abandoned", u64::from(counts.label_abandoned)),
     ] {
         progress.count(name, n).await;
@@ -1262,10 +1263,38 @@ mod tests {
             "unclassified",
             "simulated",
             "label_failed",
+            "label_listing_cut",
         ] {
             assert_eq!(counters[name], 0, "{name}");
         }
         assert!(f.deps.sync.resync_jobs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cut_tag_listing_counts_one_per_account() {
+        let mut f = fixture();
+        let second = connect(&f.accounts, "second@example.test").await;
+        let other = FakeMailProvider::new();
+        wire(
+            &mut f,
+            vec![(second.id, HookedProvider::new(other.clone()))],
+        );
+        for id in [f.id(), second.id] {
+            f.resync.set(
+                id,
+                ResyncState {
+                    last_done_at: Some(t0() - hours(1)),
+                    ..ResyncState::default()
+                },
+            );
+        }
+        // One-shot: only the first account's listing is cut.
+        f.provider.cut_tagged();
+        let id = request(&f).await;
+        round(&f).await.unwrap();
+        let job = job(&f, id).await;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!(job.progress.counters["label_listing_cut"], 1);
     }
 
     #[tokio::test]

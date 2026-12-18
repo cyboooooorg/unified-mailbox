@@ -10,6 +10,9 @@ use crate::{AiOutcome, Category, Tag, TagKey};
 pub enum BoxTag {
     /// The mail carries this live tag.
     Tagged(TagKey),
+    /// The mail carries several live tags, sorted by key, without
+    /// duplicates (case-insensitive).
+    Several(Vec<TagKey>),
     /// The listing was complete and the mail carries no live tag.
     Untagged,
     /// The listing was cut: the absence of a tag proves nothing.
@@ -74,8 +77,11 @@ impl LabelScope {
 /// of the mail is `remembered` (see [`rejection_remembered`]): an
 /// untagged, unclassified mail that is remembered is not asked again.
 /// With `scope.sync`, a live tag that disagrees with the stored one is
-/// replaced; an untagged, unclassified mail outside the window is left
-/// alone.
+/// replaced; a mail carrying several live tags gets its stored tag
+/// written, even when that tag is among them (without the sync it is left
+/// alone). An unclassified mail with several tags follows the untagged
+/// rules with the sync; an untagged, unclassified mail outside the window
+/// is left alone.
 pub fn label_check_step(
     category: Option<&Category>,
     box_tag: &BoxTag,
@@ -89,28 +95,51 @@ pub fn label_check_step(
         {
             LabelStep::Replace(key.clone())
         }
+        (BoxTag::Several(_), Some(Category::Tag(key))) if scope.sync => {
+            LabelStep::Replace(key.clone())
+        }
+        (BoxTag::Several(_), None) if scope.sync => untagged_unclassified(scope, remembered),
+        (BoxTag::Several(_), _) => LabelStep::Nothing,
         (BoxTag::Tagged(key), None | Some(Category::Unknown)) => LabelStep::Adopt(key.clone()),
         (BoxTag::Tagged(_), Some(Category::Tag(_))) => LabelStep::Nothing,
         (BoxTag::Untagged, Some(Category::Unknown)) => LabelStep::Nothing,
         (BoxTag::Untagged, Some(Category::Tag(key))) => LabelStep::Relabel(key.clone()),
-        (BoxTag::Untagged, None) if !scope.in_window => LabelStep::Nothing,
-        (BoxTag::Untagged, None) if scope.classify && !remembered => LabelStep::Classify,
-        (BoxTag::Untagged, None) => LabelStep::Unclassified,
+        (BoxTag::Untagged, None) => untagged_unclassified(scope, remembered),
     }
 }
 
-/// The tag a mail carries: `carried` (trimmed, case-insensitive) matches
-/// a live key. Anything else is untagged when the listing was `complete`,
-/// unknown when it was cut.
-pub fn box_tag(carried: Option<&str>, live: &[Tag], complete: bool) -> BoxTag {
-    let found = carried.map(str::trim).and_then(|carried| {
-        live.iter()
-            .find(|tag| tag.key.as_str().eq_ignore_ascii_case(carried))
-    });
-    match found {
-        Some(tag) => BoxTag::Tagged(tag.key.clone()),
-        None if complete => BoxTag::Untagged,
-        None => BoxTag::Unknown,
+/// The step for an unclassified mail that carries no tag the check keeps.
+fn untagged_unclassified(scope: LabelScope, remembered: bool) -> LabelStep {
+    if !scope.in_window {
+        LabelStep::Nothing
+    } else if scope.classify && !remembered {
+        LabelStep::Classify
+    } else {
+        LabelStep::Unclassified
+    }
+}
+
+/// The tag a mail carries: each `carried` key (trimmed, case-insensitive)
+/// that matches a live key, sorted and without duplicates. One match is
+/// `Tagged`, two or more are `Several` (complete listing or not). None is
+/// untagged when the listing was `complete`, unknown when it was cut.
+pub fn box_tag(carried: &[String], live: &[Tag], complete: bool) -> BoxTag {
+    let mut found: Vec<TagKey> = carried
+        .iter()
+        .map(|key| key.trim())
+        .filter_map(|key| {
+            live.iter()
+                .find(|tag| tag.key.as_str().eq_ignore_ascii_case(key))
+                .map(|tag| tag.key.clone())
+        })
+        .collect();
+    found.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    found.dedup();
+    match found.len() {
+        0 if complete => BoxTag::Untagged,
+        0 => BoxTag::Unknown,
+        1 => BoxTag::Tagged(found.remove(0)),
+        _ => BoxTag::Several(found),
     }
 }
 
@@ -417,11 +446,27 @@ mod tests {
         );
     }
 
+    fn owned(keys: &[&str]) -> Vec<String> {
+        keys.iter().map(|key| (*key).to_owned()).collect()
+    }
+
+    fn several() -> BoxTag {
+        BoxTag::Several(vec![k("news"), k("work")])
+    }
+
+    fn sync_scope() -> LabelScope {
+        LabelScope {
+            classify: true,
+            sync: true,
+            in_window: true,
+        }
+    }
+
     #[test]
     fn box_tag_matches_case_insensitively() {
         let live = [tag("news")];
         assert_eq!(
-            box_tag(Some("NEWS"), &live, true),
+            box_tag(&owned(&["NEWS"]), &live, true),
             BoxTag::Tagged(k("news"))
         );
     }
@@ -430,7 +475,7 @@ mod tests {
     fn box_tag_trims() {
         let live = [tag("news")];
         assert_eq!(
-            box_tag(Some(" news "), &live, true),
+            box_tag(&owned(&[" news "]), &live, true),
             BoxTag::Tagged(k("news"))
         );
     }
@@ -438,23 +483,115 @@ mod tests {
     #[test]
     fn box_tag_deleted_tag_follows_completeness() {
         let live = [tag("news")];
-        assert_eq!(box_tag(Some("old"), &live, true), BoxTag::Untagged);
-        assert_eq!(box_tag(Some("old"), &live, false), BoxTag::Unknown);
+        assert_eq!(box_tag(&owned(&["old"]), &live, true), BoxTag::Untagged);
+        assert_eq!(box_tag(&owned(&["old"]), &live, false), BoxTag::Unknown);
     }
 
     #[test]
     fn box_tag_none_follows_completeness() {
         let live = [tag("news")];
-        assert_eq!(box_tag(None, &live, true), BoxTag::Untagged);
-        assert_eq!(box_tag(None, &live, false), BoxTag::Unknown);
+        assert_eq!(box_tag(&[], &live, true), BoxTag::Untagged);
+        assert_eq!(box_tag(&[], &live, false), BoxTag::Unknown);
     }
 
     #[test]
     fn box_tag_live_tag_wins_in_a_cut_listing() {
         let live = [tag("news")];
         assert_eq!(
-            box_tag(Some("news"), &live, false),
+            box_tag(&owned(&["news"]), &live, false),
             BoxTag::Tagged(k("news"))
+        );
+    }
+
+    #[test]
+    fn box_tag_two_live_tags_are_several_sorted() {
+        let live = [tag("news"), tag("work")];
+        for carried in [["work", "news"], ["news", "work"]] {
+            assert_eq!(
+                box_tag(&owned(&carried), &live, true),
+                BoxTag::Several(vec![k("news"), k("work")])
+            );
+        }
+    }
+
+    #[test]
+    fn box_tag_live_and_deleted_tag_is_tagged() {
+        assert_eq!(
+            box_tag(&owned(&["archive-old", "news"]), &[tag("news")], true),
+            BoxTag::Tagged(k("news"))
+        );
+    }
+
+    #[test]
+    fn box_tag_same_key_in_two_cases_is_one_tag() {
+        assert_eq!(
+            box_tag(&owned(&["News", "news"]), &[tag("news")], true),
+            BoxTag::Tagged(k("news"))
+        );
+    }
+
+    #[test]
+    fn box_tag_several_stays_several_on_a_cut_listing() {
+        assert_eq!(
+            box_tag(
+                &owned(&["news", "work"]),
+                &[tag("news"), tag("work")],
+                false
+            ),
+            BoxTag::Several(vec![k("news"), k("work")])
+        );
+    }
+
+    #[test]
+    fn several_with_sync_replaces_even_when_the_category_is_among_them() {
+        assert_eq!(
+            label_check_step(Some(&news()), &several(), sync_scope(), false),
+            LabelStep::Replace(k("news"))
+        );
+        assert_eq!(
+            label_check_step(
+                Some(&Category::Tag(k("perso"))),
+                &several(),
+                sync_scope(),
+                false
+            ),
+            LabelStep::Replace(k("perso"))
+        );
+    }
+
+    #[test]
+    fn several_without_sync_does_nothing() {
+        let scope = LabelScope::check(true);
+        for category in [Some(news()), None, Some(Category::Unknown)] {
+            assert_eq!(
+                label_check_step(category.as_ref(), &several(), scope, false),
+                LabelStep::Nothing
+            );
+        }
+    }
+
+    #[test]
+    fn several_unclassified_with_sync_follows_untagged() {
+        let step = |scope, remembered| label_check_step(None, &several(), scope, remembered);
+        assert_eq!(step(sync_scope(), false), LabelStep::Classify);
+        assert_eq!(step(sync_scope(), true), LabelStep::Unclassified);
+        let no_classify = LabelScope {
+            classify: false,
+            ..sync_scope()
+        };
+        assert_eq!(step(no_classify, false), LabelStep::Unclassified);
+        let outside = LabelScope {
+            in_window: false,
+            ..sync_scope()
+        };
+        assert_eq!(step(outside, false), LabelStep::Nothing);
+    }
+
+    #[test]
+    fn several_with_unknown_category_does_nothing_with_sync() {
+        assert_eq!(
+            label_check_step(Some(&Category::Unknown), &several(), sync_scope(), false),
+            LabelStep::Nothing
         );
     }
 }

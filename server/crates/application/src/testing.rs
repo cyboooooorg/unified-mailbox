@@ -1271,8 +1271,8 @@ mod tests {
         ) -> Result<(), ports::MailProviderError> {
             self.0.set_read(id, read).await
         }
-        async fn tagged(&self, keys: &[TagKey]) -> Result<ports::Tagged, ports::MailProviderError> {
-            self.0.tagged(keys).await
+        async fn tagged(&self) -> Result<ports::Tagged, ports::MailProviderError> {
+            self.0.tagged().await
         }
         async fn locked_ids(&self) -> Result<ports::LockedIds, ports::MailProviderError> {
             self.0.locked_ids().await
@@ -1386,15 +1386,23 @@ mod tests {
         assert!(m.meta.locked);
         assert_eq!(m.meta.is_read, Some(true));
         assert_eq!(
-            fake.tagged(std::slice::from_ref(&key)).await.unwrap(),
+            fake.tagged().await.unwrap(),
             ports::Tagged {
-                items: vec![(id.clone(), "work".to_owned())],
+                items: vec![(id.clone(), vec!["work".to_owned()])],
                 complete: true
             }
         );
+        fake.add_tag("m1", "news");
+        assert_eq!(fake.tags("m1"), ["news", "work"]);
+        assert_eq!(
+            fake.tagged().await.unwrap().items,
+            vec![(id.clone(), vec!["work".to_owned(), "news".to_owned()])]
+        );
+        fake.set_tag(&id, Some(&key)).await.unwrap();
+        assert_eq!(fake.tags("m1"), ["work"]);
         fake.cut_tagged();
-        let cut = fake.tagged(&[key]).await.unwrap();
-        assert_eq!(cut.items, vec![(id.clone(), "work".to_owned())]);
+        let cut = fake.tagged().await.unwrap();
+        assert_eq!(cut.items, vec![(id.clone(), vec!["work".to_owned()])]);
         assert!(!cut.complete);
         assert_eq!(
             fake.locked_ids().await.unwrap(),
@@ -2056,6 +2064,8 @@ struct MailState {
     /// The next `locked_ids` answers `complete: false`.
     cut_locked: bool,
     cut_tagged: bool,
+    /// Tags a mail carries besides its main one, by provider id.
+    extra_tags: std::collections::HashMap<String, Vec<String>>,
     /// Every `locked_ids` returns each id twice.
     duplicate_locked: bool,
     /// The flags `inventory` answers; `None` means everything covered.
@@ -2146,6 +2156,39 @@ impl FakeMailProvider {
     /// The next `tagged` answers `complete: false`, items as stored.
     pub fn cut_tagged(&self) {
         self.0.lock().unwrap().cut_tagged = true;
+    }
+
+    /// An extra tag on a stored mail, besides its main one: a label added
+    /// in the webmail. A write of the tag clears it.
+    pub fn add_tag(&self, id: &str, tag: &str) {
+        let mut state = self.0.lock().unwrap();
+        assert!(
+            state
+                .mails
+                .iter()
+                .any(|m| m.meta.provider_id.as_str() == id),
+            "add_tag: unknown mail"
+        );
+        state
+            .extra_tags
+            .entry(id.to_owned())
+            .or_default()
+            .push(tag.to_owned());
+    }
+
+    /// Every tag a stored mail carries, main and extra, sorted.
+    pub fn tags(&self, id: &str) -> Vec<String> {
+        let state = self.0.lock().unwrap();
+        let mut tags: Vec<String> = state
+            .mails
+            .iter()
+            .find(|m| m.meta.provider_id.as_str() == id)
+            .and_then(|m| m.tag.clone())
+            .into_iter()
+            .chain(state.extra_tags.get(id).cloned().unwrap_or_default())
+            .collect();
+        tags.sort();
+        tags
     }
 
     /// From now on every `list` answers `complete: false`, as a listing
@@ -2305,6 +2348,7 @@ impl ports::MailProvider for FakeMailProvider {
         let tag = tag.map(|t| t.as_str().to_owned());
         state.enter(format!("set_tag {} {tag:?}", id.as_str()))?;
         state.find(id)?.tag = tag;
+        state.extra_tags.remove(id.as_str());
         Ok(())
     }
 
@@ -2329,6 +2373,7 @@ impl ports::MailProvider for FakeMailProvider {
         }
         for id in ids {
             state.find(id)?.tag = Some(tag.as_str().to_owned());
+            state.extra_tags.remove(id.as_str());
         }
         Ok(())
     }
@@ -2355,13 +2400,28 @@ impl ports::MailProvider for FakeMailProvider {
         Ok(())
     }
 
-    async fn tagged(&self, keys: &[TagKey]) -> Result<ports::Tagged, ports::MailProviderError> {
+    async fn tagged(&self) -> Result<ports::Tagged, ports::MailProviderError> {
         let mut state = self.0.lock().unwrap();
-        state.enter(format!("tagged {}", keys.len()))?;
+        state.enter("tagged".to_owned())?;
         let items = state
             .mails
             .iter()
-            .filter_map(|m| m.tag.clone().map(|t| (m.meta.provider_id.clone(), t)))
+            .filter_map(|m| {
+                let id = &m.meta.provider_id;
+                let tags: Vec<String> = m
+                    .tag
+                    .iter()
+                    .cloned()
+                    .chain(
+                        state
+                            .extra_tags
+                            .get(id.as_str())
+                            .cloned()
+                            .unwrap_or_default(),
+                    )
+                    .collect();
+                (!tags.is_empty()).then(|| (id.clone(), tags))
+            })
             .collect();
         let complete = !std::mem::take(&mut state.cut_tagged);
         Ok(ports::Tagged { items, complete })
