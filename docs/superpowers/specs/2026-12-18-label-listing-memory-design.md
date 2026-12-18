@@ -168,13 +168,18 @@ A dedicated integration test of the Gmail adapter, in its own test
 binary (`adapters/gmail/tests/listing_memory.rs`) so no other test
 allocates during the measure:
 
-- A counting global allocator (written in the test, no new dependency):
-  current and peak bytes allocated, the peak resettable.
+- A counting global allocator: `dhat` (a dev-dependency of the Gmail
+  adapter only), in its testing mode. The workspace forbids
+  `unsafe_code`, so the test cannot implement `GlobalAlloc` itself;
+  `dhat::Alloc` is a safe `#[global_allocator]` and
+  `dhat::HeapStats::get().max_bytes` gives the peak of the blocks
+  allocated since the profiler started, which starts right before the
+  call.
 - A wiremock responder that serves pages of distinct ids derived from
   the page token, ending after a given count; the existing mock repeats
   the same 500 ids and measures nothing.
-- 100,000 ids under one tag label: reset the peak, call `tagged()`,
-  read the peak minus the bytes live before the call, divide by the ids.
+- 100,000 ids under one tag label: start the profiler, call
+  `tagged()`, read the peak, divide by the ids.
   Assert it stays under a budget per id that today's code exceeds
   (today about 250 bytes per id at the guard; the budget is about
   150 bytes, calibrated by the builder: the test must fail on `main`
