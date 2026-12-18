@@ -79,7 +79,9 @@ environment variable.
   sync stores from the Sent folder (#30). No table references `mails`;
   the ids are copied, so the external content search index `mails_fts`
   is kept as it is, and the indexes and search triggers are recreated
-  unchanged.
+  unchanged. It adds the partial index `mails_sent` (on `source`, where
+  `source = 'sent'`), which the known-sender check uses to find the mails
+  the user wrote.
 - `build.rs` makes cargo rebuild the crate when a migration file is
   added, since `sqlx::migrate!` does not watch the directory on stable.
 

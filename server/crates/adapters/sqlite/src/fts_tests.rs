@@ -273,7 +273,20 @@ async fn rebuild_keeps_rows_and_full_text_search() {
             .await
             .unwrap();
     assert!(dangling.is_empty(), "{dangling:?}");
-    assert_eq!(mails_schema_names(&mut conn).await, names_before);
+    // The indexes and triggers of before, plus the partial index of 0021.
+    let mut expected = names_before;
+    expected.push(("index".to_owned(), "mails_sent".to_owned()));
+    expected.sort();
+    assert_eq!(mails_schema_names(&mut conn).await, expected);
+    // The rebuilt constraint accepts the new source.
+    sqlx::query(
+        "INSERT INTO mails (account_id, provider_id, received_at, location, source) \
+         VALUES (?, 'sent1', '2026-11-25T08:30:00.000Z', 'sent', 'sent')",
+    )
+    .bind(a)
+    .execute(&mut conn)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO mails_fts (mails_fts, rank) VALUES ('integrity-check', 1)")
         .execute(&mut conn)
         .await

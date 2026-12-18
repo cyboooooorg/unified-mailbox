@@ -236,8 +236,10 @@ The month turns at 00:00 UTC.
   without a category.
 - The code decides the move from the classification, never the model:
   junk at or above `SPAM_THRESHOLD`, archive for `ARCHIVE_CATEGORIES`,
-  and, while `PROTECT_KNOWN_SENDERS` is on, known senders (a sender the
-  user wrote to, whose mail passed DMARC) are spared junk.
+  and, while `PROTECT_KNOWN_SENDERS` is on, senders the mailbox already
+  knows (and whose mail passed DMARC) are spared junk. A sender is known
+  when the user wrote to it, when one of its mails was rescued, or when
+  it has enough legitimate mail.
 - The decision is stored first, then applied (tag, then move), and the
   audit log records the classification and the move.
 - In dry-run mode the decision is stored as `simulated` and the mailbox
@@ -266,8 +268,8 @@ sync.
   junk mail, the reconciliation and the lock mirror are done (and, in a
   full pass, the inventory), over the same window as the inbox and with
   the same cap. Its mails are stored read, without classification and
-  without any action, so that the thread view and the known-sender check
-  see what the user wrote; they are not counted among the pass's new
+  without any action, so that the known-sender check and the full-text
+  search see what the user wrote; they are not counted among the pass's new
   mails, never reconciled with the mailbox's listing (the full resync's
   inventory still follows them) and never classified, even by a
   requested resync. A mail listed there that turns out to be in the

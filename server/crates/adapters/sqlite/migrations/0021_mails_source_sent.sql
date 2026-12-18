@@ -13,7 +13,8 @@
 -- `action`, `action_status` (0009), `touched_at` (0012) and
 -- `ai_tried_at` (0017). The ids are copied, so `mails_fts` still
 -- points at the same rows and is not rebuilt. Dropping `mails` drops
--- its indexes and triggers: they are recreated as they were.
+-- its indexes and triggers: they are recreated as they were, plus
+-- `mails_sent`, a partial index on the sent mails.
 
 CREATE TABLE mails_new (
     id INTEGER PRIMARY KEY,
@@ -124,6 +125,9 @@ CREATE INDEX mails_category ON mails (category);
 -- The retry of pending actions scans only what is waiting.
 CREATE INDEX mails_action_status ON mails (action_status)
     WHERE action_status = 'pending';
+-- The known-sender check looks for the sent mails that name an address
+-- among their recipients: it reads only those, not the whole table.
+CREATE INDEX mails_sent ON mails (source) WHERE source = 'sent';
 
 -- The search index triggers of 0001, unchanged.
 CREATE TRIGGER mails_fts_insert AFTER INSERT ON mails BEGIN
