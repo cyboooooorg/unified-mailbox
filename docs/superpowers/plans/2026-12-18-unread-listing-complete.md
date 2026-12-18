@@ -25,16 +25,19 @@ Gmail adapter tests).
 - Test data is invented; no test touches the network.
 - Commits follow Conventional Commits, scope `gmail` or `domain` or
   none, footer `Refs: #119`, then the attribution lines.
-- `mise run ci` passes at the end of each task.
+- `mise run ci` passes at the end of each task (run `npm ci` in
+  `client/` once first).
 
 ## Review Focus
 
 1. A mail in the unread set of a cut unread listing is still reported
-   `Some(false)`: a stored read mail turned unread in the webmail is
-   written unread (Task 2 test asserts `a` is `Some(false)`).
+   `Some(false)`, so a mail turned unread in the webmail is still
+   written unread (Task 2, `unread_listing_has_the_same_limit` asserts
+   `a` is `Some(false)`).
 2. A complete unread listing still reports `Some(true)` for an absent
-   id, even when the all-ids listing is cut (Task 2 test
-   `cut_all_ids_with_complete_unread_listing_knows_read`).
+   id, even when the all-ids listing is cut (Task 2,
+   `cut_all_ids_with_complete_unread_listing_knows_read`; the uncut case
+   stays pinned by `list_marks_unread_from_second_listing`).
 3. A stored `None` read state listed as unknown stays `None`: it is not
    learned as `false` (Task 1 test
    `unknown_box_read_state_keeps_the_stored_one`, second case).
@@ -52,8 +55,10 @@ Gmail adapter tests).
 - Modify: `server/crates/ports/src/mail_provider.rs:60-74` (`Listed`,
   `Listing` docs)
 - Modify: `server/crates/domain/src/reconcile.rs:42-50` (`Seen`),
-  `:125-160` (`reconcile_step` and its doc), tests module (`seen()`
-  helper at `:320`, other `Seen` literals at `:532`, `:622`, `:731`)
+  `:125-160` (`reconcile_step` and its doc), tests module (the `seen()`
+  helper at `:320` and the `listed()` helper at `:726` build
+  `Seen`; `read_in_the_box` at `:532` and the test at `:622` assign
+  `s.is_read = true`, which becomes `Some(true)`)
 - Modify: `server/crates/application/src/sync/reconcile.rs:294-299`
   (`seen_of`), `:317-336` (`folder()` helper)
 - Modify: `server/crates/application/src/testing.rs:2175-2188`
@@ -61,8 +66,10 @@ Gmail adapter tests).
 - Modify: `server/crates/app/src/sync.rs:289-300` (stub)
 - Modify: `server/crates/adapters/gmail/src/provider.rs:207-216`
   (`Some(!unread.contains(..))`, behavior unchanged in this task)
-- Modify: `server/crates/adapters/gmail/tests/read.rs` (read assertions
-  compare `Option<bool>`)
+- Modify: `server/crates/adapters/gmail/tests/read.rs` (the read
+  assertions of `unread_listing_has_the_same_limit`, `:213-218`, and
+  `list_marks_unread_from_second_listing`, `:313-319`, compare
+  `Option<bool>`)
 - Test: `server/crates/domain/src/reconcile.rs` (tests module),
   `server/crates/application/src/sync/account.rs` (tests next to
   `unknown_read_state_is_written_not_counted`, `:3254`)
@@ -70,9 +77,11 @@ Gmail adapter tests).
 **Interfaces:**
 - Produces: `ports::Listed { id, key, is_read: Option<bool> }`;
   `domain::Seen { provider_id, key, location, is_read: Option<bool> }`;
-  `FakeProvider::set_box_read_unknown(&self, id: &str)` (the fake in
-  `testing.rs`; use the fake's real type name): from then on `list`
-  reports `is_read: None` for that mail.
+  `FakeMailProvider::set_box_read_unknown(&self, id: &str)`
+  (`application/src/testing.rs`): from then on `list` reports
+  `is_read: None` for that mail. Kept separate from the mail's own
+  `meta.is_read`, so a fake mail whose read state is `None` still lists
+  as `Some(false)`, as today.
 
 - [ ] **Step 1: Write the failing domain tests** in the
   `domain/src/reconcile.rs` tests module, using its `stored()` and
@@ -139,8 +148,9 @@ Expected: compile errors (`Seen.is_read` is `bool`,
     `inventory_step` pattern at `:235`); its doc says `None` keeps the
     stored read state.
   - `seen_of` copies `item.is_read`.
-  - Fake: a set of provider ids whose read state is unknown;
-    `set_box_read_unknown` adds to it; `listing` reports `None` for
+  - Fake: a `HashSet<ProviderMailId>` in `MailState` of ids whose
+    read state is unknown; `set_box_read_unknown` adds to it (panics on
+    an unknown mail, like `set_box_read`); `listing` reports `None` for
     those, else `Some(m.meta.is_read.unwrap_or(false))` as today.
   - Stub in `app/src/sync.rs`: `Some(false)`. `folder()` helper takes
     `(id, Option<bool>)` or wraps in `Some`; Gmail `listing` wraps its
@@ -160,8 +170,10 @@ Expected: PASS, including `unknown_read_state_is_written_not_counted`,
 
 ```bash
 git add server/crates
-git commit  # fix(domain): keep the stored read state when a listing cannot tell it
+git commit -m "fix: keep the stored read state when a listing cannot tell it" -m "Refs: #119"
 ```
+
+(Add the attribution lines to the message.)
 
 ---
 
@@ -198,9 +210,11 @@ assert!(!listing.complete);
 
 - [ ] **Step 3: Run them**
 
-Run: `cd server && cargo test -p gmail --test read unread_listing cut_all_ids`
+Run: `cd server && cargo test -p gmail --test read -- unread_listing_has_the_same_limit cut_all_ids`
 Expected: `unread_listing_has_the_same_limit` FAILS (`b` is
-`Some(true)`), the new test passes.
+`Some(true)`); the new test already passes (it pins the complete
+unread case against a wrong fix that reports `None` whenever a
+listing is cut).
 
 - [ ] **Step 4: Keep the flag in `listing`**: bind
   `let (unread, unread_complete) = self.list_ids(&unread_query, limit).await?;`
@@ -217,9 +231,10 @@ Expected: PASS.
   - Gmail README, `list` paragraph: a mail absent from a cut unread
     listing is reported with an unknown read state; the caller keeps
     the stored one.
-  - `README.md` reconciliation paragraph: after "takes that state", a
-    sentence: a read state the mailbox could not tell (a cut unread
-    listing) is kept as stored.
+  - `README.md` reconciliation paragraph (`:264-272`, "A stored mail
+    read, unread or moved ... takes that state"): add that a read state
+    the mailbox could not tell (a cut unread listing) is kept as
+    stored.
 
 - [ ] **Step 7: Run `mise run ci`** — Expected: all green.
 
@@ -227,8 +242,10 @@ Expected: PASS.
 
 ```bash
 git add server/crates/adapters/gmail README.md
-git commit  # fix(gmail): keep the completeness flag of the unread listing
+git commit -m "fix(gmail): keep the completeness flag of the unread listing" -m "Closes: #119"
 ```
+
+(Add the attribution lines to the message.)
 
 ---
 

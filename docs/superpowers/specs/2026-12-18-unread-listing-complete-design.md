@@ -153,9 +153,11 @@ is per item.
 
 ### Fakes and stubs
 
-- The fake provider (`application/src/testing.rs`) reports
-  `m.meta.is_read` as it stands (an `Option<bool>` already). A way to
-  make the fake report `None` for a mail is left to the builder.
+- The fake provider (`application/src/testing.rs`) keeps reporting
+  `Some(m.meta.is_read.unwrap_or(false))`, and a test marks a mail's
+  listed read state unknown with `set_box_read_unknown(id)`. Passing
+  `meta.is_read` through would turn every fake mail without a read
+  state into an unknown one and change existing tests' meaning.
 - The stub in `app/src/sync.rs` and the `folder()` helper in
   `application/src/sync/reconcile.rs` take the new type.
 
@@ -188,6 +190,5 @@ Expected behavior comes from #119 and the decisions above.
 
 ## Left to the builder
 
-- How the fake provider is told to report `None` for a mail.
 - Test names and where the `application` case lives (`account.rs` or
   `reconcile.rs`).
