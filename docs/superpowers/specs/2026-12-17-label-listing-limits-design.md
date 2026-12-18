@@ -237,9 +237,10 @@ stay until the classifier answers.
 - `resync_all::count()` adds it to the job's counters under
   `label_listing_cut`, as `u64::from(..)` like `inventory_cut`: a full
   pass runs the label check once per account, but a run can take several
-  passes (a cap continues at the next round, listing again), so the
-  job's value is the number of passes whose listing was cut, as
-  `inventory_cut` counts per pass.
+  passes (a cap continues at the next round, listing again). Since #161
+  the job counts an account once, whatever the number of its cut
+  passes (`ResyncJob.listing_cut`): the value is the number of accounts
+  whose listing was cut during the job.
 - The counter docs in `http/src/jobs.rs` and `http/src/sync.rs` list it;
   `api/openapi.json` and the client's generated types are regenerated
   (text only, no schema change: counters are a string-keyed map).
@@ -315,7 +316,7 @@ Expected behavior comes from Mailbot (one tool label after a write),
     window is classified and labeled once; outside the window, left;
     nothing is adopted in either mode;
   - a cut listing sets `label_listing_cut` and the job counter counts
-    one per cut pass; a complete one leaves it at 0;
+    one per account and job (#161); a complete one leaves it at 0;
   - replay: a `Several` row under `label_walked` is replayed (its
     `Replace` kept) and not counted twice.
 

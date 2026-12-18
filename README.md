@@ -495,9 +495,10 @@ Four routes, under `/api/v1`, all need the bearer token:
   fetches or label listings, and mails the classifier rejected or gave
   up on; a mail whose label write failed is counted once per run and
   not written again until the next run, even when a later pass of the
-  run walks it again), `label_listing_cut` (label check passes whose
-  tag listing was cut, so the mails absent from it were left until a complete listing;
-  a run can take several passes, each listing again) and
+  run walks it again), `label_listing_cut` (accounts whose label
+  listing was cut at least once during the job, so the mails absent from
+  it were left until a complete listing; a run can take several passes,
+  each listing again, but the job counts an account once) and
   `label_abandoned` (accounts whose label check ended without
   the classifier, see above). The prune adds `pruned` (rows removed
   from the index),

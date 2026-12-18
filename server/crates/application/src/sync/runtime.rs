@@ -68,6 +68,10 @@ pub struct ResyncJob {
     pub pending: HashSet<AccountId>,
     /// The accounts the job covers, finished or not: the job's total.
     pub total: u64,
+    /// The accounts whose cut tag listing the job already counted in
+    /// `label_listing_cut`: a run takes several passes, each listing
+    /// again, but the job counts an account once.
+    pub listing_cut: HashSet<AccountId>,
     pub job: RunningJob,
 }
 
@@ -78,6 +82,7 @@ impl std::fmt::Debug for ResyncJob {
             .field("started", &self.started)
             .field("pending", &self.pending)
             .field("total", &self.total)
+            .field("listing_cut", &self.listing_cut)
             .finish_non_exhaustive()
     }
 }
