@@ -47,7 +47,9 @@ unless they start with `docs/` or `server/`.
   against anything but the guard (today's behavior, kept by the
   adapter's skip).
 - The measure is not polluted by another test in the same binary: one
-  profiler at a time (Task 1, a static mutex).
+  profiler at a time (Task 1, a static `tokio::sync::Mutex`, so no
+  `std` lock is held across an `.await`: clippy runs with
+  `-D warnings`).
 
 ---
 
@@ -71,8 +73,10 @@ unless they start with `docs/` or `server/`.
 - [ ] **Step 1: Write the test binary**
 
   - `#[global_allocator] static ALLOC: dhat::Alloc = dhat::Alloc;`
-  - A `static ONE: std::sync::Mutex<()>`, locked by each test so two
-    profilers never run at once (`--include-ignored`).
+  - `static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());`,
+    locked by each test so two profilers never run at once
+    (`--include-ignored`); a `std` mutex held across `.await` fails
+    clippy's `await_holding_lock`.
   - A wiremock `Respond` impl `Pages { pages: u64 }` on
     `GET /gmail/v1/users/me/messages`: page `n` (`pageToken` absent is
     `0`, else the token parsed as `u64`) serves 500 ids
@@ -83,7 +87,9 @@ unless they start with `docs/` or `server/`.
     on `/gmail/v1/users/me/labels`.
   - `async fn peak_per_id(pages: u64) -> usize`: open the provider,
     mount the mocks, build
-    `dhat::Profiler::builder().testing().build()` right before
+    `dhat::Profiler::builder().testing().build()` (tests run on
+    tokio's current-thread runtime, so the profiler may live across the
+    `.await`) right before
     `provider.tagged().await`, keep the result alive, read
     `dhat::HeapStats::get().max_bytes`, assert the listing is complete
     and holds `pages * 500` ids (through the shape of the time: today
@@ -93,9 +99,9 @@ unless they start with `docs/` or `server/`.
   - Tests:
 
     ```rust
-    /// Budget per listed id, calibrated in Step 2: today's code
-    /// exceeds it, the per-label sets stay under it.
-    const BUDGET: usize = 120;
+    /// Budget per listed id, calibrated in Task 2 Step 4: today's
+    /// code exceeds it, the per-label sets stay under it.
+    const BUDGET: usize = 150;
 
     #[tokio::test]
     async fn tagged_peak_per_id_stays_under_budget() {
@@ -107,20 +113,25 @@ unless they start with `docs/` or `server/`.
     #[ignore = "1,000,000 ids, run by hand for the PR figures"]
     async fn tagged_peak_at_the_guard() {
         let per_id = peak_per_id(2_000).await;
+        // 1,000,000 ids: bytes per id and MB in total are the same number.
         eprintln!("peak at the guard: {per_id} bytes per id, about {per_id} MB");
-        assert!(per_id <= BUDGET, "{per_id} bytes per id");
     }
     ```
+
+    The guard variant only prints: the sets' bytes per id are not the
+    same at 100,000 and 1,000,000 ids (hash table capacity steps), so
+    one budget cannot fit both.
 
 - [ ] **Step 2: Run it on today's code and record the baseline**
 
   Run from `server/`:
   `cargo test -p gmail --test listing_memory -- --nocapture` and
   `cargo test -p gmail --test listing_memory -- --ignored --nocapture`.
-  Expected: both FAIL with a figure near 200 bytes per id (the
-  adapter's share of the 250 MB). Write both figures down for the PR.
-  If the 100,000 figure is under 150, stop and report: the budget rule
-  of the spec cannot hold.
+  Expected: the first FAILS, the second PASSES (it only prints); both
+  figures near 200 bytes per id (the adapter's share of the 250 MB;
+  dhat counts requested bytes, not the allocator's rounding). Write both
+  figures down for the PR. If the 100,000 figure is under 150, stop and
+  report: the budget rule of the spec cannot hold.
 
   Do not commit: the test fails until Task 2.
 
@@ -178,7 +189,9 @@ One commit: the port's type change breaks every implementer at once.
   - `tagged_stops_at_the_listing_guard` also asserts the set of `news`
     (Label_9) holds the 500 ids read before the cut.
   - `listing_memory.rs`: read the count from the set of `"news"`.
-  - `testing.rs` self-test: after `add_tag("m1", "news")`,
+  - `testing.rs` self-test: the first `tagged()` equals
+    `Tagged { keys: vec![("work", {m1})], complete: true }`; after
+    `add_tag("m1", "news")`,
     `fake.tagged().await.unwrap().keys` equals
     `[("work", {m1}), ("news", {m1})]`; after `cut_tagged()`, `keys`
     equals `[("work", {m1})]` and `complete` is `false`.
@@ -197,8 +210,14 @@ One commit: the port's type change breaks every implementer at once.
     }
     ```
 
-    The fake groups keys exactly, so `news` and `News` are two sets and
-    the walk must gather both.
+    The fake groups keys exactly, so `news` and `News` are two sets: the
+    walk passes both keys and `box_tag` folds them into one (it already
+    does with per-mail keys, so this test pins the behavior rather than
+    failing first). That the walk gathers every set holding a mail, and
+    not only the first, is pinned by the existing
+    `sync_classifies_an_unclassified_mail_with_several_tags` and
+    `several_tags_are_never_adopted` (`news` and `work`: a walk that
+    stops at the first set reads `Tagged` and adopts).
 
 - [ ] **Step 2: Change `Tagged` and every implementer**
 
@@ -214,8 +233,10 @@ One commit: the port's type change breaks every implementer at once.
     (callback or sink: builder's choice) and returns
     `(read: usize, complete: bool)` or equivalent, with today's rules:
     `limit == 0` sends nothing and is a cut; `maxResults =
-    remaining.min(PAGE_SIZE)`; more ids than asked are cut to the limit
-    and reported cut; no token is complete before the `== limit` check.
+    remaining.min(PAGE_SIZE)`; a page with more ids than `remaining` is
+    cut to `remaining` before it is handed over and reported cut; no
+    token is complete before the `== limit` check. `read` counts the ids
+    handed over, rejected ones included, as `ids.len()` does today.
     `left -= read`. A rejected id is skipped. Push `(key, set)` even when
     the label is cut, then break.
   - `locked_ids`: same result as today (it may collect the pages into
@@ -226,30 +247,32 @@ One commit: the port's type change breaks every implementer at once.
     entries whose set contains `row.provider_id`, cloned into a
     `Vec<String>`, passed to `box_tag(&keys, &self.tags,
     listing.complete)`.
-  - `LISTING_LIMIT` doc: add the memory at the guard (about 110 MB at
-    peak, one copy of each id).
+  - `LISTING_LIMIT` doc: add the memory at the guard (one copy of each
+    id; the measured figure, filled in at Step 5).
 
 - [ ] **Step 3: Run the tests**
 
   Run from `server/`:
   `cargo test -p gmail -p application -p app -p ports`.
-  Expected: PASS, including `tagged_peak_per_id_stays_under_budget`.
-  Then `cargo test -p gmail --test listing_memory -- --ignored
-  --nocapture`: PASS; write the figure down next to Task 1's.
+  Expected: PASS, including `tagged_peak_per_id_stays_under_budget`
+  (estimate: about 65 bytes per id at 100,000). Then
+  `cargo test -p gmail --test listing_memory -- --ignored --nocapture`:
+  PASS; write the figure down next to Task 1's (estimate: about 95 at
+  1,000,000, the set's table at 2^21 buckets).
 
 - [ ] **Step 4: Calibrate the budget**
 
-  Set `BUDGET` between the after figure and the before figure, closer
-  to the after figure with room for noise (about 1.5 times it, under the
-  before figure). Rerun Step 3's first command: PASS.
+  Set `BUDGET` from the 100,000 figures: about 1.5 times the after
+  figure, and well under the before figure. Rerun Step 3's first
+  command: PASS.
 
 - [ ] **Step 5: Docs**
 
   - `adapters/gmail/README.md`, the listing paragraph: one sentence,
-    "Each listed id is held once, in a set per tag label: about 110 MB
-    at peak at the guard." with the measured figure if it differs.
+    "Each listed id is held once, in a set per tag label: about
+    <measured> MB at peak at the guard.", with the 1,000,000 figure.
   - Label listing limits spec, "Bounds and quota", the memory line:
-    append "Lowered to about 110 MB by
+    append "Lowered to about <measured> MB by
     `2026-12-18-label-listing-memory-design.md` (#160)."
   - Spec of this branch, "Bounds": replace the estimates with the
     measured figures.

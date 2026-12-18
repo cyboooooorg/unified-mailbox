@@ -181,10 +181,13 @@ allocates during the measure:
 - 100,000 ids under one tag label: start the profiler, call
   `tagged()`, read the peak, divide by the ids.
   Assert it stays under a budget per id that today's code exceeds
-  (today about 250 bytes per id at the guard; the budget is about
-  150 bytes, calibrated by the builder: the test must fail on `main`
-  and pass after the change, with room for the allocator's noise).
-- The same at 1,000,000 ids, `#[ignore]`, run by hand to report the
+  (today about 200 bytes per id in the adapter, the rest of the 250 MB
+  being `Run::start`'s map; the budget starts at about 150 bytes and is
+  calibrated by the builder: the test must fail on `main` and pass after
+  the change, with room for noise).
+- The same at 1,000,000 ids, `#[ignore]`, printing without asserting
+  (a hash table's bytes per id step with its capacity), run by hand to
+  report the
   before and after figures in the pull request.
 
 The measure covers the adapter only. `Run::start` no longer converts
