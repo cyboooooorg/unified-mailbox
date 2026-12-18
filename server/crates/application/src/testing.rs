@@ -1555,6 +1555,7 @@ mod tests {
             a,
             &domain::LabelCheckpoint {
                 walked: None,
+                failed: None,
                 after: None,
                 stalled_since: Some(Some(at(2))),
                 abandon: Some(domain::LabelAbandon {
@@ -1643,6 +1644,7 @@ mod tests {
         let a = AccountId::new(1);
         let full = domain::LabelCheckpoint {
             walked: None,
+            failed: None,
             after: Some(MailId::new(7)),
             stalled_since: Some(Some(at(2))),
             abandon: Some(abandon(domain::AbandonCause::Permanent, Some("401"))),
@@ -1671,6 +1673,7 @@ mod tests {
         repo.start(a, at(1)).await.unwrap();
         let full = domain::LabelCheckpoint {
             walked: None,
+            failed: None,
             after: Some(MailId::new(7)),
             stalled_since: Some(Some(at(2))),
             abandon: Some(abandon(domain::AbandonCause::Permanent, None)),
@@ -1787,12 +1790,65 @@ mod tests {
         let a = AccountId::new(1);
         let checkpoint = domain::LabelCheckpoint {
             walked: None,
+            failed: None,
             after: Some(MailId::new(3)),
             stalled_since: Some(Some(at(1))),
             abandon: Some(abandon(domain::AbandonCause::Permanent, None)),
         };
         repo.label_checkpoint(a, &checkpoint).await.unwrap();
         assert_eq!(repo.state(a), domain::ResyncState::default());
+    }
+
+    #[tokio::test]
+    async fn in_memory_resync_failure_mark_is_written_replaced_kept_and_cleared() {
+        use ports::ResyncRepository;
+        let repo = InMemoryResync::new();
+        let a = AccountId::new(1);
+        let failed = |ids: Option<Vec<i64>>| domain::LabelCheckpoint {
+            failed: ids.map(|v| v.into_iter().map(MailId::new).collect()),
+            ..domain::LabelCheckpoint::default()
+        };
+        let ids = |v: &[i64]| v.iter().copied().map(MailId::new).collect::<Vec<_>>();
+        // No run in progress: nothing is stored.
+        repo.label_checkpoint(a, &failed(Some(vec![5])))
+            .await
+            .unwrap();
+        assert_eq!(repo.state(a).label_failed, ids(&[]));
+        repo.start(a, at(1)).await.unwrap();
+        repo.label_checkpoint(a, &failed(Some(vec![5, 9])))
+            .await
+            .unwrap();
+        assert_eq!(repo.state(a).label_failed, ids(&[5, 9]));
+        // `None` keeps it.
+        repo.label_checkpoint(a, &failed(None)).await.unwrap();
+        assert_eq!(repo.state(a).label_failed, ids(&[5, 9]));
+        // `Some` replaces it.
+        repo.label_checkpoint(a, &failed(Some(vec![7])))
+            .await
+            .unwrap();
+        assert_eq!(repo.state(a).label_failed, ids(&[7]));
+        // A run that resumes keeps it.
+        repo.start(a, at(2)).await.unwrap();
+        assert_eq!(repo.state(a).label_failed, ids(&[7]));
+        // `Some(vec![])` clears it.
+        repo.label_checkpoint(a, &failed(Some(vec![])))
+            .await
+            .unwrap();
+        assert_eq!(repo.state(a).label_failed, ids(&[]));
+        // The end of the run clears it.
+        repo.label_checkpoint(a, &failed(Some(vec![4])))
+            .await
+            .unwrap();
+        repo.done(a, at(1), None).await.unwrap();
+        assert_eq!(repo.state(a).label_failed, ids(&[]));
+        // A new run after a stale set starts empty.
+        repo.start(a, at(3)).await.unwrap();
+        repo.label_checkpoint(a, &failed(Some(vec![6])))
+            .await
+            .unwrap();
+        repo.done(a, at(3), None).await.unwrap();
+        repo.start(a, at(4)).await.unwrap();
+        assert_eq!(repo.state(a).label_failed, ids(&[]));
     }
 
     #[tokio::test]
@@ -1803,6 +1859,7 @@ mod tests {
         repo.start(a, at(1)).await.unwrap();
         let first = domain::LabelCheckpoint {
             walked: None,
+            failed: None,
             after: Some(MailId::new(3)),
             stalled_since: Some(Some(at(1))),
             abandon: None,
@@ -4207,6 +4264,7 @@ impl ports::ResyncRepository for InMemoryResync {
             state.sync_labels = false;
             state.label_after = None;
             state.label_walked = None;
+            state.label_failed.clear();
             state.label_stalled_since = None;
             state.label_abandoned = None;
         }
@@ -4246,6 +4304,9 @@ impl ports::ResyncRepository for InMemoryResync {
             if let Some(walked) = checkpoint.walked {
                 state.label_walked = walked;
             }
+            if let Some(failed) = &checkpoint.failed {
+                state.label_failed = failed.clone();
+            }
             if let Some(since) = checkpoint.stalled_since {
                 state.label_stalled_since = since;
             }
@@ -4282,6 +4343,7 @@ impl ports::ResyncRepository for InMemoryResync {
         state.run_sync_labels = false;
         state.label_after = None;
         state.label_walked = None;
+        state.label_failed.clear();
         state.label_stalled_since = None;
         state.label_abandoned = None;
         if let Some(entry) = audit {

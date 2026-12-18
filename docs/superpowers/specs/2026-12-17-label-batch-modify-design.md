@@ -285,7 +285,8 @@ into the provider's limit is the adapter's job.
     like the cursor.
   - Known limit: a replayed row whose write failed in a tag flushed
     before the rewind was counted `label_failed` then, and is counted
-    again if it fails again.
+    again if it fails again. Fixed by `2026-12-18-label-counters-design.md`
+    (#158).
 - The `touched_since` guard keeps the pass's `listed_at` as its bound,
   however long a row stayed in the buffer.
 - The `classify` path keeps calling `label()` and `set_tag` for its one
@@ -356,10 +357,11 @@ Today: ~3,500 per pass for 500 writes.
 - Failed group: the per-mail retry costs 5 units per mail of the group,
   at most 5,000 for a group of 1,000. Rare; Gmail answers 429 past the
   limit and the pass ends as `Unavailable` if retries fail.
-- Known limit: if Gmail ignores an id that no longer exists instead of
-  failing the group, that mail is counted as written. The sync marks it
-  gone at its next listing; the counter is off by those mails for one
-  pass.
+- Known limit: Gmail ignores an id that no longer exists instead of
+  failing the group, so that mail is counted as written. The sync marks
+  it gone at its next listing; the counter is off by those mails for one
+  pass. Observed on 2026-12-18; accepted, see
+  `2026-12-18-label-counters-design.md`.
 
 ## Tests
 

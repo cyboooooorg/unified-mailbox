@@ -7,7 +7,7 @@ use crate::account::{AccountId, EmailAddress};
 
 /// The identifier Unified Mailbox gives a stored mail. Unlike
 /// [`ProviderMailId`] it never changes when the provider moves the mail.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MailId(i64);
 
 impl MailId {

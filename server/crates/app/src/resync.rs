@@ -278,6 +278,7 @@ mod tests {
             started: true,
             pending: [account].into_iter().collect(),
             total: 1,
+            listing_cut: Default::default(),
             job,
         });
         s.resync_notify.notify_one();

@@ -105,6 +105,13 @@ impl ResyncRepository for Store {
         let Some(row) = row else {
             return Ok(ResyncState::default());
         };
+        let failed: Vec<(i64,)> = sqlx::query_as(
+            "SELECT mail_id FROM resync_label_failed WHERE account_id = ? ORDER BY mail_id",
+        )
+        .bind(account.get())
+        .fetch_all(self.read())
+        .await
+        .map_err(fail)?;
         Ok(ResyncState {
             requested_at: time(row.requested_at)?,
             classify: row.classify,
@@ -113,6 +120,7 @@ impl ResyncRepository for Store {
             last_done_at: time(row.last_done_at)?,
             label_after: row.label_after.map(MailId::new),
             label_walked: row.label_walked.map(MailId::new),
+            label_failed: failed.into_iter().map(|(id,)| MailId::new(id)).collect(),
             prune: prune_state((
                 row.prune_status,
                 row.prune_at,
@@ -168,6 +176,16 @@ impl ResyncRepository for Store {
     }
 
     async fn start(&self, account: AccountId, at: DateTime<Utc>) -> Result<bool, RepositoryError> {
+        let mut tx = self.write().begin().await.map_err(fail)?;
+        // A new run (no `started_at`, or no row) starts without a failure mark.
+        sqlx::query(
+            "DELETE FROM resync_label_failed WHERE account_id = ?1 AND NOT EXISTS \
+             (SELECT 1 FROM resync WHERE account_id = ?1 AND started_at IS NOT NULL)",
+        )
+        .bind(account.get())
+        .execute(&mut *tx)
+        .await
+        .map_err(fail)?;
         // Every right-hand side reads the row as it was: the request's
         // flag moves into the run, and `RETURNING` gives the run's flag.
         // An account deleted meanwhile inserts nothing and returns no row.
@@ -191,9 +209,10 @@ impl ResyncRepository for Store {
         )
         .bind(account.get())
         .bind(to_db(at))
-        .fetch_optional(self.write())
+        .fetch_optional(&mut *tx)
         .await
         .map_err(fail)?;
+        tx.commit().await.map_err(fail)?;
         Ok(run.is_some_and(|(flag,)| flag))
     }
 
@@ -219,9 +238,10 @@ impl ResyncRepository for Store {
         account: AccountId,
         checkpoint: &LabelCheckpoint,
     ) -> Result<(), RepositoryError> {
+        let mut tx = self.write().begin().await.map_err(fail)?;
         // Every right-hand side reads the row as it was before the
         // update, so the abandon's detail still sees the old cause.
-        sqlx::query(
+        let updated = sqlx::query(
             "UPDATE resync SET \
              label_after = COALESCE(?1, label_after), \
              label_stalled_since = CASE WHEN ?2 THEN ?3 ELSE label_stalled_since END, \
@@ -244,9 +264,30 @@ impl ResyncRepository for Store {
         .bind(account.get())
         .bind(checkpoint.walked.is_some())
         .bind(checkpoint.walked.flatten().map(|walked| walked.get()))
-        .execute(self.write())
+        .execute(&mut *tx)
         .await
         .map_err(fail)?;
+        // The failure mark is replaced as a whole, and only in a run.
+        if let Some(failed) = &checkpoint.failed
+            && updated.rows_affected() == 1
+        {
+            sqlx::query("DELETE FROM resync_label_failed WHERE account_id = ?")
+                .bind(account.get())
+                .execute(&mut *tx)
+                .await
+                .map_err(fail)?;
+            for id in failed {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO resync_label_failed (account_id, mail_id) VALUES (?, ?)",
+                )
+                .bind(account.get())
+                .bind(id.get())
+                .execute(&mut *tx)
+                .await
+                .map_err(fail)?;
+            }
+        }
+        tx.commit().await.map_err(fail)?;
         Ok(())
     }
 
@@ -281,6 +322,11 @@ impl ResyncRepository for Store {
         .execute(&mut *tx)
         .await
         .map_err(fail)?;
+        sqlx::query("DELETE FROM resync_label_failed WHERE account_id = ?")
+            .bind(account.get())
+            .execute(&mut *tx)
+            .await
+            .map_err(fail)?;
         if let Some(entry) = audit {
             insert_entry(&mut tx, &entry).await.map_err(fail)?;
         }
@@ -425,6 +471,7 @@ mod tests {
             stalled_since,
             abandon,
             walked: None,
+            failed: None,
         }
     }
 
@@ -744,6 +791,120 @@ mod tests {
         let state = store.get(a).await.unwrap();
         assert_eq!(state.label_walked, None);
         assert_eq!(state.label_after, None);
+        store.close().await;
+    }
+
+    fn failed(ids: Option<&[i64]>) -> LabelCheckpoint {
+        LabelCheckpoint {
+            failed: ids.map(|ids| ids.iter().copied().map(MailId::new).collect()),
+            ..LabelCheckpoint::default()
+        }
+    }
+
+    fn ids(ids: &[i64]) -> Vec<MailId> {
+        ids.iter().copied().map(MailId::new).collect()
+    }
+
+    async fn failed_rows(store: &Store) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM resync_label_failed")
+            .fetch_one(store.read())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn failure_mark_is_written_replaced_kept_and_cleared() {
+        let (store, _dir, a) = store_with_account().await;
+        store.start(a, at(1)).await.unwrap();
+        // Written, returned ascending whatever the order given.
+        store
+            .label_checkpoint(a, &failed(Some(&[9, 5])))
+            .await
+            .unwrap();
+        assert_eq!(store.get(a).await.unwrap().label_failed, ids(&[5, 9]));
+        // `None` keeps it, alongside another field.
+        store
+            .label_checkpoint(a, &checkpoint(Some(3), None, None))
+            .await
+            .unwrap();
+        let state = store.get(a).await.unwrap();
+        assert_eq!(state.label_failed, ids(&[5, 9]));
+        assert_eq!(state.label_after, Some(MailId::new(3)));
+        // `Some` replaces it.
+        store
+            .label_checkpoint(a, &failed(Some(&[7])))
+            .await
+            .unwrap();
+        assert_eq!(store.get(a).await.unwrap().label_failed, ids(&[7]));
+        // `Some(vec![])` clears it.
+        store.label_checkpoint(a, &failed(Some(&[]))).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap().label_failed, ids(&[]));
+        // The end of the run clears it.
+        store
+            .label_checkpoint(a, &failed(Some(&[4])))
+            .await
+            .unwrap();
+        store.done(a, at(1), None).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap().label_failed, ids(&[]));
+        assert_eq!(failed_rows(&store).await, 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn failure_mark_needs_a_run_in_progress() {
+        let (store, _dir, a) = store_with_account().await;
+        store
+            .label_checkpoint(a, &failed(Some(&[5])))
+            .await
+            .unwrap();
+        assert_eq!(store.get(a).await.unwrap().label_failed, ids(&[]));
+        assert_eq!(failed_rows(&store).await, 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn start_of_a_new_run_clears_the_failure_mark() {
+        let (store, _dir, a) = store_with_account().await;
+        store.start(a, at(1)).await.unwrap();
+        store
+            .label_checkpoint(a, &failed(Some(&[5])))
+            .await
+            .unwrap();
+        // A run that resumes keeps it.
+        store.start(a, at(2)).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap().label_failed, ids(&[5]));
+        // A new run after the end starts without it.
+        store.done(a, at(1), None).await.unwrap();
+        store.start(a, at(3)).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap().label_failed, ids(&[]));
+        // Rows left under a row without `started_at` are gone too.
+        store.done(a, at(3), None).await.unwrap();
+        sqlx::query("INSERT INTO resync_label_failed (account_id, mail_id) VALUES (?, 8)")
+            .bind(a.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        store.start(a, at(4)).await.unwrap();
+        assert_eq!(failed_rows(&store).await, 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn deleting_the_account_deletes_its_failure_mark() {
+        use ports::AccountRepository;
+        let (store, _dir, a) = store_with_account().await;
+        store.start(a, at(1)).await.unwrap();
+        store
+            .label_checkpoint(a, &failed(Some(&[5])))
+            .await
+            .unwrap();
+        assert_eq!(failed_rows(&store).await, 1);
+        sqlx::query("UPDATE accounts SET removing_at = '2026-12-10T09:00:00.000Z'")
+            .execute(store.write())
+            .await
+            .unwrap();
+        AccountRepository::delete(&store, a).await.unwrap();
+        assert_eq!(failed_rows(&store).await, 0);
         store.close().await;
     }
 

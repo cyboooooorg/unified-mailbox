@@ -1242,3 +1242,42 @@ async fn migration_0019_keeps_resync_rows_without_a_walked_mark() {
     assert_eq!(row, (Some(4), None));
     store.close().await;
 }
+
+#[tokio::test]
+async fn migration_0020_adds_an_empty_failure_mark() {
+    let dir = tempfile::TempDir::new().unwrap();
+    database_at_version(&dir, 19).await;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(crate::store::config(&dir).database)
+        .foreign_keys(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let a = account(&pool, "gmail", "alice@example.test").await.unwrap();
+    sqlx::query(
+        "INSERT INTO resync (account_id, started_at, label_after) \
+         VALUES (?, '2026-12-17T09:00:00.000Z', 4)",
+    )
+    .bind(a)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let store = crate::store::Store::open(crate::store::config(&dir))
+        .await
+        .unwrap();
+    let row: (Option<i64>,) = sqlx::query_as("SELECT label_after FROM resync")
+        .fetch_one(store.read())
+        .await
+        .unwrap();
+    assert_eq!(row, (Some(4),));
+    let marks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM resync_label_failed")
+        .fetch_one(store.read())
+        .await
+        .unwrap();
+    assert_eq!(marks, 0);
+    store.close().await;
+}

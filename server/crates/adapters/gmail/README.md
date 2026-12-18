@@ -84,6 +84,12 @@ The adapter writes only these labels, creating them on first use:
 - `Mailbot/Verrouillé`: the lock, which keeps a mail out of automatic
   processing.
 
+`messages.batchModify`, used to tag many mails at once, answers 204 and
+ignores an id that no longer exists (a mail deleted for good; a mail in
+the trash still exists), where `modify` answers 404 (observed on
+2026-12-18). Such a mail counts as written for that pass; the next sync
+marks it gone.
+
 Only names starting with `Mailbot/`, and `Mailbot` itself, are the
 tool's own: `folders()` lists every other user label.
 

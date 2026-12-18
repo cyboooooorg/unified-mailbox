@@ -170,7 +170,13 @@ impl ResyncAll {
                         .get(account)
                         .filter(|r| r.started_at >= job.created_at);
                     if let Some(report) = fresh {
-                        notes.push(JobNote::Count(report.counts));
+                        let mut counts = report.counts;
+                        // A run lists again at each pass: the job counts
+                        // an account's cut listing once.
+                        if counts.labels.label_listing_cut && !job.listing_cut.insert(*account) {
+                            counts.labels.label_listing_cut = false;
+                        }
+                        notes.push(JobNote::Count(counts));
                     }
                     let end = match (reports.get(account).map(|r| r.status), fresh) {
                         (Some(ResyncStatus::Done), Some(_)) => Some(true),
@@ -1298,6 +1304,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cut_listing_over_two_passes_counts_one_account() {
+        let f = checking().await;
+        // A label sync replaces the wrong label, even in a cut listing;
+        // the write finds the provider unavailable, so the first pass leaves
+        // the run open.
+        stored(&f, "m1", tagged("news"), Some("work")).await;
+        f.resync.set(
+            f.id(),
+            ResyncState {
+                last_done_at: Some(t0() - hours(1)),
+                ..ResyncState::default()
+            },
+        );
+        f.provider.cut_tagged();
+        f.provider.fail_on("set_tag_many", unavailable(None));
+        let id = request(&f).await;
+        let mut state = f.resync.state(f.id());
+        state.sync_labels = true;
+        f.resync.set(f.id(), state);
+        round(&f).await.unwrap();
+        let first = job(&f, id).await;
+        assert_eq!(first.status, JobStatus::Running);
+        assert_eq!(first.progress.counters["label_listing_cut"], 1);
+
+        // The next round resumes the run and lists again: cut again.
+        f.provider.cut_tagged();
+        round(&f).await.unwrap();
+        let job = job(&f, id).await;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!(job.progress.counters["label_listing_cut"], 1);
+    }
+
+    #[tokio::test]
+    async fn cut_listings_of_two_accounts_count_two() {
+        let mut f = fixture();
+        let second = connect(&f.accounts, "second@example.test").await;
+        let other = FakeMailProvider::new();
+        wire(
+            &mut f,
+            vec![(second.id, HookedProvider::new(other.clone()))],
+        );
+        for id in [f.id(), second.id] {
+            f.resync.set(
+                id,
+                ResyncState {
+                    last_done_at: Some(t0() - hours(1)),
+                    ..ResyncState::default()
+                },
+            );
+        }
+        f.provider.cut_tagged();
+        other.cut_tagged();
+        let id = request(&f).await;
+        round(&f).await.unwrap();
+        let job = job(&f, id).await;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!(job.progress.counters["label_listing_cut"], 2);
+    }
+
+    #[tokio::test]
+    async fn new_job_counts_a_cut_account_again() {
+        let f = fixture();
+        f.resync.set(
+            f.id(),
+            ResyncState {
+                last_done_at: Some(t0() - hours(1)),
+                ..ResyncState::default()
+            },
+        );
+        let mut cut = Vec::new();
+        for hour in [0, 1] {
+            f.clock.set(t0() + hours(hour));
+            f.provider.cut_tagged();
+            let id = request(&f).await;
+            round(&f).await.unwrap();
+            let job = job(&f, id).await;
+            assert_eq!(job.status, JobStatus::Succeeded);
+            cut.push(job.progress.counters["label_listing_cut"]);
+        }
+        assert_eq!(cut, [1, 1]);
+    }
+
+    #[tokio::test]
     async fn run_started_before_the_request_does_not_end_the_job() {
         let f = fixture();
         archived_elsewhere(&f, &f.provider.clone(), f.id(), "m1").await;
@@ -1428,6 +1517,7 @@ mod tests {
             started: false,
             pending: [f.id(), unknown].into_iter().collect(),
             total: 2,
+            listing_cut: HashSet::new(),
             job: handle.start(),
         })));
         // The job appears once the round has started.
@@ -2093,6 +2183,7 @@ mod tests {
             started: false,
             pending: [f.id()].into_iter().collect(),
             total: 1,
+            listing_cut: HashSet::new(),
             job: handle.start(),
         })));
         // The job appears once the round has started.

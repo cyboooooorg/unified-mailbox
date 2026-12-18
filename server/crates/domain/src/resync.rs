@@ -28,6 +28,10 @@ pub struct ResyncState {
     /// unwritten): the next pass walks the mails up to it again only for
     /// their labels, counting nothing else. `None` otherwise.
     pub label_walked: Option<MailId>,
+    /// The mails of the run in progress whose labels could not be
+    /// written, ascending, without duplicates: the next pass counts them
+    /// once. Empty when no run is in progress or nothing is marked.
+    pub label_failed: Vec<MailId>,
     /// How the last prune ended; `None` until a run writes one.
     pub prune: Option<PruneState>,
     /// Since when the label check of the run in progress waits for an
@@ -93,6 +97,10 @@ pub struct LabelCheckpoint {
     /// [`ResyncState::label_walked`]). `None`: keep the stored mark;
     /// `Some(None)` clears it.
     pub walked: Option<Option<MailId>>,
+    /// The failure mark (see [`ResyncState::label_failed`]). `None`:
+    /// keep the stored set; `Some(ids)` replaces it; `Some(vec![])`
+    /// clears it.
+    pub failed: Option<Vec<MailId>>,
 }
 
 impl LabelCheckpoint {
@@ -102,6 +110,7 @@ impl LabelCheckpoint {
             && self.stalled_since.is_none()
             && self.abandon.is_none()
             && self.walked.is_none()
+            && self.failed.is_none()
     }
 }
 

@@ -383,7 +383,11 @@ impl MailProvider for GmailProvider {
     }
 
     /// One `messages.batchModify` per `BATCH_LIMIT` ids (idempotent); the
-    /// first failed chunk ends the call.
+    /// first failed chunk ends the call. Gmail answers 204 and ignores an
+    /// id that no longer exists (a mail deleted for good; a mail in the
+    /// trash still exists), where `modify` answers 404 (observed on
+    /// 2026-12-18): such a mail counts as written, and the next sync
+    /// marks it gone.
     async fn set_tag_many(
         &self,
         ids: &[ProviderMailId],

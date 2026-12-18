@@ -416,7 +416,10 @@ sync.
   A pass re-applies at most 5,000 labels per account (only successful writes
   count; dry-run simulates without limit), written in groups per tag (one
   Gmail `batchModify` per 1,000 mails), and classifies at most
-  `INDEX_PER_CYCLE` mails. A failed write or fetch counts `label_failed` and
+  `INDEX_PER_CYCLE` mails. Gmail's `batchModify` ignores an id that no longer
+  exists (a mail deleted for good between the listing and the write; a mail in
+  the trash still exists), so such a mail counts as written for that pass and
+  the next sync marks it gone. A failed write or fetch counts `label_failed` and
   uses up no cap. When a cap is reached with mails left, the check continues at
   the next resync round, after `POLL_INTERVAL`, with fresh listings; a resumed
   pass lists like an incremental one. A paused or unavailable classifier also
@@ -493,9 +496,12 @@ Four routes, under `/api/v1`, all need the bearer token:
   dry-run mode did not re-apply; a mail classified in dry-run counts
   `classified` only) and `label_failed` (failed writes,
   fetches or label listings, and mails the classifier rejected or gave
-  up on), `label_listing_cut` (label check passes whose tag listing was
-  cut, so the mails absent from it were left until a complete listing;
-  a run can take several passes, each listing again) and
+  up on; a mail whose label write failed is counted once per run and
+  not written again until the next run, even when a later pass of the
+  run walks it again), `label_listing_cut` (accounts whose label
+  listing was cut at least once during the job, so the mails absent from
+  it were left until a complete listing; a run can take several passes,
+  each listing again, but the job counts an account once) and
   `label_abandoned` (accounts whose label check ended without
   the classifier, see above). The prune adds `pruned` (rows removed
   from the index),

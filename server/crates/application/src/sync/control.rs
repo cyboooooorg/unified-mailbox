@@ -298,6 +298,7 @@ impl RequestResync {
             started: false,
             pending: accounts.iter().copied().collect(),
             total,
+            listing_cut: Default::default(),
             job,
         });
         Ok(found)
