@@ -604,6 +604,7 @@ impl<'a> Run<'a> {
         let walked = self.walked_mark();
         let checkpoint = LabelCheckpoint {
             walked: (walked != self.stored_walked).then_some(walked),
+            failed: None,
             after: self
                 .cursor()
                 .filter(|&after| Some(after) != self.stored_after),
@@ -4195,6 +4196,7 @@ pub(crate) mod tests {
         assert_eq!(written.len(), before + 3, "{written:?}");
         let cleared = domain::LabelCheckpoint {
             walked: None,
+            failed: None,
             after: Some(ids[0]),
             stalled_since: Some(None),
             abandon: None,

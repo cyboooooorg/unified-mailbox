@@ -25,9 +25,9 @@ pub trait ResyncRepository: Send + Sync {
         sync_labels: bool,
     ) -> Result<(), RepositoryError>;
 
-    /// Marks a run as started at `at`, with no label check cursor,
-    /// unless one is already in progress (its cursor is kept). A new run
-    /// takes the request's `sync_labels` as its own `run_sync_labels`
+    /// Marks a run as started at `at`, with no label check cursor or
+    /// failure mark, unless one is already in progress (they are kept).
+    /// A new run takes the request's `sync_labels` as its own `run_sync_labels`
     /// and resets the request's flag: a sync requested later waits for
     /// the next run. A run in progress changes no flag. Returns the
     /// run's `run_sync_labels` (false when the account has no row). The
@@ -42,10 +42,11 @@ pub trait ResyncRepository: Send + Sync {
         at: DateTime<Utc>,
     ) -> Result<(), RepositoryError>;
 
-    /// Stores the label check's cursor, stall and abandon of the run in
-    /// progress in one write: only when a run is in progress
-    /// (`started_at` set), else nothing changes. A `None` field keeps
-    /// what is stored; an abandon already stored is never replaced.
+    /// Stores the label check's cursor, stall, abandon, walked mark and
+    /// failure mark of the run in progress in one write: only when a run
+    /// is in progress (`started_at` set), else nothing changes. A `None`
+    /// field keeps what is stored; `failed: Some(ids)` replaces the whole
+    /// failure mark; an abandon already stored is never replaced.
     async fn label_checkpoint(
         &self,
         account: AccountId,
@@ -59,9 +60,9 @@ pub trait ResyncRepository: Send + Sync {
     async fn clear_label_stalls(&self) -> Result<(), RepositoryError>;
 
     /// Ends the run begun at `started_at`: records it as the last one,
-    /// clears the run's markers, the label check cursor, stall and
-    /// abandon, writes `audit` (when given) in the same transaction, and clears
-    /// the request and its `classify` only when it was made at or
+    /// clears the run's markers, the label check cursor, walked
+    /// mark, failure mark, stall and abandon, writes `audit` (when
+    /// given) in the same transaction, and clears the request and its `classify` only when it was made at or
     /// before `started_at` (a request made during the run stays), and
     /// clears `run_sync_labels`. It never touches `sync_labels`: the
     /// flag of a request still waiting moved out at `start` or was set

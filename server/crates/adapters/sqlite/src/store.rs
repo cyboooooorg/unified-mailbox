@@ -304,14 +304,12 @@ mod tests {
         .await
         .unwrap();
         // Forget the last migration so the next open runs it again: the
-        // check only follows a start that applied a migration. Undo the
-        // column 0019 adds first: `ADD COLUMN` cannot run twice.
-        for column in ["label_walked"] {
-            sqlx::query(&format!("ALTER TABLE resync DROP COLUMN {column}"))
-                .execute(&mut *conn)
-                .await
-                .unwrap();
-        }
+        // check only follows a start that applied a migration. Undo what
+        // 0020 creates first: `CREATE TABLE` cannot run twice.
+        sqlx::query("DROP TABLE resync_label_failed")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
         sqlx::query(
             "DELETE FROM _sqlx_migrations WHERE version = (SELECT max(version) FROM _sqlx_migrations)",
         )
