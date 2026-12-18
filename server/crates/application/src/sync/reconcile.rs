@@ -281,6 +281,9 @@ fn seen_of(listings: &[FolderListing]) -> Vec<Seen> {
         let location = match listing.folder {
             SyncFolder::Inbox => Location::Inbox,
             SyncFolder::Junk => Location::Junk,
+            // The Sent listing is never reconciled; the arm only keeps
+            // the match total.
+            SyncFolder::Sent => Location::Sent,
         };
         for item in &listing.listing.items {
             match at.get(&item.id) {

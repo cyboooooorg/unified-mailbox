@@ -1123,6 +1123,7 @@ fn scope(folder: SyncFolder) -> ListScope {
     match folder {
         SyncFolder::Inbox => ListScope::Inbox,
         SyncFolder::Junk => ListScope::Junk,
+        SyncFolder::Sent => ListScope::Sent,
     }
 }
 
