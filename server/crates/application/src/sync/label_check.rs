@@ -189,7 +189,7 @@ enum Step {
 /// written meanwhile then reads as present), replaying them. The walked
 /// mark is written with the checkpoints when it changes, and cleared once
 /// the stored cursor reaches it; the failure mark with it, keeping only
-/// the mails past the cursor and up to the walked mark.
+/// the mails past the cursor.
 ///
 /// A stop because of the classifier (paused at the start, or deferring
 /// as paused or unavailable) is a blocked stop; one on its spend or on a
@@ -618,21 +618,22 @@ impl<'a> Run<'a> {
     /// abandon decided but not taken (`pending`) is not written: no mail
     /// was skipped for it. The walked mark ([`Run::walked_mark`]) is
     /// written when it changes, and the failure mark when it changes too:
-    /// the failed mails past the settled cursor and up to the walked mark,
-    /// none once the walked mark is cleared (rows at or before the cursor
-    /// are not walked again in the run). Nothing is written when nothing
-    /// changed.
+    /// the failed mails past the settled cursor, none once the walked mark
+    /// is cleared (rows at or before the cursor are not walked again in
+    /// the run). No upper bound is needed: a mail is marked only once
+    /// walked, so every marked mail is at or below `reach`, which the
+    /// walked mark equals when there is one. Nothing is written when
+    /// nothing changed.
     async fn save(&mut self, since: Option<DateTime<Utc>>) -> Result<(), RepositoryError> {
         let walked = self.walked_mark();
         let cursor = self.cursor();
-        // The failures the next pass may replay: past the settled cursor,
-        // up to the walked mark.
+        // The failures the next pass may replay: past the settled cursor.
         let kept: BTreeSet<MailId> = match walked {
-            Some(mark) => self
+            Some(_) => self
                 .failed
                 .iter()
                 .copied()
-                .filter(|id| cursor.is_none_or(|cursor| *id > cursor) && *id <= mark)
+                .filter(|id| cursor.is_none_or(|cursor| *id > cursor))
                 .collect(),
             None => BTreeSet::new(),
         };
