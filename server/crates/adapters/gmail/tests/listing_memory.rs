@@ -20,8 +20,9 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 /// mutex because the guard is held across `.await`.
 static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Budget per listed id, calibrated in Task 2 Step 4 of the plan:
-/// today's code exceeds it, the per-label sets stay under it.
+/// Budget per listed id at 20,000 ids: one set per label measures
+/// about 102 bytes per id; the per-mail entries and index map it
+/// replaced (#160) measured about 240.
 const BUDGET: usize = 150;
 
 const PAGE: u64 = 500;

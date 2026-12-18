@@ -1401,6 +1401,12 @@ mod tests {
                 ("news".to_owned(), HashSet::from([id.clone()])),
             ]
         );
+        fake.add_tag("m1", "Work");
+        assert_eq!(
+            fake.tagged().await.unwrap().keys.len(),
+            3,
+            "keys differing in case are two sets"
+        );
         fake.set_tag(&id, Some(&key)).await.unwrap();
         assert_eq!(fake.tags("m1"), ["work"]);
         fake.cut_tagged();
