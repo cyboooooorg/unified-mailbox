@@ -65,6 +65,8 @@ FTS5, the in-memory fakes of `application/src/testing.rs`).
   (`scope`)
 - Modify: `server/crates/application/src/sync/reconcile.rs:277-305`
   (`seen_of`)
+- Modify: `server/crates/domain/src/reconcile.rs:47` (`Seen.location`
+  doc)
 
 **Interfaces:**
 - Produces: `SyncFolder::Sent`; `SyncFolder::Sent.location() ==
@@ -108,8 +110,7 @@ fn sent_reads_the_inbox_window_and_asks_about_nothing() {
 - Modify: `server/crates/application/src/testing.rs:3206`
   (`InMemoryMails::label_rows`)
 - Modify: `server/crates/ports/src/mails.rs:37-38` (`NewMail.source`
-  doc), `:233-242` or wherever the `label_rows` port doc lives (sent
-  mails skipped), `server/crates/ports/src/mail_provider.rs:304-310`
+  doc), `:271-275` (`label_rows` doc: sent mails skipped), `server/crates/ports/src/mail_provider.rs:304-310`
   (`inventory` doc: the Sent folder is part of the mailbox; a stored
   sent mail absent from a complete inventory is pruned)
 - Test: `sqlite/src/schema_tests.rs`, `sqlite/src/fts_tests.rs`,
@@ -127,12 +128,13 @@ fn sent_reads_the_inbox_window_and_asks_about_nothing() {
   - `schema_tests.rs`: extend the `source` loop at `:327-328` to
     `["inbox", "junk", "sent"]`; a value `'archive'` is still rejected
     (`:118` stays).
-  - `fts_tests.rs` `rebuild_keeps_rows_and_full_text_search`: open a
-    store migrated up to `0020` only (use `sqlx::migrate::Migrator` with
-    the migrations filtered to `version <= 20`, foreign keys off as in
-    `Store::open`), insert an account and two mails (subjects
-    `"Quarterly invented report"`, `"Other invented subject"`), run the
-    remaining migrations, then assert: both rows have the same `id`;
+  - `fts_tests.rs` `rebuild_keeps_rows_and_full_text_search`: open an
+    in-memory pool by hand, foreign keys off as in `Store::open`
+    (`store.rs:111-133`), and run a `sqlx::migrate::Migrator` built from
+    `sqlx::migrate!("./migrations")` with its `migrations` filtered to
+    `version <= 20`; insert an account and two mails (subjects
+    `"Quarterly invented report"`, `"Other invented subject"`); run the
+    full migrator (foreign keys still off), then assert: both rows have the same `id`;
     `MATCH 'quarterly'` returns the first id; a mail inserted after
     with subject `"Fresh invented memo"` is found by `MATCH 'fresh'`;
     after `DELETE` of the first mail, `MATCH 'quarterly'` returns
@@ -182,7 +184,7 @@ fn sent_reads_the_inbox_window_and_asks_about_nothing() {
   the mail use cases
 
 **Interfaces:**
-- Consumes: `Deps` (`mails`, `clock` as `ProcessMail` uses them),
+- Consumes: `Deps` (only `mails`),
   `ProcessError` and `BODY_MAX_CHARS` from `process_mail.rs` (make
   `BODY_MAX_CHARS` `pub(crate)` if needed).
 - Produces:
@@ -208,8 +210,7 @@ impl IndexSentMail {
   scripted) and the `process_mail.rs` fixture style:
   - `stores_a_sent_mail_without_classification`: a fetched mail with
     location `Sent`, recipients `["friend@example.test"]`, thread
-    `"t-1"`, `is_read: None`, `tag: Some("Invoices")` with a live tag
-    `Invoices`: `Indexed::Stored(_)`; the stored `NewMail` has
+    `"t-1"`, `is_read: None`, `tag: Some("Invoices".to_owned())`: `Indexed::Stored(_)`; the stored `NewMail` has
     `source == Location::Sent`, `meta.location == Location::Sent`,
     `meta.is_read == Some(true)`, thread `"t-1"`, the recipients,
     `category == None`, `classification == None`, `action == None`,
@@ -217,18 +218,19 @@ impl IndexSentMail {
     `classified_at == None`, `ai_tried_at == None`; no audit entry;
     the classifier received no call.
   - `labelled_sent_mail_keeps_its_location`: location
-    `Folder("Projects")` is stored with that location and
+    `Location::Folder(FolderPath::parse("Projects").unwrap())` is stored with that location and
     `source == Sent`.
   - `known_mail_is_not_fetched`: a mail already stored:
     `AlreadyKnown`, no `fetch` call.
   - `inbox_or_junk_mail_is_not_sent`: fetched as `Inbox`, then as
     `Junk`: `NotSent`, nothing stored.
-  - `fetch_error_is_returned`: `fail_next(Unavailable)`:
+  - `fetch_error_is_returned`: provider `fail_next(Unavailable { .. })`
+    (the next provider call is the fetch):
     `Err(ProcessError::Provider(Unavailable { .. }))`, nothing stored.
   - `long_body_is_cut`: a body of `BODY_MAX_CHARS + 10` characters is
     stored with `BODY_MAX_CHARS`.
-  - `removed_account_is_gone`: `insert` answers `AccountGone`:
-    `Indexed::AccountGone`.
+  - `removed_account_is_gone`: `InMemoryMails::gone(account)` before
+    the call: `Indexed::AccountGone`.
 - [ ] **Step 2: Run** `cargo test -p application index_sent`. Expected:
   FAIL (module missing).
 - [ ] **Step 3: Implement** the steps of the spec's `IndexSentMail`
@@ -247,6 +249,7 @@ impl IndexSentMail {
   (`:276-1050`), tests (helpers `complete()` `:1585`, new tests)
 - Modify: `server/crates/application/src/sync/all.rs:117-135` (sum and
   log `sent`)
+- Test: `server/crates/application/src/sync/inventory.rs` tests
 - Modify: `server/crates/app/src/sync.rs:276-301`, `:753-757`
   (`CountingProvider`, listing assertion)
 - Modify: `README.md` (configuration rows `INDEX_DAYS`,
@@ -273,21 +276,23 @@ impl IndexSentMail {
     the inbox tests do).
   - `sent_backlog_keeps_the_window_open`: `index_per_cycle` 2 and three
     sent mails: two stored, `report.backlog`, Sent days 0.
-  - `sent_listing_reconnect_ends_the_pass_after_the_inbox`: the fake
-    fails the Sent listing with `Reconnect`: the inbox mail is stored,
+  - `sent_listing_reconnect_ends_the_pass_after_the_inbox`:
+    `f.provider.fail_on("list Sent", Reconnect { .. })` (calls read
+    `list {scope:?} {since} {limit}`): the inbox mail is stored,
     the account is marked to reconnect (as the existing inbox-listing
     Reconnect test asserts).
   - `sent_listing_unavailable_ends_the_pass_after_the_inbox`: same with
-    `Unavailable`: inbox mail stored, `SyncError::ProviderUnavailable`
+    `fail_on("list Sent", Unavailable { .. })`: inbox mail stored, `SyncError::ProviderUnavailable`
     recorded.
-  - `sent_listing_not_found_is_logged_and_the_pass_goes_on`: Sent
-    listing fails with `NotFound`: inbox mail stored, no sync error
+  - `sent_listing_not_found_is_logged_and_the_pass_goes_on`:
+    `fail_on("list Sent", NotFound)`: inbox mail stored, no sync error
     recorded, Sent days unchanged; and with a full run in
     `FullPhase::LabelCheck`, the label check still runs (its counts are
     set).
-  - `ended_or_cut_pass_does_not_list_sent`: inbox listing `Reconnect`,
-    then a stop set before the Sent phase (`StopFlag` hooked after the
-    inbox fetch): no `list Sent` call.
+  - `ended_or_cut_pass_does_not_list_sent`: two cases, each with no
+    `list Sent` call: `fail_on("list Inbox", Unavailable { .. })`; and a
+    `HookedProvider` whose `on_fetch` hook stops the pass's `StopFlag`
+    while the inbox mail is fetched (the pass is cut).
   - `sent_mail_is_stored_while_the_classifier_is_paused`: classifier
     paused: the inbox mail is deferred, the sent mail stored.
   - `sent_listing_is_not_reconciled`: a stored sent row (`is_read`
@@ -297,17 +302,20 @@ impl IndexSentMail {
   - `full_pass_lists_sent_over_the_full_window`: `PassKind::Full` in
     the inventory phase: the Sent listing's `since` is
     `t0() - max(window(Inbox), window(Junk))`.
-  - `self_sent_mail_is_left_to_the_inbox_pass`: a mail listed in Sent
-    but fetched as `Inbox` (insert it with location `Inbox` and make
-    the fake list it in Sent via a `HookedProvider` or a dedicated
-    fake listing): not stored by the Sent phase, `report.sent == 0`.
+  - `self_sent_mail_is_left_to_the_inbox_pass`: a mail `s` added with
+    location `Sent` and a `HookedProvider` whose `on_fetch` hook calls
+    `provider.set_box_location("s", Location::Inbox)`, so it is listed
+    in Sent and fetched as `Inbox`: not stored, `report.sent == 0`.
   - `requested_resync_does_not_classify_sent_mails`: a stored sent row
     without a category, a full run with `classify: true` in its label
-    check phase: the classifier receives no request for it and the
-    label counts' `unclassified` is 0.
-  - `inventory_follows_sent_rows`: full pass, a stored sent row absent
-    from a complete inventory is marked gone; one present with location
-    `Folder` is located there.
+    check phase, built as the existing full-run tests of `account.rs`
+    build it: `ScriptedClassifier::requests()` is empty and the run's
+    label counts (`report.resync` counts `labels`) show no unclassified
+    mail.
+  - `inventory_follows_sent_rows`, in `sync/inventory.rs` tests with its
+    fixture: a stored `source = Sent` row absent from a complete
+    inventory is marked gone; one present with location `Folder` is
+    located there.
   - `all.rs`: the cycle total sums `sent` (extend the existing total
     test).
   - `app/src/sync.rs:753-757`: the listing assertion becomes
@@ -321,7 +329,8 @@ impl IndexSentMail {
     "sync_sent_listing_failed", error = error_code(&error), …)` and
     returns `Ok(None)` without `end_with`.
   - `run`: after the lock mirror, when `pass.end.is_none() &&
-    !pass.cut && !stop.stopped()`: `list_folder(Sent)` then, if
+    !pass.cut` (a `stop.stopped()` there sets `pass.cut`, as the folder
+    loop does): `list_folder(Sent)` then, if
     listed, `index_folder`. The Sent listing is never pushed to
     `listed` (no reconciliation).
   - `index_folder` / `batch`: the per-mail use case depends on the
