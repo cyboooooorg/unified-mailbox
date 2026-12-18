@@ -2257,7 +2257,7 @@ mod tests {
         round.unwrap();
         cycle.unwrap();
         assert!(first_provider.inventory_released.load(Ordering::SeqCst));
-        // The cycle skipped the first account: its two listings are the
+        // The cycle skipped the first account: its three listings are the
         // full pass's, one per folder.
         let since = full_since(&f);
         let lists: Vec<String> = first_provider
@@ -2270,7 +2270,8 @@ mod tests {
             lists,
             [
                 format!("list Inbox {since} 20000"),
-                format!("list Junk {since} 20000")
+                format!("list Junk {since} 20000"),
+                format!("list Sent {since} 20000")
             ]
         );
         assert_eq!(f.resync.state(first).last_done_at, Some(t0()));

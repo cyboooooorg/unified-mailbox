@@ -75,6 +75,13 @@ environment variable.
   last rejected or given up (see Processed mails). No backfill.
 - 0019 adds `resync.label_walked` (see Resync state). No backfill: a run
   in progress resumes without a mark.
+- 0021 rebuilds `mails` so `source` accepts `sent`, for the mails the
+  sync stores from the Sent folder (#30). No table references `mails`;
+  the ids are copied, so the external content search index `mails_fts`
+  is kept as it is, and the indexes and search triggers are recreated
+  unchanged. It adds the partial index `mails_sent` (on `source`, where
+  `source = 'sent'`), which the known-sender check uses to find the mails
+  the user wrote.
 - `build.rs` makes cargo rebuild the crate when a migration file is
   added, since `sqlx::migrate!` does not watch the directory on stable.
 
@@ -149,8 +156,9 @@ environment variable.
   others; `delete` takes the stored text, so such a row can still be
   removed. `insert` answers `Exists` on a primary-key clash.
 - `impl KnownSenders for Store`: `is_known` is one query. A sender is
-  known when the user wrote to it (a `sent` mail whose `recipients` JSON
-  array holds the address, compared without case), when one of its mails
+  known when the user wrote to it (a mail of `source` `sent`, wherever it
+  is now, whose `recipients` JSON array holds the address, compared
+  without case), when one of its mails
   was rescued, or when it has at least `KNOWN_MIN_MAILS` legitimate mails
   (DMARC passed, classified, category neither `spam` nor `unknown`, not
   phishing, not in junk), on any account. `exclude` leaves out the mail
@@ -201,7 +209,8 @@ environment variable.
   after`, `ORDER BY id`, `LIMIT`), gone rows included, with the same row
   mapping as `reconcile_rows`.
 - `label_rows` pages the label check's rows by id (`after < id <=
-  up_to`). `last_id` is the largest id of the account's rows in any
+  up_to`), sent mails (`source` `sent`) left out: they are never
+  classified. `last_id` is the largest id of the account's rows in any
   state, the check's `up_to`; `label_target` re-reads one row's provider
   id, location, category, gone and pending state before a label write.
 - `reconcile` is one guarded `UPDATE`: the row must still hold the

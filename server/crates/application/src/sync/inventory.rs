@@ -587,6 +587,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inventory_follows_sent_rows() {
+        let f = reconciling().await;
+        let gone = seed(&f, "s1", Location::Sent, t0() - hours(24 * 30)).await;
+        let moved = seed(&f, "s2", Location::Sent, t0() - hours(24 * 31)).await;
+        let kept = seed(&f, "s3", Location::Sent, t0() - hours(24 * 32)).await;
+        let folder = Location::Folder(FolderPath::parse("a").unwrap());
+        f.provider.remove_from_box("s1");
+        f.provider.set_box_location("s2", folder.clone());
+        let counts = done(&f).await;
+        assert_eq!(row(&f, gone).gone_since, Some(t0()));
+        assert_eq!(row(&f, moved).location, folder);
+        assert_eq!(row(&f, moved).gone_since, None);
+        assert_eq!(row(&f, kept).location, Location::Sent);
+        assert_eq!(row(&f, kept).gone_since, None);
+        assert_eq!(counts.reconciled.gone, 1);
+        assert_eq!(counts.reconciled.moved, 1);
+    }
+
+    #[tokio::test]
     async fn cut_presence_marks_nothing_gone() {
         let f = reconciling().await;
         let id = seed(&f, "m1", Location::Trash, t0() - hours(24 * 30)).await;

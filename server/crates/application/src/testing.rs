@@ -3224,6 +3224,7 @@ impl MailRepository for InMemoryMails {
                 || pending
                 || now.gone_since.is_some()
                 || now.location == Location::Trash
+                || mail.source == Location::Sent
                 || since.is_some_and(|since| mail.meta.received_at < since)
                 || after.is_some_and(|after| id.get() <= after.get())
                 || id.get() > up_to.get()
@@ -4567,6 +4568,19 @@ mod label_fakes_tests {
             .unwrap()
             .is_empty()
         );
+    }
+
+    /// A sent mail is never classified, so the label check skips it (#30).
+    #[tokio::test]
+    async fn label_rows_skip_sent_mails() {
+        let repo = InMemoryMails::new();
+        let inbox = store(&repo, "m1", Location::Inbox).await;
+        let _sent = store(&repo, "m2", Location::Sent).await;
+        let rows = repo
+            .label_rows(AccountId::new(1), None, None, MailId::new(i64::MAX), 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [inbox]);
     }
 
     #[tokio::test]

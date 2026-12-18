@@ -470,7 +470,7 @@ impl MailRepository for Store {
             "SELECT id, provider_id, message_key, location, folder_path, category, subject, \
              ai_outcome, ai_tried_at, received_at \
              FROM mails WHERE account_id = ?1 AND (?2 IS NULL OR received_at >= ?2) \
-             AND location <> 'trash' AND gone_since IS NULL \
+             AND location <> 'trash' AND source <> 'sent' AND gone_since IS NULL \
              AND action_status IS NOT 'pending' AND id > ?3 AND id <= ?4 \
              ORDER BY id LIMIT ?5",
         )
@@ -1796,6 +1796,26 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        store.close().await;
+    }
+
+    /// A sent mail is never classified, so the label check has nothing to
+    /// bring back for it (#30).
+    #[tokio::test]
+    async fn label_rows_skip_sent_mails() {
+        let (store, _dir, a) = store_with_account().await;
+        let inbox = stored_plain(&store, a, "inbox").await;
+        let mut sent = unclassified(a, "sent");
+        sent.meta.location = Location::Sent;
+        sent.source = Location::Sent;
+        let Inserted::Stored(_) = store.insert(sent, None).await.unwrap() else {
+            panic!("the sent mail is not stored");
+        };
+        let rows = store
+            .label_rows(a, None, None, MailId::new(i64::MAX), 100)
+            .await
+            .unwrap();
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [inbox]);
         store.close().await;
     }
 

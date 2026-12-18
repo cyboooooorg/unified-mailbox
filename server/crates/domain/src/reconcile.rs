@@ -44,7 +44,8 @@ impl Stored {
 pub struct Seen {
     pub provider_id: ProviderMailId,
     pub key: Option<MessageKey>,
-    /// `Inbox` or `Junk`: the folders that are listed.
+    /// `Inbox` or `Junk`: the folders that are reconciled (`Sent` is
+    /// listed apart and never reconciled).
     pub location: Location,
     /// `None` when the provider could not tell it: the stored read
     /// state is kept.

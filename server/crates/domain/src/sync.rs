@@ -7,15 +7,18 @@ use chrono::TimeDelta;
 use crate::audit::coded_enum;
 use crate::mail::Location;
 
-/// A folder the sync loop reads.
+/// A folder the sync loop reads. `Inbox` and `Junk` are reconciled
+/// against the store; `Sent` is read apart (indexed, never reconciled).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SyncFolder {
     Inbox,
     Junk,
+    Sent,
 }
 
 impl SyncFolder {
-    /// The folders in sync order: inbox, then junk.
+    /// The reconciled folders in sync order: inbox, then junk. `Sent` is
+    /// not in it: its listing is read apart and never reconciled.
     pub fn all() -> [SyncFolder; 2] {
         [SyncFolder::Inbox, SyncFolder::Junk]
     }
@@ -24,6 +27,7 @@ impl SyncFolder {
         match self {
             Self::Inbox => Location::Inbox,
             Self::Junk => Location::Junk,
+            Self::Sent => Location::Sent,
         }
     }
 }
@@ -67,17 +71,19 @@ impl SyncPolicy {
     /// the index and backfill windows is larger.
     pub fn window(&self, folder: SyncFolder) -> TimeDelta {
         let days = match folder {
-            SyncFolder::Inbox => self.index_days.max(self.backfill_days),
+            SyncFolder::Inbox | SyncFolder::Sent => self.index_days.max(self.backfill_days),
             SyncFolder::Junk => self.junk_days,
         };
         TimeDelta::days(i64::from(days))
     }
 
-    /// How far back the classifier is asked about a mail.
+    /// How far back the classifier is asked about a mail; `Sent` mail is
+    /// never classified.
     pub fn ask_window(&self, folder: SyncFolder) -> TimeDelta {
         let days = match folder {
             SyncFolder::Inbox => self.backfill_days,
             SyncFolder::Junk => self.junk_days,
+            SyncFolder::Sent => return TimeDelta::zero(),
         };
         TimeDelta::days(i64::from(days))
     }
@@ -116,6 +122,16 @@ mod tests {
         let p = policy(90, 3);
         assert_eq!(p.ask_window(SyncFolder::Inbox), TimeDelta::days(3));
         assert_eq!(p.ask_window(SyncFolder::Junk), TimeDelta::days(30));
+    }
+
+    #[test]
+    fn sent_reads_the_inbox_window_and_asks_about_nothing() {
+        let p = policy(90, 3);
+        assert_eq!(p.window(SyncFolder::Sent), p.window(SyncFolder::Inbox));
+        assert_eq!(policy(2, 7).window(SyncFolder::Sent), TimeDelta::days(7));
+        assert_eq!(p.ask_window(SyncFolder::Sent), TimeDelta::zero());
+        assert_eq!(SyncFolder::Sent.location(), Location::Sent);
+        assert_eq!(SyncFolder::all(), [SyncFolder::Inbox, SyncFolder::Junk]);
     }
 
     #[test]

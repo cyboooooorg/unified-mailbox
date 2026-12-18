@@ -305,7 +305,9 @@ pub trait MailProvider: Send + Sync {
     /// its location and read state, at most `limit` per listing the
     /// provider makes. Nothing is fetched. `complete` says what the
     /// inventory covered; a caller only trusts a missing mail when
-    /// `complete.present` is `true`. Outlook and IMAP list every folder
+    /// `complete.present` is `true`. The Sent folder is part of the
+    /// mailbox: a stored sent mail absent from a complete inventory is
+    /// pruned like any other (#30). Outlook and IMAP list every folder
     /// (#27, #28).
     async fn inventory(&self, limit: usize) -> Result<Inventory, MailProviderError>;
 
