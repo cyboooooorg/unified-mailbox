@@ -560,10 +560,16 @@ mod tests {
     fn unknown_read_state_keeps_other_updates() {
         let mut s = seen(Location::Junk);
         s.is_read = None;
+        s.provider_id = id("m2");
+        s.key = Some(key("<b@example.test>"));
         let mut st = stored(Location::Inbox);
         st.is_read = Some(true);
+        st.gone_since = Some(at(9));
         let u = update(step(&st, &s));
         assert_eq!(u.location, Some(Location::Junk));
+        assert_eq!(u.provider_id, Some(id("m2")));
+        assert_eq!(u.message_key, Some(key("<b@example.test>")));
+        assert_eq!(u.gone, Some(false));
         assert_eq!(u.is_read, None);
     }
 
