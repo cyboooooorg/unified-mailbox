@@ -191,7 +191,9 @@ impl GmailProvider {
     }
 
     /// A listing of `query`, with the read state from a second listing
-    /// of the unread ones.
+    /// of the unread ones, under the same limit. An id in that listing
+    /// is unread; an id absent from it is read when it was listed to
+    /// its end, unknown (`None`) when it was cut.
     async fn listing(&self, query: ListQuery, limit: usize) -> Result<Listing, MailProviderError> {
         let (ids, complete) = self.list_ids(&query, limit).await?;
         let unread_query = ListQuery {
@@ -202,7 +204,7 @@ impl GmailProvider {
             label_id: None,
             include_spam_trash: query.include_spam_trash,
         };
-        let (unread, _) = self.list_ids(&unread_query, limit).await?;
+        let (unread, unread_complete) = self.list_ids(&unread_query, limit).await?;
         let unread: HashSet<&str> = unread.iter().map(String::as_str).collect();
         let items = ids
             .iter()
@@ -210,7 +212,13 @@ impl GmailProvider {
                 Some(Listed {
                     id: ProviderMailId::new(id.as_str()).ok()?,
                     key: None,
-                    is_read: Some(!unread.contains(id.as_str())),
+                    is_read: if unread.contains(id.as_str()) {
+                        Some(false)
+                    } else if unread_complete {
+                        Some(true)
+                    } else {
+                        None
+                    },
                 })
             })
             .collect();
