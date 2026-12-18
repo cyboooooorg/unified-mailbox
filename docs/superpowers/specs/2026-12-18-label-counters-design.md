@@ -247,9 +247,9 @@ and the decisions above.
     checkpoint does not recount).
 - `application` (resync job): one account cut over two passes counts 1;
   two accounts cut count 2; a new job counts the same account again.
-- `gmail`: a test pinning that `set_tag_many` reports `Ok` on a 204
-  whatever the ids (the observed behavior), next to the existing
-  `batchModify` tests.
+- `gmail`: no new test. `set_tag_many_sends_one_batch_modify` already
+  pins `Ok` on Gmail's 204, and a mock cannot tell an existing id from
+  a missing one; the observed behavior is stated in the docs.
 
 ## Documentation
 
