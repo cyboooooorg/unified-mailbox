@@ -113,6 +113,13 @@ or left a tag label unread, so a caller does not read a mail absent
 from the listing as untagged. A mail under several `Mailbot/*` labels is
 returned once, with the key of each.
 
+`list(scope, since, limit)` lists the ids of a folder since a date, then
+the unread ones under the same query and limit, without fetching a
+mail. An id in the unread listing is unread; one absent from it is read
+when that listing was read to its end, and its read state is unknown
+when the listing was cut (a mail that arrived between the two calls can
+push one over the limit): the caller keeps the read state it stored.
+
 `inventory(limit)` lists every message id of the mailbox with its place
 and read state, without fetching a mail: one `messages.list` per
 location label (inbox, spam, trash, sent, each user label, the label

@@ -267,9 +267,11 @@ sync.
   is fully read): the mailbox wins. A stored mail read, unread or moved
   between the inbox and the junk folder in the webmail (or any other
   mail client) takes that state; one moved back from junk to the inbox
-  is marked `rescued`. A mail that left both folders, when neither
-  listing was cut, is looked up in the mailbox: it takes its real place
-  (archive, a folder, trash), or is marked gone when the mailbox no
+  is marked `rescued`. A read state the mailbox could not tell (a cut
+  Gmail unread listing) is kept as stored. A mail that left both
+  folders, when neither listing was cut, is looked up in the mailbox: it
+  takes its real place (archive, a folder, trash), or is marked gone
+  when the mailbox no
   longer has it (deleted for good; it is not looked up again, and comes
   back if it is listed again). A move is logged in the audit log by the
   `mailbox` actor (`moved`, `rescued`); a read state is not. A change

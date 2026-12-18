@@ -210,12 +210,49 @@ async fn unread_listing_has_the_same_limit() {
 
     let listing = provider.list(ListScope::Inbox, since(), 2).await.unwrap();
 
-    let read: Vec<(&str, bool)> = listing
+    let read: Vec<(&str, Option<bool>)> = listing
         .items
         .iter()
         .map(|i| (i.id.as_str(), i.is_read))
         .collect();
-    assert_eq!(read, [("a", false), ("b", true)]);
+    // `b` is absent from an unread listing cut at `u2`: unknown.
+    assert_eq!(read, [("a", Some(false)), ("b", None)]);
+    assert!(!listing.complete);
+}
+
+#[tokio::test]
+async fn cut_all_ids_with_complete_unread_listing_knows_read() {
+    // The all-ids listing is cut, the unread listing is read to its end:
+    // a listed id absent from it is read.
+    let env = env().await;
+    let provider = open(&env).await;
+    let q = format!("in:inbox after:{SINCE}");
+    let unread_q = format!("{q} is:unread");
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param("q", q.as_str()))
+        .and(query_param("maxResults", "2"))
+        .respond_with(json(200, &ids_with_token(&["a", "b"], "p2")))
+        .expect(1)
+        .mount(&env.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param("q", unread_q.as_str()))
+        .and(query_param("maxResults", "2"))
+        .respond_with(json(200, &ids(&["a"])))
+        .expect(1)
+        .mount(&env.server)
+        .await;
+
+    let listing = provider.list(ListScope::Inbox, since(), 2).await.unwrap();
+
+    let read: Vec<(&str, Option<bool>)> = listing
+        .items
+        .iter()
+        .map(|i| (i.id.as_str(), i.is_read))
+        .collect();
+    assert_eq!(read, [("a", Some(false)), ("b", Some(true))]);
     assert!(!listing.complete);
 }
 
@@ -310,12 +347,15 @@ async fn list_marks_unread_from_second_listing() {
 
     let listing = provider.list(ListScope::Inbox, since(), 10).await.unwrap();
 
-    let read: Vec<(&str, bool)> = listing
+    let read: Vec<(&str, Option<bool>)> = listing
         .items
         .iter()
         .map(|i| (i.id.as_str(), i.is_read))
         .collect();
-    assert_eq!(read, [("a", true), ("b", false), ("c", true)]);
+    assert_eq!(
+        read,
+        [("a", Some(true)), ("b", Some(false)), ("c", Some(true))]
+    );
     assert!(listing.items.iter().all(|i| i.key.is_none()));
 }
 

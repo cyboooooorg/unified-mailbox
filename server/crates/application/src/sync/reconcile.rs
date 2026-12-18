@@ -329,7 +329,7 @@ mod tests {
                     .map(|(id, is_read)| Listed {
                         id: ProviderMailId::new(*id).unwrap(),
                         key: None,
-                        is_read: *is_read,
+                        is_read: Some(*is_read),
                     })
                     .collect(),
                 complete: true,

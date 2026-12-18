@@ -289,7 +289,7 @@ pub(crate) mod tests {
                     .map(|id| Listed {
                         id: ProviderMailId::new(*id).unwrap(),
                         key: None,
-                        is_read: false,
+                        is_read: Some(false),
                     })
                     .collect(),
                 _ => Vec::new(),
