@@ -558,8 +558,10 @@ impl MailProvider for GmailProvider {
                 note(&mut seen, &mut labels_of, id, Some(label));
             }
         }
+        // Drafts and chats are not mail: left out so the history pass
+        // does not read them as archived mail.
         let all = ListQuery {
-            q: None,
+            q: Some("-in:drafts -in:chats".to_owned()),
             label_id: None,
             include_spam_trash: true,
         };

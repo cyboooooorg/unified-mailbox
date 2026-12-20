@@ -395,11 +395,37 @@ async fn mount_all_ids(server: &MockServer, mails: &[&str], cut: bool) {
     Mock::given(method("GET"))
         .and(path(LIST_PATH))
         .and(query_param_is_missing("labelIds"))
-        .and(query_param_is_missing("q"))
+        .and(query_param("q", "-in:drafts -in:chats"))
         .and(query_param("includeSpamTrash", "true"))
         .respond_with(json(200, &body))
         .mount(server)
         .await;
+}
+
+#[tokio::test]
+async fn inventory_leaves_out_drafts_and_chats() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+    // The all-mail listing matches only with the exclusion query: a
+    // draft or chat must not reach the inventory as an archived mail.
+    // Mounted before the label listings: wiremock serves the first match.
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param_is_missing("labelIds"))
+        .and(query_param("q", "-in:drafts -in:chats"))
+        .and(query_param("includeSpamTrash", "true"))
+        .respond_with(json(200, &ids(&["m6"])))
+        .expect(1)
+        .mount(&env.server)
+        .await;
+    mount_empty_label_listings(&env.server).await;
+
+    let inventory = provider.inventory(100).await.unwrap();
+
+    assert_eq!(inventory.mails.len(), 1);
+    assert_eq!(inventory.mails[0].provider_id.as_str(), "m6");
+    assert!(inventory.complete.present);
 }
 
 #[tokio::test]
