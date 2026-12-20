@@ -307,7 +307,11 @@ All paths below are relative to `server/crates/` unless they start with
 - [ ] **Step 2: Run** `cargo test -p application index_history`: FAIL.
 - [ ] **Step 3: Implement** in the order of the spec (exists, fetch,
   location guard, inbox window guard against `deps.clock.now()`, live
-  tags from `deps.tags.list()`, insert). No audit entry.
+  tags from `deps.tags.list()`, insert). An adopted tag stores what
+  `ProcessMail` stores for one (`process_mail.rs:128-133`): category,
+  `AiOutcome::Adopted`, no classification, no usage; `classified_at`
+  and `ai_tried_at` as `ProcessMail` sets them for that case. No
+  action, no audit entry.
 - [ ] **Step 4: Run** `cargo test -p application index_history`: PASS.
 - [ ] **Step 5: Commit** `feat: store a history mail without Claude`
 
@@ -324,7 +328,9 @@ All paths below are relative to `server/crates/` unless they start with
 
 - Consumes: Tasks 1, 2, 3, 5; `StartJob`, `RunningJob`, `Progress`
   (`set_total`, `step`, `count`, `flush`); `INVENTORY_LIMIT`; provider
-  opening as in `sync/account.rs:548-570`.
+  opening as in `sync/account.rs:548-570` (`Ok(None)` and
+  `CredentialsError::Undecryptable`: `Aborted(Reconnect)`;
+  `CredentialsError::Repository`: `Err`).
 - Produces:
   - `SyncRuntime.history: Mutex<HashMap<AccountId, JobId>>`, the
     running history job per account, with
@@ -338,8 +344,8 @@ All paths below are relative to `server/crates/` unless they start with
 
   Behavior, in order: `start_history(now)` (false: `Stopped`); start the
   job (`total None`), insert into `SyncRuntime.history`, publish
-  `AccountsChanged`; open the provider (no credentials:
-  `Aborted(Reconnect)`; open error mapped as below); `inventory`; keep
+  `AccountsChanged`; open the provider (credentials as above, open
+  error mapped as below); `inventory`; keep
   `Inbox | Archive | Folder(_)` items, drop `location: None`; `known`
   in pages of 1,000 ids, counted in `known`; `set_total`; chunks of 25,
   each starting with the stop signal and an `accounts.get` (gone or
@@ -347,9 +353,11 @@ All paths below are relative to `server/crates/` unless they start with
   `record_history(chunk_stored, None, None)`. End: `record_history(0,
   Some(now), code)` for `Complete` (code `ListingCut` when
   `!complete.present || !complete.locations`, else `MailsFailed` when
-  any failed, else `None`), `record_history(0, None, Some(code))` for
-  `Aborted`; nothing for `Stopped`. Job: `finish(Ok)`,
-  `finish(Err(JobError(code.as_str())))`, or `interrupt()`. Remove from
+  any failed, else `None`), `record_history(n, None, Some(code))` for
+  `Aborted`, where `n` is the mails stored in the cut chunk and not
+  recorded yet; nothing for `Stopped` (it is only seen at a checkpoint,
+  after the chunk was recorded). Job: `finish(Ok(()))`,
+  `finish(Err(JobError(code.as_str().to_owned())))`, or `interrupt()`. Remove from
   `SyncRuntime.history` and publish `AccountsChanged` on every end.
 
   Error mapping: `Reconnect` → `reconnect`, `Unavailable` →
@@ -357,7 +365,9 @@ All paths below are relative to `server/crates/` unless they start with
   per mail `NotFound` → skipped, `Rejected`/`Failed` → failed and the
   streak grows, 10 in a row → `too_many_failures`; `Reconnect` or
   `Unavailable` on a fetch aborts with that code. A storage error ends
-  the pass with `Err`, after interrupting the job and clearing the map.
+  the pass with `Err`, after finishing the job as failed (`storage`)
+  and clearing the map; no history code is written, so the loop tries
+  again at its next round.
 
 - [ ] **Step 1: Tests** (`FakeMailProvider`, `InMemoryAccounts`,
   `InMemoryMails`, `InMemoryJobs`, `RecordingBus`, `StopFlag`), one
@@ -368,9 +378,9 @@ All paths below are relative to `server/crates/` unless they start with
     `done_at` now, `indexed 3`.
   - `failed_mail_still_completes`: `fail_on("fetch m2", Failed)`:
     `Complete`, `MailsFailed`, job `failed 1`.
-  - `ten_failures_in_a_row_abort`: 10 failing then 1 good:
-    `Aborted(TooManyFailures)`, `done_at` unchanged, job `failed`
-    status.
+  - `ten_failures_in_a_row_abort`: 2 good, then 10 failing, then 1
+    good: `Aborted(TooManyFailures)`, `done_at` unchanged, `indexed 2`
+    (the cut chunk is recorded), job status `failed`.
   - `failures_with_a_success_between_do_not_abort`: 9 failing, 1 good,
     9 failing: `Complete`.
   - `reconnect_aborts_without_marking_the_account`: fetch `Reconnect`:
@@ -390,7 +400,8 @@ All paths below are relative to `server/crates/` unless they start with
   - `switch_off_then_on_before_the_checkpoint_goes_on`: hooks turn it
     off at the 10th fetch and on at the 20th: `Complete`, 30 stored.
   - `removed_account_stops`: hook removes the account at the 10th
-    fetch: `Stopped`, no history write after the first chunk.
+    fetch: `Stopped` at the next checkpoint, no fetch after the 25th,
+    job `interrupted`.
   - `stop_signal_stops`: hook calls `StopFlag::stop()` at the 10th
     fetch: 25 stored, `Stopped`, job `interrupted`, then
     `history(id).next_run(true, now)` is now.
@@ -415,9 +426,12 @@ All paths below are relative to `server/crates/` unless they start with
 - Modify: `application/src/deps.rs` (field),
   `application/src/accounts/set_history.rs`,
   `application/src/accounts/list_accounts.rs`, every `Deps { .. }`
-  literal (`grep -rn "resync_waker:" server/crates`, 21 places; tests
-  get `RecordingWaker::new()`, `app/src/main.rs` gets a `NotifyWaker`
-  in Task 8)
+  literal (`grep -rn "resync_waker:" server/crates`, 21 places plus
+  those Tasks 5 and 6 added; tests get `RecordingWaker::new()`),
+  `app/src/main.rs` (`let history_wake = Arc::new(Notify::new());` next
+  to `sync_wake`, and `history_waker:
+  Arc::new(system::NotifyWaker(history_wake.clone()))`; Task 8 hands
+  `history_wake` to the loop)
 
 **Interfaces:**
 
@@ -428,6 +442,9 @@ All paths below are relative to `server/crates/` unless they start with
     `application/src/history/mod.rs`, with `pub fn history_view(deps:
     &Deps, account: &Account) -> HistoryView`.
   - `AccountList.history: HashMap<AccountId, HistoryView>`.
+  - `history_view`: `job` from `deps.sync.history_job`; `next_run_at`
+    is `None` while a job runs, else `state.next_run(enabled,
+    deps.clock.now())`.
   - `SetHistory::execute` returns `Result<(Account, Option<PruneState>,
     HistoryView), HistoryError>`; the returned account carries the reset
     state (re-read after the write).
@@ -439,7 +456,8 @@ All paths below are relative to `server/crates/` unless they start with
     wake; off again: no new wake, no event.
   - `history_view_reports_next_run_and_job`: never run, enabled:
     `next_run_at` now, `job None`; with `SyncRuntime.history` holding a
-    job: `job Some`.
+    job: `job Some`, `next_run_at None` (a running pass has no next
+    run); disabled: `next_run_at None`.
   - `list_accounts_carries_history_views`.
 - [ ] **Step 2: Run** `cargo test -p application accounts`: FAIL.
 - [ ] **Step 3: Implement.** Add the field to every literal first
@@ -452,9 +470,9 @@ All paths below are relative to `server/crates/` unless they start with
 **Files:**
 
 - Create: `app/src/history.rs`
-- Modify: `app/src/main.rs` (150-187, 308-340: a third `Notify`,
-  `history_waker`, `spawn_history`, join and panic warning; `serve`
-  signature), `app/src/lib.rs` or module list if any
+- Modify: `app/src/main.rs` (`mod history;` next to `mod sync;`;
+  `serve` takes `history_wake`; 308-340: `spawn_history`, join and
+  panic warning)
 
 **Interfaces:**
 
@@ -466,9 +484,11 @@ All paths below are relative to `server/crates/` unless they start with
   Loop: list accounts; for each in id order whose `next_run(enabled,
   now) <= now`, run `IndexHistory` (a `RepositoryError` is logged with
   code `history_pass_failed` and the account id, never mail data);
-  then wait until the earliest future `next_run`, at most 60 s
-  (`HISTORY_TICK`), or a `notify`, or shutdown. Each pass logs
-  `info!` at its end with the account id, the end and the counts.
+  then always wait, until the earliest `next_run` still in the future,
+  at most 60 s (`HISTORY_TICK`), or a `notify`, or shutdown; an
+  account still due (after a storage error) waits the full tick. Each
+  pass logs `info!` at its end with the account id and the
+  `HistoryEnd` (the counts are in the job).
 
 - [ ] **Step 1: Tests** in `app/src/history.rs` (tokio test, fakes from
   `application::testing`):
