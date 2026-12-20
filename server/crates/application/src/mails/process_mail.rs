@@ -290,7 +290,7 @@ impl ProcessMail {
 
 /// The live tag a mail already carries, whatever its case and however old
 /// the mail is: the user, or an earlier run, sorted it.
-fn adopted(carried: Option<&str>, live: &[Tag]) -> Option<TagKey> {
+pub(crate) fn adopted(carried: Option<&str>, live: &[Tag]) -> Option<TagKey> {
     let carried = carried?.trim();
     live.iter()
         .find(|tag| tag.key.as_str().eq_ignore_ascii_case(carried))
