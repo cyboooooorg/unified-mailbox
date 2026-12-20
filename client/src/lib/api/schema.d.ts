@@ -493,6 +493,11 @@ export interface components {
             created_at: string;
             /** @description The address the provider granted, lowercased. */
             email: string;
+            /**
+             * @description Where the import of the account's history stands. Always present,
+             *     whether `history_enabled` is on or not.
+             */
+            history: components["schemas"]["HistoryDto"];
             /** @description Whether the mail received before the connection is imported too. */
             history_enabled: boolean;
             /** Format: int64 */
@@ -774,6 +779,40 @@ export interface components {
         };
         /** @enum {string} */
         HealthStatus: "ok";
+        /** @description How the import of an account's history stands. */
+        HistoryDto: {
+            /**
+             * Format: date-time
+             * @description Always present: end of the last complete pass.
+             */
+            done_at: string | null;
+            /** @description Always present: the problem met by the last pass, or `null`. */
+            error: null | ("reconnect" | "unavailable" | "listing_failed" | "too_many_failures" | "mails_failed" | "listing_cut");
+            /**
+             * Format: int64
+             * @description Mails stored by history passes, all passes summed.
+             */
+            indexed: number;
+            /**
+             * Format: int64
+             * @description The running pass's job, to follow on SSE. Always present, `null`
+             *     when no pass runs.
+             */
+            job_id: number | null;
+            /**
+             * Format: date-time
+             * @description Always present: start of the last pass, complete or not.
+             */
+            last_run_at: string | null;
+            /**
+             * Format: date-time
+             * @description Always present: when the next pass is due. `null` while a pass
+             *     runs or when the switch is off.
+             */
+            next_run_at: string | null;
+            /** @description A pass runs now. */
+            running: boolean;
+        };
         /** @description Turns the import of an account's history on or off. */
         HistoryRequest: {
             enabled: boolean;

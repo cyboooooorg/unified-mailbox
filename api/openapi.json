@@ -1891,7 +1891,8 @@
           "history_enabled",
           "created_at",
           "last_sync_at",
-          "prune"
+          "prune",
+          "history"
         ],
         "properties": {
           "created_at": {
@@ -1901,6 +1902,10 @@
           "email": {
             "type": "string",
             "description": "The address the provider granted, lowercased."
+          },
+          "history": {
+            "$ref": "#/components/schemas/HistoryDto",
+            "description": "Where the import of the account's history stands. Always present,\nwhether `history_enabled` is on or not."
           },
           "history_enabled": {
             "type": "boolean",
@@ -2570,6 +2575,83 @@
         "enum": [
           "ok"
         ]
+      },
+      "HistoryDto": {
+        "type": "object",
+        "description": "How the import of an account's history stands.",
+        "required": [
+          "running",
+          "job_id",
+          "indexed",
+          "last_run_at",
+          "done_at",
+          "next_run_at",
+          "error"
+        ],
+        "properties": {
+          "done_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Always present: end of the last complete pass."
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "string",
+                "description": "The code of the problem met by the last history pass. An open set:\nshow a generic message for an unknown code.",
+                "enum": [
+                  "reconnect",
+                  "unavailable",
+                  "listing_failed",
+                  "too_many_failures",
+                  "mails_failed",
+                  "listing_cut"
+                ]
+              }
+            ],
+            "description": "Always present: the problem met by the last pass, or `null`."
+          },
+          "indexed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Mails stored by history passes, all passes summed.",
+            "minimum": 0
+          },
+          "job_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The running pass's job, to follow on SSE. Always present, `null`\nwhen no pass runs."
+          },
+          "last_run_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Always present: start of the last pass, complete or not."
+          },
+          "next_run_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Always present: when the next pass is due. `null` while a pass\nruns or when the switch is off."
+          },
+          "running": {
+            "type": "boolean",
+            "description": "A pass runs now."
+          }
+        }
       },
       "HistoryRequest": {
         "type": "object",

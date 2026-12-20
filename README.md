@@ -194,6 +194,14 @@ reconnect and every `resync`, it reloads what it shows (and calls
 `GET /jobs/{id}` for a job it follows): events only tell what changed
 since.
 
+A `history_index` job follows a pass of the history import (see History
+under Sync): one job per pass and account, `total` is the number of
+listed mails not stored yet, `done` the mails handled, `failed` the
+mails that could not be fetched, and `counters` holds `indexed`
+(stored), `skipped` (left to the sync pass because they are inside its
+window, or gone from the mailbox since the listing) and `known` (stored
+by the sync pass since the listing).
+
 A job does not survive a restart. At startup, the jobs that were running
 become `interrupted` with their `finished_at` set. Finished jobs are
 kept for 30 days, then deleted.
@@ -559,6 +567,41 @@ synced: the Sent folder; push instead of polling. What changed in the webmail to
 to mails outside the inbox and the junk folder, is picked up by the next
 full resync, within `RESYNC_INTERVAL_HOURS`, or at once on request.
 
+#### History
+
+By default the sync pass reads only recent mail: the inbox and the
+Sent folder over the index window, the junk folder over its own. The
+history switch of an account (`history_enabled`, off by default, one
+per account) adds a background task that indexes the rest, so search
+and the unified mailbox know the whole mailbox: the inbox older than
+the window, the archive, and the user's folders or labels. Sent,
+drafts, chats, junk and trash are not in its scope.
+
+- It lists the whole mailbox on each pass and stores the mails it does
+  not know yet, with their read state and location as in the mailbox.
+  It never calls Claude, applies no rule or action, writes nothing to
+  the mailbox and adds no audit entry per mail; a live Mailbot tag on
+  the mail is adopted as its category, otherwise it has none.
+- A pass runs to the end, one account at a time, then again a day after
+  it ended, to catch the mail a provider filter files straight into a
+  label. A pass that failed is tried again 30 minutes after it started.
+  A pass interrupted by a restart runs again at once.
+- It runs apart from the sync cycle and ignores both the sync pause and
+  the dry-run mode: only its own switch stops it. Switching off stops
+  the pass at its next checkpoint (every 25 mails) and deletes nothing.
+- The first pass on a large mailbox can take hours and makes the
+  database grow, which is why the switch is off by default.
+- `history` in each account tells where it stands: `running` and
+  `job_id` (the pass's `history_index` job, see Jobs and events),
+  `indexed` (mails stored by history passes, all passes summed),
+  `last_run_at`, `done_at`, `next_run_at` (`null` while a pass runs or
+  when the switch is off) and `error`: `null`, or one of
+  `reconnect`, `unavailable`, `listing_failed`, `too_many_failures`
+  (the pass was aborted), `mails_failed` (the pass completed, but some
+  mails could not be fetched; they are retried the next day) and
+  `listing_cut` (the mailbox has more than 500,000 mails: what was
+  listed is indexed).
+
 ### Classify on a Claude subscription
 
 With `CLASSIFIER_BACKEND=claude-code`, the server classifies through the
@@ -639,7 +682,9 @@ the bearer token.
   job follows the usual `/jobs/{id}` and event stream; if the server
   stops before it ends, the next start resumes the removal as a new job.
 - `PUT /accounts/{id}/history` with `{"enabled": true}` turns the
-  import of the account's older mail on or off.
+  import of the account's older mail on or off (see History under
+  Sync). Sending `true` to an account already on also starts a new
+  pass at once. The answer is the account, with its `history` state.
 
 After consent, Google sends the browser to
 `GET /oauth/google/callback`, outside `/api/v1`: it needs no token and
