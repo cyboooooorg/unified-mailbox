@@ -182,8 +182,9 @@ the end of the mailbox, which a per-cycle quota and a per-folder
   store the same mails: the sync pass lists only Inbox, Junk and Sent
   inside its window, and the history pass skips those. In the rare
   race (a mail moved into the inbox between the two reads), the
-  history insert hits `UNIQUE (account_id, provider_id)`: it checks
-  `mails.exists` again and counts the mail as known. Mailbot's history
+  history insert hits `UNIQUE (account_id, provider_id)`, which
+  `MailRepository::insert` already reports as `Inserted::AlreadyKnown`:
+  the mail counts as known. Mailbot's history
   ran outside the sync's `api_lock` too.
 - A provider error of kind `Reconnect` or `Unavailable` aborts the pass
   with that error code; the history pass does not mark the account (the
@@ -230,14 +231,15 @@ the end of the mailbox, which a per-cycle quota and a per-folder
       pub run_at: Option<DateTime<Utc>>,
       /// End of the last complete pass.
       pub done_at: Option<DateTime<Utc>>,
-      pub error: Option<HistoryError>,
+      pub error: Option<HistoryErrorCode>,
       /// Mails stored by history passes, all passes summed.
       pub indexed: u64,
   }
   ```
 
-  `HistoryError` is a closed enum of the codes above, with `as_str` and
-  `parse`.
+  `HistoryErrorCode` is a closed enum of the codes above, with `as_str`
+  and `parse` (`application` already has a `HistoryError`, the
+  `SetHistory` error).
 - `HistoryState::next_run(enabled, now) -> Option<DateTime<Utc>>`: the
   due rule, pure, with the constants `HISTORY_RESCAN` (1 day) and
   `HISTORY_RETRY` (30 minutes), in this order:
@@ -258,7 +260,7 @@ the end of the mailbox, which a per-cycle quota and a per-folder
     previous value. Off: only the switch.
   - `start_history(account, at)`: `run_at = at`, `error = None`.
   - `record_history(account, indexed: u64, done_at: Option<..>,
-    error: Option<HistoryError>)`: adds `indexed` to the total, sets
+    error: Option<HistoryErrorCode>)`: adds `indexed` to the total, sets
     `done_at` when given, sets the error. Called at each checkpoint
     (with `indexed` only) and at the end of the pass.
   - Names are the builder's.
@@ -318,12 +320,15 @@ The tag adoption shares `ProcessMail`'s `adopted` helper.
    builder's), `record_history` with the chunk's count, update the job.
    No account lock (Changed from Mailbot).
 4. 10 fetch errors in a row: abort, `too_many_failures`. A `Reconnect`
-   or `Unavailable` error: abort with that code. `Gone` or `NotFound`:
-   counted as skipped, not failed.
+   or `Unavailable` error: abort with that code. `NotFound` (the mail
+   left the mailbox since the listing): counted as skipped, not failed.
+   `Rejected` and `Failed`: counted as failed.
 5. End: complete when every chunk ran. `record_history` with
    `done_at = now` and `mails_failed` or `listing_cut` when they apply.
    The job succeeds; an aborted pass fails its job, a stopped one
-   (switch off, shutdown, account gone) is interrupted. Publish
+   (switch off, shutdown, account gone) is interrupted through a new
+   `RunningJob::interrupt`, since `finish` only knows `Succeeded` and
+   `Failed`. Publish
    `Event::AccountsChanged`.
 
 Job counters: `indexed`, `skipped`, `known` (listed but already
@@ -376,7 +381,9 @@ Expected behavior from Mailbot and this spec.
   `mails_failed`, a day after too; aborted with an error, 30 minutes
   after `run_at`; stopped without error, now; a pass complete then a
   later aborted one (`done_at` older than `run_at`), 30 minutes after
-  `run_at`. `HistoryError` round-trip, an unknown code rejected.
+  `run_at`. `HistoryErrorCode` round-trip, an unknown code rejected.
+- `jobs`: `RunningJob::interrupt` saves and publishes the job as
+  `interrupted`.
 - `IndexHistoryMail` (fakes): an archived mail stored read state and
   location as fetched, `source` inbox, `NotAsked`, no audit entry; a
   live tag adopted, a dead tag ignored; an old inbox mail stored; an
@@ -392,6 +399,7 @@ Expected behavior from Mailbot and this spec.
     unchanged; 9 then a success then 9: complete;
   - `Reconnect` and `Unavailable`: aborted with the code, the account's
     `last_error` untouched;
+  - a fetch `NotFound`: skipped, not failed;
   - inventory error: `listing_failed`; cut inventory: complete,
     `listing_cut`;
   - switch off between two chunks: stops at the checkpoint, not
