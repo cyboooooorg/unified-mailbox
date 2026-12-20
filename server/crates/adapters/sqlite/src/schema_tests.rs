@@ -1281,3 +1281,20 @@ async fn migration_0020_adds_an_empty_failure_mark() {
     assert_eq!(marks, 0);
     store.close().await;
 }
+
+#[tokio::test]
+async fn migration_0022_adds_history_columns() {
+    let (store, _dir) = test_store().await;
+    let id = account(store.write(), "gmail", "a@example.test")
+        .await
+        .unwrap();
+    let row: (Option<String>, Option<String>, Option<String>, i64) = sqlx::query_as(
+        "SELECT history_run_at, history_done_at, history_error, history_indexed \
+         FROM accounts WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(store.read())
+    .await
+    .unwrap();
+    assert_eq!(row, (None, None, None, 0));
+}

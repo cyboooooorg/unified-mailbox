@@ -1145,6 +1145,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn set_history_on_resets_the_history_state() {
+        let f = fixture();
+        let id = f.connect("alice@example.com", "token-a").await;
+        let set = SetHistory::new(f.deps.clone());
+        set.execute(id, true, &actor()).await.unwrap();
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let code = Some(domain::HistoryErrorCode::MailsFailed);
+        assert!(f.accounts.start_history(id, at).await.unwrap());
+        assert!(
+            f.accounts
+                .record_history(id, 7, Some(at), code)
+                .await
+                .unwrap()
+        );
+        assert_eq!(f.accounts.history(id).done_at, Some(at));
+
+        set.execute(id, true, &actor()).await.unwrap();
+        let history = f.accounts.history(id);
+        assert_eq!(history.done_at, None);
+        assert_eq!(history.error, None);
+        assert_eq!(history.indexed, 7);
+        assert_eq!(history.run_at, Some(at));
+    }
+
+    #[tokio::test]
     async fn set_history_of_unknown_or_removing_is_not_found() {
         let f = fixture();
         let set = SetHistory::new(f.deps.clone());

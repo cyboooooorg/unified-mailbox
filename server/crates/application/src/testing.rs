@@ -3622,6 +3622,15 @@ impl InMemoryAccounts {
         }
     }
 
+    /// The history state of an account, the default for an unknown id.
+    pub fn history(&self, id: AccountId) -> domain::HistoryState {
+        self.0
+            .lock()
+            .unwrap()
+            .row(id)
+            .map_or_else(domain::HistoryState::default, |r| r.account.history.clone())
+    }
+
     /// The audit entries written, in order, as the repository stored them.
     pub fn audit(&self) -> Vec<AuditEntry> {
         self.0.lock().unwrap().audit.clone()
@@ -3872,6 +3881,10 @@ impl ports::AccountRepository for InMemoryAccounts {
             return Ok(None);
         };
         let previous = row.account.history_enabled;
+        if enabled {
+            row.account.history.done_at = None;
+            row.account.history.error = None;
+        }
         if previous == enabled {
             return Ok(Some(previous));
         }
@@ -3883,6 +3896,42 @@ impl ports::AccountRepository for InMemoryAccounts {
         )]));
         s.audit.push(audit);
         Ok(Some(previous))
+    }
+
+    async fn start_history(
+        &self,
+        id: AccountId,
+        at: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        let Some(row) = s.row(id).filter(|r| !r.removing) else {
+            return Ok(false);
+        };
+        row.account.history.run_at = Some(at);
+        row.account.history.error = None;
+        Ok(true)
+    }
+
+    async fn record_history(
+        &self,
+        id: AccountId,
+        indexed: u64,
+        done_at: Option<DateTime<Utc>>,
+        error: Option<domain::HistoryErrorCode>,
+    ) -> Result<bool, RepositoryError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        let Some(row) = s.row(id).filter(|r| !r.removing) else {
+            return Ok(false);
+        };
+        let history = &mut row.account.history;
+        history.indexed += indexed;
+        if done_at.is_some() {
+            history.done_at = done_at;
+        }
+        history.error = error;
+        Ok(true)
     }
 }
 

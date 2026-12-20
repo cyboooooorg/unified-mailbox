@@ -25,7 +25,8 @@ fn corrupt(what: &str) -> RepositoryError {
 }
 
 const COLUMNS: &str = "id, provider, email, credentials IS NULL AS no_credentials, last_error, \
-                       history_enabled, created_at, last_sync_at";
+                       history_enabled, history_run_at, history_done_at, history_error, \
+                       history_indexed, created_at, last_sync_at";
 
 fn account_from_row(row: &SqliteRow) -> Result<Account, RepositoryError> {
     let build = || -> Option<Account> {
@@ -40,6 +41,22 @@ fn account_from_row(row: &SqliteRow) -> Result<Account, RepositoryError> {
             Some(raw) => Some(from_db(&raw)?),
             None => None,
         };
+        let time = |column: &str| -> Option<Option<DateTime<Utc>>> {
+            match row.try_get::<Option<String>, _>(column).ok()? {
+                Some(raw) => Some(Some(from_db(&raw)?)),
+                None => Some(None),
+            }
+        };
+        let error = match row.try_get::<Option<String>, _>("history_error").ok()? {
+            Some(raw) => Some(domain::HistoryErrorCode::parse(&raw)?),
+            None => None,
+        };
+        let history = domain::HistoryState {
+            run_at: time("history_run_at")?,
+            done_at: time("history_done_at")?,
+            error,
+            indexed: u64::try_from(row.try_get::<i64, _>("history_indexed").ok()?).ok()?,
+        };
         Some(Account {
             id: AccountId::new(row.try_get("id").ok()?),
             provider,
@@ -47,7 +64,7 @@ fn account_from_row(row: &SqliteRow) -> Result<Account, RepositoryError> {
             status,
             last_error: row.try_get("last_error").ok()?,
             history_enabled: row.try_get("history_enabled").ok()?,
-            history: domain::HistoryState::default(),
+            history,
             created_at: from_db(row.try_get::<&str, _>("created_at").ok()?)?,
             last_sync_at,
         })
@@ -313,13 +330,20 @@ impl AccountRepository for Store {
         let Some(previous) = previous else {
             return Ok(None);
         };
+        let reset = if enabled {
+            ", history_done_at = NULL, history_error = NULL"
+        } else {
+            ""
+        };
+        sqlx::query(&format!(
+            "UPDATE accounts SET history_enabled = ?{reset} WHERE id = ?"
+        ))
+        .bind(enabled)
+        .bind(id.get())
+        .execute(&mut *tx)
+        .await
+        .map_err(fail)?;
         if previous != enabled {
-            sqlx::query("UPDATE accounts SET history_enabled = ? WHERE id = ?")
-                .bind(enabled)
-                .bind(id.get())
-                .execute(&mut *tx)
-                .await
-                .map_err(fail)?;
             audit.changes = Some(Changes::diff([(
                 "history_enabled",
                 AuditValue::from(previous),
@@ -329,6 +353,46 @@ impl AccountRepository for Store {
         }
         tx.commit().await.map_err(fail)?;
         Ok(Some(previous))
+    }
+
+    async fn start_history(
+        &self,
+        id: AccountId,
+        at: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let done = sqlx::query(
+            "UPDATE accounts SET history_run_at = ?, history_error = NULL \
+             WHERE id = ? AND removing_at IS NULL",
+        )
+        .bind(to_db(at))
+        .bind(id.get())
+        .execute(self.write())
+        .await
+        .map_err(fail)?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn record_history(
+        &self,
+        id: AccountId,
+        indexed: u64,
+        done_at: Option<DateTime<Utc>>,
+        error: Option<domain::HistoryErrorCode>,
+    ) -> Result<bool, RepositoryError> {
+        let indexed = i64::try_from(indexed).map_err(fail)?;
+        let done = sqlx::query(
+            "UPDATE accounts SET history_indexed = history_indexed + ?, \
+             history_done_at = COALESCE(?, history_done_at), history_error = ? \
+             WHERE id = ? AND removing_at IS NULL",
+        )
+        .bind(indexed)
+        .bind(done_at.map(to_db))
+        .bind(error.map(domain::HistoryErrorCode::as_str))
+        .bind(id.get())
+        .execute(self.write())
+        .await
+        .map_err(fail)?;
+        Ok(done.rows_affected() == 1)
     }
 }
 
@@ -653,6 +717,123 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    fn t1() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 9, 9, 0, 0).unwrap()
+    }
+
+    #[tokio::test]
+    async fn history_state_round_trips() {
+        let (store, _dir) = test_store().await;
+        let id = added(&store, "alice@example.com").await;
+        assert_eq!(
+            store.get(id).await.unwrap().unwrap().history,
+            domain::HistoryState::default()
+        );
+        assert!(store.start_history(id, t0()).await.unwrap());
+        assert!(store.record_history(id, 5, None, None).await.unwrap());
+        let code = Some(domain::HistoryErrorCode::MailsFailed);
+        assert!(store.record_history(id, 3, Some(t1()), code).await.unwrap());
+        let history = store.get(id).await.unwrap().unwrap().history;
+        assert_eq!(history.run_at, Some(t0()));
+        assert_eq!(history.done_at, Some(t1()));
+        assert_eq!(history.error, code);
+        assert_eq!(history.indexed, 8);
+    }
+
+    #[tokio::test]
+    async fn record_history_without_done_at_keeps_it() {
+        let (store, _dir) = test_store().await;
+        let id = added(&store, "alice@example.com").await;
+        store.record_history(id, 1, Some(t1()), None).await.unwrap();
+        store.record_history(id, 1, None, None).await.unwrap();
+        let history = store.get(id).await.unwrap().unwrap().history;
+        assert_eq!(history.done_at, Some(t1()));
+        assert_eq!(history.indexed, 2);
+    }
+
+    #[tokio::test]
+    async fn start_history_clears_the_error() {
+        let (store, _dir) = test_store().await;
+        let id = added(&store, "alice@example.com").await;
+        let code = Some(domain::HistoryErrorCode::Unavailable);
+        store.record_history(id, 0, None, code).await.unwrap();
+        assert_eq!(store.get(id).await.unwrap().unwrap().history.error, code);
+        store.start_history(id, t1()).await.unwrap();
+        let history = store.get(id).await.unwrap().unwrap().history;
+        assert_eq!(history.error, None);
+        assert_eq!(history.run_at, Some(t1()));
+    }
+
+    #[tokio::test]
+    async fn set_history_on_resets_done_and_error_even_when_on() {
+        let (store, _dir) = test_store().await;
+        let id = added(&store, "alice@example.com").await;
+        let on = || async {
+            let e = entry(AuditAction::Updated).resource_id(id.get().to_string());
+            store.set_history(id, true, e).await.unwrap()
+        };
+        on().await;
+        store.start_history(id, t0()).await.unwrap();
+        let code = Some(domain::HistoryErrorCode::ListingCut);
+        store.record_history(id, 4, Some(t1()), code).await.unwrap();
+        assert_eq!(on().await, Some(true));
+        let history = store.get(id).await.unwrap().unwrap().history;
+        assert_eq!(history.done_at, None);
+        assert_eq!(history.error, None);
+        assert_eq!(history.indexed, 4);
+        assert_eq!(history.run_at, Some(t0()));
+        let updated = audit_rows(store.write())
+            .await
+            .into_iter()
+            .filter(|r| r.0 == "updated")
+            .count();
+        assert_eq!(updated, 1);
+    }
+
+    #[tokio::test]
+    async fn set_history_off_keeps_the_state() {
+        let (store, _dir) = test_store().await;
+        let id = added(&store, "alice@example.com").await;
+        let e = || entry(AuditAction::Updated);
+        store.set_history(id, true, e()).await.unwrap();
+        store.start_history(id, t0()).await.unwrap();
+        let code = Some(domain::HistoryErrorCode::MailsFailed);
+        store.record_history(id, 4, Some(t1()), code).await.unwrap();
+        store.set_history(id, false, e()).await.unwrap();
+        let history = store.get(id).await.unwrap().unwrap().history;
+        assert_eq!(history.run_at, Some(t0()));
+        assert_eq!(history.done_at, Some(t1()));
+        assert_eq!(history.error, code);
+        assert_eq!(history.indexed, 4);
+    }
+
+    #[tokio::test]
+    async fn history_writes_skip_a_removing_account() {
+        let (store, _dir) = test_store().await;
+        let id = added(&store, "alice@example.com").await;
+        assert!(begin(&store, id).await);
+        assert!(!store.start_history(id, t0()).await.unwrap());
+        assert!(!store.record_history(id, 1, None, None).await.unwrap());
+        assert!(
+            !store
+                .start_history(AccountId::new(999), t0())
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_stored_history_error_is_corrupt() {
+        let (store, _dir) = test_store().await;
+        let id = added(&store, "alice@example.com").await;
+        sqlx::query("UPDATE accounts SET history_error = 'bogus' WHERE id = ?")
+            .bind(id.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        assert!(store.get(id).await.is_err());
     }
 
     async fn sync_row(store: &Store, id: AccountId) -> (Option<String>, Option<String>) {

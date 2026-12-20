@@ -82,6 +82,10 @@ environment variable.
   unchanged. It adds the partial index `mails_sent` (on `source`, where
   `source = 'sent'`), which the known-sender check uses to find the mails
   the user wrote.
+- 0022 adds the history indexing state to `accounts`: `history_run_at`,
+  `history_done_at`, `history_error` (a `HistoryErrorCode` string) and
+  `history_indexed` (#31). Switching history on clears `history_done_at`
+  and `history_error`.
 - `build.rs` makes cargo rebuild the crate when a migration file is
   added, since `sqlx::migrate!` does not watch the directory on stable.
 
