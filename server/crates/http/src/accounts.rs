@@ -359,7 +359,7 @@ async fn set_account_history(
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<HistoryRequest>,
 ) -> Result<Json<AccountDto>, ApiError> {
-    let (account, prune) = state
+    let (account, prune, _) = state
         .set_history
         .execute(AccountId::new(id), body.enabled, &device.actor())
         .await?;

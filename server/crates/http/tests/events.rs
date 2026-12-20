@@ -250,6 +250,7 @@ fn deps_over(h: &Harness, devices: Arc<InMemoryDevices>) -> Deps {
         sync: Default::default(),
         waker: std::sync::Arc::new(application::testing::RecordingWaker::new()),
         resync_waker: std::sync::Arc::new(application::testing::RecordingWaker::new()),
+        history_waker: std::sync::Arc::new(application::testing::RecordingWaker::new()),
     }
 }
 

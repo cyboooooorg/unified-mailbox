@@ -182,6 +182,7 @@ fn harness_full(
             sync: Default::default(),
             waker: std::sync::Arc::new(application::testing::RecordingWaker::new()),
             resync_waker: std::sync::Arc::new(application::testing::RecordingWaker::new()),
+            history_waker: std::sync::Arc::new(application::testing::RecordingWaker::new()),
         },
         shutdown_rx,
     );

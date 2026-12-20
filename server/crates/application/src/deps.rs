@@ -77,4 +77,6 @@ pub struct Deps {
     pub waker: Arc<dyn SyncWaker>,
     /// Wakes the resync loop out of its wait.
     pub resync_waker: Arc<dyn SyncWaker>,
+    /// Wakes the history task out of its wait.
+    pub history_waker: Arc<dyn SyncWaker>,
 }

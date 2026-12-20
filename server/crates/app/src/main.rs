@@ -149,6 +149,7 @@ async fn main() -> ExitCode {
     // Shared by each loop and the waker the use cases call.
     let sync_wake = Arc::new(tokio::sync::Notify::new());
     let resync_wake = Arc::new(tokio::sync::Notify::new());
+    let history_wake = Arc::new(tokio::sync::Notify::new());
     let deps = Deps {
         repo: store.clone(),
         clock,
@@ -181,10 +182,11 @@ async fn main() -> ExitCode {
         sync: Arc::default(),
         waker: Arc::new(system::NotifyWaker(sync_wake.clone())),
         resync_waker: Arc::new(system::NotifyWaker(resync_wake.clone())),
+        history_waker: Arc::new(system::NotifyWaker(history_wake.clone())),
     };
 
     let code = match command {
-        Command::Serve => serve(&config, deps, sync_wake, resync_wake).await,
+        Command::Serve => serve(&config, deps, sync_wake, resync_wake, history_wake).await,
         Command::PairCode => pair_code(deps).await,
     };
     store.close().await;
@@ -238,6 +240,8 @@ async fn serve(
     deps: Deps,
     sync_wake: Arc<tokio::sync::Notify>,
     resync_wake: Arc<tokio::sync::Notify>,
+    // Consumed by the history task (spawned in a later change).
+    _history_wake: Arc<tokio::sync::Notify>,
 ) -> ExitCode {
     let listener = match tokio::net::TcpListener::bind(config.listen_addr).await {
         Ok(listener) => listener,
@@ -662,6 +666,7 @@ mod tests {
             sync: Default::default(),
             waker: Arc::new(application::testing::RecordingWaker::new()),
             resync_waker: Arc::new(application::testing::RecordingWaker::new()),
+            history_waker: Arc::new(application::testing::RecordingWaker::new()),
         };
         (deps, jobs)
     }

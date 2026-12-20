@@ -445,6 +445,7 @@ pub(crate) mod tests {
             sync: Default::default(),
             waker: Arc::new(NotifyWaker(notify.clone())),
             resync_waker: Arc::new(NotifyWaker(resync_notify.clone())),
+            history_waker: Arc::new(NotifyWaker(Arc::new(tokio::sync::Notify::new()))),
         };
         let (shutdown, _) = watch::channel(false);
         Setup {

@@ -1,4 +1,6 @@
 use domain::{Account, AccountId, Actor, AuditAction, AuditEntry, Event, PruneState, Resource};
+
+use crate::history::{HistoryView, history_view};
 use ports::RepositoryError;
 
 use crate::Deps;
@@ -20,18 +22,21 @@ impl SetHistory {
         SetHistory(deps)
     }
 
-    /// Returns the account with the new value. Only a change writes an
-    /// audit `updated` (`changes {history_enabled: [old, new]}`) and
-    /// publishes [`Event::AccountsChanged`]; setting the current value
-    /// again does neither. The account's last prune state comes with it.
+    /// Returns the account as stored after the write (switching on
+    /// resets `done_at` and `error`), its last prune state and its
+    /// history view. Only a change writes an audit `updated`
+    /// (`changes {history_enabled: [old, new]}`); switching on also
+    /// publishes [`Event::AccountsChanged`] when it was already on, since
+    /// `next_run_at` moved, and wakes the history task. Switching off
+    /// wakes it once, on change only.
     pub async fn execute(
         &self,
         account: AccountId,
         enabled: bool,
         actor: &Actor,
-    ) -> Result<(Account, Option<PruneState>), HistoryError> {
+    ) -> Result<(Account, Option<PruneState>, HistoryView), HistoryError> {
         let deps = &self.0;
-        let Some(mut found) = deps.accounts.get(account).await? else {
+        let Some(found) = deps.accounts.get(account).await? else {
             return Err(HistoryError::NotFound);
         };
         let audit = AuditEntry::new(
@@ -46,11 +51,15 @@ impl SetHistory {
         let Some(previous) = deps.accounts.set_history(account, enabled, audit).await? else {
             return Err(HistoryError::NotFound);
         };
-        if previous != enabled {
+        if previous != enabled || enabled {
             deps.events.publish(Event::AccountsChanged);
+            deps.history_waker.wake();
         }
-        found.history_enabled = enabled;
+        let Some(stored) = deps.accounts.get(account).await? else {
+            return Err(HistoryError::NotFound);
+        };
         let prune = deps.resync.get(account).await?.prune;
-        Ok((found, prune))
+        let view = history_view(deps, &stored);
+        Ok((stored, prune, view))
     }
 }

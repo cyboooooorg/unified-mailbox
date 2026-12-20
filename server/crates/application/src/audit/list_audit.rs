@@ -82,6 +82,7 @@ mod tests {
             sync: Default::default(),
             waker: std::sync::Arc::new(crate::testing::RecordingWaker::new()),
             resync_waker: std::sync::Arc::new(crate::testing::RecordingWaker::new()),
+            history_waker: std::sync::Arc::new(crate::testing::RecordingWaker::new()),
         };
         let query = AuditQuery {
             actor: None,
