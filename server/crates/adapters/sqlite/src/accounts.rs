@@ -47,6 +47,7 @@ fn account_from_row(row: &SqliteRow) -> Result<Account, RepositoryError> {
             status,
             last_error: row.try_get("last_error").ok()?,
             history_enabled: row.try_get("history_enabled").ok()?,
+            history: domain::HistoryState::default(),
             created_at: from_db(row.try_get::<&str, _>("created_at").ok()?)?,
             last_sync_at,
         })

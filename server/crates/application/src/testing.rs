@@ -3722,6 +3722,7 @@ impl ports::AccountRepository for InMemoryAccounts {
                         status: domain::AccountStatus::Connected,
                         last_error: None,
                         history_enabled: false,
+                        history: domain::HistoryState::default(),
                         created_at: at,
                         last_sync_at: None,
                     },

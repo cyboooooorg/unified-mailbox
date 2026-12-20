@@ -30,6 +30,7 @@
 //! - [`prune`]: the rules that remove mails the provider no longer has
 //!   from the index: the delay and the breaker.
 //! - [`received`]: [`received_at`], the plausible reception date of a mail.
+//! - [`history`]: [`HistoryState`], when an account's history pass is due.
 //! - [`resync`]: [`ResyncState`], when an account's full resync runs.
 //! - [`label_check`]: [`label_check_step`], what the label check does
 //!   about the tag a mail carries in the mailbox.
@@ -50,6 +51,7 @@ pub mod decision;
 pub mod device;
 pub mod dmarc;
 pub mod event;
+pub mod history;
 pub mod job;
 pub mod label_check;
 pub mod lock;
@@ -73,6 +75,7 @@ pub use connect::*;
 pub use decision::*;
 pub use device::*;
 pub use event::*;
+pub use history::*;
 pub use job::*;
 pub use label_check::*;
 pub use lock::*;

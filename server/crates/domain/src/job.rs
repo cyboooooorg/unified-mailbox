@@ -31,6 +31,9 @@ impl JobKind {
     /// The kind of a full resync job.
     pub const RESYNC: &'static str = "resync";
 
+    /// The kind of a history indexing job.
+    pub const HISTORY_INDEX: &'static str = "history_index";
+
     pub fn new(raw: &str) -> Result<JobKind, JobKindError> {
         match raw.chars().count() {
             0 => return Err(JobKindError::Empty),
@@ -127,6 +130,10 @@ mod tests {
     #[test]
     fn kind_accepts_snake_case() {
         assert_eq!(JobKind::new(JobKind::RESYNC).unwrap().as_str(), "resync");
+        assert_eq!(
+            JobKind::new(JobKind::HISTORY_INDEX).unwrap().as_str(),
+            "history_index"
+        );
         assert_eq!(JobKind::new("labels_sync").unwrap().as_str(), "labels_sync");
     }
 
