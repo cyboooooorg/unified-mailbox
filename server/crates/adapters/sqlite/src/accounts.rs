@@ -394,6 +394,29 @@ impl AccountRepository for Store {
         .map_err(fail)?;
         Ok(done.rows_affected() == 1)
     }
+
+    async fn fail_history(
+        &self,
+        id: AccountId,
+        indexed: u64,
+        error: domain::HistoryErrorCode,
+        at: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let indexed = i64::try_from(indexed).map_err(fail)?;
+        let done = sqlx::query(
+            "UPDATE accounts SET history_indexed = history_indexed + ?, \
+             history_error = ?, history_run_at = ? \
+             WHERE id = ? AND removing_at IS NULL",
+        )
+        .bind(indexed)
+        .bind(error.as_str())
+        .bind(to_db(at))
+        .bind(id.get())
+        .execute(self.write())
+        .await
+        .map_err(fail)?;
+        Ok(done.rows_affected() == 1)
+    }
 }
 
 #[cfg(test)]
@@ -751,6 +774,35 @@ mod tests {
         let history = store.get(id).await.unwrap().unwrap().history;
         assert_eq!(history.done_at, Some(t1()));
         assert_eq!(history.indexed, 2);
+    }
+
+    #[tokio::test]
+    async fn start_history_keeps_done_at_and_indexed() {
+        let (store, _dir) = test_store().await;
+        let id = added(&store, "alice@example.com").await;
+        store.record_history(id, 6, Some(t0()), None).await.unwrap();
+        assert!(store.start_history(id, t1()).await.unwrap());
+        let history = store.get(id).await.unwrap().unwrap().history;
+        assert_eq!(history.done_at, Some(t0()));
+        assert_eq!(history.indexed, 6);
+        assert_eq!(history.run_at, Some(t1()));
+    }
+
+    #[tokio::test]
+    async fn fail_history_moves_run_at_and_keeps_done_at() {
+        let (store, _dir) = test_store().await;
+        let id = added(&store, "alice@example.com").await;
+        store.start_history(id, t0()).await.unwrap();
+        store.record_history(id, 2, Some(t0()), None).await.unwrap();
+        let code = domain::HistoryErrorCode::Unavailable;
+        assert!(store.fail_history(id, 3, code, t1()).await.unwrap());
+        let history = store.get(id).await.unwrap().unwrap().history;
+        assert_eq!(history.run_at, Some(t1()));
+        assert_eq!(history.done_at, Some(t0()));
+        assert_eq!(history.error, Some(code));
+        assert_eq!(history.indexed, 5);
+        assert!(begin(&store, id).await);
+        assert!(!store.fail_history(id, 1, code, t1()).await.unwrap());
     }
 
     #[tokio::test]

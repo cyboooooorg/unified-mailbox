@@ -20,8 +20,9 @@ pub enum HistoryIndexed {
     Stored(MailId),
     /// Stored already, before or while it was fetched.
     AlreadyKnown,
-    /// Not history: sent, junk or trash mail, or an inbox mail inside the
-    /// sync window, which the sync passes own.
+    /// Not history: sent, junk or trash mail, a mail the account sent
+    /// itself, or an inbox mail inside the sync window, which the sync
+    /// passes own.
     Skipped,
     /// The account was removed meanwhile: nothing was written.
     AccountGone,
@@ -32,6 +33,10 @@ pub enum HistoryIndexed {
 /// The mail keeps the location the provider reports and the read state it
 /// has. A tag it carries is adopted when it is still live, as the sync
 /// does; no other category is given. Nothing is moved, nothing is audited.
+///
+/// A mail whose sender is the account's own address is skipped: Gmail
+/// locates a sent mail that carries a user label in that label, so
+/// `Location::Sent` alone does not catch it (aliases are not caught).
 pub struct IndexHistoryMail(Deps);
 
 impl IndexHistoryMail {
@@ -67,6 +72,18 @@ impl IndexHistoryMail {
             && fetched.meta.received_at
                 >= deps.clock.now() - deps.sync_policy.window(SyncFolder::Inbox)
         {
+            return Ok(HistoryIndexed::Skipped);
+        }
+        // A sent mail that Gmail located in one of its labels.
+        let Some(account) = deps
+            .accounts
+            .get(mail.account)
+            .await
+            .map_err(ProcessError::Storage)?
+        else {
+            return Ok(HistoryIndexed::AccountGone);
+        };
+        if fetched.meta.sender.as_ref() == Some(&account.email) {
             return Ok(HistoryIndexed::Skipped);
         }
         let tags = deps.tags.list().await.map_err(ProcessError::Storage)?;
@@ -179,6 +196,12 @@ mod tests {
             Budget::Unlimited,
         ));
         let archive: BTreeSet<TagKey> = BTreeSet::new();
+        let accounts = InMemoryAccounts::new();
+        futures_util::FutureExt::now_or_never(crate::sync::account::tests::connect(
+            &accounts,
+            "me@example.test",
+        ))
+        .expect("the in-memory repository answers at once");
         let deps = Deps {
             repo: Arc::new(InMemoryDevices::new()),
             clock: clock.clone(),
@@ -197,7 +220,7 @@ mod tests {
             classifier: gate,
             classifier_spend: spend,
             mail: crate::mail::MailConnectors::default(),
-            accounts: InMemoryAccounts::new(),
+            accounts,
             pending: Arc::new(crate::PendingAuthorizations::new()),
             sleeper: FakeSleeper::new(SleepMode::Never),
             mails: mails.clone(),
@@ -333,6 +356,37 @@ mod tests {
             assert_eq!(f.index().await.unwrap(), HistoryIndexed::Skipped);
             assert!(f.mails.rows().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn skips_a_labelled_mail_the_account_sent() {
+        let label = Location::Folder(FolderPath::parse("Travel").unwrap());
+        for sender in ["me@example.test", " Me@Example.TEST "] {
+            let mut m = mail("m1", label.clone());
+            m.meta.sender = Some(EmailAddress::parse(sender).unwrap());
+            let f = fixture_for(m);
+            assert_eq!(f.index().await.unwrap(), HistoryIndexed::Skipped);
+            assert!(f.mails.rows().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn stores_a_labelled_mail_from_someone_else() {
+        let label = Location::Folder(FolderPath::parse("Travel").unwrap());
+        let mut m = mail("m1", label);
+        m.meta.sender = Some(EmailAddress::parse("other@example.test").unwrap());
+        let f = fixture_for(m);
+        assert!(stored(f.index().await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn inbox_mail_received_at_the_window_edge_is_skipped() {
+        let window = crate::testing::sync_policy().window(domain::SyncFolder::Inbox);
+        let mut m = mail("m1", Location::Inbox);
+        m.meta.received_at = t0() - window;
+        let f = fixture_for(m);
+        assert_eq!(f.index().await.unwrap(), HistoryIndexed::Skipped);
+        assert!(f.mails.rows().is_empty());
     }
 
     #[tokio::test]

@@ -2145,6 +2145,8 @@ struct MailState {
     unknown_read: std::collections::HashSet<String>,
     /// Run once, before the fetch of the provider id.
     fetch_hooks: FetchHooks,
+    /// Provider ids whose location `inventory` reports as unknown.
+    no_location: std::collections::HashSet<String>,
 }
 
 type FetchHook = Box<dyn Fn() + Send + Sync>;
@@ -2287,6 +2289,11 @@ impl FakeMailProvider {
     }
 
     /// From now on `inventory` answers `complete`, until called again.
+    /// From now on `inventory` lists the mail with no location.
+    pub fn clear_location(&self, id: &str) {
+        self.0.lock().unwrap().no_location.insert(id.to_owned());
+    }
+
     pub fn cut_inventory(&self, complete: domain::InventoryComplete) {
         self.0.lock().unwrap().cut_inventory = Some(complete);
     }
@@ -2578,7 +2585,8 @@ impl ports::MailProvider for FakeMailProvider {
             .map(|m| domain::Inventoried {
                 provider_id: m.meta.provider_id.clone(),
                 key: m.message_key.clone(),
-                location: Some(m.meta.location.clone()),
+                location: (!state.no_location.contains(m.meta.provider_id.as_str()))
+                    .then(|| m.meta.location.clone()),
                 is_read: Some(m.meta.is_read.unwrap_or(false)),
             })
             .collect();
@@ -3984,6 +3992,25 @@ impl ports::AccountRepository for InMemoryAccounts {
             history.done_at = done_at;
         }
         history.error = error;
+        Ok(true)
+    }
+
+    async fn fail_history(
+        &self,
+        id: AccountId,
+        indexed: u64,
+        error: domain::HistoryErrorCode,
+        at: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        let Some(row) = s.row(id).filter(|r| !r.removing) else {
+            return Ok(false);
+        };
+        let history = &mut row.account.history;
+        history.indexed += indexed;
+        history.error = Some(error);
+        history.run_at = Some(at);
         Ok(true)
     }
 }

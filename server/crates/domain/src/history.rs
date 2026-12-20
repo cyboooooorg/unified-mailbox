@@ -57,7 +57,8 @@ impl HistoryErrorCode {
 /// Where an account's history indexing stands.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HistoryState {
-    /// Start of the last pass, complete or not.
+    /// Start of the last pass, complete or not; for a pass that aborted,
+    /// the time of the abort, so the retry counts from the failure.
     pub run_at: Option<DateTime<Utc>>,
     /// End of the last complete pass.
     pub done_at: Option<DateTime<Utc>>,
@@ -79,7 +80,8 @@ impl HistoryState {
     ///
     /// In order: a complete pass runs again `HISTORY_RESCAN` after it
     /// ended, whatever its error; an aborted pass (started, with an
-    /// error) retries `HISTORY_RETRY` after it started; anything else
+    /// error) retries `HISTORY_RETRY` after it failed (`run_at` is then the
+    /// failure time, not the start); anything else
     /// (never run, or stopped without error) is due at once.
     pub fn next_run(&self, enabled: bool, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         if !enabled {

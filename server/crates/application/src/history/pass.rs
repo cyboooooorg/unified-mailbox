@@ -191,7 +191,21 @@ impl IndexHistory {
                         }
                         continue;
                     }
-                    Err(ProcessError::Storage(error)) => return Err(error),
+                    Err(ProcessError::Storage(error)) => {
+                        // Best effort: keep the count of the chunk's stored
+                        // mails; the storage error is the one returned.
+                        if stored > 0
+                            && let Err(error) =
+                                deps.accounts.record_history(id, stored, None, None).await
+                        {
+                            tracing::warn!(
+                                account = id.get(),
+                                error = %error,
+                                "could not record the history count after a storage error"
+                            );
+                        }
+                        return Err(error);
+                    }
                 };
                 streak = 0;
                 progress.count(name, 1).await;
@@ -217,6 +231,7 @@ impl IndexHistory {
     }
 
     /// Records the abort, with the mails stored since the last checkpoint.
+    /// The retry counts from now, not from the start of the pass.
     async fn abort(
         &self,
         id: AccountId,
@@ -225,7 +240,7 @@ impl IndexHistory {
     ) -> Result<HistoryEnd, RepositoryError> {
         self.0
             .accounts
-            .record_history(id, stored, None, Some(code))
+            .fail_history(id, stored, code, self.0.clock.now())
             .await?;
         Ok(HistoryEnd::Aborted(code))
     }
@@ -242,6 +257,7 @@ fn listing_code(error: &MailProviderError) -> HistoryErrorCode {
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeDelta;
     use domain::{Event, FolderPath, HistoryErrorCode, JobId, JobStatus, Location};
     use ports::{AccountRepository, JobRepository, MailProviderError};
     use std::sync::{Arc, Mutex};
@@ -423,6 +439,26 @@ mod tests {
             run(&f).await,
             HistoryEnd::Aborted(HistoryErrorCode::Unavailable)
         );
+        // The mail stored before the cut is recorded.
+        assert_eq!(f.accounts.history(f.id()).indexed, 1);
+    }
+
+    #[tokio::test]
+    async fn abort_after_a_long_pass_retries_30_minutes_after_the_abort() {
+        let f = with_archive(3);
+        let clock = f.clock.clone();
+        f.provider
+            .on_fetch("m02", move || clock.advance(TimeDelta::hours(5)));
+        f.provider.fail_on("fetch m02", unavailable());
+        run(&f).await;
+        let failed_at = t0() + TimeDelta::hours(5);
+        let history = f.accounts.history(f.id());
+        assert_eq!(history.run_at, Some(failed_at));
+        assert_eq!(history.error, Some(HistoryErrorCode::Unavailable));
+        assert_eq!(
+            history.next_run(true, failed_at),
+            Some(failed_at + TimeDelta::minutes(30))
+        );
     }
 
     #[tokio::test]
@@ -583,6 +619,153 @@ mod tests {
         assert_eq!(job(&f).await.status, JobStatus::Failed);
         assert_eq!(f.deps.sync.history_job(f.id()), None);
         assert_eq!(f.accounts.history(f.id()).error, None);
+    }
+
+    #[tokio::test]
+    async fn storage_error_keeps_the_count_of_the_chunk() {
+        let f = with_archive(5);
+        let mails = f.mails.clone();
+        f.provider.on_fetch("m03", move || {
+            mails.fail_next(ports::RepositoryError("disk".into()));
+        });
+        let result = IndexHistory::new(f.deps.clone())
+            .execute(f.id(), &StopFlag::new())
+            .await;
+        assert!(result.is_err());
+        let history = f.accounts.history(f.id());
+        assert_eq!(history.indexed, 2);
+        assert_eq!(history.error, None);
+    }
+
+    #[tokio::test]
+    async fn known_ids_are_looked_up_page_by_page() {
+        let f = with_archive(1_003);
+        for i in 1_001..=1_003 {
+            IndexHistoryMail::new(f.deps.clone())
+                .execute(HistoryMailToIndex {
+                    account: f.id(),
+                    provider: f.provider.clone(),
+                    id: pid(&format!("m{i:02}")),
+                })
+                .await
+                .unwrap();
+        }
+        let before = f.calls().len();
+        assert_eq!(run(&f).await, HistoryEnd::Complete);
+        let fetched = f.calls()[before..]
+            .iter()
+            .filter(|c| c.starts_with("fetch"))
+            .count();
+        assert_eq!(fetched, 1_000);
+        assert!(!f.calls()[before..].iter().any(|c| c == "fetch m1001"));
+        let job = job(&f).await;
+        // Known before the pass, so not in the work list.
+        assert_eq!(job.progress.total, Some(1_000));
+        assert_eq!(counter(&job, "known"), 3);
+        assert_eq!(counter(&job, "indexed"), 1_000);
+    }
+
+    #[tokio::test]
+    async fn missing_credentials_abort_with_reconnect() {
+        let f = with_archive(3);
+        let audit = domain::AuditEntry::new(
+            t0(),
+            &domain::Actor::system(domain::SystemTask::Sync),
+            domain::Resource::Account,
+            domain::AuditAction::Updated,
+        );
+        assert!(
+            f.accounts
+                .mark_for_reconnect(f.id(), "revoked", audit)
+                .await
+                .unwrap()
+        );
+        f.accounts.set_history_now(f.id(), true);
+        assert_eq!(
+            run(&f).await,
+            HistoryEnd::Aborted(HistoryErrorCode::Reconnect)
+        );
+        assert!(f.connector.opened().is_empty());
+        assert_eq!(
+            f.accounts.history(f.id()).error,
+            Some(HistoryErrorCode::Reconnect)
+        );
+    }
+
+    #[tokio::test]
+    async fn undecryptable_credentials_abort_with_reconnect() {
+        let f = with_archive(3);
+        f.accounts.set_undecryptable(f.id());
+        assert_eq!(
+            run(&f).await,
+            HistoryEnd::Aborted(HistoryErrorCode::Reconnect)
+        );
+        assert!(f.connector.opened().is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_connector_for_the_provider_aborts_as_unavailable() {
+        let f = with_archive(3);
+        let mut deps = f.deps.clone();
+        deps.mail = crate::mail::MailConnectors::default();
+        let end = IndexHistory::new(deps)
+            .execute(f.id(), &StopFlag::new())
+            .await
+            .unwrap();
+        assert_eq!(end, HistoryEnd::Aborted(HistoryErrorCode::Unavailable));
+        assert!(f.mails.rows().is_empty());
+    }
+
+    #[tokio::test]
+    async fn open_errors_map_to_their_code() {
+        for (error, code) in [
+            (failed(), HistoryErrorCode::ListingFailed),
+            (unavailable(), HistoryErrorCode::Unavailable),
+            (
+                MailProviderError::Reconnect {
+                    detail: "revoked".to_owned(),
+                },
+                HistoryErrorCode::Reconnect,
+            ),
+        ] {
+            let f = with_archive(3);
+            f.connector.fail_next(error);
+            assert_eq!(run(&f).await, HistoryEnd::Aborted(code));
+            assert_eq!(f.accounts.history(f.id()).error, Some(code));
+            assert!(f.mails.rows().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mail_with_no_location_is_not_fetched() {
+        let f = with_archive(3);
+        f.provider.clear_location("m02");
+        assert_eq!(run(&f).await, HistoryEnd::Complete);
+        assert_eq!(f.mails.rows().len(), 2);
+        assert!(!f.calls().iter().any(|c| c == "fetch m02"));
+        assert_eq!(job(&f).await.progress.total, Some(2));
+    }
+
+    #[tokio::test]
+    async fn a_mail_stored_by_the_sync_meanwhile_counts_as_known() {
+        let f = with_archive(3);
+        f.mails.already_known_on_insert();
+        assert_eq!(run(&f).await, HistoryEnd::Complete);
+        let job = job(&f).await;
+        assert_eq!(counter(&job, "known"), 3);
+        assert_eq!(counter(&job, "indexed"), 0);
+        assert_eq!(counter(&job, "skipped"), 0);
+        assert_eq!(job.progress.failed, 0);
+        assert_eq!(f.accounts.history(f.id()).error, None);
+    }
+
+    #[tokio::test]
+    async fn an_account_gone_on_insert_stops_the_pass() {
+        let f = with_archive(3);
+        f.mails.gone(f.id());
+        assert_eq!(run(&f).await, HistoryEnd::Stopped);
+        assert_eq!(job(&f).await.status, JobStatus::Interrupted);
+        assert_eq!(f.accounts.history(f.id()).done_at, None);
     }
 
     #[tokio::test]

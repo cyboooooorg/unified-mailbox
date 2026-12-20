@@ -135,4 +135,17 @@ pub trait AccountRepository: Send + Sync {
         done_at: Option<DateTime<Utc>>,
         error: Option<HistoryErrorCode>,
     ) -> Result<bool, RepositoryError>;
+
+    /// Records the abort of a history pass: `indexed` is added to the
+    /// total, `history.error` is set and `history.run_at` moves to `at`,
+    /// the time of the failure, so the retry counts from it and not from
+    /// the start of a pass that may have run for hours. `done_at` is kept.
+    /// `false` when the account is unknown or being removed.
+    async fn fail_history(
+        &self,
+        id: AccountId,
+        indexed: u64,
+        error: HistoryErrorCode,
+        at: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError>;
 }
