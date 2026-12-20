@@ -198,9 +198,11 @@ A `history_index` job follows a pass of the history import (see History
 under Sync): one job per pass and account, `total` is the number of
 listed mails not stored yet, `done` the mails handled, `failed` the
 mails that could not be fetched, and `counters` holds `indexed`
-(stored), `skipped` (left to the sync pass because they are inside its
-window, or gone from the mailbox since the listing) and `known` (stored
-by the sync pass since the listing).
+(stored), `skipped` (left out: sent, junk or trash mail, a mail the
+account sent itself, an inbox mail inside the sync window, which the sync
+pass owns, or a mail gone from the mailbox since the listing) and `known`
+(listed but already stored: mostly stored before the pass, plus the mails
+the sync pass stored since the listing).
 
 A job does not survive a restart. At startup, the jobs that were running
 become `interrupted` with their `finished_at` set. Finished jobs are
@@ -584,7 +586,7 @@ drafts, chats, junk and trash are not in its scope.
   the mail is adopted as its category, otherwise it has none.
 - A pass runs to the end, one account at a time, then again a day after
   it ended, to catch the mail a provider filter files straight into a
-  label. A pass that failed is tried again 30 minutes after it started.
+  label. A pass that failed is tried again 30 minutes after it failed.
   A pass interrupted by a restart runs again at once.
 - It runs apart from the sync cycle and ignores both the sync pause and
   the dry-run mode: only its own switch stops it. Switching off stops
@@ -683,8 +685,10 @@ the bearer token.
   stops before it ends, the next start resumes the removal as a new job.
 - `PUT /accounts/{id}/history` with `{"enabled": true}` turns the
   import of the account's older mail on or off (see History under
-  Sync). Sending `true` to an account already on also starts a new
-  pass at once. The answer is the account, with its `history` state.
+  Sync). Sending `true` to an account already on resets the last
+  complete pass and the error, so a new pass starts at once; if a pass is
+  running, that pass counts as the new one. The answer is the account,
+  with its `history` state.
 
 After consent, Google sends the browser to
 `GET /oauth/google/callback`, outside `/api/v1`: it needs no token and

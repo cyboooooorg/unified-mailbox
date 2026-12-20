@@ -149,7 +149,7 @@ the end of the mailbox, which a per-cycle quota and a per-folder
 - A separate background task, one account at a time, outside the sync
   pass.
 - Due rule: off, never; complete, the next day; failed, 30 minutes
-  after the start of the failed pass; otherwise at once.
+  after the failure (Changed from Mailbot); otherwise at once.
 - The scope: inbox older than the sync window, archive, user folders or
   labels. Sent, drafts, chats, junk and trash excluded.
 - The whole mailbox listed on each pass, known mails skipped; no cursor.
@@ -172,8 +172,19 @@ the end of the mailbox, which a per-cycle quota and a per-folder
   `received_at` is inside `SyncPolicy::window(Inbox)` is skipped, left
   to the sync pass.
 - Mailbot's own tag labels stay out, as the inventory already does.
-- The Gmail inventory's all-mail listing excludes drafts and chats
-  (`-in:drafts -in:chats`), so they never look like archive. No stored
+- A retry counts from the failure, not from the start of the pass: a
+  pass that ran for hours before it aborted would otherwise be due
+  again at once. An aborted pass sets `run_at` to the abort time
+  (`AccountRepository::fail_history`), so `run_at + 30 minutes` is the
+  due time; `run_at` is the start of a pass only until it ends badly.
+- A mail the account sent itself is skipped by the sender's address
+  (exact address, case ignored). Gmail locates a sent mail that carries
+  a user label in that label, not in Sent, so `Location::Sent` alone
+  does not catch it; `location_of` stays as it is, the #30 spec relies
+  on it. Aliases are not caught.
+- Every listing of the Gmail inventory (label sources, user labels,
+  unread and all mail) carries `-in:drafts -in:chats`, so drafts and
+  chats never look like archive, labelled or not. No stored
   mail is a draft or a chat, so the resync's prune is unaffected.
 - The history pass never takes the account's pass lock. The sync
   cycle skips an account whose lock is held (`try_account`,
@@ -247,8 +258,8 @@ the end of the mailbox, which a per-cycle quota and a per-folder
   2. complete (`done_at` set and `>= run_at`): `done_at + 1 day`,
      whatever the error (`mails_failed` and `listing_cut` go with a
      complete pass);
-  3. aborted (not complete, `run_at` set, an error set): `run_at + 30
-     min`;
+  3. aborted (not complete, `run_at` set, an error set; `run_at` is the
+     time of the failure): `run_at + 30 min`;
   4. otherwise (never run, stopped by a switch-off, a shutdown or a
      removed account, all without error): now.
 - `JobKind::HISTORY_INDEX = "history_index"`.
@@ -262,7 +273,10 @@ the end of the mailbox, which a per-cycle quota and a per-folder
   - `record_history(account, indexed: u64, done_at: Option<..>,
     error: Option<HistoryErrorCode>)`: adds `indexed` to the total, sets
     `done_at` when given, sets the error. Called at each checkpoint
-    (with `indexed` only) and at the end of the pass.
+    (with `indexed` only) and at the end of a pass that ran through.
+  - `fail_history(account, indexed, error, at)`: adds `indexed`, sets
+    the error and `run_at = at` (the time of the failure), keeps
+    `done_at`. Called when a pass aborts.
   - Names are the builder's.
 - `MailProvider::inventory`: no signature change. Its doc says that
   drafts and chats are not part of it.
@@ -289,7 +303,9 @@ NOT NULL DEFAULT 0`. The row mapper and the column list read them.
 2. `provider.fetch`; a provider error returned as `ProcessError`.
 3. Location `Sent`, `Junk` or `Trash` (the mail moved since the
    listing): `Skipped`. Location `Inbox` with `received_at` inside
-   `window(Inbox)`: `Skipped` (the sync pass's).
+   `window(Inbox)`: `Skipped` (the sync pass's). A sender equal to the
+   account's own address (read through `deps.accounts.get`; `None`
+   gives `AccountGone`): `Skipped`, whatever the location.
 4. Insert: `source: Location::Inbox`, meta as fetched (read state,
    location, lock, sender, `dmarc_passed`, thread, recipients,
    subject), body cut to `BODY_MAX_CHARS`, `category` the adopted live
@@ -379,7 +395,7 @@ Expected behavior from Mailbot and this spec.
 - `domain`: `next_run`, one case per branch of the due rule: off,
   none; never run, now; complete, a day after `done_at`; complete with
   `mails_failed`, a day after too; aborted with an error, 30 minutes
-  after `run_at`; stopped without error, now; a pass complete then a
+  after `run_at` (the failure time); stopped without error, now; a pass complete then a
   later aborted one (`done_at` older than `run_at`), 30 minutes after
   `run_at`. `HistoryErrorCode` round-trip, an unknown code rejected.
 - `jobs`: `RunningJob::interrupt` saves and publishes the job as
