@@ -108,6 +108,15 @@ impl RunningJob {
         self.progress.finish(status, error).await;
         status
     }
+
+    /// Ends the job as [`Interrupted`](JobStatus::Interrupted): for work
+    /// stopped before its natural end, such as the sync switch turned off
+    /// or the server shutting down. The counters reached so far are saved
+    /// and published, as in [`finish`](RunningJob::finish).
+    pub async fn interrupt(self) -> JobStatus {
+        self.progress.finish(JobStatus::Interrupted, None).await;
+        JobStatus::Interrupted
+    }
 }
 
 struct State {

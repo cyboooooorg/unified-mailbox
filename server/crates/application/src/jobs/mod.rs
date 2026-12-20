@@ -174,6 +174,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn running_job_can_be_interrupted() {
+        let f = fixture();
+        let handle = f.start(None).await;
+        let id = handle.id();
+        let running = handle.start();
+        running.progress().step(true).await;
+        let status = running.interrupt().await;
+        assert_eq!(status, JobStatus::Interrupted);
+        let job = f.stored(id).await;
+        assert_eq!(job.status, JobStatus::Interrupted);
+        assert_eq!(job.progress.done, 1);
+        assert_eq!(job.finished_at, Some(t0()));
+        assert_eq!(f.job_events().last(), Some(&job));
+    }
+
+    #[tokio::test]
     async fn first_step_publishes_second_within_interval_does_not() {
         let f = fixture();
         let handle = f.start(None).await;
