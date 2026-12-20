@@ -2143,6 +2143,19 @@ struct MailState {
     cut_listings: bool,
     /// Provider ids whose read state `list` reports as unknown.
     unknown_read: std::collections::HashSet<String>,
+    /// Run once, before the fetch of the provider id.
+    fetch_hooks: FetchHooks,
+}
+
+type FetchHook = Box<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct FetchHooks(Vec<(String, FetchHook)>);
+
+impl std::fmt::Debug for FetchHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("FetchHooks").field(&self.0.len()).finish()
+    }
 }
 
 impl MailState {
@@ -2359,6 +2372,18 @@ impl FakeMailProvider {
         self.0.lock().unwrap().fail_next = Some(error);
     }
 
+    /// Runs `hook` once, before the fetch of the mail `id` is recorded
+    /// and answered: to change the world in the middle of a pass. The hook
+    /// runs outside the mailbox's lock.
+    pub fn on_fetch(&self, id: &str, hook: impl Fn() + Send + Sync + 'static) {
+        self.0
+            .lock()
+            .unwrap()
+            .fetch_hooks
+            .0
+            .push((id.to_owned(), Box::new(hook)));
+    }
+
     /// Fails the next call whose [`calls`](Self::calls) line starts with
     /// `prefix` (`"move_to"`), once, and lets the others through: to fail a
     /// write that follows a fetch inside one use case. Each call arms one
@@ -2399,6 +2424,17 @@ impl ports::MailProvider for FakeMailProvider {
         &self,
         id: &ProviderMailId,
     ) -> Result<ports::FetchedMail, ports::MailProviderError> {
+        let hook = {
+            let mut state = self.0.lock().unwrap();
+            let hooks = &mut state.fetch_hooks.0;
+            hooks
+                .iter()
+                .position(|(hooked, _)| hooked == id.as_str())
+                .map(|at| hooks.remove(at).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
         let mut state = self.0.lock().unwrap();
         state.enter(format!("fetch {}", id.as_str()))?;
         state.find(id).cloned()
@@ -3619,6 +3655,23 @@ impl InMemoryAccounts {
     pub fn set_undecryptable(&self, id: AccountId) {
         if let Some(row) = self.0.lock().unwrap().row(id) {
             row.undecryptable = true;
+        }
+    }
+
+    /// Switches the history of an account on or off, with no audit and no
+    /// reset of the state: a switch flipped from a test hook, which cannot
+    /// await.
+    pub fn set_history_now(&self, id: AccountId, enabled: bool) {
+        if let Some(row) = self.0.lock().unwrap().row(id) {
+            row.account.history_enabled = enabled;
+        }
+    }
+
+    /// Marks an account as being removed, with no audit: the removal
+    /// begun from a test hook, which cannot await.
+    pub fn begin_removal_now(&self, id: AccountId) {
+        if let Some(row) = self.0.lock().unwrap().row(id) {
+            row.removing = true;
         }
     }
 
