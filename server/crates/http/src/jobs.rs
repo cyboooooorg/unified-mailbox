@@ -70,7 +70,12 @@ pub struct JobDto {
     /// `label_abandoned` (accounts whose label check ended without the
     /// classifier), then the prune's: `pruned` (rows removed from the index), `prune_waiting`
     /// (gone rows still within the delay) and `prune_suspended`
-    /// (accounts whose prune the breaker suspended).
+    /// (accounts whose prune the breaker suspended). `history_index`
+    /// (one account's history pass): `indexed` (mails stored), `skipped`
+    /// (mails left out: sent, junk, trash, a mail the account sent, an
+    /// inbox mail inside the sync window, or gone meanwhile) and `known`
+    /// (listed but already stored, mostly before the pass, plus mails the
+    /// sync passes stored meanwhile).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counters: Option<BTreeMap<String, u64>>,
     /// Always present, `null` unless the job failed.

@@ -567,3 +567,22 @@ async fn history_error_is_a_code() {
     assert_eq!(history["indexed"], 7);
     assert_eq!(history["done_at"], "2026-01-01T03:00:00Z");
 }
+
+#[tokio::test]
+async fn account_with_a_running_history_job_lists_it() {
+    let (h, _, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let id = connect(&h, &oauth, &token, "alice@example.com").await;
+    let uri = format!("/api/v1/accounts/{id}/history");
+    with_body(&h, &token, "PUT", &uri, r#"{"enabled":true}"#).await;
+    h.sync
+        .history
+        .lock()
+        .unwrap()
+        .insert(domain::AccountId::new(id), domain::JobId::new(42));
+    let res = send_auth(&h.router, "GET", "/api/v1/accounts", &token).await;
+    let history = &json(res).await["accounts"][0]["history"];
+    assert_eq!(history["running"], true);
+    assert_eq!(history["job_id"], 42);
+    assert!(history["next_run_at"].is_null());
+}

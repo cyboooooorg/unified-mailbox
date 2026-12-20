@@ -93,7 +93,10 @@ pub struct AccountDto {
     /// next clean pass.
     #[schema(required = true, nullable)]
     pub last_error: Option<String>,
-    /// Whether the mail received before the connection is imported too.
+    /// Whether the account's history is indexed in the background: the
+    /// mail in the archive, in folders or labels, and the inbox mail older
+    /// than the sync window. Off by default. See `history` for where it
+    /// stands.
     pub history_enabled: bool,
     pub created_at: DateTime<Utc>,
     /// Always present, `null` until the first sync.
@@ -332,9 +335,13 @@ async fn list_accounts(
             .into_iter()
             .map(|account| {
                 let state = prune.remove(&account.id);
-                let view = history
-                    .remove(&account.id)
-                    .expect("the list holds a history view for each account");
+                // The list holds a view for each account; a bare one
+                // (no running job, no due date) is the safe fallback.
+                let view = history.remove(&account.id).unwrap_or_else(|| HistoryView {
+                    state: account.history.clone(),
+                    job: None,
+                    next_run_at: None,
+                });
                 AccountDto::new(account, state, view)
             })
             .collect(),
@@ -422,7 +429,12 @@ async fn remove_account(
     ))
 }
 
-/// Turns the import of an account's history on or off.
+/// Turns the background indexing of an account's history on or off.
+///
+/// `true` resets the last complete pass and the last error, and starts a
+/// pass at once, even when the switch was already on; a pass already
+/// running counts as that pass. `false` stops the running pass at its
+/// next checkpoint and keeps what it stored.
 #[utoipa::path(put, path = "/accounts/{id}/history", operation_id = "set_account_history",
     params(("id" = i64, Path, description = "Account id")),
     request_body = HistoryRequest,

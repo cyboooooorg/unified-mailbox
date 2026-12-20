@@ -70,7 +70,13 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
-        /** Turns the import of an account's history on or off. */
+        /**
+         * Turns the background indexing of an account's history on or off.
+         * @description `true` resets the last complete pass and the last error, and starts a
+         *     pass at once, even when the switch was already on; a pass already
+         *     running counts as that pass. `false` stops the running pass at its
+         *     next checkpoint and keeps what it stored.
+         */
         put: operations["set_account_history"];
         post?: never;
         delete?: never;
@@ -498,7 +504,12 @@ export interface components {
              *     whether `history_enabled` is on or not.
              */
             history: components["schemas"]["HistoryDto"];
-            /** @description Whether the mail received before the connection is imported too. */
+            /**
+             * @description Whether the account's history is indexed in the background: the
+             *     mail in the archive, in folders or labels, and the inbox mail older
+             *     than the sync window. Off by default. See `history` for where it
+             *     stands.
+             */
             history_enabled: boolean;
             /** Format: int64 */
             id: number;
@@ -839,7 +850,12 @@ export interface components {
              *     `label_abandoned` (accounts whose label check ended without the
              *     classifier), then the prune's: `pruned` (rows removed from the index), `prune_waiting`
              *     (gone rows still within the delay) and `prune_suspended`
-             *     (accounts whose prune the breaker suspended).
+             *     (accounts whose prune the breaker suspended). `history_index`
+             *     (one account's history pass): `indexed` (mails stored), `skipped`
+             *     (mails left out: sent, junk, trash, a mail the account sent, an
+             *     inbox mail inside the sync window, or gone meanwhile) and `known`
+             *     (listed but already stored, mostly before the pass, plus mails the
+             *     sync passes stored meanwhile).
              */
             counters?: {
                 [key: string]: number;

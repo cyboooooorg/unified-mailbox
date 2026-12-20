@@ -188,7 +188,8 @@
     },
     "/api/v1/accounts/{id}/history": {
       "put": {
-        "summary": "Turns the import of an account's history on or off.",
+        "summary": "Turns the background indexing of an account's history on or off.",
+        "description": "`true` resets the last complete pass and the last error, and starts a\npass at once, even when the switch was already on; a pass already\nrunning counts as that pass. `false` stops the running pass at its\nnext checkpoint and keeps what it stored.",
         "operationId": "set_account_history",
         "parameters": [
           {
@@ -1909,7 +1910,7 @@
           },
           "history_enabled": {
             "type": "boolean",
-            "description": "Whether the mail received before the connection is imported too."
+            "description": "Whether the account's history is indexed in the background: the\nmail in the archive, in folders or labels, and the inbox mail older\nthan the sync window. Off by default. See `history` for where it\nstands."
           },
           "id": {
             "type": "integer",
@@ -2685,7 +2686,7 @@
               "object",
               "null"
             ],
-            "description": "Named totals of the job; absent when it has none. Per kind:\n`resync`, summed over its accounts: `new` (mails stored), `moved`,\n`read`, `gone`, `back` (mail state taken from the mailbox),\n`inventory_cut` and `inventory_failed` (accounts whose inventory\nwas cut or failed, per pass), then the label check's: `labeled`\n(labels written again or after a classification), `relabeled`\n(labels a label sync replaced because they disagreed with the\nstored category), `adopted`\n(mailbox labels taken as the category), `classified`,\n`unclassified` (mails left without a classification), `simulated`\n(labels dry-run did not write), `label_failed` (failed writes,\nfetches or label listings, and mails the classifier rejected or\ngave up on; a mail's failed write counts once per run),\n`label_listing_cut` (accounts whose label listing was cut at\nleast once during the job, so the mails absent from it were left\nuntil a complete listing) and\n`label_abandoned` (accounts whose label check ended without the\nclassifier), then the prune's: `pruned` (rows removed from the index), `prune_waiting`\n(gone rows still within the delay) and `prune_suspended`\n(accounts whose prune the breaker suspended).",
+            "description": "Named totals of the job; absent when it has none. Per kind:\n`resync`, summed over its accounts: `new` (mails stored), `moved`,\n`read`, `gone`, `back` (mail state taken from the mailbox),\n`inventory_cut` and `inventory_failed` (accounts whose inventory\nwas cut or failed, per pass), then the label check's: `labeled`\n(labels written again or after a classification), `relabeled`\n(labels a label sync replaced because they disagreed with the\nstored category), `adopted`\n(mailbox labels taken as the category), `classified`,\n`unclassified` (mails left without a classification), `simulated`\n(labels dry-run did not write), `label_failed` (failed writes,\nfetches or label listings, and mails the classifier rejected or\ngave up on; a mail's failed write counts once per run),\n`label_listing_cut` (accounts whose label listing was cut at\nleast once during the job, so the mails absent from it were left\nuntil a complete listing) and\n`label_abandoned` (accounts whose label check ended without the\nclassifier), then the prune's: `pruned` (rows removed from the index), `prune_waiting`\n(gone rows still within the delay) and `prune_suspended`\n(accounts whose prune the breaker suspended). `history_index`\n(one account's history pass): `indexed` (mails stored), `skipped`\n(mails left out: sent, junk, trash, a mail the account sent, an\ninbox mail inside the sync window, or gone meanwhile) and `known`\n(listed but already stored, mostly before the pass, plus mails the\nsync passes stored meanwhile).",
             "additionalProperties": {
               "type": "integer",
               "format": "int64",
