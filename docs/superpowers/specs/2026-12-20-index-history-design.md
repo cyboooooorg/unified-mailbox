@@ -197,10 +197,21 @@ the end of the mailbox, which a per-cycle quota and a per-folder
   `MailRepository::insert` already reports as `Inserted::AlreadyKnown`:
   the mail counts as known. Mailbot's history
   ran outside the sync's `api_lock` too.
-- A provider error of kind `Reconnect` or `Unavailable` aborts the pass
-  with that error code; the history pass does not mark the account (the
-  sync pass does). The next try is 30 minutes later, as for any
-  failure.
+- A provider error of kind `Reconnect` aborts the pass with that error
+  code; the history pass does not mark the account (the sync pass
+  does). The next try is 30 minutes later, as for any failure.
+- A fetch `Unavailable` (rate limit, outage) does not abort at once:
+  the pass waits and fetches the same mail again, up to 5 waits in a
+  row for one mail. The wait is the provider's `retry_at` when it gives
+  one, else 30 seconds doubled at each wait (30 s, 1 min, 2 min,
+  4 min), capped at 5 minutes; a `retry_at` further than 5 minutes, or
+  a sixth failure, aborts with `unavailable`. The wait is cut in
+  1-second steps that check the stop signal, and the switch is checked
+  after it. Mailbot aborted at the first error; the manual run on a
+  real mailbox showed Gmail's per-user rate limit cut every pass after
+  about 100 sequential fetches, so a large mailbox would have needed
+  weeks of 30-minute retries. The inventory listing still aborts at
+  once (the adapter retries each page already).
 - The error is a code, not provider text: `reconnect`, `unavailable`,
   `listing_failed`, `too_many_failures` for an aborted pass;
   `mails_failed` for a complete pass with failed mails (the count is in
@@ -336,7 +347,10 @@ The tag adoption shares `ProcessMail`'s `adopted` helper.
    builder's), `record_history` with the chunk's count, update the job.
    No account lock (Changed from Mailbot).
 4. 10 fetch errors in a row: abort, `too_many_failures`. A `Reconnect`
-   or `Unavailable` error: abort with that code. `NotFound` (the mail
+   error: abort with that code. An `Unavailable` error: wait, then fetch
+   the same mail again (see Decisions); abort with `unavailable` when
+   the waits run out. A shutdown or a switch-off during a wait stops
+   the pass, with the chunk's stored mails recorded. `NotFound` (the mail
    left the mailbox since the listing): counted as skipped, not failed.
    `Rejected` and `Failed`: counted as failed.
 5. End: complete when every chunk ran. `record_history` with
@@ -413,8 +427,12 @@ Expected behavior from Mailbot and this spec.
   - one fetch error: counted, pass complete, `mails_failed`;
   - 10 errors in a row: aborted, `too_many_failures`, `done_at`
     unchanged; 9 then a success then 9: complete;
-  - `Reconnect` and `Unavailable`: aborted with the code, the account's
-    `last_error` untouched;
+  - `Reconnect`: aborted with the code, the account's `last_error`
+    untouched;
+  - `Unavailable` on a fetch: waits (`retry_at`, or 30 s doubled up to
+    5 min), fetches the same mail again; aborted after 5 waits or for a
+    `retry_at` past 5 minutes; a shutdown or switch-off during the wait
+    stops the pass;
   - a fetch `NotFound`: skipped, not failed;
   - inventory error: `listing_failed`; cut inventory: complete,
     `listing_cut`;

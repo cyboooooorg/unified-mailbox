@@ -4132,6 +4132,48 @@ impl ports::Sleeper for FakeSleeper {
     }
 }
 
+type SleepHook = Box<dyn Fn() + Send + Sync>;
+
+/// A [`ports::Sleeper`] that resolves at once and records every duration
+/// it was asked for; [`on_sleep`](Self::on_sleep) runs a hook on each
+/// call, to change the world during a wait.
+#[derive(Default)]
+pub struct RecordingSleeper {
+    slept: Mutex<Vec<std::time::Duration>>,
+    hook: Mutex<Option<SleepHook>>,
+}
+
+impl RecordingSleeper {
+    pub fn new() -> std::sync::Arc<RecordingSleeper> {
+        std::sync::Arc::new(RecordingSleeper::default())
+    }
+
+    /// Runs `hook` at every later sleep.
+    pub fn on_sleep(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// The durations asked for, in order.
+    pub fn slept(&self) -> Vec<std::time::Duration> {
+        self.slept.lock().unwrap().clone()
+    }
+
+    /// The sum of the durations asked for.
+    pub fn total(&self) -> std::time::Duration {
+        self.slept().iter().sum()
+    }
+}
+
+#[async_trait]
+impl ports::Sleeper for RecordingSleeper {
+    async fn sleep(&self, duration: std::time::Duration) {
+        self.slept.lock().unwrap().push(duration);
+        if let Some(hook) = self.hook.lock().unwrap().as_ref() {
+            hook();
+        }
+    }
+}
+
 #[cfg(test)]
 mod account_fakes_tests {
     use chrono::TimeZone;

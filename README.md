@@ -588,9 +588,15 @@ drafts, chats, junk and trash are not in its scope.
   it ended, to catch the mail a provider filter files straight into a
   label. A pass that failed is tried again 30 minutes after it failed.
   A pass interrupted by a restart runs again at once.
+  When the mailbox refuses a fetch for a while (a rate limit, an
+  outage), the pass waits and fetches the same mail again: the time the
+  provider asks for, else 30 seconds doubled at each try, at most
+  5 minutes. It gives up with `unavailable` after 5 waits for one mail,
+  or when the provider asks for more than 5 minutes.
 - It runs apart from the sync cycle and ignores both the sync pause and
   the dry-run mode: only its own switch stops it. Switching off stops
-  the pass at its next checkpoint (every 25 mails) and deletes nothing.
+  the pass at its next checkpoint (every 25 mails, or during a wait)
+  and deletes nothing.
 - The first pass on a large mailbox can take hours and makes the
   database grow, which is why the switch is off by default.
 - `history` in each account tells where it stands: `running` and

@@ -1,7 +1,9 @@
 //! `IndexHistory`: one history pass for one account.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use domain::{AccountId, Event, HistoryErrorCode, JobKind, Location, ProviderMailId};
 use ports::{CredentialsError, MailProviderError, RepositoryError, StopSignal};
 
@@ -16,6 +18,21 @@ pub const HISTORY_CHUNK: usize = 25;
 
 /// Fetch failures in a row after which the pass aborts.
 pub const HISTORY_MAX_FAILURES: u32 = 10;
+
+/// The first wait after the provider could not serve a mail and gave no
+/// `retry_at`; each wait in a row doubles it, up to [`HISTORY_MAX_WAIT`].
+pub const HISTORY_BACKOFF: Duration = Duration::from_secs(30);
+
+/// The longest wait before a mail is fetched again: a provider that asks
+/// for longer ends the pass, `unavailable`.
+pub const HISTORY_MAX_WAIT: Duration = Duration::from_secs(5 * 60);
+
+/// Waits in a row, for one mail, after which the pass ends,
+/// `unavailable`.
+pub const HISTORY_MAX_WAITS: u32 = 5;
+
+/// A wait is cut in steps of this length, to see the stop signal.
+const WAIT_STEP: Duration = Duration::from_secs(1);
 
 /// Ids sent to `mails.known` at once, under SQLite's variable limit.
 const KNOWN_PAGE: usize = 1_000;
@@ -37,7 +54,9 @@ pub enum HistoryEnd {
 /// write to the mailbox: an inventory, the mails it lists that are not
 /// stored yet, then chunks of [`HISTORY_CHUNK`] with a checkpoint after
 /// each. It does not take the account's pass lock: the sync passes run
-/// beside it.
+/// beside it. A mail the provider cannot serve (rate limit, outage) is
+/// fetched again after a wait (see [`history_wait`]); the pass ends
+/// `unavailable` only when the waits run out.
 ///
 /// Ends with the state recorded on the account (see
 /// [`record_history`](ports::AccountRepository::record_history)) and the
@@ -145,26 +164,43 @@ impl IndexHistory {
         let mut failed_any = false;
         let mut streak = 0;
         for chunk in todo.chunks(HISTORY_CHUNK) {
-            if stop.stopped() {
-                return Ok(HistoryEnd::Stopped);
-            }
-            if !deps
-                .accounts
-                .get(id)
-                .await?
-                .is_some_and(|a| a.history_enabled)
-            {
+            if stop.stopped() || !self.still_on(id).await? {
                 return Ok(HistoryEnd::Stopped);
             }
             let mut stored = 0;
             for mail in chunk {
-                let outcome = index
-                    .execute(HistoryMailToIndex {
-                        account: id,
-                        provider: provider.clone(),
-                        id: mail.clone(),
-                    })
-                    .await;
+                // A rate limit or an outage: wait and fetch the same mail
+                // again, rather than end a pass that may be hours long.
+                let mut waits = 0;
+                let outcome = loop {
+                    let outcome = index
+                        .execute(HistoryMailToIndex {
+                            account: id,
+                            provider: provider.clone(),
+                            id: mail.clone(),
+                        })
+                        .await;
+                    let Err(ProcessError::Provider(MailProviderError::Unavailable {
+                        retry_at,
+                        ..
+                    })) = &outcome
+                    else {
+                        break outcome;
+                    };
+                    let Some(wait) = history_wait(waits, *retry_at, deps.clock.now()) else {
+                        break outcome;
+                    };
+                    waits += 1;
+                    tracing::info!(
+                        account = id.get(),
+                        wait_secs = wait.as_secs(),
+                        "history pass waits for the provider"
+                    );
+                    if !self.wait(wait, stop).await || !self.still_on(id).await? {
+                        deps.accounts.record_history(id, stored, None, None).await?;
+                        return Ok(HistoryEnd::Stopped);
+                    }
+                };
                 let (name, ok) = match outcome {
                     Ok(HistoryIndexed::Stored(_)) => {
                         stored += 1;
@@ -230,6 +266,31 @@ impl IndexHistory {
         Ok(HistoryEnd::Complete)
     }
 
+    /// Whether the account is still there with its history switched on.
+    async fn still_on(&self, id: AccountId) -> Result<bool, RepositoryError> {
+        Ok(self
+            .0
+            .accounts
+            .get(id)
+            .await?
+            .is_some_and(|a| a.history_enabled))
+    }
+
+    /// Waits `total` in steps of [`WAIT_STEP`]; false when the stop signal
+    /// is raised before the end.
+    async fn wait(&self, total: Duration, stop: &dyn StopSignal) -> bool {
+        let mut left = total;
+        while !left.is_zero() {
+            if stop.stopped() {
+                return false;
+            }
+            let step = left.min(WAIT_STEP);
+            self.0.sleeper.sleep(step).await;
+            left -= step;
+        }
+        !stop.stopped()
+    }
+
     /// Records the abort, with the mails stored since the last checkpoint.
     /// The retry counts from now, not from the start of the pass.
     async fn abort(
@@ -244,6 +305,28 @@ impl IndexHistory {
             .await?;
         Ok(HistoryEnd::Aborted(code))
     }
+}
+
+/// How long to wait before fetching again a mail the provider could not
+/// serve, after `waits` waits for it: until `retry_at` when the provider
+/// gives one, else [`HISTORY_BACKOFF`] doubled at each wait. `None` ends
+/// the pass: [`HISTORY_MAX_WAITS`] reached, or a wait longer than
+/// [`HISTORY_MAX_WAIT`] asked for.
+fn history_wait(
+    waits: u32,
+    retry_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<Duration> {
+    if waits >= HISTORY_MAX_WAITS {
+        return None;
+    }
+    let wait = match retry_at {
+        Some(at) => (at - now).to_std().unwrap_or(Duration::ZERO),
+        None => HISTORY_BACKOFF
+            .saturating_mul(2u32.saturating_pow(waits))
+            .min(HISTORY_MAX_WAIT),
+    };
+    (wait <= HISTORY_MAX_WAIT).then_some(wait)
 }
 
 /// The code of an error that ends the pass before any mail is fetched.
@@ -266,7 +349,7 @@ mod tests {
     use crate::HistoryMailToIndex;
     use crate::IndexHistoryMail;
     use crate::sync::account::tests::{Fixture, days, fixture, t0};
-    use crate::testing::StopFlag;
+    use crate::testing::{RecordingSleeper, StopFlag};
 
     fn pid(raw: &str) -> domain::ProviderMailId {
         domain::ProviderMailId::new(raw).unwrap()
@@ -294,10 +377,36 @@ mod tests {
     }
 
     async fn run_with(f: &Fixture, stop: &StopFlag) -> HistoryEnd {
-        IndexHistory::new(f.deps.clone())
-            .execute(f.id(), stop)
-            .await
-            .unwrap()
+        run_sleeping(f, stop, &RecordingSleeper::new()).await
+    }
+
+    async fn run_sleeping(
+        f: &Fixture,
+        stop: &StopFlag,
+        sleeper: &Arc<RecordingSleeper>,
+    ) -> HistoryEnd {
+        let mut deps = f.deps.clone();
+        deps.sleeper = sleeper.clone();
+        IndexHistory::new(deps).execute(f.id(), stop).await.unwrap()
+    }
+
+    /// Fails the next `times` fetches of `mail` with `error`.
+    fn fail_fetch(f: &Fixture, mail: &str, times: usize, error: impl Fn() -> MailProviderError) {
+        for _ in 0..times {
+            f.provider.fail_on(&format!("fetch {mail}"), error());
+        }
+    }
+
+    fn fetches(f: &Fixture, mail: &str) -> usize {
+        let call = format!("fetch {mail}");
+        f.provider.calls().iter().filter(|c| **c == call).count()
+    }
+
+    fn rate_limited_until(at: chrono::DateTime<chrono::Utc>) -> MailProviderError {
+        MailProviderError::Unavailable {
+            detail: "rate_limited".to_owned(),
+            retry_at: Some(at),
+        }
     }
 
     async fn job(f: &Fixture) -> domain::Job {
@@ -432,15 +541,141 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unavailable_fetch_aborts() {
+    async fn unavailable_fetch_waits_and_fetches_the_same_mail_again() {
         let f = with_archive(3);
         f.provider.fail_on("fetch m02", unavailable());
+        let sleeper = RecordingSleeper::new();
         assert_eq!(
-            run(&f).await,
+            run_sleeping(&f, &StopFlag::new(), &sleeper).await,
+            HistoryEnd::Complete
+        );
+        assert_eq!(sleeper.total(), HISTORY_BACKOFF);
+        assert_eq!(fetches(&f, "m02"), 2);
+        let history = f.accounts.history(f.id());
+        assert_eq!(history.indexed, 3);
+        assert_eq!(history.error, None);
+        let job = job(&f).await;
+        assert_eq!(counter(&job, "indexed"), 3);
+        assert_eq!(job.progress.failed, 0);
+    }
+
+    #[tokio::test]
+    async fn waits_double_and_the_pass_aborts_after_the_last_one() {
+        let f = with_archive(3);
+        fail_fetch(&f, "m02", HISTORY_MAX_WAITS as usize + 1, unavailable);
+        let sleeper = RecordingSleeper::new();
+        assert_eq!(
+            run_sleeping(&f, &StopFlag::new(), &sleeper).await,
             HistoryEnd::Aborted(HistoryErrorCode::Unavailable)
         );
+        // 30 s, 1 min, 2 min, 4 min, then 5 min (the cap).
+        assert_eq!(
+            sleeper.total(),
+            Duration::from_secs(30 + 60 + 120 + 240 + 300)
+        );
+        assert_eq!(fetches(&f, "m02"), HISTORY_MAX_WAITS as usize + 1);
         // The mail stored before the cut is recorded.
+        let history = f.accounts.history(f.id());
+        assert_eq!(history.indexed, 1);
+        assert_eq!(history.error, Some(HistoryErrorCode::Unavailable));
+        assert_eq!(job(&f).await.status, JobStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn the_waits_start_again_at_each_mail() {
+        let f = with_archive(3);
+        fail_fetch(&f, "m02", HISTORY_MAX_WAITS as usize, unavailable);
+        fail_fetch(&f, "m03", HISTORY_MAX_WAITS as usize, unavailable);
+        assert_eq!(run(&f).await, HistoryEnd::Complete);
+        assert_eq!(f.accounts.history(f.id()).indexed, 3);
+    }
+
+    #[tokio::test]
+    async fn the_wait_follows_the_providers_retry_at() {
+        let f = with_archive(3);
+        f.provider.fail_on(
+            "fetch m02",
+            rate_limited_until(t0() + TimeDelta::seconds(90)),
+        );
+        let sleeper = RecordingSleeper::new();
+        assert_eq!(
+            run_sleeping(&f, &StopFlag::new(), &sleeper).await,
+            HistoryEnd::Complete
+        );
+        assert_eq!(sleeper.total(), Duration::from_secs(90));
+        // Cut in steps, so a shutdown is seen within one.
+        assert!(sleeper.slept().iter().all(|d| *d <= Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
+    async fn a_retry_at_past_the_longest_wait_aborts_at_once() {
+        let f = with_archive(3);
+        f.provider.fail_on(
+            "fetch m02",
+            rate_limited_until(t0() + TimeDelta::seconds(5 * 60 + 1)),
+        );
+        let sleeper = RecordingSleeper::new();
+        assert_eq!(
+            run_sleeping(&f, &StopFlag::new(), &sleeper).await,
+            HistoryEnd::Aborted(HistoryErrorCode::Unavailable)
+        );
+        assert!(sleeper.slept().is_empty());
         assert_eq!(f.accounts.history(f.id()).indexed, 1);
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_during_a_wait_stops_the_pass() {
+        let f = with_archive(3);
+        f.provider.fail_on("fetch m02", unavailable());
+        let stop = Arc::new(StopFlag::new());
+        let sleeper = RecordingSleeper::new();
+        let raised = stop.clone();
+        sleeper.on_sleep(move || raised.stop());
+        assert_eq!(run_sleeping(&f, &stop, &sleeper).await, HistoryEnd::Stopped);
+        // Seen after the first step, not at the end of the 30 s.
+        assert_eq!(sleeper.slept().len(), 1);
+        assert_eq!(fetches(&f, "m02"), 1);
+        let history = f.accounts.history(f.id());
+        // The mail stored before the wait is recorded; not complete.
+        assert_eq!(history.indexed, 1);
+        assert_eq!(history.done_at, None);
+        assert_eq!(history.error, None);
+        assert_eq!(job(&f).await.status, JobStatus::Interrupted);
+    }
+
+    #[tokio::test]
+    async fn switching_off_during_a_wait_stops_the_pass() {
+        let f = with_archive(3);
+        f.provider.fail_on("fetch m02", unavailable());
+        let sleeper = RecordingSleeper::new();
+        let accounts = f.accounts.clone();
+        let id = f.id();
+        sleeper.on_sleep(move || accounts.set_history_now(id, false));
+        assert_eq!(
+            run_sleeping(&f, &StopFlag::new(), &sleeper).await,
+            HistoryEnd::Stopped
+        );
+        assert_eq!(fetches(&f, "m02"), 1);
+        assert_eq!(f.accounts.history(f.id()).done_at, None);
+    }
+
+    #[test]
+    fn history_wait_rules() {
+        let now = t0();
+        assert_eq!(history_wait(0, None, now), Some(HISTORY_BACKOFF));
+        assert_eq!(history_wait(3, None, now), Some(Duration::from_secs(240)));
+        assert_eq!(history_wait(4, None, now), Some(HISTORY_MAX_WAIT));
+        assert_eq!(history_wait(HISTORY_MAX_WAITS, None, now), None);
+        // A retry_at already past: fetch again at once.
+        assert_eq!(
+            history_wait(0, Some(now - TimeDelta::seconds(5)), now),
+            Some(Duration::ZERO)
+        );
+        // Exactly the longest wait is accepted.
+        assert_eq!(
+            history_wait(0, Some(now + TimeDelta::seconds(300)), now),
+            Some(HISTORY_MAX_WAIT)
+        );
     }
 
     #[tokio::test]
@@ -449,7 +684,7 @@ mod tests {
         let clock = f.clock.clone();
         f.provider
             .on_fetch("m02", move || clock.advance(TimeDelta::hours(5)));
-        f.provider.fail_on("fetch m02", unavailable());
+        fail_fetch(&f, "m02", HISTORY_MAX_WAITS as usize + 1, unavailable);
         run(&f).await;
         let failed_at = t0() + TimeDelta::hours(5);
         let history = f.accounts.history(f.id());
