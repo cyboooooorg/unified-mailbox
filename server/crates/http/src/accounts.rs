@@ -2,12 +2,14 @@
 //! the provider's OAuth consent, remove one, turn its history import on or
 //! off. The provider's callback is in [`crate::oauth`].
 
-use application::AuthorizeUrl;
+use application::{AuthorizeUrl, HistoryView};
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
-use domain::{Account, AccountId, AccountStatus, ProviderKind, PruneState, PruneStatus};
+use domain::{
+    Account, AccountId, AccountStatus, HistoryErrorCode, ProviderKind, PruneState, PruneStatus,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
@@ -91,7 +93,10 @@ pub struct AccountDto {
     /// next clean pass.
     #[schema(required = true, nullable)]
     pub last_error: Option<String>,
-    /// Whether the mail received before the connection is imported too.
+    /// Whether the account's history is indexed in the background: the
+    /// mail in the archive, in folders or labels, and the inbox mail older
+    /// than the sync window. Off by default. See `history` for where it
+    /// stands.
     pub history_enabled: bool,
     pub created_at: DateTime<Utc>,
     /// Always present, `null` until the first sync.
@@ -110,6 +115,81 @@ pub struct AccountDto {
     /// that.
     #[schema(required = true, nullable, inline)]
     pub prune: Option<PruneStateDto>,
+    /// Where the import of the account's history stands. Always present,
+    /// whether `history_enabled` is on or not.
+    pub history: HistoryDto,
+}
+
+/// The code of the problem met by the last history pass. An open set:
+/// show a generic message for an unknown code.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryErrorDto {
+    /// The account must be connected again.
+    Reconnect,
+    /// The provider could not be reached.
+    Unavailable,
+    /// The mailbox listing failed.
+    ListingFailed,
+    /// Too many fetches failed in a row: the pass was aborted.
+    TooManyFailures,
+    /// Some mails could not be fetched; the pass still completed.
+    MailsFailed,
+    /// The listing was cut at 500,000 mails; what was listed is indexed.
+    ListingCut,
+}
+
+impl From<HistoryErrorCode> for HistoryErrorDto {
+    fn from(code: HistoryErrorCode) -> HistoryErrorDto {
+        match code {
+            HistoryErrorCode::Reconnect => HistoryErrorDto::Reconnect,
+            HistoryErrorCode::Unavailable => HistoryErrorDto::Unavailable,
+            HistoryErrorCode::ListingFailed => HistoryErrorDto::ListingFailed,
+            HistoryErrorCode::TooManyFailures => HistoryErrorDto::TooManyFailures,
+            HistoryErrorCode::MailsFailed => HistoryErrorDto::MailsFailed,
+            HistoryErrorCode::ListingCut => HistoryErrorDto::ListingCut,
+        }
+    }
+}
+
+/// How the import of an account's history stands.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct HistoryDto {
+    /// A pass runs now.
+    pub running: bool,
+    /// The running pass's job, to follow on SSE. Always present, `null`
+    /// when no pass runs.
+    #[schema(required = true, nullable)]
+    pub job_id: Option<i64>,
+    /// Mails stored by history passes, all passes summed.
+    pub indexed: u64,
+    /// Always present: start of the last pass, complete or not.
+    #[schema(required = true, nullable)]
+    pub last_run_at: Option<DateTime<Utc>>,
+    /// Always present: end of the last complete pass.
+    #[schema(required = true, nullable)]
+    pub done_at: Option<DateTime<Utc>>,
+    /// Always present: when the next pass is due. `null` while a pass
+    /// runs or when the switch is off.
+    #[schema(required = true, nullable)]
+    pub next_run_at: Option<DateTime<Utc>>,
+    /// Always present: the problem met by the last pass, or `null`.
+    #[schema(required = true, nullable, inline)]
+    pub error: Option<HistoryErrorDto>,
+}
+
+impl From<HistoryView> for HistoryDto {
+    fn from(view: HistoryView) -> HistoryDto {
+        HistoryDto {
+            running: view.job.is_some(),
+            job_id: view.job.map(|job| job.get()),
+            indexed: view.state.indexed,
+            last_run_at: view.state.run_at,
+            done_at: view.state.done_at,
+            next_run_at: view.next_run_at,
+            error: view.state.error.map(HistoryErrorDto::from),
+        }
+    }
 }
 
 /// How the last prune of an account ended.
@@ -169,8 +249,8 @@ impl From<PruneState> for PruneStateDto {
 }
 
 impl AccountDto {
-    /// The account with its last prune state.
-    pub fn new(account: Account, prune: Option<PruneState>) -> AccountDto {
+    /// The account with its last prune state and its history state.
+    pub fn new(account: Account, prune: Option<PruneState>, history: HistoryView) -> AccountDto {
         AccountDto {
             id: account.id.get(),
             provider: account.provider.into(),
@@ -181,6 +261,7 @@ impl AccountDto {
             created_at: account.created_at,
             last_sync_at: account.last_sync_at,
             prune: prune.map(PruneStateDto::from),
+            history: history.into(),
         }
     }
 }
@@ -247,13 +328,21 @@ async fn list_accounts(
 ) -> Result<Json<AccountsDto>, ApiError> {
     let list = state.list_accounts.execute().await?;
     let mut prune = list.prune;
+    let mut history = list.history;
     Ok(Json(AccountsDto {
         accounts: list
             .accounts
             .into_iter()
             .map(|account| {
                 let state = prune.remove(&account.id);
-                AccountDto::new(account, state)
+                // The list holds a view for each account; a bare one
+                // (no running job, no due date) is the safe fallback.
+                let view = history.remove(&account.id).unwrap_or_else(|| HistoryView {
+                    state: account.history.clone(),
+                    job: None,
+                    next_run_at: None,
+                });
+                AccountDto::new(account, state, view)
             })
             .collect(),
         connectable: list
@@ -340,7 +429,12 @@ async fn remove_account(
     ))
 }
 
-/// Turns the import of an account's history on or off.
+/// Turns the background indexing of an account's history on or off.
+///
+/// `true` resets the last complete pass and the last error, and starts a
+/// pass at once, even when the switch was already on; a pass already
+/// running counts as that pass. `false` stops the running pass at its
+/// next checkpoint and keeps what it stored.
 #[utoipa::path(put, path = "/accounts/{id}/history", operation_id = "set_account_history",
     params(("id" = i64, Path, description = "Account id")),
     request_body = HistoryRequest,
@@ -359,11 +453,11 @@ async fn set_account_history(
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<HistoryRequest>,
 ) -> Result<Json<AccountDto>, ApiError> {
-    let (account, prune) = state
+    let (account, prune, history) = state
         .set_history
         .execute(AccountId::new(id), body.enabled, &device.actor())
         .await?;
-    Ok(Json(AccountDto::new(account, prune)))
+    Ok(Json(AccountDto::new(account, prune, history)))
 }
 
 pub fn routes() -> OpenApiRouter<AppState> {

@@ -1,7 +1,7 @@
 //! `AccountRepository`: the connected mailboxes and their credentials.
 
 use chrono::{DateTime, Utc};
-use domain::{Account, AccountId, AuditEntry, EmailAddress, ProviderKind};
+use domain::{Account, AccountId, AuditEntry, EmailAddress, HistoryErrorCode, ProviderKind};
 
 use crate::devices::RepositoryError;
 use crate::mail_provider::ProviderCredentials;
@@ -106,11 +106,46 @@ pub trait AccountRepository: Send + Sync {
 
     /// Previous value, `None` for an unknown or removing account. Writes
     /// `audit` with `changes {history_enabled: [old, new]}` only when the
-    /// value changes.
+    /// value changes. Switching on also clears `history.done_at` and
+    /// `history.error`, even when the switch was already on, so the next
+    /// pass runs at once; `run_at` and `indexed` are kept.
     async fn set_history(
         &self,
         id: AccountId,
         enabled: bool,
         audit: AuditEntry,
     ) -> Result<Option<bool>, RepositoryError>;
+
+    /// Records the start of a history pass: `history.run_at = at`, the
+    /// error cleared. `false` when the account is unknown or being removed.
+    async fn start_history(
+        &self,
+        id: AccountId,
+        at: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError>;
+
+    /// Records the progress or the end of a history pass: `indexed` is
+    /// added to the total, `history.done_at` is set only when `done_at` is
+    /// `Some`, and `history.error` is set as given (`None` clears it).
+    /// `false` when the account is unknown or being removed.
+    async fn record_history(
+        &self,
+        id: AccountId,
+        indexed: u64,
+        done_at: Option<DateTime<Utc>>,
+        error: Option<HistoryErrorCode>,
+    ) -> Result<bool, RepositoryError>;
+
+    /// Records the abort of a history pass: `indexed` is added to the
+    /// total, `history.error` is set and `history.run_at` moves to `at`,
+    /// the time of the failure, so the retry counts from it and not from
+    /// the start of a pass that may have run for hours. `done_at` is kept.
+    /// `false` when the account is unknown or being removed.
+    async fn fail_history(
+        &self,
+        id: AccountId,
+        indexed: u64,
+        error: HistoryErrorCode,
+        at: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError>;
 }

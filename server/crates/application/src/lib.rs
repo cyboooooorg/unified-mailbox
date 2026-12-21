@@ -8,6 +8,7 @@
 //!   backoff and the monthly budget.
 //! - [`devices`]: pairing codes, pairing, bearer token authentication,
 //!   listing and revocation of devices.
+//! - [`history`]: indexing an account's mail history, one pass at a time.
 //! - [`jobs`]: long operations tracked with their progress, and the event
 //!   stream that carries them to the clients.
 //! - [`mail`]: the mail connectors wired in the process, by provider kind.
@@ -25,6 +26,7 @@ pub mod audit;
 pub mod classifier;
 mod deps;
 pub mod devices;
+pub mod history;
 pub mod jobs;
 pub mod mail;
 pub mod mails;
@@ -40,6 +42,7 @@ pub use audit::*;
 pub use classifier::*;
 pub use deps::Deps;
 pub use devices::*;
+pub use history::*;
 pub use jobs::*;
 pub use mail::{MailConnectorEntry, MailConnectors};
 pub use mails::*;

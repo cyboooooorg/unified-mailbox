@@ -101,6 +101,7 @@ mod tests {
             sync: Default::default(),
             waker: std::sync::Arc::new(crate::testing::RecordingWaker::new()),
             resync_waker: std::sync::Arc::new(crate::testing::RecordingWaker::new()),
+            history_waker: std::sync::Arc::new(crate::testing::RecordingWaker::new()),
         }
     }
 
@@ -1123,10 +1124,10 @@ mod tests {
         let before = changed(&f);
         let set = SetHistory::new(f.deps.clone());
 
-        let (account, _) = set.execute(id, true, &actor()).await.unwrap();
+        let (account, _, _) = set.execute(id, true, &actor()).await.unwrap();
         assert!(account.history_enabled);
         assert_eq!(account.id, id);
-        let (account, _) = set.execute(id, true, &actor()).await.unwrap();
+        let (account, _, _) = set.execute(id, true, &actor()).await.unwrap();
         assert!(account.history_enabled);
 
         let entries = f.accounts.audit();
@@ -1135,13 +1136,131 @@ mod tests {
         assert_eq!(entry.action, AuditAction::Updated);
         assert_eq!(entry.actor, actor());
         assert_eq!(entry.account_id, Some(id));
-        assert_eq!(changed(&f) - before, 1);
+        // Switching on again moves `next_run_at`: one more event.
+        assert_eq!(changed(&f) - before, 2);
         assert!(f.accounts.get(id).await.unwrap().unwrap().history_enabled);
 
-        let (account, _) = set.execute(id, false, &actor()).await.unwrap();
+        let (account, _, _) = set.execute(id, false, &actor()).await.unwrap();
         assert!(!account.history_enabled);
         assert_eq!(f.accounts.audit().len(), audit + 2);
+        assert_eq!(changed(&f) - before, 3);
+    }
+
+    fn recording_waker(f: &mut Fixture) -> Arc<crate::testing::RecordingWaker> {
+        let waker = Arc::new(crate::testing::RecordingWaker::new());
+        f.deps.history_waker = waker.clone();
+        waker
+    }
+
+    #[tokio::test]
+    async fn switching_history_on_wakes_the_task() {
+        let mut f = fixture();
+        let waker = recording_waker(&mut f);
+        let id = f.connect("alice@example.com", "token-a").await;
+        let audit = f.accounts.audit().len();
+        let before = changed(&f);
+        let set = SetHistory::new(f.deps.clone());
+
+        set.execute(id, true, &actor()).await.unwrap();
+        assert_eq!(waker.wakes(), 1);
+        set.execute(id, true, &actor()).await.unwrap();
+        assert_eq!(waker.wakes(), 2);
         assert_eq!(changed(&f) - before, 2);
+        assert_eq!(f.accounts.audit().len(), audit + 1);
+    }
+
+    #[tokio::test]
+    async fn switching_history_off_wakes_once_on_change() {
+        let mut f = fixture();
+        let id = f.connect("alice@example.com", "token-a").await;
+        let set = SetHistory::new(f.deps.clone());
+        set.execute(id, true, &actor()).await.unwrap();
+        let waker = recording_waker(&mut f);
+        let set = SetHistory::new(f.deps.clone());
+        let before = changed(&f);
+
+        set.execute(id, false, &actor()).await.unwrap();
+        assert_eq!(waker.wakes(), 1);
+        assert_eq!(changed(&f) - before, 1);
+        set.execute(id, false, &actor()).await.unwrap();
+        assert_eq!(waker.wakes(), 1);
+        assert_eq!(changed(&f) - before, 1);
+    }
+
+    #[tokio::test]
+    async fn history_view_reports_next_run_and_job() {
+        let f = fixture();
+        let id = f.connect("alice@example.com", "token-a").await;
+        let now = f.deps.clock.now();
+        let set = SetHistory::new(f.deps.clone());
+
+        let (_, _, view) = set.execute(id, false, &actor()).await.unwrap();
+        assert_eq!(view.next_run_at, None);
+        assert_eq!(view.job, None);
+
+        let (account, _, view) = set.execute(id, true, &actor()).await.unwrap();
+        assert_eq!(view.next_run_at, Some(now));
+        assert_eq!(view.job, None);
+        assert_eq!(view.state, account.history);
+
+        f.deps
+            .sync
+            .history
+            .lock()
+            .unwrap()
+            .insert(id, domain::JobId::new(5));
+        let view = crate::history::history_view(&f.deps, &account);
+        assert_eq!(view.job, Some(domain::JobId::new(5)));
+        assert_eq!(view.next_run_at, None);
+    }
+
+    #[tokio::test]
+    async fn list_accounts_carries_history_views() {
+        let f = fixture();
+        let a = f.connect("alice@example.com", "token-a").await;
+        let b = f.connect("bob@example.com", "token-b").await;
+        SetHistory::new(f.deps.clone())
+            .execute(a, true, &actor())
+            .await
+            .unwrap();
+        f.deps
+            .sync
+            .history
+            .lock()
+            .unwrap()
+            .insert(a, domain::JobId::new(9));
+
+        let list = ListAccounts::new(f.deps.clone()).execute().await.unwrap();
+        assert_eq!(list.history.len(), 2);
+        assert_eq!(list.history[&a].job, Some(domain::JobId::new(9)));
+        assert_eq!(list.history[&a].next_run_at, None);
+        assert_eq!(list.history[&b].job, None);
+        assert_eq!(list.history[&b].next_run_at, None);
+    }
+
+    #[tokio::test]
+    async fn set_history_on_resets_the_history_state() {
+        let f = fixture();
+        let id = f.connect("alice@example.com", "token-a").await;
+        let set = SetHistory::new(f.deps.clone());
+        set.execute(id, true, &actor()).await.unwrap();
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let code = Some(domain::HistoryErrorCode::MailsFailed);
+        assert!(f.accounts.start_history(id, at).await.unwrap());
+        assert!(
+            f.accounts
+                .record_history(id, 7, Some(at), code)
+                .await
+                .unwrap()
+        );
+        assert_eq!(f.accounts.history(id).done_at, Some(at));
+
+        set.execute(id, true, &actor()).await.unwrap();
+        let history = f.accounts.history(id);
+        assert_eq!(history.done_at, None);
+        assert_eq!(history.error, None);
+        assert_eq!(history.indexed, 7);
+        assert_eq!(history.run_at, Some(at));
     }
 
     #[tokio::test]

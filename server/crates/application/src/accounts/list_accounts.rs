@@ -4,6 +4,7 @@ use domain::{Account, AccountId, ProviderKind, PruneState};
 use ports::RepositoryError;
 
 use crate::Deps;
+use crate::history::{HistoryView, history_view};
 
 /// The accounts the client shows, and the providers it may connect.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,6 +14,8 @@ pub struct AccountList {
     /// The last prune of each account that has one; no entry until its
     /// first run.
     pub prune: HashMap<AccountId, PruneState>,
+    /// The history view of each account in `accounts`.
+    pub history: HashMap<AccountId, HistoryView>,
     /// The provider kinds wired with an OAuth connector, sorted by code.
     pub connectable: Vec<ProviderKind>,
 }
@@ -33,8 +36,13 @@ impl ListAccounts {
                 prune.insert(account.id, state);
             }
         }
+        let history = accounts
+            .iter()
+            .map(|account| (account.id, history_view(&self.0, account)))
+            .collect();
         Ok(AccountList {
             accounts,
+            history,
             prune,
             connectable: self.0.mail.connectable(),
         })

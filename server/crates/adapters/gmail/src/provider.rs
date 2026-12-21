@@ -30,6 +30,9 @@ const PAGE_SIZE: usize = 500;
 const LISTING_LIMIT: usize = 1_000_000;
 /// Gmail's `batchModify` limit of ids per call.
 const BATCH_LIMIT: usize = 1_000;
+/// The search every inventory listing carries: drafts and chats are not
+/// mail, and the history pass would read them as archived mail.
+const INVENTORY_QUERY: &str = "-in:drafts -in:chats";
 const MESSAGES_PATH: &str = "gmail/v1/users/me/messages";
 
 /// The ids go into URL paths: Gmail's are hexadecimal, anything else is
@@ -541,8 +544,10 @@ impl MailProvider for GmailProvider {
         let mut locations = true;
         let mut read = true;
         for (i, label) in sources.iter().enumerate() {
+            // Drafts and chats are not mail, in any listing: a draft
+            // carrying a label must not reach the inventory either.
             let query = ListQuery {
-                q: None,
+                q: Some(INVENTORY_QUERY.to_owned()),
                 label_id: Some(label.clone()),
                 include_spam_trash: true,
             };
@@ -559,7 +564,7 @@ impl MailProvider for GmailProvider {
             }
         }
         let all = ListQuery {
-            q: None,
+            q: Some(INVENTORY_QUERY.to_owned()),
             label_id: None,
             include_spam_trash: true,
         };

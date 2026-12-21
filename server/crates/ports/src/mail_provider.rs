@@ -309,6 +309,12 @@ pub trait MailProvider: Send + Sync {
     /// mailbox: a stored sent mail absent from a complete inventory is
     /// pruned like any other (#30). Outlook and IMAP list every folder
     /// (#27, #28).
+    ///
+    /// Drafts and chats are not part of the inventory (Gmail: every
+    /// listing it makes excludes them, labelled or not, #31). A mail in
+    /// the inventory with no folder or label of its own is taken as
+    /// archived, so a draft or chat listed there would look archived. No stored mail is a draft
+    /// or a chat, so the resync prune is unaffected.
     async fn inventory(&self, limit: usize) -> Result<Inventory, MailProviderError>;
 
     /// The user's folders.

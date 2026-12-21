@@ -508,3 +508,81 @@ async fn set_account_history_answers_prune() {
     assert_eq!(body["prune"]["accepted"], Value::Null);
     assert_eq!(body["prune"]["total"], 41);
 }
+
+#[tokio::test]
+async fn account_lists_its_history_state() {
+    let (h, _, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    connect(&h, &oauth, &token, "alice@example.com").await;
+    let res = send_auth(&h.router, "GET", "/api/v1/accounts", &token).await;
+    let body = json(res).await;
+    assert_eq!(
+        body["accounts"][0]["history"],
+        json!({
+            "running": false,
+            "job_id": null,
+            "indexed": 0,
+            "last_run_at": null,
+            "done_at": null,
+            "next_run_at": null,
+            "error": null,
+        })
+    );
+}
+
+#[tokio::test]
+async fn enabling_history_reports_next_run() {
+    let (h, _, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let id = connect(&h, &oauth, &token, "alice@example.com").await;
+    let uri = format!("/api/v1/accounts/{id}/history");
+    let res = with_body(&h, &token, "PUT", &uri, r#"{"enabled":true}"#).await;
+    let body = json(res).await;
+    let now = ports::Clock::now(h.clock.as_ref());
+    let next = body["history"]["next_run_at"].as_str().unwrap();
+    assert_eq!(next.parse::<chrono::DateTime<chrono::Utc>>().unwrap(), now);
+    assert_eq!(body["history"]["running"], false);
+}
+
+#[tokio::test]
+async fn history_error_is_a_code() {
+    let (h, accounts, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let id = connect(&h, &oauth, &token, "alice@example.com").await;
+    let uri = format!("/api/v1/accounts/{id}/history");
+    with_body(&h, &token, "PUT", &uri, r#"{"enabled":true}"#).await;
+    let done = chrono::Utc.with_ymd_and_hms(2026, 1, 1, 3, 0, 0).unwrap();
+    ports::AccountRepository::record_history(
+        accounts.as_ref(),
+        domain::AccountId::new(id),
+        7,
+        Some(done),
+        Some(domain::HistoryErrorCode::TooManyFailures),
+    )
+    .await
+    .unwrap();
+    let res = send_auth(&h.router, "GET", "/api/v1/accounts", &token).await;
+    let history = &json(res).await["accounts"][0]["history"];
+    assert_eq!(history["error"], "too_many_failures");
+    assert_eq!(history["indexed"], 7);
+    assert_eq!(history["done_at"], "2026-01-01T03:00:00Z");
+}
+
+#[tokio::test]
+async fn account_with_a_running_history_job_lists_it() {
+    let (h, _, oauth) = harness_with_accounts();
+    let (_, token) = pair(&h, "Phone").await;
+    let id = connect(&h, &oauth, &token, "alice@example.com").await;
+    let uri = format!("/api/v1/accounts/{id}/history");
+    with_body(&h, &token, "PUT", &uri, r#"{"enabled":true}"#).await;
+    h.sync
+        .history
+        .lock()
+        .unwrap()
+        .insert(domain::AccountId::new(id), domain::JobId::new(42));
+    let res = send_auth(&h.router, "GET", "/api/v1/accounts", &token).await;
+    let history = &json(res).await["accounts"][0]["history"];
+    assert_eq!(history["running"], true);
+    assert_eq!(history["job_id"], 42);
+    assert!(history["next_run_at"].is_null());
+}

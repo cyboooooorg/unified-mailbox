@@ -386,6 +386,40 @@ async fn mount_empty_label_listings(server: &MockServer) {
         .await;
 }
 
+/// The inventory's variants of the two mounts above: every listing of an
+/// inventory carries the drafts and chats exclusion, and only matches
+/// with it.
+async fn mount_inventory_label_listing(
+    server: &MockServer,
+    label: &str,
+    mails: &[&str],
+    cut: bool,
+) {
+    let body = if cut {
+        ids_with_token(mails, "more")
+    } else {
+        ids(mails)
+    };
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param("labelIds", label))
+        .and(query_param("q", "-in:drafts -in:chats"))
+        .and(query_param("includeSpamTrash", "true"))
+        .respond_with(json(200, &body))
+        .mount(server)
+        .await;
+}
+
+async fn mount_empty_inventory_listings(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param("q", "-in:drafts -in:chats"))
+        .and(query_param("includeSpamTrash", "true"))
+        .respond_with(json(200, "{}"))
+        .mount(server)
+        .await;
+}
+
 async fn mount_all_ids(server: &MockServer, mails: &[&str], cut: bool) {
     let body = if cut {
         ids_with_token(mails, "more")
@@ -395,7 +429,7 @@ async fn mount_all_ids(server: &MockServer, mails: &[&str], cut: bool) {
     Mock::given(method("GET"))
         .and(path(LIST_PATH))
         .and(query_param_is_missing("labelIds"))
-        .and(query_param_is_missing("q"))
+        .and(query_param("q", "-in:drafts -in:chats"))
         .and(query_param("includeSpamTrash", "true"))
         .respond_with(json(200, &body))
         .mount(server)
@@ -403,16 +437,42 @@ async fn mount_all_ids(server: &MockServer, mails: &[&str], cut: bool) {
 }
 
 #[tokio::test]
+async fn inventory_leaves_out_drafts_and_chats() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(&env.server).await;
+    // The all-mail listing matches only with the exclusion query: a
+    // draft or chat must not reach the inventory as an archived mail.
+    // Mounted before the label listings: wiremock serves the first match.
+    Mock::given(method("GET"))
+        .and(path(LIST_PATH))
+        .and(query_param_is_missing("labelIds"))
+        .and(query_param("q", "-in:drafts -in:chats"))
+        .and(query_param("includeSpamTrash", "true"))
+        .respond_with(json(200, &ids(&["m6"])))
+        .expect(1)
+        .mount(&env.server)
+        .await;
+    mount_empty_inventory_listings(&env.server).await;
+
+    let inventory = provider.inventory(100).await.unwrap();
+
+    assert_eq!(inventory.mails.len(), 1);
+    assert_eq!(inventory.mails[0].provider_id.as_str(), "m6");
+    assert!(inventory.complete.present);
+}
+
+#[tokio::test]
 async fn inventory_maps_locations_from_label_listings() {
     let env = env().await;
     let provider = open(&env).await;
     mount_labels(&env.server).await;
-    mount_label_listing(&env.server, "INBOX", &["m1"], false).await;
-    mount_label_listing(&env.server, "Label_15", &["m1"], false).await;
-    mount_label_listing(&env.server, "Label_7", &["m2"], false).await;
-    mount_label_listing(&env.server, "TRASH", &["m3"], false).await;
-    mount_label_listing(&env.server, "SPAM", &["m4"], false).await;
-    mount_label_listing(&env.server, "SENT", &["m5"], false).await;
+    mount_inventory_label_listing(&env.server, "INBOX", &["m1"], false).await;
+    mount_inventory_label_listing(&env.server, "Label_15", &["m1"], false).await;
+    mount_inventory_label_listing(&env.server, "Label_7", &["m2"], false).await;
+    mount_inventory_label_listing(&env.server, "TRASH", &["m3"], false).await;
+    mount_inventory_label_listing(&env.server, "SPAM", &["m4"], false).await;
+    mount_inventory_label_listing(&env.server, "SENT", &["m5"], false).await;
     // The tool's own labels are never listed as folders.
     Mock::given(method("GET"))
         .and(path(LIST_PATH))
@@ -427,7 +487,7 @@ async fn inventory_maps_locations_from_label_listings() {
         false,
     )
     .await;
-    mount_empty_label_listings(&env.server).await;
+    mount_empty_inventory_listings(&env.server).await;
 
     let inventory = provider.inventory(100).await.unwrap();
 
@@ -463,9 +523,9 @@ async fn inventory_keeps_an_id_missing_from_the_all_ids_listing() {
     let env = env().await;
     let provider = open(&env).await;
     mount_labels(&env.server).await;
-    mount_label_listing(&env.server, "INBOX", &["m1", "late"], false).await;
+    mount_inventory_label_listing(&env.server, "INBOX", &["m1", "late"], false).await;
     mount_all_ids(&env.server, &["m1"], false).await;
-    mount_empty_label_listings(&env.server).await;
+    mount_empty_inventory_listings(&env.server).await;
 
     let inventory = provider.inventory(100).await.unwrap();
 
@@ -482,9 +542,9 @@ async fn inventory_reads_unread_from_the_unread_label() {
     let env = env().await;
     let provider = open(&env).await;
     mount_labels(&env.server).await;
-    mount_label_listing(&env.server, "UNREAD", &["m2"], false).await;
+    mount_inventory_label_listing(&env.server, "UNREAD", &["m2"], false).await;
     mount_all_ids(&env.server, &["m1", "m2"], false).await;
-    mount_empty_label_listings(&env.server).await;
+    mount_empty_inventory_listings(&env.server).await;
 
     let inventory = provider.inventory(100).await.unwrap();
 
@@ -510,10 +570,10 @@ async fn inventory_cut_flags() {
         let provider = open(&env).await;
         mount_labels(&env.server).await;
         if let Some(label) = cut {
-            mount_label_listing(&env.server, label, &["m1", "m2"], true).await;
+            mount_inventory_label_listing(&env.server, label, &["m1", "m2"], true).await;
         }
         mount_all_ids(&env.server, &["m1", "m2"], cut.is_none()).await;
-        mount_empty_label_listings(&env.server).await;
+        mount_empty_inventory_listings(&env.server).await;
 
         let inventory = provider.inventory(2).await.unwrap();
 
@@ -538,7 +598,7 @@ async fn inventory_sends_label_ids_and_include_spam_trash() {
             .and(path(LIST_PATH))
             .and(query_param("labelIds", label))
             .and(query_param("includeSpamTrash", "true"))
-            .and(query_param_is_missing("q"))
+            .and(query_param("q", "-in:drafts -in:chats"))
             .respond_with(json(200, "{}"))
             .expect(1)
             .mount(&env.server)
@@ -547,6 +607,7 @@ async fn inventory_sends_label_ids_and_include_spam_trash() {
     Mock::given(method("GET"))
         .and(path(LIST_PATH))
         .and(query_param_is_missing("labelIds"))
+        .and(query_param("q", "-in:drafts -in:chats"))
         .and(query_param("includeSpamTrash", "true"))
         .respond_with(json(200, "{}"))
         .expect(1)
@@ -568,7 +629,7 @@ async fn inventory_lists_a_label_created_after_the_cache_loaded() {
         .mount(&env.server)
         .await;
     mount_all_ids(&env.server, &[], false).await;
-    mount_empty_label_listings(&env.server).await;
+    mount_empty_inventory_listings(&env.server).await;
     provider.inventory(100).await.unwrap();
 
     // A label made since: the next inventory lists it.
@@ -586,6 +647,7 @@ async fn inventory_lists_a_label_created_after_the_cache_loaded() {
     Mock::given(method("GET"))
         .and(path(LIST_PATH))
         .and(query_param("labelIds", "Label_20"))
+        .and(query_param("q", "-in:drafts -in:chats"))
         .and(query_param("includeSpamTrash", "true"))
         .respond_with(json(200, &ids(&["m9"])))
         .with_priority(1)

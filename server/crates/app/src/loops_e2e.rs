@@ -230,6 +230,7 @@ async fn env(accounts: usize) -> Env {
         sync: Arc::<SyncRuntime>::default(),
         waker: Arc::new(NotifyWaker(sync_notify.clone())),
         resync_waker: Arc::new(NotifyWaker(resync_notify.clone())),
+        history_waker: Arc::new(NotifyWaker(Arc::new(tokio::sync::Notify::new()))),
     };
     let mut ids = Vec::new();
     for email in ["alpha-4410@example.test", "bravo-5521@example.test"]

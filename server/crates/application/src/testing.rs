@@ -2143,6 +2143,21 @@ struct MailState {
     cut_listings: bool,
     /// Provider ids whose read state `list` reports as unknown.
     unknown_read: std::collections::HashSet<String>,
+    /// Run once, before the fetch of the provider id.
+    fetch_hooks: FetchHooks,
+    /// Provider ids whose location `inventory` reports as unknown.
+    no_location: std::collections::HashSet<String>,
+}
+
+type FetchHook = Box<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct FetchHooks(Vec<(String, FetchHook)>);
+
+impl std::fmt::Debug for FetchHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("FetchHooks").field(&self.0.len()).finish()
+    }
 }
 
 impl MailState {
@@ -2274,6 +2289,11 @@ impl FakeMailProvider {
     }
 
     /// From now on `inventory` answers `complete`, until called again.
+    /// From now on `inventory` lists the mail with no location.
+    pub fn clear_location(&self, id: &str) {
+        self.0.lock().unwrap().no_location.insert(id.to_owned());
+    }
+
     pub fn cut_inventory(&self, complete: domain::InventoryComplete) {
         self.0.lock().unwrap().cut_inventory = Some(complete);
     }
@@ -2359,6 +2379,18 @@ impl FakeMailProvider {
         self.0.lock().unwrap().fail_next = Some(error);
     }
 
+    /// Runs `hook` once, before the fetch of the mail `id` is recorded
+    /// and answered: to change the world in the middle of a pass. The hook
+    /// runs outside the mailbox's lock.
+    pub fn on_fetch(&self, id: &str, hook: impl Fn() + Send + Sync + 'static) {
+        self.0
+            .lock()
+            .unwrap()
+            .fetch_hooks
+            .0
+            .push((id.to_owned(), Box::new(hook)));
+    }
+
     /// Fails the next call whose [`calls`](Self::calls) line starts with
     /// `prefix` (`"move_to"`), once, and lets the others through: to fail a
     /// write that follows a fetch inside one use case. Each call arms one
@@ -2399,6 +2431,17 @@ impl ports::MailProvider for FakeMailProvider {
         &self,
         id: &ProviderMailId,
     ) -> Result<ports::FetchedMail, ports::MailProviderError> {
+        let hook = {
+            let mut state = self.0.lock().unwrap();
+            let hooks = &mut state.fetch_hooks.0;
+            hooks
+                .iter()
+                .position(|(hooked, _)| hooked == id.as_str())
+                .map(|at| hooks.remove(at).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
         let mut state = self.0.lock().unwrap();
         state.enter(format!("fetch {}", id.as_str()))?;
         state.find(id).cloned()
@@ -2542,7 +2585,8 @@ impl ports::MailProvider for FakeMailProvider {
             .map(|m| domain::Inventoried {
                 provider_id: m.meta.provider_id.clone(),
                 key: m.message_key.clone(),
-                location: Some(m.meta.location.clone()),
+                location: (!state.no_location.contains(m.meta.provider_id.as_str()))
+                    .then(|| m.meta.location.clone()),
                 is_read: Some(m.meta.is_read.unwrap_or(false)),
             })
             .collect();
@@ -3622,6 +3666,32 @@ impl InMemoryAccounts {
         }
     }
 
+    /// Switches the history of an account on or off, with no audit and no
+    /// reset of the state: a switch flipped from a test hook, which cannot
+    /// await.
+    pub fn set_history_now(&self, id: AccountId, enabled: bool) {
+        if let Some(row) = self.0.lock().unwrap().row(id) {
+            row.account.history_enabled = enabled;
+        }
+    }
+
+    /// Marks an account as being removed, with no audit: the removal
+    /// begun from a test hook, which cannot await.
+    pub fn begin_removal_now(&self, id: AccountId) {
+        if let Some(row) = self.0.lock().unwrap().row(id) {
+            row.removing = true;
+        }
+    }
+
+    /// The history state of an account, the default for an unknown id.
+    pub fn history(&self, id: AccountId) -> domain::HistoryState {
+        self.0
+            .lock()
+            .unwrap()
+            .row(id)
+            .map_or_else(domain::HistoryState::default, |r| r.account.history.clone())
+    }
+
     /// The audit entries written, in order, as the repository stored them.
     pub fn audit(&self) -> Vec<AuditEntry> {
         self.0.lock().unwrap().audit.clone()
@@ -3722,6 +3792,7 @@ impl ports::AccountRepository for InMemoryAccounts {
                         status: domain::AccountStatus::Connected,
                         last_error: None,
                         history_enabled: false,
+                        history: domain::HistoryState::default(),
                         created_at: at,
                         last_sync_at: None,
                     },
@@ -3871,6 +3942,10 @@ impl ports::AccountRepository for InMemoryAccounts {
             return Ok(None);
         };
         let previous = row.account.history_enabled;
+        if enabled {
+            row.account.history.done_at = None;
+            row.account.history.error = None;
+        }
         if previous == enabled {
             return Ok(Some(previous));
         }
@@ -3882,6 +3957,61 @@ impl ports::AccountRepository for InMemoryAccounts {
         )]));
         s.audit.push(audit);
         Ok(Some(previous))
+    }
+
+    async fn start_history(
+        &self,
+        id: AccountId,
+        at: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        let Some(row) = s.row(id).filter(|r| !r.removing) else {
+            return Ok(false);
+        };
+        row.account.history.run_at = Some(at);
+        row.account.history.error = None;
+        Ok(true)
+    }
+
+    async fn record_history(
+        &self,
+        id: AccountId,
+        indexed: u64,
+        done_at: Option<DateTime<Utc>>,
+        error: Option<domain::HistoryErrorCode>,
+    ) -> Result<bool, RepositoryError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        let Some(row) = s.row(id).filter(|r| !r.removing) else {
+            return Ok(false);
+        };
+        let history = &mut row.account.history;
+        history.indexed += indexed;
+        if done_at.is_some() {
+            history.done_at = done_at;
+        }
+        history.error = error;
+        Ok(true)
+    }
+
+    async fn fail_history(
+        &self,
+        id: AccountId,
+        indexed: u64,
+        error: domain::HistoryErrorCode,
+        at: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        let Some(row) = s.row(id).filter(|r| !r.removing) else {
+            return Ok(false);
+        };
+        let history = &mut row.account.history;
+        history.indexed += indexed;
+        history.error = Some(error);
+        history.run_at = Some(at);
+        Ok(true)
     }
 }
 
@@ -3998,6 +4128,48 @@ impl ports::Sleeper for FakeSleeper {
     async fn sleep(&self, _duration: std::time::Duration) {
         if self.0 == SleepMode::Never {
             futures_util::future::pending::<()>().await;
+        }
+    }
+}
+
+type SleepHook = Box<dyn Fn() + Send + Sync>;
+
+/// A [`ports::Sleeper`] that resolves at once and records every duration
+/// it was asked for; [`on_sleep`](Self::on_sleep) runs a hook on each
+/// call, to change the world during a wait.
+#[derive(Default)]
+pub struct RecordingSleeper {
+    slept: Mutex<Vec<std::time::Duration>>,
+    hook: Mutex<Option<SleepHook>>,
+}
+
+impl RecordingSleeper {
+    pub fn new() -> std::sync::Arc<RecordingSleeper> {
+        std::sync::Arc::new(RecordingSleeper::default())
+    }
+
+    /// Runs `hook` at every later sleep.
+    pub fn on_sleep(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// The durations asked for, in order.
+    pub fn slept(&self) -> Vec<std::time::Duration> {
+        self.slept.lock().unwrap().clone()
+    }
+
+    /// The sum of the durations asked for.
+    pub fn total(&self) -> std::time::Duration {
+        self.slept().iter().sum()
+    }
+}
+
+#[async_trait]
+impl ports::Sleeper for RecordingSleeper {
+    async fn sleep(&self, duration: std::time::Duration) {
+        self.slept.lock().unwrap().push(duration);
+        if let Some(hook) = self.hook.lock().unwrap().as_ref() {
+            hook();
         }
     }
 }

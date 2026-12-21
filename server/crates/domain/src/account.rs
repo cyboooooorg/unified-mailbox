@@ -75,6 +75,8 @@ pub struct Account {
     /// The code of the last failure, never a provider message.
     pub last_error: Option<String>,
     pub history_enabled: bool,
+    /// Where the history indexing stands.
+    pub history: crate::HistoryState,
     pub created_at: DateTime<Utc>,
     pub last_sync_at: Option<DateTime<Utc>>,
 }

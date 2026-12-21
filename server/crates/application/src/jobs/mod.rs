@@ -93,6 +93,7 @@ mod tests {
             sync: Default::default(),
             waker: std::sync::Arc::new(crate::testing::RecordingWaker::new()),
             resync_waker: std::sync::Arc::new(crate::testing::RecordingWaker::new()),
+            history_waker: std::sync::Arc::new(crate::testing::RecordingWaker::new()),
         };
         Fixture {
             deps,
@@ -171,6 +172,22 @@ mod tests {
         let job = f.stored(id).await;
         assert_eq!(job.status, JobStatus::Succeeded);
         assert_eq!(job.progress.done, 1);
+    }
+
+    #[tokio::test]
+    async fn running_job_can_be_interrupted() {
+        let f = fixture();
+        let handle = f.start(None).await;
+        let id = handle.id();
+        let running = handle.start();
+        running.progress().step(true).await;
+        let status = running.interrupt().await;
+        assert_eq!(status, JobStatus::Interrupted);
+        let job = f.stored(id).await;
+        assert_eq!(job.status, JobStatus::Interrupted);
+        assert_eq!(job.progress.done, 1);
+        assert_eq!(job.finished_at, Some(t0()));
+        assert_eq!(f.job_events().last(), Some(&job));
     }
 
     #[tokio::test]

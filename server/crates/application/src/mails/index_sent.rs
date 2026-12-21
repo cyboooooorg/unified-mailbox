@@ -197,6 +197,7 @@ mod tests {
             sync: Default::default(),
             waker: Arc::new(crate::testing::RecordingWaker::new()),
             resync_waker: Arc::new(crate::testing::RecordingWaker::new()),
+            history_waker: Arc::new(crate::testing::RecordingWaker::new()),
         };
         Fixture {
             provider,

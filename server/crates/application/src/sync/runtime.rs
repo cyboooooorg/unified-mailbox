@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use async_lock::{MutexGuardArc, Semaphore};
 use chrono::{DateTime, Utc};
-use domain::AccountId;
+use domain::{AccountId, JobId};
 
 use crate::jobs::{JobHandle, RunningJob};
 
@@ -39,6 +39,8 @@ pub struct SyncRuntime {
     /// The requested resyncs still running, oldest first, followed by
     /// the resync rounds. Never held across an `.await`.
     pub resync_jobs: Mutex<Vec<ResyncJob>>,
+    /// The running history job of each account, while its pass runs.
+    pub history: Mutex<HashMap<AccountId, JobId>>,
     /// One lock per account, made on first use: held for the whole of an
     /// incremental pass, and for a full pass up to its pass record (its
     /// label check runs released), so that an incremental pass never runs
@@ -93,6 +95,11 @@ impl SyncRuntime {
         self.waiting.lock().unwrap().take()
     }
 
+    /// The job of the account's running history pass, if any.
+    pub fn history_job(&self, id: AccountId) -> Option<JobId> {
+        self.history.lock().unwrap().get(&id).copied()
+    }
+
     pub fn set_next_sync(&self, at: Option<DateTime<Utc>>) {
         *self.next_sync_at.lock().unwrap() = at;
     }
@@ -129,6 +136,7 @@ impl Default for SyncRuntime {
             waiting: Mutex::new(None),
             request: async_lock::Mutex::new(()),
             resync_jobs: Mutex::new(Vec::new()),
+            history: Mutex::new(HashMap::new()),
             accounts: Mutex::new(HashMap::new()),
         }
     }
