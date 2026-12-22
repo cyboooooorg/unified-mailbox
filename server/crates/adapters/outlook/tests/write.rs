@@ -636,8 +636,27 @@ async fn an_excluded_folder_is_no_destination() {
     }
 }
 
+/// `fetch` would report such a place as something else than the folder.
 #[tokio::test]
-async fn nothing_is_created_under_junk_trash_or_sent() {
+async fn a_path_naming_a_well_known_folder_is_refused() {
+    for name in ["inbox", "archive", "junkemail", "deleteditems", "sentitems"] {
+        let (env, provider) = mailbox().await;
+        mount_well_known(&env, name).await;
+        let own = format!("id-{name}");
+        mount_children(&env, ROOT, &[folder(&own, "Special", 0)]).await;
+        mount_move(&env, "m1").await;
+
+        let moved = provider
+            .move_to(&id("m1"), &in_folder("A"), &to_folder("Special"))
+            .await;
+
+        assert_eq!(moved.err(), rejected("outlook_folder_reserved"), "{name}");
+        assert!(posts(&env).await.is_empty(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn junk_trash_and_sent_hold_no_destination() {
     for name in ["junkemail", "deleteditems", "sentitems"] {
         let (env, provider) = mailbox().await;
         mount_well_known(&env, name).await;
@@ -646,23 +665,37 @@ async fn nothing_is_created_under_junk_trash_or_sent() {
         mount_children(&env, &own, &[folder("old", "Old", 0)]).await;
         mount_move(&env, "m1").await;
 
-        let refused = provider
-            .move_to(&id("m1"), &Location::Inbox, &to_folder("Special/New"))
-            .await;
-        // An existing one is used.
-        for to in ["Special", "Special/Old"] {
-            provider
+        for to in ["Special/Old", "Special/New", "Special/Old/New"] {
+            let moved = provider
                 .move_to(&id("m1"), &Location::Inbox, &to_folder(to))
-                .await
-                .unwrap();
-        }
+                .await;
 
-        assert_eq!(refused.err(), rejected("outlook_folder_reserved"), "{name}");
-        assert_eq!(
-            posts(&env).await,
-            [moved_to("m1", &own), moved_to("m1", "old")],
-            "{name}"
-        );
+            assert_eq!(
+                moved.err(),
+                rejected("outlook_folder_reserved"),
+                "{name} {to}"
+            );
+        }
+        assert!(posts(&env).await.is_empty(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_subfolder_of_the_inbox_or_archive_is_a_destination() {
+    for name in ["inbox", "archive"] {
+        let (env, provider) = mailbox().await;
+        mount_well_known(&env, name).await;
+        let own = format!("id-{name}");
+        mount_children(&env, ROOT, &[folder(&own, "Special", 1)]).await;
+        mount_children(&env, &own, &[folder("old", "Old", 0)]).await;
+        mount_move(&env, "m1").await;
+
+        provider
+            .move_to(&id("m1"), &Location::Inbox, &to_folder("Special/Old"))
+            .await
+            .unwrap();
+
+        assert_eq!(posts(&env).await, [moved_to("m1", "old")], "{name}");
     }
 }
 

@@ -15,9 +15,9 @@
 //! The walk stops [`MAX_DEPTH`] levels down: a deeper folder is unknown.
 //!
 //! A move finds its destination by the same names, case ignored
-//! ([`FolderCache::ensure`]), and creates the missing levels. It goes to no
-//! excluded folder, and creates nothing under one, nor under junk, trash or
-//! sent.
+//! ([`FolderCache::ensure`]), and creates the missing levels. It goes only
+//! to a folder that is `Folder(path)`, and creates nothing under an excluded
+//! folder, junk, trash or sent.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -223,16 +223,18 @@ impl FolderCache {
                     }
                 }
             };
-            // A mail there would leave the mailbox.
-            if map.place(&found.id) == Some(&Place::Excluded) {
-                return Err(refused("outlook_folder_reserved"));
-            }
             parent = Some(found);
         }
-        // A path has at least one level.
-        parent
-            .map(|folder| folder.id)
-            .ok_or_else(|| refused("outlook_folder_unknown"))
+        // A mail anywhere else would not be read back as being at this path,
+        // or at all.
+        match parent {
+            Some(folder)
+                if matches!(map.place(&folder.id), Some(Place::At(Location::Folder(_)))) =>
+            {
+                Ok(folder.id)
+            }
+            _ => Err(refused("outlook_folder_reserved")),
+        }
     }
 
     /// Creates the folder `name` under `parent`, under the root without one.

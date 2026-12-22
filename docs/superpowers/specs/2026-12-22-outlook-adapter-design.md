@@ -542,6 +542,19 @@ with wiremock and invented JSON fixtures.
     - When `to` already names the current location, nothing is sent
       and the id is returned. The current location comes from `from`;
       the adapter does not read the mail first.
+    - A path is resolved as `folders()` lists it: names trimmed, `∕`
+      for a `/`, case ignored; of several folders sharing a path, the
+      first listed.
+    - It is refused, `Rejected { "outlook_folder_reserved" }`, unless
+      the final folder is `Folder(path)`: the inbox, archive, junk,
+      deleted items and sent folders, the subfolders of the last three
+      and the excluded folders would be read back as something else.
+      `Inbox/New` is allowed. Nothing is created under an excluded
+      folder, junk, trash or sent.
+    - More than 10 levels gives
+      `Rejected { "outlook_folder_too_deep" }`.
+    - A parent gone while a level is created gives
+      `Rejected { "outlook_folder_unknown" }`.
     - When the move to a folder answers that the destination is missing
       (404 `ErrorFolderNotFound` or `ErrorToFolderNotFound`, 400
       `ErrorInvalidIdMalformed`), nothing was moved: the folder map is

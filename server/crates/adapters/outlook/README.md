@@ -151,10 +151,12 @@ folder found or created again, and the move sent once more.
 
 Some paths are refused, as `Rejected`:
 
-- `outlook_folder_reserved`: the path names an excluded folder (drafts,
-  outbox and so on) or one of its subfolders, where the mail would leave
-  the mailbox; or a level is missing under such a folder, or under junk,
-  trash or sent. An existing subfolder of junk, trash or sent is used.
+- `outlook_folder_reserved`: the path names no folder that reads back as
+  that path (the inbox, archive, junk, deleted items or sent folder, a
+  subfolder of the last three, an excluded folder such as drafts or one of
+  its subfolders), or a level is missing under an excluded folder, junk,
+  trash or sent. A path through the inbox or the archive, `Inbox/New`, is
+  fine.
 - `outlook_folder_too_deep`: more than 10 levels, which would not be read
   back.
 - `outlook_folder_unknown`: the parent of a folder to create is gone.
