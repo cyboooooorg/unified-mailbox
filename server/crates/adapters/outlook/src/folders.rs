@@ -251,7 +251,10 @@ impl FolderCache {
             Err(error) if is_gone(&error) => return Err(refused("outlook_folder_unknown")),
             Err(error) => return Err(error),
         };
-        let id = answer["id"].as_str().ok_or_else(unreadable)?;
+        let id = answer["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(unreadable)?;
         let mut names = parent.map_or_else(Vec::new, |folder| folder.names.clone());
         names.push(name.to_owned());
         Ok(Named {

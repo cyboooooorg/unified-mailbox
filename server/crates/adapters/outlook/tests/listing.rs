@@ -1,5 +1,4 @@
-//! The listings: `list`, `inventory`, `tagged`, `locked_ids`, and the
-//! move, not there yet.
+//! The listings: `list`, `inventory`, `tagged` and `locked_ids`.
 
 mod common;
 

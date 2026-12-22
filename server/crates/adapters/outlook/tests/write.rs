@@ -699,6 +699,108 @@ async fn a_subfolder_of_the_inbox_or_archive_is_a_destination() {
     }
 }
 
+#[tokio::test]
+async fn a_move_between_two_folders_is_sent() {
+    let (env, provider) = mailbox().await;
+    mount_children(&env, ROOT, &[folder("a", "A", 0), folder("b", "B", 0)]).await;
+    mount_move(&env, "m1").await;
+
+    provider
+        .move_to(&id("m1"), &in_folder("A"), &to_folder("B"))
+        .await
+        .unwrap();
+
+    assert_eq!(posts(&env).await, [moved_to("m1", "b")]);
+}
+
+#[tokio::test]
+async fn a_path_of_ten_levels_is_accepted() {
+    let (env, provider) = mailbox().await;
+    mount_children(&env, ROOT, &[]).await;
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+    let mut parent = ROOT.to_owned();
+    for name in names {
+        let created = format!("id-{name}");
+        mount_create(&env, &parent, name, &created).await;
+        parent = created;
+    }
+    mount_move(&env, "m1").await;
+
+    provider
+        .move_to(&id("m1"), &Location::Inbox, &to_folder(&names.join("/")))
+        .await
+        .unwrap();
+
+    assert_eq!(posts(&env).await.last(), Some(&moved_to("m1", "id-j")));
+}
+
+/// The root answers empty once, then `later`; a creation there answers
+/// `status` with `code`.
+async fn root_appears_after(env: &Env, later: &[Value], status: u16, code: &str) {
+    Mock::given(method("GET"))
+        .and(path(children_path(ROOT)))
+        .respond_with(json(200, r#"{"value": []}"#))
+        .up_to_n_times(1)
+        .mount(&env.server)
+        .await;
+    mount_children(env, ROOT, later).await;
+    let body = value!({"error": {"code": code}}).to_string();
+    Mock::given(method("POST"))
+        .and(path(children_path(ROOT)))
+        .respond_with(json(status, &body))
+        .mount(&env.server)
+        .await;
+}
+
+#[tokio::test]
+async fn only_a_conflict_reloads_after_a_refused_creation() {
+    let (env, provider) = mailbox().await;
+    let later = [folder("a", "A", 0)];
+    root_appears_after(&env, &later, 400, "ErrorInvalidRequest").await;
+    mount_move(&env, "m1").await;
+
+    let moved = provider
+        .move_to(&id("m1"), &Location::Inbox, &to_folder("A"))
+        .await;
+
+    assert_eq!(
+        moved.err(),
+        rejected("outlook_http_400_ErrorInvalidRequest")
+    );
+    assert_eq!(posts(&env).await, [created(ROOT, "A")]);
+}
+
+#[tokio::test]
+async fn the_levels_below_a_conflict_use_the_reloaded_map() {
+    let (env, provider) = mailbox().await;
+    let later = [folder("a", "A", 1)];
+    root_appears_after(&env, &later, 409, "ErrorFolderExists").await;
+    mount_children(&env, "a", &[folder("b", "B", 0)]).await;
+    mount_move(&env, "m1").await;
+
+    provider
+        .move_to(&id("m1"), &Location::Inbox, &to_folder("A/B"))
+        .await
+        .unwrap();
+
+    assert_eq!(posts(&env).await, [created(ROOT, "A"), moved_to("m1", "b")]);
+}
+
+#[tokio::test]
+async fn an_empty_created_folder_id_is_unreadable() {
+    let (env, provider) = mailbox().await;
+    mount_children(&env, ROOT, &[]).await;
+    mount_create(&env, ROOT, "A", "").await;
+    mount_move(&env, "m1").await;
+
+    let moved = provider
+        .move_to(&id("m1"), &Location::Inbox, &to_folder("A"))
+        .await;
+
+    assert_eq!(moved.err(), Some(unreadable()));
+    assert_eq!(posts(&env).await, [created(ROOT, "A")]);
+}
+
 /// What Graph answers when the destination is no folder any more.
 const MISSING_DESTINATION: [(u16, &str); 3] = [
     (404, "ErrorFolderNotFound"),
@@ -943,7 +1045,13 @@ async fn a_folder_creation_is_not_replayed_on_503() {
         .move_to(&id("m1"), &Location::Inbox, &to_folder("A"))
         .await;
 
-    assert!(moved.is_err());
+    assert_eq!(
+        moved.err(),
+        Some(MailProviderError::Unavailable {
+            detail: "outlook_http_503".into(),
+            retry_at: None,
+        })
+    );
     assert_eq!(calls(&env.server, &children_path(ROOT)).await, 2);
     assert_eq!(posts(&env).await.len(), 1);
 }

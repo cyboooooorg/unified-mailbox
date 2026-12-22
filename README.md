@@ -585,8 +585,7 @@ notes name Gmail or its labels with these differences:
   no longer known.
 - The reception date is Graph's `receivedDateTime`, with the same
   plausibility rule and first-seen fallback as Gmail.
-- Labels are re-applied one mail at a time (no batch call), once writes
-  exist.
+- Labels are re-applied one mail at a time (no batch call).
 
 Every change of the status sends a `sync_changed` event. The sync polls:
 the providers' push notifications are not used yet. What changed in the
