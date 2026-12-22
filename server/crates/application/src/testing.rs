@@ -1374,6 +1374,7 @@ mod tests {
     async fn fake_mail_writes_update_the_state() {
         use ports::MailProvider;
         let fake = FakeMailProvider::new();
+        fake.list_every_tag();
         fake.insert(fetched(
             "m1",
             1,
@@ -1979,11 +1980,9 @@ mod tests {
         assert_eq!(repo.state(a).requested_at, Some(at(2)));
     }
 
-    #[tokio::test]
-    async fn in_memory_known_ids_follow_a_changed_id() {
-        let mails = InMemoryMails::new();
-        let f = fetched("m1", 1, Location::Inbox);
-        let mail = ports::NewMail {
+    fn new_mail(id: &str) -> ports::NewMail {
+        let f = fetched(id, 1, Location::Inbox);
+        ports::NewMail {
             meta: f.meta,
             message_key: None,
             body: f.body,
@@ -1996,18 +1995,127 @@ mod tests {
             ai_tried_at: None,
             action: None,
             action_status: None,
+        }
+    }
+
+    async fn store(mails: &InMemoryMails, mail: ports::NewMail) -> MailId {
+        match mails.insert(mail, None).await.unwrap() {
+            ports::Inserted::Stored(id) => id,
+            other => panic!("not stored: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn in_memory_ids_follow_a_changed_id() {
+        let mails = InMemoryMails::new();
+        let account = AccountId::new(1);
+        let id = store(&mails, new_mail("m1")).await;
+        mails.edit(id, |_, now| now.provider_id = pid("m2"));
+
+        let known = mails.known(account, &[pid("m1"), pid("m2")]).await.unwrap();
+        assert_eq!(known, HashSet::from([pid("m2")]));
+        assert!(mails.exists(account, &pid("m2")).await.unwrap());
+        assert!(!mails.exists(account, &pid("m1")).await.unwrap());
+        assert_eq!(
+            mails.insert(new_mail("m2"), None).await.unwrap(),
+            Inserted::AlreadyKnown
+        );
+        store(&mails, new_mail("m1")).await;
+    }
+
+    #[tokio::test]
+    async fn in_memory_pending_follows_the_current_row() {
+        let mails = InMemoryMails::new();
+        let id = store(
+            &mails,
+            ports::NewMail {
+                category: Some(domain::Category::Tag(key("work"))),
+                action: Some(domain::PlannedAction::Archive),
+                action_status: Some(domain::ActionStatus::Pending),
+                ..new_mail("m1")
+            },
+        )
+        .await;
+        let message_key = domain::MessageKey::new("<a@example.test>").unwrap();
+        mails.edit(id, |_, now| {
+            now.provider_id = pid("m2");
+            now.location = Location::Junk;
+            now.message_key = Some(message_key.clone());
+        });
+
+        let pending = mails.pending(AccountId::new(1)).await.unwrap();
+
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].provider_id, pid("m2"));
+        assert_eq!(pending[0].location, Location::Junk);
+        assert_eq!(pending[0].message_key, Some(message_key));
+    }
+
+    #[tokio::test]
+    async fn in_memory_writes_refuse_the_id_of_another_row() {
+        let mails = InMemoryMails::new();
+        let m1 = store(&mails, new_mail("m1")).await;
+        store(&mails, new_mail("m2")).await;
+        let mut elsewhere = new_mail("m3");
+        elsewhere.meta.account = AccountId::new(2);
+        store(&mails, elsewhere).await;
+        let before = mails.now(m1).unwrap();
+        let stored = domain::Stored {
+            provider_id: before.provider_id.clone(),
+            message_key: None,
+            location: before.location.clone(),
+            is_read: before.is_read,
+            received_at: since(),
+            gone_since: None,
         };
-        let ports::Inserted::Stored(id) = mails.insert(mail, None).await.unwrap() else {
-            panic!("not stored");
+        let update = |id: &str| domain::MailUpdate {
+            provider_id: Some(pid(id)),
+            location: Some(Location::Junk),
+            ..domain::MailUpdate::default()
         };
-        let new = ProviderMailId::new("m2").unwrap();
-        mails.edit(id, |_, now| now.provider_id = new.clone());
-        let old = ProviderMailId::new("m1").unwrap();
-        let known = mails
-            .known(AccountId::new(1), &[old, new.clone()])
-            .await
-            .unwrap();
-        assert_eq!(known, HashSet::from([new]));
+        let result = ActionResult {
+            status: domain::ActionStatus::Applied,
+            location: Location::Junk,
+            provider_id: pid("m2"),
+            review: None,
+            at: since(),
+        };
+
+        let reconciled = mails
+            .reconcile(m1, &stored, &update("m2"), since(), since(), None)
+            .await;
+        let recorded = mails.record_action(m1, result, None).await;
+
+        assert!(reconciled.is_err());
+        assert!(matches!(recorded, Err(RecordError::Repository(_))));
+        assert_eq!(mails.now(m1), Some(before));
+        assert!(mails.recorded().is_empty());
+
+        // The same id in another account is another mail.
+        let written = mails
+            .reconcile(m1, &stored, &update("m3"), since(), since(), None)
+            .await;
+        assert!(written.unwrap());
+    }
+
+    #[tokio::test]
+    async fn fake_tagged_lists_only_the_keys_asked_for() {
+        use ports::MailProvider;
+        let fake = FakeMailProvider::new();
+        fake.insert(fetched("m1", 1, Location::Inbox));
+        fake.add_tag("m1", "work");
+        fake.add_tag("m1", "old");
+        let work = ("work".to_owned(), HashSet::from([pid("m1")]));
+        let old = ("old".to_owned(), HashSet::from([pid("m1")]));
+
+        assert_eq!(
+            fake.tagged(&[key("work")]).await.unwrap().keys,
+            vec![work.clone()]
+        );
+        assert!(fake.tagged(&[]).await.unwrap().keys.is_empty());
+
+        fake.list_every_tag();
+        assert_eq!(fake.tagged(&[]).await.unwrap().keys, [work, old]);
     }
 
     #[tokio::test]
@@ -2196,6 +2304,8 @@ struct MailState {
     /// The next `locked_ids` answers `complete: false`.
     cut_locked: bool,
     cut_tagged: bool,
+    /// `tagged` ignores its keys and lists every tag carried.
+    lists_every_tag: bool,
     /// Tags a mail carries besides its main one, by provider id.
     extra_tags: std::collections::HashMap<String, Vec<String>>,
     /// Every `locked_ids` returns each id twice.
@@ -2307,6 +2417,13 @@ impl FakeMailProvider {
         self.0.lock().unwrap().cut_locked = true;
     }
 
+    /// From now on `tagged` lists every tag the mails carry, whatever the
+    /// keys asked for, as Gmail does: the tag of a deleted key included.
+    /// By default it lists only the keys asked for, as Outlook does.
+    pub fn list_every_tag(&self) {
+        self.0.lock().unwrap().lists_every_tag = true;
+    }
+
     /// The next `tagged` answers `complete: false`, items as stored.
     pub fn cut_tagged(&self) {
         self.0.lock().unwrap().cut_tagged = true;
@@ -2366,12 +2483,12 @@ impl FakeMailProvider {
         self.0.lock().unwrap().cut_listings = true;
     }
 
-    /// From now on `inventory` answers `complete`, until called again.
     /// From now on `inventory` lists the mail with no location.
     pub fn clear_location(&self, id: &str) {
         self.0.lock().unwrap().no_location.insert(id.to_owned());
     }
 
+    /// From now on `inventory` answers `complete`, until called again.
     pub fn cut_inventory(&self, complete: domain::InventoryComplete) {
         self.0.lock().unwrap().cut_inventory = Some(complete);
     }
@@ -2632,15 +2749,17 @@ impl ports::MailProvider for FakeMailProvider {
 
     async fn tagged(&self, keys: &[TagKey]) -> Result<ports::Tagged, ports::MailProviderError> {
         let mut state = self.0.lock().unwrap();
-        let asked: Vec<&str> = keys.iter().map(TagKey::as_str).collect();
+        let asked: Vec<String> = keys.iter().map(|k| k.as_str().to_owned()).collect();
         state.enter(format!("tagged {}", asked.join(",")))?;
+        let every = state.lists_every_tag;
         // One set per distinct tag string, in first-seen order: the main
         // tag of each mail, then its extra tags.
         let mut keys: Vec<(String, HashSet<ProviderMailId>)> = Vec::new();
         for m in &state.mails {
             let id = &m.meta.provider_id;
             let extra = state.extra_tags.get(id.as_str());
-            for tag in m.tag.iter().chain(extra.into_iter().flatten()) {
+            let carried = m.tag.iter().chain(extra.into_iter().flatten());
+            for tag in carried.filter(|tag| every || asked.contains(tag)) {
                 match keys.iter_mut().find(|(key, _)| key == tag) {
                     Some((_, ids)) => {
                         ids.insert(id.clone());
@@ -2776,6 +2895,7 @@ impl ports::MailConnector for FakeMailConnector {
 #[derive(Default)]
 struct SinkState {
     calls: Vec<(String, String)>,
+    accounts: Vec<AccountId>,
     fail_next: bool,
     refuse_next: bool,
 }
@@ -2789,6 +2909,11 @@ pub struct RecordingSink(Mutex<SinkState>);
 impl RecordingSink {
     pub fn new() -> RecordingSink {
         RecordingSink::default()
+    }
+
+    /// The account of each call, in the order of [`calls`](Self::calls).
+    pub fn accounts(&self) -> Vec<AccountId> {
+        self.0.lock().unwrap().accounts.clone()
     }
 
     /// The `previous` and `new` values of each call, failed ones included.
@@ -2811,11 +2936,12 @@ impl RecordingSink {
 impl ports::CredentialsSink for RecordingSink {
     async fn store(
         &self,
-        _account: AccountId,
+        account: AccountId,
         previous: &ports::ProviderCredentials,
         new: &ports::ProviderCredentials,
     ) -> Result<bool, RepositoryError> {
         let mut state = self.0.lock().unwrap();
+        state.accounts.push(account);
         state
             .calls
             .push((previous.expose().to_owned(), new.expose().to_owned()));
@@ -2913,6 +3039,37 @@ impl MailsState {
             .get(&id)
             .copied()
             .unwrap_or((mail.meta.locked, mail.meta.locked))
+    }
+
+    /// The row of `account` that holds `provider_id` now: a move or a
+    /// reconciliation may have changed the inserted one.
+    fn holder(&self, account: AccountId, provider_id: &ProviderMailId) -> Option<MailId> {
+        self.rows
+            .iter()
+            .find(|(id, mail, _)| {
+                mail.meta.account == account && &self.current[id].provider_id == provider_id
+            })
+            .map(|(id, _, _)| *id)
+    }
+
+    /// SQLite's `UNIQUE (account_id, provider_id)`: an error when giving
+    /// the row `id` that provider id would repeat another row's.
+    fn check_unique(
+        &self,
+        id: MailId,
+        provider_id: &ProviderMailId,
+    ) -> Result<(), RepositoryError> {
+        let account = self
+            .rows
+            .iter()
+            .find(|(row, _, _)| *row == id)
+            .map(|(_, mail, _)| mail.meta.account);
+        match account.and_then(|account| self.holder(account, provider_id)) {
+            Some(holder) if holder != id => Err(RepositoryError(
+                "UNIQUE constraint failed: mails.account_id, mails.provider_id".into(),
+            )),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -3119,10 +3276,7 @@ impl MailRepository for InMemoryMails {
         if let Some(error) = state.fail_next.take() {
             return Err(error);
         }
-        Ok(state
-            .rows
-            .iter()
-            .any(|(_, mail, _)| mail.meta.account == account && &mail.meta.provider_id == id))
+        Ok(state.holder(account, id).is_some())
     }
 
     async fn known(
@@ -3163,11 +3317,12 @@ impl MailRepository for InMemoryMails {
             else {
                 continue;
             };
+            let now = &state.current[id];
             pending.push(PendingMail {
                 id: *id,
-                provider_id: mail.meta.provider_id.clone(),
-                message_key: mail.message_key.clone(),
-                location: mail.meta.location.clone(),
+                provider_id: now.provider_id.clone(),
+                message_key: now.message_key.clone(),
+                location: now.location.clone(),
                 category: category.clone(),
                 action,
                 subject: mail.meta.subject.clone(),
@@ -3198,9 +3353,10 @@ impl MailRepository for InMemoryMails {
         if state.already_known_on_insert {
             return Ok(Inserted::AlreadyKnown);
         }
-        if state.rows.iter().any(|(_, m, _)| {
-            m.meta.account == mail.meta.account && m.meta.provider_id == mail.meta.provider_id
-        }) {
+        if state
+            .holder(mail.meta.account, &mail.meta.provider_id)
+            .is_some()
+        {
             return Ok(Inserted::AlreadyKnown);
         }
         state.next_id += 1;
@@ -3237,6 +3393,9 @@ impl MailRepository for InMemoryMails {
         if state.vanish_on_record {
             return Err(RecordError::NotFound);
         }
+        state
+            .check_unique(id, &result.provider_id)
+            .map_err(RecordError::Repository)?;
         let listed = state.pending.iter().any(|p| p.id == id);
         state.pending.retain(|p| p.id != id);
         match state.rows.iter_mut().find(|(row_id, _, _)| *row_id == id) {
@@ -3624,7 +3783,7 @@ impl MailRepository for InMemoryMails {
                 && result.is_none()
                 && mail.action_status == Some(domain::ActionStatus::Pending)
         });
-        let Some(now) = state.current.get_mut(&id) else {
+        let Some(now) = state.current.get(&id) else {
             return Ok(false);
         };
         if pending
@@ -3635,6 +3794,10 @@ impl MailRepository for InMemoryMails {
         {
             return Ok(false);
         }
+        if let Some(provider_id) = &update.provider_id {
+            state.check_unique(id, provider_id)?;
+        }
+        let now = state.current.get_mut(&id).expect("read above");
         if let Some(location) = &update.location {
             now.location = location.clone();
         }
