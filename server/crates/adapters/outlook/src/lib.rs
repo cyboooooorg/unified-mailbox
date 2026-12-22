@@ -2,8 +2,9 @@
 //!
 //! This part holds the configuration, the HTTP core every call goes
 //! through (retries and error mapping), the access tokens with the
-//! rotation of the refresh token behind them, and the OAuth connection of
-//! an account.
+//! rotation of the refresh token behind them, the OAuth connection of an
+//! account and the mail folders. The reads and writes of mails are not
+//! there yet: they answer `outlook_write_unsupported`.
 
 // Removed once the provider uses every item (Task 9).
 #![allow(dead_code)]
@@ -11,8 +12,10 @@
 mod config;
 mod credentials;
 mod error;
+mod folders;
 mod http;
 mod oauth;
+mod provider;
 mod token;
 
 use std::fmt;

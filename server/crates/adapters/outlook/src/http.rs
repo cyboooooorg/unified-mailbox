@@ -200,6 +200,16 @@ impl Core {
         Ok(url)
     }
 
+    /// The URL a request is sent to, query included; `None` when it names
+    /// none.
+    fn request_url(&self, request: &RequestSpec) -> Option<Url> {
+        let mut url = self.url(&request.target).ok()?;
+        if !request.query.is_empty() {
+            url.query_pairs_mut().extend_pairs(&request.query);
+        }
+        Some(url)
+    }
+
     /// One Graph API call with `access`, retries included; a 401 comes
     /// back as [`Failure::Unauthorized`]. An empty answer is `Null`.
     pub(crate) async fn call(
@@ -362,6 +372,52 @@ impl Api {
         self.send_with_token(&access, request).await
     }
 
+    /// Hands each item of `value` to `on_item`, at most `limit`, following
+    /// the next links. Returns whether everything was read. `limit == 0`
+    /// sends nothing and returns `false`. A next link equal to the page
+    /// just read is `outlook_response_unreadable`: following it would read
+    /// the same items again.
+    pub(crate) async fn each_item(
+        &self,
+        account: AccountId,
+        first: RequestSpec,
+        limit: usize,
+        mut on_item: impl FnMut(&Value) + Send,
+    ) -> Result<bool, MailProviderError> {
+        if limit == 0 {
+            return Ok(false);
+        }
+        let mut read = 0;
+        let mut request = first;
+        loop {
+            let current = self.core.request_url(&request);
+            let page = self.send(account, request.clone()).await?;
+            let items = page
+                .get("value")
+                .and_then(Value::as_array)
+                .ok_or_else(unreadable)?;
+            for item in items {
+                if read == limit {
+                    return Ok(false);
+                }
+                on_item(item);
+                read += 1;
+            }
+            let Some(next) = self.next_link(&page)? else {
+                return Ok(true);
+            };
+            if current.as_ref() == Some(&next) {
+                return Err(unreadable());
+            }
+            if read == limit {
+                return Ok(false);
+            }
+            // The link carries the query of the first request.
+            request.target = Target::Next(next);
+            request.query.clear();
+        }
+    }
+
     /// Calls Graph with an access token just obtained, outside the cache:
     /// same retries and mapping, a 401 is `Reconnect`.
     pub(crate) async fn send_with_token(
@@ -404,7 +460,7 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use super::*;
-    use application::testing::FixedClock;
+    use application::testing::{FixedClock, RecordingSink};
     use chrono::{DateTime, TimeDelta, TimeZone, Utc};
     use ports::MailProviderError;
     use reqwest::Url;
@@ -944,5 +1000,125 @@ pub(crate) mod tests {
 
         assert_eq!(result.unwrap_err(), unavailable("outlook_http_503", None));
         assert_eq!(count(&server).await, 1);
+    }
+
+    async fn paged_api(server: &MockServer) -> (Api, AccountId) {
+        Mock::given(method("POST"))
+            .and(path("/v1.0/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "at-test",
+                "expires_in": 3600,
+            })))
+            .mount(server)
+            .await;
+        let api = Api::new(config(server), Arc::new(FixedClock::new(now()))).unwrap();
+        let account = AccountId::new(1);
+        let credentials = crate::StoredCredentials {
+            refresh_token: Secret::new("rt-test-not-real".into()),
+            scope: "Mail.ReadWrite".into(),
+        }
+        .to_provider();
+        api.adopt(account, credentials, Arc::new(RecordingSink::new()))
+            .await
+            .unwrap();
+        (api, account)
+    }
+
+    async fn gets(server: &MockServer) -> usize {
+        let requests = server.received_requests().await.unwrap();
+        requests.iter().filter(|r| r.method == Method::GET).count()
+    }
+
+    /// Reads `me/messages` and returns the items read and the outcome.
+    async fn read_items(
+        api: &Api,
+        account: AccountId,
+        limit: usize,
+    ) -> (usize, Result<bool, MailProviderError>) {
+        let mut request = RequestSpec::get(&["me", "messages"]);
+        request.query.push(("$top".into(), "2".into()));
+        let mut read = 0;
+        let outcome = api.each_item(account, request, limit, |_| read += 1).await;
+        (read, outcome)
+    }
+
+    fn page(items: usize, next: Option<String>) -> ResponseTemplate {
+        let mut body = serde_json::json!({"value": vec![serde_json::json!({}); items]});
+        if let Some(next) = next {
+            body["@odata.nextLink"] = next.into();
+        }
+        ResponseTemplate::new(200).set_body_json(body)
+    }
+
+    #[tokio::test]
+    async fn each_item_counts_the_items_toward_the_limit() {
+        let server = MockServer::start().await;
+        let (api, account) = paged_api(&server).await;
+        let next = format!("{}/v1.0/me/messages?$skip=2", server.uri());
+        Mock::given(query_param("$skip", "2"))
+            .respond_with(page(2, None))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(page(2, Some(next)))
+            .mount(&server)
+            .await;
+
+        assert_eq!(read_items(&api, account, 5).await, (4, Ok(true)));
+        assert_eq!(read_items(&api, account, 4).await, (4, Ok(true)));
+        assert_eq!(read_items(&api, account, 3).await, (3, Ok(false)));
+        let sent = gets(&server).await;
+        // The limit is reached with a next link left: it is not followed.
+        assert_eq!(read_items(&api, account, 2).await, (2, Ok(false)));
+        assert_eq!(gets(&server).await, sent + 1);
+        assert_eq!(read_items(&api, account, 0).await, (0, Ok(false)));
+        assert_eq!(gets(&server).await, sent + 1);
+    }
+
+    #[tokio::test]
+    async fn a_next_link_to_itself_is_unreadable() {
+        let server = MockServer::start().await;
+        let (api, account) = paged_api(&server).await;
+        let itself = format!("{}/v1.0/me/messages?%24top=2", server.uri());
+        Mock::given(method("GET"))
+            .respond_with(page(1, Some(itself)))
+            .mount(&server)
+            .await;
+
+        let outcome = read_items(&api, account, 100).await;
+
+        assert_eq!(outcome, (1, Err(unreadable())));
+        assert_eq!(gets(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_later_next_link_to_itself_is_unreadable() {
+        let server = MockServer::start().await;
+        let (api, account) = paged_api(&server).await;
+        let next = format!("{}/v1.0/me/messages?$skip=2", server.uri());
+        Mock::given(method("GET"))
+            .respond_with(page(1, Some(next)))
+            .mount(&server)
+            .await;
+
+        let outcome = read_items(&api, account, 100).await;
+
+        assert_eq!(outcome, (2, Err(unreadable())));
+        assert_eq!(gets(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_page_without_value_is_unreadable() {
+        let server = MockServer::start().await;
+        let (api, account) = paged_api(&server).await;
+        Mock::given(method("GET"))
+            .respond_with(ok())
+            .mount(&server)
+            .await;
+
+        let outcome = read_items(&api, account, 100).await;
+
+        assert_eq!(outcome, (0, Err(unreadable())));
     }
 }
