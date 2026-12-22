@@ -1,19 +1,22 @@
 //! `MailConnector` and `MailProvider` for Outlook.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use domain::{AccountId, FolderPath, Located, Location, MessageKey, Move, ProviderMailId, TagKey};
+use chrono::{DateTime, SecondsFormat, Utc};
+use domain::{
+    AccountId, FolderPath, Inventoried, InventoryComplete, Located, Location, MessageKey, Move,
+    ProviderMailId, TagKey,
+};
 use ports::{
-    CredentialsSink, FetchedMail, Inventory, ListScope, Listing, LockedIds, MailConnector,
+    CredentialsSink, FetchedMail, Inventory, ListScope, Listed, Listing, LockedIds, MailConnector,
     MailProvider, MailProviderError, ProviderCredentials, Tagged,
 };
-
 use serde_json::Value;
 
 use crate::OutlookConnector;
+use crate::categories::{LOCK_CATEGORY, category_of};
 use crate::error::unreadable;
 use crate::folders::{FolderCache, Place};
 use crate::http::{Api, RequestSpec};
@@ -34,6 +37,7 @@ impl MailConnector for OutlookConnector {
             folders: FolderCache::new(self.api.clone(), account),
             api: self.api.clone(),
             account,
+            listing_limit: LISTING_LIMIT,
         }))
     }
 }
@@ -44,7 +48,16 @@ pub(crate) struct OutlookProvider {
     api: Api,
     account: AccountId,
     folders: FolderCache,
+    /// [`LISTING_LIMIT`], smaller in tests.
+    listing_limit: usize,
 }
+
+/// The most ids one `tagged` (all keys together) or `locked_ids` call
+/// reads, as Gmail's guard.
+const LISTING_LIMIT: usize = 1_000_000;
+
+/// The largest page asked of a message listing.
+const PAGE_SIZE: usize = 1_000;
 
 /// What `fetch` reads of a mail: Mailbot's fields and the folder.
 const FETCH_SELECT: &str = "subject,from,toRecipients,receivedDateTime,body,\
@@ -56,6 +69,20 @@ fn unsupported<T>() -> Result<T, MailProviderError> {
     Err(MailProviderError::Rejected {
         detail: "outlook_write_unsupported".into(),
     })
+}
+
+/// The id of a listed message.
+fn id_of(message: &Value) -> Result<ProviderMailId, MailProviderError> {
+    message["id"]
+        .as_str()
+        .and_then(|id| ProviderMailId::new(id).ok())
+        .ok_or_else(unreadable)
+}
+
+/// The `$filter` of the mails carrying `category`, its quotes doubled.
+fn category_filter(category: &str) -> String {
+    let quoted = category.replace('\'', "''");
+    format!("categories/any(c:c eq '{quoted}')")
 }
 
 /// The folder id of a message.
@@ -70,6 +97,47 @@ fn folder_unknown() -> MailProviderError {
 }
 
 impl OutlookProvider {
+    /// Hands the id of each mail carrying `category` to `on_id`, reading
+    /// at most `limit` items. Returns how many were read and whether that
+    /// was all of them.
+    async fn each_in_category(
+        &self,
+        category: &str,
+        limit: usize,
+        mut on_id: impl FnMut(ProviderMailId) + Send,
+    ) -> Result<(usize, bool), MailProviderError> {
+        let mut request = RequestSpec::get(&["me", "messages"]);
+        request.query = vec![
+            ("$filter".into(), category_filter(category)),
+            ("$select".into(), "id".into()),
+            ("$top".into(), PAGE_SIZE.to_string()),
+        ];
+        let mut read = 0;
+        let mut bad = None;
+        let complete = self
+            .api
+            .each_item(self.account, request, limit, |item| {
+                read += 1;
+                match id_of(item) {
+                    Ok(id) => on_id(id),
+                    Err(error) => bad = Some(error),
+                }
+            })
+            .await?;
+        match bad {
+            Some(error) => Err(error),
+            None => Ok((read, complete)),
+        }
+    }
+
+    fn log_listing_cut(&self) {
+        tracing::warn!(
+            account = self.account.get(),
+            limit = self.listing_limit,
+            "outlook_category_listing_cut"
+        );
+    }
+
     /// The location of a mail in `folder`; `NotFound` when the folder is
     /// excluded.
     async fn location_of(&self, folder: &str) -> Result<Location, MailProviderError> {
@@ -117,10 +185,7 @@ impl OutlookProvider {
             if item["isDraft"].as_bool() == Some(true) {
                 continue;
             }
-            let id = item["id"]
-                .as_str()
-                .and_then(|id| ProviderMailId::new(id).ok())
-                .ok_or_else(unreadable)?;
+            let id = id_of(item)?;
             if !seen.insert(id.clone()) {
                 continue;
             }
@@ -147,11 +212,46 @@ impl OutlookProvider {
 impl MailProvider for OutlookProvider {
     async fn list(
         &self,
-        _scope: ListScope,
-        _since: DateTime<Utc>,
-        _limit: usize,
+        scope: ListScope,
+        since: DateTime<Utc>,
+        limit: usize,
     ) -> Result<Listing, MailProviderError> {
-        unsupported()
+        let folder = match scope {
+            ListScope::Inbox => "inbox",
+            ListScope::Junk => "junkemail",
+            ListScope::Sent => "sentitems",
+        };
+        let since = since.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let mut request = RequestSpec::get(&["me", "mailFolders", folder, "messages"]);
+        request.query = vec![
+            ("$filter".into(), format!("receivedDateTime ge {since}")),
+            ("$orderby".into(), "receivedDateTime desc".into()),
+            ("$select".into(), "id,isRead,internetMessageId".into()),
+            ("$top".into(), limit.min(PAGE_SIZE).to_string()),
+        ];
+        // Graph pages by offset: the same mail may be listed twice.
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        let mut bad = None;
+        let complete = self
+            .api
+            .each_item(self.account, request, limit, |item| match id_of(item) {
+                Ok(id) => {
+                    if seen.insert(id.clone()) {
+                        items.push(Listed {
+                            id,
+                            key: message::message_key(item),
+                            is_read: item["isRead"].as_bool(),
+                        });
+                    }
+                }
+                Err(error) => bad = Some(error),
+            })
+            .await?;
+        match bad {
+            Some(error) => Err(error),
+            None => Ok(Listing { items, complete }),
+        }
     }
 
     /// A mail in an excluded folder (a draft, for one) is `NotFound`.
@@ -219,16 +319,137 @@ impl MailProvider for OutlookProvider {
         unsupported()
     }
 
-    async fn tagged(&self, _keys: &[TagKey]) -> Result<Tagged, MailProviderError> {
-        unsupported()
+    /// One listing per key, on its category. The guard covers all the
+    /// keys together: once cut, the remaining keys are not listed.
+    async fn tagged(&self, keys: &[TagKey]) -> Result<Tagged, MailProviderError> {
+        let mut tagged = Vec::new();
+        let mut complete = true;
+        let mut left = self.listing_limit;
+        for key in keys {
+            let mut ids = HashSet::new();
+            let (read, all) = self
+                .each_in_category(&category_of(key), left, |id| {
+                    ids.insert(id);
+                })
+                .await?;
+            left -= read;
+            tagged.push((key.as_str().to_owned(), ids));
+            if !all {
+                complete = false;
+                break;
+            }
+        }
+        if !complete {
+            self.log_listing_cut();
+        }
+        Ok(Tagged {
+            keys: tagged,
+            complete,
+        })
     }
 
     async fn locked_ids(&self) -> Result<LockedIds, MailProviderError> {
-        unsupported()
+        let mut seen = HashSet::new();
+        let mut ids = Vec::new();
+        let (_, complete) = self
+            .each_in_category(LOCK_CATEGORY, self.listing_limit, |id| {
+                if seen.insert(id.clone()) {
+                    ids.push(id);
+                }
+            })
+            .await?;
+        if !complete {
+            self.log_listing_cut();
+        }
+        Ok(LockedIds { ids, complete })
     }
 
-    async fn inventory(&self, _limit: usize) -> Result<Inventory, MailProviderError> {
-        unsupported()
+    /// Every mail of the mailbox, drafts and excluded folders aside, with
+    /// a folder map read for this listing and once more when a mail is in
+    /// a folder it lacks. `limit` counts the items read, dropped ones
+    /// included.
+    async fn inventory(&self, limit: usize) -> Result<Inventory, MailProviderError> {
+        let map = self.folders.reload().await?;
+        let mut request = RequestSpec::get(&["me", "messages"]);
+        // No `$filter` nor `$orderby`: Graph may refuse them as too costly
+        // on a large mailbox.
+        request.query = vec![
+            (
+                "$select".into(),
+                "id,isRead,internetMessageId,parentFolderId,isDraft".into(),
+            ),
+            ("$top".into(), PAGE_SIZE.to_string()),
+        ];
+        let mut seen = HashSet::new();
+        let mut mails = Vec::new();
+        // The folder of each mail the map could not place.
+        let mut unplaced: Vec<(ProviderMailId, String)> = Vec::new();
+        let mut bad = None;
+        let present = self
+            .api
+            .each_item(self.account, request, limit, |item| {
+                if item["isDraft"].as_bool() == Some(true) {
+                    return;
+                }
+                let (id, folder) = match (id_of(item), folder_of(item)) {
+                    (Ok(id), Ok(folder)) => (id, folder),
+                    (Err(error), _) | (_, Err(error)) => {
+                        bad = Some(error);
+                        return;
+                    }
+                };
+                if !seen.insert(id.clone()) {
+                    return;
+                }
+                let location = match map.place(folder) {
+                    Some(Place::At(location)) => Some(location.clone()),
+                    Some(Place::Excluded) => return,
+                    None => {
+                        unplaced.push((id.clone(), folder.to_owned()));
+                        None
+                    }
+                };
+                mails.push(Inventoried {
+                    provider_id: id,
+                    key: message::message_key(item),
+                    location,
+                    is_read: item["isRead"].as_bool(),
+                });
+            })
+            .await?;
+        if let Some(error) = bad {
+            return Err(error);
+        }
+
+        let mut locations = present;
+        if !unplaced.is_empty() {
+            let map = self.folders.reload().await?;
+            let mut found = HashMap::new();
+            for (id, folder) in unplaced {
+                match map.place(&folder) {
+                    Some(place) => {
+                        found.insert(id, place.clone());
+                    }
+                    None => locations = false,
+                }
+            }
+            mails.retain_mut(|mail| match found.get(&mail.provider_id) {
+                Some(Place::At(location)) => {
+                    mail.location = Some(location.clone());
+                    true
+                }
+                Some(Place::Excluded) => false,
+                None => true,
+            });
+        }
+        Ok(Inventory {
+            mails,
+            complete: InventoryComplete {
+                present,
+                locations,
+                read: present,
+            },
+        })
     }
 
     /// The user's folders, read anew, sorted without regard to case. The
@@ -236,5 +457,183 @@ impl MailProvider for OutlookProvider {
     /// excluded folder are not among them.
     async fn folders(&self) -> Result<Vec<FolderPath>, MailProviderError> {
         Ok(self.folders.reload().await?.folders())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    use application::testing::{FixedClock, RecordingSink};
+    use ports::Secret;
+    use serde_json::json;
+    use tracing::subscriber::DefaultGuard;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::StoredCredentials;
+    use crate::http::tests::{config, now};
+
+    const MESSAGES_PATH: &str = "/v1.0/me/messages";
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = LogBuffer;
+
+        fn make_writer(&'a self) -> LogBuffer {
+            self.clone()
+        }
+    }
+
+    impl LogBuffer {
+        /// Captures this thread's warnings. Every test that reaches the
+        /// cut warning captures it, so that none registers its callsite
+        /// without a subscriber.
+        fn capture(&self) -> DefaultGuard {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(self.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish();
+            tracing::subscriber::set_default(subscriber)
+        }
+
+        /// One cut warning, without any of the mail ids.
+        fn assert_one_cut_warning(&self) {
+            let logs = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(
+                logs.matches("outlook_category_listing_cut").count(),
+                1,
+                "{logs}"
+            );
+            assert!(!logs.contains("mail-"), "no mail id in the log: {logs}");
+        }
+    }
+
+    /// A provider whose listing guard is 3 ids.
+    async fn guarded(server: &MockServer) -> OutlookProvider {
+        Mock::given(method("POST"))
+            .and(path("/v1.0/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"access_token": "at-test", "expires_in": 3600})),
+            )
+            .mount(server)
+            .await;
+        let api = Api::new(config(server), Arc::new(FixedClock::new(now()))).unwrap();
+        let account = AccountId::new(1);
+        let credentials = StoredCredentials {
+            refresh_token: Secret::new("rt-test-not-real".into()),
+            scope: "Mail.ReadWrite".into(),
+        }
+        .to_provider();
+        api.adopt(account, credentials, Arc::new(RecordingSink::new()))
+            .await
+            .unwrap();
+        OutlookProvider {
+            folders: FolderCache::new(api.clone(), account),
+            api,
+            account,
+            listing_limit: 3,
+        }
+    }
+
+    async fn mount_category(server: &MockServer, category: &str, ids: &[&str]) {
+        let items: Vec<Value> = ids.iter().map(|id| json!({"id": id})).collect();
+        Mock::given(method("GET"))
+            .and(path(MESSAGES_PATH))
+            .and(query_param(
+                "$filter",
+                format!("categories/any(c:c eq '{category}')"),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": items })))
+            .mount(server)
+            .await;
+    }
+
+    fn set(ids: &[&str]) -> HashSet<ProviderMailId> {
+        ids.iter()
+            .map(|id| ProviderMailId::new(*id).unwrap())
+            .collect()
+    }
+
+    fn keys(names: &[&str]) -> Vec<TagKey> {
+        names
+            .iter()
+            .map(|name| TagKey::derive(name, &|_| false))
+            .collect()
+    }
+
+    #[test]
+    fn tagged_doubles_quotes() {
+        assert_eq!(
+            category_filter("Mailbot: o'brien's"),
+            "categories/any(c:c eq 'Mailbot: o''brien''s')"
+        );
+    }
+
+    #[tokio::test]
+    async fn tagged_stops_at_the_listing_guard() {
+        let logs = LogBuffer::default();
+        let _guard = logs.capture();
+        let server = MockServer::start().await;
+        mount_category(&server, "Mailbot: one", &["mail-a", "mail-b"]).await;
+        mount_category(&server, "Mailbot: two", &["mail-a", "mail-c"]).await;
+        mount_category(&server, "Mailbot: three", &["mail-d"]).await;
+        let provider = guarded(&server).await;
+
+        let tagged = provider
+            .tagged(&keys(&["one", "two", "three"]))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            tagged.keys,
+            [
+                ("one".to_owned(), set(&["mail-a", "mail-b"])),
+                ("two".to_owned(), set(&["mail-a"])),
+            ]
+        );
+        assert!(!tagged.complete);
+        let listed = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == MESSAGES_PATH)
+            .count();
+        assert_eq!(listed, 2);
+        logs.assert_one_cut_warning();
+    }
+
+    #[tokio::test]
+    async fn locked_ids_stops_at_the_listing_guard() {
+        let logs = LogBuffer::default();
+        let _guard = logs.capture();
+        let server = MockServer::start().await;
+        let ids = ["mail-a", "mail-b", "mail-c", "mail-d"];
+        mount_category(&server, LOCK_CATEGORY, &ids).await;
+        let provider = guarded(&server).await;
+
+        let locked = provider.locked_ids().await.unwrap();
+
+        assert_eq!(locked.ids.len(), 3);
+        assert!(!locked.complete);
+        logs.assert_one_cut_warning();
     }
 }

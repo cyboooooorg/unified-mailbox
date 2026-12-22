@@ -69,9 +69,7 @@ pub(crate) fn parse(
     };
     FetchedMail {
         meta,
-        message_key: message["internetMessageId"]
-            .as_str()
-            .and_then(|k| MessageKey::new(k).ok()),
+        message_key: message_key(message),
         body: message["body"]["content"].as_str().unwrap_or("").to_owned(),
         tag: categories
             .iter()
@@ -79,6 +77,16 @@ pub(crate) fn parse(
             .map(str::to_owned),
         has_unsubscribe: header(headers, "list-unsubscribe").is_some(),
     }
+}
+
+/// The key of a message, as Graph gives it: a listing and a fetch must
+/// agree for the reconciliation to match them. A blank one is none; any
+/// other is kept untrimmed.
+pub(crate) fn message_key(message: &Value) -> Option<MessageKey> {
+    message["internetMessageId"]
+        .as_str()
+        .filter(|k| !k.trim().is_empty())
+        .and_then(|k| MessageKey::new(k).ok())
 }
 
 /// The items of a JSON array; none for anything else.
