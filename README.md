@@ -572,9 +572,9 @@ notes name Gmail or its labels with these differences:
 - A tag is the category `Mailbot: <key>`, the lock the category
   `Mailbot: Verrouillé`. The label check and the lock mirror list one
   category at a time.
-- The server cannot move an Outlook mail yet (see
-  [Connect Outlook](#connect-outlook)). Outside dry-run mode, a move
-  fails with `outlook_write_unsupported`.
+- A move goes to the inbox, archive, junk or deleted items folder, or to
+  a folder named by its path, whose missing levels are created. The trash
+  is the deleted items folder: nothing is deleted.
 - The unread state comes with every listed mail, so no listing of it can
   be cut.
 - The inventory is one listing of every message, not one per folder. It
@@ -699,11 +699,9 @@ The server reaches Outlook.com, Hotmail and Microsoft 365 mailboxes
 through Microsoft Graph, with your own app registration, so no third
 party holds your mail or your tokens.
 
-The server connects Outlook mailboxes and reads them: sync, full resync,
-history. It writes tags, locks and read states. **It cannot move an
-Outlook mail yet**: a move fails with `outlook_write_unsupported`. Keep
-`DRY_RUN=true`, and the [Mode](#mode) on dry run, until it can. The mode
-is the same for every account.
+The server connects Outlook mailboxes and sorts them as it sorts Gmail's:
+sync, full resync, history. Outside dry-run [Mode](#mode), it moves and
+tags Outlook mails like Gmail's. The mode is the same for every account.
 
 You need an Azure account with a tenant; its default directory is enough,
 also when the mailbox is a personal one.
