@@ -1,5 +1,5 @@
 //! The listings: `list`, `inventory`, `tagged`, `locked_ids`, and the
-//! writes, not there yet.
+//! move, not there yet.
 
 mod common;
 
@@ -576,23 +576,16 @@ async fn locked_ids_lists_the_lock_category() {
 #[tokio::test]
 async fn writes_are_refused() {
     let (env, provider) = mailbox().await;
-    let refused = MailProviderError::Rejected {
-        detail: "outlook_write_unsupported".into(),
-    };
-    let m = id("m1");
 
-    let moved = provider.move_to(&m, &Location::Inbox, &Move::Archive).await;
-    let tagged = provider.set_tag(&m, None).await;
-    let many = provider
-        .set_tag_many(std::slice::from_ref(&m), &tag("news"))
+    let moved = provider
+        .move_to(&id("m1"), &Location::Inbox, &Move::Archive)
         .await;
-    let locked = provider.set_locked(&m, true).await;
-    let read = provider.set_read(&m, true).await;
 
-    assert_eq!(moved.err(), Some(refused.clone()));
-    assert_eq!(tagged.err(), Some(refused.clone()));
-    assert_eq!(many.err(), Some(refused.clone()));
-    assert_eq!(locked.err(), Some(refused.clone()));
-    assert_eq!(read.err(), Some(refused));
+    assert_eq!(
+        moved.err(),
+        Some(MailProviderError::Rejected {
+            detail: "outlook_write_unsupported".into(),
+        })
+    );
     assert!(env.server.received_requests().await.unwrap().is_empty());
 }

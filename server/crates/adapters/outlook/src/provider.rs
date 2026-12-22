@@ -13,10 +13,11 @@ use ports::{
     CredentialsSink, FetchedMail, Inventory, ListScope, Listed, Listing, LockedIds, MailConnector,
     MailProvider, MailProviderError, ProviderCredentials, Tagged,
 };
-use serde_json::Value;
+use reqwest::Method;
+use serde_json::{Value, json};
 
 use crate::OutlookConnector;
-use crate::categories::{LOCK_CATEGORY, category_of};
+use crate::categories::{LOCK_CATEGORY, category_of, with_lock, with_tag};
 use crate::error::unreadable;
 use crate::folders::{FolderCache, Place};
 use crate::http::{Api, RequestSpec};
@@ -85,6 +86,20 @@ fn category_filter(category: &str) -> String {
     format!("categories/any(c:c eq '{quoted}')")
 }
 
+/// The categories of a message. An answer without the whole list is
+/// refused: writing from a part of it would erase the user's categories.
+fn categories_of(message: &Value) -> Result<Vec<String>, MailProviderError> {
+    message["categories"]
+        .as_array()
+        .and_then(|names| {
+            names
+                .iter()
+                .map(|name| name.as_str().map(str::to_owned))
+                .collect()
+        })
+        .ok_or_else(unreadable)
+}
+
 /// The folder id of a message.
 fn folder_of(message: &Value) -> Result<&str, MailProviderError> {
     message["parentFolderId"].as_str().ok_or_else(unreadable)
@@ -136,6 +151,34 @@ impl OutlookProvider {
             limit = self.listing_limit,
             "outlook_category_listing_cut"
         );
+    }
+
+    /// Sets the properties in `body` on a mail; replayable, as the same
+    /// values are written again.
+    async fn patch(&self, id: &ProviderMailId, body: Value) -> Result<(), MailProviderError> {
+        let mut request = RequestSpec::get(&["me", "messages", id.as_str()]);
+        request.method = Method::PATCH;
+        request.body = Some(body);
+        self.api.send(self.account, request).await?;
+        Ok(())
+    }
+
+    /// Reads the categories of a mail and writes what `change` makes of
+    /// them, when it differs.
+    async fn recategorize(
+        &self,
+        id: &ProviderMailId,
+        change: impl FnOnce(&[String]) -> Vec<String> + Send,
+    ) -> Result<(), MailProviderError> {
+        let mut request = RequestSpec::get(&["me", "messages", id.as_str()]);
+        request.query.push(("$select".into(), "categories".into()));
+        let message = self.api.send(self.account, request).await?;
+        let held = categories_of(&message)?;
+        let wanted = change(&held);
+        if wanted == held {
+            return Ok(());
+        }
+        self.patch(id, json!({ "categories": wanted })).await
     }
 
     /// The location of a mail in `folder`; `NotFound` when the folder is
@@ -301,22 +344,18 @@ impl MailProvider for OutlookProvider {
 
     async fn set_tag(
         &self,
-        _id: &ProviderMailId,
-        _tag: Option<&TagKey>,
+        id: &ProviderMailId,
+        tag: Option<&TagKey>,
     ) -> Result<(), MailProviderError> {
-        unsupported()
+        self.recategorize(id, |held| with_tag(held, tag)).await
     }
 
-    async fn set_locked(
-        &self,
-        _id: &ProviderMailId,
-        _locked: bool,
-    ) -> Result<(), MailProviderError> {
-        unsupported()
+    async fn set_locked(&self, id: &ProviderMailId, locked: bool) -> Result<(), MailProviderError> {
+        self.recategorize(id, |held| with_lock(held, locked)).await
     }
 
-    async fn set_read(&self, _id: &ProviderMailId, _read: bool) -> Result<(), MailProviderError> {
-        unsupported()
+    async fn set_read(&self, id: &ProviderMailId, read: bool) -> Result<(), MailProviderError> {
+        self.patch(id, json!({ "isRead": read })).await
     }
 
     /// One listing per key, on its category. The guard covers all the
@@ -477,7 +516,6 @@ mod tests {
 
     use application::testing::{FixedClock, RecordingSink};
     use ports::Secret;
-    use serde_json::json;
     use tracing::subscriber::DefaultGuard;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};

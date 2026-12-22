@@ -5,10 +5,11 @@ Microsoft 365 mailboxes. It implements `ports::MailConnector` (opens a
 mailbox for an account) and `ports::OAuthConnector` (builds the consent
 URL, exchanges the authorization code, forgets a grant), and the
 `MailProvider` it opens: `list`, `fetch`, `locate`, `inventory`,
-`tagged`, `locked_ids` and `folders`.
+`tagged`, `locked_ids`, `folders`, `set_tag`, `set_locked` and
+`set_read`.
 
-It only reads for now. `move_to`, `set_tag`, `set_locked` and `set_read`
-answer `Rejected` (`outlook_write_unsupported`) without a call.
+It cannot move a mail yet: `move_to` answers `Rejected`
+(`outlook_write_unsupported`) without a call.
 
 ## Prerequisites
 
@@ -124,6 +125,14 @@ A tag is the category `Mailbot: <key>` and the lock
 `Mailbot: Verrouillé`, matched whatever the case. Other categories are
 the user's.
 
+`set_tag` and `set_locked` read the categories of the mail, keep every
+category that is not theirs, in order, and `PATCH` the list only when it
+changes. A tag or a lock held in another case, or twice, is rewritten
+once in the right form. An answer without a readable list is `Failed`
+(`outlook_response_unreadable`) and nothing is written. `set_read` sends
+`isRead` without reading the mail first. `set_tag_many` writes one mail
+at a time.
+
 ## Listings
 
 - `list` reads one folder since a date, newest first, with the read state
@@ -150,7 +159,7 @@ The `Date` header is written by the sender and never used.
 ## Retries
 
 A call makes at most 3 attempts, and only when it may safely be sent
-again (reads and token refresh; the code exchange is sent once). The wait
+again (reads, `PATCH` and token refresh; the code exchange is sent once). The wait
 is `Retry-After` (seconds or an HTTP date) when it is 30 s or less, else
 1 s then 2 s. A longer `Retry-After`, or the last failure, gives
 `Unavailable { retry_at }`. A 401 refreshes the access token and retries

@@ -4,9 +4,9 @@
 //! through (retries and error mapping), the access tokens with the
 //! rotation of the refresh token behind them, the OAuth connection of an
 //! account, the mail folders, the reading of one mail (`fetch`,
-//! `locate`) and the listings (`list`, `inventory`, `tagged`,
-//! `locked_ids`). The writes are not there yet: they answer
-//! `outlook_write_unsupported`.
+//! `locate`), the listings (`list`, `inventory`, `tagged`,
+//! `locked_ids`) and the tag, lock and read state of a mail. The move is
+//! not there yet: it answers `outlook_write_unsupported`.
 
 mod categories;
 mod config;

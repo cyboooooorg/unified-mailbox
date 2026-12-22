@@ -30,6 +30,45 @@ pub(crate) fn is_lock(category: &str) -> bool {
     category.to_lowercase() == LOCK_CATEGORY.to_lowercase()
 }
 
+/// The categories with `tag` as the only tool tag; the user's and the
+/// lock stay, in order.
+pub(crate) fn with_tag(categories: &[String], tag: Option<&TagKey>) -> Vec<String> {
+    let wanted = tag.map(category_of);
+    with_one(categories, |c| tag_key(c).is_some(), wanted.as_deref())
+}
+
+/// The categories with the lock or without it; the others stay, in order.
+pub(crate) fn with_lock(categories: &[String], locked: bool) -> Vec<String> {
+    with_one(categories, is_lock, locked.then_some(LOCK_CATEGORY))
+}
+
+/// `categories` where `wanted` is the only one of those `own` picks. A
+/// copy already written in that exact form keeps its place, so that
+/// nothing changes; else `wanted` goes last.
+fn with_one(
+    categories: &[String],
+    own: impl Fn(&str) -> bool,
+    wanted: Option<&str>,
+) -> Vec<String> {
+    let mut placed = false;
+    let mut kept: Vec<String> = categories
+        .iter()
+        .filter(|category| {
+            if !own(category) {
+                return true;
+            }
+            let keep = !placed && wanted == Some(category.as_str());
+            placed |= keep;
+            keep
+        })
+        .cloned()
+        .collect();
+    if let Some(wanted) = wanted.filter(|_| !placed) {
+        kept.push(wanted.to_owned());
+    }
+    kept
+}
+
 #[cfg(test)]
 mod tests {
     use domain::TagKey;

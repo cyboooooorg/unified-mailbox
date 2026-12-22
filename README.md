@@ -572,10 +572,9 @@ notes name Gmail or its labels with these differences:
 - A tag is the category `Mailbot: <key>`, the lock the category
   `Mailbot: Verrouillé`. The label check and the lock mirror list one
   category at a time.
-- The server cannot write to an Outlook mailbox yet (see
-  [Connect Outlook](#connect-outlook)). Outside dry-run mode, a move, a
-  tag or a lock fails with `outlook_write_unsupported`; so does the
-  label sync, which writes in dry-run mode too.
+- The server cannot move an Outlook mail yet (see
+  [Connect Outlook](#connect-outlook)). Outside dry-run mode, a move
+  fails with `outlook_write_unsupported`.
 - The unread state comes with every listed mail, so no listing of it can
   be cut.
 - The inventory is one listing of every message, not one per folder. It
@@ -701,8 +700,8 @@ through Microsoft Graph, with your own app registration, so no third
 party holds your mail or your tokens.
 
 The server connects Outlook mailboxes and reads them: sync, full resync,
-history. **It cannot change an Outlook mailbox yet**: moves, tags, locks
-and read states fail with `outlook_write_unsupported`. Keep
+history. It writes tags, locks and read states. **It cannot move an
+Outlook mail yet**: a move fails with `outlook_write_unsupported`. Keep
 `DRY_RUN=true`, and the [Mode](#mode) on dry run, until it can. The mode
 is the same for every account.
 
