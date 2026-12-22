@@ -1979,6 +1979,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn in_memory_known_ids_follow_a_changed_id() {
+        let mails = InMemoryMails::new();
+        let f = fetched("m1", 1, Location::Inbox);
+        let mail = ports::NewMail {
+            meta: f.meta,
+            message_key: None,
+            body: f.body,
+            source: Location::Inbox,
+            category: None,
+            classification: None,
+            classified_at: None,
+            usage: None,
+            ai_outcome: domain::AiOutcome::NotAsked,
+            ai_tried_at: None,
+            action: None,
+            action_status: None,
+        };
+        let ports::Inserted::Stored(id) = mails.insert(mail, None).await.unwrap() else {
+            panic!("not stored");
+        };
+        let new = ProviderMailId::new("m2").unwrap();
+        mails.edit(id, |_, now| now.provider_id = new.clone());
+        let old = ProviderMailId::new("m1").unwrap();
+        let known = mails
+            .known(AccountId::new(1), &[old, new.clone()])
+            .await
+            .unwrap();
+        assert_eq!(known, HashSet::from([new]));
+    }
+
+    #[tokio::test]
     async fn in_memory_inventory_rows_pages_by_id_skips_pending_keeps_gone() {
         let mails = InMemoryMails::new();
         let new = |id: &str, status: Option<domain::ActionStatus>| {
@@ -3043,7 +3074,8 @@ impl MailRepository for InMemoryMails {
             .rows
             .iter()
             .filter(|(_, mail, _)| mail.meta.account == account)
-            .map(|(_, mail, _)| &mail.meta.provider_id)
+            // The current id: a move or a repair may have changed it.
+            .map(|(id, _, _)| &state.current[id].provider_id)
             .filter(|id| ids.contains(id))
             .cloned()
             .collect())
