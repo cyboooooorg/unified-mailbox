@@ -745,8 +745,8 @@ the server. Withdraw it yourself, on the
 account, or in [My Apps](https://myapps.microsoft.com/) for a work
 account.
 
-Connecting and reading have been tried on a personal account. A work or
-school account has not been tried yet. The adapter is described in
+Connecting, reading and sorting have been tried on personal accounts. A
+work or school account has not been tried yet. The adapter is described in
 [its README](server/crates/adapters/outlook/README.md).
 
 ### Accounts
