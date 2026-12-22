@@ -366,7 +366,9 @@ impl MailProvider for OutlookProvider {
 
     /// Every mail of the mailbox, drafts and excluded folders aside, with
     /// a folder map read for this listing and once more when a mail is in
-    /// a folder it lacks. `limit` counts the items read, dropped ones
+    /// a folder it lacks. A mail in a folder still unknown is listed
+    /// without a location, and the other locations stay reliable. `limit`
+    /// counts the items read, dropped ones
     /// included.
     async fn inventory(&self, limit: usize) -> Result<Inventory, MailProviderError> {
         let map = self.folders.reload().await?;
@@ -421,7 +423,7 @@ impl MailProvider for OutlookProvider {
             return Err(error);
         }
 
-        let mut locations = present;
+        let mut unknown = 0u64;
         if !unplaced.is_empty() {
             let map = self.folders.reload().await?;
             let mut found = HashMap::new();
@@ -430,7 +432,8 @@ impl MailProvider for OutlookProvider {
                     Some(place) => {
                         found.insert(id, place.clone());
                     }
-                    None => locations = false,
+                    // `location: None` says so for this mail alone.
+                    None => unknown += 1,
                 }
             }
             mails.retain_mut(|mail| match found.get(&mail.provider_id) {
@@ -442,11 +445,18 @@ impl MailProvider for OutlookProvider {
                 None => true,
             });
         }
+        if unknown > 0 {
+            tracing::warn!(
+                account = self.account.get(),
+                mails = unknown,
+                "outlook_inventory_folder_unknown"
+            );
+        }
         Ok(Inventory {
             mails,
             complete: InventoryComplete {
                 present,
-                locations,
+                locations: present,
                 read: present,
             },
         })
@@ -619,6 +629,36 @@ mod tests {
             .count();
         assert_eq!(listed, 2);
         logs.assert_one_cut_warning();
+    }
+
+    #[tokio::test]
+    async fn an_unknown_folder_is_logged_once_without_ids() {
+        let logs = LogBuffer::default();
+        let _guard = logs.capture();
+        let server = MockServer::start().await;
+        let provider = guarded(&server).await;
+        let empty = json!({"value": []});
+        Mock::given(path("/v1.0/me/mailFolders/msgfolderroot/childFolders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(empty))
+            .mount(&server)
+            .await;
+        let items: Vec<Value> = ["mail-a", "mail-b"]
+            .iter()
+            .map(|id| json!({"id": id, "parentFolderId": "folder-x"}))
+            .collect();
+        Mock::given(path(MESSAGES_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": items })))
+            .mount(&server)
+            .await;
+
+        provider.inventory(10).await.unwrap();
+
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(logs.matches("outlook_inventory_folder_unknown").count(), 1);
+        assert!(logs.contains("mails=2"), "{logs}");
+        for id in ["mail-", "folder-x"] {
+            assert!(!logs.contains(id), "no id in the log: {logs}");
+        }
     }
 
     #[tokio::test]

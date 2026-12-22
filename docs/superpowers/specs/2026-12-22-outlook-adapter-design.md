@@ -513,7 +513,11 @@ with wiremock and invented JSON fixtures.
     inventoried with their own id and location. The matching handles
     the shared key (see "Rows matched by key alone").
   - A mail whose `parentFolderId` is still unknown after one reload
-    gets `location: None` and sets `complete.locations = false`.
+    gets `location: None`, which says "unknown" for that mail alone:
+    `complete.locations` stays true, or one such mail would freeze the
+    place of every stored mail. The resync keeps its stored place and
+    does not mark it gone; the history does not store it. One warning,
+    `outlook_inventory_folder_unknown`, gives their number.
   - `present`, `locations` and `read` are all true only when the
     listing was not cut.
   - Each mail is an `Inventoried` with `provider_id`, `key` set to
@@ -754,7 +758,7 @@ with invented JSON fixtures, `example.com` addresses and made-up ids.
   - All flags are true on a full listing.
   - All flags are false on a cut.
   - Excluded folders are dropped.
-  - An unknown parent gives `location: None` and `locations = false`.
+  - An unknown parent gives `location: None`; all flags stay true.
   - Drafts are dropped and still count toward `limit`.
 - **`tagged` and `locked_ids`.**
   - Two keys give two sets.

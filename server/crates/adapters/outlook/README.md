@@ -130,7 +130,9 @@ the user's.
 - `inventory(limit)` lists every message of the mailbox with its folder.
   `limit` counts the items read, dropped ones included; a cut listing
   clears all three completeness flags. A mail in a folder that stays
-  unknown has no location and clears `locations`.
+  unknown has no location: the sync keeps its stored place, the history
+  leaves it out, and the warning `outlook_inventory_folder_unknown` gives
+  the number of such mails. The other locations stay reliable.
 - `tagged` lists one category per key and `locked_ids` the lock category,
   at most 1,000,000 ids each call; a cut sets `complete: false` and logs
   `outlook_category_listing_cut`, without mail ids.

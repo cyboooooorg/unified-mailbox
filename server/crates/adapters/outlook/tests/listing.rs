@@ -413,15 +413,30 @@ async fn inventory_with_an_unknown_folder_keeps_the_mail() {
             inventoried("c", Some(Location::Inbox), Some(true)),
         ]
     );
-    assert_eq!(
-        inventory.complete,
-        InventoryComplete {
-            present: true,
-            locations: false,
-            read: true,
-        }
-    );
+    // The other locations stay reliable.
+    assert_eq!(inventory.complete, ALL);
     assert_eq!(calls(&env.server, ROOT_PATH).await, 2);
+}
+
+#[tokio::test]
+async fn both_copies_of_a_mail_sent_to_oneself_are_inventoried() {
+    let (env, provider) = mailbox().await;
+    let mut copies = [entry("m1", "id-inbox"), entry("s1", "id-sentitems")];
+    for copy in &mut copies {
+        copy["internetMessageId"] = value!("<self@example.com>");
+    }
+    mount_listing(&env, MESSAGES_PATH, &copies).await;
+
+    let inventory = provider.inventory(100).await.unwrap();
+
+    let copy = |id, location| Inventoried {
+        key: Some(key("<self@example.com>")),
+        ..inventoried(id, Some(location), Some(true))
+    };
+    assert_eq!(
+        inventory.mails,
+        [copy("m1", Location::Inbox), copy("s1", Location::Sent)]
+    );
 }
 
 #[tokio::test]
