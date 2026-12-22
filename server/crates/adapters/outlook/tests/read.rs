@@ -219,6 +219,13 @@ async fn fetch_without_a_date_uses_first_seen() {
 }
 
 #[tokio::test]
+async fn fetch_places_a_mail_by_its_folder() {
+    let mail = fetched(|m| m["parentFolderId"] = value!("id-junkemail")).await;
+
+    assert_eq!(mail.meta.location, Location::Junk);
+}
+
+#[tokio::test]
 async fn fetch_without_a_from_has_no_sender() {
     let mail = fetched(|m| drop_field(m, "from")).await;
 

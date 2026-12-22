@@ -613,6 +613,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_folders_with_one_path_are_listed_once() {
+        let server = MockServer::start().await;
+        let root = vec![folder("f1", "A", 0), folder("f2", "A", 0)];
+        mount_children(&server, "msgfolderroot", root).await;
+
+        let map = cache(&server).await.reload().await.unwrap();
+
+        assert_eq!(paths(&map), ["A"]);
+        for id in ["f1", "f2"] {
+            assert_eq!(map.place(id).cloned(), in_folder("A"), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_without_an_id_or_a_name_is_unreadable() {
+        for child in [
+            json!({"displayName": "A", "childFolderCount": 0}),
+            json!({"id": "f1", "childFolderCount": 0}),
+        ] {
+            let server = MockServer::start().await;
+            mount_children(&server, "msgfolderroot", vec![child.clone()]).await;
+
+            let result = cache(&server).await.reload().await;
+
+            assert_eq!(result.err(), Some(unreadable()), "{child}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_well_known_folder_without_an_id_is_unreadable() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/me/mailFolders/inbox"))
+            .respond_with(answer(json!({})))
+            .mount(&server)
+            .await;
+        mount_children(&server, "msgfolderroot", Vec::new()).await;
+
+        let result = cache(&server).await.reload().await;
+
+        assert_eq!(result.err(), Some(unreadable()));
+    }
+
+    #[tokio::test]
     async fn an_unknown_folder_reloads_once() {
         let server = MockServer::start().await;
         mount_children(&server, "msgfolderroot", vec![folder("f1", "A", 0)]).await;

@@ -429,6 +429,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_absurd_lifetime_is_cut_to_a_day() {
+        let env = env().await;
+        env.respond(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"access_token": "at-1", "expires_in": u64::MAX})),
+        )
+        .await;
+        env.answer("at-2", None).await;
+        env.adopt("rt-1").await;
+
+        assert_eq!(env.access().await, "at-1");
+        env.clock
+            .advance(TimeDelta::hours(24) - TimeDelta::seconds(61));
+        assert_eq!(env.access().await, "at-1");
+        env.clock.advance(TimeDelta::seconds(1));
+        assert_eq!(env.access().await, "at-2");
+    }
+
+    #[tokio::test]
     async fn a_refresh_posts_the_grant_without_a_scope() {
         let env = env().await;
         env.answer("at-1", None).await;
@@ -459,6 +478,7 @@ mod tests {
         env.access().await;
 
         assert_eq!(env.sink.calls(), [pair("rt-1", "rt-2")]);
+        assert_eq!(env.sink.accounts(), [account()]);
         assert_eq!(env.posted().await, ["rt-1", "rt-2"]);
     }
 
@@ -684,8 +704,8 @@ mod tests {
     #[tokio::test]
     async fn accounts_do_not_share_a_token() {
         let env = env().await;
-        env.answer("at-1", None).await;
-        env.answer("at-2", None).await;
+        env.answer("at-1", Some("rt-2")).await;
+        env.answer("at-2", Some("rt-c")).await;
         let other = AccountId::new(2);
         env.adopt("rt-1").await;
         env.cache
@@ -696,6 +716,12 @@ mod tests {
         assert_eq!(env.access().await, "at-1");
         assert_eq!(env.cache.access(other).await.unwrap().expose(), "at-2");
         assert_eq!(env.posted().await, ["rt-1", "rt-b"]);
+        // Each rotated grant is stored for its own account.
+        assert_eq!(env.sink.accounts(), [account(), other]);
+        assert_eq!(
+            env.sink.calls(),
+            [pair("rt-1", "rt-2"), pair("rt-b", "rt-c")]
+        );
     }
 
     /// Never answers its first call, then accepts like a [`RecordingSink`].

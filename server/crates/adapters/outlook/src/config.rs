@@ -59,7 +59,7 @@ impl OutlookConfig {
 }
 
 fn parse(url: &str) -> Url {
-    // The constants above are valid URLs; a unit test parses each.
+    // The constants above are valid URLs; a unit test checks each.
     Url::parse(url).expect("built-in Microsoft URL")
 }
 
@@ -67,23 +67,37 @@ fn parse(url: &str) -> Url {
 mod tests {
     use super::*;
 
+    fn config() -> OutlookConfig {
+        OutlookConfig::new(
+            "client-id-test".into(),
+            Secret::new("cs-test-not-real".into()),
+            "https://mailbox.example.com/oauth/microsoft/callback".into(),
+        )
+    }
+
     #[test]
-    fn built_in_urls_parse() {
-        for url in [DEFAULT_API_BASE, DEFAULT_AUTHORIZE_URL, DEFAULT_TOKEN_URL] {
-            assert!(Url::parse(url).is_ok(), "{url}");
-        }
-        // Paths are appended to the base: it must end with a slash.
-        assert!(DEFAULT_API_BASE.ends_with("/v1.0/"));
+    fn built_in_values() {
+        let config = config();
+        // The trailing slash matters: paths are appended to the base.
+        assert_eq!(
+            config.api_base.as_str(),
+            "https://graph.microsoft.com/v1.0/"
+        );
+        assert_eq!(
+            config.authorize_url.as_str(),
+            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+        );
+        assert_eq!(
+            config.token_url.as_str(),
+            "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+        );
+        assert_eq!(config.timeout, Duration::from_secs(30));
+        assert_eq!(config.retry_delay, Duration::from_secs(1));
     }
 
     #[test]
     fn debug_hides_the_client_secret() {
-        let config = OutlookConfig::new(
-            "client-id-test".into(),
-            Secret::new("cs-test-not-real".into()),
-            "https://mailbox.example.com/oauth/microsoft/callback".into(),
-        );
-        let shown = format!("{config:?}");
+        let shown = format!("{:?}", config());
         assert!(shown.contains("client-id-test"));
         assert!(!shown.contains("cs-test-not-real"));
     }

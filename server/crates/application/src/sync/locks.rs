@@ -305,4 +305,24 @@ mod tests {
         assert_eq!(row(&f, id).gone_since, None);
         assert_eq!(lock_actions(&f), [AuditAction::Unlocked]);
     }
+
+    #[tokio::test]
+    async fn a_locked_mail_whose_sent_copy_is_left_is_gone_not_unlocked() {
+        let f = crate::sync::account::tests::fixture();
+        let mut ids = Vec::new();
+        for (id, location) in [("m1", Location::Inbox), ("s1", Location::Sent)] {
+            let key = MessageKey::new("<a@example.test>").unwrap();
+            let received = t0() - hours(1);
+            ids.push(seed_keyed(&f, id, location, received, Some(false), None, Some(key)).await);
+        }
+        f.mails.set_lock(ids[0], true, true);
+        f.provider.remove_from_box("m1");
+
+        mirror(&f).await;
+
+        assert!(row(&f, ids[0]).gone_since.is_some());
+        assert_eq!(f.mails.lock(ids[0]), (true, true));
+        assert_eq!(row(&f, ids[1]).gone_since, None);
+        assert_eq!(lock_actions(&f), []);
+    }
 }

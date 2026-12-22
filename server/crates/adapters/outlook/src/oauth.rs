@@ -131,19 +131,16 @@ mod tests {
     use application::testing::{FixedClock, RecordingSink};
     use domain::AccountId;
     use ports::Secret;
+    use wiremock::MockServer;
 
     use super::*;
-    use crate::OutlookConfig;
-    use crate::http::tests::now;
+    use crate::http::tests::{config, now};
 
     #[tokio::test]
     async fn revoke_forgets_the_grant_in_memory() {
-        let config = OutlookConfig::new(
-            "client-id-test".into(),
-            Secret::new("cs-test-not-real".into()),
-            "https://mailbox.example.com/oauth/microsoft/callback".into(),
-        );
-        let connector = OutlookConnector::new(config, Arc::new(FixedClock::new(now()))).unwrap();
+        let server = MockServer::start().await;
+        let clock = Arc::new(FixedClock::new(now()));
+        let connector = OutlookConnector::new(config(&server), clock).unwrap();
         let account = AccountId::new(1);
         let credentials = StoredCredentials {
             refresh_token: Secret::new("rt-test-not-real".into()),
@@ -158,12 +155,13 @@ mod tests {
 
         connector.revoke(&credentials).await.unwrap();
 
-        // Without a grant, no token request leaves: this test has no server.
         let error = connector
             .api
             .send(account, RequestSpec::get(&["me"]))
             .await
             .unwrap_err();
         assert_eq!(error, crate::error::unauthorized());
+        // Without a grant, no token request leaves.
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

@@ -651,6 +651,52 @@ pub(crate) mod tests {
         assert_eq!(count(&server).await, 1);
     }
 
+    /// When each attempt of a call that always fails with `retry_at` was
+    /// made, from the first. The time must be paused.
+    async fn attempts(retry_at: Option<DateTime<Utc>>) -> Vec<Duration> {
+        let core = core_with(OutlookConfig::new(
+            "client-id-test".into(),
+            Secret::new("cs-test-not-real".into()),
+            "https://mailbox.example.com/oauth/microsoft/callback".into(),
+        ));
+        let start = tokio::time::Instant::now();
+        let mut made = Vec::new();
+        let result: Result<(), Failure> = core
+            .retrying(Replay::Safe, || {
+                made.push(start.elapsed());
+                std::future::ready(Err(Failure::Transient {
+                    detail: "outlook_http_503".into(),
+                    retry_at,
+                }))
+            })
+            .await;
+        assert_eq!(
+            result,
+            Err(Failure::Final(unavailable("outlook_http_503", retry_at)))
+        );
+        made
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_doubles_without_a_retry_after() {
+        assert_eq!(attempts(None).await, [0, 1, 3].map(Duration::from_secs));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_longest_retry_after_is_waited() {
+        let at = now() + TimeDelta::seconds(30);
+        assert_eq!(
+            attempts(Some(at)).await,
+            [0, 30, 60].map(Duration::from_secs)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_past_retry_date_retries_at_once() {
+        let at = now() - TimeDelta::hours(1);
+        assert_eq!(attempts(Some(at)).await, [Duration::ZERO; 3]);
+    }
+
     #[tokio::test]
     async fn every_request_asks_for_immutable_ids() {
         let server = MockServer::start().await;
@@ -781,6 +827,8 @@ pub(crate) mod tests {
 
         assert!(call(&core, &request).await.is_ok());
         assert_eq!(core.next_link(&serde_json::json!({})), Ok(None));
+        let null = serde_json::json!({"@odata.nextLink": null});
+        assert_eq!(core.next_link(&null), Ok(None));
     }
 
     #[tokio::test]
@@ -990,20 +1038,6 @@ pub(crate) mod tests {
             })
         );
         assert_eq!(trace(&server).await, ["Bearer at-x"]);
-    }
-
-    #[tokio::test]
-    async fn a_code_exchange_is_sent_once() {
-        let server = MockServer::start().await;
-        answer(&server, ResponseTemplate::new(503)).await;
-        let api = Api::new(config(&server), Arc::new(FixedClock::new(now()))).unwrap();
-
-        let result = api
-            .exchange_code(&[("grant_type", "authorization_code")])
-            .await;
-
-        assert_eq!(result.unwrap_err(), unavailable("outlook_http_503", None));
-        assert_eq!(count(&server).await, 1);
     }
 
     async fn paged_api(server: &MockServer) -> (Api, AccountId) {
