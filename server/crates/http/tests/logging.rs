@@ -78,19 +78,23 @@ async fn logs_the_path_without_query_or_token() {
 async fn callback_query_is_not_logged() {
     let (buffer, _guard) = capture();
     let (h, _, _) = harness_with_accounts();
-    let res = send(
-        &h.router,
-        "GET",
-        "/oauth/google/callback?code=SECRETCODE&state=SECRETSTATE&error=access_denied&error_description=SECRETDESC",
-    )
-    .await;
-    assert_eq!(res.status(), 303);
+    for path in ["/oauth/google/callback", "/oauth/microsoft/callback"] {
+        let res = send(
+            &h.router,
+            "GET",
+            &format!(
+                "{path}?code=SECRETCODE&state=SECRETSTATE&error=access_denied&error_description=SECRETDESC"
+            ),
+        )
+        .await;
+        assert_eq!(res.status(), 303, "{path}");
 
-    let logs = buffer.text();
-    assert!(logs.contains("/oauth/google/callback"), "{logs}");
-    assert!(logs.contains("expired"), "{logs}");
-    for secret in ["SECRETCODE", "SECRETSTATE", "SECRETDESC"] {
-        assert!(!logs.contains(secret), "{secret} in {logs}");
+        let logs = buffer.text();
+        assert!(logs.contains(path), "{logs}");
+        assert!(logs.contains("expired"), "{logs}");
+        for secret in ["SECRETCODE", "SECRETSTATE", "SECRETDESC"] {
+            assert!(!logs.contains(secret), "{secret} in {logs}");
+        }
     }
 }
 

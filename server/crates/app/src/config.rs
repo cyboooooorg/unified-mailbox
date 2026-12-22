@@ -19,7 +19,8 @@ use domain::{
     AuditRetention, Budget, SpamConfidence, SpamPolicy, SyncPolicy, TagError, TagKey,
     TrustedPattern, TrustedPatternError,
 };
-use gmail::{GmailConfig, REDIRECT_PATH, Url};
+use gmail::{GmailConfig, Url};
+use outlook::OutlookConfig;
 use ports::Secret;
 use sqlite::StoreConfig;
 use tracing_subscriber::EnvFilter;
@@ -35,7 +36,7 @@ const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8000";
 
 /// Every variable [`Config::from_vars`] reads. A process variable of one
 /// of these names whose value is not valid UTF-8 is an error, not skipped.
-pub const KNOWN_VARIABLES: [&str; 30] = [
+pub const KNOWN_VARIABLES: [&str; 32] = [
     "DATA_DIR",
     "KEY_FILE",
     "DRY_RUN",
@@ -57,6 +58,8 @@ pub const KNOWN_VARIABLES: [&str; 30] = [
     "CLAUDE_CODE_PATH",
     "GOOGLE_CLIENT_ID",
     "GOOGLE_CLIENT_SECRET",
+    "MS_CLIENT_ID",
+    "MS_CLIENT_SECRET",
     "BASE_URL",
     "POLL_INTERVAL",
     "BACKFILL_DAYS",
@@ -92,8 +95,11 @@ pub struct Config {
     pub budget: Budget,
     /// The Gmail connector's settings; `None` when `GOOGLE_CLIENT_ID` is unset.
     pub gmail: Option<GmailConfig>,
-    /// `BASE_URL`, the server's public address; `None` when unset. Gmail
-    /// gets the redirect URI built from it; other features may use it.
+    /// The Outlook connector's settings; `None` when `MS_CLIENT_ID` is unset.
+    pub outlook: Option<OutlookConfig>,
+    /// `BASE_URL`, the server's public address; `None` when unset. Gmail and
+    /// Outlook get their redirect URI built from it; other features may use
+    /// it.
     pub base_url: Option<Url>,
     /// What the sync loop reads, and how often.
     pub sync: SyncPolicy,
@@ -167,7 +173,8 @@ impl Config {
         let budget = parser.budget("CLAUDE_BUDGET");
         // Checked whenever it is set, even without a feature that needs it.
         let base_url = parser.base_url("BASE_URL");
-        let gmail = parser.gmail(base_url.clone());
+        let gmail = parser.gmail(base_url.as_ref());
+        let outlook = parser.outlook(base_url.as_ref());
         let sync = SyncPolicy {
             poll_interval: Duration::from_secs(u64::from(parser.bounded(
                 "POLL_INTERVAL",
@@ -214,6 +221,7 @@ impl Config {
             classifier,
             budget,
             gmail,
+            outlook,
             base_url,
             sync,
         })
@@ -561,16 +569,47 @@ impl Parser<'_> {
         })
     }
 
-    /// The Gmail settings, with the redirect URI built from `base_url`;
-    /// the client secret is wrapped in a `Secret` and never quoted in an
-    /// error.
-    fn gmail(&mut self, base_url: Option<Url>) -> Option<GmailConfig> {
-        let client_id = self.get("GOOGLE_CLIENT_ID").map(str::to_owned)?;
-        let secret = match self.get("GOOGLE_CLIENT_SECRET").map(str::to_owned) {
+    /// The Gmail settings; `None` when `GOOGLE_CLIENT_ID` is unset.
+    fn gmail(&mut self, base_url: Option<&Url>) -> Option<GmailConfig> {
+        let (client_id, secret, redirect_uri) = self.oauth_client(
+            "GOOGLE_CLIENT_ID",
+            "GOOGLE_CLIENT_SECRET",
+            base_url,
+            gmail::REDIRECT_PATH,
+        )?;
+        Some(GmailConfig::new(client_id, secret, redirect_uri))
+    }
+
+    /// The Outlook settings; `None` when `MS_CLIENT_ID` is unset.
+    fn outlook(&mut self, base_url: Option<&Url>) -> Option<OutlookConfig> {
+        let (client_id, secret, redirect_uri) = self.oauth_client(
+            "MS_CLIENT_ID",
+            "MS_CLIENT_SECRET",
+            base_url,
+            outlook::REDIRECT_PATH,
+        )?;
+        Some(OutlookConfig::new(client_id, secret, redirect_uri))
+    }
+
+    /// What a provider's OAuth client needs: its id, its secret and the
+    /// redirect URI, `base_url` followed by `redirect_path`. `None` when
+    /// `id_name` is unset, or after an error. The secret is wrapped in a
+    /// `Secret` and never quoted in an error. A missing `BASE_URL` is
+    /// reported once, whatever the number of providers that need it.
+    fn oauth_client(
+        &mut self,
+        id_name: &'static str,
+        secret_name: &'static str,
+        base_url: Option<&Url>,
+        redirect_path: &str,
+    ) -> Option<(String, Secret, String)> {
+        let client_id = self.get(id_name).map(str::to_owned)?;
+        let required = format!("is required when {id_name} is set");
+        let secret = match self.get(secret_name).map(str::to_owned) {
             None => {
                 self.errors.push(ConfigError {
-                    variable: "GOOGLE_CLIENT_SECRET",
-                    message: "is required when GOOGLE_CLIENT_ID is set".to_owned(),
+                    variable: secret_name,
+                    message: required.clone(),
                 });
                 None
             }
@@ -580,27 +619,24 @@ impl Parser<'_> {
             Some(_) => {
                 // Never quote the value: it is a secret.
                 self.errors.push(ConfigError {
-                    variable: "GOOGLE_CLIENT_SECRET",
+                    variable: secret_name,
                     message: "is not a valid client secret (visible ASCII characters only)"
                         .to_owned(),
                 });
                 None
             }
         };
-        let base_url = match base_url {
-            Some(url) => url,
-            None => {
-                if !self.errors.iter().any(|e| e.variable == "BASE_URL") {
-                    self.errors.push(ConfigError {
-                        variable: "BASE_URL",
-                        message: "is required when GOOGLE_CLIENT_ID is set".to_owned(),
-                    });
-                }
-                return None;
+        let Some(base_url) = base_url else {
+            if !self.errors.iter().any(|e| e.variable == "BASE_URL") {
+                self.errors.push(ConfigError {
+                    variable: "BASE_URL",
+                    message: required,
+                });
             }
+            return None;
         };
-        let redirect_uri = format!("{}{REDIRECT_PATH}", base_url.as_str().trim_end_matches('/'));
-        Some(GmailConfig::new(client_id, secret?, redirect_uri))
+        let redirect_uri = format!("{}{redirect_path}", base_url.as_str().trim_end_matches('/'));
+        Some((client_id, secret?, redirect_uri))
     }
 
     /// The server's public base URL: `https://`, or `http://` on
@@ -654,7 +690,12 @@ mod tests {
     /// mounts name the same path.
     #[test]
     fn google_redirect_path_is_the_mounted_callback() {
-        assert_eq!(REDIRECT_PATH, http_api::GOOGLE_CALLBACK_PATH);
+        assert_eq!(gmail::REDIRECT_PATH, http_api::GOOGLE_CALLBACK_PATH);
+    }
+
+    #[test]
+    fn microsoft_redirect_path_is_the_mounted_callback() {
+        assert_eq!(outlook::REDIRECT_PATH, http_api::MICROSOFT_CALLBACK_PATH);
     }
 
     // The check is a `debug_assert!`: a release build has none.
@@ -1480,6 +1521,94 @@ mod tests {
         ]);
         assert_eq!(errs.len(), 1);
         assert_eq!(errs[0].variable, "GOOGLE_CLIENT_SECRET");
+        assert!(!format!("{:?} {}", errs[0], errs[0]).contains(bad));
+    }
+
+    #[test]
+    fn outlook_is_disabled_without_a_client_id() {
+        let config = Config::from_vars(&vars(&[])).unwrap();
+        assert!(config.outlook.is_none());
+        // The secret is ignored, even when it would be invalid.
+        let config = Config::from_vars(&vars(&[
+            ("MS_CLIENT_ID", "   "),
+            ("MS_CLIENT_SECRET", "with space"),
+        ]))
+        .unwrap();
+        assert!(config.outlook.is_none());
+    }
+
+    #[test]
+    fn outlook_is_parsed() {
+        let config = Config::from_vars(&vars(&[
+            ("MS_CLIENT_ID", " client-id-not-real "),
+            ("MS_CLIENT_SECRET", " secret-not-real "),
+            ("BASE_URL", "https://box.example.ts.net/"),
+        ]))
+        .unwrap();
+        let outlook = config.outlook.expect("outlook enabled");
+        assert_eq!(outlook.client_id, "client-id-not-real");
+        assert_eq!(outlook.client_secret.expose(), "secret-not-real");
+        assert_eq!(
+            outlook.redirect_uri,
+            "https://box.example.ts.net/oauth/microsoft/callback"
+        );
+        assert!(config.gmail.is_none());
+    }
+
+    #[test]
+    fn outlook_requires_its_secret() {
+        for secret in [None, Some("  ")] {
+            let mut pairs = vec![
+                ("MS_CLIENT_ID", "client-id-not-real"),
+                ("BASE_URL", "https://box.example.ts.net"),
+            ];
+            pairs.extend(secret.map(|value| ("MS_CLIENT_SECRET", value)));
+            let errs = errors(&pairs);
+            assert_eq!(errs.len(), 1);
+            assert_eq!(errs[0].variable, "MS_CLIENT_SECRET");
+            assert_eq!(errs[0].message, "is required when MS_CLIENT_ID is set");
+        }
+    }
+
+    #[test]
+    fn base_url_is_required_by_either_provider() {
+        let errs = errors(&[
+            ("GOOGLE_CLIENT_ID", "client-id-not-real"),
+            ("GOOGLE_CLIENT_SECRET", "secret-not-real"),
+            ("MS_CLIENT_ID", "client-id-not-real"),
+            ("MS_CLIENT_SECRET", "secret-not-real"),
+        ]);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].variable, "BASE_URL");
+
+        let errs = errors(&[
+            ("MS_CLIENT_ID", "client-id-not-real"),
+            ("MS_CLIENT_SECRET", "secret-not-real"),
+        ]);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].variable, "BASE_URL");
+        assert_eq!(errs[0].message, "is required when MS_CLIENT_ID is set");
+    }
+
+    #[test]
+    fn ms_secret_never_in_errors_or_debug() {
+        let secret = "secret-not-real-0002";
+        let config = Config::from_vars(&vars(&[
+            ("MS_CLIENT_ID", "client-id-not-real"),
+            ("MS_CLIENT_SECRET", secret),
+            ("BASE_URL", "https://box.example.ts.net"),
+        ]))
+        .unwrap();
+        assert!(!format!("{config:?}").contains(secret));
+
+        let bad = "with space";
+        let errs = errors(&[
+            ("MS_CLIENT_ID", "client-id-not-real"),
+            ("MS_CLIENT_SECRET", bad),
+            ("BASE_URL", "https://box.example.ts.net"),
+        ]);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].variable, "MS_CLIENT_SECRET");
         assert!(!format!("{:?} {}", errs[0], errs[0]).contains(bad));
     }
 

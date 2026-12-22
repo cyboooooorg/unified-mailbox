@@ -23,18 +23,34 @@ use crate::state::AppState;
 /// `app` checks: `http` does not depend on the Gmail adapter.
 pub const GOOGLE_CALLBACK_PATH: &str = "/oauth/google/callback";
 
+/// The path of Microsoft's callback. Equal to `outlook::REDIRECT_PATH`,
+/// which `app` checks too.
+pub const MICROSOFT_CALLBACK_PATH: &str = "/oauth/microsoft/callback";
+
 /// The client page the browser is sent to, before `?result=<outcome>`.
 const CLIENT_PAGE: &str = "/accounts/oauth";
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route(GOOGLE_CALLBACK_PATH, get(google_callback))
+    Router::new()
+        .route(GOOGLE_CALLBACK_PATH, get(google_callback))
+        .route(MICROSOFT_CALLBACK_PATH, get(microsoft_callback))
 }
 
 async fn google_callback(State(state): State<AppState>, RawQuery(query): RawQuery) -> Response {
+    callback(state, ProviderKind::Gmail, query).await
+}
+
+async fn microsoft_callback(State(state): State<AppState>, RawQuery(query): RawQuery) -> Response {
+    callback(state, ProviderKind::Outlook, query).await
+}
+
+/// Ends the connection of a `provider` account. A `state` started for
+/// another provider is `expired`.
+async fn callback(state: AppState, provider: ProviderKind, query: Option<String>) -> Response {
     let params = parse(query.as_deref().unwrap_or(""));
     let outcome = state
         .finish_connect
-        .execute(ProviderKind::Gmail, params)
+        .execute(provider, params)
         .await
         .unwrap_or_else(|err| {
             tracing::error!(error = %err, "storage error in the OAuth callback");

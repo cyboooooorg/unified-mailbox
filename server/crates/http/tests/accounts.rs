@@ -6,11 +6,15 @@ use application::testing::FakeOAuthConnector;
 use axum::body::Body;
 use axum::http::Response;
 use chrono::TimeZone;
-use common::{Harness, harness, harness_with_accounts, json, pair, send, send_auth, send_with};
+use common::{
+    Harness, harness, harness_with_accounts, harness_with_both_providers, json, pair, send,
+    send_auth, send_with,
+};
 use ports::{ConnectedAccount, MailProviderError, ProviderCredentials, RepositoryError, Secret};
 use serde_json::{Value, json};
 
 const CALLBACK: &str = "/oauth/google/callback";
+const MICROSOFT_CALLBACK: &str = "/oauth/microsoft/callback";
 
 async fn with_body(
     h: &Harness,
@@ -52,14 +56,13 @@ fn state_of(authorize_url: &str) -> String {
 
 /// `POST /accounts/connect` for Gmail; returns the pending `state`.
 async fn start(h: &Harness, token: &str) -> String {
-    let res = with_body(
-        h,
-        token,
-        "POST",
-        "/api/v1/accounts/connect",
-        r#"{"provider":"gmail"}"#,
-    )
-    .await;
+    start_for(h, token, "gmail").await
+}
+
+/// `POST /accounts/connect`; returns the pending `state`.
+async fn start_for(h: &Harness, token: &str, provider: &str) -> String {
+    let body = json!({ "provider": provider }).to_string();
+    let res = with_body(h, token, "POST", "/api/v1/accounts/connect", &body).await;
     assert_eq!(res.status(), 200);
     state_of(json(res).await["authorize_url"].as_str().unwrap())
 }
@@ -434,11 +437,50 @@ async fn callback_storage_failure_is_failed() {
 }
 
 #[tokio::test]
+async fn microsoft_callback_connects_an_outlook_account() {
+    let (h, google, microsoft) = harness_with_both_providers();
+    let (_, token) = pair(&h, "Phone").await;
+    let state = start_for(&h, &token, "outlook").await;
+    microsoft.push_exchange(grant("alice@example.com"));
+    let res = send(
+        &h.router,
+        "GET",
+        &format!("{MICROSOFT_CALLBACK}?code=auth-code&state={state}"),
+    )
+    .await;
+    assert_redirect(&res, "connected");
+    assert_eq!(microsoft.exchanges()[0].0, "auth-code");
+    assert!(google.exchanges().is_empty());
+    let res = send_auth(&h.router, "GET", "/api/v1/accounts", &token).await;
+    let body = json(res).await;
+    assert_eq!(body["accounts"][0]["provider"], "outlook");
+}
+
+#[tokio::test]
+async fn a_state_is_refused_on_the_other_provider_callback() {
+    let (h, google, microsoft) = harness_with_both_providers();
+    let (_, token) = pair(&h, "Phone").await;
+    for (provider, other_callback) in [("outlook", CALLBACK), ("gmail", MICROSOFT_CALLBACK)] {
+        let state = start_for(&h, &token, provider).await;
+        let res = send(
+            &h.router,
+            "GET",
+            &format!("{other_callback}?code=auth-code&state={state}"),
+        )
+        .await;
+        assert_redirect(&res, "expired");
+    }
+    assert!(google.exchanges().is_empty());
+    assert!(microsoft.exchanges().is_empty());
+}
+
+#[tokio::test]
 async fn callback_is_not_in_the_contract() {
     let doc = serde_json::to_value(http_api::openapi()).unwrap();
     let paths = doc["paths"].as_object().unwrap();
     assert!(paths.keys().all(|p| !p.contains("oauth")), "{paths:?}");
     assert_eq!(http_api::GOOGLE_CALLBACK_PATH, CALLBACK);
+    assert_eq!(http_api::MICROSOFT_CALLBACK_PATH, MICROSOFT_CALLBACK);
 }
 
 fn prune(status: domain::PruneStatus, accepted: Option<u64>) -> domain::ResyncState {
