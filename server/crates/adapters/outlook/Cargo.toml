@@ -11,6 +11,7 @@ publish.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 domain.workspace = true
+futures-util.workspace = true
 ports.workspace = true
 reqwest = { workspace = true, features = ["form", "query"] }
 serde.workspace = true

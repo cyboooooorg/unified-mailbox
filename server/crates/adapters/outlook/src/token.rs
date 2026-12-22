@@ -17,6 +17,7 @@ use std::sync::{Arc, PoisonError};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::AccountId;
+use futures_util::future::join_all;
 use ports::{CredentialsSink, MailProviderError, ProviderCredentials, Secret};
 use sha2::{Digest, Sha256};
 
@@ -214,6 +215,10 @@ impl TokenCache {
     /// Drops every grant whose lineage holds `refresh`, whatever the
     /// account: called when that grant is revoked. A provider still open on
     /// it gets `Reconnect`.
+    ///
+    /// The slots are visited side by side: the caller gives up after a
+    /// while, and one held by another account's refresh must not keep the
+    /// others from being reached.
     pub(crate) async fn forget(&self, refresh: &Secret) {
         let hash = refresh_hash(refresh);
         let slots: Vec<Slot> = self
@@ -223,10 +228,11 @@ impl TokenCache {
             .values()
             .cloned()
             .collect();
-        for slot in slots {
+        join_all(slots.iter().map(|slot| async {
             let mut slot = slot.lock().await;
             slot.take_if(|grant| grant.lineage.contains(&hash));
-        }
+        }))
+        .await;
     }
 }
 
@@ -889,6 +895,33 @@ mod tests {
             );
             assert_eq!(env.posted().await.len(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn a_busy_slot_does_not_delay_forgetting_the_others() {
+        let env = env().await;
+        env.adopt("rt-1").await;
+        // Several, so that one is visited after the busy one whatever the
+        // map's order.
+        let others: Vec<AccountId> = (2..20).map(AccountId::new).collect();
+        for &other in &others {
+            env.cache
+                .adopt(other, credentials("rt-b"), env.sink.clone())
+                .await
+                .unwrap();
+        }
+        let slot = env.cache.slot(account());
+        let refreshing = slot.lock().await;
+
+        let refresh = Secret::new("rt-b".into());
+        let forget = env.cache.forget(&refresh);
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(50), forget).await;
+
+        assert!(waited.is_err(), "the busy slot is waited for");
+        for &other in &others {
+            assert!(env.cache.slot(other).lock().await.is_none(), "{other:?}");
+        }
+        assert!(refreshing.is_some());
     }
 
     #[tokio::test]
