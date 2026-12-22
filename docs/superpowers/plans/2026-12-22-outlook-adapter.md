@@ -84,8 +84,10 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
 - Modify: `domain/src/reconcile.rs:168-184`,
   `ports/src/mail_provider.rs:219`, `application/src/sync/mod.rs`,
   `application/src/sync/reconcile.rs:167-191`,
-  `application/src/sync/locks.rs:115`, `adapters/gmail/src/provider.rs:348`
-- Modify (signatures of fakes): `application/src/testing.rs:1242,2450`,
+  `application/src/sync/locks.rs:115`, `adapters/gmail/src/provider.rs:348`,
+  `ports/src/mails.rs:96` and `adapters/sqlite/src/mails.rs:307-352`
+  (`LockState` and its two queries)
+- Modify (signatures of fakes): `application/src/testing.rs:1242,2450,3121`,
   `application/src/sync/account.rs:1473`, `app/src/sync.rs:352`,
   `app/src/loops_e2e.rs:123`
 - Test: in-file `mod tests` of each, `adapters/gmail/tests/read.rs`
@@ -112,6 +114,8 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
   ) -> Result<Located, MailProviderError>;
   ```
 
+- Produces: `LockState.message_key: Option<MessageKey>`, in
+  `ports::mails`.
 - Produces, in `application::sync::locate`:
 
   ```rust
@@ -161,15 +165,25 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
     is gone with its id unchanged, and `s1` is untouched.
 
   In `application/src/sync/locks.rs`:
-  - `a_locked_mail_moved_under_a_new_id_is_not_gone`: same setup as the
-    first case, with a locked row absent from a complete `locked_ids`;
-    the row is not marked gone.
+  - `a_locked_mail_under_a_new_id_stays_locked`: the row `m1` is locked
+    on both sides, and the box has the mail as `m2`, still locked. The
+    row is not gone, stays `(true, true)`, and no audit entry is written.
+  - `a_mail_unlocked_under_a_new_id_is_unlocked`: same, but `m2` is no
+    longer locked in the box. The row becomes `(false, false)`, with one
+    `Unlocked` entry.
+
+  In `adapters/sqlite/src/mails.rs`, extend
+  `lock_states_returns_a_row_the_box_no_longer_lists`: the state carries
+  the row's message key.
 
 - [ ] **Step 5: Change the port and its callers.** `locate_row` calls
   `provider.locate(id, key)`. When the answer's id differs from `id` and
   `deps.mails.known(account, &[new])` contains it, it returns
   `Ok(Err(MailProviderError::NotFound))`. `reconcile` and `locks` call
-  `locate_row` instead of `provider.locate`. `locks` ignores the new id.
+  `locate_row` instead of `provider.locate`. In `locks`, when the
+  located id differs from the row's and `in_box` contains it, the lock is
+  still on: skip the row. Otherwise take the unlock as today. `locks`
+  never writes the new id: the reconciliation or the inventory does.
   Gmail returns `Located { id: id.clone(), location }` and ignores `key`.
   The doc of `locate` states:
   - `NotFound` when neither `id` nor `key` finds the mail;
@@ -257,8 +271,8 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
   - `application/src/sync/label_check.rs`,
     `the_listing_is_asked_for_the_live_keys`: with live tags `personal`
     and `invoices`, the fake's recorded call holds both keys. The fake
-    records `tagged <keys joined by ",">`; adapt the assertions that
-    expect the bare `tagged` line.
+    records `tagged <keys joined by ",">`; the existing assertions match
+    on the prefix `tagged` and stay as they are.
   - `application/src/accounts/mod.rs`,
     `a_refused_consent_is_denied`: for each of `access_denied`,
     `consent_required` and `interaction_required` as the callback's
@@ -272,11 +286,14 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
 - [ ] **Step 3: Implement.** The label check passes the keys of
   `run.tags`. Gmail ignores `keys` and keeps listing its own labels. The
   doc of `tagged` says that an adapter may list only `keys`.
+  `finish_connect` compares with `SCOPE_MISSING` and maps the three
+  consent errors to `Denied`.
 
 - [ ] **Step 4: Run** `cargo test --workspace`. Expected: PASS.
 
-- [ ] **Step 5: Commit**
-  `refactor: make tagged and the missing scope provider-neutral`.
+- [ ] **Step 5: Commit** in two commits:
+  `refactor: list tagged mails by the live keys`, then
+  `feat: report a refused consent whatever the provider`.
 
 ### Task 4: the crate and its HTTP core
 
@@ -285,10 +302,14 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
 - Create: `adapters/outlook/Cargo.toml`, `src/lib.rs`, `src/config.rs`,
   `src/error.rs`, `src/http.rs` (all under `adapters/outlook/`)
 - Modify: `server/Cargo.toml` (add
-  `outlook = { path = "crates/adapters/outlook" }`)
+  `outlook = { path = "crates/adapters/outlook" }`), `server/Cargo.lock`
 - Test: `mod tests` in `src/config.rs`, `src/error.rs` and `src/http.rs`
 
 `Cargo.toml` copies Gmail's, without `base64`, `encoding_rs` and `dhat`.
+
+`lib.rs` starts with `#![allow(dead_code)]` and the comment `Removed once
+the provider uses every item (Task 9).`: clippy runs with `-D warnings`,
+and most crate-private items have no caller before Task 9.
 
 **Interfaces:**
 
@@ -317,9 +338,8 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
 
   ```rust
   pub(crate) enum Replay {
-      Safe,          // GET, PATCH, token refresh: any transient failure
-      ThrottledOnly, // POST: a 429 only
-      Never,         // the code exchange
+      Safe,  // GET, PATCH, token refresh: any transient failure
+      Never, // the code exchange
   }
   pub(crate) enum Target { Path(Vec<String>), Next(Url) }
   pub(crate) struct RequestSpec {
@@ -341,17 +361,14 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
   }
   ```
 
-  `Failure::Transient` has Gmail's fields plus `throttled: bool`.
-  `TokenResponse` has Gmail's fields.
+  `Failure` and `TokenResponse` are Gmail's. The replay of a POST on a
+  429 only comes with the first POST, in Task 13.
 
 - [ ] **Step 1: Write the failing tests.** In `http.rs`, against
   wiremock, with a `retry_delay` of 1 ms and `FixedClock`:
-  - `post_429_then_201_succeeds`: `Retry-After: 1`; 2 requests.
-  - `post_503_is_not_replayed`: 1 request, `Unavailable` with
-    `outlook_http_503`.
-  - `post_timeout_is_not_replayed`: 1 request, `outlook_unreachable`.
-  - `get_survives_a_503_then_a_timeout`: 503, a delay over the
-    timeout, then 200; 3 requests.
+  - `get_survives_a_503_then_a_timeout`: a client timeout of 200 ms;
+    503, an answer delayed by 1 s, then 200; 3 requests.
+  - `get_429_waits_retry_after`: `Retry-After: 0`, then 200; 2 requests.
   - `patch_503_is_replayed`: 2 requests.
   - `three_failures_give_up`: GET, 3 requests, `Unavailable`.
   - `a_long_retry_after_is_returned`: `Retry-After: 31`; 1 request,
@@ -375,13 +392,14 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
   | 401 | any | `Failure::Unauthorized` |
   | 403 | `Authorization_RequestDenied` | `Reconnect outlook_insufficient_scope` |
   | 403 | `ErrorAccessDenied` | `Rejected outlook_http_403_ErrorAccessDenied` |
-  | 404 | any | `NotFound` |
+  | 404 | any other | `NotFound` |
+  | 404 | `ErrorFolderNotFound` | `Rejected outlook_http_404_ErrorFolderNotFound` |
   | 400 | `ErrorItemNotFound` | `NotFound` |
   | 400 | `ErrorInvalidRequest` | `Rejected outlook_http_400_ErrorInvalidRequest` |
   | 400 | `bad code <x>` | `Rejected outlook_http_400` |
   | 404 | `MailboxNotEnabledForRESTAPI` | `Rejected outlook_mailbox_unsupported` |
   | 400 | `MailboxNotSupported` | `Rejected outlook_mailbox_unsupported` |
-  | 429 | any | transient, throttled, `outlook_throttled` |
+  | 429 | any | transient, `outlook_throttled` |
   | 503 | HTML body | transient, `outlook_http_503` |
   | 501 | none | `Unavailable outlook_http_501`, not retried |
 
@@ -450,8 +468,9 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
 - Produces, in `application`: `AccountCredentialsSink(Arc<dyn
   AccountRepository>)`, which forwards to `rotate_credentials`.
 - Produces, in `application::testing`: `RecordingSink`, a
-  `CredentialsSink` with `stored(&self) -> Vec<(String, String)>`
-  (`previous`, `new`) and `fail_next(&self)`.
+  `CredentialsSink` with `calls(&self) -> Vec<(String, String)>`
+  (`previous` and `new`, failed calls included), `fail_next(&self)` and
+  `refuse_next(&self)` (the next call answers `Ok(false)`).
 - Produces, in `outlook`:
 
   ```rust
@@ -466,6 +485,11 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
       pub(crate) async fn forget(&self, refresh: &Secret);
   }
   impl Api {
+      pub(crate) fn new(config: OutlookConfig, clock: Arc<dyn Clock>)
+          -> Result<Self, ClientBuildError>;
+      // adopt and forget, forwarded to the TokenCache;
+      // next_link, forwarded to the Core;
+      // config and exchange_code as Gmail's
       pub(crate) async fn send(&self, account: AccountId, request: RequestSpec)
           -> Result<Value, MailProviderError>;
       pub(crate) async fn send_with_token(&self, access: &Secret, request: RequestSpec)
@@ -512,6 +536,10 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
   - `adopt_keeps_a_slot_of_the_same_lineage`: after a rotation to
     `rt-2`, adopting `rt-1` again sends no refresh and keeps the access
     token.
+  - `adopt_learns_what_the_database_holds`: the store of `rt-2` fails
+    although the database took it. Adopting `rt-2`, then rotating to
+    `rt-3`, calls the sink with `previous` holding `rt-2`. The same after
+    a store that answered `Ok(false)`.
   - `adopt_resets_on_an_unrelated_token`: adopting `rt-9` makes the
     next refresh post `rt-9`.
   - `two_callers_share_one_refresh`: two concurrent `access` calls, 1
@@ -532,6 +560,8 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
       current: StoredCredentials,
       /// The value last known to be in the database.
       stored: ProviderCredentials,
+      /// The last store did not answer `Ok(true)`.
+      unsaved: bool,
       lineage: HashSet<[u8; 32]>, // SHA-256 of each refresh token
       access: Option<Access>,     // token, expires_at
       sink: Arc<dyn CredentialsSink>,
@@ -541,7 +571,10 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
   The refresh posts `grant_type`, `refresh_token`, `client_id` and
   `client_secret`, with no `scope`, so the grant keeps what was
   consented. The granted `scope` of the answer replaces the stored one
-  when present. `stored` advances only on `Ok(true)`. `Err` logs
+  when present. `stored` advances only on `Ok(true)`; anything else sets
+  `unsaved`. When `adopt` keeps an `unsaved` slot, the credentials it was
+  given become `stored`, since they were just read from the database.
+  `Err` logs
   `outlook_credentials_not_stored` as a warning; `Ok(false)` logs it at
   debug level. The margin is 60 s.
 
@@ -598,9 +631,9 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
 - [ ] **Step 2: Run** `cargo test -p outlook --test oauth`. Expected:
   does not compile.
 
-- [ ] **Step 3: Implement.** `exchange` maps a 403 on `me` to
+- [ ] **Step 3: Implement.** `exchange` maps a 403 on `GET me` to
   `outlook_insufficient_scope` whatever its code. `revoke` calls
-  `TokenCache::forget` only; its doc says why.
+  `Api::forget` only; its doc says why.
 
 - [ ] **Step 4: Run** `cargo test -p outlook`. Expected: PASS.
 
@@ -612,11 +645,22 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
 
 - Create: `adapters/outlook/src/folders.rs`,
   `adapters/outlook/src/provider.rs`, `adapters/outlook/tests/folders.rs`
+- Modify: `adapters/outlook/src/http.rs`, `adapters/outlook/src/lib.rs`
 
 **Interfaces:**
 
-- Consumes: `Api::send`, `Core::next_link`, `TokenCache::adopt`.
-- Produces:
+- Consumes: `Api::send`, `Api::next_link`, `Api::adopt`.
+- Produces, in `http.rs`, the one paging loop every listing uses:
+
+  ```rust
+  /// Hands each item of `value` to `on_item`, at most `limit`, following
+  /// the next links. Returns whether everything was read. `limit == 0`
+  /// sends nothing and returns `false`.
+  pub(crate) async fn each_item(&self, account: AccountId, first: RequestSpec,
+      limit: usize, on_item: impl FnMut(&Value) + Send) -> Result<bool, MailProviderError>;
+  ```
+
+- Produces, in `folders.rs`:
 
   ```rust
   #[derive(Clone, Debug, PartialEq, Eq)]
@@ -625,6 +669,8 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
   pub(crate) struct FolderCache { /* tokio Mutex<Option<Arc<FolderMap>>> */ }
   impl FolderCache {
       /// The place of a folder, after one reload when it is unknown.
+      /// An id still unknown after a reload is remembered: it triggers no
+      /// other one for the provider's life.
       pub(crate) async fn place(&self, folder_id: &str) -> Result<Option<Place>, MailProviderError>;
       pub(crate) async fn reload(&self) -> Result<Arc<FolderMap>, MailProviderError>;
   }
@@ -636,9 +682,10 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
 
   And `OutlookConnector: MailConnector`, whose `open` calls `adopt` and
   sends no request. `OutlookProvider: MailProvider` implements `folders`;
-  its other methods return
+  its other required methods return
   `Rejected { detail: "outlook_write_unsupported" }` until Tasks 8 and 9
-  (reads) and PR 2 (writes) replace them.
+  (reads) and PR 2 (writes) replace them. `set_tag_many` is not
+  overridden: the trait's default is used from the start.
 
 - [ ] **Step 1: Write the failing tests** (through `folders()` and
   in-file tests on `FolderMap`):
@@ -649,20 +696,22 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
     `Boîte de réception`, the path is `Boîte de réception/Projets`.
   - `excluded_folders_exclude_their_subtree`: `drafts`, `outbox`,
     `conversationhistory` and `syncissues`.
-  - `a_missing_well_known_folder_is_skipped`: a 404 on `archive`.
+  - `a_missing_well_known_folder_is_skipped`: a 404 on `archive`, with
+    `ErrorItemNotFound` and with `ErrorFolderNotFound`.
   - `slash_in_a_name_is_replaced`: `2025/2026` gives the single level
     `2025∕2026`.
   - `children_are_paged_and_leaves_are_not_listed`: a folder with
     `childFolderCount: 0` gets no request.
   - `the_walk_stops_at_depth_ten`.
-  - `an_unknown_folder_reloads_once`.
+  - `an_unknown_folder_reloads_once`: asked twice, one reload in all.
+  - In `http.rs`: `a_next_link_to_itself_is_unreadable`.
   - `folders_lists_user_folders_sorted`: no well-known folder and no
     subfolder of junk, trash or sent; case-insensitive order.
   - `open_sends_no_request`, and `open_refuses_unreadable_credentials`
     (`Reconnect outlook_credentials_unreadable`).
 
-- [ ] **Step 2: Run** `cargo test -p outlook folders`. Expected: does not
-  compile.
+- [ ] **Step 2: Run** `cargo test -p outlook --lib --test folders`.
+  Expected: does not compile.
 
 - [ ] **Step 3: Implement** with the requests of the spec's "folder map".
 
@@ -704,6 +753,7 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
     with `dmarc=fail` and a second one with `dmarc=pass` do not pass.
   - `fetch_without_headers_does_not_pass_dmarc`.
   - `fetch_without_a_date_uses_first_seen`.
+  - `fetch_without_a_from_has_no_sender`.
   - `fetch_reads_the_tag_and_the_lock_and_ignores_user_categories`.
   - `fetch_in_an_excluded_folder_is_not_found`.
   - `fetch_in_an_unknown_folder_is_rejected`: `outlook_folder_unknown`
@@ -717,6 +767,8 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
   - `locate_with_two_copies_is_ambiguous`:
     `Failed outlook_key_ambiguous`.
   - `locate_ignores_drafts_and_excluded_folders`: `NotFound`.
+  - `locate_in_an_unknown_folder_is_rejected`: by id, and for the lone
+    key candidate; `outlook_folder_unknown`, never `NotFound`.
   - `locate_without_a_key_is_not_found`.
   - `a_refused_key_filter_is_not_an_absence`: a 400 gives
     `Failed outlook_key_filter_refused`.
@@ -736,20 +788,13 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
 
 **Files:**
 
-- Modify: `adapters/outlook/src/http.rs`, `adapters/outlook/src/provider.rs`
+- Modify: `adapters/outlook/src/provider.rs`, `adapters/outlook/src/lib.rs`
 - Create: `adapters/outlook/tests/listing.rs`
 
 **Interfaces:**
 
-- Produces, in `http.rs`, the one paging loop every listing uses:
-
-  ```rust
-  /// Hands each item of `value` to `on_item`, at most `limit`, following
-  /// the next links. Returns whether everything was read. `limit == 0`
-  /// sends nothing and returns `false`.
-  pub(crate) async fn each_item(&self, account: AccountId, first: RequestSpec,
-      limit: usize, on_item: impl FnMut(&Value) + Send) -> Result<bool, MailProviderError>;
-  ```
+- Consumes: `Api::each_item`, `FolderCache::reload` (Task 7),
+  `category_of`, `LOCK_CATEGORY` (Task 8).
 
 - [ ] **Step 1: Write the failing tests:**
   - `list_reads_each_scope`: `inbox`, `junkemail` and `sentitems`, with
@@ -764,7 +809,6 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
   - `list_fills_the_key_and_the_read_state`: a blank
     `internetMessageId` gives `key: None`; a missing `isRead` gives
     `is_read: None`.
-  - `a_next_link_to_itself_is_unreadable`.
   - `inventory_reports_every_folder`: location, key and read state per
     mail, all three flags `true`; the request has no `$filter` and no
     `$orderby`.
@@ -780,22 +824,25 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
     both; the filter `categories/any(c:c eq 'Mailbot: invoices')`.
   - `tagged_doubles_quotes`, in the unit test of the filter builder.
   - `tagged_without_keys_sends_nothing`: empty and `complete`.
-  - `tagged_stops_at_the_listing_guard`: the guard is a field of the
-    provider set to 3 in the test; the partial set is kept,
+  - `tagged_stops_at_the_listing_guard`, in `provider.rs`'s own
+    `mod tests`: the guard is a private field of the provider, set to 3
+    there; the partial set is kept,
     `complete == false`, the remaining keys are not listed, and one
     `outlook_category_listing_cut` warning holds no id.
-  - `locked_ids_lists_the_lock_category`, and its cut variant.
+  - `locked_ids_lists_the_lock_category`, and next to the previous test
+    `locked_ids_stops_at_the_listing_guard`.
   - `writes_are_refused`: `move_to`, `set_tag`, `set_tag_many`,
     `set_locked` and `set_read` give
     `Rejected outlook_write_unsupported` and send nothing.
 
-- [ ] **Step 2: Run** `cargo test -p outlook --test listing`. Expected:
-  FAIL.
+- [ ] **Step 2: Run** `cargo test -p outlook --lib --test listing`.
+  Expected: FAIL.
 
 - [ ] **Step 3: Implement.** `LISTING_LIMIT` is 1,000,000, shared by all
   the keys of one `tagged` call. `inventory` reloads the folder map
   first, reads the whole listing, then reloads once if a folder is
-  unknown.
+  unknown. Remove `#![allow(dead_code)]` from `lib.rs`, and any item
+  clippy then reports.
 
 - [ ] **Step 4: Run** `cargo test -p outlook`. Expected: PASS.
 
@@ -805,7 +852,7 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
 
 **Files:**
 
-- Modify: `app/Cargo.toml`, `app/src/config.rs`, `app/src/main.rs:131-149`,
+- Modify: `app/Cargo.toml`, `server/Cargo.lock`, `app/src/config.rs`, `app/src/main.rs:131-149`,
   `http/src/oauth.rs`, `http/src/lib.rs:3,39`, `http/tests/accounts.rs`,
   `http/tests/logging.rs`, `README.md`, `.env.example`
 - Create: `adapters/outlook/README.md`
@@ -849,8 +896,8 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
 - [ ] **Step 4: Write the documentation.**
   - `README.md`: the Configuration rows and the "Connect Outlook"
     section with the steps of the spec, the Accounts section, and the
-    sync notes. It states that Outlook is read-only until PR 2: run it
-    with `DRY_RUN=true`.
+    sync notes. It states that the server cannot change an Outlook
+    mailbox yet, and to keep `DRY_RUN=true` until it can.
   - `adapters/outlook/README.md`: Gmail's sections, plus "Refresh
     tokens" (rotation, 90 days) and "Ids" (immutable ids, the key
     fallback).
@@ -884,6 +931,11 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
   - an inventory and a history run with `present` true.
 
   Report the runs on the PR, without addresses or mail content.
+
+  The tools for these checks live outside the repository, in
+  `~/Developer/Cyboooooorg/um-test-tools`: `env.sh` (the user enters the
+  secrets) and `bin/ol`, the Outlook counterpart of `bin/gm`. `bin/ol`
+  reads the stored grant and never writes back a rotated token.
 
 ---
 
@@ -925,8 +977,7 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
 - [ ] **Step 2: Run** `cargo test -p outlook --test write`. Expected:
   FAIL with `outlook_write_unsupported`.
 - [ ] **Step 3: Implement.** The GET selects `categories`. PATCH is
-  `Replay::Safe`. `set_tag_many` loses its override and takes the trait's
-  default.
+  `Replay::Safe`. Shrink `writes_are_refused` (Task 9) to `move_to`.
 - [ ] **Step 4: Run** `cargo test -p outlook`. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(outlook): write tags, locks and read state`.
 
@@ -934,16 +985,26 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
 
 **Files:**
 
-- Modify: `adapters/outlook/src/folders.rs`,
-  `adapters/outlook/src/provider.rs`, `adapters/outlook/tests/write.rs`
+- Modify: `adapters/outlook/src/error.rs`, `adapters/outlook/src/http.rs`,
+  `adapters/outlook/src/folders.rs`, `adapters/outlook/src/provider.rs`,
+  `adapters/outlook/tests/write.rs`, `adapters/outlook/tests/listing.rs`
 
 **Interfaces:**
 
+- Produces: `Replay::ThrottledOnly` (a POST, replayed on a 429 only) and
+  `Failure::Transient { throttled: bool, .. }`, true for a 429.
 - Produces: `FolderCache::ensure(&self, path: &FolderPath) ->
   Result<String, MailProviderError>`, the id of the folder, created level
   by level when missing.
 
-- [ ] **Step 1: Write the failing tests:**
+- [ ] **Step 1: Write the failing tests.** In `http.rs`, Mailbot's POST
+  cases:
+  - `post_429_then_201_succeeds`: `Retry-After: 1`; 2 requests.
+  - `post_503_is_not_replayed`: 1 request, `Unavailable` with
+    `outlook_http_503`.
+  - `post_timeout_is_not_replayed`: 1 request, `outlook_unreachable`.
+
+  In `tests/write.rs`:
   - `moves_use_the_well_known_names`: `inbox`, `archive`, `junkemail`
     and `deleteditems` as `destinationId`; the returned id is the
     answer's.
@@ -956,16 +1017,20 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
   - `a_folder_created_meanwhile_is_found`: a 409 reloads the map and
     uses the folder's id.
   - `a_move_is_not_replayed_on_503`: 1 request.
+  - `a_missing_destination_is_not_a_missing_mail`: a 404
+    `ErrorFolderNotFound` gives `Rejected`, not `NotFound`.
   - `a_move_answer_without_an_id_is_unreadable`.
   - `nothing_is_ever_deleted`: across every write, with DELETE mounted
     `expect(0)`.
 
-- [ ] **Step 2: Run** `cargo test -p outlook --test write`. Expected:
-  FAIL.
+- [ ] **Step 2: Run** `cargo test -p outlook --lib --test write`.
+  Expected: does not compile.
 - [ ] **Step 3: Implement.** Move and folder creation are
   `Replay::ThrottledOnly`. `ensure` holds the cache's lock while it
-  creates, so two moves do not create the same folder. `FolderMap` keeps
-  the id of each path, compared in lowercase.
+  creates, so two moves do not create the same folder; it reloads
+  through an inner function that takes the held guard, since calling
+  `reload` there would deadlock. `FolderMap` keeps the id of each path,
+  compared in lowercase. Remove `writes_are_refused`.
 - [ ] **Step 4: Run** `cargo test -p outlook`. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(outlook): move mails between folders`.
 
@@ -978,6 +1043,8 @@ Tasks 12 to 14 are PR 2, on branch `feat/outlook-writes`, created from
   Task 11.
 - [ ] **Step 3:** Open the PR with `pr-shepherd`:
   `feat(outlook): sort Outlook mailboxes`, with `Closes #27`.
-- [ ] **Step 4:** Try it on `develop` with `DRY_RUN=false`, on the test
-  account and on `[um-test]` mails only: a tag, a lock, a read state, a
-  move to each destination, and a move that creates a nested folder.
+- [ ] **Step 4:** Try it on `develop` with `DRY_RUN=false`. The server
+  then sorts every mail of the account, so use a test account that holds
+  invented mails only. Check a tag, a lock, a read state, a move to each
+  destination, `archive` included on an account that never archived, and
+  a move that creates a nested folder.

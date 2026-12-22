@@ -322,8 +322,11 @@ each.
   mail is gone. This happens when the inbox copy of a mail sent to
   oneself is deleted: the key then finds the Sent copy. `reconcile`,
   `locks` and `resume` share one helper that turns it into `NotFound`.
-- **`sync::locks`** passes the stored key. When the id changed, it leaves
-  the id update to the reconciliation; it only needs "still there".
+- **`sync::locks`** passes the stored key (`LockState` gains
+  `message_key`). When the mail is found under a new id that the lock
+  listing contains, the lock is still on and the row is left alone;
+  otherwise the unlock is taken. The id update is left to the
+  reconciliation.
   With immutable ids this case should not occur in practice.
 - **`sync::resume`** (`ResumePendingAction`). When `fetch` answers
   `NotFound` and the row has a message key, it calls `locate` once:
@@ -408,8 +411,9 @@ with wiremock and invented JSON fixtures.
     `$filter=receivedDateTime ge <since, UTC Z>`,
     `$orderby=receivedDateTime desc`,
     `$select=id,isRead,internetMessageId` and `$top=min(limit,1000)`.
-  - It follows `@odata.nextLink` until `limit`. `complete` is true only
-    when the last page had no next link and the limit was not hit.
+  - It follows `@odata.nextLink` until `limit`. `complete` is true when
+    every item was read: exactly `limit` items with no next link is
+    complete.
   - Each item is `Listed { id, key: internetMessageId, is_read: Some(isRead) }`.
   - `limit == 0` sends nothing and reports a cut, as Gmail does.
 - **`fetch(id)`.**
@@ -475,7 +479,8 @@ with wiremock and invented JSON fixtures.
       `2025/2026` stays usable.
     - A folder below depth 10, or created since the map was read, is
       unknown. After one reload, `fetch` and `locate` answer
-      `Rejected { "outlook_folder_unknown" }`.
+      `Rejected { "outlook_folder_unknown" }`. The id is remembered, so
+      it triggers no other reload for the provider's life.
     - `fetch` and `locate` by id answer `NotFound` for a mail in an
       excluded folder.
     - The excluded folders (`drafts`, `outbox`, `conversationhistory`,
@@ -547,7 +552,9 @@ with wiremock and invented JSON fixtures.
   - `ErrorAccessDenied` on one message or folder gives
     `Rejected { "outlook_http_403_ErrorAccessDenied" }`. A denial on
     one item must not clear the account's credentials.
-  - 404, or `ErrorItemNotFound`, gives `NotFound`.
+  - 404, or `ErrorItemNotFound`, gives `NotFound`. A 404 with
+    `ErrorFolderNotFound` gives `Rejected`: a missing destination must
+    not read as a missing mail.
   - 429 is transient (`outlook_throttled`). So are 500, 502, 503 and
     504 (`outlook_http_<code>`).
   - Any other 5xx gives `Unavailable`, not retried.
@@ -580,7 +587,8 @@ with wiremock and invented JSON fixtures.
     slot.
     - If its hash is in the lineage, the slot is kept. This covers a
       failed store, and a pass that read the database just before
-      another one rotated the token.
+      another one rotated the token. When the last store did not
+      succeed, the credentials given become the last stored ones.
     - Any other value means the database is newer: the user
       reconnected. The slot is reset from it.
   - A sync pass and a history pass may hold providers of the same
@@ -624,8 +632,8 @@ with wiremock and invented JSON fixtures.
 - `main.rs` registers `ProviderKind::Outlook` in `MailConnectors` with
   the connector and its OAuth entry, as for Gmail. The startup log adds
   `outlook = <bool>`.
-- `app` builds the `CredentialsSink` over the SQLite accounts
-  repository.
+- `app` wires nothing for the `CredentialsSink`: `application` builds it
+  from `deps.accounts`.
 
 ### Documentation
 
