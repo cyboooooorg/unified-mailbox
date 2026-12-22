@@ -700,7 +700,9 @@ party holds your mail or your tokens.
 
 The server connects Outlook mailboxes and sorts them as it sorts Gmail's:
 sync, full resync, history. Outside dry-run [Mode](#mode), it moves and
-tags Outlook mails like Gmail's. The mode is the same for every account.
+tags Outlook mails like Gmail's. In dry-run, what you ask for yourself,
+such as the label sync, still writes. The mode is the same for every
+account.
 
 You need an Azure account with a tenant; its default directory is enough,
 also when the mailbox is a personal one.
