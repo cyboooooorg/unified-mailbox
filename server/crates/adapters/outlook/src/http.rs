@@ -14,7 +14,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use ports::{Clock, MailProviderError, Secret};
+use domain::AccountId;
+use ports::{Clock, CredentialsSink, MailProviderError, ProviderCredentials, Secret};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Method, Response, StatusCode, Url};
 use serde::Deserialize;
@@ -24,6 +25,7 @@ use crate::OutlookConfig;
 use crate::error::{
     ClientBuildError, Failure, graph_failure, token_failure, unreachable, unreadable,
 };
+use crate::token::TokenCache;
 
 /// Attempts of one replayable call.
 pub(crate) const MAX_ATTEMPTS: u32 = 3;
@@ -297,6 +299,92 @@ impl Core {
     }
 }
 
+/// The Graph API for the accounts of one connector: the [`Core`] and the
+/// tokens, shared by its clones.
+#[derive(Clone)]
+pub(crate) struct Api {
+    core: Arc<Core>,
+    tokens: Arc<TokenCache>,
+}
+
+impl Api {
+    pub(crate) fn new(
+        config: OutlookConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, ClientBuildError> {
+        let core = Arc::new(Core::new(config, clock)?);
+        let tokens = Arc::new(TokenCache::new(core.clone()));
+        Ok(Self { core, tokens })
+    }
+
+    pub(crate) fn config(&self) -> &OutlookConfig {
+        self.core.config()
+    }
+
+    /// See [`Core::next_link`].
+    pub(crate) fn next_link(&self, page: &Value) -> Result<Option<Url>, MailProviderError> {
+        self.core.next_link(page)
+    }
+
+    /// See [`TokenCache::adopt`]. Called before the first [`Self::send`]
+    /// for `account`.
+    pub(crate) async fn adopt(
+        &self,
+        account: AccountId,
+        credentials: ProviderCredentials,
+        sink: Arc<dyn CredentialsSink>,
+    ) -> Result<(), MailProviderError> {
+        self.tokens.adopt(account, credentials, sink).await
+    }
+
+    /// See [`TokenCache::forget`].
+    pub(crate) async fn forget(&self, refresh: &Secret) {
+        self.tokens.forget(refresh).await;
+    }
+
+    /// Calls Graph for `account`: takes the access token from the cache
+    /// (refreshing it when needed), applies the retry policy, and on a 401
+    /// refreshes the token and tries once more; a second 401 is
+    /// `Reconnect`.
+    pub(crate) async fn send(
+        &self,
+        account: AccountId,
+        request: RequestSpec,
+    ) -> Result<Value, MailProviderError> {
+        let access = self.tokens.access(account).await?;
+        match self.core.call(&access, &request).await {
+            Err(Failure::Unauthorized) => {}
+            other => return other.map_err(Failure::into_error),
+        }
+        tracing::debug!(account = account.get(), "graph refused the access token");
+        self.tokens.invalidate(account, &access).await;
+        let access = self.tokens.access(account).await?;
+        self.send_with_token(&access, request).await
+    }
+
+    /// Calls Graph with an access token just obtained, outside the cache:
+    /// same retries and mapping, a 401 is `Reconnect`.
+    pub(crate) async fn send_with_token(
+        &self,
+        access: &Secret,
+        request: RequestSpec,
+    ) -> Result<Value, MailProviderError> {
+        self.core
+            .call(access, &request)
+            .await
+            .map_err(Failure::into_error)
+    }
+
+    /// POSTs a code exchange to the token endpoint, once: a code is
+    /// single-use, so a failure is not retried.
+    pub(crate) async fn exchange_code(
+        &self,
+        form: &[(&str, &str)],
+    ) -> Result<TokenResponse, MailProviderError> {
+        self.core.token_request(form, Replay::Never).await
+    }
+}
+
 /// Status, headers and body of an answer; a transport error, a timeout or
 /// a body cut short is [`unreachable`]. The `reqwest` error is dropped: it
 /// may carry the URL, with a mail id or a message key.
@@ -311,7 +399,7 @@ async fn read(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -320,16 +408,16 @@ mod tests {
     use chrono::{DateTime, TimeDelta, TimeZone, Utc};
     use ports::MailProviderError;
     use reqwest::Url;
-    use wiremock::matchers::{body_json, method, path, query_param};
+    use wiremock::matchers::{body_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use crate::OutlookConfig;
 
-    fn now() -> DateTime<Utc> {
+    pub(crate) fn now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
     }
 
-    fn config(server: &MockServer) -> OutlookConfig {
+    pub(crate) fn config(server: &MockServer) -> OutlookConfig {
         let base: Url = format!("{}/v1.0/", server.uri()).parse().unwrap();
         let mut config = OutlookConfig::new(
             "client-id-test".into(),
@@ -737,5 +825,124 @@ mod tests {
             assert_eq!(result.unwrap_err(), unavailable("outlook_http_503", None));
             assert_eq!(count(&server).await, sent);
         }
+    }
+
+    /// An `Api` with account 1 opened on `rt-1`, whose token endpoint
+    /// gives `at-1` with `rt-2`, then `at-2`.
+    async fn api(server: &MockServer) -> Api {
+        for body in [
+            serde_json::json!({
+                "access_token": "at-1", "expires_in": 3600, "refresh_token": "rt-2",
+            }),
+            serde_json::json!({"access_token": "at-2", "expires_in": 3600}),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/v1.0/token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .up_to_n_times(1)
+                .mount(server)
+                .await;
+        }
+        let api = Api::new(config(server), Arc::new(FixedClock::new(now()))).unwrap();
+        let stored = crate::StoredCredentials {
+            refresh_token: Secret::new("rt-1".into()),
+            scope: "s1".into(),
+        };
+        let sink = Arc::new(application::testing::RecordingSink::new());
+        api.adopt(AccountId::new(1), stored.to_provider(), sink)
+            .await
+            .unwrap();
+        api
+    }
+
+    /// `POST` for each token request, the bearer of each Graph one.
+    async fn trace(server: &MockServer) -> Vec<String> {
+        let requests = server.received_requests().await.unwrap();
+        requests
+            .iter()
+            .map(|request| match request.headers.get("authorization") {
+                Some(bearer) => bearer.to_str().unwrap().to_owned(),
+                None => request.method.to_string(),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_401_refreshes_once() {
+        let server = MockServer::start().await;
+        let api = api(&server).await;
+        Mock::given(method("GET"))
+            .and(header("authorization", "Bearer at-2"))
+            .respond_with(ok())
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+
+        let result = api.send(AccountId::new(1), RequestSpec::get(&["me"])).await;
+
+        assert_eq!(result, Ok(serde_json::json!({"ok": true})));
+        assert_eq!(
+            trace(&server).await,
+            ["POST", "Bearer at-1", "POST", "Bearer at-2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_401_is_reconnect() {
+        let server = MockServer::start().await;
+        let api = api(&server).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+
+        let result = api.send(AccountId::new(1), RequestSpec::get(&["me"])).await;
+
+        assert_eq!(
+            result,
+            Err(MailProviderError::Reconnect {
+                detail: "outlook_unauthorized".into()
+            })
+        );
+        assert_eq!(count(&server).await, 4);
+    }
+
+    #[tokio::test]
+    async fn send_with_token_never_refreshes() {
+        let server = MockServer::start().await;
+        let api = api(&server).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+
+        let result = api
+            .send_with_token(&Secret::new("at-x".into()), RequestSpec::get(&["me"]))
+            .await;
+
+        assert_eq!(
+            result,
+            Err(MailProviderError::Reconnect {
+                detail: "outlook_unauthorized".into()
+            })
+        );
+        assert_eq!(trace(&server).await, ["Bearer at-x"]);
+    }
+
+    #[tokio::test]
+    async fn a_code_exchange_is_sent_once() {
+        let server = MockServer::start().await;
+        answer(&server, ResponseTemplate::new(503)).await;
+        let api = Api::new(config(&server), Arc::new(FixedClock::new(now()))).unwrap();
+
+        let result = api
+            .exchange_code(&[("grant_type", "authorization_code")])
+            .await;
+
+        assert_eq!(result.unwrap_err(), unavailable("outlook_http_503", None));
+        assert_eq!(count(&server).await, 1);
     }
 }
