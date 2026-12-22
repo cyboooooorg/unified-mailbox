@@ -144,6 +144,11 @@ first listed is taken. Missing levels are created, each named after the
 path's level; a 409 (created meanwhile) reads the tree again and uses that
 folder.
 
+When Graph answers that the destination folder of a path is gone
+(`ErrorFolderNotFound`, `ErrorToFolderNotFound` or
+`ErrorInvalidIdMalformed`), nothing was moved: the tree is read again, the
+folder found or created again, and the move sent once more.
+
 Some paths are refused, as `Rejected`:
 
 - `outlook_folder_reserved`: the path names an excluded folder (drafts,
@@ -155,7 +160,9 @@ Some paths are refused, as `Rejected`:
 - `outlook_folder_unknown`: the parent of a folder to create is gone.
 
 A missing destination folder is `Rejected`
-(`outlook_http_404_ErrorFolderNotFound`), never `NotFound`, which would
+(`outlook_http_404_ErrorFolderNotFound`,
+`outlook_http_404_ErrorToFolderNotFound` or
+`outlook_http_400_ErrorInvalidIdMalformed`), never `NotFound`, which would
 take the mail for gone.
 
 ## Listings
@@ -204,7 +211,7 @@ once.
 | transport error, timeout | retried (not on a `POST` to Graph or the code exchange), then `Unavailable` (`outlook_unreachable`) |
 | second 401 | `Reconnect` (`outlook_unauthorized`) |
 | 403 `Authorization_RequestDenied`, or any 403 on `me` at connection | `Reconnect` (`outlook_insufficient_scope`) |
-| 404 `ErrorFolderNotFound` | `Rejected` (`outlook_http_404_ErrorFolderNotFound`) |
+| 404 `ErrorFolderNotFound`, `ErrorToFolderNotFound` | `Rejected` (`outlook_http_404_<code>`) |
 | other 404, `ErrorItemNotFound` | `NotFound` |
 | `MailboxNotEnabledForRESTAPI`, `MailboxNotSupported` | `Rejected` (`outlook_mailbox_unsupported`) |
 | other 4xx | `Rejected` (`outlook_http_<status>` or `outlook_http_<status>_<code>`) |

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::OutlookConnector;
 use crate::categories::{LOCK_CATEGORY, category_of, with_lock, with_tag};
-use crate::error::unreadable;
+use crate::error::{is_missing_destination, unreadable};
 use crate::folders::{FolderCache, Place, path_key};
 use crate::http::{Api, RequestSpec};
 use crate::message;
@@ -187,6 +187,19 @@ impl OutlookProvider {
         self.patch(id, json!({ "categories": wanted })).await
     }
 
+    /// Sends a mail to the folder `destination`, a well-known name or an id.
+    async fn post_move(
+        &self,
+        id: &ProviderMailId,
+        destination: &str,
+    ) -> Result<ProviderMailId, MailProviderError> {
+        let request = RequestSpec::post(
+            &["me", "messages", id.as_str(), "move"],
+            json!({ "destinationId": destination }),
+        );
+        id_of(&self.api.send(self.account, request).await?)
+    }
+
     /// The location of a mail in `folder`; `NotFound` when the folder is
     /// excluded.
     async fn location_of(&self, folder: &str) -> Result<Location, MailProviderError> {
@@ -350,18 +363,23 @@ impl MailProvider for OutlookProvider {
         if is_there(from, to) {
             return Ok(id.clone());
         }
-        let destination = match to {
-            Move::Inbox => "inbox".to_owned(),
-            Move::Archive => "archive".to_owned(),
-            Move::Junk => "junkemail".to_owned(),
-            Move::Trash => "deleteditems".to_owned(),
-            Move::Folder(path) => self.folders.ensure(path).await?,
+        let path = match to {
+            Move::Inbox => return self.post_move(id, "inbox").await,
+            Move::Archive => return self.post_move(id, "archive").await,
+            Move::Junk => return self.post_move(id, "junkemail").await,
+            Move::Trash => return self.post_move(id, "deleteditems").await,
+            Move::Folder(path) => path,
         };
-        let request = RequestSpec::post(
-            &["me", "messages", id.as_str(), "move"],
-            json!({ "destinationId": destination }),
-        );
-        id_of(&self.api.send(self.account, request).await?)
+        let destination = self.folders.ensure(path).await?;
+        match self.post_move(id, &destination).await {
+            // The id the map held is no folder's any more.
+            Err(error) if is_missing_destination(&error) => {
+                self.folders.reload().await?;
+                let destination = self.folders.ensure(path).await?;
+                self.post_move(id, &destination).await
+            }
+            moved => moved,
+        }
     }
 
     async fn set_tag(

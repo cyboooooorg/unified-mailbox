@@ -92,12 +92,28 @@ pub(crate) fn graph_failure(
             })
         }
         // A missing destination folder must not read as a missing mail.
-        (404, Some("ErrorFolderNotFound")) => by_status(status, headers, reason, now),
+        (404, Some("ErrorFolderNotFound" | "ErrorToFolderNotFound")) => {
+            by_status(status, headers, reason, now)
+        }
         (404, _) | (400..=499, Some("ErrorItemNotFound")) => {
             Failure::Final(MailProviderError::NotFound)
         }
         _ => by_status(status, headers, reason, now),
     }
+}
+
+/// Whether a move was refused because its destination is no folder any
+/// more: nothing was moved.
+pub(crate) fn is_missing_destination(error: &MailProviderError) -> bool {
+    matches!(
+        error,
+        MailProviderError::Rejected { detail } if matches!(
+            detail.as_str(),
+            "outlook_http_404_ErrorFolderNotFound"
+                | "outlook_http_404_ErrorToFolderNotFound"
+                | "outlook_http_400_ErrorInvalidIdMalformed"
+        )
+    )
 }
 
 /// A failed answer of the OAuth token endpoint.
@@ -247,6 +263,16 @@ mod tests {
                 404,
                 graph_body("ErrorFolderNotFound"),
                 rejected("outlook_http_404_ErrorFolderNotFound"),
+            ),
+            (
+                404,
+                graph_body("ErrorToFolderNotFound"),
+                rejected("outlook_http_404_ErrorToFolderNotFound"),
+            ),
+            (
+                400,
+                graph_body("ErrorInvalidIdMalformed"),
+                rejected("outlook_http_400_ErrorInvalidIdMalformed"),
             ),
             (400, graph_body("ErrorItemNotFound"), not_found()),
             (

@@ -332,8 +332,12 @@ fn to_folder(path: &str) -> Move {
     Move::Folder(FolderPath::parse(path).unwrap())
 }
 
+fn path_of(path: &str) -> FolderPath {
+    FolderPath::parse(path).unwrap()
+}
+
 fn in_folder(path: &str) -> Location {
-    Location::Folder(FolderPath::parse(path).unwrap())
+    Location::Folder(path_of(path))
 }
 
 async fn mount_children(env: &Env, parent: &str, folders: &[Value]) {
@@ -659,6 +663,120 @@ async fn nothing_is_created_under_junk_trash_or_sent() {
             [moved_to("m1", &own), moved_to("m1", "old")],
             "{name}"
         );
+    }
+}
+
+/// What Graph answers when the destination is no folder any more.
+const MISSING_DESTINATION: [(u16, &str); 3] = [
+    (404, "ErrorFolderNotFound"),
+    (404, "ErrorToFolderNotFound"),
+    (400, "ErrorInvalidIdMalformed"),
+];
+
+/// Refuses every move of `m1`, or the first `times`.
+async fn refuse_moves(env: &Env, status: u16, code: &str, times: u64) {
+    let body = value!({"error": {"code": code}}).to_string();
+    Mock::given(method("POST"))
+        .and(path(move_path("m1")))
+        .respond_with(json(status, &body))
+        .up_to_n_times(times)
+        .mount(&env.server)
+        .await;
+}
+
+/// The root lists `first` once, then `later`.
+async fn root_changes(env: &Env, first: &[Value], later: &[Value]) {
+    Mock::given(method("GET"))
+        .and(path(children_path(ROOT)))
+        .respond_with(json(200, &value!({ "value": first }).to_string()))
+        .up_to_n_times(1)
+        .mount(&env.server)
+        .await;
+    mount_children(env, ROOT, later).await;
+}
+
+#[tokio::test]
+async fn a_folder_gone_is_looked_up_again_and_the_move_retried() {
+    for (status, code) in MISSING_DESTINATION {
+        let (env, provider) = mailbox().await;
+        root_changes(&env, &[folder("old", "A", 0)], &[folder("new", "A", 0)]).await;
+        refuse_moves(&env, status, code, 1).await;
+        mount_move(&env, "m1").await;
+
+        let new = provider
+            .move_to(&id("m1"), &Location::Inbox, &to_folder("A"))
+            .await;
+
+        assert_eq!(new, Ok(id("moved")), "{code}");
+        assert_eq!(
+            posts(&env).await,
+            [moved_to("m1", "old"), moved_to("m1", "new")],
+            "{code}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_folder_deleted_is_created_again() {
+    let (env, provider) = mailbox().await;
+    root_changes(&env, &[folder("old", "A", 0)], &[]).await;
+    refuse_moves(&env, 404, "ErrorToFolderNotFound", 1).await;
+    mount_create(&env, ROOT, "A", "new").await;
+    mount_move(&env, "m1").await;
+
+    provider
+        .move_to(&id("m1"), &Location::Inbox, &to_folder("A"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        posts(&env).await,
+        [
+            moved_to("m1", "old"),
+            created(ROOT, "A"),
+            moved_to("m1", "new")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_move_to_a_folder_is_retried_once() {
+    for (status, code) in MISSING_DESTINATION {
+        let (env, provider) = mailbox().await;
+        mount_children(&env, ROOT, &[folder("a", "A", 0)]).await;
+        refuse_moves(&env, status, code, u64::MAX).await;
+
+        let moved = provider
+            .move_to(&id("m1"), &Location::Inbox, &to_folder("A"))
+            .await;
+
+        let expected = format!("outlook_http_{status}_{code}");
+        assert_eq!(moved.err(), rejected(&expected));
+        assert_eq!(calls(&env.server, &move_path("m1")).await, 2, "{code}");
+        assert_eq!(calls(&env.server, &children_path(ROOT)).await, 2, "{code}");
+    }
+}
+
+#[tokio::test]
+async fn other_move_failures_are_not_retried() {
+    for (status, code, expected) in [
+        (404, "ErrorItemNotFound", Some(MailProviderError::NotFound)),
+        (
+            400,
+            "ErrorInvalidRequest",
+            rejected("outlook_http_400_ErrorInvalidRequest"),
+        ),
+    ] {
+        let (env, provider) = mailbox().await;
+        mount_children(&env, ROOT, &[folder("a", "A", 0)]).await;
+        refuse_moves(&env, status, code, u64::MAX).await;
+
+        let moved = provider
+            .move_to(&id("m1"), &Location::Inbox, &to_folder("A"))
+            .await;
+
+        assert_eq!(moved.err(), expected);
+        assert_eq!(calls(&env.server, &move_path("m1")).await, 1, "{code}");
     }
 }
 

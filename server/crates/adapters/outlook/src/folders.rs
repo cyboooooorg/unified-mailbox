@@ -246,7 +246,7 @@ impl FolderCache {
             Ok(answer) => answer,
             // The parent is gone. It must not surface as `NotFound`: the
             // caller would take the mail for gone.
-            Err(MailProviderError::NotFound) => return Err(refused("outlook_folder_unknown")),
+            Err(error) if is_gone(&error) => return Err(refused("outlook_folder_unknown")),
             Err(error) => return Err(error),
         };
         let id = answer["id"].as_str().ok_or_else(unreadable)?;
@@ -383,11 +383,14 @@ fn keep(state: &mut State, map: &mut Arc<FolderMap>, key: String, folder: Named)
 }
 
 /// Whether a folder call says the folder does not exist: Graph answers 404
-/// with either of two codes.
+/// with one of three codes.
 fn is_gone(error: &MailProviderError) -> bool {
     match error {
         MailProviderError::NotFound => true,
-        MailProviderError::Rejected { detail } => detail == "outlook_http_404_ErrorFolderNotFound",
+        MailProviderError::Rejected { detail } => matches!(
+            detail.as_str(),
+            "outlook_http_404_ErrorFolderNotFound" | "outlook_http_404_ErrorToFolderNotFound"
+        ),
         _ => false,
     }
 }
@@ -586,7 +589,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_well_known_folder_is_skipped() {
-        for code in ["ErrorItemNotFound", "ErrorFolderNotFound"] {
+        for code in [
+            "ErrorItemNotFound",
+            "ErrorFolderNotFound",
+            "ErrorToFolderNotFound",
+        ] {
             let server = MockServer::start().await;
             mount_well_known(&server, &["inbox"]).await;
             Mock::given(method("GET"))
@@ -631,7 +638,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_folder_deleted_during_the_walk_is_skipped() {
-        for code in ["ErrorItemNotFound", "ErrorFolderNotFound"] {
+        for code in [
+            "ErrorItemNotFound",
+            "ErrorFolderNotFound",
+            "ErrorToFolderNotFound",
+        ] {
             let server = MockServer::start().await;
             let root = vec![folder("f1", "Gone", 1), folder("f2", "Kept", 0)];
             mount_children(&server, "msgfolderroot", root).await;
