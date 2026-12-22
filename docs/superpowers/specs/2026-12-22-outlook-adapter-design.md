@@ -278,7 +278,7 @@ each.
             account: AccountId,
             previous: &ProviderCredentials,
             new: &ProviderCredentials,
-        ) -> Result<(), RepositoryError>;
+        ) -> Result<bool, RepositoryError>;
     }
     ```
 
@@ -298,7 +298,10 @@ each.
     equals `previous` and the account is not being removed.
   - A reconnect mark (NULL), a removal, or a reconnection that stored a
     newer grant is never undone by a late refresh.
-  - The sink's `store` takes `previous` and `new` too.
+  - The sink's `store` takes `previous` and `new` too, and returns
+    whether the write happened. `previous` is the last value known to be
+    stored, not the last token held: after a failed store, the next
+    refresh must still match what the database holds.
   - It writes no audit entry: this is token housekeeping, not a user
     action.
   - It returns whether a row was written.
@@ -314,6 +317,11 @@ each.
   `provider_id: Some(new)`. This happens even when the location did not
   change: a mail moved out and back has a new id.
 - **`sync::reconcile`** passes `row.stored.message_key` to `locate`.
+- **An id that belongs to another row.** When `locate` answers with a new
+  id that another stored mail of the account already holds, the row's own
+  mail is gone. This happens when the inbox copy of a mail sent to
+  oneself is deleted: the key then finds the Sent copy. `reconcile`,
+  `locks` and `resume` share one helper that turns it into `NotFound`.
 - **`sync::locks`** passes the stored key. When the id changed, it leaves
   the id update to the reconciliation; it only needs "still there".
   With immutable ids this case should not occur in practice.
@@ -462,16 +470,21 @@ with wiremock and invented JSON fixtures.
     - Any other folder, subfolders of `inbox` and `archive` included,
       gives `Folder(path)`. The path is the `displayName`s from the
       root, joined with `/`.
-    - A `displayName` that contains `/`, or one that would make an
-      empty level, gives no `Location`. It is logged once as
-      `outlook_folder_name_unmappable`. Its mails are inventoried with
-      `location: None`, and `complete.locations` is set to `false`, so
-      the caller never reads them as archived.
+    - `FolderPath` splits on `/`. A `/` inside a `displayName` is
+      replaced by `∕` (U+2215) in the path, so a folder named
+      `2025/2026` stays usable.
+    - A folder below depth 10, or created since the map was read, is
+      unknown. After one reload, `fetch` and `locate` answer
+      `Rejected { "outlook_folder_unknown" }`.
+    - `fetch` and `locate` by id answer `NotFound` for a mail in an
+      excluded folder.
     - The excluded folders (`drafts`, `outbox`, `conversationhistory`,
       `syncissues`) and their subtrees are marked excluded.
 - **`inventory(limit)`.**
   - `GET me/messages?$select=id,isRead,internetMessageId,parentFolderId,isDraft&$top=1000`,
-    paged to `limit`. It sends no `$filter` and no `$orderby`, to avoid
+    paged to `limit`. Entries are deduplicated by id, here and in
+    `list`: Graph pages by offset, so a mail arriving during the listing
+    shows up twice. It sends no `$filter` and no `$orderby`, to avoid
     Graph's refusals of costly filters on large mailboxes.
   - Drafts and mails in an excluded folder are dropped as read.
   - `limit` counts the items read, dropped ones included, so a
@@ -556,22 +569,35 @@ with wiremock and invented JSON fixtures.
     `Unavailable { retry_at }`.
 - **Token cache.**
   - It lives on the connector, with one async-mutex slot per account.
-  - A slot holds the access token and its expiry. It also holds the
-    current refresh token and the `origin`, which is the token `open`
-    was given when the slot was created.
+  - A slot holds the access token and its expiry, the current refresh
+    token, the credentials last known to be stored, and its lineage: the
+    SHA-256 of every refresh token it was opened with or rotated to.
   - The refresh margin is 60 s.
   - A refresh that returns a new refresh token replaces it in the slot,
-    then calls the sink with `previous` and `new`.
+    then calls the sink with the last stored credentials and the new
+    ones.
   - **Lineage.** `open` compares the refresh token it is given with the
     slot.
-    - If it equals `origin` or the current token, the slot is kept. The
-      equality with `origin` is the case of a failed store, where the
-      database is older than the slot.
+    - If its hash is in the lineage, the slot is kept. This covers a
+      failed store, and a pass that read the database just before
+      another one rotated the token.
     - Any other value means the database is newer: the user
       reconnected. The slot is reset from it.
   - A sync pass and a history pass may hold providers of the same
     account at once. They share the connector's slot, so only one
     refresh runs at a time.
+
+### Paging
+
+- An `@odata.nextLink` is followed only when its scheme, host and port
+  are those of `api_base`; otherwise the call fails with
+  `Failed { "outlook_next_link_refused" }` and the bearer token is not
+  sent. A next link equal to the page just read is
+  `outlook_response_unreadable`.
+- A mail deleted during a paged listing can hide another one from it.
+  The inventory may then mark that mail gone by mistake; the next
+  listing that shows it clears the mark, and `PRUNE_DELAY` keeps the row
+  until then.
 
 ### Invariants
 
@@ -656,8 +682,10 @@ with invented JSON fixtures, `example.com` addresses and made-up ids.
   - A sink failure does not fail the call.
   - `rotate_credentials` leaves NULL credentials, a removing account
     and credentials that differ from `previous` untouched.
-  - `open` with the slot's `origin` keeps the slot; `open` with an
-    unrelated token resets it.
+  - `open` with a token of the slot's lineage keeps the slot; `open`
+    with an unrelated token resets it.
+  - After a failed store, the next rotation passes the last stored
+    credentials as `previous`.
 - **`list`.**
   - It pages through a next link.
   - The limit cuts the listing and sets `complete = false`.
@@ -684,14 +712,13 @@ with invented JSON fixtures, `example.com` addresses and made-up ids.
   - A subfolder of the inbox gives `Folder`.
   - Excluded subtrees are excluded.
   - A missing `archive` (404) is skipped.
-  - A name with `/` is unmappable.
+  - A `/` in a name becomes `∕`.
   - An unknown parent triggers one reload.
 - **`inventory`.**
   - All flags are true on a full listing.
   - All flags are false on a cut.
   - Excluded folders are dropped.
-  - An unknown parent, or an unmappable folder name, gives
-    `location: None` and `locations = false`.
+  - An unknown parent gives `location: None` and `locations = false`.
   - Drafts are dropped and still count toward `limit`.
 - **`tagged` and `locked_ids`.**
   - Two keys give two sets.
