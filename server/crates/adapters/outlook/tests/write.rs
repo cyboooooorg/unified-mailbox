@@ -813,6 +813,72 @@ async fn other_move_failures_are_not_retried() {
     }
 }
 
+/// The category PATCH of `m1` answers `status`, the first `times`.
+async fn refuse_patches(env: &Env, status: u16, times: u64) {
+    Mock::given(method("PATCH"))
+        .and(path(mail_path("m1")))
+        .respond_with(ResponseTemplate::new(status))
+        .up_to_n_times(times)
+        .mount(&env.server)
+        .await;
+}
+
+#[tokio::test]
+async fn a_category_patch_is_written_from_a_new_reading() {
+    for status in [429, 503] {
+        let (env, provider) = mailbox().await;
+        Mock::given(method("GET"))
+            .and(path(mail_path("m1")))
+            .respond_with(json(200, r#"{"categories": ["Red"]}"#))
+            .up_to_n_times(1)
+            .mount(&env.server)
+            .await;
+        mount_read(&env, "m1", value!({"categories": ["Red", "Blue"]})).await;
+        refuse_patches(&env, status, 1).await;
+        mount_patch(&env, "m1").await;
+
+        provider.set_locked(&id("m1"), true).await.unwrap();
+
+        assert_eq!(
+            patches(&env).await,
+            [
+                categories(&["Red", LOCK]),
+                categories(&["Red", "Blue", LOCK])
+            ],
+            "{status}"
+        );
+    }
+}
+
+/// Three readings and three writes at most, not three of each per try.
+#[tokio::test]
+async fn a_category_write_makes_three_attempts_in_all() {
+    for (failing, requests) in [("PATCH", 6), ("GET", 3)] {
+        let (env, provider) = mailbox().await;
+        if failing == "PATCH" {
+            mount_read(&env, "m1", value!({"categories": []})).await;
+            refuse_patches(&env, 503, u64::MAX).await;
+        } else {
+            Mock::given(method("GET"))
+                .and(path(mail_path("m1")))
+                .respond_with(ResponseTemplate::new(503))
+                .mount(&env.server)
+                .await;
+        }
+
+        let outcome = provider.set_locked(&id("m1"), true).await;
+
+        assert_eq!(
+            outcome.err(),
+            Some(MailProviderError::Unavailable {
+                detail: "outlook_http_503".into(),
+                retry_at: None,
+            })
+        );
+        assert_eq!(calls(&env.server, &mail_path("m1")).await, requests);
+    }
+}
+
 #[tokio::test]
 async fn a_path_below_the_depth_read_is_refused() {
     let (env, provider) = mailbox().await;

@@ -241,6 +241,12 @@ impl Core {
         access: &Secret,
         request: &RequestSpec,
     ) -> Result<Value, Failure> {
+        self.retrying(request.replay, || self.once(access, request))
+            .await
+    }
+
+    /// One attempt of [`Self::call`], whatever `request.replay` says.
+    async fn once(&self, access: &Secret, request: &RequestSpec) -> Result<Value, Failure> {
         let url = self.url(&request.target)?;
         let mut bearer = HeaderValue::from_str(&format!("Bearer {}", access.expose()))
             // An unusable token (control characters) yields an empty
@@ -252,28 +258,25 @@ impl Core {
         } else {
             PREFER_IMMUTABLE
         };
-        self.retrying(request.replay, || async {
-            let mut builder = self
-                .client
-                .request(request.method.clone(), url.clone())
-                .header(AUTHORIZATION, bearer.clone())
-                .header("Prefer", prefer);
-            if !request.query.is_empty() {
-                builder = builder.query(&request.query);
-            }
-            if let Some(body) = &request.body {
-                builder = builder.json(body);
-            }
-            let (status, headers, body) = read(builder.send().await).await?;
-            if !status.is_success() {
-                return Err(graph_failure(status, &headers, &body, self.now()));
-            }
-            if body.iter().all(u8::is_ascii_whitespace) {
-                return Ok(Value::Null);
-            }
-            serde_json::from_slice(&body).map_err(|_| Failure::Final(unreadable()))
-        })
-        .await
+        let mut builder = self
+            .client
+            .request(request.method.clone(), url.clone())
+            .header(AUTHORIZATION, bearer.clone())
+            .header("Prefer", prefer);
+        if !request.query.is_empty() {
+            builder = builder.query(&request.query);
+        }
+        if let Some(body) = &request.body {
+            builder = builder.json(body);
+        }
+        let (status, headers, body) = read(builder.send().await).await?;
+        if !status.is_success() {
+            return Err(graph_failure(status, &headers, &body, self.now()));
+        }
+        if body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&body).map_err(|_| Failure::Final(unreadable()))
     }
 
     /// POSTs `form` to the token endpoint. A refresh is [`Replay::Safe`];
@@ -398,6 +401,38 @@ impl Api {
         self.tokens.invalidate(account, &access).await;
         let access = self.tokens.access(account).await?;
         self.send_with_token(&access, request).await
+    }
+
+    /// One attempt for `account`, with the same 401 handling as
+    /// [`Self::send`] and no retry: for requests retried together by
+    /// [`Self::retrying`].
+    pub(crate) async fn attempt(
+        &self,
+        account: AccountId,
+        request: &RequestSpec,
+    ) -> Result<Value, Failure> {
+        let access = self.tokens.access(account).await.map_err(Failure::Final)?;
+        match self.core.once(&access, request).await {
+            Err(Failure::Unauthorized) => {}
+            other => return other,
+        }
+        tracing::debug!(account = account.get(), "graph refused the access token");
+        self.tokens.invalidate(account, &access).await;
+        let access = self.tokens.access(account).await.map_err(Failure::Final)?;
+        self.core.once(&access, request).await
+    }
+
+    /// Runs `once`, made of [`Self::attempt`] calls, as one replayable call:
+    /// the same attempts and waits.
+    pub(crate) async fn retrying<T, F, Fut>(&self, once: F) -> Result<T, MailProviderError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, Failure>>,
+    {
+        self.core
+            .retrying(Replay::Safe, once)
+            .await
+            .map_err(Failure::into_error)
     }
 
     /// Hands each item of `value` to `on_item`, at most `limit`, following

@@ -193,7 +193,9 @@ The `Date` header is written by the sender and never used.
 ## Retries
 
 A call makes at most 3 attempts, and only when it may safely be sent
-again: reads, `PATCH` and token refresh after any transient failure; a
+again: reads, `PATCH` and token refresh after any transient failure (the
+category `PATCH`, which replaces the whole list, only after reading the
+list again, both within the same 3 attempts); a
 move and a folder creation after a 429 only, as the answer may otherwise
 be lost after Microsoft acted. The code exchange is sent once. The wait
 is `Retry-After` (seconds or an HTTP date) when it is 30 s or less, else

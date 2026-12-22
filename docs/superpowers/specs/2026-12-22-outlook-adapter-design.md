@@ -567,6 +567,9 @@ with wiremock and invented JSON fixtures.
       user's categories stay.
     - It adds `Mailbot: <key>` when `tag` is `Some`.
     - It PATCHes only when the list changed.
+    - The PATCH replaces the whole list, so it is never replayed as it
+      is: after a transient failure the categories are read again, then
+      written, within the same 3 attempts and waits.
   - **`set_locked`** works the same way with the lock category.
   - **`set_read`** sends `PATCH {"isRead": …}`.
   - **`set_tag_many`** keeps the trait's default.

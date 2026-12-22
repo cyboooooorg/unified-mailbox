@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::OutlookConnector;
 use crate::categories::{LOCK_CATEGORY, category_of, with_lock, with_tag};
-use crate::error::{is_missing_destination, unreadable};
+use crate::error::{Failure, is_missing_destination, unreadable};
 use crate::folders::{FolderCache, Place, path_key};
 use crate::http::{Api, RequestSpec};
 use crate::message;
@@ -76,6 +76,14 @@ fn is_there(from: &Location, to: &Move) -> bool {
         (Location::Folder(at), Move::Folder(to)) => path_key(at.levels()) == path_key(to.levels()),
         _ => false,
     }
+}
+
+/// Sets the properties in `body` on a mail.
+fn patch_of(id: &ProviderMailId, body: Value) -> RequestSpec {
+    let mut request = RequestSpec::get(&["me", "messages", id.as_str()]);
+    request.method = Method::PATCH;
+    request.body = Some(body);
+    request
 }
 
 /// The id of a listed message.
@@ -159,32 +167,29 @@ impl OutlookProvider {
         );
     }
 
-    /// Sets the properties in `body` on a mail; replayable, as the same
-    /// values are written again.
-    async fn patch(&self, id: &ProviderMailId, body: Value) -> Result<(), MailProviderError> {
-        let mut request = RequestSpec::get(&["me", "messages", id.as_str()]);
-        request.method = Method::PATCH;
-        request.body = Some(body);
-        self.api.send(self.account, request).await?;
-        Ok(())
-    }
-
     /// Reads the categories of a mail and writes what `change` makes of
-    /// them, when it differs.
+    /// them, when it differs. The `PATCH` replaces the whole list, so it is
+    /// never sent again as it is: a retry reads the list first.
     async fn recategorize(
         &self,
         id: &ProviderMailId,
-        change: impl FnOnce(&[String]) -> Vec<String> + Send,
+        change: impl Fn(&[String]) -> Vec<String> + Send + Sync,
     ) -> Result<(), MailProviderError> {
-        let mut request = RequestSpec::get(&["me", "messages", id.as_str()]);
-        request.query.push(("$select".into(), "categories".into()));
-        let message = self.api.send(self.account, request).await?;
-        let held = categories_of(&message)?;
-        let wanted = change(&held);
-        if wanted == held {
-            return Ok(());
-        }
-        self.patch(id, json!({ "categories": wanted })).await
+        let mut read = RequestSpec::get(&["me", "messages", id.as_str()]);
+        read.query.push(("$select".into(), "categories".into()));
+        let (read, change) = (&read, &change);
+        self.api
+            .retrying(|| async move {
+                let message = self.api.attempt(self.account, read).await?;
+                let held = categories_of(&message).map_err(Failure::Final)?;
+                let wanted = change(&held);
+                if wanted != held {
+                    let write = patch_of(id, json!({ "categories": wanted }));
+                    self.api.attempt(self.account, &write).await?;
+                }
+                Ok(())
+            })
+            .await
     }
 
     /// Sends a mail to the folder `destination`, a well-known name or an id.
@@ -395,7 +400,10 @@ impl MailProvider for OutlookProvider {
     }
 
     async fn set_read(&self, id: &ProviderMailId, read: bool) -> Result<(), MailProviderError> {
-        self.patch(id, json!({ "isRead": read })).await
+        // Replayable: the same value is written again.
+        let request = patch_of(id, json!({ "isRead": read }));
+        self.api.send(self.account, request).await?;
+        Ok(())
     }
 
     /// One listing per key, on its category. The guard covers all the
