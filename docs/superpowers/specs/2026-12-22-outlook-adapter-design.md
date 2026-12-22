@@ -598,6 +598,11 @@ with wiremock and invented JSON fixtures.
       late pass can put the old one back. Its next rotation is then
       refused by the database, and from there the credentials given win:
       the slot is reset from them.
+    - A refresh that ends in `Reconnect` empties the slot: the grant is
+      dead at Microsoft and will never rotate. The next `open` starts from
+      what the database holds, whatever it is. Until then, a provider
+      still open gets `Reconnect` without another token request. Any other
+      refresh error keeps the slot.
     - Any other value means the database is newer: the user
       reconnected. The slot is reset from it.
   - A sync pass and a history pass may hold providers of the same

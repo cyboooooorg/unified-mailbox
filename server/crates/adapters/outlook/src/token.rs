@@ -133,7 +133,11 @@ impl TokenCache {
 
     /// A valid access token for `account`: the cached one, or a new one
     /// when none is cached or it expires within 60 s. Without a grant (never
-    /// opened, or forgotten), `Reconnect`.
+    /// opened, forgotten or refused), `Reconnect`.
+    ///
+    /// A refresh that ends in `Reconnect` empties the slot: the grant is
+    /// dead at Microsoft, and the next [`Self::adopt`] starts from what the
+    /// database holds. Any other failure keeps the grant.
     pub(crate) async fn access(&self, account: AccountId) -> Result<Secret, MailProviderError> {
         let slot = self.slot(account);
         let mut slot = slot.lock().await;
@@ -145,7 +149,7 @@ impl TokenCache {
         }
         let config = self.core.config();
         // No `scope`: the grant keeps what the user consented to.
-        let response = self
+        let refreshed = self
             .core
             .token_request(
                 &[
@@ -156,7 +160,16 @@ impl TokenCache {
                 ],
                 Replay::Safe,
             )
-            .await?;
+            .await;
+        let response = match refreshed {
+            Ok(response) => response,
+            Err(error) => {
+                if matches!(error, MailProviderError::Reconnect { .. }) {
+                    *slot = None;
+                }
+                return Err(error);
+            }
+        };
 
         // From here to the store there is no `await`: a caller dropped
         // during the store leaves the new grant in the slot, unsaved.
@@ -779,6 +792,61 @@ mod tests {
             }
         );
         assert_eq!(env.access().await, "at-1");
+    }
+
+    #[tokio::test]
+    async fn an_outage_keeps_the_grant() {
+        let env = env().await;
+        env.answer("at-1", Some("rt-2")).await;
+        // One refresh, given up after its three attempts.
+        for _ in 0..3 {
+            env.respond(ResponseTemplate::new(503)).await;
+        }
+        env.answer("at-2", None).await;
+        env.adopt("rt-1").await;
+        env.access().await;
+        env.expire();
+
+        assert_eq!(
+            env.cache.access(account()).await.unwrap_err(),
+            MailProviderError::Unavailable {
+                detail: "outlook_http_503".into(),
+                retry_at: None,
+            }
+        );
+
+        assert_eq!(env.access().await, "at-2");
+        assert_eq!(env.posted().await[1..], ["rt-2"; 4]);
+    }
+
+    #[tokio::test]
+    async fn a_dead_grant_gives_way_to_the_stored_one() {
+        let env = env().await;
+        env.respond(ResponseTemplate::new(400).set_body_json(json!({"error": "invalid_grant"})))
+            .await;
+        env.answer("at-9", None).await;
+        let reconnect = |detail: &str| MailProviderError::Reconnect {
+            detail: detail.into(),
+        };
+        // Opened after a restart, then by a pass that read the database
+        // before the reconnection.
+        env.adopt("rt-9").await;
+        env.adopt("rt-1").await;
+        assert_eq!(
+            env.cache.access(account()).await.unwrap_err(),
+            reconnect("outlook_invalid_grant")
+        );
+        // A caller still holding a provider does not ask Microsoft again.
+        assert_eq!(
+            env.cache.access(account()).await.unwrap_err(),
+            reconnect("outlook_unauthorized")
+        );
+        assert_eq!(env.posted().await, ["rt-1"]);
+
+        env.adopt("rt-9").await;
+
+        assert_eq!(env.access().await, "at-9");
+        assert_eq!(env.posted().await, ["rt-1", "rt-9"]);
     }
 
     #[tokio::test]
