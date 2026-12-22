@@ -64,7 +64,9 @@ error `detail` and never in a `Debug` output.
    without a refresh token the exchange is `Rejected`
    (`scope_missing`, `gmail_no_refresh_token`).
 3. Refresh is internal to the adapter.
-4. `Reconnect` tells the caller to clear the stored credentials.
+4. `Reconnect` tells the caller to clear the stored credentials. It names
+   the ones the provider was opened with (`refused`), so that a newer grant
+   is left alone.
 5. The account removal job calls `revoke` first, best effort (10 s
    limit), and a use case that has just exchanged a grant it cannot
    keep revokes it too.

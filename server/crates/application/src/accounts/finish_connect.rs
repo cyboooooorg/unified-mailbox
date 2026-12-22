@@ -191,7 +191,7 @@ fn logged(provider: ProviderKind, outcome: ConnectOutcome) -> ConnectOutcome {
 pub(crate) fn error_detail(err: &MailProviderError) -> &str {
     match err {
         MailProviderError::Unavailable { detail, .. }
-        | MailProviderError::Reconnect { detail }
+        | MailProviderError::Reconnect { detail, .. }
         | MailProviderError::Rejected { detail }
         | MailProviderError::Failed { detail } => detail,
         MailProviderError::NotFound => "not_found",

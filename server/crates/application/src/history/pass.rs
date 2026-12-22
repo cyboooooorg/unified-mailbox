@@ -536,6 +536,7 @@ mod tests {
             "fetch m02",
             MailProviderError::Reconnect {
                 detail: "revoked".to_owned(),
+                refused: None,
             },
         );
         assert_eq!(
@@ -969,6 +970,7 @@ mod tests {
             (
                 MailProviderError::Reconnect {
                     detail: "revoked".to_owned(),
+                    refused: None,
                 },
                 HistoryErrorCode::Reconnect,
             ),

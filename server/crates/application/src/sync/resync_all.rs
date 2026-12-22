@@ -640,6 +640,7 @@ mod tests {
             "inventory",
             MailProviderError::Reconnect {
                 detail: "token_expired".to_owned(),
+                refused: None,
             },
         );
         let report = pass(&f, due()).await;
@@ -2023,6 +2024,7 @@ mod tests {
             "set_tag_many",
             MailProviderError::Reconnect {
                 detail: "token_expired".to_owned(),
+                refused: None,
             },
         );
         let report = pass(&f, due()).await;
@@ -2474,6 +2476,7 @@ mod tests {
             "set_tag_many",
             MailProviderError::Reconnect {
                 detail: "token_expired".to_owned(),
+                refused: None,
             },
         );
         let report = pass(&f, due()).await;

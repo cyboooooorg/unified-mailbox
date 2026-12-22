@@ -1491,14 +1491,19 @@ async fn open_rejects_unreadable_credentials() {
     let bad = ports::ProviderCredentials::new(ports::Secret::new("not json".into()));
     let err = env
         .connector
-        .open(AccountId::new(1), bad, Arc::new(RecordingSink::new()))
+        .open(
+            AccountId::new(1),
+            bad.clone(),
+            Arc::new(RecordingSink::new()),
+        )
         .await
         .err()
         .unwrap();
     assert_eq!(
         err,
         MailProviderError::Reconnect {
-            detail: "gmail_credentials_unreadable".into()
+            detail: "gmail_credentials_unreadable".into(),
+            refused: Some(bad),
         }
     );
 }

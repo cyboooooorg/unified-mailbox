@@ -558,6 +558,7 @@ mod tests {
             },
             MailProviderError::Reconnect {
                 detail: "gmail_invalid_grant".into(),
+                refused: None,
             },
             MailProviderError::Failed {
                 detail: "gmail_bad_response".into(),

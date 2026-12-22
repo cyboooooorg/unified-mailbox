@@ -269,7 +269,8 @@ async fn insufficient_permissions_is_reconnect() {
     assert_eq!(
         probe(&env).await,
         Err(MailProviderError::Reconnect {
-            detail: "gmail_insufficient_scope".into()
+            detail: "gmail_insufficient_scope".into(),
+            refused: Some(credentials()),
         })
     );
     assert_eq!(calls(&env.server, PROFILE_PATH).await, 1);
@@ -284,7 +285,8 @@ async fn scope_insufficient_detail_is_reconnect() {
     assert_eq!(
         probe(&env).await,
         Err(MailProviderError::Reconnect {
-            detail: "gmail_insufficient_scope".into()
+            detail: "gmail_insufficient_scope".into(),
+            refused: Some(credentials()),
         })
     );
 }
@@ -439,7 +441,8 @@ async fn second_401_is_reconnect() {
     assert_eq!(
         probe(&env).await,
         Err(MailProviderError::Reconnect {
-            detail: "gmail_unauthorized".into()
+            detail: "gmail_unauthorized".into(),
+            refused: Some(credentials()),
         })
     );
     assert_eq!(calls(&env.server, PROFILE_PATH).await, 2);
@@ -471,7 +474,8 @@ async fn invalid_grant_is_reconnect() {
     assert_eq!(
         probe(&env).await,
         Err(MailProviderError::Reconnect {
-            detail: "gmail_invalid_grant".into()
+            detail: "gmail_invalid_grant".into(),
+            refused: Some(credentials()),
         })
     );
     assert_eq!(calls(&env.server, TOKEN_PATH).await, 1);
@@ -745,9 +749,6 @@ fn credentials_roundtrip() {
 
 #[test]
 fn bad_credentials_are_reconnect() {
-    let unreadable = MailProviderError::Reconnect {
-        detail: "gmail_credentials_unreadable".into(),
-    };
     for raw in [
         "{}",
         "not json",
@@ -757,7 +758,10 @@ fn bad_credentials_are_reconnect() {
         let credentials = ProviderCredentials::new(Secret::new(raw.into()));
         assert_eq!(
             StoredCredentials::from_provider(&credentials).unwrap_err(),
-            unreadable,
+            MailProviderError::Reconnect {
+                detail: "gmail_credentials_unreadable".into(),
+                refused: Some(credentials),
+            },
             "{raw}"
         );
     }

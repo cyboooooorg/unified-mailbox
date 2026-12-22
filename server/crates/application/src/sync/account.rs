@@ -1133,7 +1133,7 @@ impl SyncAccount {
     /// than `Reconnect` ends it the same way, without a time.
     fn ended_by(&self, id: AccountId, error: MailProviderError) -> End {
         let (code, retry_at) = match error {
-            MailProviderError::Reconnect { detail } => return End::Reconnect(detail),
+            MailProviderError::Reconnect { detail, .. } => return End::Reconnect(detail),
             MailProviderError::Unavailable { detail, retry_at } => (detail, retry_at),
             other => (error_code(&other).to_owned(), None),
         };
@@ -1213,7 +1213,7 @@ fn scope(folder: SyncFolder) -> ListScope {
 pub(super) fn error_code(error: &MailProviderError) -> &str {
     match error {
         MailProviderError::Unavailable { detail, .. }
-        | MailProviderError::Reconnect { detail }
+        | MailProviderError::Reconnect { detail, .. }
         | MailProviderError::Rejected { detail }
         | MailProviderError::Failed { detail } => detail,
         MailProviderError::NotFound => "not_found",
@@ -1315,6 +1315,7 @@ pub(crate) mod tests {
     fn reconnect() -> MailProviderError {
         MailProviderError::Reconnect {
             detail: "token_expired".to_owned(),
+            refused: None,
         }
     }
 

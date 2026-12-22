@@ -3,7 +3,7 @@
 //! mail content or a secret.
 
 use chrono::{DateTime, TimeDelta, Utc};
-use ports::MailProviderError;
+use ports::{MailProviderError, ProviderCredentials};
 use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use serde_json::Value;
@@ -43,11 +43,22 @@ impl Failure {
             Failure::Unauthorized => unauthorized(),
         }
     }
+
+    /// Names `credentials` as the refused ones when the failure asks for a
+    /// reconnection; a transient one stays as it is.
+    pub(crate) fn refusing(self, credentials: &ProviderCredentials) -> Self {
+        match self {
+            Failure::Unauthorized => Failure::Final(unauthorized().refusing(credentials)),
+            Failure::Final(error) => Failure::Final(error.refusing(credentials)),
+            transient => transient,
+        }
+    }
 }
 
 pub(crate) fn unauthorized() -> MailProviderError {
     MailProviderError::Reconnect {
         detail: "outlook_unauthorized".into(),
+        refused: None,
     }
 }
 
@@ -84,6 +95,7 @@ pub(crate) fn graph_failure(
         (403, Some("Authorization_RequestDenied")) => {
             Failure::Final(MailProviderError::Reconnect {
                 detail: "outlook_insufficient_scope".into(),
+                refused: None,
             })
         }
         (400..=499, Some("MailboxNotEnabledForRESTAPI" | "MailboxNotSupported")) => {
@@ -129,6 +141,7 @@ pub(crate) fn token_failure(
         (_, Some("invalid_grant" | "interaction_required" | "consent_required")) => {
             Failure::Final(MailProviderError::Reconnect {
                 detail: "outlook_invalid_grant".into(),
+                refused: None,
             })
         }
         (401, _) | (_, Some("invalid_client" | "unauthorized_client")) => {
@@ -218,6 +231,7 @@ mod tests {
     fn reconnect(detail: &str) -> Failure {
         Failure::Final(MailProviderError::Reconnect {
             detail: detail.into(),
+            refused: None,
         })
     }
 

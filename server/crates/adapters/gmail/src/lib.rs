@@ -29,6 +29,7 @@ pub use error::ClientBuildError;
 /// Re-exported so that `app` parses its URLs without its own `reqwest`.
 pub use reqwest::Url;
 
+use crate::credentials::Grant;
 use crate::http::{Api, RequestSpec};
 
 /// Opens Gmail mailboxes and connects Gmail accounts. Holds one HTTP
@@ -53,11 +54,11 @@ impl GmailConnector {
         account: AccountId,
         credentials: &ProviderCredentials,
     ) -> Result<serde_json::Value, MailProviderError> {
-        let stored = StoredCredentials::from_provider(credentials)?;
+        let grant = Grant::read(credentials.clone())?;
         self.api
             .send(
                 account,
-                &stored.refresh_token,
+                &grant,
                 RequestSpec::get("gmail/v1/users/me/profile"),
             )
             .await

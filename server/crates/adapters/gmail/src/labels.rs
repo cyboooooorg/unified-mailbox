@@ -6,11 +6,12 @@
 //! per lookup that misses.
 
 use domain::AccountId;
-use ports::{MailProviderError, Secret};
+use ports::MailProviderError;
 use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
+use crate::credentials::Grant;
 use crate::error::unreadable;
 use crate::http::{Api, RequestSpec};
 
@@ -63,16 +64,16 @@ pub(crate) fn is_system_id(id: &str) -> bool {
 pub(crate) struct LabelCache {
     api: Api,
     account: AccountId,
-    refresh: Secret,
+    grant: Grant,
     state: Mutex<Option<Vec<Label>>>,
 }
 
 impl LabelCache {
-    pub(crate) fn new(api: Api, account: AccountId, refresh: Secret) -> Self {
+    pub(crate) fn new(api: Api, account: AccountId, grant: Grant) -> Self {
         Self {
             api,
             account,
-            refresh,
+            grant,
             state: Mutex::new(None),
         }
     }
@@ -80,7 +81,7 @@ impl LabelCache {
     async fn fetch(&self) -> Result<Vec<Label>, MailProviderError> {
         let value = self
             .api
-            .send(self.account, &self.refresh, RequestSpec::get(LABELS_PATH))
+            .send(self.account, &self.grant, RequestSpec::get(LABELS_PATH))
             .await?;
         let labels = value
             .get("labels")
@@ -164,7 +165,7 @@ impl LabelCache {
             })),
             idempotent: false,
         };
-        match self.api.send(self.account, &self.refresh, request).await {
+        match self.api.send(self.account, &self.grant, request).await {
             Ok(created) => {
                 let id = created
                     .get("id")

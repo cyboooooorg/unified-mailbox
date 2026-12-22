@@ -2142,6 +2142,7 @@ mod tests {
             "fetch",
             MailProviderError::Reconnect {
                 detail: "revoked".to_owned(),
+                refused: None,
             },
         );
         let counts = done(&f).await;

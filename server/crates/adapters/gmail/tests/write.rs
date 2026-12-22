@@ -895,7 +895,8 @@ async fn set_tag_many_unauthorized_twice_is_reconnect() {
     assert_eq!(
         result,
         Err(MailProviderError::Reconnect {
-            detail: "gmail_unauthorized".into()
+            detail: "gmail_unauthorized".into(),
+            refused: Some(credentials()),
         })
     );
     // Once, then once more after the token refresh.

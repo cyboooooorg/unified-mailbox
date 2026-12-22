@@ -169,7 +169,8 @@ async fn exchange_invalid_grant_is_reconnect() {
     assert_eq!(
         result.unwrap_err(),
         MailProviderError::Reconnect {
-            detail: "gmail_invalid_grant".into()
+            detail: "gmail_invalid_grant".into(),
+            refused: None,
         }
     );
 }

@@ -11,14 +11,15 @@ use domain::{
 };
 use ports::{
     CredentialsSink, FetchedMail, Inventory, ListScope, Listed, Listing, LockedIds, MailConnector,
-    MailProvider, MailProviderError, ProviderCredentials, Secret, Tagged,
+    MailProvider, MailProviderError, ProviderCredentials, Tagged,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
 
+use crate::credentials::Grant;
 use crate::http::{Api, RequestSpec};
 use crate::labels::{LOCK_LABEL, Label, LabelCache, is_own, is_system_id};
-use crate::{GmailConnector, StoredCredentials, message};
+use crate::{GmailConnector, message};
 
 /// Gmail's page size limit for `messages.list`.
 const PAGE_SIZE: usize = 500;
@@ -60,11 +61,11 @@ impl MailConnector for GmailConnector {
         credentials: ProviderCredentials,
         _sink: Arc<dyn CredentialsSink>,
     ) -> Result<Arc<dyn MailProvider>, MailProviderError> {
-        let stored = StoredCredentials::from_provider(&credentials)?;
+        let grant = Grant::read(credentials)?;
         Ok(Arc::new(GmailProvider::new(
             self.api.clone(),
             account,
-            stored.refresh_token,
+            grant,
         )))
     }
 }
@@ -74,7 +75,7 @@ impl MailConnector for GmailConnector {
 pub(crate) struct GmailProvider {
     pub(crate) api: Api,
     pub(crate) account: AccountId,
-    pub(crate) refresh: Secret,
+    pub(crate) grant: Grant,
     pub(crate) labels: LabelCache,
 }
 
@@ -101,18 +102,18 @@ fn note(
 }
 
 impl GmailProvider {
-    fn new(api: Api, account: AccountId, refresh: Secret) -> Self {
-        let labels = LabelCache::new(api.clone(), account, refresh.clone());
+    fn new(api: Api, account: AccountId, grant: Grant) -> Self {
+        let labels = LabelCache::new(api.clone(), account, grant.clone());
         Self {
             api,
             account,
-            refresh,
+            grant,
             labels,
         }
     }
 
     pub(crate) async fn send(&self, request: RequestSpec) -> Result<Value, MailProviderError> {
-        self.api.send(self.account, &self.refresh, request).await
+        self.api.send(self.account, &self.grant, request).await
     }
 
     /// The ids matching `query`, newest first, at most `limit`, and

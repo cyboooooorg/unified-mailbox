@@ -93,6 +93,7 @@ impl OAuthConnector for OutlookConnector {
                 {
                     MailProviderError::Reconnect {
                         detail: "outlook_insufficient_scope".into(),
+                        refused: None,
                     }
                 }
                 other => other,

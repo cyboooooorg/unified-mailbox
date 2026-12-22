@@ -41,6 +41,7 @@ impl StoredCredentials {
     pub fn from_provider(credentials: &ProviderCredentials) -> Result<Self, MailProviderError> {
         let unreadable = || MailProviderError::Reconnect {
             detail: "outlook_credentials_unreadable".into(),
+            refused: Some(credentials.clone()),
         };
         // The serde error is dropped: it may quote the value.
         let raw: Raw = serde_json::from_str(credentials.expose()).map_err(|_| unreadable())?;
@@ -91,7 +92,8 @@ mod tests {
             assert_eq!(
                 read(bad).unwrap_err(),
                 MailProviderError::Reconnect {
-                    detail: "outlook_credentials_unreadable".into()
+                    detail: "outlook_credentials_unreadable".into(),
+                    refused: Some(ProviderCredentials::new(Secret::new(bad.into()))),
                 },
                 "{bad}"
             );

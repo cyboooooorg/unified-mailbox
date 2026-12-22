@@ -45,6 +45,7 @@ impl Failure {
 pub(crate) fn unauthorized() -> MailProviderError {
     MailProviderError::Reconnect {
         detail: "gmail_unauthorized".into(),
+        refused: None,
     }
 }
 
@@ -81,6 +82,7 @@ pub(crate) fn gmail_failure(
         403 if has(&["insufficientPermissions", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"]) => {
             Failure::Final(MailProviderError::Reconnect {
                 detail: "gmail_insufficient_scope".into(),
+                refused: None,
             })
         }
         403 if has(&[
@@ -114,6 +116,7 @@ pub(crate) fn token_failure(
     match (status.as_u16(), reason.as_deref()) {
         (_, Some("invalid_grant")) => Failure::Final(MailProviderError::Reconnect {
             detail: "gmail_invalid_grant".into(),
+            refused: None,
         }),
         (401, _) | (_, Some("invalid_client" | "unauthorized_client")) => {
             Failure::Final(MailProviderError::Failed {

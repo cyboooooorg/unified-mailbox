@@ -386,21 +386,26 @@ impl Api {
     /// Calls Graph for `account`: takes the access token from the cache
     /// (refreshing it when needed), applies the retry policy, and on a 401
     /// refreshes the token and tries once more; a second 401 is
-    /// `Reconnect`.
+    /// `Reconnect`. A `Reconnect` names the credentials behind the refused
+    /// token.
     pub(crate) async fn send(
         &self,
         account: AccountId,
         request: RequestSpec,
     ) -> Result<Value, MailProviderError> {
-        let access = self.tokens.access(account).await?;
-        match self.core.call(&access, &request).await {
+        let granted = self.tokens.access(account).await?;
+        match self.core.call(&granted.token, &request).await {
             Err(Failure::Unauthorized) => {}
-            other => return other.map_err(Failure::into_error),
+            other => {
+                return other.map_err(|failure| failure.into_error().refusing(&granted.stored));
+            }
         }
         tracing::debug!(account = account.get(), "graph refused the access token");
-        self.tokens.invalidate(account, &access).await;
-        let access = self.tokens.access(account).await?;
-        self.send_with_token(&access, request).await
+        self.tokens.invalidate(account, &granted.token).await;
+        let granted = self.tokens.access(account).await?;
+        self.send_with_token(&granted.token, request)
+            .await
+            .map_err(|error| error.refusing(&granted.stored))
     }
 
     /// One attempt for `account`, with the same 401 handling as
@@ -411,15 +416,18 @@ impl Api {
         account: AccountId,
         request: &RequestSpec,
     ) -> Result<Value, Failure> {
-        let access = self.tokens.access(account).await.map_err(Failure::Final)?;
-        match self.core.once(&access, request).await {
+        let granted = self.tokens.access(account).await.map_err(Failure::Final)?;
+        match self.core.once(&granted.token, request).await {
             Err(Failure::Unauthorized) => {}
-            other => return other,
+            other => return other.map_err(|failure| failure.refusing(&granted.stored)),
         }
         tracing::debug!(account = account.get(), "graph refused the access token");
-        self.tokens.invalidate(account, &access).await;
-        let access = self.tokens.access(account).await.map_err(Failure::Final)?;
-        self.core.once(&access, request).await
+        self.tokens.invalidate(account, &granted.token).await;
+        let granted = self.tokens.access(account).await.map_err(Failure::Final)?;
+        self.core
+            .once(&granted.token, request)
+            .await
+            .map_err(|failure| failure.refusing(&granted.stored))
     }
 
     /// Runs `once`, made of [`Self::attempt`] calls, as one replayable call:
@@ -1046,6 +1054,14 @@ pub(crate) mod tests {
         }
     }
 
+    fn stored(refresh: &str) -> ProviderCredentials {
+        crate::StoredCredentials {
+            refresh_token: Secret::new(refresh.into()),
+            scope: "s1".into(),
+        }
+        .to_provider()
+    }
+
     /// An `Api` with account 1 opened on `rt-1`, whose token endpoint
     /// gives `at-1` with `rt-2`, then `at-2`.
     async fn api(server: &MockServer) -> Api {
@@ -1063,12 +1079,8 @@ pub(crate) mod tests {
                 .await;
         }
         let api = Api::new(config(server), Arc::new(FixedClock::new(now()))).unwrap();
-        let stored = crate::StoredCredentials {
-            refresh_token: Secret::new("rt-1".into()),
-            scope: "s1".into(),
-        };
         let sink = Arc::new(application::testing::RecordingSink::new());
-        api.adopt(AccountId::new(1), stored.to_provider(), sink)
+        api.adopt(AccountId::new(1), stored("rt-1"), sink)
             .await
             .unwrap();
         api
@@ -1123,10 +1135,47 @@ pub(crate) mod tests {
         assert_eq!(
             result,
             Err(MailProviderError::Reconnect {
-                detail: "outlook_unauthorized".into()
+                detail: "outlook_unauthorized".into(),
+                refused: Some(stored("rt-2")),
             })
         );
         assert_eq!(count(&server).await, 4);
+    }
+
+    /// Both call paths name what the database holds: the token was rotated
+    /// on the way, before or during the call that was refused.
+    #[tokio::test]
+    async fn a_refusal_names_the_rotated_credentials() {
+        let denied = r#"{"error":{"code":"Authorization_RequestDenied"}}"#;
+        for (status, body, detail) in [
+            (401, "", "outlook_unauthorized"),
+            (403, denied, "outlook_insufficient_scope"),
+        ] {
+            for attempt in [false, true] {
+                let server = MockServer::start().await;
+                let api = api(&server).await;
+                Mock::given(method("GET"))
+                    .respond_with(ResponseTemplate::new(status).set_body_string(body))
+                    .mount(&server)
+                    .await;
+                let (account, request) = (AccountId::new(1), RequestSpec::get(&["me"]));
+
+                let result = if attempt {
+                    api.retrying(|| api.attempt(account, &request)).await
+                } else {
+                    api.send(account, request).await
+                };
+
+                assert_eq!(
+                    result,
+                    Err(MailProviderError::Reconnect {
+                        detail: detail.into(),
+                        refused: Some(stored("rt-2")),
+                    }),
+                    "{status}, attempt: {attempt}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1145,7 +1194,8 @@ pub(crate) mod tests {
         assert_eq!(
             result,
             Err(MailProviderError::Reconnect {
-                detail: "outlook_unauthorized".into()
+                detail: "outlook_unauthorized".into(),
+                refused: None,
             })
         );
         assert_eq!(trace(&server).await, ["Bearer at-x"]);
