@@ -3,17 +3,20 @@
 //! This part holds the configuration, the HTTP core every call goes
 //! through (retries and error mapping), the access tokens with the
 //! rotation of the refresh token behind them, the OAuth connection of an
-//! account and the mail folders. The reads and writes of mails are not
-//! there yet: they answer `outlook_write_unsupported`.
+//! account, the mail folders and the reading of one mail (`fetch`,
+//! `locate`). The listings and the writes are not there yet: they answer
+//! `outlook_write_unsupported`.
 
 // Removed once the provider uses every item (Task 9).
 #![allow(dead_code)]
 
+mod categories;
 mod config;
 mod credentials;
 mod error;
 mod folders;
 mod http;
+mod message;
 mod oauth;
 mod provider;
 mod token;

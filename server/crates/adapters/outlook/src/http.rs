@@ -331,6 +331,10 @@ impl Api {
         self.core.config()
     }
 
+    pub(crate) fn now(&self) -> DateTime<Utc> {
+        self.core.now()
+    }
+
     /// See [`Core::next_link`].
     pub(crate) fn next_link(&self, page: &Value) -> Result<Option<Url>, MailProviderError> {
         self.core.next_link(page)

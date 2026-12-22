@@ -1,5 +1,6 @@
 //! `MailConnector` and `MailProvider` for Outlook.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,8 +11,13 @@ use ports::{
     MailProvider, MailProviderError, ProviderCredentials, Tagged,
 };
 
+use serde_json::Value;
+
 use crate::OutlookConnector;
-use crate::folders::FolderCache;
+use crate::error::unreadable;
+use crate::folders::{FolderCache, Place};
+use crate::http::{Api, RequestSpec};
+use crate::message;
 
 #[async_trait]
 impl MailConnector for OutlookConnector {
@@ -26,6 +32,8 @@ impl MailConnector for OutlookConnector {
         self.api.adopt(account, credentials, sink).await?;
         Ok(Arc::new(OutlookProvider {
             folders: FolderCache::new(self.api.clone(), account),
+            api: self.api.clone(),
+            account,
         }))
     }
 }
@@ -33,14 +41,106 @@ impl MailConnector for OutlookConnector {
 /// One Outlook mailbox, opened for one account. Shares the connector's
 /// HTTP client and token cache; owns its folder map.
 pub(crate) struct OutlookProvider {
+    api: Api,
+    account: AccountId,
     folders: FolderCache,
 }
+
+/// What `fetch` reads of a mail: Mailbot's fields and the folder.
+const FETCH_SELECT: &str = "subject,from,toRecipients,receivedDateTime,body,\
+internetMessageHeaders,isRead,internetMessageId,categories,conversationId,\
+parentFolderId";
 
 /// What every operation not written yet answers.
 fn unsupported<T>() -> Result<T, MailProviderError> {
     Err(MailProviderError::Rejected {
         detail: "outlook_write_unsupported".into(),
     })
+}
+
+/// The folder id of a message.
+fn folder_of(message: &Value) -> Result<&str, MailProviderError> {
+    message["parentFolderId"].as_str().ok_or_else(unreadable)
+}
+
+fn folder_unknown() -> MailProviderError {
+    MailProviderError::Rejected {
+        detail: "outlook_folder_unknown".into(),
+    }
+}
+
+impl OutlookProvider {
+    /// The location of a mail in `folder`; `NotFound` when the folder is
+    /// excluded.
+    async fn location_of(&self, folder: &str) -> Result<Location, MailProviderError> {
+        match self.folders.place(folder).await? {
+            Some(Place::At(location)) => Ok(location),
+            Some(Place::Excluded) => Err(MailProviderError::NotFound),
+            None => Err(folder_unknown()),
+        }
+    }
+
+    /// The mail carrying `key`, drafts and excluded folders aside. A mail
+    /// sent to oneself exists twice, so a copy outside Sent is preferred.
+    /// One candidate in an unknown folder rejects the lookup: it cannot be
+    /// told which copy it is. `NotFound` means no candidate, never a
+    /// lookup Graph would not run.
+    async fn locate_by_key(&self, key: &MessageKey) -> Result<Located, MailProviderError> {
+        let mut request = RequestSpec::get(&["me", "messages"]);
+        let quoted = key.as_str().replace('\'', "''");
+        request.query = vec![
+            ("$filter".into(), format!("internetMessageId eq '{quoted}'")),
+            ("$select".into(), "id,parentFolderId,isDraft".into()),
+        ];
+        let mut items = Vec::new();
+        self.api
+            .each_item(self.account, request, usize::MAX, |item| {
+                items.push(item.clone());
+            })
+            .await
+            .map_err(|error| match error {
+                MailProviderError::Rejected { detail }
+                    if detail.starts_with("outlook_http_400") =>
+                {
+                    MailProviderError::Failed {
+                        detail: "outlook_key_filter_refused".into(),
+                    }
+                }
+                MailProviderError::NotFound => unreadable(),
+                error => error,
+            })?;
+
+        // Graph pages by offset: the same mail may be listed twice.
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
+        for item in &items {
+            if item["isDraft"].as_bool() == Some(true) {
+                continue;
+            }
+            let id = item["id"]
+                .as_str()
+                .and_then(|id| ProviderMailId::new(id).ok())
+                .ok_or_else(unreadable)?;
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            match self.folders.place(folder_of(item)?).await? {
+                Some(Place::At(location)) => candidates.push(Located { id, location }),
+                Some(Place::Excluded) => {}
+                None => return Err(folder_unknown()),
+            }
+        }
+        if candidates.iter().any(|c| c.location != Location::Sent) {
+            candidates.retain(|c| c.location != Location::Sent);
+        }
+        match candidates.len() {
+            0 => Err(MailProviderError::NotFound),
+            1 => Ok(candidates.remove(0)),
+            _ => Err(MailProviderError::Failed {
+                detail: "outlook_key_ambiguous".into(),
+            }),
+        }
+    }
 }
 
 #[async_trait]
@@ -54,16 +154,40 @@ impl MailProvider for OutlookProvider {
         unsupported()
     }
 
-    async fn fetch(&self, _id: &ProviderMailId) -> Result<FetchedMail, MailProviderError> {
-        unsupported()
+    /// A mail in an excluded folder (a draft, for one) is `NotFound`.
+    async fn fetch(&self, id: &ProviderMailId) -> Result<FetchedMail, MailProviderError> {
+        let mut request = RequestSpec::get(&["me", "messages", id.as_str()]);
+        request.query.push(("$select".into(), FETCH_SELECT.into()));
+        request.text_body = true;
+        let message = self.api.send(self.account, request).await?;
+        let location = self.location_of(folder_of(&message)?).await?;
+        Ok(message::parse(
+            self.account,
+            id,
+            &message,
+            location,
+            self.api.now(),
+        ))
     }
 
+    /// By id; by `key` when Graph no longer knows the id.
     async fn locate(
         &self,
-        _id: &ProviderMailId,
-        _key: Option<&MessageKey>,
+        id: &ProviderMailId,
+        key: Option<&MessageKey>,
     ) -> Result<Located, MailProviderError> {
-        unsupported()
+        let mut request = RequestSpec::get(&["me", "messages", id.as_str()]);
+        request
+            .query
+            .push(("$select".into(), "id,parentFolderId".into()));
+        match (self.api.send(self.account, request).await, key) {
+            (Ok(message), _) => Ok(Located {
+                location: self.location_of(folder_of(&message)?).await?,
+                id: id.clone(),
+            }),
+            (Err(MailProviderError::NotFound), Some(key)) => self.locate_by_key(key).await,
+            (Err(error), _) => Err(error),
+        }
     }
 
     async fn move_to(
