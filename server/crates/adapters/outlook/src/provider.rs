@@ -13,12 +13,13 @@ use ports::{
     CredentialsSink, FetchedMail, Inventory, ListScope, Listed, Listing, LockedIds, MailConnector,
     MailProvider, MailProviderError, ProviderCredentials, Tagged,
 };
-use serde_json::Value;
+use reqwest::Method;
+use serde_json::{Value, json};
 
 use crate::OutlookConnector;
-use crate::categories::{LOCK_CATEGORY, category_of};
-use crate::error::unreadable;
-use crate::folders::{FolderCache, Place};
+use crate::categories::{LOCK_CATEGORY, category_of, with_lock, with_tag};
+use crate::error::{Failure, is_missing_destination, unreadable};
+use crate::folders::{FolderCache, Place, path_key};
 use crate::http::{Api, RequestSpec};
 use crate::message;
 
@@ -64,11 +65,25 @@ const FETCH_SELECT: &str = "subject,from,toRecipients,receivedDateTime,body,\
 internetMessageHeaders,isRead,internetMessageId,categories,conversationId,\
 parentFolderId";
 
-/// What every operation not written yet answers.
-fn unsupported<T>() -> Result<T, MailProviderError> {
-    Err(MailProviderError::Rejected {
-        detail: "outlook_write_unsupported".into(),
-    })
+/// Whether a mail at `from` is already where `to` sends it. Folder paths
+/// compare as they are resolved, case ignored.
+fn is_there(from: &Location, to: &Move) -> bool {
+    match (from, to) {
+        (Location::Inbox, Move::Inbox)
+        | (Location::Archive, Move::Archive)
+        | (Location::Junk, Move::Junk)
+        | (Location::Trash, Move::Trash) => true,
+        (Location::Folder(at), Move::Folder(to)) => path_key(at.levels()) == path_key(to.levels()),
+        _ => false,
+    }
+}
+
+/// Sets the properties in `body` on a mail.
+fn patch_of(id: &ProviderMailId, body: Value) -> RequestSpec {
+    let mut request = RequestSpec::get(&["me", "messages", id.as_str()]);
+    request.method = Method::PATCH;
+    request.body = Some(body);
+    request
 }
 
 /// The id of a listed message.
@@ -83,6 +98,20 @@ fn id_of(message: &Value) -> Result<ProviderMailId, MailProviderError> {
 fn category_filter(category: &str) -> String {
     let quoted = category.replace('\'', "''");
     format!("categories/any(c:c eq '{quoted}')")
+}
+
+/// The categories of a message. An answer without the whole list is
+/// refused: writing from a part of it would erase the user's categories.
+fn categories_of(message: &Value) -> Result<Vec<String>, MailProviderError> {
+    message["categories"]
+        .as_array()
+        .and_then(|names| {
+            names
+                .iter()
+                .map(|name| name.as_str().map(str::to_owned))
+                .collect()
+        })
+        .ok_or_else(unreadable)
 }
 
 /// The folder id of a message.
@@ -136,6 +165,44 @@ impl OutlookProvider {
             limit = self.listing_limit,
             "outlook_category_listing_cut"
         );
+    }
+
+    /// Reads the categories of a mail and writes what `change` makes of
+    /// them, when it differs. The `PATCH` replaces the whole list, so it is
+    /// never sent again as it is: a retry reads the list first.
+    async fn recategorize(
+        &self,
+        id: &ProviderMailId,
+        change: impl Fn(&[String]) -> Vec<String> + Send + Sync,
+    ) -> Result<(), MailProviderError> {
+        let mut read = RequestSpec::get(&["me", "messages", id.as_str()]);
+        read.query.push(("$select".into(), "categories".into()));
+        let (read, change) = (&read, &change);
+        self.api
+            .retrying(|| async move {
+                let message = self.api.attempt(self.account, read).await?;
+                let held = categories_of(&message).map_err(Failure::Final)?;
+                let wanted = change(&held);
+                if wanted != held {
+                    let write = patch_of(id, json!({ "categories": wanted }));
+                    self.api.attempt(self.account, &write).await?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// Sends a mail to the folder `destination`, a well-known name or an id.
+    async fn post_move(
+        &self,
+        id: &ProviderMailId,
+        destination: &str,
+    ) -> Result<ProviderMailId, MailProviderError> {
+        let request = RequestSpec::post(
+            &["me", "messages", id.as_str(), "move"],
+            json!({ "destinationId": destination }),
+        );
+        id_of(&self.api.send(self.account, request).await?)
     }
 
     /// The location of a mail in `folder`; `NotFound` when the folder is
@@ -290,33 +357,53 @@ impl MailProvider for OutlookProvider {
         }
     }
 
+    /// The mail is not read first: `from` says where it is. Trash is a move
+    /// to the deleted items, never a deletion.
     async fn move_to(
         &self,
-        _id: &ProviderMailId,
-        _from: &Location,
-        _to: &Move,
+        id: &ProviderMailId,
+        from: &Location,
+        to: &Move,
     ) -> Result<ProviderMailId, MailProviderError> {
-        unsupported()
+        if is_there(from, to) {
+            return Ok(id.clone());
+        }
+        let path = match to {
+            Move::Inbox => return self.post_move(id, "inbox").await,
+            Move::Archive => return self.post_move(id, "archive").await,
+            Move::Junk => return self.post_move(id, "junkemail").await,
+            Move::Trash => return self.post_move(id, "deleteditems").await,
+            Move::Folder(path) => path,
+        };
+        let destination = self.folders.ensure(path).await?;
+        match self.post_move(id, &destination).await {
+            // The id the map held is no folder's any more.
+            Err(error) if is_missing_destination(&error) => {
+                self.folders.reload().await?;
+                let destination = self.folders.ensure(path).await?;
+                self.post_move(id, &destination).await
+            }
+            moved => moved,
+        }
     }
 
     async fn set_tag(
         &self,
-        _id: &ProviderMailId,
-        _tag: Option<&TagKey>,
+        id: &ProviderMailId,
+        tag: Option<&TagKey>,
     ) -> Result<(), MailProviderError> {
-        unsupported()
+        self.recategorize(id, |held| with_tag(held, tag)).await
     }
 
-    async fn set_locked(
-        &self,
-        _id: &ProviderMailId,
-        _locked: bool,
-    ) -> Result<(), MailProviderError> {
-        unsupported()
+    async fn set_locked(&self, id: &ProviderMailId, locked: bool) -> Result<(), MailProviderError> {
+        self.recategorize(id, |held| with_lock(held, locked)).await
     }
 
-    async fn set_read(&self, _id: &ProviderMailId, _read: bool) -> Result<(), MailProviderError> {
-        unsupported()
+    async fn set_read(&self, id: &ProviderMailId, read: bool) -> Result<(), MailProviderError> {
+        // Replayable: the same value is written again.
+        let request = patch_of(id, json!({ "isRead": read }));
+        self.api.send(self.account, request).await?;
+        Ok(())
     }
 
     /// One listing per key, on its category. The guard covers all the
@@ -477,7 +564,6 @@ mod tests {
 
     use application::testing::{FixedClock, RecordingSink};
     use ports::Secret;
-    use serde_json::json;
     use tracing::subscriber::DefaultGuard;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};

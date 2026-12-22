@@ -572,10 +572,9 @@ notes name Gmail or its labels with these differences:
 - A tag is the category `Mailbot: <key>`, the lock the category
   `Mailbot: Verrouillé`. The label check and the lock mirror list one
   category at a time.
-- The server cannot write to an Outlook mailbox yet (see
-  [Connect Outlook](#connect-outlook)). Outside dry-run mode, a move, a
-  tag or a lock fails with `outlook_write_unsupported`; so does the
-  label sync, which writes in dry-run mode too.
+- A move goes to the inbox, archive, junk or deleted items folder, or to
+  a folder named by its path, whose missing levels are created. The trash
+  is the deleted items folder: nothing is deleted.
 - The unread state comes with every listed mail, so no listing of it can
   be cut.
 - The inventory is one listing of every message, not one per folder. It
@@ -586,8 +585,7 @@ notes name Gmail or its labels with these differences:
   no longer known.
 - The reception date is Graph's `receivedDateTime`, with the same
   plausibility rule and first-seen fallback as Gmail.
-- Labels are re-applied one mail at a time (no batch call), once writes
-  exist.
+- Labels are re-applied one mail at a time (no batch call).
 
 Every change of the status sends a `sync_changed` event. The sync polls:
 the providers' push notifications are not used yet. What changed in the
@@ -700,11 +698,11 @@ The server reaches Outlook.com, Hotmail and Microsoft 365 mailboxes
 through Microsoft Graph, with your own app registration, so no third
 party holds your mail or your tokens.
 
-The server connects Outlook mailboxes and reads them: sync, full resync,
-history. **It cannot change an Outlook mailbox yet**: moves, tags, locks
-and read states fail with `outlook_write_unsupported`. Keep
-`DRY_RUN=true`, and the [Mode](#mode) on dry run, until it can. The mode
-is the same for every account.
+The server connects Outlook mailboxes and sorts them as it sorts Gmail's:
+sync, full resync, history. Outside dry-run [Mode](#mode), it moves and
+tags Outlook mails like Gmail's. In dry-run, what you ask for yourself,
+such as the label sync, still writes. The mode is the same for every
+account.
 
 You need an Azure account with a tenant; its default directory is enough,
 also when the mailbox is a personal one.
@@ -747,8 +745,8 @@ the server. Withdraw it yourself, on the
 account, or in [My Apps](https://myapps.microsoft.com/) for a work
 account.
 
-Connecting and reading have been tried on a personal account. A work or
-school account has not been tried yet. The adapter is described in
+Connecting, reading and sorting have been tried on personal accounts. A
+work or school account has not been tried yet. The adapter is described in
 [its README](server/crates/adapters/outlook/README.md).
 
 ### Accounts

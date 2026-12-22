@@ -1,7 +1,9 @@
 //! The HTTP core shared by every Graph call: one `reqwest::Client`, the
 //! retry policy and the error mapping.
 //!
-//! Retries: calls marked [`Replay::Safe`] only, at most [`MAX_ATTEMPTS`];
+//! Retries: calls marked [`Replay::Safe`] after any transient failure,
+//! those marked [`Replay::ThrottledOnly`] after a 429, at most
+//! [`MAX_ATTEMPTS`] in all;
 //! the wait is `Retry-After` when Microsoft gives one and it is at most
 //! [`MAX_RETRY_AFTER`], else `retry_delay` then twice it. A longer
 //! `Retry-After`, or the last failure, returns `Unavailable { retry_at }`.
@@ -42,6 +44,9 @@ const PREFER_IMMUTABLE_TEXT: &str = r#"IdType="ImmutableId", outlook.body-conten
 pub(crate) enum Replay {
     /// GET, PATCH and the token refresh: after any transient failure.
     Safe,
+    /// The other POSTs, a move and a folder creation: after a 429 only.
+    /// Otherwise the answer may be lost after Microsoft acted.
+    ThrottledOnly,
     /// The code exchange: a code is single-use.
     Never,
 }
@@ -77,6 +82,16 @@ impl RequestSpec {
             body: None,
             text_body: false,
             replay: Replay::Safe,
+        }
+    }
+
+    /// A `POST` of `body`, replayed on a 429 only.
+    pub(crate) fn post(segments: &[&str], body: Value) -> Self {
+        Self {
+            method: Method::POST,
+            body: Some(body),
+            replay: Replay::ThrottledOnly,
+            ..Self::get(segments)
         }
     }
 }
@@ -144,8 +159,12 @@ impl Core {
     {
         let mut attempt = 1;
         loop {
-            let (detail, retry_at) = match once().await {
-                Err(Failure::Transient { detail, retry_at }) => (detail, retry_at),
+            let (detail, retry_at, throttled) = match once().await {
+                Err(Failure::Transient {
+                    detail,
+                    retry_at,
+                    throttled,
+                }) => (detail, retry_at, throttled),
                 other => return other,
             };
             let give_up = |retry_at| {
@@ -154,7 +173,12 @@ impl Core {
                     retry_at,
                 }))
             };
-            if replay == Replay::Never || attempt >= MAX_ATTEMPTS {
+            let replayable = match replay {
+                Replay::Safe => true,
+                Replay::ThrottledOnly => throttled,
+                Replay::Never => false,
+            };
+            if !replayable || attempt >= MAX_ATTEMPTS {
                 tracing::debug!(%detail, attempt, "outlook call failed");
                 return give_up(retry_at);
             }
@@ -217,6 +241,12 @@ impl Core {
         access: &Secret,
         request: &RequestSpec,
     ) -> Result<Value, Failure> {
+        self.retrying(request.replay, || self.once(access, request))
+            .await
+    }
+
+    /// One attempt of [`Self::call`], whatever `request.replay` says.
+    async fn once(&self, access: &Secret, request: &RequestSpec) -> Result<Value, Failure> {
         let url = self.url(&request.target)?;
         let mut bearer = HeaderValue::from_str(&format!("Bearer {}", access.expose()))
             // An unusable token (control characters) yields an empty
@@ -228,28 +258,25 @@ impl Core {
         } else {
             PREFER_IMMUTABLE
         };
-        self.retrying(request.replay, || async {
-            let mut builder = self
-                .client
-                .request(request.method.clone(), url.clone())
-                .header(AUTHORIZATION, bearer.clone())
-                .header("Prefer", prefer);
-            if !request.query.is_empty() {
-                builder = builder.query(&request.query);
-            }
-            if let Some(body) = &request.body {
-                builder = builder.json(body);
-            }
-            let (status, headers, body) = read(builder.send().await).await?;
-            if !status.is_success() {
-                return Err(graph_failure(status, &headers, &body, self.now()));
-            }
-            if body.iter().all(u8::is_ascii_whitespace) {
-                return Ok(Value::Null);
-            }
-            serde_json::from_slice(&body).map_err(|_| Failure::Final(unreadable()))
-        })
-        .await
+        let mut builder = self
+            .client
+            .request(request.method.clone(), url.clone())
+            .header(AUTHORIZATION, bearer.clone())
+            .header("Prefer", prefer);
+        if !request.query.is_empty() {
+            builder = builder.query(&request.query);
+        }
+        if let Some(body) = &request.body {
+            builder = builder.json(body);
+        }
+        let (status, headers, body) = read(builder.send().await).await?;
+        if !status.is_success() {
+            return Err(graph_failure(status, &headers, &body, self.now()));
+        }
+        if body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&body).map_err(|_| Failure::Final(unreadable()))
     }
 
     /// POSTs `form` to the token endpoint. A refresh is [`Replay::Safe`];
@@ -374,6 +401,38 @@ impl Api {
         self.tokens.invalidate(account, &access).await;
         let access = self.tokens.access(account).await?;
         self.send_with_token(&access, request).await
+    }
+
+    /// One attempt for `account`, with the same 401 handling as
+    /// [`Self::send`] and no retry: for requests retried together by
+    /// [`Self::retrying`].
+    pub(crate) async fn attempt(
+        &self,
+        account: AccountId,
+        request: &RequestSpec,
+    ) -> Result<Value, Failure> {
+        let access = self.tokens.access(account).await.map_err(Failure::Final)?;
+        match self.core.once(&access, request).await {
+            Err(Failure::Unauthorized) => {}
+            other => return other,
+        }
+        tracing::debug!(account = account.get(), "graph refused the access token");
+        self.tokens.invalidate(account, &access).await;
+        let access = self.tokens.access(account).await.map_err(Failure::Final)?;
+        self.core.once(&access, request).await
+    }
+
+    /// Runs `once`, made of [`Self::attempt`] calls, as one replayable call:
+    /// the same attempts and waits.
+    pub(crate) async fn retrying<T, F, Fut>(&self, once: F) -> Result<T, MailProviderError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, Failure>>,
+    {
+        self.core
+            .retrying(Replay::Safe, once)
+            .await
+            .map_err(Failure::into_error)
     }
 
     /// Hands each item of `value` to `on_item`, at most `limit`, following
@@ -597,6 +656,57 @@ pub(crate) mod tests {
         assert_eq!(count(&server).await, 2);
     }
 
+    fn post() -> RequestSpec {
+        RequestSpec::post(
+            &["me", "messages", "id-1", "move"],
+            serde_json::json!({"destinationId": "archive"}),
+        )
+    }
+
+    #[tokio::test]
+    async fn post_429_then_201_succeeds() {
+        let server = MockServer::start().await;
+        answer_once(
+            &server,
+            ResponseTemplate::new(429).insert_header("Retry-After", "1"),
+        )
+        .await;
+        answer(
+            &server,
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "id-2"})),
+        )
+        .await;
+
+        let result = call(&core(&server), &post()).await;
+
+        assert_eq!(result, Ok(serde_json::json!({"id": "id-2"})));
+        assert_eq!(count(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn post_503_is_not_replayed() {
+        let server = MockServer::start().await;
+        answer(&server, ResponseTemplate::new(503)).await;
+
+        let result = call(&core(&server), &post()).await;
+
+        assert_eq!(result, Err(unavailable("outlook_http_503", None)));
+        assert_eq!(count(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn post_timeout_is_not_replayed() {
+        let server = MockServer::start().await;
+        answer(&server, ok().set_delay(Duration::from_secs(1))).await;
+        let mut config = config(&server);
+        config.timeout = Duration::from_millis(200);
+
+        let result = call(&core_with(config), &post()).await;
+
+        assert_eq!(result, Err(unavailable("outlook_unreachable", None)));
+        assert_eq!(count(&server).await, 1);
+    }
+
     #[tokio::test]
     async fn three_failures_give_up() {
         let server = MockServer::start().await;
@@ -667,6 +777,7 @@ pub(crate) mod tests {
                 std::future::ready(Err(Failure::Transient {
                     detail: "outlook_http_503".into(),
                     retry_at,
+                    throttled: false,
                 }))
             })
             .await;

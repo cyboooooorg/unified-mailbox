@@ -1,5 +1,4 @@
-//! The listings: `list`, `inventory`, `tagged`, `locked_ids`, and the
-//! writes, not there yet.
+//! The listings: `list`, `inventory`, `tagged` and `locked_ids`.
 
 mod common;
 
@@ -8,7 +7,7 @@ use std::sync::Arc;
 
 use common::*;
 use domain::{
-    AccountId, Inventoried, InventoryComplete, Location, MessageKey, Move, ProviderMailId, TagKey,
+    AccountId, Inventoried, InventoryComplete, Location, MessageKey, ProviderMailId, TagKey,
 };
 use ports::{ListScope, Listed, Listing, MailConnector, MailProvider, MailProviderError};
 use serde_json::{Value, json as value};
@@ -571,28 +570,4 @@ async fn locked_ids_lists_the_lock_category() {
 
     assert_eq!(locked.ids, [id("a"), id("b")]);
     assert!(locked.complete);
-}
-
-#[tokio::test]
-async fn writes_are_refused() {
-    let (env, provider) = mailbox().await;
-    let refused = MailProviderError::Rejected {
-        detail: "outlook_write_unsupported".into(),
-    };
-    let m = id("m1");
-
-    let moved = provider.move_to(&m, &Location::Inbox, &Move::Archive).await;
-    let tagged = provider.set_tag(&m, None).await;
-    let many = provider
-        .set_tag_many(std::slice::from_ref(&m), &tag("news"))
-        .await;
-    let locked = provider.set_locked(&m, true).await;
-    let read = provider.set_read(&m, true).await;
-
-    assert_eq!(moved.err(), Some(refused.clone()));
-    assert_eq!(tagged.err(), Some(refused.clone()));
-    assert_eq!(many.err(), Some(refused.clone()));
-    assert_eq!(locked.err(), Some(refused.clone()));
-    assert_eq!(read.err(), Some(refused));
-    assert!(env.server.received_requests().await.unwrap().is_empty());
 }

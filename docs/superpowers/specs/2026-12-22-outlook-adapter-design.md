@@ -542,12 +542,34 @@ with wiremock and invented JSON fixtures.
     - When `to` already names the current location, nothing is sent
       and the id is returned. The current location comes from `from`;
       the adapter does not read the mail first.
+    - A path is resolved as `folders()` lists it: names trimmed, `∕`
+      for a `/`, case ignored; of several folders sharing a path, the
+      first listed.
+    - It is refused, `Rejected { "outlook_folder_reserved" }`, unless
+      the final folder is `Folder(path)`: the inbox, archive, junk,
+      deleted items and sent folders, the subfolders of the last three
+      and the excluded folders would be read back as something else.
+      `Inbox/New` is allowed. Nothing is created under an excluded
+      folder, junk, trash or sent.
+    - More than 10 levels gives
+      `Rejected { "outlook_folder_too_deep" }`.
+    - A parent gone while a level is created gives
+      `Rejected { "outlook_folder_unknown" }`.
+    - When the move to a folder answers that the destination is missing
+      (404 `ErrorFolderNotFound` or `ErrorToFolderNotFound`, 400
+      `ErrorInvalidIdMalformed`), nothing was moved: the folder map is
+      reloaded, the path resolved again, and the move sent once more. A
+      second such answer is `Rejected`. A well-known destination has no
+      map to reload.
   - **`set_tag(id, tag)`.**
     - It GETs `categories`.
     - It keeps every category that is not a tool tag; the lock and the
       user's categories stay.
     - It adds `Mailbot: <key>` when `tag` is `Some`.
     - It PATCHes only when the list changed.
+    - The PATCH replaces the whole list, so it is never replayed as it
+      is: after a transient failure the categories are read again, then
+      written, within the same 3 attempts and waits.
   - **`set_locked`** works the same way with the lock category.
   - **`set_read`** sends `PATCH {"isRead": …}`.
   - **`set_tag_many`** keeps the trait's default.
@@ -571,8 +593,10 @@ with wiremock and invented JSON fixtures.
     `Rejected { "outlook_http_403_ErrorAccessDenied" }`. A denial on
     one item must not clear the account's credentials.
   - 404, or `ErrorItemNotFound`, gives `NotFound`. A 404 with
-    `ErrorFolderNotFound` gives `Rejected`: a missing destination must
-    not read as a missing mail.
+    `ErrorFolderNotFound` or `ErrorToFolderNotFound` (what Graph answers
+    to a move whose destination is gone) gives `Rejected`, as the 400
+    `ErrorInvalidIdMalformed` of a malformed folder id does: a missing
+    destination must not read as a missing mail.
   - 429 is transient (`outlook_throttled`). So are 500, 502, 503 and
     504 (`outlook_http_<code>`).
   - Any other 5xx gives `Unavailable`, not retried.

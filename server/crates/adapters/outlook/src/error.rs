@@ -23,6 +23,9 @@ pub(crate) enum Failure {
     Transient {
         detail: String,
         retry_at: Option<DateTime<Utc>>,
+        /// A 429: Microsoft did not act on the request, so even a POST
+        /// may be sent again.
+        throttled: bool,
     },
     /// Graph refused the access token (401): the caller refreshes it once,
     /// or reports `Reconnect`.
@@ -34,9 +37,9 @@ impl Failure {
     pub(crate) fn into_error(self) -> MailProviderError {
         match self {
             Failure::Final(error) => error,
-            Failure::Transient { detail, retry_at } => {
-                MailProviderError::Unavailable { detail, retry_at }
-            }
+            Failure::Transient {
+                detail, retry_at, ..
+            } => MailProviderError::Unavailable { detail, retry_at },
             Failure::Unauthorized => unauthorized(),
         }
     }
@@ -54,6 +57,7 @@ pub(crate) fn unreachable() -> Failure {
     Failure::Transient {
         detail: "outlook_unreachable".into(),
         retry_at: None,
+        throttled: false,
     }
 }
 
@@ -88,12 +92,28 @@ pub(crate) fn graph_failure(
             })
         }
         // A missing destination folder must not read as a missing mail.
-        (404, Some("ErrorFolderNotFound")) => by_status(status, headers, reason, now),
+        (404, Some("ErrorFolderNotFound" | "ErrorToFolderNotFound")) => {
+            by_status(status, headers, reason, now)
+        }
         (404, _) | (400..=499, Some("ErrorItemNotFound")) => {
             Failure::Final(MailProviderError::NotFound)
         }
         _ => by_status(status, headers, reason, now),
     }
+}
+
+/// Whether a move was refused because its destination is no folder any
+/// more: nothing was moved.
+pub(crate) fn is_missing_destination(error: &MailProviderError) -> bool {
+    matches!(
+        error,
+        MailProviderError::Rejected { detail } if matches!(
+            detail.as_str(),
+            "outlook_http_404_ErrorFolderNotFound"
+                | "outlook_http_404_ErrorToFolderNotFound"
+                | "outlook_http_400_ErrorInvalidIdMalformed"
+        )
+    )
 }
 
 /// A failed answer of the OAuth token endpoint.
@@ -133,6 +153,7 @@ fn by_status(
         500 | 502 | 503 | 504 => Failure::Transient {
             detail: format!("outlook_http_{code}"),
             retry_at: retry_at(headers, now),
+            throttled: false,
         },
         _ if status.is_server_error() => Failure::Final(MailProviderError::Unavailable {
             detail: format!("outlook_http_{code}"),
@@ -154,6 +175,7 @@ fn throttled(headers: &HeaderMap, now: DateTime<Utc>) -> Failure {
     Failure::Transient {
         detail: "outlook_throttled".into(),
         retry_at: retry_at(headers, now),
+        throttled: true,
     }
 }
 
@@ -189,6 +211,7 @@ mod tests {
         Failure::Transient {
             detail: detail.into(),
             retry_at: None,
+            throttled: detail == "outlook_throttled",
         }
     }
 
@@ -240,6 +263,16 @@ mod tests {
                 404,
                 graph_body("ErrorFolderNotFound"),
                 rejected("outlook_http_404_ErrorFolderNotFound"),
+            ),
+            (
+                404,
+                graph_body("ErrorToFolderNotFound"),
+                rejected("outlook_http_404_ErrorToFolderNotFound"),
+            ),
+            (
+                400,
+                graph_body("ErrorInvalidIdMalformed"),
+                rejected("outlook_http_400_ErrorInvalidIdMalformed"),
             ),
             (400, graph_body("ErrorItemNotFound"), not_found()),
             (
