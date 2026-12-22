@@ -23,6 +23,9 @@ pub(crate) enum Failure {
     Transient {
         detail: String,
         retry_at: Option<DateTime<Utc>>,
+        /// A 429: Microsoft did not act on the request, so even a POST
+        /// may be sent again.
+        throttled: bool,
     },
     /// Graph refused the access token (401): the caller refreshes it once,
     /// or reports `Reconnect`.
@@ -34,9 +37,9 @@ impl Failure {
     pub(crate) fn into_error(self) -> MailProviderError {
         match self {
             Failure::Final(error) => error,
-            Failure::Transient { detail, retry_at } => {
-                MailProviderError::Unavailable { detail, retry_at }
-            }
+            Failure::Transient {
+                detail, retry_at, ..
+            } => MailProviderError::Unavailable { detail, retry_at },
             Failure::Unauthorized => unauthorized(),
         }
     }
@@ -54,6 +57,7 @@ pub(crate) fn unreachable() -> Failure {
     Failure::Transient {
         detail: "outlook_unreachable".into(),
         retry_at: None,
+        throttled: false,
     }
 }
 
@@ -133,6 +137,7 @@ fn by_status(
         500 | 502 | 503 | 504 => Failure::Transient {
             detail: format!("outlook_http_{code}"),
             retry_at: retry_at(headers, now),
+            throttled: false,
         },
         _ if status.is_server_error() => Failure::Final(MailProviderError::Unavailable {
             detail: format!("outlook_http_{code}"),
@@ -154,6 +159,7 @@ fn throttled(headers: &HeaderMap, now: DateTime<Utc>) -> Failure {
     Failure::Transient {
         detail: "outlook_throttled".into(),
         retry_at: retry_at(headers, now),
+        throttled: true,
     }
 }
 
@@ -189,6 +195,7 @@ mod tests {
         Failure::Transient {
             detail: detail.into(),
             retry_at: None,
+            throttled: detail == "outlook_throttled",
         }
     }
 

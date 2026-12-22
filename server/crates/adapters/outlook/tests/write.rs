@@ -1,17 +1,25 @@
-//! The writes on one mail: its tag, its lock and its read state.
+//! The writes on one mail: its tag, its lock, its read state and its
+//! folder.
 
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::*;
-use domain::{AccountId, ProviderMailId, TagKey};
+use domain::{AccountId, FolderPath, Location, Move, ProviderMailId, TagKey};
 use ports::{MailConnector, MailProvider, MailProviderError};
 use serde_json::{Value, json as value};
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{body_json, method, path, query_param};
 use wiremock::{Mock, ResponseTemplate};
 
 const LOCK: &str = "Mailbot: Verrouillé";
+
+fn unreadable() -> MailProviderError {
+    MailProviderError::Failed {
+        detail: "outlook_response_unreadable".into(),
+    }
+}
 
 /// A mailbox that must never receive a `DELETE`.
 async fn mailbox() -> (Env, Arc<dyn MailProvider>) {
@@ -304,4 +312,522 @@ async fn a_patch_is_sent_again_after_a_503() {
     provider.set_read(&id("m1"), true).await.unwrap();
 
     assert_eq!(calls(&env.server, &mail_path("m1")).await, 2);
+}
+
+const ROOT: &str = "msgfolderroot";
+
+fn move_path(mail: &str) -> String {
+    format!("/v1.0/me/messages/{mail}/move")
+}
+
+fn children_path(parent: &str) -> String {
+    format!("/v1.0/me/mailFolders/{parent}/childFolders")
+}
+
+fn folder(id: &str, name: &str, children: u32) -> Value {
+    value!({"id": id, "displayName": name, "childFolderCount": children})
+}
+
+fn to_folder(path: &str) -> Move {
+    Move::Folder(FolderPath::parse(path).unwrap())
+}
+
+fn in_folder(path: &str) -> Location {
+    Location::Folder(FolderPath::parse(path).unwrap())
+}
+
+async fn mount_children(env: &Env, parent: &str, folders: &[Value]) {
+    Mock::given(method("GET"))
+        .and(path(children_path(parent)))
+        .respond_with(json(200, &value!({ "value": folders }).to_string()))
+        .mount(&env.server)
+        .await;
+}
+
+/// The well-known folder `name` has the id `id-<name>`.
+async fn mount_well_known(env: &Env, name: &str) {
+    let body = value!({ "id": format!("id-{name}") }).to_string();
+    Mock::given(method("GET"))
+        .and(path(format!("/v1.0/me/mailFolders/{name}")))
+        .respond_with(json(200, &body))
+        .mount(&env.server)
+        .await;
+}
+
+/// The move of `mail` answers the id `moved`.
+async fn mount_move(env: &Env, mail: &str) {
+    Mock::given(method("POST"))
+        .and(path(move_path(mail)))
+        .respond_with(json(201, r#"{"id": "moved"}"#))
+        .mount(&env.server)
+        .await;
+}
+
+/// The folder `name` created under `parent` gets the id `id`.
+async fn mount_create(env: &Env, parent: &str, name: &str, id: &str) {
+    Mock::given(method("POST"))
+        .and(path(children_path(parent)))
+        .and(body_json(value!({ "displayName": name })))
+        .respond_with(json(201, &value!({ "id": id }).to_string()))
+        .mount(&env.server)
+        .await;
+}
+
+/// The path and body of each POST to Graph, in order.
+async fn posts(env: &Env) -> Vec<(String, Value)> {
+    env.server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() != TOKEN_PATH)
+        .map(|r| (r.url.path().to_owned(), r.body_json().unwrap()))
+        .collect()
+}
+
+fn moved_to(mail: &str, destination: &str) -> (String, Value) {
+    (move_path(mail), value!({ "destinationId": destination }))
+}
+
+fn created(parent: &str, name: &str) -> (String, Value) {
+    (children_path(parent), value!({ "displayName": name }))
+}
+
+fn rejected(detail: &str) -> Option<MailProviderError> {
+    Some(MailProviderError::Rejected {
+        detail: detail.into(),
+    })
+}
+
+#[tokio::test]
+async fn moves_use_the_well_known_names() {
+    for (to, name) in [
+        (Move::Inbox, "inbox"),
+        (Move::Archive, "archive"),
+        (Move::Junk, "junkemail"),
+        (Move::Trash, "deleteditems"),
+    ] {
+        let (env, provider) = mailbox().await;
+        mount_move(&env, "m1").await;
+
+        let new = provider.move_to(&id("m1"), &Location::Sent, &to).await;
+
+        assert_eq!(new, Ok(id("moved")), "{name}");
+        assert_eq!(posts(&env).await, [moved_to("m1", name)]);
+        // Nothing is read first: the token and the move.
+        assert_eq!(env.server.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_move_to_the_same_place_sends_nothing() {
+    for (from, to) in [
+        (Location::Inbox, Move::Inbox),
+        (Location::Archive, Move::Archive),
+        (Location::Junk, Move::Junk),
+        (Location::Trash, Move::Trash),
+        (in_folder("A/B"), to_folder("A/B")),
+        (in_folder("Été/B"), to_folder("été/b")),
+    ] {
+        let (env, provider) = mailbox().await;
+
+        let new = provider.move_to(&id("m1"), &from, &to).await;
+
+        assert_eq!(new, Ok(id("m1")), "{from:?}");
+        assert!(env.server.received_requests().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_move_to_a_folder_uses_its_id() {
+    for (to, folder_id) in [
+        ("Projets", "f1"),
+        ("PROJETS/été", "f2"),
+        ("projets/2025\u{2215}2026", "f3"),
+    ] {
+        let (env, provider) = mailbox().await;
+        mount_children(&env, ROOT, &[folder("f1", " Projets ", 2)]).await;
+        let below = [folder("f2", "Été", 0), folder("f3", "2025/2026", 0)];
+        mount_children(&env, "f1", &below).await;
+        mount_move(&env, "m1").await;
+
+        let new = provider
+            .move_to(&id("m1"), &Location::Inbox, &to_folder(to))
+            .await;
+
+        assert_eq!(new, Ok(id("moved")), "{to}");
+        assert_eq!(posts(&env).await, [moved_to("m1", folder_id)], "{to}");
+    }
+}
+
+#[tokio::test]
+async fn folders_sharing_a_path_give_the_first_listed() {
+    let (env, provider) = mailbox().await;
+    let root = [folder("a1", "A", 1), folder("a2", "a", 1)];
+    mount_children(&env, ROOT, &root).await;
+    mount_children(&env, "a1", &[folder("b1", "B", 0)]).await;
+    mount_children(&env, "a2", &[folder("b2", "b", 0)]).await;
+    mount_move(&env, "m1").await;
+
+    for to in ["a", "A/B"] {
+        provider
+            .move_to(&id("m1"), &Location::Inbox, &to_folder(to))
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        posts(&env).await,
+        [moved_to("m1", "a1"), moved_to("m1", "b1")]
+    );
+}
+
+#[tokio::test]
+async fn missing_levels_are_created() {
+    let (env, provider) = mailbox().await;
+    mount_children(&env, ROOT, &[folder("a", "A", 0)]).await;
+    mount_create(&env, "a", "B", "b").await;
+    mount_create(&env, "b", "C", "c").await;
+    mount_move(&env, "m1").await;
+    mount_move(&env, "m2").await;
+
+    for mail in ["m1", "m2"] {
+        provider
+            .move_to(&id(mail), &Location::Inbox, &to_folder("a/B/C"))
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        posts(&env).await,
+        [
+            created("a", "B"),
+            created("b", "C"),
+            moved_to("m1", "c"),
+            moved_to("m2", "c"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_missing_folder_is_created_under_the_root() {
+    let (env, provider) = mailbox().await;
+    mount_children(&env, ROOT, &[]).await;
+    mount_create(&env, ROOT, "2025\u{2215}2026", "f1").await;
+    mount_move(&env, "m1").await;
+
+    provider
+        .move_to(&id("m1"), &Location::Inbox, &to_folder("2025\u{2215}2026"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        posts(&env).await,
+        [created(ROOT, "2025\u{2215}2026"), moved_to("m1", "f1")]
+    );
+}
+
+#[tokio::test]
+async fn a_level_under_the_inbox_is_created_in_it() {
+    let (env, provider) = mailbox().await;
+    mount_well_known(&env, "inbox").await;
+    mount_children(&env, ROOT, &[folder("id-inbox", "Inbox", 0)]).await;
+    mount_create(&env, "id-inbox", "New", "n").await;
+    mount_move(&env, "m1").await;
+
+    provider
+        .move_to(&id("m1"), &Location::Archive, &to_folder("inbox/New"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        posts(&env).await,
+        [created("id-inbox", "New"), moved_to("m1", "n")]
+    );
+}
+
+#[tokio::test]
+async fn two_moves_at_once_create_a_folder_once() {
+    let (env, provider) = mailbox().await;
+    mount_children(&env, ROOT, &[]).await;
+    Mock::given(method("POST"))
+        .and(path(children_path(ROOT)))
+        .respond_with(json(201, r#"{"id": "a"}"#).set_delay(Duration::from_millis(100)))
+        .expect(1)
+        .mount(&env.server)
+        .await;
+    mount_move(&env, "m1").await;
+    mount_move(&env, "m2").await;
+    let (m1, m2, to) = (id("m1"), id("m2"), to_folder("A"));
+
+    let (first, second) = tokio::join!(
+        provider.move_to(&m1, &Location::Inbox, &to),
+        provider.move_to(&m2, &Location::Inbox, &to),
+    );
+
+    assert_eq!((first, second), (Ok(id("moved")), Ok(id("moved"))));
+}
+
+#[tokio::test]
+async fn a_folder_created_meanwhile_is_found() {
+    let (env, provider) = mailbox().await;
+    Mock::given(method("GET"))
+        .and(path(children_path(ROOT)))
+        .respond_with(json(200, r#"{"value": []}"#))
+        .up_to_n_times(1)
+        .mount(&env.server)
+        .await;
+    mount_children(&env, ROOT, &[folder("f1", "A", 0)]).await;
+    Mock::given(method("POST"))
+        .and(path(children_path(ROOT)))
+        .respond_with(json(409, r#"{"error": {"code": "ErrorFolderExists"}}"#))
+        .mount(&env.server)
+        .await;
+    mount_move(&env, "m1").await;
+
+    provider
+        .move_to(&id("m1"), &Location::Inbox, &to_folder("A"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        posts(&env).await,
+        [created(ROOT, "A"), moved_to("m1", "f1")]
+    );
+}
+
+#[tokio::test]
+async fn a_conflict_without_the_folder_is_refused() {
+    let (env, provider) = mailbox().await;
+    mount_children(&env, ROOT, &[]).await;
+    Mock::given(method("POST"))
+        .and(path(children_path(ROOT)))
+        .respond_with(json(409, r#"{"error": {"code": "ErrorFolderExists"}}"#))
+        .mount(&env.server)
+        .await;
+
+    let moved = provider
+        .move_to(&id("m1"), &Location::Inbox, &to_folder("A"))
+        .await;
+
+    assert_eq!(moved.err(), rejected("outlook_http_409_ErrorFolderExists"));
+    assert_eq!(posts(&env).await, [created(ROOT, "A")]);
+}
+
+/// A mail there would leave the mailbox, and be taken for gone.
+#[tokio::test]
+async fn an_excluded_folder_is_no_destination() {
+    for to in ["Drafts", "drafts/Old", "Drafts/New"] {
+        let (env, provider) = mailbox().await;
+        mount_well_known(&env, "drafts").await;
+        mount_children(&env, ROOT, &[folder("id-drafts", "Drafts", 1)]).await;
+        mount_children(&env, "id-drafts", &[folder("old", "Old", 0)]).await;
+
+        let moved = provider
+            .move_to(&id("m1"), &Location::Inbox, &to_folder(to))
+            .await;
+
+        assert_eq!(moved.err(), rejected("outlook_folder_reserved"), "{to}");
+        assert!(posts(&env).await.is_empty(), "{to}");
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_created_under_junk_trash_or_sent() {
+    for name in ["junkemail", "deleteditems", "sentitems"] {
+        let (env, provider) = mailbox().await;
+        mount_well_known(&env, name).await;
+        let own = format!("id-{name}");
+        mount_children(&env, ROOT, &[folder(&own, "Special", 1)]).await;
+        mount_children(&env, &own, &[folder("old", "Old", 0)]).await;
+        mount_move(&env, "m1").await;
+
+        let refused = provider
+            .move_to(&id("m1"), &Location::Inbox, &to_folder("Special/New"))
+            .await;
+        // An existing one is used.
+        for to in ["Special", "Special/Old"] {
+            provider
+                .move_to(&id("m1"), &Location::Inbox, &to_folder(to))
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(refused.err(), rejected("outlook_folder_reserved"), "{name}");
+        assert_eq!(
+            posts(&env).await,
+            [moved_to("m1", &own), moved_to("m1", "old")],
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_path_below_the_depth_read_is_refused() {
+    let (env, provider) = mailbox().await;
+
+    let moved = provider
+        .move_to(
+            &id("m1"),
+            &Location::Inbox,
+            &to_folder("a/b/c/d/e/f/g/h/i/j/k"),
+        )
+        .await;
+
+    assert_eq!(moved.err(), rejected("outlook_folder_too_deep"));
+    assert!(env.server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_vanished_parent_is_not_a_missing_mail() {
+    let (env, provider) = mailbox().await;
+    mount_children(&env, ROOT, &[folder("a", "A", 0)]).await;
+    Mock::given(method("POST"))
+        .and(path(children_path("a")))
+        .respond_with(json(404, r#"{"error": {"code": "ErrorItemNotFound"}}"#))
+        .mount(&env.server)
+        .await;
+
+    let moved = provider
+        .move_to(&id("m1"), &Location::Inbox, &to_folder("A/B"))
+        .await;
+
+    assert_eq!(moved.err(), rejected("outlook_folder_unknown"));
+}
+
+#[tokio::test]
+async fn a_created_folder_without_an_id_is_unreadable() {
+    let (env, provider) = mailbox().await;
+    mount_children(&env, ROOT, &[]).await;
+    Mock::given(method("POST"))
+        .and(path(children_path(ROOT)))
+        .respond_with(json(201, "{}"))
+        .mount(&env.server)
+        .await;
+
+    let moved = provider
+        .move_to(&id("m1"), &Location::Inbox, &to_folder("A"))
+        .await;
+
+    assert_eq!(moved.err(), Some(unreadable()));
+}
+
+#[tokio::test]
+async fn a_folder_creation_is_not_replayed_on_503() {
+    let (env, provider) = mailbox().await;
+    mount_children(&env, ROOT, &[]).await;
+    Mock::given(method("POST"))
+        .and(path(children_path(ROOT)))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&env.server)
+        .await;
+
+    let moved = provider
+        .move_to(&id("m1"), &Location::Inbox, &to_folder("A"))
+        .await;
+
+    assert!(moved.is_err());
+    assert_eq!(calls(&env.server, &children_path(ROOT)).await, 2);
+    assert_eq!(posts(&env).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_move_is_not_replayed_on_503() {
+    let (env, provider) = mailbox().await;
+    Mock::given(method("POST"))
+        .and(path(move_path("m1")))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&env.server)
+        .await;
+
+    let moved = provider
+        .move_to(&id("m1"), &Location::Inbox, &Move::Archive)
+        .await;
+
+    assert_eq!(
+        moved.err(),
+        Some(MailProviderError::Unavailable {
+            detail: "outlook_http_503".into(),
+            retry_at: None,
+        })
+    );
+    assert_eq!(calls(&env.server, &move_path("m1")).await, 1);
+}
+
+#[tokio::test]
+async fn a_missing_destination_is_not_a_missing_mail() {
+    for (code, expected) in [
+        (
+            "ErrorFolderNotFound",
+            rejected("outlook_http_404_ErrorFolderNotFound"),
+        ),
+        ("ErrorItemNotFound", Some(MailProviderError::NotFound)),
+    ] {
+        let (env, provider) = mailbox().await;
+        let body = value!({"error": {"code": code}}).to_string();
+        Mock::given(method("POST"))
+            .and(path(move_path("m1")))
+            .respond_with(json(404, &body))
+            .mount(&env.server)
+            .await;
+
+        let moved = provider
+            .move_to(&id("m1"), &Location::Inbox, &Move::Archive)
+            .await;
+
+        assert_eq!(moved.err(), expected, "{code}");
+    }
+}
+
+#[tokio::test]
+async fn a_move_answer_without_an_id_is_unreadable() {
+    for body in ["", "{}", r#"{"id": ""}"#, r#"{"id": 3}"#] {
+        let (env, provider) = mailbox().await;
+        Mock::given(method("POST"))
+            .and(path(move_path("m1")))
+            .respond_with(json(201, body))
+            .mount(&env.server)
+            .await;
+
+        let moved = provider
+            .move_to(&id("m1"), &Location::Inbox, &Move::Archive)
+            .await;
+
+        assert_eq!(moved.err(), Some(unreadable()), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_ever_deleted() {
+    let (env, provider) = mail_with(&["Red"]).await;
+    mount_children(&env, ROOT, &[]).await;
+    mount_create(&env, ROOT, "A", "a").await;
+    mount_move(&env, "m1").await;
+
+    provider
+        .set_tag(&id("m1"), Some(&tag("news")))
+        .await
+        .unwrap();
+    provider.set_tag(&id("m1"), None).await.unwrap();
+    provider.set_locked(&id("m1"), true).await.unwrap();
+    provider.set_read(&id("m1"), true).await.unwrap();
+    provider
+        .set_tag_many(&[id("m1")], &tag("news"))
+        .await
+        .unwrap();
+    for to in [
+        Move::Inbox,
+        Move::Archive,
+        Move::Junk,
+        Move::Trash,
+        to_folder("A"),
+    ] {
+        provider
+            .move_to(&id("m1"), &Location::Sent, &to)
+            .await
+            .unwrap();
+    }
+
+    let requests = env.server.received_requests().await.unwrap();
+    assert!(requests.iter().all(|r| r.method.as_str() != "DELETE"));
 }

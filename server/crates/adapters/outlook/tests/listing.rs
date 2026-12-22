@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use common::*;
 use domain::{
-    AccountId, Inventoried, InventoryComplete, Location, MessageKey, Move, ProviderMailId, TagKey,
+    AccountId, Inventoried, InventoryComplete, Location, MessageKey, ProviderMailId, TagKey,
 };
 use ports::{ListScope, Listed, Listing, MailConnector, MailProvider, MailProviderError};
 use serde_json::{Value, json as value};
@@ -571,21 +571,4 @@ async fn locked_ids_lists_the_lock_category() {
 
     assert_eq!(locked.ids, [id("a"), id("b")]);
     assert!(locked.complete);
-}
-
-#[tokio::test]
-async fn writes_are_refused() {
-    let (env, provider) = mailbox().await;
-
-    let moved = provider
-        .move_to(&id("m1"), &Location::Inbox, &Move::Archive)
-        .await;
-
-    assert_eq!(
-        moved.err(),
-        Some(MailProviderError::Rejected {
-            detail: "outlook_write_unsupported".into(),
-        })
-    );
-    assert!(env.server.received_requests().await.unwrap().is_empty());
 }

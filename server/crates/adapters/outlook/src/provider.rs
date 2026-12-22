@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use crate::OutlookConnector;
 use crate::categories::{LOCK_CATEGORY, category_of, with_lock, with_tag};
 use crate::error::unreadable;
-use crate::folders::{FolderCache, Place};
+use crate::folders::{FolderCache, Place, path_key};
 use crate::http::{Api, RequestSpec};
 use crate::message;
 
@@ -65,11 +65,17 @@ const FETCH_SELECT: &str = "subject,from,toRecipients,receivedDateTime,body,\
 internetMessageHeaders,isRead,internetMessageId,categories,conversationId,\
 parentFolderId";
 
-/// What every operation not written yet answers.
-fn unsupported<T>() -> Result<T, MailProviderError> {
-    Err(MailProviderError::Rejected {
-        detail: "outlook_write_unsupported".into(),
-    })
+/// Whether a mail at `from` is already where `to` sends it. Folder paths
+/// compare as they are resolved, case ignored.
+fn is_there(from: &Location, to: &Move) -> bool {
+    match (from, to) {
+        (Location::Inbox, Move::Inbox)
+        | (Location::Archive, Move::Archive)
+        | (Location::Junk, Move::Junk)
+        | (Location::Trash, Move::Trash) => true,
+        (Location::Folder(at), Move::Folder(to)) => path_key(at.levels()) == path_key(to.levels()),
+        _ => false,
+    }
 }
 
 /// The id of a listed message.
@@ -333,13 +339,29 @@ impl MailProvider for OutlookProvider {
         }
     }
 
+    /// The mail is not read first: `from` says where it is. Trash is a move
+    /// to the deleted items, never a deletion.
     async fn move_to(
         &self,
-        _id: &ProviderMailId,
-        _from: &Location,
-        _to: &Move,
+        id: &ProviderMailId,
+        from: &Location,
+        to: &Move,
     ) -> Result<ProviderMailId, MailProviderError> {
-        unsupported()
+        if is_there(from, to) {
+            return Ok(id.clone());
+        }
+        let destination = match to {
+            Move::Inbox => "inbox".to_owned(),
+            Move::Archive => "archive".to_owned(),
+            Move::Junk => "junkemail".to_owned(),
+            Move::Trash => "deleteditems".to_owned(),
+            Move::Folder(path) => self.folders.ensure(path).await?,
+        };
+        let request = RequestSpec::post(
+            &["me", "messages", id.as_str(), "move"],
+            json!({ "destinationId": destination }),
+        );
+        id_of(&self.api.send(self.account, request).await?)
     }
 
     async fn set_tag(

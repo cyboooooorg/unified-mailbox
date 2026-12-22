@@ -5,8 +5,8 @@
 //! rotation of the refresh token behind them, the OAuth connection of an
 //! account, the mail folders, the reading of one mail (`fetch`,
 //! `locate`), the listings (`list`, `inventory`, `tagged`,
-//! `locked_ids`) and the tag, lock and read state of a mail. The move is
-//! not there yet: it answers `outlook_write_unsupported`.
+//! `locked_ids`) and the writes on a mail: its tag, lock, read state and
+//! folder. Nothing is ever deleted: the trash is a folder moved to.
 
 mod categories;
 mod config;

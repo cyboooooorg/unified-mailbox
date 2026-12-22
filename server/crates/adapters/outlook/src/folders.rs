@@ -13,13 +13,18 @@
 //!   A `/` inside a name becomes `∕` (U+2215), so it stays one level.
 //!
 //! The walk stops [`MAX_DEPTH`] levels down: a deeper folder is unknown.
+//!
+//! A move finds its destination by the same names, case ignored
+//! ([`FolderCache::ensure`]), and creates the missing levels. It goes to no
+//! excluded folder, and creates nothing under one, nor under junk, trash or
+//! sent.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use domain::{AccountId, FolderPath, Location};
 use ports::MailProviderError;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::error::unreadable;
 use crate::http::{Api, RequestSpec};
@@ -61,10 +66,26 @@ fn covers_subtree(place: &Place) -> bool {
     )
 }
 
+/// A folder found by its path.
+#[derive(Clone)]
+struct Named {
+    id: String,
+    /// The display names from the root, as a path writes them.
+    names: Vec<String>,
+}
+
+/// What two paths naming the same folder have in common.
+pub(crate) fn path_key(names: &[String]) -> String {
+    names.join("/").to_lowercase()
+}
+
 /// The folders of one account, as last read.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct FolderMap {
     places: HashMap<String, Place>,
+    /// By [`path_key`], well-known and excluded folders included; of two
+    /// folders sharing a path, the first listed.
+    paths: HashMap<String, Named>,
 }
 
 impl FolderMap {
@@ -88,6 +109,12 @@ impl FolderMap {
         });
         paths.dedup();
         paths
+    }
+}
+
+fn refused(detail: &str) -> MailProviderError {
+    MailProviderError::Rejected {
+        detail: detail.into(),
     }
 }
 
@@ -151,6 +178,86 @@ impl FolderCache {
         self.load(&mut state).await
     }
 
+    /// The id of the folder at `path`, created level by level when missing.
+    /// The lock is held throughout, so that two moves do not create the
+    /// same folder.
+    pub(crate) async fn ensure(&self, path: &FolderPath) -> Result<String, MailProviderError> {
+        let levels = path.levels();
+        // A deeper folder would not be read back.
+        if levels.len() > MAX_DEPTH {
+            return Err(refused("outlook_folder_too_deep"));
+        }
+        let mut state = self.state.lock().await;
+        let mut map = match &state.map {
+            Some(map) => map.clone(),
+            None => self.load(&mut state).await?,
+        };
+        let mut parent: Option<Named> = None;
+        for (depth, level) in levels.iter().enumerate() {
+            let key = path_key(&levels[..=depth]);
+            let found = match map.paths.get(&key) {
+                Some(found) => found.clone(),
+                None => {
+                    // What would be created there is no folder of the user.
+                    if let Some(parent) = &parent
+                        && map.place(&parent.id).is_some_and(covers_subtree)
+                    {
+                        return Err(refused("outlook_folder_reserved"));
+                    }
+                    match self.create(parent.as_ref(), level).await {
+                        Ok(created) => {
+                            keep(&mut state, &mut map, key, created.clone());
+                            created
+                        }
+                        // It already exists: created since the map was read.
+                        Err(MailProviderError::Rejected { detail })
+                            if detail.starts_with("outlook_http_409") =>
+                        {
+                            map = self.load(&mut state).await?;
+                            match map.paths.get(&key) {
+                                Some(found) => found.clone(),
+                                None => return Err(MailProviderError::Rejected { detail }),
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            };
+            // A mail there would leave the mailbox.
+            if map.place(&found.id) == Some(&Place::Excluded) {
+                return Err(refused("outlook_folder_reserved"));
+            }
+            parent = Some(found);
+        }
+        // A path has at least one level.
+        parent
+            .map(|folder| folder.id)
+            .ok_or_else(|| refused("outlook_folder_unknown"))
+    }
+
+    /// Creates the folder `name` under `parent`, under the root without one.
+    async fn create(&self, parent: Option<&Named>, name: &str) -> Result<Named, MailProviderError> {
+        let parent_id = parent.map_or(ROOT, |folder| folder.id.as_str());
+        let request = RequestSpec::post(
+            &["me", "mailFolders", parent_id, "childFolders"],
+            json!({ "displayName": name }),
+        );
+        let answer = match self.api.send(self.account, request).await {
+            Ok(answer) => answer,
+            // The parent is gone. It must not surface as `NotFound`: the
+            // caller would take the mail for gone.
+            Err(MailProviderError::NotFound) => return Err(refused("outlook_folder_unknown")),
+            Err(error) => return Err(error),
+        };
+        let id = answer["id"].as_str().ok_or_else(unreadable)?;
+        let mut names = parent.map_or_else(Vec::new, |folder| folder.names.clone());
+        names.push(name.to_owned());
+        Ok(Named {
+            id: id.to_owned(),
+            names,
+        })
+    }
+
     async fn load(&self, state: &mut State) -> Result<Arc<FolderMap>, MailProviderError> {
         let map = Arc::new(self.read().await?);
         state.map = Some(map.clone());
@@ -205,14 +312,16 @@ impl FolderCache {
         }
 
         let mut map = FolderMap::default();
-        let mut parents = vec![Parent {
+        // Breadth first: of two folders sharing a path, the one under the
+        // folder listed first is met first, as their parents are.
+        let mut parents = VecDeque::from([Parent {
             id: ROOT.into(),
             names: Vec::new(),
             inherited: None,
-        }];
+        }]);
         // A folder is read once, whatever Graph lists under it.
         let mut listed: HashSet<String> = HashSet::new();
-        while let Some(parent) = parents.pop() {
+        while let Some(parent) = parents.pop_front() {
             for child in self.children(&parent).await? {
                 let (Some(id), Some(name)) = (child["id"].as_str(), child["displayName"].as_str())
                 else {
@@ -232,12 +341,20 @@ impl FolderCache {
                         .ok()
                         .map(|path| Place::At(Location::Folder(path))),
                 };
+                // Named as a path writes it; a blank name gives none.
+                if let Ok(path) = FolderPath::parse(&names.join("/")) {
+                    let names = path.levels().to_vec();
+                    map.paths.entry(path_key(&names)).or_insert_with(|| Named {
+                        id: id.to_owned(),
+                        names,
+                    });
+                }
                 let inherited = place.as_ref().filter(|p| covers_subtree(p)).cloned();
                 if let Some(place) = place {
                     map.places.insert(id.to_owned(), place);
                 }
                 if child["childFolderCount"].as_u64() != Some(0) && names.len() < MAX_DEPTH {
-                    parents.push(Parent {
+                    parents.push_back(Parent {
                         id: id.to_owned(),
                         names,
                         inherited,
@@ -251,6 +368,18 @@ impl FolderCache {
         }
         Ok(map)
     }
+}
+
+/// Adds a folder just created to the map of `state` and to `map`.
+fn keep(state: &mut State, map: &mut Arc<FolderMap>, key: String, folder: Named) {
+    let updated = Arc::make_mut(map);
+    if let Ok(path) = FolderPath::parse(&folder.names.join("/")) {
+        updated
+            .places
+            .insert(folder.id.clone(), Place::At(Location::Folder(path)));
+    }
+    updated.paths.insert(key, folder);
+    state.map = Some(map.clone());
 }
 
 /// Whether a folder call says the folder does not exist: Graph answers 404
@@ -699,5 +828,25 @@ mod tests {
 
         assert_eq!(cache.place("f1").await, Ok(in_folder("New")));
         assert_eq!(calls(&server, &root).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_created_folder_is_known_without_another_reading() {
+        let server = MockServer::start().await;
+        let root = children_path("msgfolderroot");
+        mount_children(&server, "msgfolderroot", vec![folder("f1", "A", 0)]).await;
+        Mock::given(method("POST"))
+            .and(path(children_path("f1")))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": "f2"})))
+            .mount(&server)
+            .await;
+        let cache = cache(&server).await;
+
+        let id = cache.ensure(&FolderPath::parse("a/New").unwrap()).await;
+
+        assert_eq!(id, Ok("f2".to_owned()));
+        // Under the parent's own name, not the one asked.
+        assert_eq!(cache.place("f2").await, Ok(in_folder("A/New")));
+        assert_eq!(calls(&server, &root).await, 1);
     }
 }
