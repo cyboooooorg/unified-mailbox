@@ -97,7 +97,12 @@ mod tests {
         let audit = entry(AuditAction::Disconnected);
         assert!(
             accounts
-                .mark_for_reconnect(marked, "x", audit)
+                .mark_for_reconnect(
+                    marked,
+                    &ports::Refused::Credentials(old.clone()),
+                    "x",
+                    audit
+                )
                 .await
                 .unwrap()
         );

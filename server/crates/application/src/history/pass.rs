@@ -351,7 +351,7 @@ mod tests {
     use super::*;
     use crate::HistoryMailToIndex;
     use crate::IndexHistoryMail;
-    use crate::sync::account::tests::{Fixture, days, fixture, t0};
+    use crate::sync::account::tests::{Fixture, days, fixture, refused, t0};
     use crate::testing::{RecordingSleeper, StopFlag};
 
     fn pid(raw: &str) -> domain::ProviderMailId {
@@ -922,7 +922,7 @@ mod tests {
         );
         assert!(
             f.accounts
-                .mark_for_reconnect(f.id(), "revoked", audit)
+                .mark_for_reconnect(f.id(), &refused("r-test"), "revoked", audit)
                 .await
                 .unwrap()
         );

@@ -27,6 +27,15 @@ pub enum CredentialsError {
     Repository(#[from] RepositoryError),
 }
 
+/// The credentials an account is marked for reconnection over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The provider refused these.
+    Credentials(ProviderCredentials),
+    /// The stored value could not be decrypted: there is none to name.
+    Undecryptable,
+}
+
 /// The accounts of the user.
 #[async_trait::async_trait]
 pub trait AccountRepository: Send + Sync {
@@ -67,11 +76,16 @@ pub trait AccountRepository: Send + Sync {
         id: AccountId,
     ) -> Result<Option<ProviderCredentials>, CredentialsError>;
 
-    /// NULL credentials and `last_error = code`, with `audit`, only when
-    /// credentials are not NULL and the account is not being removed.
+    /// NULL credentials and `last_error = code`, with `audit`, and returns
+    /// whether it did. A compare-and-set in one transaction, only while the
+    /// row still holds what was refused: the same value, or for
+    /// [`Refused::Undecryptable`] one that still cannot be decrypted.
+    /// Anything else (a newer grant, NULL), an unknown id or an account
+    /// being removed is left untouched, with no audit entry.
     async fn mark_for_reconnect(
         &self,
         id: AccountId,
+        refused: &Refused,
         code: &str,
         audit: AuditEntry,
     ) -> Result<bool, RepositoryError>;

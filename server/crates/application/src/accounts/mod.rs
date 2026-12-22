@@ -41,7 +41,7 @@ mod tests {
         ProviderKind, Resource,
     };
     use ports::{
-        AccountRepository, ConnectedAccount, MailProviderError, ProviderCredentials,
+        AccountRepository, ConnectedAccount, MailProviderError, ProviderCredentials, Refused,
         RepositoryError, Secret,
     };
 
@@ -170,6 +170,12 @@ mod tests {
             code: code.map(str::to_owned),
             error: error.map(str::to_owned),
         }
+    }
+
+    fn refused(raw: &str) -> Refused {
+        Refused::Credentials(ports::ProviderCredentials::new(ports::Secret::new(
+            raw.into(),
+        )))
     }
 
     fn changed(f: &Fixture) -> usize {
@@ -908,7 +914,7 @@ mod tests {
         let f = fixture();
         let id = f.connect("alice@example.com", "token-a").await;
         MarkForReconnect::new(f.deps.clone())
-            .execute(id, "gmail_invalid_grant")
+            .execute(id, &refused("token-a"), "gmail_invalid_grant")
             .await
             .unwrap();
         removal_succeeds_despite(&f, id).await;
@@ -1070,7 +1076,11 @@ mod tests {
         let before = changed(&f);
         let mark = MarkForReconnect::new(f.deps.clone());
 
-        assert!(mark.execute(id, "gmail_invalid_grant").await.unwrap());
+        assert!(
+            mark.execute(id, &refused("token-a"), "gmail_invalid_grant")
+                .await
+                .unwrap()
+        );
         let entries = f.accounts.audit();
         assert_eq!(entries.len(), audit + 1);
         let entry = entries.last().unwrap();
@@ -1086,7 +1096,12 @@ mod tests {
         assert_eq!(account.status, domain::AccountStatus::NeedsReconnect);
         assert_eq!(account.last_error.as_deref(), Some("gmail_invalid_grant"));
 
-        assert!(!mark.execute(id, "gmail_invalid_grant").await.unwrap());
+        assert!(
+            !mark
+                .execute(id, &refused("token-a"), "gmail_invalid_grant")
+                .await
+                .unwrap()
+        );
         assert_eq!(f.accounts.audit().len(), audit + 1);
         assert_eq!(changed(&f) - before, 1);
     }
@@ -1097,7 +1112,11 @@ mod tests {
         let mark = MarkForReconnect::new(f.deps.clone());
         assert!(
             !mark
-                .execute(AccountId::new(99), "secret_undecryptable")
+                .execute(
+                    AccountId::new(99),
+                    &Refused::Undecryptable,
+                    "secret_undecryptable"
+                )
                 .await
                 .unwrap()
         );
@@ -1105,7 +1124,43 @@ mod tests {
         f.begin_removal(id).await;
         let audit = f.accounts.audit().len();
         let before = changed(&f);
-        assert!(!mark.execute(id, "secret_undecryptable").await.unwrap());
+        assert!(
+            !mark
+                .execute(id, &refused("token-a"), "gmail_invalid_grant")
+                .await
+                .unwrap()
+        );
+        f.accounts.set_undecryptable(id);
+        assert!(
+            !mark
+                .execute(id, &Refused::Undecryptable, "secret_undecryptable")
+                .await
+                .unwrap()
+        );
+        assert_eq!(f.accounts.audit().len(), audit);
+        assert_eq!(changed(&f), before);
+    }
+
+    #[tokio::test]
+    async fn mark_for_reconnect_after_a_reconnection_is_false() {
+        let f = fixture();
+        let id = f.connect("alice@example.com", "token-a").await;
+        let state = f.start_reconnect(id).await;
+        f.oauth.push_exchange(grant("alice@example.com", "token-b"));
+        assert_eq!(f.finish_code(&state).await, ConnectOutcome::Reconnected);
+        let audit = f.accounts.audit().len();
+        let before = changed(&f);
+        let mark = MarkForReconnect::new(f.deps.clone());
+
+        for refused in [refused("token-a"), Refused::Undecryptable] {
+            assert!(!mark.execute(id, &refused, "x").await.unwrap());
+        }
+
+        let held = f.accounts.credentials(id).await.unwrap().unwrap();
+        assert_eq!(held.expose(), "token-b");
+        let account = f.accounts.get(id).await.unwrap().unwrap();
+        assert_eq!(account.status, domain::AccountStatus::Connected);
+        assert_eq!(account.last_error, None);
         assert_eq!(f.accounts.audit().len(), audit);
         assert_eq!(changed(&f), before);
     }
@@ -1117,7 +1172,7 @@ mod tests {
         f.accounts.fail_next(RepositoryError("disk full".into()));
         assert!(
             MarkForReconnect::new(f.deps.clone())
-                .execute(id, "gmail_invalid_grant")
+                .execute(id, &refused("token-a"), "gmail_invalid_grant")
                 .await
                 .is_err()
         );

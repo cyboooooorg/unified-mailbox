@@ -138,7 +138,9 @@ environment variable.
   the account must be reconnected. `rotate_credentials` replaces a value
   only when the row still holds the one it was derived from, so a late
   token refresh never undoes a reconnection, a reconnect mark or a
-  removal; it writes no audit entry. `removing_at` marks an account whose
+  removal; it writes no audit entry. `mark_for_reconnect` compares the same
+  way: it clears only the credentials that were refused, or a value that
+  still cannot be decrypted, and writes nothing otherwise. `removing_at` marks an account whose
   removal has started: `list` and `get` skip it, `find_by_email` and
   `removing` do not, and `upsert_connected` answers `Removing` without
   writing. Each other write and its audit entry share one transaction.

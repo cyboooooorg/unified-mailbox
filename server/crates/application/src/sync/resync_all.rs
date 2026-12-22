@@ -328,7 +328,10 @@ mod tests {
     use domain::{ResyncState, SyncFolder};
     use ports::{ResyncRepository, StopSignal, SyncStateRepository};
 
-    use crate::sync::account::tests::{LOGS, capture_warnings, hours, reconciling, row, seed};
+    use crate::sync::account::tests::{
+        LOGS, assert_not_marked, capture_warnings, hours, reconciling, reconnect,
+        reconnect_account, refused, row, seed,
+    };
     use crate::sync::account::{FullPhase, PassKind, ResyncCounts, ResyncReport, ResyncStatus};
     use crate::sync::label_check::LabelCounts;
     use crate::sync::reconcile::ReconcileCounts;
@@ -636,13 +639,7 @@ mod tests {
     #[tokio::test]
     async fn reconnect_during_inventory_abandons_the_pass() {
         let f = fixture();
-        f.provider.fail_on(
-            "inventory",
-            MailProviderError::Reconnect {
-                detail: "token_expired".to_owned(),
-                refused: None,
-            },
-        );
+        f.provider.fail_on("inventory", reconnect());
         let report = pass(&f, due()).await;
         assert_eq!(report.resync.unwrap().status, ResyncStatus::Abandoned);
         assert_eq!(f.resync.state(f.id()).started_at, Some(t0()));
@@ -712,6 +709,7 @@ mod tests {
         f.accounts
             .mark_for_reconnect(
                 f.id(),
+                &refused("r-test"),
                 "token_expired",
                 AuditEntry::new(
                     t0(),
@@ -1459,6 +1457,7 @@ mod tests {
         f.accounts
             .mark_for_reconnect(
                 f.id(),
+                &refused("r-test"),
                 "token_expired",
                 AuditEntry::new(
                     t0(),
@@ -2020,13 +2019,7 @@ mod tests {
         // m1 needs nothing; m2's group fails: the cursor stays before it.
         let first = stored(&f, "m1", tagged("work"), Some("work")).await;
         stored(&f, "m2", tagged("work"), None).await;
-        f.provider.fail_on(
-            "set_tag_many",
-            MailProviderError::Reconnect {
-                detail: "token_expired".to_owned(),
-                refused: None,
-            },
-        );
+        f.provider.fail_on("set_tag_many", reconnect());
         let report = pass(&f, due()).await;
         assert_ne!(report.resync.unwrap().status, ResyncStatus::Done);
         assert_run_kept(&f);
@@ -2467,18 +2460,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reconnection_during_the_label_check_is_kept() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        let accounts = f.accounts.clone();
+        f.mails
+            .after_label_rows(move |_| reconnect_account(&accounts, "r-new"));
+        f.provider.fail_on("set_tag_many", reconnect());
+        let report = pass(&f, due()).await;
+        assert_eq!(report.resync.unwrap().status, ResyncStatus::Abandoned);
+        assert_not_marked(&f, "r-new").await;
+    }
+
+    #[tokio::test]
     async fn reconnect_during_the_label_check_marks_the_account() {
         let f = checking().await;
         // m1 needs nothing; m2's group fails: the cursor stays before it.
         let first = stored(&f, "m1", tagged("work"), Some("work")).await;
         stored(&f, "m2", tagged("work"), None).await;
-        f.provider.fail_on(
-            "set_tag_many",
-            MailProviderError::Reconnect {
-                detail: "token_expired".to_owned(),
-                refused: None,
-            },
-        );
+        f.provider.fail_on("set_tag_many", reconnect());
         let report = pass(&f, due()).await;
         assert_eq!(report.resync.unwrap().status, ResyncStatus::Abandoned);
         assert_run_kept(&f);
