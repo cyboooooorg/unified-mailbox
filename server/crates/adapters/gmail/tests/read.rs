@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use chrono::{TimeZone, Utc};
 use common::*;
-use domain::{AccountId, FolderPath, Location, ProviderMailId};
+use domain::{AccountId, FolderPath, Located, Location, MessageKey, ProviderMailId};
 use ports::{ListScope, MailConnector, MailProvider, MailProviderError};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path, query_param, query_param_is_missing};
@@ -973,7 +973,7 @@ async fn fetch_id_with_path_characters_is_not_found() {
 
 /// Mounts `format=minimal` for `m1` with `label_ids` and the label list
 /// (plus a user label `Work`), then locates the mail.
-async fn locate_with(label_ids: &[&str]) -> (Env, Result<Location, MailProviderError>) {
+async fn locate_with(label_ids: &[&str]) -> (Env, Result<Located, MailProviderError>) {
     let env = env().await;
     let provider = open(&env).await;
     let mut labels: Value = serde_json::from_str(LABELS).unwrap();
@@ -995,21 +995,26 @@ async fn locate_with(label_ids: &[&str]) -> (Env, Result<Location, MailProviderE
         ))
         .mount(&env.server)
         .await;
-    let result = provider.locate(&ProviderMailId::new("m1").unwrap()).await;
+    let key = MessageKey::new("<a@example.test>").unwrap();
+    let result = provider
+        .locate(&ProviderMailId::new("m1").unwrap(), Some(&key))
+        .await;
     (env, result)
 }
 
 #[tokio::test]
 async fn locate_reads_minimal_labels() {
     let (_env, result) = locate_with(&["INBOX"]).await;
-    assert_eq!(result.unwrap(), Location::Inbox);
+    let found = result.unwrap();
+    assert_eq!(found.location, Location::Inbox);
+    assert_eq!(found.id, ProviderMailId::new("m1").unwrap());
 }
 
 #[tokio::test]
 async fn locate_user_label_is_a_folder() {
     let (_env, result) = locate_with(&["Label_20"]).await;
     assert_eq!(
-        result.unwrap(),
+        result.unwrap().location,
         Location::Folder(FolderPath::parse("Work").unwrap())
     );
 }
@@ -1017,13 +1022,13 @@ async fn locate_user_label_is_a_folder() {
 #[tokio::test]
 async fn locate_trash() {
     let (_env, result) = locate_with(&["TRASH", "INBOX"]).await;
-    assert_eq!(result.unwrap(), Location::Trash);
+    assert_eq!(result.unwrap().location, Location::Trash);
 }
 
 #[tokio::test]
 async fn locate_without_labels_is_archive() {
     let (_env, result) = locate_with(&[]).await;
-    assert_eq!(result.unwrap(), Location::Archive);
+    assert_eq!(result.unwrap().location, Location::Archive);
 }
 
 #[tokio::test]
@@ -1036,7 +1041,7 @@ async fn locate_404_is_not_found() {
         .mount(&env.server)
         .await;
     let err = provider
-        .locate(&ProviderMailId::new("gone").unwrap())
+        .locate(&ProviderMailId::new("gone").unwrap(), None)
         .await
         .unwrap_err();
     assert_eq!(err, MailProviderError::NotFound);

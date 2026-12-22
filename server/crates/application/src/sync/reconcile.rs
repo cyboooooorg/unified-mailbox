@@ -13,6 +13,7 @@ use ports::{MailProvider, MailProviderError, ReconcileRow, RepositoryError, Stop
 use tracing::{info, warn};
 
 use super::account::FolderListing;
+use super::locate::locate_row;
 use crate::Deps;
 
 /// Most `locate` calls per pass and account; the other candidates wait
@@ -68,8 +69,9 @@ pub(crate) enum ReconcileOutcome {
 /// ([`reconcile_step`]). A mail stored in the inbox or junk, received
 /// inside the listings' reach and missing from both complete listings is
 /// located ([`MailProvider::locate`], at most [`LOCATE_PER_PASS`] per
-/// pass, newest first): it takes its real location, or is marked gone
-/// when the provider no longer has it. Writes are compare-and-set and
+/// pass, newest first): it takes its real location and id, or is marked
+/// gone when the provider no longer has it (or the id it finds is
+/// another row's). Writes are compare-and-set and
 /// skip a row the server touched since `reconcile_from`: a lost one
 /// waits for the next pass. A location change is audited with the
 /// `mailbox` actor; a read state or a gone mark is not. Nothing is
@@ -168,8 +170,16 @@ impl Reconcile {
             if stop.stopped() {
                 return Ok(ReconcileOutcome::Cut(counts));
             }
-            let located = match provider.locate(&row.stored.provider_id).await {
-                Ok(location) => Ok(location),
+            let found = locate_row(
+                deps,
+                account.id,
+                provider,
+                &row.stored.provider_id,
+                row.stored.message_key.as_ref(),
+            )
+            .await?;
+            let located = match found {
+                Ok(located) => Ok(located),
                 Err(MailProviderError::NotFound) => Err(Gone),
                 Err(
                     error @ (MailProviderError::Reconnect { .. }
@@ -314,7 +324,7 @@ mod tests {
     use ports::{Listed, Listing, SyncState};
 
     use super::*;
-    use crate::sync::account::tests::{fixture, hours, row, seed, t0};
+    use crate::sync::account::tests::{fixture, hours, row, seed, seed_keyed, t0};
     use crate::testing::StopFlag;
 
     fn folder(folder: SyncFolder, items: &[(&str, bool)]) -> FolderListing {
@@ -414,5 +424,50 @@ mod tests {
         };
         assert_eq!(f.provider.calls(), ["locate m1"]);
         assert_eq!(counts.moved, 1);
+    }
+
+    fn key() -> domain::MessageKey {
+        domain::MessageKey::new("<a@example.test>").unwrap()
+    }
+
+    async fn seeded(
+        f: &crate::sync::account::tests::Fixture,
+        id: &str,
+        location: Location,
+    ) -> domain::MailId {
+        let received = t0() - hours(1);
+        seed_keyed(f, id, location, received, Some(false), None, Some(key())).await
+    }
+
+    #[tokio::test]
+    async fn a_mail_moved_under_a_new_id_keeps_its_row() {
+        let f = fixture();
+        let m1 = seeded(&f, "m1", Location::Inbox).await;
+        f.provider.change_id("m1", "m2");
+        f.provider.set_box_location("m2", Location::Archive);
+
+        let ReconcileOutcome::Done(counts) = reconcile(&f, true).await else {
+            panic!("not done");
+        };
+        assert_eq!(row(&f, m1).provider_id.as_str(), "m2");
+        assert_eq!(row(&f, m1).location, Location::Archive);
+        assert_eq!((counts.moved, counts.gone), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn an_id_held_by_another_row_is_gone() {
+        let f = fixture();
+        let m1 = seeded(&f, "m1", Location::Inbox).await;
+        let s1 = seeded(&f, "s1", Location::Sent).await;
+        f.provider.remove_from_box("m1");
+        let sent = row(&f, s1);
+
+        let ReconcileOutcome::Done(counts) = reconcile(&f, true).await else {
+            panic!("not done");
+        };
+        assert_eq!(row(&f, m1).provider_id.as_str(), "m1");
+        assert!(row(&f, m1).gone_since.is_some());
+        assert_eq!(row(&f, s1), sent);
+        assert_eq!((counts.moved, counts.gone), (0, 1));
     }
 }

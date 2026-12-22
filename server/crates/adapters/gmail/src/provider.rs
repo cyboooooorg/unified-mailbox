@@ -6,7 +6,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, FolderPath, Inventoried, InventoryComplete, Location, Move, ProviderMailId, TagKey,
+    AccountId, FolderPath, Inventoried, InventoryComplete, Located, Location, MessageKey, Move,
+    ProviderMailId, TagKey,
 };
 use ports::{
     FetchedMail, Inventory, ListScope, Listed, Listing, LockedIds, MailConnector, MailProvider,
@@ -345,7 +346,12 @@ impl MailProvider for GmailProvider {
         message::parse(self.account, id, &value, &labels, self.api.now())
     }
 
-    async fn locate(&self, id: &ProviderMailId) -> Result<Location, MailProviderError> {
+    // A Gmail id never changes, so the key is not needed.
+    async fn locate(
+        &self,
+        id: &ProviderMailId,
+        _key: Option<&MessageKey>,
+    ) -> Result<Located, MailProviderError> {
         let id_text = path_id(id)?;
         let mut request = RequestSpec::get(format!("{MESSAGES_PATH}/{id_text}"));
         request.query.push(("format".into(), "minimal".into()));
@@ -361,7 +367,10 @@ impl MailProvider for GmailProvider {
             .filter(|l| !is_system_id(l))
             .collect();
         let labels = self.labels.labels_of(&user_ids).await?;
-        Ok(message::location_of(&label_ids, &labels))
+        Ok(Located {
+            id: id.clone(),
+            location: message::location_of(&label_ids, &labels),
+        })
     }
 
     async fn move_to(

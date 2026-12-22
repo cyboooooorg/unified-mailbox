@@ -120,8 +120,12 @@ impl MailProvider for Gated {
     async fn tagged(&self) -> Result<ports::Tagged, MailProviderError> {
         self.inner.tagged().await
     }
-    async fn locate(&self, id: &ProviderMailId) -> Result<Location, MailProviderError> {
-        self.inner.locate(id).await
+    async fn locate(
+        &self,
+        id: &ProviderMailId,
+        key: Option<&domain::MessageKey>,
+    ) -> Result<domain::Located, MailProviderError> {
+        self.inner.locate(id, key).await
     }
     async fn locked_ids(&self) -> Result<ports::LockedIds, MailProviderError> {
         self.inner.locked_ids().await

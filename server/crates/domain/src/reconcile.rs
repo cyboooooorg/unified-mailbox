@@ -165,16 +165,34 @@ pub fn reconcile_step(stored: &Stored, seen: Option<&Seen>, absence: Absence) ->
     }
 }
 
+/// Where the provider has a mail now, and under which id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Located {
+    pub id: ProviderMailId,
+    pub location: Location,
+}
+
 /// The step for one stored mail after asking the provider where it is.
-pub fn located_step(stored: &Stored, located: Result<Location, Gone>) -> ReconcileStep {
+///
+/// `Nothing` when the id and the location are unchanged; otherwise an
+/// update of what differs, which also clears a gone mark.
+pub fn located_step(stored: &Stored, located: Result<Located, Gone>) -> ReconcileStep {
     match located {
-        Ok(location) if location == stored.location => ReconcileStep::Nothing,
-        Ok(location) => ReconcileStep::Update(MailUpdate {
-            review: rescued(&stored.location, &location),
-            location: Some(location),
-            gone: stored.is_gone().then_some(false),
-            ..MailUpdate::default()
-        }),
+        Ok(Located { id, location }) => {
+            let mut update = MailUpdate::default();
+            if location != stored.location {
+                update.review = rescued(&stored.location, &location);
+                update.location = Some(location);
+            }
+            if id != stored.provider_id {
+                update.provider_id = Some(id);
+            }
+            if update.is_empty() {
+                return ReconcileStep::Nothing;
+            }
+            update.gone = stored.is_gone().then_some(false);
+            ReconcileStep::Update(update)
+        }
         Err(Gone) if stored.is_gone() => ReconcileStep::Nothing,
         Err(Gone) => ReconcileStep::Update(MailUpdate {
             gone: Some(true),
@@ -705,11 +723,58 @@ mod tests {
         assert_eq!(reconcile_step(&m, None, a), ReconcileStep::Locate);
     }
 
+    fn at_same_id(m: &Stored, location: Location) -> Result<Located, Gone> {
+        Ok(Located {
+            id: m.provider_id.clone(),
+            location,
+        })
+    }
+
+    #[test]
+    fn located_under_a_new_id_updates_the_id() {
+        let m = mail("m1", None);
+        let located = Located {
+            id: id("m2"),
+            location: Location::Archive,
+        };
+        let u = update(located_step(&m, Ok(located)));
+        assert_eq!(u.provider_id, Some(id("m2")));
+        assert_eq!(u.location, Some(Location::Archive));
+    }
+
+    #[test]
+    fn located_in_place_under_a_new_id_updates_only_the_id() {
+        let m = mail("m1", None);
+        let located = Located {
+            id: id("m2"),
+            location: Location::Inbox,
+        };
+        assert_eq!(
+            update(located_step(&m, Ok(located))),
+            MailUpdate {
+                provider_id: Some(id("m2")),
+                ..MailUpdate::default()
+            }
+        );
+    }
+
+    #[test]
+    fn located_in_place_under_a_new_id_clears_gone() {
+        let mut m = mail("m1", None);
+        m.gone_since = Some(at(1));
+        let located = Located {
+            id: id("m2"),
+            location: Location::Inbox,
+        };
+        let u = update(located_step(&m, Ok(located)));
+        assert_eq!(u.gone, Some(false));
+    }
+
     #[test]
     fn located_same_is_nothing() {
         let m = stored(Location::Archive);
         assert_eq!(
-            located_step(&m, Ok(Location::Archive)),
+            located_step(&m, at_same_id(&m, Location::Archive)),
             ReconcileStep::Nothing
         );
     }
@@ -719,7 +784,7 @@ mod tests {
         let deep = Location::Folder(FolderPath::parse("Work/2026").unwrap());
         let shallow = Location::Folder(FolderPath::parse("Work").unwrap());
         let m = stored(shallow);
-        let u = update(located_step(&m, Ok(deep.clone())));
+        let u = update(located_step(&m, at_same_id(&m, deep.clone())));
         assert_eq!(u.location, Some(deep));
     }
 
@@ -727,7 +792,7 @@ mod tests {
     fn located_clears_gone_and_rescues() {
         let mut m = stored(Location::Junk);
         m.gone_since = Some(at(1));
-        let u = update(located_step(&m, Ok(Location::Inbox)));
+        let u = update(located_step(&m, at_same_id(&m, Location::Inbox)));
         assert_eq!(u.review, Some(Review::Rescued));
         assert_eq!(u.gone, Some(false));
     }

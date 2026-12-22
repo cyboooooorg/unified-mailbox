@@ -96,6 +96,7 @@ pub struct ActionResult {
 pub struct LockState {
     pub id: MailId,
     pub provider_id: ProviderMailId,
+    pub message_key: Option<MessageKey>,
     pub subject: String,
     /// The lock the server holds.
     pub locked: bool,

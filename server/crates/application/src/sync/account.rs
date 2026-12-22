@@ -1470,8 +1470,12 @@ pub(crate) mod tests {
             tagged
         }
 
-        async fn locate(&self, id: &ProviderMailId) -> Result<Location, MailProviderError> {
-            self.inner.locate(id).await
+        async fn locate(
+            &self,
+            id: &ProviderMailId,
+            key: Option<&domain::MessageKey>,
+        ) -> Result<domain::Located, MailProviderError> {
+            self.inner.locate(id, key).await
         }
 
         async fn locked_ids(&self) -> Result<ports::LockedIds, MailProviderError> {

@@ -9,6 +9,7 @@
 //!   mailbox's inventory (the full pass).
 //! - [`label_check`]: `LabelCheck`, the mailbox labels follow the stored
 //!   classifications (the full pass, after the inventory).
+//! - `locate`: where the mailbox has one stored mail now.
 //! - [`control`]: pause, manual sync and resync requests, and status.
 //! - [`reconcile`]: `Reconcile`, the database follows the mailbox.
 //! - [`resume`]: [`ResumePendingAction`], the actions a crash left
@@ -24,6 +25,7 @@ pub mod all;
 pub mod control;
 pub(crate) mod inventory;
 pub(crate) mod label_check;
+pub(crate) mod locate;
 pub(crate) mod locks;
 pub mod reconcile;
 pub mod resume;

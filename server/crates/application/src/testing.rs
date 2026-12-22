@@ -1239,8 +1239,12 @@ mod tests {
         ) -> Result<ports::FetchedMail, ports::MailProviderError> {
             self.0.fetch(id).await
         }
-        async fn locate(&self, id: &ProviderMailId) -> Result<Location, ports::MailProviderError> {
-            self.0.locate(id).await
+        async fn locate(
+            &self,
+            id: &ProviderMailId,
+            key: Option<&domain::MessageKey>,
+        ) -> Result<domain::Located, ports::MailProviderError> {
+            self.0.locate(id, key).await
         }
         async fn move_to(
             &self,
@@ -1456,22 +1460,49 @@ mod tests {
         fake.insert(fetched("m1", 1, Location::Inbox));
         fake.insert(fetched("m2", 2, Location::Inbox));
         let id = ProviderMailId::new("m1").unwrap();
-        assert_eq!(fake.locate(&id).await.unwrap(), Location::Inbox);
+        assert_eq!(
+            fake.locate(&id, None).await.unwrap().location,
+            Location::Inbox
+        );
         assert_eq!(fake.calls(), vec!["locate m1".to_owned()]);
         fake.set_box_location("m1", Location::Trash);
         fake.set_box_read("m1", true);
-        assert_eq!(fake.locate(&id).await.unwrap(), Location::Trash);
+        assert_eq!(
+            fake.locate(&id, None).await.unwrap().location,
+            Location::Trash
+        );
         assert_eq!(fake.mail("m1").unwrap().meta.is_read, Some(true));
         fake.fail_on("locate", ports::MailProviderError::NotFound);
-        assert!(fake.locate(&id).await.is_err());
+        assert!(fake.locate(&id, None).await.is_err());
         fake.remove_from_box("m2");
         assert!(fake.mail("m2").is_none());
         let gone = ProviderMailId::new("m2").unwrap();
         assert_eq!(
-            fake.locate(&gone).await.unwrap_err(),
+            fake.locate(&gone, None).await.unwrap_err(),
             ports::MailProviderError::NotFound
         );
         assert_eq!(fake.calls().len(), 4, "the box helpers record nothing");
+    }
+
+    #[tokio::test]
+    async fn fake_locate_finds_a_renamed_mail_by_its_key() {
+        use ports::MailProvider;
+        let fake = FakeMailProvider::new();
+        let mut mail = fetched("m1", 1, Location::Inbox);
+        let key = domain::MessageKey::new("<a@example.test>").unwrap();
+        mail.message_key = Some(key.clone());
+        fake.insert(mail);
+        fake.add_tag("m1", "work");
+        fake.change_id("m1", "m2");
+
+        let old = ProviderMailId::new("m1").unwrap();
+        let found = fake.locate(&old, Some(&key)).await.unwrap();
+        assert_eq!(found.id.as_str(), "m2");
+        assert_eq!(fake.tags("m2"), ["work"]);
+        assert_eq!(
+            fake.locate(&old, None).await.unwrap_err(),
+            ports::MailProviderError::NotFound
+        );
     }
 
     #[tokio::test]
@@ -2267,6 +2298,21 @@ impl FakeMailProvider {
             .push(tag.to_owned());
     }
 
+    /// Renames a stored mail without recording a call: a provider that
+    /// changes the id on a move. Its extra tags follow.
+    pub fn change_id(&self, old: &str, new: &str) {
+        let mut state = self.0.lock().unwrap();
+        let mail = state
+            .mails
+            .iter_mut()
+            .find(|m| m.meta.provider_id.as_str() == old)
+            .expect("change_id: unknown mail");
+        mail.meta.provider_id = ProviderMailId::new(new).unwrap();
+        if let Some(tags) = state.extra_tags.remove(old) {
+            state.extra_tags.insert(new.to_owned(), tags);
+        }
+    }
+
     /// Every tag a stored mail carries, main and extra, sorted.
     pub fn tags(&self, id: &str) -> Vec<String> {
         let state = self.0.lock().unwrap();
@@ -2447,10 +2493,29 @@ impl ports::MailProvider for FakeMailProvider {
         state.find(id).cloned()
     }
 
-    async fn locate(&self, id: &ProviderMailId) -> Result<Location, ports::MailProviderError> {
+    async fn locate(
+        &self,
+        id: &ProviderMailId,
+        key: Option<&domain::MessageKey>,
+    ) -> Result<domain::Located, ports::MailProviderError> {
         let mut state = self.0.lock().unwrap();
         state.enter(format!("locate {}", id.as_str()))?;
-        Ok(state.find(id)?.meta.location.clone())
+        let mail = state
+            .mails
+            .iter()
+            .find(|m| &m.meta.provider_id == id)
+            .or_else(|| {
+                let key = key?;
+                state
+                    .mails
+                    .iter()
+                    .find(|m| m.message_key.as_ref() == Some(key))
+            })
+            .ok_or(ports::MailProviderError::NotFound)?;
+        Ok(domain::Located {
+            id: mail.meta.provider_id.clone(),
+            location: mail.meta.location.clone(),
+        })
     }
 
     async fn move_to(
@@ -3121,6 +3186,7 @@ impl MailRepository for InMemoryMails {
             states.push(ports::LockState {
                 id: *id,
                 provider_id: provider_id.clone(),
+                message_key: now.message_key.clone(),
                 subject: mail.meta.subject.clone(),
                 locked,
                 locked_remote,

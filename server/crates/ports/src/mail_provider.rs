@@ -16,8 +16,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, EmailAddress, FolderPath, Inventoried, InventoryComplete, Location, MailMeta,
-    MessageKey, Move, ProviderMailId, TagKey,
+    AccountId, EmailAddress, FolderPath, Inventoried, InventoryComplete, Located, Location,
+    MailMeta, MessageKey, Move, ProviderMailId, TagKey,
 };
 use thiserror::Error;
 
@@ -214,9 +214,15 @@ pub trait MailProvider: Send + Sync {
     /// Reads one mail in full.
     async fn fetch(&self, id: &ProviderMailId) -> Result<FetchedMail, MailProviderError>;
 
-    /// Where the mail is now. `NotFound` when the provider no longer has
-    /// it. Outlook and IMAP may need the message key (#27, #28).
-    async fn locate(&self, id: &ProviderMailId) -> Result<Location, MailProviderError>;
+    /// Where the mail is now, looked up by `id` and, on a provider where
+    /// ids change (Outlook, IMAP: #27, #28), by the message `key`.
+    /// `NotFound` when neither finds the mail. [`Located::id`] may differ
+    /// from `id`, and the caller stores it.
+    async fn locate(
+        &self,
+        id: &ProviderMailId,
+        key: Option<&MessageKey>,
+    ) -> Result<Located, MailProviderError>;
 
     /// Moves a mail. `from` is where the caller knows it sits (its stored
     /// location); the adapter does not read the mail first.

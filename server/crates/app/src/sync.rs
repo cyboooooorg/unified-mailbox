@@ -349,7 +349,11 @@ pub(crate) mod tests {
             })
         }
 
-        async fn locate(&self, _id: &ProviderMailId) -> Result<Location, MailProviderError> {
+        async fn locate(
+            &self,
+            _id: &ProviderMailId,
+            _key: Option<&domain::MessageKey>,
+        ) -> Result<domain::Located, MailProviderError> {
             Err(MailProviderError::NotFound)
         }
 
