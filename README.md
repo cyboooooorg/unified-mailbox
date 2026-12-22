@@ -747,8 +747,8 @@ the server. Withdraw it yourself, on the
 account, or in [My Apps](https://myapps.microsoft.com/) for a work
 account.
 
-The connection has not been tried against a real Microsoft registration
-yet. The adapter is described in
+Connecting and reading have been tried on a personal account. A work or
+school account has not been tried yet. The adapter is described in
 [its README](server/crates/adapters/outlook/README.md).
 
 ### Accounts

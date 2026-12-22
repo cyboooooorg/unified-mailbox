@@ -95,7 +95,8 @@ connected again.
 Every Graph request sends `Prefer: IdType="ImmutableId"`, so a mail keeps
 its id when it moves between folders of the same mailbox. An id still
 changes on a move to an archive mailbox or an export and re-import, and
-Microsoft does not say whether personal accounts support immutable ids.
+Microsoft does not say whether personal accounts support immutable ids;
+tried on one, a mail kept its id when moved to the archive and back.
 The `Message-ID` header (`internetMessageId`) is therefore the fallback:
 when `locate` gets a 404 for the id, it looks the key up.
 
