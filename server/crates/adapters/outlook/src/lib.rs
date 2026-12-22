@@ -1,8 +1,9 @@
 //! Mail provider adapter over Microsoft Graph.
 //!
 //! This part holds the configuration, the HTTP core every call goes
-//! through (retries and error mapping), and the access tokens with the
-//! rotation of the refresh token behind them.
+//! through (retries and error mapping), the access tokens with the
+//! rotation of the refresh token behind them, and the OAuth connection of
+//! an account.
 
 // Removed once the provider uses every item (Task 9).
 #![allow(dead_code)]
@@ -11,10 +12,40 @@ mod config;
 mod credentials;
 mod error;
 mod http;
+mod oauth;
 mod token;
+
+use std::fmt;
+use std::sync::Arc;
+
+use ports::Clock;
 
 pub use config::{OutlookConfig, REDIRECT_PATH};
 pub use credentials::StoredCredentials;
 pub use error::ClientBuildError;
 /// Re-exported so that `app` parses its URLs without its own `reqwest`.
 pub use reqwest::Url;
+
+use crate::http::Api;
+
+/// Connects Outlook accounts. Holds one HTTP client and the access tokens
+/// of every account it serves.
+pub struct OutlookConnector {
+    api: Api,
+}
+
+impl OutlookConnector {
+    /// Builds the HTTP client once, with the configured timeout.
+    pub fn new(config: OutlookConfig, clock: Arc<dyn Clock>) -> Result<Self, ClientBuildError> {
+        Ok(Self {
+            api: Api::new(config, clock)?,
+        })
+    }
+}
+
+/// Shows nothing of the configuration or the tokens.
+impl fmt::Debug for OutlookConnector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutlookConnector").finish_non_exhaustive()
+    }
+}
