@@ -124,7 +124,7 @@ async fn callback_exchange_does_not_log_the_code_state_or_verifier() {
         states.push(state.split('&').next().unwrap().to_owned());
     }
     oauth.push_exchange(Err(ports::MailProviderError::Rejected {
-        detail: "gmail_scope_missing".to_owned(),
+        detail: ports::SCOPE_MISSING.to_owned(),
     }));
     oauth.push_exchange(Ok(ports::ConnectedAccount {
         email: domain::EmailAddress::parse("alice@example.com").unwrap(),

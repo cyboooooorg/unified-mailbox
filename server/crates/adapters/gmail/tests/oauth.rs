@@ -105,7 +105,7 @@ async fn exchange_without_modify_scope_is_rejected() {
     assert_eq!(
         result.unwrap_err(),
         MailProviderError::Rejected {
-            detail: "gmail_scope_missing".into()
+            detail: ports::SCOPE_MISSING.into()
         }
     );
     assert_eq!(calls(&env.server, PROFILE_PATH).await, 0);

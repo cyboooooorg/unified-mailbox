@@ -179,6 +179,10 @@ pub trait MailConnector: Send + Sync {
     ) -> Result<Arc<dyn MailProvider>, MailProviderError>;
 }
 
+/// The `Rejected` detail of [`OAuthConnector::exchange`] when the user
+/// did not grant a required permission.
+pub const SCOPE_MISSING: &str = "scope_missing";
+
 /// Connects an account through OAuth with PKCE.
 #[async_trait]
 pub trait OAuthConnector: Send + Sync {
@@ -187,7 +191,8 @@ pub trait OAuthConnector: Send + Sync {
     fn authorize_url(&self, state: &str, code_challenge: &str) -> String;
 
     /// Trades the authorization code for the account's address and
-    /// credentials.
+    /// credentials. A grant that lacks a required permission is
+    /// `Rejected` with [`SCOPE_MISSING`].
     async fn exchange(
         &self,
         code: &str,

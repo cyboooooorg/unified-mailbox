@@ -2,7 +2,10 @@ use std::time::Duration;
 
 use domain::{AuditAction, AuditEntry, ConnectOutcome, Event, ProviderKind, Resource};
 use futures_util::future::{Either, select};
-use ports::{MailProviderError, OAuthConnector, ProviderCredentials, RepositoryError, Upserted};
+use ports::{
+    MailProviderError, OAuthConnector, ProviderCredentials, RepositoryError, SCOPE_MISSING,
+    Upserted,
+};
 
 use crate::Deps;
 
@@ -29,8 +32,9 @@ impl FinishConnect {
     ///
     /// 1. The `state` must name a pending entry of this provider, else
     ///    `Expired`. The entry is consumed: a second callback is expired.
-    /// 2. An `error` is `Denied` (`access_denied`) or `Failed`; no code
-    ///    either is `Failed`.
+    /// 2. An `error` is `Denied` when the consent was refused
+    ///    (`access_denied`, `consent_required`, `interaction_required`),
+    ///    else `Failed`; no code either is `Failed`.
     /// 3. The code is exchanged once.
     /// 4. A reconnect whose account is gone is `Failed`, one granted for
     ///    another address `AccountMismatch`; nothing is written, and the
@@ -57,7 +61,11 @@ impl FinishConnect {
             return Ok(logged(provider, ConnectOutcome::Expired));
         };
         if let Some(error) = params.error {
-            let outcome = if error == "access_denied" {
+            let refused = matches!(
+                error.as_str(),
+                "access_denied" | "consent_required" | "interaction_required"
+            );
+            let outcome = if refused {
                 ConnectOutcome::Denied
             } else {
                 ConnectOutcome::Failed
@@ -76,7 +84,7 @@ impl FinishConnect {
             Err(err) => {
                 let outcome = match &err {
                     MailProviderError::Unavailable { .. } => ConnectOutcome::Unavailable,
-                    MailProviderError::Rejected { detail } if detail == "gmail_scope_missing" => {
+                    MailProviderError::Rejected { detail } if detail == SCOPE_MISSING => {
                         ConnectOutcome::ScopeMissing
                     }
                     _ => ConnectOutcome::Failed,

@@ -478,14 +478,19 @@ mod tests {
     // FinishConnect: the provider's answer
 
     #[tokio::test]
-    async fn access_denied_is_denied() {
-        let f = fixture();
-        let state = f.start().await;
-        let outcome = f
-            .finish(callback(Some(&state), None, Some("access_denied")))
-            .await;
-        assert_eq!(outcome.unwrap(), ConnectOutcome::Denied);
-        assert!(f.oauth.exchanges().is_empty());
+    async fn a_refused_consent_is_denied() {
+        for (error, expected) in [
+            ("access_denied", ConnectOutcome::Denied),
+            ("consent_required", ConnectOutcome::Denied),
+            ("interaction_required", ConnectOutcome::Denied),
+            ("server_error", ConnectOutcome::Failed),
+        ] {
+            let f = fixture();
+            let state = f.start().await;
+            let outcome = f.finish(callback(Some(&state), None, Some(error))).await;
+            assert_eq!(outcome.unwrap(), expected, "{error}");
+            assert!(f.oauth.exchanges().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -536,7 +541,7 @@ mod tests {
     #[tokio::test]
     async fn exchange_scope_missing_is_scope_missing() {
         let outcome = outcome_of_exchange_error(MailProviderError::Rejected {
-            detail: "gmail_scope_missing".into(),
+            detail: ports::SCOPE_MISSING.into(),
         })
         .await;
         assert_eq!(outcome, ConnectOutcome::ScopeMissing);
