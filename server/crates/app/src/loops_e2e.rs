@@ -37,8 +37,8 @@ use domain::{
     TagKey,
 };
 use ports::{
-    AccountRepository, FetchedMail, ListScope, Listing, MailConnector, MailProvider,
-    MailProviderError, ProviderCredentials, Secret, Upserted,
+    AccountRepository, CredentialsSink, FetchedMail, ListScope, Listing, MailConnector,
+    MailProvider, MailProviderError, ProviderCredentials, Secret, Upserted,
 };
 use sqlx::SqlitePool;
 use tokio::sync::{Notify, watch};
@@ -117,11 +117,15 @@ impl MailProvider for Gated {
     async fn set_read(&self, id: &ProviderMailId, read: bool) -> Result<(), MailProviderError> {
         self.inner.set_read(id, read).await
     }
-    async fn tagged(&self) -> Result<ports::Tagged, MailProviderError> {
-        self.inner.tagged().await
+    async fn tagged(&self, keys: &[TagKey]) -> Result<ports::Tagged, MailProviderError> {
+        self.inner.tagged(keys).await
     }
-    async fn locate(&self, id: &ProviderMailId) -> Result<Location, MailProviderError> {
-        self.inner.locate(id).await
+    async fn locate(
+        &self,
+        id: &ProviderMailId,
+        key: Option<&domain::MessageKey>,
+    ) -> Result<domain::Located, MailProviderError> {
+        self.inner.locate(id, key).await
     }
     async fn locked_ids(&self) -> Result<ports::LockedIds, MailProviderError> {
         self.inner.locked_ids().await
@@ -151,6 +155,7 @@ impl MailConnector for Routing {
         &self,
         account: AccountId,
         _credentials: ProviderCredentials,
+        _sink: Arc<dyn CredentialsSink>,
     ) -> Result<Arc<dyn MailProvider>, MailProviderError> {
         self.opens.lock().unwrap().push(account);
         let provider = self.providers.lock().unwrap().get(&account).cloned();

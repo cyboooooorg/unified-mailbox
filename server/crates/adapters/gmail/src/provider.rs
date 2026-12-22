@@ -6,11 +6,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, FolderPath, Inventoried, InventoryComplete, Location, Move, ProviderMailId, TagKey,
+    AccountId, FolderPath, Inventoried, InventoryComplete, Located, Location, MessageKey, Move,
+    ProviderMailId, TagKey,
 };
 use ports::{
-    FetchedMail, Inventory, ListScope, Listed, Listing, LockedIds, MailConnector, MailProvider,
-    MailProviderError, ProviderCredentials, Secret, Tagged,
+    CredentialsSink, FetchedMail, Inventory, ListScope, Listed, Listing, LockedIds, MailConnector,
+    MailProvider, MailProviderError, ProviderCredentials, Secret, Tagged,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -51,11 +52,13 @@ fn path_id(id: &ProviderMailId) -> Result<&str, MailProviderError> {
 
 #[async_trait]
 impl MailConnector for GmailConnector {
-    /// Reads the credentials; no network call.
+    /// Reads the credentials; no network call. A Google refresh
+    /// token does not change when it is used: the sink is ignored.
     async fn open(
         &self,
         account: AccountId,
         credentials: ProviderCredentials,
+        _sink: Arc<dyn CredentialsSink>,
     ) -> Result<Arc<dyn MailProvider>, MailProviderError> {
         let stored = StoredCredentials::from_provider(&credentials)?;
         Ok(Arc::new(GmailProvider::new(
@@ -345,7 +348,12 @@ impl MailProvider for GmailProvider {
         message::parse(self.account, id, &value, &labels, self.api.now())
     }
 
-    async fn locate(&self, id: &ProviderMailId) -> Result<Location, MailProviderError> {
+    // A Gmail id never changes, so the key is not needed.
+    async fn locate(
+        &self,
+        id: &ProviderMailId,
+        _key: Option<&MessageKey>,
+    ) -> Result<Located, MailProviderError> {
         let id_text = path_id(id)?;
         let mut request = RequestSpec::get(format!("{MESSAGES_PATH}/{id_text}"));
         request.query.push(("format".into(), "minimal".into()));
@@ -361,7 +369,10 @@ impl MailProvider for GmailProvider {
             .filter(|l| !is_system_id(l))
             .collect();
         let labels = self.labels.labels_of(&user_ids).await?;
-        Ok(message::location_of(&label_ids, &labels))
+        Ok(Located {
+            id: id.clone(),
+            location: message::location_of(&label_ids, &labels),
+        })
     }
 
     async fn move_to(
@@ -476,7 +487,8 @@ impl MailProvider for GmailProvider {
         }
     }
 
-    async fn tagged(&self) -> Result<Tagged, MailProviderError> {
+    // The tool's labels can be listed, so the live keys are not needed.
+    async fn tagged(&self, _: &[TagKey]) -> Result<Tagged, MailProviderError> {
         // One set per tag label, filled as its pages arrive: each id is
         // held once, never a whole label's list besides.
         let mut keys: Vec<(String, HashSet<ProviderMailId>)> = Vec::new();

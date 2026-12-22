@@ -16,11 +16,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, EmailAddress, FolderPath, Inventoried, InventoryComplete, Location, MailMeta,
-    MessageKey, Move, ProviderMailId, TagKey,
+    AccountId, EmailAddress, FolderPath, Inventoried, InventoryComplete, Located, Location,
+    MailMeta, MessageKey, Move, ProviderMailId, TagKey,
 };
 use thiserror::Error;
 
+use crate::devices::RepositoryError;
 use crate::secret::Secret;
 
 /// What an account needs to reach its mailbox, opaque to the application:
@@ -169,15 +170,38 @@ pub enum MailProviderError {
     Failed { detail: String },
 }
 
+/// Where a provider writes back credentials its service rotated, for the
+/// next [`MailConnector::open`] to read.
+#[async_trait]
+pub trait CredentialsSink: Send + Sync {
+    /// Replaces `previous` by `new`. `previous` is the last value known to
+    /// be stored, which may be older than the last one held; `false` when
+    /// something else is stored, and nothing is written.
+    async fn store(
+        &self,
+        account: AccountId,
+        previous: &ProviderCredentials,
+        new: &ProviderCredentials,
+    ) -> Result<bool, RepositoryError>;
+}
+
 /// Builds the [`MailProvider`] of an account from its credentials.
 #[async_trait]
 pub trait MailConnector: Send + Sync {
+    /// `credentials` are those just read from the store; `sink` receives
+    /// their replacement when the service rotates them. An adapter whose
+    /// credentials never change ignores it.
     async fn open(
         &self,
         account: AccountId,
         credentials: ProviderCredentials,
+        sink: Arc<dyn CredentialsSink>,
     ) -> Result<Arc<dyn MailProvider>, MailProviderError>;
 }
+
+/// The `Rejected` detail of [`OAuthConnector::exchange`] when the user
+/// did not grant a required permission.
+pub const SCOPE_MISSING: &str = "scope_missing";
 
 /// Connects an account through OAuth with PKCE.
 #[async_trait]
@@ -187,7 +211,8 @@ pub trait OAuthConnector: Send + Sync {
     fn authorize_url(&self, state: &str, code_challenge: &str) -> String;
 
     /// Trades the authorization code for the account's address and
-    /// credentials.
+    /// credentials. A grant that lacks a required permission is
+    /// `Rejected` with [`SCOPE_MISSING`].
     async fn exchange(
         &self,
         code: &str,
@@ -214,9 +239,15 @@ pub trait MailProvider: Send + Sync {
     /// Reads one mail in full.
     async fn fetch(&self, id: &ProviderMailId) -> Result<FetchedMail, MailProviderError>;
 
-    /// Where the mail is now. `NotFound` when the provider no longer has
-    /// it. Outlook and IMAP may need the message key (#27, #28).
-    async fn locate(&self, id: &ProviderMailId) -> Result<Location, MailProviderError>;
+    /// Where the mail is now, looked up by `id` and, on a provider where
+    /// ids change (Outlook, IMAP: #27, #28), by the message `key`.
+    /// `NotFound` when neither finds the mail. [`Located::id`] may differ
+    /// from `id`, and the caller stores it.
+    async fn locate(
+        &self,
+        id: &ProviderMailId,
+        key: Option<&MessageKey>,
+    ) -> Result<Located, MailProviderError>;
 
     /// Moves a mail. `from` is where the caller knows it sits (its stored
     /// location); the adapter does not read the mail first.
@@ -278,6 +309,10 @@ pub trait MailProvider: Send + Sync {
     /// inbox, archive, spam and trash; the caller tells live keys from
     /// the label of a deleted tag.
     ///
+    /// `keys` are the keys of the live tags. An adapter may list only
+    /// those (Outlook: it cannot enumerate the labels in use), or ignore
+    /// them and list every tool label it has (Gmail).
+    ///
     /// Every adapter lists per tool label (Gmail: a label; Outlook: a
     /// category; IMAP: a keyword or a folder) and returns one set per
     /// label read, the mails under it each once. A label with no mail
@@ -290,7 +325,7 @@ pub trait MailProvider: Send + Sync {
     /// and logged as a warning, without mail ids, and `complete` is
     /// `false`: a mail absent from such a listing may carry
     /// a tag, and the caller concludes nothing for it.
-    async fn tagged(&self) -> Result<Tagged, MailProviderError>;
+    async fn tagged(&self, keys: &[TagKey]) -> Result<Tagged, MailProviderError>;
 
     /// The ids of the locked mails, wherever they are: inbox, archive,
     /// spam and trash.

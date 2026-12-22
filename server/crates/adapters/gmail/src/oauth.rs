@@ -4,7 +4,9 @@
 
 use async_trait::async_trait;
 use domain::EmailAddress;
-use ports::{ConnectedAccount, MailProviderError, OAuthConnector, ProviderCredentials};
+use ports::{
+    ConnectedAccount, MailProviderError, OAuthConnector, ProviderCredentials, SCOPE_MISSING,
+};
 
 use crate::http::RequestSpec;
 use crate::{GmailConnector, StoredCredentials};
@@ -55,7 +57,7 @@ impl OAuthConnector for GmailConnector {
             .await?;
         let scope = token.scope.unwrap_or_default();
         if !scope.split_whitespace().any(|s| s == SCOPE) {
-            return Err(rejected("gmail_scope_missing"));
+            return Err(rejected(SCOPE_MISSING));
         }
         let refresh_token = token
             .refresh_token

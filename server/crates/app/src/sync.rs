@@ -342,14 +342,18 @@ pub(crate) mod tests {
             Err(MailProviderError::NotFound)
         }
 
-        async fn tagged(&self) -> Result<ports::Tagged, MailProviderError> {
+        async fn tagged(&self, _: &[TagKey]) -> Result<ports::Tagged, MailProviderError> {
             Ok(ports::Tagged {
                 keys: Vec::new(),
                 complete: true,
             })
         }
 
-        async fn locate(&self, _id: &ProviderMailId) -> Result<Location, MailProviderError> {
+        async fn locate(
+            &self,
+            _id: &ProviderMailId,
+            _key: Option<&domain::MessageKey>,
+        ) -> Result<domain::Located, MailProviderError> {
             Err(MailProviderError::NotFound)
         }
 

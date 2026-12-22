@@ -25,6 +25,7 @@ futures-util.workspace = true
 getrandom.workspace = true
 gmail.workspace = true
 http-api.workspace = true
+outlook.workspace = true
 ports.workspace = true
 sqlite.workspace = true
 async-trait.workspace = true

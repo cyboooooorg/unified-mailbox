@@ -69,6 +69,8 @@ pub enum Inserted {
 pub struct PendingMail {
     pub id: MailId,
     pub provider_id: ProviderMailId,
+    /// Finds the mail again when the provider gave it a new id.
+    pub message_key: Option<MessageKey>,
     /// Where the mail was stored, to look it up again.
     pub location: Location,
     /// The tag it was sorted into: a pending row always has a live one.
@@ -96,6 +98,7 @@ pub struct ActionResult {
 pub struct LockState {
     pub id: MailId,
     pub provider_id: ProviderMailId,
+    pub message_key: Option<MessageKey>,
     pub subject: String,
     /// The lock the server holds.
     pub locked: bool,

@@ -10,6 +10,7 @@ use domain::{
 use ports::{LockState, MailProvider, MailProviderError, RepositoryError, StopSignal};
 use tracing::{info, warn};
 
+use super::locate::locate_row;
 use crate::Deps;
 use crate::settings::EffectiveMode;
 
@@ -36,7 +37,8 @@ pub(crate) enum LockOutcome {
 /// is dry-run. A cut listing never unlocks a mail. A locked mail absent
 /// from a complete listing is located first: an unlock is taken only
 /// when the mailbox still has the mail; when it does not, the row is
-/// marked gone and keeps its lock. At most [`LOCATE_PER_PASS`] mails
+/// marked gone and keeps its lock. A mail found under a new id that the
+/// listing holds is still locked; the new id is not written here. At most [`LOCATE_PER_PASS`] mails
 /// are located per pass, the others wait for the next one. Rows are read once: a
 /// lock changed meanwhile fails the compare-and-set and wins, and the
 /// mirror catches up on the next pass. Logs carry codes, never a mail id
@@ -112,7 +114,23 @@ impl MirrorLocks {
                             continue;
                         }
                         located += 1;
-                        match provider.locate(&row.provider_id).await {
+                        let found = locate_row(
+                            deps,
+                            account.id,
+                            provider,
+                            &row.provider_id,
+                            row.message_key.as_ref(),
+                        )
+                        .await?;
+                        match found {
+                            // Listed under its new id: still locked. The
+                            // reconciliation or the inventory writes it.
+                            Ok(located)
+                                if located.id != row.provider_id
+                                    && in_box.contains(&located.id) =>
+                            {
+                                continue;
+                            }
                             Ok(_) => {}
                             Err(MailProviderError::NotFound) => {
                                 if deps
@@ -223,4 +241,88 @@ impl MirrorLocks {
 /// The two lock columns as read.
 fn state(row: &LockState) -> (bool, bool) {
     (row.locked, row.locked_remote)
+}
+
+#[cfg(test)]
+mod tests {
+    use domain::{AuditAction, Location, MailId, MessageKey};
+
+    use super::*;
+    use crate::sync::account::tests::{Fixture, hours, row, seed_keyed, t0};
+    use crate::testing::StopFlag;
+
+    /// A mail locked on both sides, which the box then renames `m2`.
+    async fn renamed(locked_in_box: bool) -> (Fixture, MailId) {
+        let f = crate::sync::account::tests::fixture();
+        let key = MessageKey::new("<a@example.test>").unwrap();
+        let id = seed_keyed(
+            &f,
+            "m1",
+            Location::Inbox,
+            t0() - hours(1),
+            Some(false),
+            None,
+            Some(key),
+        )
+        .await;
+        f.mails.set_lock(id, true, true);
+        f.provider.change_id("m1", "m2");
+        f.provider.set_box_lock("m2", locked_in_box);
+        (f, id)
+    }
+
+    async fn mirror(f: &Fixture) {
+        MirrorLocks::new(f.deps.clone())
+            .execute(&f.account, f.provider.as_ref(), &StopFlag::new())
+            .await
+            .unwrap();
+    }
+
+    fn lock_actions(f: &Fixture) -> Vec<AuditAction> {
+        f.mails
+            .audit()
+            .into_iter()
+            .map(|e| e.action)
+            .filter(|a| matches!(a, AuditAction::Locked | AuditAction::Unlocked))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_locked_mail_under_a_new_id_stays_locked() {
+        let (f, id) = renamed(true).await;
+        mirror(&f).await;
+        assert_eq!(f.mails.lock(id), (true, true));
+        assert_eq!(row(&f, id).gone_since, None);
+        assert_eq!(row(&f, id).provider_id.as_str(), "m1");
+        assert_eq!(lock_actions(&f), []);
+    }
+
+    #[tokio::test]
+    async fn a_mail_unlocked_under_a_new_id_is_unlocked() {
+        let (f, id) = renamed(false).await;
+        mirror(&f).await;
+        assert_eq!(f.mails.lock(id), (false, false));
+        assert_eq!(row(&f, id).gone_since, None);
+        assert_eq!(lock_actions(&f), [AuditAction::Unlocked]);
+    }
+
+    #[tokio::test]
+    async fn a_locked_mail_whose_sent_copy_is_left_is_gone_not_unlocked() {
+        let f = crate::sync::account::tests::fixture();
+        let mut ids = Vec::new();
+        for (id, location) in [("m1", Location::Inbox), ("s1", Location::Sent)] {
+            let key = MessageKey::new("<a@example.test>").unwrap();
+            let received = t0() - hours(1);
+            ids.push(seed_keyed(&f, id, location, received, Some(false), None, Some(key)).await);
+        }
+        f.mails.set_lock(ids[0], true, true);
+        f.provider.remove_from_box("m1");
+
+        mirror(&f).await;
+
+        assert!(row(&f, ids[0]).gone_since.is_some());
+        assert_eq!(f.mails.lock(ids[0]), (true, true));
+        assert_eq!(row(&f, ids[1]).gone_since, None);
+        assert_eq!(lock_actions(&f), []);
+    }
 }

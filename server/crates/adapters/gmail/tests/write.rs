@@ -5,6 +5,7 @@ mod common;
 
 use std::sync::Arc;
 
+use application::testing::RecordingSink;
 use common::*;
 use domain::{AccountId, FolderPath, Location, Move, ProviderMailId, TagKey};
 use ports::{MailConnector, MailProvider, MailProviderError};
@@ -19,7 +20,11 @@ const MESSAGES: &str = "/gmail/v1/users/me/messages";
 async fn open(env: &Env) -> Arc<dyn MailProvider> {
     mount_token(&env.server).await;
     env.connector
-        .open(AccountId::new(1), credentials())
+        .open(
+            AccountId::new(1),
+            credentials(),
+            Arc::new(RecordingSink::new()),
+        )
         .await
         .unwrap()
 }

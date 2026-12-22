@@ -1,14 +1,16 @@
 //! Finishing the actions a crash left `pending`.
 
-use domain::{AccountId, ActionOrigin, ActionStatus, Actor, Location, Move};
+use domain::{AccountId, ActionOrigin, ActionStatus, Actor, Location, Move, ProviderMailId};
 use ports::{
-    ActionResult, MailProvider, MailProviderError, PendingMail, RecordError, RepositoryError,
+    ActionResult, FetchedMail, MailProvider, MailProviderError, PendingMail, RecordError,
+    RepositoryError,
 };
 use tracing::warn;
 
 use crate::Deps;
 use crate::mails::apply::{apply_action, location_entry};
 use crate::settings::EffectiveMode;
+use crate::sync::locate::locate_row;
 
 /// How a resumed row ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,7 +33,8 @@ pub enum ResumeError {
 }
 
 /// Applies the move a crash left `pending` for one stored mail, unless
-/// the user changed the mail since.
+/// the user changed the mail since. A mail the provider gave a new id is
+/// found again by its message key.
 pub struct ResumePendingAction(Deps);
 
 impl ResumePendingAction {
@@ -62,21 +65,18 @@ impl ResumePendingAction {
             return Ok(Resumed::Simulated);
         }
 
-        let fetched = match provider.fetch(&row.provider_id).await {
-            Ok(fetched) => fetched,
-            Err(MailProviderError::NotFound) => {
-                warn!(mail = %row.id, code = "pending_not_found", "pending mail not found");
-                let result = result_of(
-                    deps,
-                    ActionStatus::Failed,
-                    row.location.clone(),
-                    row.provider_id.clone(),
-                    None,
-                );
-                self.record(&row, result, None).await?;
-                return Ok(Resumed::Failed);
-            }
-            Err(error) => return Err(ResumeError::Provider(error)),
+        let Some((provider_id, fetched)) = self.fetch_pending(provider, account, &row).await?
+        else {
+            warn!(mail = %row.id, code = "pending_not_found", "pending mail not found");
+            let result = result_of(
+                deps,
+                ActionStatus::Failed,
+                row.location.clone(),
+                row.provider_id.clone(),
+                None,
+            );
+            self.record(&row, result, None).await?;
+            return Ok(Resumed::Failed);
         };
 
         let current = fetched.meta.location;
@@ -100,7 +100,7 @@ impl ResumePendingAction {
             target
         };
         let mut applied =
-            apply_action(provider, &row.provider_id, &current, &row.category, planned).await;
+            apply_action(provider, &provider_id, &current, &row.category, planned).await;
         if let Some(code) = blocked
             && applied.status == ActionStatus::Applied
         {
@@ -141,6 +141,37 @@ impl ResumePendingAction {
         })
     }
 
+    /// The pending row's mail and the id the mailbox has it under now,
+    /// `None` when the mailbox no longer has it.
+    async fn fetch_pending(
+        &self,
+        provider: &dyn MailProvider,
+        account: AccountId,
+        row: &PendingMail,
+    ) -> Result<Option<(ProviderMailId, FetchedMail)>, ResumeError> {
+        match provider.fetch(&row.provider_id).await {
+            Ok(fetched) => return Ok(Some((row.provider_id.clone(), fetched))),
+            Err(MailProviderError::NotFound) => {}
+            Err(error) => return Err(ResumeError::Provider(error)),
+        }
+        let Some(key) = row.message_key.as_ref() else {
+            return Ok(None);
+        };
+        let located = locate_row(&self.0, account, provider, &row.provider_id, Some(key))
+            .await
+            .map_err(ResumeError::Storage)?;
+        let id = match located {
+            Ok(located) => located.id,
+            Err(MailProviderError::NotFound) => return Ok(None),
+            Err(error) => return Err(ResumeError::Provider(error)),
+        };
+        match provider.fetch(&id).await {
+            Ok(fetched) => Ok(Some((id, fetched))),
+            Err(MailProviderError::NotFound) => Ok(None),
+            Err(error) => Err(ResumeError::Provider(error)),
+        }
+    }
+
     async fn record(
         &self,
         row: &PendingMail,
@@ -162,7 +193,7 @@ fn result_of(
     deps: &Deps,
     status: ActionStatus,
     location: Location,
-    provider_id: domain::ProviderMailId,
+    provider_id: ProviderMailId,
     review: Option<domain::Review>,
 ) -> ActionResult {
     ActionResult {
@@ -192,12 +223,11 @@ mod tests {
     use std::sync::Arc;
 
     use chrono::{DateTime, TimeZone, Utc};
-    use domain::PlannedAction;
+    use domain::{AiOutcome, MessageKey, PlannedAction};
     use domain::{
-        AuditAction, Budget, EmailAddress, MailId, Mode, ProviderMailId, Review, SpamConfidence,
-        SpamPolicy, TagKey,
+        AuditAction, Budget, EmailAddress, MailId, Mode, Review, SpamConfidence, SpamPolicy, TagKey,
     };
-    use ports::FetchedMail;
+    use ports::{MailRepository, NewMail};
 
     use super::*;
     use crate::MailFailures;
@@ -322,6 +352,7 @@ mod tests {
             let row = PendingMail {
                 id: MailId::new(7),
                 provider_id: pid("m1"),
+                message_key: None,
                 location: stored,
                 category: TagKey::from_stored("work").unwrap(),
                 action,
@@ -337,6 +368,24 @@ mod tests {
                 .execute(self.provider.as_ref(), AccountId::new(1), row)
                 .await
         }
+    }
+
+    fn key() -> MessageKey {
+        MessageKey::new("<k1@example.test>").unwrap()
+    }
+
+    /// A pending archive of `m1` with a key, whose mail the box now has
+    /// as `m2` at `location`.
+    fn changed_id(location: Location) -> (Fixture, PendingMail) {
+        let f = fixture(location);
+        let mut mail = f.provider.mail("m1").unwrap();
+        mail.message_key = Some(key());
+        f.provider.remove_from_box("m1");
+        f.provider.insert(mail);
+        f.provider.change_id("m1", "m2");
+        let mut row = f.pending(Location::Inbox, PlannedAction::Archive);
+        row.message_key = Some(key());
+        (f, row)
     }
 
     fn recorded(f: &Fixture) -> ActionResult {
@@ -489,6 +538,120 @@ mod tests {
         let result = recorded(&f);
         assert_eq!(result.status, ActionStatus::Failed);
         assert_eq!(result.location, Location::Inbox);
+    }
+
+    #[tokio::test]
+    async fn a_pending_mail_under_a_new_id_is_resumed() {
+        let (f, row) = changed_id(Location::Inbox);
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::Applied);
+        assert_eq!(
+            f.provider.calls(),
+            vec![
+                "fetch m1".to_owned(),
+                "locate m1".to_owned(),
+                "fetch m2".to_owned(),
+                "set_tag m2 Some(\"work\")".to_owned(),
+                "move_to m2 Inbox Archive".to_owned(),
+            ]
+        );
+        let result = recorded(&f);
+        assert_eq!(result.provider_id, pid("m2"));
+        assert_eq!(result.location, Location::Archive);
+    }
+
+    #[tokio::test]
+    async fn a_pending_mail_already_moved_under_a_new_id_is_applied() {
+        let (f, row) = changed_id(Location::Archive);
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::Applied);
+        assert!(f.provider.calls().iter().all(|c| !c.starts_with("move_to")));
+        let result = recorded(&f);
+        assert_eq!(result.provider_id, pid("m2"));
+        assert_eq!(result.location, Location::Archive);
+    }
+
+    #[tokio::test]
+    async fn a_pending_mail_without_a_key_still_fails() {
+        let (f, mut row) = changed_id(Location::Inbox);
+        row.message_key = None;
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::Failed);
+        assert_eq!(f.provider.calls(), vec!["fetch m1".to_owned()]);
+        assert_eq!(recorded(&f).provider_id, pid("m1"));
+    }
+
+    #[tokio::test]
+    async fn a_pending_mail_the_box_no_longer_has_fails() {
+        let (f, row) = changed_id(Location::Inbox);
+        f.provider.remove_from_box("m2");
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::Failed);
+        assert_eq!(
+            f.provider.calls(),
+            vec!["fetch m1".to_owned(), "locate m1".to_owned()]
+        );
+        assert_eq!(recorded(&f).provider_id, pid("m1"));
+    }
+
+    #[tokio::test]
+    async fn a_pending_mail_gone_after_it_was_located_fails() {
+        let (f, row) = changed_id(Location::Inbox);
+        f.provider.fail_on("fetch m2", MailProviderError::NotFound);
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::Failed);
+        assert_eq!(recorded(&f).provider_id, pid("m1"));
+        assert_eq!(recorded(&f).status, ActionStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn a_pending_mail_never_takes_another_rows_id() {
+        let (f, row) = changed_id(Location::Inbox);
+        let mail = f.provider.mail("m2").unwrap();
+        f.mails
+            .insert(
+                NewMail {
+                    meta: mail.meta,
+                    message_key: mail.message_key,
+                    body: mail.body,
+                    source: Location::Inbox,
+                    category: None,
+                    classification: None,
+                    classified_at: None,
+                    usage: None,
+                    ai_outcome: AiOutcome::NotAsked,
+                    ai_tried_at: None,
+                    action: None,
+                    action_status: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::Failed);
+        assert!(f.provider.calls().iter().all(|c| !c.ends_with("m2")));
+        assert_eq!(recorded(&f).provider_id, pid("m1"));
+    }
+
+    #[tokio::test]
+    async fn a_pending_mail_the_known_check_cannot_read_stays_pending() {
+        let (f, row) = changed_id(Location::Inbox);
+        let mails = f.mails.clone();
+        // The next repository call after the lookup is `known`.
+        f.provider.on_fetch("m1", move || {
+            mails.fail_next(RepositoryError("disk full".into()))
+        });
+        assert!(matches!(f.resume(row).await, Err(ResumeError::Storage(_))));
+        assert!(f.mails.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pending_locate_outage_keeps_the_row_pending() {
+        // At the lookup itself, then at the fetch that follows it.
+        for call in ["locate", "fetch m2"] {
+            let (f, row) = changed_id(Location::Inbox);
+            f.provider.fail_on(call, unavailable());
+            match f.resume(row).await {
+                Err(ResumeError::Provider(got)) => assert_eq!(got, unavailable()),
+                other => panic!("unexpected {other:?}"),
+            }
+            assert!(f.mails.recorded().is_empty());
+        }
     }
 
     #[tokio::test]

@@ -5,14 +5,15 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use domain::{
-    Account, Actor, AuditAction, AuditEntry, AuditValue, Changes, Gone, Location, MailUpdate,
-    ReconcileStep, Resource, Seen, SyncFolder, absence, covered_since, located_step, match_listed,
-    reconcile_step,
+    Absence, Account, Actor, AuditAction, AuditEntry, AuditValue, Changes, Gone, Location,
+    MailUpdate, ReconcileStep, Resource, Seen, SyncFolder, absence, covered_since, located_step,
+    match_listed, reconcile_step,
 };
 use ports::{MailProvider, MailProviderError, ReconcileRow, RepositoryError, StopSignal};
 use tracing::{info, warn};
 
 use super::account::FolderListing;
+use super::locate::locate_row;
 use crate::Deps;
 
 /// Most `locate` calls per pass and account; the other candidates wait
@@ -65,13 +66,18 @@ pub(crate) enum ReconcileOutcome {
 /// inbox and the junk folder, before they are indexed.
 ///
 /// A listed mail takes the mailbox's location and read state
-/// ([`reconcile_step`]). A mail stored in the inbox or junk, received
-/// inside the listings' reach and missing from both complete listings is
-/// located ([`MailProvider::locate`], at most [`LOCATE_PER_PASS`] per
-/// pass, newest first): it takes its real location, or is marked gone
-/// when the provider no longer has it. Writes are compare-and-set and
-/// skip a row the server touched since `reconcile_from`: a lost one
-/// waits for the next pass. A location change is audited with the
+/// ([`reconcile_step`]). One matched by its message key alone is looked up
+/// by its stored id first: an id the mailbox still has wins, and only a
+/// dead one gives way to the listed id.
+///
+/// A mail stored in the inbox or junk, received inside the listings'
+/// reach and missing from both complete listings is located
+/// ([`MailProvider::locate`], at most [`LOCATE_PER_PASS`] per pass, newest
+/// first): it takes its real location and id, or is marked gone when the
+/// provider no longer has it (or the id it finds is another row's).
+///
+/// Writes are compare-and-set and skip a row the server touched since
+/// `reconcile_from`: a lost one waits for the next pass. A location change is audited with the
 /// `mailbox` actor; a read state or a gone mark is not. Nothing is
 /// written to the mailbox, so dry-run reconciles the same way. Logs
 /// carry codes and counters, never a mail id or an address.
@@ -140,13 +146,21 @@ impl Reconcile {
         let stored: Vec<_> = rows.iter().map(|row| row.stored.clone()).collect();
         let matches = match_listed(&stored, &seen);
 
+        let mut by_key = Vec::new();
         let mut to_locate = Vec::new();
         for (row, matched) in rows.iter().zip(matches) {
             if stop.stopped() {
                 return Ok(ReconcileOutcome::Cut(counts));
             }
+            let listed = matched.map(|i| &seen[i]);
+            if let Some(entry) = listed
+                && entry.provider_id != row.stored.provider_id
+            {
+                by_key.push((row, Some(entry)));
+                continue;
+            }
             let absent = absence(&row.stored, complete, covered);
-            match reconcile_step(&row.stored, matched.map(|i| &seen[i]), absent) {
+            match reconcile_step(&row.stored, listed, absent) {
                 // Only the full inventory produces `Prune`.
                 ReconcileStep::Nothing | ReconcileStep::Prune => {}
                 ReconcileStep::Update(update) => {
@@ -156,7 +170,7 @@ impl Reconcile {
                 ReconcileStep::Locate if !locate => {}
                 ReconcileStep::Locate => {
                     if to_locate.len() < LOCATE_PER_PASS {
-                        to_locate.push(row);
+                        to_locate.push((row, None));
                     } else {
                         counts.locate_deferred += 1;
                     }
@@ -164,18 +178,39 @@ impl Reconcile {
             }
         }
 
-        for row in to_locate {
+        // The key matches come first, so that a row located by its key
+        // finds the ids they took already stored. They are not capped: the
+        // listing bounds them, and one left out would be indexed as a new
+        // mail.
+        for (row, listed) in by_key.into_iter().chain(to_locate) {
             if stop.stopped() {
                 return Ok(ReconcileOutcome::Cut(counts));
             }
-            let located = match provider.locate(&row.stored.provider_id).await {
-                Ok(location) => Ok(location),
-                Err(MailProviderError::NotFound) => Err(Gone),
-                Err(
-                    error @ (MailProviderError::Reconnect { .. }
-                    | MailProviderError::Unavailable { .. }),
+            // A row matched by its key alone is looked up by id only: the
+            // listed entry already is what its key finds.
+            let key = row.stored.message_key.as_ref();
+            let found = locate_row(
+                deps,
+                account.id,
+                provider,
+                &row.stored.provider_id,
+                key.filter(|_| listed.is_none()),
+            )
+            .await?;
+            let step = match (found, listed) {
+                (Ok(located), _) => located_step(&row.stored, Ok(located)),
+                (Err(MailProviderError::NotFound), Some(entry)) => {
+                    reconcile_step(&row.stored, Some(entry), Absence::Unknown)
+                }
+                (Err(MailProviderError::NotFound), None) => located_step(&row.stored, Err(Gone)),
+                (
+                    Err(
+                        error @ (MailProviderError::Reconnect { .. }
+                        | MailProviderError::Unavailable { .. }),
+                    ),
+                    _,
                 ) => return Ok(ReconcileOutcome::Ended(error, counts)),
-                Err(_) => {
+                (Err(_), _) => {
                     warn!(
                         account = account.id.get(),
                         code = "reconcile_locate_failed",
@@ -185,7 +220,7 @@ impl Reconcile {
                     continue;
                 }
             };
-            if let ReconcileStep::Update(update) = located_step(&row.stored, located) {
+            if let ReconcileStep::Update(update) = step {
                 write(deps, account, row, &update, reconcile_from, &mut counts).await?;
             }
         }
@@ -314,7 +349,7 @@ mod tests {
     use ports::{Listed, Listing, SyncState};
 
     use super::*;
-    use crate::sync::account::tests::{fixture, hours, row, seed, t0};
+    use crate::sync::account::tests::{fixture, hours, row, seed, seed_keyed, t0};
     use crate::testing::StopFlag;
 
     fn folder(folder: SyncFolder, items: &[(&str, bool)]) -> FolderListing {
@@ -414,5 +449,189 @@ mod tests {
         };
         assert_eq!(f.provider.calls(), ["locate m1"]);
         assert_eq!(counts.moved, 1);
+    }
+
+    fn key() -> domain::MessageKey {
+        domain::MessageKey::new("<a@example.test>").unwrap()
+    }
+
+    async fn seeded(
+        f: &crate::sync::account::tests::Fixture,
+        id: &str,
+        location: Location,
+    ) -> domain::MailId {
+        let received = t0() - hours(1);
+        seed_keyed(f, id, location, received, Some(false), None, Some(key())).await
+    }
+
+    #[tokio::test]
+    async fn a_mail_moved_under_a_new_id_keeps_its_row() {
+        let f = fixture();
+        let m1 = seeded(&f, "m1", Location::Inbox).await;
+        f.provider.change_id("m1", "m2");
+        f.provider.set_box_location("m2", Location::Archive);
+
+        let ReconcileOutcome::Done(counts) = reconcile(&f, true).await else {
+            panic!("not done");
+        };
+        assert_eq!(row(&f, m1).provider_id.as_str(), "m2");
+        assert_eq!(row(&f, m1).location, Location::Archive);
+        assert_eq!((counts.moved, counts.gone), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn an_id_held_by_another_row_is_gone() {
+        let f = fixture();
+        let m1 = seeded(&f, "m1", Location::Inbox).await;
+        let s1 = seeded(&f, "s1", Location::Sent).await;
+        f.provider.remove_from_box("m1");
+        let sent = row(&f, s1);
+
+        let ReconcileOutcome::Done(counts) = reconcile(&f, true).await else {
+            panic!("not done");
+        };
+        assert_eq!(row(&f, m1).provider_id.as_str(), "m1");
+        assert!(row(&f, m1).gone_since.is_some());
+        assert_eq!(row(&f, s1), sent);
+        assert_eq!((counts.moved, counts.gone), (0, 1));
+    }
+
+    /// Reconciles against complete listings whose inbox holds `ids`, each
+    /// with [`key`].
+    async fn reconcile_listed(
+        f: &crate::sync::account::tests::Fixture,
+        ids: &[&str],
+        locate: bool,
+    ) -> ReconcileCounts {
+        let items: Vec<_> = ids.iter().map(|id| (*id, false)).collect();
+        let mut listings = [
+            folder(SyncFolder::Inbox, &items),
+            folder(SyncFolder::Junk, &[]),
+        ];
+        for listing in &mut listings {
+            listing.since = t0() - chrono::TimeDelta::days(2);
+            for item in &mut listing.listing.items {
+                item.key = Some(key());
+            }
+        }
+        let outcome = Reconcile::new(f.deps.clone())
+            .execute(
+                &f.account,
+                f.provider.as_ref(),
+                &listings,
+                t0(),
+                &StopFlag::new(),
+                locate,
+            )
+            .await
+            .unwrap();
+        match outcome {
+            ReconcileOutcome::Done(counts) => counts,
+            _ => panic!("not done"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_id_in_the_listing_is_taken_when_the_old_one_is_dead() {
+        for locate in [true, false] {
+            let f = fixture();
+            let m1 = seeded(&f, "m1", Location::Inbox).await;
+            f.provider.change_id("m1", "m2");
+
+            let counts = reconcile_listed(&f, &["m2"], locate).await;
+
+            assert_eq!(f.provider.calls(), ["locate m1"]);
+            assert_eq!(row(&f, m1).provider_id.as_str(), "m2");
+            assert_eq!(row(&f, m1).gone_since, None);
+            assert_eq!(counts, ReconcileCounts::default());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dead_id_takes_the_listed_copy_not_another() {
+        let f = fixture();
+        let m1 = seeded(&f, "m1", Location::Inbox).await;
+        let mut copy = f.provider.mail("m1").unwrap();
+        // By its key, the box would find the archived copy first.
+        f.provider.change_id("m1", "archived");
+        f.provider.set_box_location("archived", Location::Archive);
+        copy.meta.provider_id = ProviderMailId::new("m2").unwrap();
+        f.provider.insert(copy);
+
+        reconcile_listed(&f, &["m2"], true).await;
+
+        assert_eq!(row(&f, m1).provider_id.as_str(), "m2");
+        assert_eq!(row(&f, m1).location, Location::Inbox);
+    }
+
+    #[tokio::test]
+    async fn a_live_id_wins_over_a_listed_copy() {
+        for locate in [true, false] {
+            let f = fixture();
+            let m1 = seeded(&f, "m1", Location::Inbox).await;
+            f.provider.set_box_location("m1", Location::Archive);
+
+            let counts = reconcile_listed(&f, &["copy"], locate).await;
+
+            assert_eq!(row(&f, m1).provider_id.as_str(), "m1");
+            assert_eq!(row(&f, m1).location, Location::Archive);
+            assert_eq!((counts.moved, counts.gone), (1, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_id_that_cannot_be_checked_is_kept() {
+        let f = fixture();
+        let m1 = seeded(&f, "m1", Location::Inbox).await;
+        let before = row(&f, m1);
+        let error = MailProviderError::Rejected {
+            detail: "folder_unknown".to_owned(),
+        };
+        f.provider.fail_on("locate m1", error);
+
+        let counts = reconcile_listed(&f, &["copy"], true).await;
+
+        assert_eq!(row(&f, m1), before);
+        assert_eq!(counts.locate_failed, 1);
+    }
+
+    #[tokio::test]
+    async fn one_listed_copy_serves_one_of_two_rows() {
+        let f = fixture();
+        let a = seeded(&f, "a", Location::Inbox).await;
+        let b = seeded(&f, "b", Location::Inbox).await;
+        f.provider.remove_from_box("a");
+        f.provider.change_id("b", "new");
+
+        let counts = reconcile_listed(&f, &["new"], true).await;
+
+        let ids = [a, b].map(|id| row(&f, id).provider_id.as_str().to_owned());
+        assert_eq!(ids.iter().filter(|id| *id == "new").count(), 1);
+        assert_eq!(counts.gone, 1);
+    }
+
+    #[tokio::test]
+    async fn a_copy_left_by_a_live_id_goes_to_the_row_that_lost_its_own() {
+        let f = fixture();
+        // Rows come newest id first: `live` is matched to the copy first.
+        let dead = seeded(&f, "dead", Location::Inbox).await;
+        let live = seeded(&f, "live", Location::Inbox).await;
+        f.provider.set_box_location("live", Location::Archive);
+        f.provider.remove_from_box("dead");
+        let mut copy = f.provider.mail("live").unwrap();
+        f.provider.remove_from_box("live");
+        copy.meta.provider_id = ProviderMailId::new("new").unwrap();
+        copy.meta.location = Location::Inbox;
+        f.provider.insert(copy.clone());
+        copy.meta.provider_id = ProviderMailId::new("live").unwrap();
+        copy.meta.location = Location::Archive;
+        f.provider.insert(copy);
+
+        let counts = reconcile_listed(&f, &["new"], true).await;
+
+        assert_eq!(row(&f, live).provider_id.as_str(), "live");
+        assert_eq!(row(&f, live).location, Location::Archive);
+        assert_eq!(row(&f, dead).provider_id.as_str(), "new");
+        assert_eq!((counts.moved, counts.gone), (1, 0));
     }
 }

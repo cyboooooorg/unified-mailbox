@@ -1,0 +1,112 @@
+//! A Graph message as a [`FetchedMail`].
+//!
+//! Mail content is untrusted: nothing here fails on a missing or strange
+//! field, it reads what it can. The folder is resolved by the caller.
+
+use chrono::{DateTime, Utc};
+use domain::{
+    AccountId, EmailAddress, Location, MailMeta, MessageKey, ProviderMailId, ReceivedSource,
+    ThreadId, dmarc,
+};
+use ports::FetchedMail;
+use serde_json::Value;
+
+use crate::categories::{is_lock, tag_key};
+
+/// Reads the `GET me/messages/{id}` answer.
+pub(crate) fn parse(
+    account: AccountId,
+    id: &ProviderMailId,
+    message: &Value,
+    location: Location,
+    now: DateTime<Utc>,
+) -> FetchedMail {
+    let provider = message["receivedDateTime"]
+        .as_str()
+        .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| at.with_timezone(&Utc));
+    let (received_at, source) = domain::received_at(provider, now);
+    if source != ReceivedSource::Provider {
+        tracing::info!(
+            account = account.get(),
+            source = source.code(),
+            code = "received_at_fallback",
+            "outlook: reception date fallback"
+        );
+    }
+
+    let from = &message["from"]["emailAddress"];
+    let sender = address_of(from);
+    let categories: Vec<&str> = list(&message["categories"])
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let headers = list(&message["internetMessageHeaders"]);
+    let dmarc_passed = dmarc::passed(header(headers, "authentication-results"), sender.as_ref());
+
+    let meta = MailMeta {
+        account,
+        provider_id: id.clone(),
+        thread: message["conversationId"]
+            .as_str()
+            .and_then(|t| ThreadId::new(t).ok()),
+        received_at,
+        sender,
+        sender_name: from["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned),
+        recipients: list(&message["toRecipients"])
+            .iter()
+            .filter_map(|to| address_of(&to["emailAddress"]))
+            .collect(),
+        subject: message["subject"].as_str().unwrap_or("").to_owned(),
+        dmarc_passed,
+        is_read: message["isRead"].as_bool(),
+        locked: categories.iter().any(|c| is_lock(c)),
+        location,
+    };
+    FetchedMail {
+        meta,
+        message_key: message_key(message),
+        body: message["body"]["content"].as_str().unwrap_or("").to_owned(),
+        tag: categories
+            .iter()
+            .find_map(|c| tag_key(c))
+            .map(str::to_owned),
+        has_unsubscribe: header(headers, "list-unsubscribe").is_some(),
+    }
+}
+
+/// The key of a message, as Graph gives it: a listing and a fetch must
+/// agree for the reconciliation to match them. A blank one is none; any
+/// other is kept untrimmed.
+pub(crate) fn message_key(message: &Value) -> Option<MessageKey> {
+    message["internetMessageId"]
+        .as_str()
+        .filter(|k| !k.trim().is_empty())
+        .and_then(|k| MessageKey::new(k).ok())
+}
+
+/// The items of a JSON array; none for anything else.
+fn list(value: &Value) -> &[Value] {
+    value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+/// The address of an `emailAddress` object, when it parses.
+fn address_of(email_address: &Value) -> Option<EmailAddress> {
+    EmailAddress::parse(email_address["address"].as_str()?).ok()
+}
+
+/// The first header called `name`, whatever the case.
+fn header<'a>(headers: &'a [Value], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|h| {
+            h["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+        .and_then(|h| h["value"].as_str())
+}

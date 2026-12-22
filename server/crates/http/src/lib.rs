@@ -1,6 +1,7 @@
 //! Inbound HTTP adapter: axum routes under `/api/v1`, the error format and
 //! the OpenAPI contract (`api/openapi.json`, `mise run openapi`), plus the
-//! public OAuth callback ([`GOOGLE_CALLBACK_PATH`]), outside the contract.
+//! public OAuth callbacks ([`GOOGLE_CALLBACK_PATH`],
+//! [`MICROSOFT_CALLBACK_PATH`]), outside the contract.
 
 mod accounts;
 mod audit;
@@ -36,7 +37,7 @@ pub use auth::CurrentDevice;
 pub use client::ClientDir;
 pub use error::{ApiError, ErrorBody, ErrorCode, ErrorDetail};
 pub use extract::{ApiJson, ApiPath};
-pub use oauth::GOOGLE_CALLBACK_PATH;
+pub use oauth::{GOOGLE_CALLBACK_PATH, MICROSOFT_CALLBACK_PATH};
 pub use state::AppState;
 
 #[derive(utoipa::OpenApi)]
@@ -136,7 +137,7 @@ pub fn router(state: AppState) -> Router {
     router_with_client(state, None)
 }
 
-/// The API and the OAuth callback, and with `client` the web client served
+/// The API and the OAuth callbacks, and with `client` the web client served
 /// next to them: a file of the directory, `index.html` for an app page, a
 /// plain 404 for a missing asset. An unknown `/api` path stays the JSON
 /// `not_found`.

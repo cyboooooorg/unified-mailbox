@@ -93,6 +93,7 @@ async fn main() -> ExitCode {
         spam_threshold = config.spam.threshold.get(),
         protect_known_senders = config.spam.protect_known_senders,
         gmail = config.gmail.is_some(),
+        outlook = config.outlook.is_some(),
         base_url = config.base_url.is_some(),
         archive = ?config.spam.archive.iter().map(|key| key.as_str()).collect::<Vec<_>>(),
         "store ready"
@@ -135,6 +136,24 @@ async fn main() -> ExitCode {
                 let connector = Arc::new(connector);
                 mail = mail.with(
                     ProviderKind::Gmail,
+                    MailConnectorEntry {
+                        connector: connector.clone() as Arc<dyn MailConnector>,
+                        oauth: Some(connector as Arc<dyn OAuthConnector>),
+                    },
+                );
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if let Some(outlook) = &config.outlook {
+        match outlook::OutlookConnector::new(outlook.clone(), clock.clone()) {
+            Ok(connector) => {
+                let connector = Arc::new(connector);
+                mail = mail.with(
+                    ProviderKind::Outlook,
                     MailConnectorEntry {
                         connector: connector.clone() as Arc<dyn MailConnector>,
                         oauth: Some(connector as Arc<dyn OAuthConnector>),

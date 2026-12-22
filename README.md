@@ -125,7 +125,9 @@ from (`server/.env` with the command above) to start.
 | `CLAUDE_CODE_PATH` | `claude` | The Claude Code CLI program. A bare name is looked up in `PATH`; a relative path with a `/` is taken from the server's working directory. |
 | `GOOGLE_CLIENT_ID` | unset | OAuth client ID of your Google Cloud project. Unset or blank: Gmail is disabled and `GOOGLE_CLIENT_SECRET` is ignored. See [Connect Gmail](#connect-gmail). |
 | `GOOGLE_CLIENT_SECRET` | unset | OAuth client secret. Required when `GOOGLE_CLIENT_ID` is set. Visible ASCII only (else the server refuses to start). A secret, never logged or quoted in an error. |
-| `BASE_URL` | unset | Public URL of the server, such as `https://box.example-tailnet.ts.net`. Required when `GOOGLE_CLIENT_ID` is set, and checked whenever set: `https://`, or `http://` on `localhost` or `127.0.0.1`; no path, query or fragment. Google redirects to `BASE_URL/oauth/google/callback`. |
+| `MS_CLIENT_ID` | unset | Application (client) ID of your Microsoft Entra app registration. Unset or blank: Outlook is disabled and `MS_CLIENT_SECRET` is ignored. See [Connect Outlook](#connect-outlook). |
+| `MS_CLIENT_SECRET` | unset | Client secret value of that registration. Required when `MS_CLIENT_ID` is set. Visible ASCII only (else the server refuses to start). A secret, never logged or quoted in an error. |
+| `BASE_URL` | unset | Public URL of the server, such as `https://box.example-tailnet.ts.net`. Required when `GOOGLE_CLIENT_ID` or `MS_CLIENT_ID` is set, and checked whenever set: `https://`, or `http://` on `localhost` or `127.0.0.1`; no path, query or fragment. Google redirects to `BASE_URL/oauth/google/callback`, Microsoft to `BASE_URL/oauth/microsoft/callback`. |
 | `RUST_LOG` | `info` | Log filter, in [`tracing-subscriber` `EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) syntax, such as `info,sqlite=debug`. Logs go to stderr. |
 
 Each later feature adds its variables to this table and to
@@ -564,10 +566,34 @@ Four routes, under `/api/v1`, all need the bearer token:
   a request runs one resync round; a run that round did not finish
   waits for the resume.
 
-Every change of the status sends a `sync_changed` event. Not yet
-synced: the Sent folder; push instead of polling. What changed in the webmail to older mails, or
-to mails outside the inbox and the junk folder, is picked up by the next
-full resync, within `RESYNC_INTERVAL_HOURS`, or at once on request.
+Outlook accounts sync, resync and import history as above, where these
+notes name Gmail or its labels with these differences:
+
+- A tag is the category `Mailbot: <key>`, the lock the category
+  `Mailbot: Verrouillé`. The label check and the lock mirror list one
+  category at a time.
+- The server cannot write to an Outlook mailbox yet (see
+  [Connect Outlook](#connect-outlook)). Outside dry-run mode, a move, a
+  tag or a lock fails with `outlook_write_unsupported`; so does the
+  label sync, which writes in dry-run mode too.
+- The unread state comes with every listed mail, so no listing of it can
+  be cut.
+- The inventory is one listing of every message, not one per folder. It
+  leaves out drafts, the Outbox, the conversation history and the
+  sync-issue folders. When it is cut at its cap, it concludes nothing
+  about gone mails, places or read states.
+- A mail is looked up by its id, then by its `Message-ID` when the id is
+  no longer known.
+- The reception date is Graph's `receivedDateTime`, with the same
+  plausibility rule and first-seen fallback as Gmail.
+- Labels are re-applied one mail at a time (no batch call), once writes
+  exist.
+
+Every change of the status sends a `sync_changed` event. The sync polls:
+the providers' push notifications are not used yet. What changed in the
+webmail to older mails, or to mails outside the inbox and the junk
+folder, is picked up by the next full resync, within
+`RESYNC_INTERVAL_HOURS`, or at once on request.
 
 #### History
 
@@ -668,6 +694,63 @@ Registering a redirect URI on a `ts.net` name is still to be confirmed
 with a real Google project. The adapter is described in
 [its README](server/crates/adapters/gmail/README.md).
 
+### Connect Outlook
+
+The server reaches Outlook.com, Hotmail and Microsoft 365 mailboxes
+through Microsoft Graph, with your own app registration, so no third
+party holds your mail or your tokens.
+
+The server connects Outlook mailboxes and reads them: sync, full resync,
+history. **It cannot change an Outlook mailbox yet**: moves, tags, locks
+and read states fail with `outlook_write_unsupported`. Keep
+`DRY_RUN=true`, and the [Mode](#mode) on dry run, until it can. The mode
+is the same for every account.
+
+You need an Azure account with a tenant; its default directory is enough,
+also when the mailbox is a personal one.
+
+1. In the [Microsoft Entra admin center](https://entra.microsoft.com/),
+   open "Entra ID > App registrations > New registration". As supported
+   account types, choose "Any Entra ID Tenant + Personal Microsoft
+   accounts": the server signs in through the `common` endpoint.
+2. Add a redirect URI of the platform "Web":
+   `$BASE_URL/oauth/microsoft/callback`, exactly: the path is
+   case-sensitive. `BASE_URL` is the HTTPS name given by
+   `tailscale serve`, as for [Gmail](#connect-gmail). Plain HTTP works on
+   `localhost` only: the portal refuses `http://127.0.0.1`.
+3. Under "Certificates & secrets", create a client secret and copy its
+   value (not its ID), shown only once. The secret expires, after 24
+   months at most. Once it has, no account can be connected or
+   refreshed (`outlook_oauth_client_rejected`): create a new one, put it
+   in `.env` and restart the server.
+4. Under "API permissions", add the delegated Microsoft Graph
+   permissions `offline_access`, `User.Read`, `Mail.ReadWrite` and
+   `Mail.Send`. `Mail.Send` is asked so that sending, when it comes, needs
+   no reconnection; nothing sends today, and an account that does not
+   grant it still connects. A work account may need an administrator's
+   consent.
+5. Put the three variables in `.env`, then restart the server:
+
+   ```bash
+   MS_CLIENT_ID=<the application (client) ID>
+   MS_CLIENT_SECRET=<the client secret value>
+   BASE_URL=https://<machine>.<tailnet>.ts.net
+   ```
+
+The startup log line "store ready" shows `outlook = true` once the
+connector is wired.
+
+Removing an account forgets its tokens but does not withdraw the consent
+you gave: Microsoft offers no way to revoke one application's grant from
+the server. Withdraw it yourself, on the
+[consent page](https://account.live.com/consent/Manage) for a personal
+account, or in [My Apps](https://myapps.microsoft.com/) for a work
+account.
+
+Connecting and reading have been tried on a personal account. A work or
+school account has not been tried yet. The adapter is described in
+[its README](server/crates/adapters/outlook/README.md).
+
 ### Accounts
 
 The mailboxes the server sorts. Every route is under `/api/v1` and needs
@@ -676,19 +759,21 @@ the bearer token.
 - `GET /accounts` lists the accounts (`status` is `connected` or
   `needs_reconnect`, `last_error` a snake_case code or `null`, `prune`
   the state of the last prune run, see [Sync](#sync)) and
-  `connectable`, the providers configured with OAuth (`["gmail"]` once
-  the Google variables are set).
-- `POST /accounts/connect` with `{"provider": "gmail"}` returns
-  `{"authorize_url": …}`, Google's consent page, valid ten minutes and
-  single use; `422 provider_not_configured` without the Google
-  variables.
+  `connectable`, the providers configured with OAuth (`"gmail"` once the
+  Google variables are set, `"outlook"` once the Microsoft ones are).
+- `POST /accounts/connect` with `{"provider": "gmail"}` or
+  `{"provider": "outlook"}` returns `{"authorize_url": …}`, the
+  provider's consent page, valid ten minutes and single use;
+  `422 provider_not_configured` without that provider's variables.
 - `POST /accounts/{id}/reconnect` does the same for an existing account;
-  Google must grant the same address.
+  the provider must grant the same address.
 - `DELETE /accounts/{id}` answers `202 {"job_id": …}`: the account
   disappears at once, then an `account_removal` job revokes its grant
-  and deletes its mails from the server (never from the mailbox). The
-  job follows the usual `/jobs/{id}` and event stream; if the server
-  stops before it ends, the next start resumes the removal as a new job.
+  (Outlook: only forgets its tokens, see
+  [Connect Outlook](#connect-outlook)) and deletes its mails from the
+  server (never from the mailbox). The job follows the usual `/jobs/{id}`
+  and event stream; if the server stops before it ends, the next start
+  resumes the removal as a new job.
 - `PUT /accounts/{id}/history` with `{"enabled": true}` turns the
   import of the account's older mail on or off (see History under
   Sync). Sending `true` to an account already on resets the last
@@ -696,13 +781,15 @@ the bearer token.
   running, that pass counts as the new one. The answer is the account,
   with its `history` state.
 
-After consent, Google sends the browser to
-`GET /oauth/google/callback`, outside `/api/v1`: it needs no token and
-is not in the OpenAPI contract. It always answers `303` to
+After consent, the provider sends the browser to
+`GET /oauth/google/callback` or `GET /oauth/microsoft/callback`, outside
+`/api/v1`: they need no token and are not in the OpenAPI contract. They
+always answer `303` to
 `/accounts/oauth?result=<outcome>`, with `Referrer-Policy: no-referrer`;
 `<outcome>` is `connected`, `reconnected`, `denied`, `expired`,
 `scope_missing`, `account_mismatch`, `account_removing`, `unavailable`
-or `failed`. A success also publishes `accounts_changed` on the event
+or `failed` (a `state` sent to the other provider's callback is
+`expired`). A success also publishes `accounts_changed` on the event
 stream. Pending consents live in memory: after a restart the callback
 answers `expired`. Neither the callback's query nor `authorize_url` is
 ever logged.

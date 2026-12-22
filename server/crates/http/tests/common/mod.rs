@@ -74,6 +74,22 @@ pub fn harness_with_accounts() -> (Harness, Arc<InMemoryAccounts>, Arc<FakeOAuth
     (h, accounts, oauth)
 }
 
+/// A harness with both providers, each with its own OAuth fake: Google's
+/// first, Microsoft's second.
+pub fn harness_with_both_providers() -> (Harness, Arc<FakeOAuthConnector>, Arc<FakeOAuthConnector>)
+{
+    let google = FakeOAuthConnector::new();
+    let microsoft = FakeOAuthConnector::new();
+    let entry = |oauth: &Arc<FakeOAuthConnector>| MailConnectorEntry {
+        connector: Arc::new(FakeMailConnector::new(FakeMailProvider::new())),
+        oauth: Some(oauth.clone()),
+    };
+    let mail = MailConnectors::default()
+        .with(ProviderKind::Gmail, entry(&google))
+        .with(ProviderKind::Outlook, entry(&microsoft));
+    (harness_mail(mail), google, microsoft)
+}
+
 fn harness_mail(mail: MailConnectors) -> Harness {
     harness_full(
         64,

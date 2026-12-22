@@ -5,9 +5,10 @@ mod common;
 
 use std::sync::Arc;
 
+use application::testing::RecordingSink;
 use chrono::{TimeZone, Utc};
 use common::*;
-use domain::{AccountId, FolderPath, Location, ProviderMailId};
+use domain::{AccountId, FolderPath, Located, Location, MessageKey, ProviderMailId};
 use ports::{ListScope, MailConnector, MailProvider, MailProviderError};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path, query_param, query_param_is_missing};
@@ -28,7 +29,11 @@ const SINCE: &str = "1767225600";
 async fn open(env: &Env) -> Arc<dyn MailProvider> {
     mount_token(&env.server).await;
     env.connector
-        .open(AccountId::new(1), credentials())
+        .open(
+            AccountId::new(1),
+            credentials(),
+            Arc::new(RecordingSink::new()),
+        )
         .await
         .unwrap()
 }
@@ -973,7 +978,7 @@ async fn fetch_id_with_path_characters_is_not_found() {
 
 /// Mounts `format=minimal` for `m1` with `label_ids` and the label list
 /// (plus a user label `Work`), then locates the mail.
-async fn locate_with(label_ids: &[&str]) -> (Env, Result<Location, MailProviderError>) {
+async fn locate_with(label_ids: &[&str]) -> (Env, Result<Located, MailProviderError>) {
     let env = env().await;
     let provider = open(&env).await;
     let mut labels: Value = serde_json::from_str(LABELS).unwrap();
@@ -995,21 +1000,26 @@ async fn locate_with(label_ids: &[&str]) -> (Env, Result<Location, MailProviderE
         ))
         .mount(&env.server)
         .await;
-    let result = provider.locate(&ProviderMailId::new("m1").unwrap()).await;
+    let key = MessageKey::new("<a@example.test>").unwrap();
+    let result = provider
+        .locate(&ProviderMailId::new("m1").unwrap(), Some(&key))
+        .await;
     (env, result)
 }
 
 #[tokio::test]
 async fn locate_reads_minimal_labels() {
     let (_env, result) = locate_with(&["INBOX"]).await;
-    assert_eq!(result.unwrap(), Location::Inbox);
+    let found = result.unwrap();
+    assert_eq!(found.location, Location::Inbox);
+    assert_eq!(found.id, ProviderMailId::new("m1").unwrap());
 }
 
 #[tokio::test]
 async fn locate_user_label_is_a_folder() {
     let (_env, result) = locate_with(&["Label_20"]).await;
     assert_eq!(
-        result.unwrap(),
+        result.unwrap().location,
         Location::Folder(FolderPath::parse("Work").unwrap())
     );
 }
@@ -1017,13 +1027,13 @@ async fn locate_user_label_is_a_folder() {
 #[tokio::test]
 async fn locate_trash() {
     let (_env, result) = locate_with(&["TRASH", "INBOX"]).await;
-    assert_eq!(result.unwrap(), Location::Trash);
+    assert_eq!(result.unwrap().location, Location::Trash);
 }
 
 #[tokio::test]
 async fn locate_without_labels_is_archive() {
     let (_env, result) = locate_with(&[]).await;
-    assert_eq!(result.unwrap(), Location::Archive);
+    assert_eq!(result.unwrap().location, Location::Archive);
 }
 
 #[tokio::test]
@@ -1036,7 +1046,7 @@ async fn locate_404_is_not_found() {
         .mount(&env.server)
         .await;
     let err = provider
-        .locate(&ProviderMailId::new("gone").unwrap())
+        .locate(&ProviderMailId::new("gone").unwrap(), None)
         .await
         .unwrap_err();
     assert_eq!(err, MailProviderError::NotFound);
@@ -1070,7 +1080,7 @@ async fn tagged_lists_each_mailbot_label() {
         mock.respond_with(json(200, &page)).mount(&env.server).await;
     }
 
-    let tagged = provider.tagged().await.unwrap();
+    let tagged = provider.tagged(&[]).await.unwrap();
 
     assert!(tagged.complete);
     assert_eq!(
@@ -1144,7 +1154,7 @@ async fn tagged_reports_every_tag_of_a_mail() {
         mount_label_listing(&env.server, "Label_20", first_ids, false).await;
         mount_label_listing(&env.server, "Label_21", second_ids, false).await;
 
-        let tagged = provider.tagged().await.unwrap();
+        let tagged = provider.tagged(&[]).await.unwrap();
 
         let mut both = vec![first, second];
         both.sort_unstable();
@@ -1234,7 +1244,7 @@ async fn tagged_reads_a_label_past_100_000() {
     mount_long_label(&env.server, "Label_9", "tg", Some(203)).await;
     mount_empty_label_listings(&env.server).await;
 
-    let tagged = provider.tagged().await.unwrap();
+    let tagged = provider.tagged(&[]).await.unwrap();
 
     assert!(tagged.complete);
     assert_eq!(listed(&tagged), 500);
@@ -1258,7 +1268,7 @@ async fn tagged_stops_at_the_listing_guard() {
         .await;
     mount_empty_label_listings(&env.server).await;
 
-    let tagged = provider.tagged().await.unwrap();
+    let tagged = provider.tagged(&[]).await.unwrap();
 
     // The mock repeats its page: `tagged` keeps each id once, and the
     // set being read at the cut keeps what was read (Label_9 is `news`).
@@ -1286,7 +1296,7 @@ async fn tagged_spent_guard_with_labels_left_is_cut() {
         .await;
     mount_empty_label_listings(&env.server).await;
 
-    let tagged = provider.tagged().await.unwrap();
+    let tagged = provider.tagged(&[]).await.unwrap();
 
     assert!(!tagged.complete);
     // `work` is cut with no budget left, an empty set; the labels after
@@ -1309,7 +1319,7 @@ async fn tagged_shares_the_guard_across_labels() {
     mount_long_label(&env.server, "Label_10", "tb", Some(1_200)).await;
     mount_empty_label_listings(&env.server).await;
 
-    let tagged = provider.tagged().await.unwrap();
+    let tagged = provider.tagged(&[]).await.unwrap();
 
     assert!(!tagged.complete);
     assert_eq!(requests_for(&env, "Label_9").await, 1_200);
@@ -1326,7 +1336,7 @@ async fn tagged_guard_reached_on_the_last_label_is_complete() {
     mount_long_label(&env.server, "Label_13", "tg", Some(2_000)).await;
     mount_empty_label_listings(&env.server).await;
 
-    let tagged = provider.tagged().await.unwrap();
+    let tagged = provider.tagged(&[]).await.unwrap();
 
     assert!(tagged.complete);
     assert_eq!(listed(&tagged), 500);
@@ -1341,7 +1351,7 @@ async fn tagged_skips_an_empty_id() {
     mount_label_listing(&env.server, "Label_9", &["t1", ""], false).await;
     mount_empty_label_listings(&env.server).await;
 
-    let tagged = provider.tagged().await.unwrap();
+    let tagged = provider.tagged(&[]).await.unwrap();
 
     assert_eq!(keys_per_mail(&tagged), [("t1", vec!["news"])]);
     assert!(tagged.complete);
@@ -1355,7 +1365,7 @@ async fn tagged_under_the_cap_is_complete() {
     mount_label_listing(&env.server, "Label_9", &["t1", "t2"], false).await;
     mount_empty_label_listings(&env.server).await;
 
-    let tagged = provider.tagged().await.unwrap();
+    let tagged = provider.tagged(&[]).await.unwrap();
 
     assert_eq!(listed(&tagged), 2);
     assert!(tagged.complete);
@@ -1465,7 +1475,11 @@ async fn open_does_not_touch_the_network() {
     let env = env().await;
     let _ = env
         .connector
-        .open(AccountId::new(1), credentials())
+        .open(
+            AccountId::new(1),
+            credentials(),
+            Arc::new(RecordingSink::new()),
+        )
         .await
         .unwrap();
     assert!(env.server.received_requests().await.unwrap().is_empty());
@@ -1477,7 +1491,7 @@ async fn open_rejects_unreadable_credentials() {
     let bad = ports::ProviderCredentials::new(ports::Secret::new("not json".into()));
     let err = env
         .connector
-        .open(AccountId::new(1), bad)
+        .open(AccountId::new(1), bad, Arc::new(RecordingSink::new()))
         .await
         .err()
         .unwrap();

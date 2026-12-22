@@ -496,7 +496,8 @@ impl<'a> Run<'a> {
         // that label. Left to the next pass, whose listing follows it.
         run.up_to = deps.mails.last_id(account.id).await?;
         run.listed_at = deps.clock.now();
-        match provider.tagged().await {
+        let keys: Vec<TagKey> = run.tags.iter().map(|tag| tag.key.clone()).collect();
+        match provider.tagged(&keys).await {
             Ok(tagged) => {
                 run.counts.label_listing_cut = !tagged.complete;
                 run.carried = Some(tagged);
@@ -1405,6 +1406,32 @@ pub(crate) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_listing_is_asked_for_the_live_keys() {
+        let mut f = checking().await;
+        let tags = Arc::new(InMemoryTags::new());
+        let live: Vec<Tag> = ["personal", "invoices"]
+            .into_iter()
+            .map(|k| Tag {
+                key: key(k),
+                name: None,
+                description: None,
+                color: Color::default_color(),
+            })
+            .collect();
+        tags.seed_if_empty(&live, t0()).await.unwrap();
+        f.deps.tags = tags;
+        done(&f, false).await;
+        let calls = f.provider.calls();
+        let listing = calls
+            .iter()
+            .find_map(|c| c.strip_prefix("tagged "))
+            .expect("the box is listed");
+        let mut keys: Vec<&str> = listing.split(',').collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["invoices", "personal"]);
+    }
+
     async fn run(f: &Fixture, classify: bool) -> LabelOutcome {
         run_with(f, classify, &StopFlag::new()).await
     }
@@ -1561,6 +1588,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn adopts_the_live_key_whatever_the_case() {
         let f = checking().await;
+        f.provider.list_every_tag();
         let id = stored(&f, "m1", None, Some("NEWS")).await;
         let counts = done(&f, false).await;
         assert_eq!(category(&f, id), tagged("news"));
@@ -1833,6 +1861,7 @@ pub(crate) mod tests {
         // Two labels, `news` and `News`, are two sets of the listing: the
         // walk passes both keys and they fold into one tag.
         let f = checking().await;
+        f.provider.list_every_tag();
         let id = stored(&f, "m1", None, Some("news")).await;
         f.provider.add_tag("m1", "News");
         let counts = done(&f, false).await;
@@ -1934,6 +1963,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn sync_dead_label() {
         let f = checking().await;
+        f.provider.list_every_tag();
         stored_at(&f, "m1", tagged("work"), Some("old"), old()).await;
         stored_at(&f, "m2", None, Some("old"), old()).await;
         let counts = done_sync(&f, false).await;
@@ -1950,6 +1980,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn relabels_over_a_deleted_tag_label() {
         let f = checking().await;
+        f.provider.list_every_tag();
         stored(&f, "m1", tagged("work"), Some("old")).await;
         let counts = done(&f, false).await;
         assert_eq!(set_tags(&f), ["set_tag m1 Some(\"work\")"]);

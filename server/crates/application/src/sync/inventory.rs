@@ -5,9 +5,10 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use domain::{
-    Account, Actor, AuditAction, AuditEntry, Details, Inventoried, InventoryComplete, MessageKey,
-    ProviderMailId, PruneState, PruneStatus, ReconcileStep, Resource, SystemTask, breaker,
-    counts_for_breaker, inventory_step, is_plausible_received, received_ceiling, received_floor,
+    Account, Actor, AuditAction, AuditEntry, Details, Inventoried, InventoryComplete, Location,
+    MessageKey, ProviderMailId, PruneState, PruneStatus, ReconcileStep, Resource, SystemTask,
+    breaker, counts_for_breaker, inventory_step, is_plausible_received, received_ceiling,
+    received_floor,
 };
 use ports::{MailProvider, MailProviderError, ReconcileRow, RepositoryError, StopSignal};
 use tracing::{info, warn};
@@ -61,22 +62,30 @@ pub(crate) enum InventoryOutcome {
     Cut(InventoryCounts),
 }
 
-/// The inventory's entries, indexed by provider id and by message key
-/// (the first entry wins).
+/// The inventory's entries, indexed by provider id (the first entry wins)
+/// and by message key, which several mails may share: both copies of a
+/// mail sent to oneself carry the same one.
 struct InventoryIndex<'a> {
     mails: &'a [Inventoried],
     by_id: HashMap<&'a ProviderMailId, usize>,
-    by_key: HashMap<&'a MessageKey, usize>,
+    /// The entries of each key, in the inventory's order.
+    by_key: HashMap<&'a MessageKey, Vec<usize>>,
 }
 
 impl<'a> InventoryIndex<'a> {
-    fn new(mails: &'a [Inventoried]) -> Self {
+    /// `present`: every mail was reached. Without it no key is indexed: a
+    /// row whose id is not listed may still have it, past the cut, and
+    /// must not take the id of another copy.
+    fn new(mails: &'a [Inventoried], present: bool) -> Self {
         let mut by_id = HashMap::new();
-        let mut by_key = HashMap::new();
+        let mut by_key: HashMap<_, Vec<usize>> = HashMap::new();
         for (i, entry) in mails.iter().enumerate() {
-            by_id.entry(&entry.provider_id).or_insert(i);
-            if let Some(key) = &entry.key {
-                by_key.entry(key).or_insert(i);
+            // An id listed twice is one mail.
+            if *by_id.entry(&entry.provider_id).or_insert(i) != i {
+                continue;
+            }
+            if present && let Some(key) = &entry.key {
+                by_key.entry(key).or_default().push(i);
             }
         }
         InventoryIndex {
@@ -85,11 +94,23 @@ impl<'a> InventoryIndex<'a> {
             by_key,
         }
     }
+
+    /// The entries carrying the row's message key.
+    fn sharing_key(&self, row: &ReconcileRow) -> &[usize] {
+        let key = row.stored.message_key.as_ref();
+        key.and_then(|key| self.by_key.get(key))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn is_sent(&self, i: usize) -> bool {
+        self.mails[i].location == Some(Location::Sent)
+    }
 }
 
 /// The inventory entry of each row of a page, if any: by provider id,
-/// else by message key unless the entry's id is another stored row's.
-/// An entry serves one stored row per pass: `used` keeps those taken, so
+/// else the first one with its message key whose id no stored row has,
+/// preferring one on the row's side of Sent: the other copy of a mail sent
+/// to oneself is another mail. An entry serves one stored row per pass: `used` keeps those taken, so
 /// a pass starts with an empty one and reads its pages in id order. The
 /// breaker's count and the walk both match through here, so they agree
 /// on which rows are absent.
@@ -101,32 +122,34 @@ async fn match_page(
     used: &mut HashSet<usize>,
 ) -> Result<Vec<Option<usize>>, RepositoryError> {
     // A key match whose id another stored row holds belongs to that row.
-    let ids: Vec<ProviderMailId> = rows
+    let candidates: HashSet<usize> = rows
         .iter()
         .filter(|row| !index.by_id.contains_key(&row.stored.provider_id))
-        .filter_map(|row| row.stored.message_key.as_ref())
-        .filter_map(|key| index.by_key.get(key))
-        .map(|&i| index.mails[i].provider_id.clone())
+        .flat_map(|row| index.sharing_key(row))
+        .copied()
         .collect();
-    let known: HashSet<ProviderMailId> = if ids.is_empty() {
+    let known: HashSet<ProviderMailId> = if candidates.is_empty() {
         HashSet::new()
     } else {
+        let ids: Vec<ProviderMailId> = candidates
+            .into_iter()
+            .map(|i| index.mails[i].provider_id.clone())
+            .collect();
         deps.mails.known(account.id, &ids).await?
     };
     Ok(rows
         .iter()
         .map(|row| {
-            match index.by_id.get(&row.stored.provider_id) {
-                Some(&i) => Some(i),
-                None => row
-                    .stored
-                    .message_key
-                    .as_ref()
-                    .and_then(|key| index.by_key.get(key))
-                    .copied()
-                    .filter(|&i| !known.contains(&index.mails[i].provider_id)),
-            }
-            .filter(|i| used.insert(*i))
+            let found = index.by_id.get(&row.stored.provider_id).copied();
+            let found = found.or_else(|| {
+                let sent = row.stored.location == Location::Sent;
+                let free =
+                    |i: &usize| !used.contains(i) && !known.contains(&index.mails[*i].provider_id);
+                let mut entries = index.sharing_key(row).iter().copied().filter(free);
+                let first = entries.clone().next();
+                entries.find(|&i| index.is_sent(i) == sent).or(first)
+            });
+            found.filter(|&i| used.insert(i))
         })
         .collect())
 }
@@ -206,9 +229,9 @@ fn skipped(at: DateTime<Utc>) -> PruneState {
 /// the provider's full inventory ([`MailProvider::inventory`]), and
 /// removes from the index the mails gone long enough.
 ///
-/// Each stored row is matched by provider id, else by message key unless
-/// the entry's id is another stored row's, and takes the entry's location,
-/// read state, id and key ([`inventory_step`]). A row absent from a
+/// Each stored row is matched by provider id, else by message key with an
+/// entry no other stored row has or took (never from a cut inventory), and
+/// takes the entry's location, read state, id and key ([`inventory_step`]). A row absent from a
 /// complete inventory is marked gone; a gone row found again is cleared;
 /// a row still absent [`domain::PRUNE_DELAY`] after it was marked is
 /// removed, with a `pruned` entry by the system's `prune` task. A cut
@@ -336,7 +359,7 @@ impl InventoryReconcile {
             counts.cut = true;
         }
 
-        let index = InventoryIndex::new(&inventory.mails);
+        let index = InventoryIndex::new(&inventory.mails, inventory.complete.present);
         // The breaker's count: only a complete presence concludes absence.
         let mut state = skipped(reconcile_from);
         let mut clear_accepted = false;
@@ -864,6 +887,154 @@ mod tests {
         assert_eq!(taken.len(), 1);
         assert_eq!(counts.reconciled.moved, 1);
         assert_eq!(counts.reconciled.gone, 1);
+    }
+
+    fn shared_key() -> domain::MessageKey {
+        domain::MessageKey::new("<k@example.test>").unwrap()
+    }
+
+    async fn seed_shared(
+        f: &crate::sync::account::tests::Fixture,
+        id: &str,
+        location: Location,
+    ) -> domain::MailId {
+        let received = t0() - hours(24 * 30);
+        let key = Some(shared_key());
+        seed_keyed(f, id, location, received, Some(false), None, key).await
+    }
+
+    /// A mail with the shared key that the box lists and no row stores.
+    fn insert_shared(f: &crate::sync::account::tests::Fixture, id: &str, location: Location) {
+        let mut mail = crate::sync::account::tests::mail(id, location, t0());
+        mail.meta.is_read = Some(false);
+        mail.message_key = Some(shared_key());
+        f.provider.insert(mail);
+    }
+
+    #[tokio::test]
+    async fn two_live_copies_keep_their_rows() {
+        // A mail sent to oneself: both copies carry one key.
+        let f = reconciling().await;
+        let s1 = seed_shared(&f, "s1", Location::Sent).await;
+        let m1 = seed_shared(&f, "m1", Location::Inbox).await;
+        // The box lists them in the other order than the rows.
+        let sent = f.provider.mail("s1").unwrap();
+        f.provider.remove_from_box("s1");
+        f.provider.insert(sent);
+        let before = (row(&f, s1), row(&f, m1));
+
+        let counts = done(&f).await;
+
+        assert_eq!((row(&f, s1), row(&f, m1)), before);
+        assert_eq!(counts.reconciled, ReconcileCounts::default());
+    }
+
+    #[tokio::test]
+    async fn a_copy_under_a_new_id_is_found_behind_the_other() {
+        let f = reconciling().await;
+        // The box lists `s1` first, then the inbox copy under its new id.
+        let s1 = seed_shared(&f, "s1", Location::Sent).await;
+        let m1 = seed_shared(&f, "m1", Location::Inbox).await;
+        f.provider.change_id("m1", "m2");
+        let sent = row(&f, s1);
+
+        let counts = done(&f).await;
+
+        assert_eq!(row(&f, m1).provider_id.as_str(), "m2");
+        assert_eq!(row(&f, m1).location, Location::Inbox);
+        assert_eq!(row(&f, m1).gone_since, None);
+        assert_eq!(row(&f, s1), sent);
+        assert_eq!(counts.reconciled, ReconcileCounts::default());
+    }
+
+    #[tokio::test]
+    async fn a_new_id_is_sought_on_the_same_side_of_sent() {
+        for (stored, other, found) in [
+            (Location::Archive, Location::Sent, Location::Inbox),
+            (Location::Sent, Location::Inbox, Location::Sent),
+        ] {
+            let f = reconciling().await;
+            // The other copy is listed first, and no row stores it.
+            insert_shared(&f, "other", other);
+            insert_shared(&f, "new", found.clone());
+            let id = seed_shared(&f, "old", stored).await;
+            f.provider.remove_from_box("old");
+
+            done(&f).await;
+
+            assert_eq!(row(&f, id).provider_id.as_str(), "new");
+            assert_eq!(row(&f, id).location, found);
+        }
+    }
+
+    #[tokio::test]
+    async fn two_rows_take_an_entry_each() {
+        let f = reconciling().await;
+        let a = seed_shared(&f, "a", Location::Inbox).await;
+        let b = seed_shared(&f, "b", Location::Inbox).await;
+        f.provider.change_id("a", "a2");
+        f.provider.change_id("b", "b2");
+
+        let counts = done(&f).await;
+
+        assert_eq!(row(&f, a).provider_id.as_str(), "a2");
+        assert_eq!(row(&f, b).provider_id.as_str(), "b2");
+        assert_eq!(counts.reconciled, ReconcileCounts::default());
+    }
+
+    #[tokio::test]
+    async fn an_id_listed_twice_serves_one_row() {
+        let f = reconciling().await;
+        let a = seed_shared(&f, "a", Location::Inbox).await;
+        let b = seed_shared(&f, "b", Location::Inbox).await;
+        for old in ["a", "b"] {
+            f.provider.remove_from_box(old);
+            insert_shared(&f, "new", Location::Inbox);
+        }
+
+        done(&f).await;
+
+        assert_eq!(row(&f, a).provider_id.as_str(), "new");
+        assert_eq!(row(&f, b).provider_id.as_str(), "b");
+        assert!(row(&f, b).gone_since.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_cut_inventory_gives_no_new_id() {
+        let f = reconciling().await;
+        let id = seed_shared(&f, "m1", Location::Archive).await;
+        // `m1` may be past the cut; what is listed may be another copy.
+        f.provider.remove_from_box("m1");
+        insert_shared(&f, "copy", Location::Inbox);
+        f.provider.cut_inventory(InventoryComplete {
+            present: false,
+            locations: true,
+            read: true,
+        });
+        let before = row(&f, id);
+
+        done(&f).await;
+
+        assert_eq!(row(&f, id), before);
+    }
+
+    #[tokio::test]
+    async fn an_entry_without_a_location_leaves_the_place() {
+        let f = reconciling().await;
+        let kept = seed_shared(&f, "m1", Location::Archive).await;
+        let moved = seed(&f, "m2", Location::Inbox, t0() - hours(24 * 31)).await;
+        f.provider.set_box_location("m1", Location::Inbox);
+        f.provider.clear_location("m1");
+        f.provider.set_box_location("m2", Location::Archive);
+
+        let counts = done(&f).await;
+
+        assert_eq!(row(&f, kept).location, Location::Archive);
+        assert_eq!(row(&f, kept).gone_since, None);
+        // The other mails still move.
+        assert_eq!(row(&f, moved).location, Location::Archive);
+        assert_eq!((counts.reconciled.moved, counts.reconciled.gone), (1, 0));
+        assert!(!counts.cut);
     }
 
     #[tokio::test]

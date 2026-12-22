@@ -1,0 +1,26 @@
+{
+  "id": "m1",
+  "parentFolderId": "id-inbox",
+  "conversationId": "conv-1",
+  "subject": "Invoice 42",
+  "receivedDateTime": "2025-12-30T08:15:00Z",
+  "isRead": false,
+  "internetMessageId": "<invoice-42@example.com>",
+  "categories": ["Red", "Mailbot: invoices"],
+  "from": {
+    "emailAddress": {"name": "Billing Team", "address": "Billing@Example.COM"}
+  },
+  "toRecipients": [
+    {"emailAddress": {"name": "Me", "address": "me@example.com"}},
+    {"emailAddress": {"name": "Nobody", "address": "not-an-address"}},
+    {"emailAddress": {"address": "Team@example.com"}}
+  ],
+  "body": {"contentType": "text", "content": "Hello,\r\nHere is invoice 42.\r\n"},
+  "internetMessageHeaders": [
+    {
+      "name": "Authentication-Results",
+      "value": "mx.example.net; dmarc=pass header.from=example.com"
+    },
+    {"name": "List-Unsubscribe", "value": "<mailto:stop@example.com>"}
+  ]
+}

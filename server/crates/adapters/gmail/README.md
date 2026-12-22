@@ -18,7 +18,7 @@ configuration down. The caller provides a Tokio runtime.
 use gmail::REDIRECT_PATH;
 
 // let connector = GmailConnector::new(config, clock)?;
-// let provider = connector.open(account, credentials).await?;
+// let provider = connector.open(account, credentials, sink).await?;
 assert_eq!(REDIRECT_PATH, "/oauth/google/callback");
 ```
 
@@ -62,7 +62,7 @@ error `detail` and never in a `Debug` output.
    checks `state` and calls `exchange`, which returns the account's
    address and its credentials (a refresh token). Without the scope or
    without a refresh token the exchange is `Rejected`
-   (`gmail_scope_missing`, `gmail_no_refresh_token`).
+   (`scope_missing`, `gmail_no_refresh_token`).
 3. Refresh is internal to the adapter.
 4. `Reconnect` tells the caller to clear the stored credentials.
 5. The account removal job calls `revoke` first, best effort (10 s
@@ -189,7 +189,7 @@ its status alone.
 | token endpoint `invalid_grant` | `Reconnect` (`gmail_invalid_grant`) |
 | token endpoint 401, `invalid_client` or `unauthorized_client` | `Failed` (`gmail_oauth_client_rejected`) |
 | unreadable 2xx body | `Failed` (`gmail_response_unreadable`) |
-| exchange without the `gmail.modify` scope | `Rejected` (`gmail_scope_missing`) |
+| exchange without the `gmail.modify` scope | `Rejected` (`scope_missing`) |
 | exchange without a refresh token | `Rejected` (`gmail_no_refresh_token`) |
 | profile without a valid address | `Failed` (`gmail_profile_unreadable`) |
 | stored credentials that cannot be read, or of an unknown version | `Reconnect` (`gmail_credentials_unreadable`) |

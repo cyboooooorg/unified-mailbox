@@ -78,19 +78,23 @@ async fn logs_the_path_without_query_or_token() {
 async fn callback_query_is_not_logged() {
     let (buffer, _guard) = capture();
     let (h, _, _) = harness_with_accounts();
-    let res = send(
-        &h.router,
-        "GET",
-        "/oauth/google/callback?code=SECRETCODE&state=SECRETSTATE&error=access_denied&error_description=SECRETDESC",
-    )
-    .await;
-    assert_eq!(res.status(), 303);
+    for path in ["/oauth/google/callback", "/oauth/microsoft/callback"] {
+        let res = send(
+            &h.router,
+            "GET",
+            &format!(
+                "{path}?code=SECRETCODE&state=SECRETSTATE&error=access_denied&error_description=SECRETDESC"
+            ),
+        )
+        .await;
+        assert_eq!(res.status(), 303, "{path}");
 
-    let logs = buffer.text();
-    assert!(logs.contains("/oauth/google/callback"), "{logs}");
-    assert!(logs.contains("expired"), "{logs}");
-    for secret in ["SECRETCODE", "SECRETSTATE", "SECRETDESC"] {
-        assert!(!logs.contains(secret), "{secret} in {logs}");
+        let logs = buffer.text();
+        assert!(logs.contains(path), "{logs}");
+        assert!(logs.contains("expired"), "{logs}");
+        for secret in ["SECRETCODE", "SECRETSTATE", "SECRETDESC"] {
+            assert!(!logs.contains(secret), "{secret} in {logs}");
+        }
     }
 }
 
@@ -124,7 +128,7 @@ async fn callback_exchange_does_not_log_the_code_state_or_verifier() {
         states.push(state.split('&').next().unwrap().to_owned());
     }
     oauth.push_exchange(Err(ports::MailProviderError::Rejected {
-        detail: "gmail_scope_missing".to_owned(),
+        detail: ports::SCOPE_MISSING.to_owned(),
     }));
     oauth.push_exchange(Ok(ports::ConnectedAccount {
         email: domain::EmailAddress::parse("alice@example.com").unwrap(),

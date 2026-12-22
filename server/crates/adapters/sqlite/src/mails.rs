@@ -146,10 +146,11 @@ impl MailRepository for Store {
             Option<String>,
             String,
             Option<String>,
+            Option<String>,
         );
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT id, provider_id, location, folder_path, category, action, subject, model \
-             FROM mails WHERE account_id = ? AND action_status = 'pending' ORDER BY id",
+            "SELECT id, provider_id, location, folder_path, category, action, subject, model, \
+             message_key FROM mails WHERE account_id = ? AND action_status = 'pending' ORDER BY id",
         )
         .bind(account.get())
         .fetch_all(self.read())
@@ -157,11 +158,12 @@ impl MailRepository for Store {
         .map_err(fail)?;
         rows.into_iter()
             .map(
-                |(id, provider_id, location, path, category, action, subject, model)| {
+                |(id, provider_id, location, path, category, action, subject, model, key)| {
                     let corrupt = || RepositoryError("stored pending mail is invalid".into());
                     Ok(PendingMail {
                         id: MailId::new(id),
                         provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
+                        message_key: key.map(MessageKey::new).transpose().map_err(fail)?,
                         location: Location::from_stored(&location, path.as_deref())
                             .map_err(fail)?,
                         category: category
@@ -309,11 +311,11 @@ impl MailRepository for Store {
         account: AccountId,
         box_ids: &[ProviderMailId],
     ) -> Result<Vec<LockState>, RepositoryError> {
-        type Row = (i64, String, String, bool, bool);
+        type Row = (i64, String, Option<String>, String, bool, bool);
         let mut found: BTreeMap<i64, Row> = BTreeMap::new();
         // The rows locked on either side, once, whatever the box says.
         let flagged = sqlx::query_as::<_, Row>(
-            "SELECT id, provider_id, subject, locked, locked_remote FROM mails \
+            "SELECT id, provider_id, message_key, subject, locked, locked_remote FROM mails \
              WHERE account_id = ? AND location <> 'trash' AND gone_since IS NULL \
              AND (locked = 1 OR locked_remote = 1)",
         )
@@ -325,7 +327,7 @@ impl MailRepository for Store {
         // The rows the box lists, by chunk.
         for chunk in box_ids.chunks(KNOWN_CHUNK) {
             let sql = format!(
-                "SELECT id, provider_id, subject, locked, locked_remote FROM mails \
+                "SELECT id, provider_id, message_key, subject, locked, locked_remote FROM mails \
                  WHERE account_id = ? AND location <> 'trash' AND gone_since IS NULL \
                  AND provider_id IN ({})",
                 vec!["?"; chunk.len()].join(", ")
@@ -340,10 +342,11 @@ impl MailRepository for Store {
         }
         found
             .into_values()
-            .map(|(id, provider_id, subject, locked, locked_remote)| {
+            .map(|(id, provider_id, key, subject, locked, locked_remote)| {
                 Ok(LockState {
                     id: MailId::new(id),
                     provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
+                    message_key: key.map(MessageKey::new).transpose().map_err(fail)?,
                     subject,
                     locked,
                     locked_remote,
@@ -1346,6 +1349,10 @@ mod tests {
         let states = store.lock_states(a, &[]).await.unwrap();
         assert_eq!(states.len(), 1);
         assert_eq!(states[0].id, id);
+        assert_eq!(
+            states[0].message_key,
+            Some(MessageKey::new("<k1@example.test>").unwrap())
+        );
         assert!(!states[0].locked && states[0].locked_remote);
         store.close().await;
     }
@@ -1562,6 +1569,7 @@ mod tests {
             vec![PendingMail {
                 id: first,
                 provider_id: pid("m1"),
+                message_key: Some(MessageKey::new("<k1@example.test>").unwrap()),
                 location: Location::Inbox,
                 category: TagKey::from_stored("spam").unwrap(),
                 action: PlannedAction::Junk,

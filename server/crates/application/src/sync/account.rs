@@ -22,7 +22,7 @@ use super::reconcile::{Reconcile, ReconcileCounts, ReconcileOutcome};
 use super::resume::{ResumeError, ResumePendingAction};
 use super::runtime::AccountGuard;
 use crate::Deps;
-use crate::accounts::MarkForReconnect;
+use crate::accounts::{AccountCredentialsSink, MarkForReconnect};
 use crate::jobs::Progress;
 use crate::mails::{
     IndexSentMail, Indexed, MailToProcess, ProcessError, ProcessMail, Processed, SentMailToIndex,
@@ -561,7 +561,8 @@ impl SyncAccount {
             return Ok(Run::Unopened);
         };
 
-        let provider = match entry.connector.open(id, credentials).await {
+        let sink = Arc::new(AccountCredentialsSink(deps.accounts.clone()));
+        let provider = match entry.connector.open(id, credentials, sink).await {
             Ok(provider) => provider,
             Err(error) => {
                 pass.end_with(self.ended_by(id, error));
@@ -1461,8 +1462,8 @@ pub(crate) mod tests {
             self.inner.set_read(id, read).await
         }
 
-        async fn tagged(&self) -> Result<ports::Tagged, MailProviderError> {
-            let tagged = self.inner.tagged().await;
+        async fn tagged(&self, keys: &[TagKey]) -> Result<ports::Tagged, MailProviderError> {
+            let tagged = self.inner.tagged(keys).await;
             let hook = self.after_tagged.lock().unwrap().take();
             if let Some(hook) = hook {
                 hook();
@@ -1470,8 +1471,12 @@ pub(crate) mod tests {
             tagged
         }
 
-        async fn locate(&self, id: &ProviderMailId) -> Result<Location, MailProviderError> {
-            self.inner.locate(id).await
+        async fn locate(
+            &self,
+            id: &ProviderMailId,
+            key: Option<&domain::MessageKey>,
+        ) -> Result<domain::Located, MailProviderError> {
+            self.inner.locate(id, key).await
         }
 
         async fn locked_ids(&self) -> Result<ports::LockedIds, MailProviderError> {
@@ -1651,6 +1656,19 @@ pub(crate) mod tests {
             self.provider.calls()
         }
 
+        /// Rotates the credentials through the sink of the last `open`,
+        /// and checks that the account repository holds the new ones.
+        pub(crate) async fn assert_sink_reaches_the_account(&self) {
+            let creds = |raw: &str| ProviderCredentials::new(Secret::new(raw.into()));
+            let sink = self.connector.sink().expect("the pass opened a provider");
+            let stored = sink
+                .store(self.id(), &creds("r-test"), &creds("r-rotated"))
+                .await;
+            assert!(stored.unwrap());
+            let now = self.accounts.credentials(self.id()).await.unwrap().unwrap();
+            assert_eq!(now.expose(), "r-rotated");
+        }
+
         fn fetches(&self) -> usize {
             self.calls()
                 .iter()
@@ -1723,6 +1741,13 @@ pub(crate) mod tests {
                 .filter(|e| matches!(e, Event::AccountsChanged))
                 .count()
         }
+    }
+
+    #[tokio::test]
+    async fn the_pass_opens_with_a_sink_over_the_account() {
+        let f = fixture();
+        f.pass().await;
+        f.assert_sink_reaches_the_account().await;
     }
 
     // Listing windows and limits.
@@ -2456,6 +2481,7 @@ pub(crate) mod tests {
         f.mails.set_pending(PendingMail {
             id: MailId::new(99),
             provider_id: pid("p1"),
+            message_key: None,
             location: Location::Inbox,
             category: TagKey::from_stored("work").unwrap(),
             action: PlannedAction::Archive,
@@ -2484,6 +2510,7 @@ pub(crate) mod tests {
         f.mails.set_pending(PendingMail {
             id: MailId::new(99),
             provider_id: pid("p1"),
+            message_key: None,
             location: Location::Inbox,
             category: TagKey::from_stored("work").unwrap(),
             action: PlannedAction::Archive,
@@ -2503,6 +2530,7 @@ pub(crate) mod tests {
         f.mails.set_pending(PendingMail {
             id: MailId::new(99),
             provider_id: pid("p1"),
+            message_key: None,
             location: Location::Archive,
             category: TagKey::from_stored("work").unwrap(),
             action: PlannedAction::Archive,
