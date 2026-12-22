@@ -1166,6 +1166,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mark_for_reconnect_of_undecryptable_credentials() {
+        let f = fixture();
+        let id = f.connect("alice@example.com", "token-a").await;
+        f.accounts.set_undecryptable(id);
+        let mark = MarkForReconnect::new(f.deps.clone());
+        assert!(!mark.execute(id, &refused("token-a"), "x").await.unwrap());
+        for marked in [true, false] {
+            let done = mark.execute(id, &Refused::Undecryptable, "x").await;
+            assert_eq!(done.unwrap(), marked);
+        }
+    }
+
+    #[tokio::test]
     async fn mark_for_reconnect_storage_error_is_err() {
         let f = fixture();
         let id = f.connect("alice@example.com", "token-a").await;

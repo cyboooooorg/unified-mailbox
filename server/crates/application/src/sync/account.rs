@@ -159,11 +159,14 @@ enum End {
 
 impl End {
     /// Which end wins when mails in flight end the pass differently.
+    /// Of two reconnections, the one that names the refused credentials:
+    /// the account can be marked.
     fn rank(&self) -> u8 {
         match self {
             End::Unavailable => 0,
-            End::Reconnect(..) => 1,
-            End::Gone => 2,
+            End::Reconnect(_, None) => 1,
+            End::Reconnect(_, Some(_)) => 2,
+            End::Gone => 3,
         }
     }
 }
@@ -411,8 +414,8 @@ struct Tally {
 /// mails are taken per folder, newest first, 4 at a time, each holding a
 /// `SyncRuntime::slots` permit while it is processed.
 ///
-/// A `Reconnect` from the provider marks the account and ends the pass;
-/// an `Unavailable` ends it and keeps its `retry_at` in
+/// A `Reconnect` from the provider ends the pass and marks the account,
+/// while it still holds the credentials the error names; an `Unavailable` ends it and keeps its `retry_at` in
 /// `SyncRuntime::retry_at`. Logs carry codes, never a mail's content.
 pub struct SyncAccount(Deps);
 
@@ -444,8 +447,8 @@ impl SyncAccount {
     /// next cycle. A cut or an unavailable provider leaves the run to
     /// resume on a later cycle, at its phase; its outcome is in
     /// [`PassReport::resync`]. A provider error during the check writes
-    /// no second pass record: a `Reconnect` marks the account, an
-    /// `Unavailable` keeps its `retry_at`.
+    /// no second pass record: a `Reconnect` marks the account as
+    /// above, an `Unavailable` keeps its `retry_at`.
     pub async fn execute(
         &self,
         account: &Account,
@@ -2301,6 +2304,7 @@ pub(crate) mod tests {
         f.provider.fail_on("fetch", reconnect());
         f.pass().await;
         assert!(f.reconnect_entries().is_empty());
+        assert_eq!(f.accounts_changed(), 0);
         // The removal job still has them to revoke.
         assert!(f.accounts.credentials(id).await.unwrap().is_some());
     }
@@ -2350,7 +2354,13 @@ pub(crate) mod tests {
         let mut pass = Pass::default();
         pass.end_with(End::Unavailable);
         pass.end_with(End::Reconnect("token_expired".to_owned(), None));
-        assert!(matches!(pass.end, Some(End::Reconnect(..))));
+        assert!(matches!(pass.end, Some(End::Reconnect(_, None))));
+        // One that names the credentials wins over one that does not,
+        // whichever comes first: the account can be marked.
+        for refused in [Some(refused("r-test")), None] {
+            pass.end_with(End::Reconnect("token_expired".to_owned(), refused));
+            assert!(matches!(pass.end, Some(End::Reconnect(_, Some(_)))));
+        }
         pass.end_with(End::Gone);
         pass.end_with(End::Unavailable);
         pass.end_with(End::Reconnect("token_expired".to_owned(), None));

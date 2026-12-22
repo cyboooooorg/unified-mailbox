@@ -729,6 +729,11 @@ mod tests {
         let e = entry(AuditAction::Disconnected);
         assert!(mark(&store, id, &Refused::Undecryptable, e).await);
         assert!(store.credentials(id).await.unwrap().is_none());
+
+        for id in [id, AccountId::new(999)] {
+            let e = entry(AuditAction::Disconnected);
+            assert!(!mark(&store, id, &Refused::Undecryptable, e).await);
+        }
     }
 
     #[tokio::test]

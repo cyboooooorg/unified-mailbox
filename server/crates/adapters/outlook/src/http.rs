@@ -1063,13 +1063,15 @@ pub(crate) mod tests {
     }
 
     /// An `Api` with account 1 opened on `rt-1`, whose token endpoint
-    /// gives `at-1` with `rt-2`, then `at-2`.
+    /// gives `at-1` with `rt-2`, then `at-2` with `rt-3`.
     async fn api(server: &MockServer) -> Api {
         for body in [
             serde_json::json!({
                 "access_token": "at-1", "expires_in": 3600, "refresh_token": "rt-2",
             }),
-            serde_json::json!({"access_token": "at-2", "expires_in": 3600}),
+            serde_json::json!({
+                "access_token": "at-2", "expires_in": 3600, "refresh_token": "rt-3",
+            }),
         ] {
             Mock::given(method("POST"))
                 .and(path("/v1.0/token"))
@@ -1136,20 +1138,20 @@ pub(crate) mod tests {
             result,
             Err(MailProviderError::Reconnect {
                 detail: "outlook_unauthorized".into(),
-                refused: Some(stored("rt-2")),
+                refused: Some(stored("rt-3")),
             })
         );
         assert_eq!(count(&server).await, 4);
     }
 
     /// Both call paths name what the database holds: the token was rotated
-    /// on the way, before or during the call that was refused.
+    /// before the call, and once more after a first 401.
     #[tokio::test]
     async fn a_refusal_names_the_rotated_credentials() {
         let denied = r#"{"error":{"code":"Authorization_RequestDenied"}}"#;
-        for (status, body, detail) in [
-            (401, "", "outlook_unauthorized"),
-            (403, denied, "outlook_insufficient_scope"),
+        for (status, body, detail, refused) in [
+            (401, "", "outlook_unauthorized", "rt-3"),
+            (403, denied, "outlook_insufficient_scope", "rt-2"),
         ] {
             for attempt in [false, true] {
                 let server = MockServer::start().await;
@@ -1170,7 +1172,7 @@ pub(crate) mod tests {
                     result,
                     Err(MailProviderError::Reconnect {
                         detail: detail.into(),
-                        refused: Some(stored("rt-2")),
+                        refused: Some(stored(refused)),
                     }),
                     "{status}, attempt: {attempt}"
                 );

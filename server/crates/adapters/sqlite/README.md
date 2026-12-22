@@ -140,10 +140,10 @@ environment variable.
   token refresh never undoes a reconnection, a reconnect mark or a
   removal; it writes no audit entry. `mark_for_reconnect` compares the same
   way: it clears only the credentials that were refused, or a value that
-  still cannot be decrypted, and writes nothing otherwise. `removing_at` marks an account whose
-  removal has started: `list` and `get` skip it, `find_by_email` and
-  `removing` do not, and `upsert_connected` answers `Removing` without
-  writing. Each other write and its audit entry share one transaction.
+  still cannot be decrypted, and writes nothing otherwise. `removing_at`
+  marks an account whose removal has started: `list` and `get` skip it,
+  `find_by_email` and `removing` do not, and `upsert_connected` answers
+  `Removing` without writing. Each other write and its audit entry share one transaction.
   `delete_mails` deletes at most `limit` mails per call (the FTS index
   follows through triggers); `delete` only removes an account being
   removed, cascading to its muted threads and sync state.

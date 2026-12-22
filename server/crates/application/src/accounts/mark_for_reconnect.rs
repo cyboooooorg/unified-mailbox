@@ -51,7 +51,7 @@ impl MarkForReconnect {
             tracing::debug!(
                 account = account.get(),
                 code,
-                "the refused credentials are no longer the stored ones"
+                "not marked: reconnected, already marked or being removed"
             );
         }
         Ok(changed)

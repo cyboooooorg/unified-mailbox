@@ -148,7 +148,8 @@ impl TokenCache {
     ///
     /// A refresh that ends in `Reconnect` empties the slot: the grant is
     /// dead at Microsoft, and the next [`Self::adopt`] starts from what the
-    /// database holds. It names the credentials last known to be stored. Any other failure keeps the grant.
+    /// database holds. The error names the credentials last known to be
+    /// stored. Any other failure keeps the grant.
     pub(crate) async fn access(&self, account: AccountId) -> Result<Granted, MailProviderError> {
         let slot = self.slot(account);
         let mut slot = slot.lock().await;
@@ -932,6 +933,26 @@ mod tests {
             );
             assert_eq!(env.posted().await, ["rt-1", "rt-2"]);
         }
+    }
+
+    #[tokio::test]
+    async fn an_access_token_comes_with_the_stored_credentials() {
+        let env = env().await;
+        env.answer("at-1", Some("rt-2")).await;
+        env.answer("at-2", None).await;
+        env.adopt("rt-1").await;
+        env.sink.fail_next();
+        // Just refreshed, then cached: the database still holds `rt-1`.
+        for _ in 0..2 {
+            let granted = env.cache.access(account()).await.unwrap();
+            assert_eq!(granted.token.expose(), "at-1");
+            assert_eq!(granted.stored, credentials("rt-1"));
+        }
+
+        // The next refresh stores `rt-2`.
+        env.expire();
+        let granted = env.cache.access(account()).await.unwrap();
+        assert_eq!(granted.stored, credentials("rt-2"));
     }
 
     #[tokio::test]
