@@ -589,10 +589,11 @@ notes name Gmail or its labels with these differences:
 - Labels are re-applied one mail at a time (no batch call), once writes
   exist.
 
-Every change of the status sends a `sync_changed` event. Not yet
-synced: the Sent folder; push instead of polling. What changed in the webmail to older mails, or
-to mails outside the inbox and the junk folder, is picked up by the next
-full resync, within `RESYNC_INTERVAL_HOURS`, or at once on request.
+Every change of the status sends a `sync_changed` event. The sync polls:
+the providers' push notifications are not used yet. What changed in the
+webmail to older mails, or to mails outside the inbox and the junk
+folder, is picked up by the next full resync, within
+`RESYNC_INTERVAL_HOURS`, or at once on request.
 
 #### History
 
@@ -705,15 +706,18 @@ and read states fail with `outlook_write_unsupported`. Keep
 `DRY_RUN=true`, and the [Mode](#mode) on dry run, until it can. The mode
 is the same for every account.
 
+You need an Azure account with a tenant; its default directory is enough,
+also when the mailbox is a personal one.
+
 1. In the [Microsoft Entra admin center](https://entra.microsoft.com/),
-   open "App registrations" and create a registration. As supported
-   account types, choose the accounts of any organizational directory
-   and personal Microsoft accounts: the server signs in through the
-   `common` endpoint.
+   open "Entra ID > App registrations > New registration". As supported
+   account types, choose "Any Entra ID Tenant + Personal Microsoft
+   accounts": the server signs in through the `common` endpoint.
 2. Add a redirect URI of the platform "Web":
-   `$BASE_URL/oauth/microsoft/callback`. `BASE_URL` is the HTTPS name
-   given by `tailscale serve`, as for [Gmail](#connect-gmail); plain HTTP
-   works on `localhost` only.
+   `$BASE_URL/oauth/microsoft/callback`, exactly: the path is
+   case-sensitive. `BASE_URL` is the HTTPS name given by
+   `tailscale serve`, as for [Gmail](#connect-gmail). Plain HTTP works on
+   `localhost` only: the portal refuses `http://127.0.0.1`.
 3. Under "Certificates & secrets", create a client secret and copy its
    value (not its ID), shown only once. The secret expires, after 24
    months at most. Once it has, no account can be connected or
@@ -762,7 +766,7 @@ the bearer token.
   provider's consent page, valid ten minutes and single use;
   `422 provider_not_configured` without that provider's variables.
 - `POST /accounts/{id}/reconnect` does the same for an existing account;
-  The provider must grant the same address.
+  the provider must grant the same address.
 - `DELETE /accounts/{id}` answers `202 {"job_id": …}`: the account
   disappears at once, then an `account_removal` job revokes its grant
   (Outlook: only forgets its tokens, see
