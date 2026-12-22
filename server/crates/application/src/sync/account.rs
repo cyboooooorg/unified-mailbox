@@ -1656,6 +1656,19 @@ pub(crate) mod tests {
             self.provider.calls()
         }
 
+        /// Rotates the credentials through the sink of the last `open`,
+        /// and checks that the account repository holds the new ones.
+        pub(crate) async fn assert_sink_reaches_the_account(&self) {
+            let creds = |raw: &str| ProviderCredentials::new(Secret::new(raw.into()));
+            let sink = self.connector.sink().expect("the pass opened a provider");
+            let stored = sink
+                .store(self.id(), &creds("r-test"), &creds("r-rotated"))
+                .await;
+            assert!(stored.unwrap());
+            let now = self.accounts.credentials(self.id()).await.unwrap().unwrap();
+            assert_eq!(now.expose(), "r-rotated");
+        }
+
         fn fetches(&self) -> usize {
             self.calls()
                 .iter()
@@ -1728,6 +1741,13 @@ pub(crate) mod tests {
                 .filter(|e| matches!(e, Event::AccountsChanged))
                 .count()
         }
+    }
+
+    #[tokio::test]
+    async fn the_pass_opens_with_a_sink_over_the_account() {
+        let f = fixture();
+        f.pass().await;
+        f.assert_sink_reaches_the_account().await;
     }
 
     // Listing windows and limits.

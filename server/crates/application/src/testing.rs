@@ -2709,10 +2709,11 @@ impl ports::MailProvider for FakeMailProvider {
 }
 
 /// A connector whose `open` returns one given [`FakeMailProvider`] and
-/// records the account ids it was asked for.
+/// records the account ids it was asked for and the last sink.
 pub struct FakeMailConnector {
     provider: std::sync::Arc<dyn ports::MailProvider>,
     opened: Mutex<Vec<AccountId>>,
+    sink: Mutex<Option<std::sync::Arc<dyn ports::CredentialsSink>>>,
     fail_next: Mutex<Option<ports::MailProviderError>>,
 }
 
@@ -2727,12 +2728,18 @@ impl FakeMailConnector {
         FakeMailConnector {
             provider,
             opened: Mutex::new(Vec::new()),
+            sink: Mutex::new(None),
             fail_next: Mutex::new(None),
         }
     }
 
     pub fn opened(&self) -> Vec<AccountId> {
         self.opened.lock().unwrap().clone()
+    }
+
+    /// The sink of the last `open`, `None` before the first.
+    pub fn sink(&self) -> Option<std::sync::Arc<dyn ports::CredentialsSink>> {
+        self.sink.lock().unwrap().clone()
     }
 
     /// Makes the next `open` fail with `error`, once.
@@ -2755,9 +2762,10 @@ impl ports::MailConnector for FakeMailConnector {
         &self,
         account: AccountId,
         _credentials: ports::ProviderCredentials,
-        _sink: std::sync::Arc<dyn ports::CredentialsSink>,
+        sink: std::sync::Arc<dyn ports::CredentialsSink>,
     ) -> Result<std::sync::Arc<dyn ports::MailProvider>, ports::MailProviderError> {
         self.opened.lock().unwrap().push(account);
+        *self.sink.lock().unwrap() = Some(sink);
         if let Some(error) = self.fail_next.lock().unwrap().take() {
             return Err(error);
         }

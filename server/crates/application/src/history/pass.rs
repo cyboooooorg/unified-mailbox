@@ -433,6 +433,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_pass_opens_with_a_sink_over_the_account() {
+        let f = with_archive(1);
+        run(&f).await;
+        f.assert_sink_reaches_the_account().await;
+    }
+
+    #[tokio::test]
     async fn indexes_inbox_archive_and_folders_only() {
         let f = fixture();
         f.accounts.set_history_now(f.id(), true);
