@@ -10,8 +10,8 @@ use domain::{
     ProviderMailId, TagKey,
 };
 use ports::{
-    FetchedMail, Inventory, ListScope, Listed, Listing, LockedIds, MailConnector, MailProvider,
-    MailProviderError, ProviderCredentials, Secret, Tagged,
+    CredentialsSink, FetchedMail, Inventory, ListScope, Listed, Listing, LockedIds, MailConnector,
+    MailProvider, MailProviderError, ProviderCredentials, Secret, Tagged,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -52,11 +52,13 @@ fn path_id(id: &ProviderMailId) -> Result<&str, MailProviderError> {
 
 #[async_trait]
 impl MailConnector for GmailConnector {
-    /// Reads the credentials; no network call.
+    /// Reads the credentials; no network call. A Google refresh
+    /// token does not change when it is used: the sink is ignored.
     async fn open(
         &self,
         account: AccountId,
         credentials: ProviderCredentials,
+        _sink: Arc<dyn CredentialsSink>,
     ) -> Result<Arc<dyn MailProvider>, MailProviderError> {
         let stored = StoredCredentials::from_provider(&credentials)?;
         Ok(Arc::new(GmailProvider::new(

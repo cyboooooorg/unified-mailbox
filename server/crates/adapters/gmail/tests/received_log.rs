@@ -6,6 +6,7 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
+use application::testing::RecordingSink;
 use chrono::{TimeZone, Utc};
 use common::*;
 use domain::{AccountId, ProviderMailId};
@@ -49,9 +50,14 @@ async fn fallback_is_logged_without_mail_id() {
     let _guard = tracing::subscriber::set_default(subscriber);
     let env = env().await;
     mount_token(&env.server).await;
-    let provider = ports::MailConnector::open(&env.connector, AccountId::new(1), credentials())
-        .await
-        .unwrap();
+    let provider = ports::MailConnector::open(
+        &env.connector,
+        AccountId::new(1),
+        credentials(),
+        Arc::new(RecordingSink::new()),
+    )
+    .await
+    .unwrap();
     Mock::given(method("GET"))
         .and(path("/gmail/v1/users/me/labels"))
         .respond_with(json_response(LABELS))

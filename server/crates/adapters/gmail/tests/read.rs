@@ -5,6 +5,7 @@ mod common;
 
 use std::sync::Arc;
 
+use application::testing::RecordingSink;
 use chrono::{TimeZone, Utc};
 use common::*;
 use domain::{AccountId, FolderPath, Located, Location, MessageKey, ProviderMailId};
@@ -28,7 +29,11 @@ const SINCE: &str = "1767225600";
 async fn open(env: &Env) -> Arc<dyn MailProvider> {
     mount_token(&env.server).await;
     env.connector
-        .open(AccountId::new(1), credentials())
+        .open(
+            AccountId::new(1),
+            credentials(),
+            Arc::new(RecordingSink::new()),
+        )
         .await
         .unwrap()
 }
@@ -1470,7 +1475,11 @@ async fn open_does_not_touch_the_network() {
     let env = env().await;
     let _ = env
         .connector
-        .open(AccountId::new(1), credentials())
+        .open(
+            AccountId::new(1),
+            credentials(),
+            Arc::new(RecordingSink::new()),
+        )
         .await
         .unwrap();
     assert!(env.server.received_requests().await.unwrap().is_empty());
@@ -1482,7 +1491,7 @@ async fn open_rejects_unreadable_credentials() {
     let bad = ports::ProviderCredentials::new(ports::Secret::new("not json".into()));
     let err = env
         .connector
-        .open(AccountId::new(1), bad)
+        .open(AccountId::new(1), bad, Arc::new(RecordingSink::new()))
         .await
         .err()
         .unwrap();

@@ -37,8 +37,8 @@ use domain::{
     TagKey,
 };
 use ports::{
-    AccountRepository, FetchedMail, ListScope, Listing, MailConnector, MailProvider,
-    MailProviderError, ProviderCredentials, Secret, Upserted,
+    AccountRepository, CredentialsSink, FetchedMail, ListScope, Listing, MailConnector,
+    MailProvider, MailProviderError, ProviderCredentials, Secret, Upserted,
 };
 use sqlx::SqlitePool;
 use tokio::sync::{Notify, watch};
@@ -155,6 +155,7 @@ impl MailConnector for Routing {
         &self,
         account: AccountId,
         _credentials: ProviderCredentials,
+        _sink: Arc<dyn CredentialsSink>,
     ) -> Result<Arc<dyn MailProvider>, MailProviderError> {
         self.opens.lock().unwrap().push(account);
         let provider = self.providers.lock().unwrap().get(&account).cloned();

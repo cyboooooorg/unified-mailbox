@@ -135,10 +135,13 @@ environment variable.
 - `impl AccountRepository for Store`: table `accounts`. Credentials are
   stored encrypted with the account id as context (`encrypt_secret`), so a
   blob copied onto another row is `Undecryptable`; NULL credentials mean
-  the account must be reconnected. `removing_at` marks an account whose
+  the account must be reconnected. `rotate_credentials` replaces a value
+  only when the row still holds the one it was derived from, so a late
+  token refresh never undoes a reconnection, a reconnect mark or a
+  removal; it writes no audit entry. `removing_at` marks an account whose
   removal has started: `list` and `get` skip it, `find_by_email` and
   `removing` do not, and `upsert_connected` answers `Removing` without
-  writing. Each write and its audit entry share one transaction.
+  writing. Each other write and its audit entry share one transaction.
   `delete_mails` deletes at most `limit` mails per call (the FTS index
   follows through triggers); `delete` only removes an account being
   removed, cascading to its muted threads and sync state.

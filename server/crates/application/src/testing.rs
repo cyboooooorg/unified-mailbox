@@ -1515,6 +1515,7 @@ mod tests {
             .open(
                 AccountId::new(7),
                 ProviderCredentials::new(ports::Secret::new("r-test".into())),
+                std::sync::Arc::new(RecordingSink::new()),
             )
             .await
             .unwrap();
@@ -2754,12 +2755,66 @@ impl ports::MailConnector for FakeMailConnector {
         &self,
         account: AccountId,
         _credentials: ports::ProviderCredentials,
+        _sink: std::sync::Arc<dyn ports::CredentialsSink>,
     ) -> Result<std::sync::Arc<dyn ports::MailProvider>, ports::MailProviderError> {
         self.opened.lock().unwrap().push(account);
         if let Some(error) = self.fail_next.lock().unwrap().take() {
             return Err(error);
         }
         Ok(self.provider.clone())
+    }
+}
+
+#[derive(Default)]
+struct SinkState {
+    calls: Vec<(String, String)>,
+    fail_next: bool,
+    refuse_next: bool,
+}
+
+/// A [`ports::CredentialsSink`] that records what it is given and accepts
+/// it, unless told otherwise for the next call. No `Debug`: it holds
+/// credentials.
+#[derive(Default)]
+pub struct RecordingSink(Mutex<SinkState>);
+
+impl RecordingSink {
+    pub fn new() -> RecordingSink {
+        RecordingSink::default()
+    }
+
+    /// The `previous` and `new` values of each call, failed ones included.
+    pub fn calls(&self) -> Vec<(String, String)> {
+        self.0.lock().unwrap().calls.clone()
+    }
+
+    /// Makes the next call fail, once.
+    pub fn fail_next(&self) {
+        self.0.lock().unwrap().fail_next = true;
+    }
+
+    /// Makes the next call answer `Ok(false)`, once.
+    pub fn refuse_next(&self) {
+        self.0.lock().unwrap().refuse_next = true;
+    }
+}
+
+#[async_trait]
+impl ports::CredentialsSink for RecordingSink {
+    async fn store(
+        &self,
+        _account: AccountId,
+        previous: &ports::ProviderCredentials,
+        new: &ports::ProviderCredentials,
+    ) -> Result<bool, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        state
+            .calls
+            .push((previous.expose().to_owned(), new.expose().to_owned()));
+        if std::mem::take(&mut state.fail_next) {
+            return Err(RepositoryError("sink failure".into()));
+        }
+        Ok(!std::mem::take(&mut state.refuse_next))
     }
 }
 
@@ -3957,6 +4012,27 @@ impl ports::AccountRepository for InMemoryAccounts {
         row.account.status = domain::AccountStatus::NeedsReconnect;
         row.account.last_error = Some(code.to_owned());
         s.audit.push(audit);
+        Ok(true)
+    }
+
+    async fn rotate_credentials(
+        &self,
+        id: AccountId,
+        previous: &ports::ProviderCredentials,
+        new: &ports::ProviderCredentials,
+    ) -> Result<bool, RepositoryError> {
+        let mut s = self.0.lock().unwrap();
+        s.take_failure()?;
+        let Some(row) = s.row(id) else {
+            return Ok(false);
+        };
+        if row.removing
+            || row.undecryptable
+            || row.credentials.as_deref() != Some(previous.expose())
+        {
+            return Ok(false);
+        }
+        row.credentials = Some(new.expose().to_owned());
         Ok(true)
     }
 

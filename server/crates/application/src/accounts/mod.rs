@@ -10,6 +10,7 @@
 //!   `account_removal` job; [`ResumeRemovals`] restarts the unfinished
 //!   ones at start.
 //! - [`MarkForReconnect`]: the sync found the credentials broken.
+//! - [`AccountCredentialsSink`]: a provider rotated its credentials.
 //! - [`SetHistory`]: turn the history import on or off.
 
 mod finish_connect;
@@ -17,6 +18,7 @@ mod list_accounts;
 mod mark_for_reconnect;
 mod pending;
 mod remove_account;
+mod rotation;
 mod set_history;
 mod start_connect;
 
@@ -25,6 +27,7 @@ pub use list_accounts::*;
 pub use mark_for_reconnect::*;
 pub use pending::*;
 pub use remove_account::*;
+pub use rotation::*;
 pub use set_history::*;
 pub use start_connect::*;
 

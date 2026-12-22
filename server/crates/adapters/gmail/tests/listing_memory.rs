@@ -6,6 +6,7 @@ mod common;
 
 use std::sync::Arc;
 
+use application::testing::RecordingSink;
 use common::*;
 use domain::AccountId;
 use ports::{MailConnector, MailProvider};
@@ -72,7 +73,11 @@ async fn peak_per_id(pages: u64) -> usize {
         .await;
     let provider: Arc<dyn MailProvider> = env
         .connector
-        .open(AccountId::new(1), credentials())
+        .open(
+            AccountId::new(1),
+            credentials(),
+            Arc::new(RecordingSink::new()),
+        )
         .await
         .unwrap();
 

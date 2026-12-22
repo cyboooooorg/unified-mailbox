@@ -174,8 +174,8 @@ pub(crate) mod tests {
     use chrono::TimeDelta;
     use domain::{AccountId, Actor, AuditAction, AuditEntry, Location, Resource, SystemTask};
     use ports::{
-        AccountRepository, MailConnector, MailProvider, MailProviderError, ProviderCredentials,
-        RepositoryError,
+        AccountRepository, CredentialsSink, MailConnector, MailProvider, MailProviderError,
+        ProviderCredentials, RepositoryError,
     };
 
     use super::*;
@@ -197,6 +197,7 @@ pub(crate) mod tests {
             &self,
             account: AccountId,
             _credentials: ProviderCredentials,
+            _sink: Arc<dyn CredentialsSink>,
         ) -> Result<Arc<dyn MailProvider>, MailProviderError> {
             let providers = self.providers.lock().unwrap();
             Ok(providers.get(&account).unwrap_or(&self.default).clone())

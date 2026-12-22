@@ -21,6 +21,7 @@ use domain::{
 };
 use thiserror::Error;
 
+use crate::devices::RepositoryError;
 use crate::secret::Secret;
 
 /// What an account needs to reach its mailbox, opaque to the application:
@@ -169,13 +170,32 @@ pub enum MailProviderError {
     Failed { detail: String },
 }
 
+/// Where a provider writes back credentials its service rotated, for the
+/// next [`MailConnector::open`] to read.
+#[async_trait]
+pub trait CredentialsSink: Send + Sync {
+    /// Replaces `previous` by `new`. `previous` is the last value known to
+    /// be stored, which may be older than the last one held; `false` when
+    /// something else is stored, and nothing is written.
+    async fn store(
+        &self,
+        account: AccountId,
+        previous: &ProviderCredentials,
+        new: &ProviderCredentials,
+    ) -> Result<bool, RepositoryError>;
+}
+
 /// Builds the [`MailProvider`] of an account from its credentials.
 #[async_trait]
 pub trait MailConnector: Send + Sync {
+    /// `credentials` are those just read from the store; `sink` receives
+    /// their replacement when the service rotates them. An adapter whose
+    /// credentials never change ignores it.
     async fn open(
         &self,
         account: AccountId,
         credentials: ProviderCredentials,
+        sink: Arc<dyn CredentialsSink>,
     ) -> Result<Arc<dyn MailProvider>, MailProviderError>;
 }
 

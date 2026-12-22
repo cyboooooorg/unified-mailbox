@@ -18,7 +18,7 @@ configuration down. The caller provides a Tokio runtime.
 use gmail::REDIRECT_PATH;
 
 // let connector = GmailConnector::new(config, clock)?;
-// let provider = connector.open(account, credentials).await?;
+// let provider = connector.open(account, credentials, sink).await?;
 assert_eq!(REDIRECT_PATH, "/oauth/google/callback");
 ```
 

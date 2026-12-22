@@ -1,12 +1,14 @@
 //! `IndexHistory`: one history pass for one account.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use domain::{AccountId, Event, HistoryErrorCode, JobKind, Location, ProviderMailId};
 use ports::{CredentialsError, MailProviderError, RepositoryError, StopSignal};
 
+use crate::accounts::AccountCredentialsSink;
 use crate::jobs::{JobError, Progress};
 use crate::mails::{HistoryIndexed, HistoryMailToIndex, IndexHistoryMail, ProcessError};
 use crate::sync::inventory::INVENTORY_LIMIT;
@@ -127,7 +129,8 @@ impl IndexHistory {
         let Some(entry) = deps.mail.get(account.provider) else {
             return self.abort(id, 0, HistoryErrorCode::Unavailable).await;
         };
-        let provider = match entry.connector.open(id, credentials).await {
+        let sink = Arc::new(AccountCredentialsSink(deps.accounts.clone()));
+        let provider = match entry.connector.open(id, credentials, sink).await {
             Ok(provider) => provider,
             Err(error) => return self.abort(id, 0, listing_code(&error)).await,
         };

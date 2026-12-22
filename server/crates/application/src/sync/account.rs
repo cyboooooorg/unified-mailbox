@@ -22,7 +22,7 @@ use super::reconcile::{Reconcile, ReconcileCounts, ReconcileOutcome};
 use super::resume::{ResumeError, ResumePendingAction};
 use super::runtime::AccountGuard;
 use crate::Deps;
-use crate::accounts::MarkForReconnect;
+use crate::accounts::{AccountCredentialsSink, MarkForReconnect};
 use crate::jobs::Progress;
 use crate::mails::{
     IndexSentMail, Indexed, MailToProcess, ProcessError, ProcessMail, Processed, SentMailToIndex,
@@ -561,7 +561,8 @@ impl SyncAccount {
             return Ok(Run::Unopened);
         };
 
-        let provider = match entry.connector.open(id, credentials).await {
+        let sink = Arc::new(AccountCredentialsSink(deps.accounts.clone()));
+        let provider = match entry.connector.open(id, credentials, sink).await {
             Ok(provider) => provider,
             Err(error) => {
                 pass.end_with(self.ended_by(id, error));

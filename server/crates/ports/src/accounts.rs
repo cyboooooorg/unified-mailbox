@@ -76,6 +76,19 @@ pub trait AccountRepository: Send + Sync {
         audit: AuditEntry,
     ) -> Result<bool, RepositoryError>;
 
+    /// Replaces the credentials `previous` by `new`, encrypted, and returns
+    /// whether it did. A compare-and-set in one transaction: anything else
+    /// than `previous` in the row (a newer grant, NULL, a value that cannot
+    /// be decrypted), an unknown id or an account being removed is left
+    /// untouched. No audit entry: this is token housekeeping, not an action
+    /// of the user.
+    async fn rotate_credentials(
+        &self,
+        id: AccountId,
+        previous: &ProviderCredentials,
+        new: &ProviderCredentials,
+    ) -> Result<bool, RepositoryError>;
+
     /// Records a sync cycle's end: sets `last_sync_at` when `at` is
     /// `Some` and `last_error` to `last_error`, in one statement that
     /// leaves an account without credentials (a reconnect code stays)

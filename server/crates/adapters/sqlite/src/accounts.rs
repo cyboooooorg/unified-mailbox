@@ -226,6 +226,41 @@ impl AccountRepository for Store {
         Ok(done)
     }
 
+    async fn rotate_credentials(
+        &self,
+        id: AccountId,
+        previous: &ProviderCredentials,
+        new: &ProviderCredentials,
+    ) -> Result<bool, RepositoryError> {
+        // The comparison is on the decrypted value: two ciphertexts of one
+        // value differ. The write pool has one connection: nothing changes
+        // the row between the read and the update.
+        let mut tx = self.write().begin().await.map_err(fail)?;
+        let blob: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT credentials FROM accounts \
+             WHERE id = ? AND credentials IS NOT NULL AND removing_at IS NULL",
+        )
+        .bind(id.get())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(fail)?;
+        let unchanged = blob
+            .and_then(|blob| self.decrypt_secret(id.get(), &blob).ok())
+            .is_some_and(|plain| plain == previous.expose().as_bytes());
+        if !unchanged {
+            return Ok(false);
+        }
+        let blob = self.encrypt_secret(id.get(), new.expose().as_bytes());
+        sqlx::query("UPDATE accounts SET credentials = ? WHERE id = ?")
+            .bind(blob)
+            .bind(id.get())
+            .execute(&mut *tx)
+            .await
+            .map_err(fail)?;
+        tx.commit().await.map_err(fail)?;
+        Ok(true)
+    }
+
     async fn record_sync(
         &self,
         id: AccountId,
@@ -611,6 +646,88 @@ mod tests {
         let e = entry(AuditAction::Disconnected);
         assert!(!store.mark_for_reconnect(other, "x", e).await.unwrap());
         assert!(store.credentials(other).await.unwrap().is_some());
+    }
+
+    async fn rotate(store: &Store, id: AccountId, previous: &str, new: &str) -> bool {
+        store
+            .rotate_credentials(id, &creds(previous), &creds(new))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn rotate_credentials_replaces_the_stored_value() {
+        let (store, _dir) = test_store().await;
+        let id = added(&store, "alice@example.com").await;
+        let other = added(&store, "bob@example.com").await;
+        sqlx::query("UPDATE accounts SET last_error = 'x'")
+            .execute(store.write())
+            .await
+            .unwrap();
+        let audited = audit_rows(store.write()).await.len();
+
+        assert!(rotate(&store, id, "secret-1", "secret-2").await);
+
+        let got = store.credentials(id).await.unwrap().unwrap();
+        assert_eq!(got.expose(), "secret-2");
+        // Another account holding the same value is not touched.
+        let got = store.credentials(other).await.unwrap().unwrap();
+        assert_eq!(got.expose(), "secret-1");
+        assert_eq!(audit_rows(store.write()).await.len(), audited);
+        let account = store.get(id).await.unwrap().unwrap();
+        assert_eq!(account.last_error.as_deref(), Some("x"));
+    }
+
+    #[tokio::test]
+    async fn rotate_credentials_keeps_a_newer_grant() {
+        let (store, _dir) = test_store().await;
+        let id = added(&store, "alice@example.com").await;
+        connect(&store, "alice@example.com", "secret-9").await;
+
+        assert!(!rotate(&store, id, "secret-1", "secret-2").await);
+
+        let got = store.credentials(id).await.unwrap().unwrap();
+        assert_eq!(got.expose(), "secret-9");
+    }
+
+    #[tokio::test]
+    async fn rotate_credentials_leaves_null_and_removing_accounts() {
+        let (store, _dir) = test_store().await;
+        let marked = added(&store, "alice@example.com").await;
+        let e = entry(AuditAction::Disconnected);
+        assert!(store.mark_for_reconnect(marked, "x", e).await.unwrap());
+        assert!(!rotate(&store, marked, "secret-1", "secret-2").await);
+        assert!(store.credentials(marked).await.unwrap().is_none());
+
+        let removing = added(&store, "bob@example.com").await;
+        assert!(begin(&store, removing).await);
+        assert!(!rotate(&store, removing, "secret-1", "secret-2").await);
+        let got = store.credentials(removing).await.unwrap().unwrap();
+        assert_eq!(got.expose(), "secret-1");
+
+        assert!(!rotate(&store, AccountId::new(999), "secret-1", "secret-2").await);
+    }
+
+    #[tokio::test]
+    async fn rotate_credentials_leaves_an_undecryptable_value() {
+        let (store, _dir) = test_store().await;
+        let id = added(&store, "alice@example.com").await;
+        let blob = b"not a sealed value".to_vec();
+        sqlx::query("UPDATE accounts SET credentials = ? WHERE id = ?")
+            .bind(&blob)
+            .bind(id.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+
+        assert!(!rotate(&store, id, "secret-1", "secret-2").await);
+
+        let kept: Vec<u8> = sqlx::query_scalar("SELECT credentials FROM accounts WHERE id = ?")
+            .bind(id.get())
+            .fetch_one(store.write())
+            .await
+            .unwrap();
+        assert_eq!(kept, blob);
     }
 
     #[tokio::test]
