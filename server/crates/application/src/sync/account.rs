@@ -2460,6 +2460,7 @@ pub(crate) mod tests {
         f.mails.set_pending(PendingMail {
             id: MailId::new(99),
             provider_id: pid("p1"),
+            message_key: None,
             location: Location::Inbox,
             category: TagKey::from_stored("work").unwrap(),
             action: PlannedAction::Archive,
@@ -2488,6 +2489,7 @@ pub(crate) mod tests {
         f.mails.set_pending(PendingMail {
             id: MailId::new(99),
             provider_id: pid("p1"),
+            message_key: None,
             location: Location::Inbox,
             category: TagKey::from_stored("work").unwrap(),
             action: PlannedAction::Archive,
@@ -2507,6 +2509,7 @@ pub(crate) mod tests {
         f.mails.set_pending(PendingMail {
             id: MailId::new(99),
             provider_id: pid("p1"),
+            message_key: None,
             location: Location::Archive,
             category: TagKey::from_stored("work").unwrap(),
             action: PlannedAction::Archive,

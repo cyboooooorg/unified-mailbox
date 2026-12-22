@@ -3102,6 +3102,7 @@ impl MailRepository for InMemoryMails {
             pending.push(PendingMail {
                 id: *id,
                 provider_id: mail.meta.provider_id.clone(),
+                message_key: mail.message_key.clone(),
                 location: mail.meta.location.clone(),
                 category: category.clone(),
                 action,

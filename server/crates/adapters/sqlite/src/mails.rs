@@ -146,10 +146,11 @@ impl MailRepository for Store {
             Option<String>,
             String,
             Option<String>,
+            Option<String>,
         );
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT id, provider_id, location, folder_path, category, action, subject, model \
-             FROM mails WHERE account_id = ? AND action_status = 'pending' ORDER BY id",
+            "SELECT id, provider_id, location, folder_path, category, action, subject, model, \
+             message_key FROM mails WHERE account_id = ? AND action_status = 'pending' ORDER BY id",
         )
         .bind(account.get())
         .fetch_all(self.read())
@@ -157,11 +158,12 @@ impl MailRepository for Store {
         .map_err(fail)?;
         rows.into_iter()
             .map(
-                |(id, provider_id, location, path, category, action, subject, model)| {
+                |(id, provider_id, location, path, category, action, subject, model, key)| {
                     let corrupt = || RepositoryError("stored pending mail is invalid".into());
                     Ok(PendingMail {
                         id: MailId::new(id),
                         provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
+                        message_key: key.map(MessageKey::new).transpose().map_err(fail)?,
                         location: Location::from_stored(&location, path.as_deref())
                             .map_err(fail)?,
                         category: category
@@ -1567,6 +1569,7 @@ mod tests {
             vec![PendingMail {
                 id: first,
                 provider_id: pid("m1"),
+                message_key: Some(MessageKey::new("<k1@example.test>").unwrap()),
                 location: Location::Inbox,
                 category: TagKey::from_stored("spam").unwrap(),
                 action: PlannedAction::Junk,
