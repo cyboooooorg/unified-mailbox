@@ -105,6 +105,10 @@ when `locate` gets a 404 for the id, it looks the key up.
   `NotFound`, so the mail is not taken for gone.
 - A filter Graph refuses: `Failed` (`outlook_key_filter_refused`).
 
+A listing may show a stored mail under a new id. The sync looks the
+stored id up before it takes the listed one, because the listed mail may
+be another copy: one more request per mail whose id changed.
+
 ## Folders and categories
 
 `inbox`, `archive`, `junkemail`, `deleteditems` and `sentitems` are the

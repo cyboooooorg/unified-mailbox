@@ -322,6 +322,21 @@ each.
   mail is gone. This happens when the inbox copy of a mail sent to
   oneself is deleted: the key then finds the Sent copy. `reconcile`,
   `locks` and `resume` share one helper that turns it into `NotFound`.
+- **Rows matched by key alone.** Both copies of a mail sent to oneself
+  carry the same key, so a key names no single mail. Where a listing is
+  matched to the stored rows (`match_listed`, the full inventory):
+  - A listed entry serves one row, and never one whose id another row
+    holds. A row takes the first such entry that is left.
+  - The inventory prefers an entry on the row's side of Sent: an inbox
+    row takes the Sent copy only when no other is left, as `locate`
+    does.
+  - A cut inventory gives no new id: the row's own mail may be past the
+    cut.
+  - In a pass, the stored id is looked up first, without the key. A live
+    id wins and gives the mail's place; `NotFound` lets the row take the
+    listed id; any other failure leaves the row for the next pass. These
+    lookups run in a full pass too and are not capped: a row left out
+    would see its mail indexed as a new one.
 - **`sync::locks`** passes the stored key (`LockState` gains
   `message_key`). When the mail is found under a new id that the lock
   listing contains, the lock is still on and the row is left alone;
@@ -495,9 +510,8 @@ with wiremock and invented JSON fixtures.
   - `limit` counts the items read, dropped ones included, so a
     listing is always bounded.
   - Two mails may share a key (a mail sent to oneself). Both are
-    inventoried with their own id and location. The full resync's
-    matching already handles a shared key (`sync/inventory.rs` tests);
-    the builder checks that it still holds for two live mails.
+    inventoried with their own id and location. The matching handles
+    the shared key (see "Rows matched by key alone").
   - A mail whose `parentFolderId` is still unknown after one reload
     gets `location: None` and sets `complete.locations = false`.
   - `present`, `locations` and `read` are all true only when the

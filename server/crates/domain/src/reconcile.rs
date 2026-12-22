@@ -5,7 +5,7 @@
 //! the use case lists the mailbox, matches the listing to the stored
 //! mails ([`match_listed`]), asks for a step, and applies it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use chrono::{DateTime, TimeDelta, Utc};
 
@@ -282,19 +282,25 @@ pub fn inventory_step(
 }
 
 /// For each stored mail, the index of its listed entry: by provider id,
-/// else by message key, unless that entry's id is another stored mail's
-/// (the entry then belongs to that mail).
+/// else the first one with its message key whose id is no stored mail's (it
+/// would belong to that mail). An entry serves one stored mail.
+///
+/// A match by key alone does not tell that the stored id is dead: the
+/// listed mail may be another copy, and the caller checks the id first.
 pub fn match_listed(stored: &[Stored], seen: &[Seen]) -> Vec<Option<usize>> {
-    // Hash indexes keep this linear; the first entry wins, as a scan would.
+    // Hash indexes keep this linear; entries are taken in listed order.
     let stored_ids: HashSet<&ProviderMailId> = stored.iter().map(|m| &m.provider_id).collect();
     let mut by_id: HashMap<&ProviderMailId, usize> = HashMap::new();
-    let mut by_key: HashMap<&MessageKey, usize> = HashMap::new();
+    let mut by_key: HashMap<&MessageKey, VecDeque<usize>> = HashMap::new();
     for (i, s) in seen.iter().enumerate() {
-        by_id.entry(&s.provider_id).or_insert(i);
+        // An id listed twice is one mail.
+        if *by_id.entry(&s.provider_id).or_insert(i) != i {
+            continue;
+        }
         if let Some(key) = &s.key
             && !stored_ids.contains(&s.provider_id)
         {
-            by_key.entry(key).or_insert(i);
+            by_key.entry(key).or_default().push_back(i);
         }
     }
     stored
@@ -302,7 +308,7 @@ pub fn match_listed(stored: &[Stored], seen: &[Seen]) -> Vec<Option<usize>> {
         .map(|mail| {
             by_id.get(&mail.provider_id).copied().or_else(|| {
                 let key = mail.message_key.as_ref()?;
-                by_key.get(key).copied()
+                by_key.get_mut(key)?.pop_front()
             })
         })
         .collect()
@@ -878,5 +884,21 @@ mod tests {
             listed("new", Some("<k@example.test>")),
         ];
         assert_eq!(match_listed(&stored, &seen), vec![Some(1), Some(0), None]);
+    }
+
+    #[test]
+    fn an_entry_serves_one_row() {
+        let k = Some("<k@example.test>");
+        let stored = [mail("a", k), mail("b", k)];
+        assert_eq!(
+            match_listed(&stored, &[listed("new", k)]),
+            vec![Some(0), None]
+        );
+        // Each row takes one of its own when there are enough.
+        let seen = [listed("new", k), listed("newer", k)];
+        assert_eq!(match_listed(&stored, &seen), vec![Some(0), Some(1)]);
+        // An id listed twice is one mail.
+        let seen = [listed("new", k), listed("new", k)];
+        assert_eq!(match_listed(&stored, &seen), vec![Some(0), None]);
     }
 }
