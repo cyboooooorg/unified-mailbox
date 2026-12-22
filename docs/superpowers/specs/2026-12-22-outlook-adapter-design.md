@@ -589,6 +589,15 @@ with wiremock and invented JSON fixtures.
       failed store, and a pass that read the database just before
       another one rotated the token. When the last store did not
       succeed, the credentials given become the last stored ones.
+    - If its hash belongs to a grant that a reconnection already
+      replaced in this slot, the slot is kept too: the pass read the
+      database before the reconnection. The slot remembers the hashes of
+      the grants it replaced for this.
+    - That second rule holds only while the last store succeeded. After a
+      restart the slot cannot know which of two grants is the older: a
+      late pass can put the old one back. Its next rotation is then
+      refused by the database, and from there the credentials given win:
+      the slot is reset from them.
     - Any other value means the database is newer: the user
       reconnected. The slot is reset from it.
   - A sync pass and a history pass may hold providers of the same

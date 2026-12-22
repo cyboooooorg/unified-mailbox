@@ -87,7 +87,11 @@ impl TokenCache {
     ///   the same grant or a later rotation of it. After a store that did
     ///   not succeed, `credentials` tell what the database holds.
     /// - A token of a grant this slot has already replaced: the slot is
-    ///   kept too. The caller read the database before the reconnection.
+    ///   kept too, since the caller read the database before the
+    ///   reconnection. But only while the last store succeeded: otherwise
+    ///   the slot may itself hold the older grant (opened after a restart,
+    ///   it could not know the order), so `credentials` win and the slot
+    ///   starts over from them.
     /// - Any other token is a reconnection: the slot starts over from it.
     pub(crate) async fn adopt(
         &self,
@@ -108,11 +112,12 @@ impl TokenCache {
                 }
                 return Ok(());
             }
-            if grant.superseded.contains(&hash) {
+            if !grant.unsaved && grant.superseded.contains(&hash) {
                 return Ok(());
             }
             superseded.extend(grant.superseded.drain());
             superseded.extend(grant.lineage.drain());
+            superseded.remove(&hash);
         }
         *slot = Some(Grant {
             current: given,
@@ -597,9 +602,8 @@ mod tests {
         env.answer("at-10", Some("rt-11")).await;
         env.adopt("rt-1").await;
         env.access().await;
-        // The user reconnects; its first store fails.
+        // The user reconnects.
         env.adopt("rt-9").await;
-        env.sink.fail_next();
         env.access().await;
 
         // Passes that read the database before the reconnection.
@@ -610,7 +614,7 @@ mod tests {
         env.expire();
         env.access().await;
         assert_eq!(env.posted().await, ["rt-1", "rt-9", "rt-10"]);
-        assert_eq!(env.sink.calls()[2], pair("rt-9", "rt-11"));
+        assert_eq!(env.sink.calls()[2], pair("rt-10", "rt-11"));
 
         // Two reconnections later, the first grant is still a replaced one.
         env.answer("at-20", None).await;
@@ -618,6 +622,25 @@ mod tests {
         env.adopt("rt-1").await;
         assert_eq!(env.access().await, "at-20");
         assert_eq!(env.posted().await[3], "rt-20");
+    }
+
+    #[tokio::test]
+    async fn a_superseded_grant_comes_back_when_the_store_is_refused() {
+        let env = env().await;
+        env.answer("at-1", Some("rt-2")).await;
+        env.answer("at-9", Some("rt-10")).await;
+        // Opened after a restart: the slot never knew the older grant.
+        env.adopt("rt-9").await;
+        // A pass that read the database before the reconnection.
+        env.adopt("rt-1").await;
+        env.sink.refuse_next();
+        assert_eq!(env.access().await, "at-1");
+
+        env.adopt("rt-9").await;
+
+        assert_eq!(env.access().await, "at-9");
+        assert_eq!(env.posted().await, ["rt-1", "rt-9"]);
+        assert_eq!(env.sink.calls()[1], pair("rt-9", "rt-10"));
     }
 
     #[tokio::test]
