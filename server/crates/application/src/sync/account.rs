@@ -1461,8 +1461,8 @@ pub(crate) mod tests {
             self.inner.set_read(id, read).await
         }
 
-        async fn tagged(&self) -> Result<ports::Tagged, MailProviderError> {
-            let tagged = self.inner.tagged().await;
+        async fn tagged(&self, keys: &[TagKey]) -> Result<ports::Tagged, MailProviderError> {
+            let tagged = self.inner.tagged(keys).await;
             let hook = self.after_tagged.lock().unwrap().take();
             if let Some(hook) = hook {
                 hook();

@@ -496,7 +496,8 @@ impl<'a> Run<'a> {
         // that label. Left to the next pass, whose listing follows it.
         run.up_to = deps.mails.last_id(account.id).await?;
         run.listed_at = deps.clock.now();
-        match provider.tagged().await {
+        let keys: Vec<TagKey> = run.tags.iter().map(|tag| tag.key.clone()).collect();
+        match provider.tagged(&keys).await {
             Ok(tagged) => {
                 run.counts.label_listing_cut = !tagged.complete;
                 run.carried = Some(tagged);
@@ -1403,6 +1404,32 @@ pub(crate) mod tests {
         MailProviderError::Failed {
             detail: "boom".to_owned(),
         }
+    }
+
+    #[tokio::test]
+    async fn the_listing_is_asked_for_the_live_keys() {
+        let mut f = checking().await;
+        let tags = Arc::new(InMemoryTags::new());
+        let live: Vec<Tag> = ["personal", "invoices"]
+            .into_iter()
+            .map(|k| Tag {
+                key: key(k),
+                name: None,
+                description: None,
+                color: Color::default_color(),
+            })
+            .collect();
+        tags.seed_if_empty(&live, t0()).await.unwrap();
+        f.deps.tags = tags;
+        done(&f, false).await;
+        let calls = f.provider.calls();
+        let listing = calls
+            .iter()
+            .find_map(|c| c.strip_prefix("tagged "))
+            .expect("the box is listed");
+        let mut keys: Vec<&str> = listing.split(',').collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["invoices", "personal"]);
     }
 
     async fn run(f: &Fixture, classify: bool) -> LabelOutcome {

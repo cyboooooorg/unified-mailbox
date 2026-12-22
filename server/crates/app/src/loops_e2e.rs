@@ -117,8 +117,8 @@ impl MailProvider for Gated {
     async fn set_read(&self, id: &ProviderMailId, read: bool) -> Result<(), MailProviderError> {
         self.inner.set_read(id, read).await
     }
-    async fn tagged(&self) -> Result<ports::Tagged, MailProviderError> {
-        self.inner.tagged().await
+    async fn tagged(&self, keys: &[TagKey]) -> Result<ports::Tagged, MailProviderError> {
+        self.inner.tagged(keys).await
     }
     async fn locate(
         &self,

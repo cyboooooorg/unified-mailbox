@@ -342,7 +342,7 @@ pub(crate) mod tests {
             Err(MailProviderError::NotFound)
         }
 
-        async fn tagged(&self) -> Result<ports::Tagged, MailProviderError> {
+        async fn tagged(&self, _: &[TagKey]) -> Result<ports::Tagged, MailProviderError> {
             Ok(ports::Tagged {
                 keys: Vec::new(),
                 complete: true,

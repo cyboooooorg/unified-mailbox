@@ -284,6 +284,10 @@ pub trait MailProvider: Send + Sync {
     /// inbox, archive, spam and trash; the caller tells live keys from
     /// the label of a deleted tag.
     ///
+    /// `keys` are the keys of the live tags. An adapter may list only
+    /// those (Outlook: it cannot enumerate the labels in use), or ignore
+    /// them and list every tool label it has (Gmail).
+    ///
     /// Every adapter lists per tool label (Gmail: a label; Outlook: a
     /// category; IMAP: a keyword or a folder) and returns one set per
     /// label read, the mails under it each once. A label with no mail
@@ -296,7 +300,7 @@ pub trait MailProvider: Send + Sync {
     /// and logged as a warning, without mail ids, and `complete` is
     /// `false`: a mail absent from such a listing may carry
     /// a tag, and the caller concludes nothing for it.
-    async fn tagged(&self) -> Result<Tagged, MailProviderError>;
+    async fn tagged(&self, keys: &[TagKey]) -> Result<Tagged, MailProviderError>;
 
     /// The ids of the locked mails, wherever they are: inbox, archive,
     /// spam and trash.

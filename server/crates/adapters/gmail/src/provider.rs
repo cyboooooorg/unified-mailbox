@@ -485,7 +485,8 @@ impl MailProvider for GmailProvider {
         }
     }
 
-    async fn tagged(&self) -> Result<Tagged, MailProviderError> {
+    // The tool's labels can be listed, so the live keys are not needed.
+    async fn tagged(&self, _: &[TagKey]) -> Result<Tagged, MailProviderError> {
         // One set per tag label, filled as its pages arrive: each id is
         // held once, never a whole label's list besides.
         let mut keys: Vec<(String, HashSet<ProviderMailId>)> = Vec::new();

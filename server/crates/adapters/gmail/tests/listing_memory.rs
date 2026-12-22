@@ -77,7 +77,7 @@ async fn peak_per_id(pages: u64) -> usize {
         .unwrap();
 
     let profiler = dhat::Profiler::builder().testing().build();
-    let tagged = provider.tagged().await.unwrap();
+    let tagged = provider.tagged(&[]).await.unwrap();
     let peak = dhat::HeapStats::get().max_bytes;
     drop(profiler);
 

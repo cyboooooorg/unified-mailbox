@@ -1275,8 +1275,8 @@ mod tests {
         ) -> Result<(), ports::MailProviderError> {
             self.0.set_read(id, read).await
         }
-        async fn tagged(&self) -> Result<ports::Tagged, ports::MailProviderError> {
-            self.0.tagged().await
+        async fn tagged(&self, keys: &[TagKey]) -> Result<ports::Tagged, ports::MailProviderError> {
+            self.0.tagged(keys).await
         }
         async fn locked_ids(&self) -> Result<ports::LockedIds, ports::MailProviderError> {
             self.0.locked_ids().await
@@ -1390,7 +1390,7 @@ mod tests {
         assert!(m.meta.locked);
         assert_eq!(m.meta.is_read, Some(true));
         assert_eq!(
-            fake.tagged().await.unwrap(),
+            fake.tagged(&[]).await.unwrap(),
             ports::Tagged {
                 keys: vec![("work".to_owned(), HashSet::from([id.clone()]))],
                 complete: true
@@ -1399,7 +1399,7 @@ mod tests {
         fake.add_tag("m1", "news");
         assert_eq!(fake.tags("m1"), ["news", "work"]);
         assert_eq!(
-            fake.tagged().await.unwrap().keys,
+            fake.tagged(&[]).await.unwrap().keys,
             vec![
                 ("work".to_owned(), HashSet::from([id.clone()])),
                 ("news".to_owned(), HashSet::from([id.clone()])),
@@ -1407,14 +1407,14 @@ mod tests {
         );
         fake.add_tag("m1", "Work");
         assert_eq!(
-            fake.tagged().await.unwrap().keys.len(),
+            fake.tagged(&[]).await.unwrap().keys.len(),
             3,
             "keys differing in case are two sets"
         );
         fake.set_tag(&id, Some(&key)).await.unwrap();
         assert_eq!(fake.tags("m1"), ["work"]);
         fake.cut_tagged();
-        let cut = fake.tagged().await.unwrap();
+        let cut = fake.tagged(&[]).await.unwrap();
         assert_eq!(
             cut.keys,
             vec![("work".to_owned(), HashSet::from([id.clone()]))]
@@ -2629,9 +2629,10 @@ impl ports::MailProvider for FakeMailProvider {
         Ok(())
     }
 
-    async fn tagged(&self) -> Result<ports::Tagged, ports::MailProviderError> {
+    async fn tagged(&self, keys: &[TagKey]) -> Result<ports::Tagged, ports::MailProviderError> {
         let mut state = self.0.lock().unwrap();
-        state.enter("tagged".to_owned())?;
+        let asked: Vec<&str> = keys.iter().map(TagKey::as_str).collect();
+        state.enter(format!("tagged {}", asked.join(",")))?;
         // One set per distinct tag string, in first-seen order: the main
         // tag of each mail, then its extra tags.
         let mut keys: Vec<(String, HashSet<ProviderMailId>)> = Vec::new();

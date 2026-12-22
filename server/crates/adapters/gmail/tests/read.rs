@@ -1075,7 +1075,7 @@ async fn tagged_lists_each_mailbot_label() {
         mock.respond_with(json(200, &page)).mount(&env.server).await;
     }
 
-    let tagged = provider.tagged().await.unwrap();
+    let tagged = provider.tagged(&[]).await.unwrap();
 
     assert!(tagged.complete);
     assert_eq!(
@@ -1149,7 +1149,7 @@ async fn tagged_reports_every_tag_of_a_mail() {
         mount_label_listing(&env.server, "Label_20", first_ids, false).await;
         mount_label_listing(&env.server, "Label_21", second_ids, false).await;
 
-        let tagged = provider.tagged().await.unwrap();
+        let tagged = provider.tagged(&[]).await.unwrap();
 
         let mut both = vec![first, second];
         both.sort_unstable();
@@ -1239,7 +1239,7 @@ async fn tagged_reads_a_label_past_100_000() {
     mount_long_label(&env.server, "Label_9", "tg", Some(203)).await;
     mount_empty_label_listings(&env.server).await;
 
-    let tagged = provider.tagged().await.unwrap();
+    let tagged = provider.tagged(&[]).await.unwrap();
 
     assert!(tagged.complete);
     assert_eq!(listed(&tagged), 500);
@@ -1263,7 +1263,7 @@ async fn tagged_stops_at_the_listing_guard() {
         .await;
     mount_empty_label_listings(&env.server).await;
 
-    let tagged = provider.tagged().await.unwrap();
+    let tagged = provider.tagged(&[]).await.unwrap();
 
     // The mock repeats its page: `tagged` keeps each id once, and the
     // set being read at the cut keeps what was read (Label_9 is `news`).
@@ -1291,7 +1291,7 @@ async fn tagged_spent_guard_with_labels_left_is_cut() {
         .await;
     mount_empty_label_listings(&env.server).await;
 
-    let tagged = provider.tagged().await.unwrap();
+    let tagged = provider.tagged(&[]).await.unwrap();
 
     assert!(!tagged.complete);
     // `work` is cut with no budget left, an empty set; the labels after
@@ -1314,7 +1314,7 @@ async fn tagged_shares_the_guard_across_labels() {
     mount_long_label(&env.server, "Label_10", "tb", Some(1_200)).await;
     mount_empty_label_listings(&env.server).await;
 
-    let tagged = provider.tagged().await.unwrap();
+    let tagged = provider.tagged(&[]).await.unwrap();
 
     assert!(!tagged.complete);
     assert_eq!(requests_for(&env, "Label_9").await, 1_200);
@@ -1331,7 +1331,7 @@ async fn tagged_guard_reached_on_the_last_label_is_complete() {
     mount_long_label(&env.server, "Label_13", "tg", Some(2_000)).await;
     mount_empty_label_listings(&env.server).await;
 
-    let tagged = provider.tagged().await.unwrap();
+    let tagged = provider.tagged(&[]).await.unwrap();
 
     assert!(tagged.complete);
     assert_eq!(listed(&tagged), 500);
@@ -1346,7 +1346,7 @@ async fn tagged_skips_an_empty_id() {
     mount_label_listing(&env.server, "Label_9", &["t1", ""], false).await;
     mount_empty_label_listings(&env.server).await;
 
-    let tagged = provider.tagged().await.unwrap();
+    let tagged = provider.tagged(&[]).await.unwrap();
 
     assert_eq!(keys_per_mail(&tagged), [("t1", vec!["news"])]);
     assert!(tagged.complete);
@@ -1360,7 +1360,7 @@ async fn tagged_under_the_cap_is_complete() {
     mount_label_listing(&env.server, "Label_9", &["t1", "t2"], false).await;
     mount_empty_label_listings(&env.server).await;
 
-    let tagged = provider.tagged().await.unwrap();
+    let tagged = provider.tagged(&[]).await.unwrap();
 
     assert_eq!(listed(&tagged), 2);
     assert!(tagged.complete);
