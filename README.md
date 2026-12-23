@@ -275,8 +275,9 @@ sync.
   provider asks for it. After the sixth failure the mail stays where it
   is (`action_gave_up` in the logs). An action stopped by refused
   credentials waits for the reconnection. Each retry reads the mail
-  first: a move already done is not done again, and a mail you moved or
-  locked meanwhile stays where you left it. An error that is not
+  first: a move already done is not done again, and a mail you moved,
+  locked or relabelled meanwhile, or whose tag you deleted, stays where
+  you left it. An error that is not
   transient is not retried.
 - Each pass finishes the actions a crash or such a failure left pending,
   once they are due, then reads the

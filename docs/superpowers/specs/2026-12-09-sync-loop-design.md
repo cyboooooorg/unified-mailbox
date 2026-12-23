@@ -16,7 +16,7 @@ reaches the server. This step adds the background loop that, every
 poll interval, lists each connected account's Inbox and Junk, picks
 the mails the server does not know yet, and hands them to
 `ProcessMail`, a bounded number per cycle and a few at a time. It
-resumes the actions a crash left `pending`, retries the mails the
+resumes the actions a crash (or a transient failure, #182) left `pending`, retries the mails the
 classifier deferred, marks an account for reconnection when the
 provider refuses its credentials, and records how the last pass went
 on the account. The user can pause the automatic sync (the pause
@@ -389,15 +389,17 @@ a following job fails with it).
    `rescued`). The current location differs from both the
    stored one and the target → the user moved it in the webmail
    since: no move, `failed`, warn `pending_moved` (same rule as the
-   lock). Otherwise `move_to(id, &current, &move)`.
+   lock). Otherwise `move_to(id, &current, &move)`. Since #182 the
+   target is checked first (a move already done is `applied` even on a
+   locked mail), a lock does not matter when no move is owed, and a tag
+   the user changed or deleted stops the action (process-mail spec).
 5. `record_action` as `ProcessMail` step 9 (shared helper): `applied`
    with the new location and id; entry `moved` or `rescued` (actor
    `Actor::claude`, the decision is Claude's; detail from the stored
    `model`) only when the location changed from the stored one; a
    failure → `pending` or `failed` as in `ProcessMail` (#182), no
-   entry. A failure from the lock or the user's
-   move records the mail's current location; `NotFound` keeps the
-   stored one.
+   entry. A failure keeps the stored location (#182):
+   reconciliation takes the user's move and audits it as theirs.
 
 #### Pause and manual sync
 

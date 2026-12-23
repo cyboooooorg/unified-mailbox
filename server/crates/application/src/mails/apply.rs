@@ -32,9 +32,9 @@ pub(crate) struct Applied {
     pub(crate) error: Option<MailProviderError>,
 }
 
-/// Writes the tag, then the move. A failed tag skips the move; a tag
-/// written and a move that failed counts as failed too: the tag matches
-/// the stored category, so only the move is missing.
+/// Writes the tag, when there is one, then the move. A failed tag skips
+/// the move; a tag written and a move that failed counts as a failure
+/// too: the tag matches the stored category, so only the move is missing.
 ///
 /// A move that failed without saying whether it was done is looked up at
 /// once: found at its target, it is applied.
@@ -42,7 +42,7 @@ pub(crate) async fn apply_action(
     deps: &Deps,
     provider: &dyn MailProvider,
     mail: Subject<'_>,
-    category: &TagKey,
+    category: Option<&TagKey>,
     planned: Option<Move>,
 ) -> Applied {
     let Subject { id, from, .. } = mail;
@@ -64,7 +64,9 @@ pub(crate) async fn apply_action(
             error: Some(error),
         }
     };
-    if let Err(error) = provider.set_tag(id, Some(category)).await {
+    if category.is_some()
+        && let Err(error) = provider.set_tag(id, category).await
+    {
         return failed(error);
     }
     let Some(target) = planned else {
@@ -79,8 +81,9 @@ pub(crate) async fn apply_action(
     let provider_id = match provider.move_to(id, from, &target).await {
         Ok(provider_id) => provider_id,
         Err(error) => match moved_anyway(deps, provider, &mail, &target, &error).await {
-            Some(provider_id) => provider_id,
-            None => return failed(error),
+            Ok(Some(provider_id)) => provider_id,
+            Ok(None) => return failed(error),
+            Err(lookup) => return failed(lookup),
         },
     };
     Applied {
@@ -101,24 +104,40 @@ pub(crate) async fn apply_action(
 /// The mail's id when a move that ended in `error` was done all the same.
 /// `None` when it was not, when the error rules it out, or when nobody can
 /// tell: a retry reads the mail again. A service that said when to come
-/// back is not asked before.
+/// back is not asked before; when the lookup is the one that says so, or
+/// asks for a reconnection, that is the error to act on.
 async fn moved_anyway(
     deps: &Deps,
     provider: &dyn MailProvider,
     mail: &Subject<'_>,
     target: &Move,
     error: &MailProviderError,
-) -> Option<ProviderMailId> {
+) -> Result<Option<ProviderMailId>, MailProviderError> {
     if !matches!(
         error,
         MailProviderError::Unavailable { retry_at: None, .. } | MailProviderError::Failed { .. }
     ) {
-        return None;
+        return Ok(None);
     }
     match locate_row(deps, mail.account, provider, mail.id, mail.key).await {
-        Ok(Ok(located)) if is_at(&located.location, target) => Some(located.id),
-        _ => None,
+        Ok(Ok(located)) if is_at(&located.location, target) => Ok(Some(located.id)),
+        Ok(Err(lookup)) if ends_pass(&lookup) => Err(lookup),
+        _ => Ok(None),
     }
+}
+
+/// Whether an action that failed with `error` ends the account's pass: a
+/// reconnection, or a service that says when to come back. Any other
+/// failure is the mail's own and lets the pass go on.
+pub(crate) fn ends_pass(error: &MailProviderError) -> bool {
+    matches!(
+        error,
+        MailProviderError::Reconnect { .. }
+            | MailProviderError::Unavailable {
+                retry_at: Some(_),
+                ..
+            }
+    )
 }
 
 /// The review of a move out of the junk folder to the inbox.

@@ -19,11 +19,12 @@ use super::inventory::{InventoryOutcome, InventoryReconcile};
 use super::label_check::{LabelCheck, LabelCounts, LabelOutcome, LabelStall};
 use super::locks::{LockOutcome, MirrorLocks};
 use super::reconcile::{Reconcile, ReconcileCounts, ReconcileOutcome};
-use super::resume::{ResumeError, ResumePendingAction, Resumed, ends_pass};
+use super::resume::{ResumeError, ResumePendingAction, Resumed};
 use super::runtime::AccountGuard;
 use crate::Deps;
 use crate::accounts::{AccountCredentialsSink, MarkForReconnect};
 use crate::jobs::Progress;
+use crate::mails::apply::ends_pass;
 use crate::mails::{
     IndexSentMail, Indexed, MailToProcess, ProcessError, ProcessMail, Processed, SentMailToIndex,
 };
@@ -835,7 +836,7 @@ impl SyncAccount {
             let result = resume.execute(provider, id, row).await;
             drop(permit);
             match result {
-                Ok(Resumed::Postponed) => pass.report.failed += 1,
+                Ok(Resumed::Postponed | Resumed::GaveUp) => pass.report.failed += 1,
                 Ok(_) => {}
                 Err(ResumeError::Provider(
                     error @ (MailProviderError::Reconnect { .. }
@@ -2629,7 +2630,7 @@ pub(crate) mod tests {
             provider_id: pid("p1"),
             message_key: None,
             location: Location::Inbox,
-            category: TagKey::from_stored("work").unwrap(),
+            category: Some(TagKey::from_stored("work").unwrap()),
             action: PlannedAction::Archive,
             subject: "Invented subject".to_owned(),
             model: None,
@@ -2735,7 +2736,9 @@ pub(crate) mod tests {
             assert!(f.mails.recorded().is_empty(), "given up before {tries}");
             f.provider.fail_on("move_to", unavailable(None));
             f.clock.advance(TimeDelta::hours(24));
-            f.pass().await;
+            let report = f.pass().await;
+            // The pass that gives up shows the failure too.
+            assert_eq!(report.failed, 1);
             assert_eq!(moves_sent(&f), tries);
         }
         assert_eq!(f.mails.recorded()[0].1.status, ActionStatus::Failed);
@@ -2794,7 +2797,7 @@ pub(crate) mod tests {
             provider_id: pid("p1"),
             message_key: None,
             location: Location::Inbox,
-            category: TagKey::from_stored("work").unwrap(),
+            category: Some(TagKey::from_stored("work").unwrap()),
             action: PlannedAction::Archive,
             subject: "Invented subject".to_owned(),
             model: None,
@@ -2815,7 +2818,7 @@ pub(crate) mod tests {
             provider_id: pid("p1"),
             message_key: None,
             location: Location::Archive,
-            category: TagKey::from_stored("work").unwrap(),
+            category: Some(TagKey::from_stored("work").unwrap()),
             action: PlannedAction::Archive,
             subject: "Invented subject".to_owned(),
             model: None,

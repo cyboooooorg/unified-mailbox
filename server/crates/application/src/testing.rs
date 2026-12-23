@@ -2302,7 +2302,7 @@ struct MailState {
     /// once, in order.
     fail_on: Vec<(String, ports::MailProviderError)>,
     /// Fails the next `move_to` once the mail has moved.
-    lose_move: Option<ports::MailProviderError>,
+    lose_move: Option<(ports::MailProviderError, Option<ProviderMailId>)>,
     /// The next `locked_ids` answers `complete: false`.
     cut_locked: bool,
     cut_tagged: bool,
@@ -2603,7 +2603,14 @@ impl FakeMailProvider {
     /// The next `move_to` moves the mail, then fails with `error`: a move
     /// whose answer was lost.
     pub fn lose_move_answer(&self, error: ports::MailProviderError) {
-        self.0.lock().unwrap().lose_move = Some(error);
+        self.0.lock().unwrap().lose_move = Some((error, None));
+    }
+
+    /// As [`lose_move_answer`](Self::lose_move_answer), on a provider that
+    /// gives the moved mail another id.
+    pub fn lose_move_answer_and_id(&self, error: ports::MailProviderError, new: &str) {
+        let new = ProviderMailId::new(new).unwrap();
+        self.0.lock().unwrap().lose_move = Some((error, Some(new)));
     }
 }
 
@@ -2692,7 +2699,12 @@ impl ports::MailProvider for FakeMailProvider {
             domain::Move::Folder(path) => Location::Folder(path.clone()),
         };
         match state.lose_move.take() {
-            Some(error) => Err(error),
+            Some((error, new)) => {
+                if let Some(new) = new {
+                    state.find(id)?.meta.provider_id = new;
+                }
+                Err(error)
+            }
             None => Ok(id.clone()),
         }
     }
@@ -3346,7 +3358,7 @@ impl MailRepository for InMemoryMails {
                 provider_id: row.provider_id.clone(),
                 message_key: row.message_key.clone(),
                 location: row.location.clone(),
-                category: category.clone(),
+                category: Some(category.clone()),
                 action,
                 subject: mail.meta.subject.clone(),
                 model: mail.usage.as_ref().and_then(|u| u.model.clone()),

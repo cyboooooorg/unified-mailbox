@@ -73,8 +73,8 @@ pub struct PendingMail {
     pub message_key: Option<MessageKey>,
     /// Where the mail was stored, to look it up again.
     pub location: Location,
-    /// The tag it was sorted into: a pending row always has a live one.
-    pub category: TagKey,
+    /// The tag it was sorted into; `None` when the user deleted it since.
+    pub category: Option<TagKey>,
     pub action: PlannedAction,
     pub subject: String,
     /// The model that classified it, when one did.

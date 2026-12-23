@@ -188,8 +188,7 @@ impl MailRepository for Store {
                             .map_err(fail)?,
                         category: category
                             .as_deref()
-                            .and_then(|c| TagKey::from_stored(c).ok())
-                            .ok_or_else(corrupt)?,
+                            .and_then(|c| TagKey::from_stored(c).ok()),
                         action: action
                             .as_deref()
                             .and_then(PlannedAction::from_code)
@@ -1615,7 +1614,7 @@ mod tests {
                 provider_id: pid("m1"),
                 message_key: Some(MessageKey::new("<k1@example.test>").unwrap()),
                 location: Location::Inbox,
-                category: TagKey::from_stored("spam").unwrap(),
+                category: Some(TagKey::from_stored("spam").unwrap()),
                 action: PlannedAction::Junk,
                 subject: "Hello".into(),
                 model: Some("model-a".into()),
@@ -1688,12 +1687,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_rejects_a_row_without_a_live_tag() {
+    async fn a_pending_row_whose_tag_was_deleted_is_still_listed() {
         let (store, _dir, a) = store_with_account().await;
-        let mut refused = classified(a, "m1");
-        refused.category = Some(Category::Unknown);
-        store.insert(refused, None).await.unwrap();
-        assert!(store.pending(a, t0()).await.is_err());
+        let id = stored(&store, a, "m1").await;
+        let other = stored(&store, a, "m2").await;
+        // What deleting the tag without moving its mails does.
+        sqlx::query("UPDATE mails SET category = NULL WHERE id = ?")
+            .bind(id.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        let rows = store.pending(a, t0()).await.unwrap();
+        let seen: Vec<_> = rows.iter().map(|r| (r.id, r.category.clone())).collect();
+        let spam = TagKey::from_stored("spam").unwrap();
+        assert_eq!(seen, [(id, None), (other, Some(spam))]);
         store.close().await;
     }
 

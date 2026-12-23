@@ -350,7 +350,8 @@ in the audit. This is a deliberate deviation.
 the mail may have moved. It is located at once (`locate`, by id then by
 key). At the target: `applied`, with its `moved` or `rescued` entry, as
 if the answer had come. Anywhere else, or when the lookup fails too: the
-table above. With a `retry_at` nothing is asked: the service said to
+table above; when the lookup itself carries a `retry_at` or a
+`Reconnect`, that error replaces the move's. With a `retry_at` nothing is asked: the service said to
 wait, and the retry reads the mail first anyway.
 
 **Limit.** The sixth failure marks the action `failed` (warn
@@ -367,8 +368,20 @@ both and leaves the row `pending`, its location and `touched_at` alone;
 
 **The retry** is `ResumePendingAction` (sync-loop spec): it reads the
 mail before any write, so a mail already at the target is not moved
-again, and a mail the user moved, trashed or locked since is not moved
-at all (`failed`). A read that fails counts too, whatever its error but
+again (`applied`, with its entry, whatever the user changed on it
+since), and a mail the user moved, trashed or locked is not moved at all
+(`failed`). The wait makes two more cases likely:
+
+- the user relabelled the mail with another live tag: neither tagged nor
+  moved, `failed`, warn `pending_relabelled`;
+- the user deleted the tag: the same, warn `pending_untagged`.
+  `PendingMail.category` is then `None`; such a row used to fail the
+  `pending` query, and with it every pass of the account.
+
+The stored location changes only with a move of ours. One made by the
+user is left to reconciliation, which audits it as the mailbox's.
+
+A read that fails counts too, whatever its error but
 `Reconnect`: a mail that cannot be read must not stay `pending` forever.
 
 **Dry-run turned on meanwhile.** `simulated`, no write. When a try
@@ -378,7 +391,7 @@ before the switch and is recorded `applied` with its entry.
 **The pass.** `Reconnect`, and `Unavailable` with a `retry_at`, end the
 account's pass, as for a read. `Unavailable` without one does not: one
 stuck mail must not hold back the others. The mail counts as failed in
-the pass report (`mails_failed`).
+the pass report (`mails_failed`), the pass that gives it up included.
 
 **Reads that leave `pending` rows out** (reconciliation, inventory,
 label check, prune) are unchanged: the retry owns the row. The stored

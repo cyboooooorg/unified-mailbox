@@ -254,7 +254,7 @@ impl ProcessMail {
                 key: fetched.message_key.as_ref(),
                 from: &fetched.meta.location,
             },
-            &classification.category,
+            Some(&classification.category),
             action.and_then(PlannedAction::as_move),
         )
         .await;
@@ -1339,6 +1339,19 @@ mod tests {
             assert_eq!(audit[1].action, AuditAction::Moved);
             assert_eq!(audit[1].actor.kind, domain::ActorKind::Claude);
         }
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_is_found_under_the_mails_new_id() {
+        let mut mail = fetched("m1", Location::Inbox);
+        mail.message_key = Some(domain::MessageKey::new("<k1@example.test>").unwrap());
+        let f = fixture_for(mail, Mode::Active, Budget::Unlimited);
+        f.provider
+            .lose_move_answer_and_id(unavailable_error(), "m2");
+        assert_eq!(run_spam(&f).await, (Some(ActionStatus::Applied), None));
+        let result = f.mails.rows()[0].2.clone().unwrap();
+        assert_eq!(result.provider_id, pid("m2"));
+        assert_eq!(f.mails.audit()[1].action, AuditAction::Moved);
     }
 
     #[tokio::test]

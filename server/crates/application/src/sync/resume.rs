@@ -8,7 +8,10 @@ use ports::{
 use tracing::warn;
 
 use crate::Deps;
-use crate::mails::apply::{Subject, apply_action, is_at, location_entry, postpone, rescue};
+use crate::mails::adopted;
+use crate::mails::apply::{
+    Subject, apply_action, ends_pass, is_at, location_entry, postpone, rescue,
+};
 use crate::settings::EffectiveMode;
 use crate::sync::locate::locate_row;
 
@@ -18,7 +21,10 @@ pub enum Resumed {
     /// Dry-run: nothing was sent to the mailbox.
     Simulated,
     Applied,
+    /// Not done: the mail is gone, or the user changed it since.
     Failed,
+    /// An error failed it for good.
+    GaveUp,
     /// A write failed for now: the row stays `pending` for a later try.
     Postponed,
 }
@@ -33,20 +39,6 @@ pub enum ResumeError {
     Provider(MailProviderError),
     #[error(transparent)]
     Storage(RepositoryError),
-}
-
-/// Whether an action that failed with `error` ends the account's pass: a
-/// reconnection, or a service that says when to come back. Any other
-/// failure is the mail's own and lets the pass go on.
-pub(crate) fn ends_pass(error: &MailProviderError) -> bool {
-    matches!(
-        error,
-        MailProviderError::Reconnect { .. }
-            | MailProviderError::Unavailable {
-                retry_at: Some(_),
-                ..
-            }
-    )
 }
 
 /// Applies the move a crash or a transient failure left `pending` for one
@@ -115,11 +107,25 @@ impl ResumePendingAction {
         };
 
         let current = fetched.meta.location;
-        // The user's lock, or a move made in the webmail since, wins over
-        // Claude's earlier decision: the tag is written, the mail stays.
-        let blocked = if fetched.meta.locked {
+        let done = target.as_ref().is_some_and(|t| is_at(&current, t));
+        let live = deps.tags.list().await.map_err(ResumeError::Storage)?;
+        // Our own tag, or none the server knows: a live one is the user's.
+        let relabelled = adopted(fetched.tag.as_deref(), &live)
+            .is_some_and(|key| Some(&key) != row.category.as_ref());
+        let category = row.category.as_ref().filter(|_| !relabelled);
+        // What the user did since wins over Claude's earlier decision: the
+        // mail stays, with its tag when that is still wanted.
+        let blocked = if done {
+            None
+        } else if relabelled {
+            Some("pending_relabelled")
+        } else if category.is_none() {
+            Some("pending_untagged")
+        } else if target.is_none() {
+            None
+        } else if fetched.meta.locked {
             Some("pending_locked")
-        } else if current != row.location && target.as_ref().is_some_and(|t| !is_at(&current, t)) {
+        } else if current != row.location {
             Some("pending_moved")
         } else {
             None
@@ -129,18 +135,15 @@ impl ResumePendingAction {
             && target
                 .as_ref()
                 .is_some_and(|target| rescue(&row.location, target).is_some());
-        let planned = if blocked.is_some() || target.as_ref().is_some_and(|t| is_at(&current, t)) {
-            None
-        } else {
-            target
-        };
+        let planned_move = target.is_some();
+        let planned = target.filter(|_| blocked.is_none() && !done);
         let subject = Subject {
             account,
             id: &provider_id,
             key: row.message_key.as_ref(),
             from: &current,
         };
-        let mut applied = apply_action(deps, provider, subject, &row.category, planned).await;
+        let mut applied = apply_action(deps, provider, subject, category, planned).await;
         if applied.status == ActionStatus::Pending
             && let Some(error) = &applied.error
         {
@@ -165,16 +168,18 @@ impl ResumePendingAction {
             applied.review = Some(Review::Rescued);
         }
 
-        let entry = (applied.status == ActionStatus::Applied && applied.location != row.location)
+        let moved = planned_move && applied.status == ActionStatus::Applied;
+        let entry = (moved && applied.location != row.location)
             .then(|| self.moved_entry(&row, account, &applied.location, applied.review));
         let status = applied.status;
-        let result = result_of(
-            deps,
-            status,
-            applied.location,
-            applied.provider_id,
-            applied.review,
-        );
+        // A place the user chose is left to reconciliation, which audits
+        // it as theirs.
+        let location = if entry.is_some() {
+            applied.location
+        } else {
+            row.location.clone()
+        };
+        let result = result_of(deps, status, location, applied.provider_id, applied.review);
         self.record(&row, result, entry).await?;
         // The last try, and the service asked to wait.
         if let Some(error) = applied.error
@@ -184,7 +189,8 @@ impl ResumePendingAction {
         }
         Ok(match status {
             ActionStatus::Applied => Resumed::Applied,
-            _ => Resumed::Failed,
+            _ if blocked.is_some() => Resumed::Failed,
+            _ => Resumed::GaveUp,
         })
     }
 
@@ -445,7 +451,7 @@ mod tests {
                 provider_id: pid("m1"),
                 message_key: None,
                 location: stored,
-                category: TagKey::from_stored("work").unwrap(),
+                category: Some(TagKey::from_stored("work").unwrap()),
                 action,
                 subject: "Invented subject".to_owned(),
                 model: Some("served-model".to_owned()),
@@ -743,6 +749,10 @@ mod tests {
                 other => panic!("unexpected {other:?}"),
             }
             assert!(f.mails.recorded().is_empty());
+            assert_eq!(
+                f.mails.deferred(MailId::new(7)),
+                Some((1, t0() + TimeDelta::minutes(5)))
+            );
         }
     }
 
@@ -784,7 +794,7 @@ mod tests {
                 detail: "invalid".to_owned(),
             },
         );
-        assert_eq!(f.resume(row).await.unwrap(), Resumed::Failed);
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::GaveUp);
         assert_eq!(recorded(&f).status, ActionStatus::Failed);
         assert!(f.mails.recorded_entries().pop().unwrap().1.is_none());
     }
@@ -801,7 +811,7 @@ mod tests {
             if call == "fetch" {
                 assert!(matches!(resumed, Err(ResumeError::Provider(_))));
             } else {
-                assert_eq!(resumed.unwrap(), Resumed::Failed);
+                assert_eq!(resumed.unwrap(), Resumed::GaveUp);
             }
             let result = recorded(&f);
             assert_eq!(result.status, ActionStatus::Failed);
@@ -860,6 +870,169 @@ mod tests {
         }
         assert!(f.mails.recorded().is_empty());
         assert_eq!(f.mails.deferred(MailId::new(7)), None);
+    }
+
+    fn throttled() -> MailProviderError {
+        MailProviderError::Unavailable {
+            detail: "throttled".to_owned(),
+            retry_at: Some(t0() + TimeDelta::hours(1)),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_last_try_told_to_wait_is_recorded_and_reported() {
+        let f = fixture(Location::Inbox);
+        let mut row = f.pending(Location::Inbox, PlannedAction::Archive);
+        row.attempts = 5;
+        f.provider.fail_on("move_to", throttled());
+        match f.resume(row).await {
+            Err(ResumeError::Provider(got)) => assert_eq!(got, throttled()),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(recorded(&f).status, ActionStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_told_to_wait_or_to_reconnect_is_heard() {
+        // The move says nothing of when to come back; the lookup does.
+        for (error, deferred) in [
+            (throttled(), Some((1, t0() + TimeDelta::hours(1)))),
+            (reconnect(), None),
+        ] {
+            let f = fixture(Location::Inbox);
+            let row = f.pending(Location::Inbox, PlannedAction::Archive);
+            f.provider.fail_on("move_to", unavailable());
+            f.provider.fail_on("locate", error.clone());
+            match f.resume(row).await {
+                Err(ResumeError::Provider(got)) => assert_eq!(got, error),
+                other => panic!("unexpected {other:?}"),
+            }
+            assert!(f.mails.recorded().is_empty());
+            assert_eq!(f.mails.deferred(MailId::new(7)), deferred);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_under_a_new_id_is_applied() {
+        let (f, row) = changed_id(Location::Inbox);
+        f.provider.lose_move_answer_and_id(unavailable(), "m3");
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::Applied);
+        let result = recorded(&f);
+        assert_eq!(result.provider_id, pid("m3"));
+        assert_eq!(result.location, Location::Archive);
+        let entry = f.mails.recorded_entries().pop().unwrap().1.unwrap();
+        assert_eq!(entry.action, AuditAction::Moved);
+    }
+
+    #[tokio::test]
+    async fn a_mail_gone_before_its_deferral_is_postponed_quietly() {
+        let f = fixture(Location::Inbox);
+        let row = f.pending(Location::Inbox, PlannedAction::Archive);
+        f.mails.vanish_on_record();
+        f.provider.fail_on("move_to", unavailable());
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::Postponed);
+        assert!(f.mails.recorded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_mail_whose_tag_was_deleted_is_left_alone() {
+        let f = fixture(Location::Inbox);
+        let mut row = f.pending(Location::Inbox, PlannedAction::Archive);
+        row.category = None;
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::Failed);
+        assert_eq!(f.provider.calls(), vec!["fetch m1".to_owned()]);
+        assert_eq!(recorded(&f).status, ActionStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn a_move_done_before_its_tag_was_deleted_is_applied() {
+        let f = fixture(Location::Archive);
+        let mut row = f.pending(Location::Inbox, PlannedAction::Archive);
+        row.category = None;
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::Applied);
+        assert_eq!(f.provider.calls(), vec!["fetch m1".to_owned()]);
+        assert!(f.mails.recorded_entries().pop().unwrap().1.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_mail_the_user_relabelled_keeps_its_label_and_place() {
+        let f = fixture(Location::Inbox);
+        let personal = TagKey::from_stored("personal").unwrap();
+        f.provider
+            .set_tag(&pid("m1"), Some(&personal))
+            .await
+            .unwrap();
+        let row = f.pending(Location::Inbox, PlannedAction::Archive);
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::Failed);
+        assert_eq!(f.provider.tags("m1"), ["personal"]);
+        assert_eq!(f.provider.calls().last().unwrap(), "fetch m1");
+        assert_eq!(recorded(&f).status, ActionStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn the_label_of_a_deleted_tag_does_not_stop_the_action() {
+        let f = fixture(Location::Inbox);
+        let dead = TagKey::from_stored("retired").unwrap();
+        f.provider.set_tag(&pid("m1"), Some(&dead)).await.unwrap();
+        let row = f.pending(Location::Inbox, PlannedAction::Archive);
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::Applied);
+        assert_eq!(f.provider.tags("m1"), ["work"]);
+    }
+
+    #[tokio::test]
+    async fn a_move_done_then_locked_is_applied_and_audited() {
+        let f = fixture(Location::Inbox);
+        f.provider.set_locked(&pid("m1"), true).await.unwrap();
+        let row = f.pending(Location::Junk, PlannedAction::Inbox);
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::Applied);
+        assert_eq!(recorded(&f).review, Some(Review::Rescued));
+        let entry = f.mails.recorded_entries().pop().unwrap().1.unwrap();
+        assert_eq!(entry.action, AuditAction::Rescued);
+    }
+
+    #[tokio::test]
+    async fn a_users_move_is_not_claudes_when_only_a_tag_was_owed() {
+        let f = fixture(Location::Archive);
+        let row = f.pending(Location::Inbox, PlannedAction::None);
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::Applied);
+        assert_eq!(f.provider.tags("m1"), ["work"]);
+        // The stored place stays: reconciliation audits the user's move.
+        assert_eq!(recorded(&f).location, Location::Inbox);
+        assert!(f.mails.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dry_run_after_a_failed_try_counts_a_read_that_fails() {
+        let f = fixture(Location::Inbox);
+        f.settings.store_mode(Mode::DryRun);
+        let mut row = f.pending(Location::Inbox, PlannedAction::Archive);
+        row.attempts = 1;
+        f.provider.fail_on("fetch", unavailable());
+        assert!(matches!(f.resume(row).await, Err(ResumeError::Provider(_))));
+        assert!(f.mails.recorded().is_empty());
+        assert_eq!(
+            f.mails.deferred(MailId::new(7)),
+            Some((2, t0() + TimeDelta::minutes(30)))
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_reads_nothing_for_a_mail_stored_at_its_target() {
+        let f = fixture(Location::Archive);
+        f.settings.store_mode(Mode::DryRun);
+        let mut row = f.pending(Location::Archive, PlannedAction::Archive);
+        row.attempts = 1;
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::Simulated);
+        assert!(f.provider.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dry_run_after_a_lost_answer_keeps_the_new_id() {
+        let (f, mut row) = changed_id(Location::Archive);
+        f.settings.store_mode(Mode::DryRun);
+        row.attempts = 1;
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::Applied);
+        assert_eq!(recorded(&f).provider_id, pid("m2"));
     }
 
     #[tokio::test]
