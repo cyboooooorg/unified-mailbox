@@ -44,9 +44,10 @@ mod tests {
 
     #[test]
     fn only_a_code_makes_a_refusal_temporary() {
-        assert!(is_temporary_refusal(
-            "code: None, info: Some(\"[UNAVAILABLE] later\")"
-        ));
+        for code in ["UNAVAILABLE", "INUSE", "LIMIT", "SERVERBUG"] {
+            let text = format!("code: None, info: Some(\"[{code}] later\")");
+            assert!(is_temporary_refusal(&text), "{code}");
+        }
         assert!(!is_temporary_refusal(
             "[AUTHENTICATIONFAILED] limit reached"
         ));

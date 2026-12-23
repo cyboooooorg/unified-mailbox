@@ -40,8 +40,9 @@ pub(crate) enum Place {
     Excluded,
 }
 
-/// The folders of a mailbox that can be opened, with their places.
-#[derive(Clone, Debug, Default)]
+/// The folders of a mailbox that can be opened, with their places: the
+/// inbox first, then by name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Folders(Vec<(String, Place)>);
 
 /// Names servers and clients give to these folders, lowercase. Used only
@@ -95,6 +96,8 @@ impl Folders {
                 (folder, levels)
             })
             .collect();
+        // Bridge lists its folders in another order each time.
+        folders.sort_by(|(a, x), (b, y)| (!is_inbox(x), &a.name).cmp(&(!is_inbox(y), &b.name)));
         drop_inbox_prefix(&mut folders);
         if !bridge {
             roles_by_name(&mut folders);
@@ -115,13 +118,22 @@ impl Folders {
         )
     }
 
+    /// Whether a list is Bridge's: it always holds these two roots. Bridge
+    /// also says its name in its greeting, but with `STARTTLS` that comes
+    /// in clear, where anyone on the way could write it.
+    pub(crate) fn are_of_bridge(raw: &[RawFolder]) -> bool {
+        ["Folders", "Labels"]
+            .iter()
+            .all(|root| raw.iter().any(|f| f.name == *root && !f.selectable))
+    }
+
     /// The place of the folder the server calls `name`.
     pub(crate) fn place(&self, name: &str) -> Option<&Place> {
         self.0.iter().find(|(n, _)| n == name).map(|(_, p)| p)
     }
 
-    /// The folder at `location`: the first one listed, a subfolder of
-    /// junk, trash or sent aside.
+    /// Every folder at `location`, the subfolders of junk, trash and sent
+    /// included.
     pub(crate) fn all_at<'a>(&'a self, location: &'a Location) -> impl Iterator<Item = &'a str> {
         self.mailbox()
             .filter(move |(_, at)| *at == location)
@@ -375,7 +387,7 @@ mod tests {
         let labels: Vec<_> = folders.tool_labels().map(|(_, tag)| tag.clone()).collect();
         assert_eq!(
             labels,
-            [tags::ToolTag::Key("work".into()), tags::ToolTag::Lock]
+            [tags::ToolTag::Lock, tags::ToolTag::Key("work".into())]
         );
         assert_eq!(folders.mailbox().count(), 2);
     }
@@ -400,5 +412,33 @@ mod tests {
         ] {
             assert_eq!(decode_utf7(encoded), decoded, "{encoded}");
         }
+    }
+
+    #[test]
+    fn names_give_no_role_on_bridge_nor_below_the_top() {
+        let bridge = Folders::new(vec![raw("Trash", '/', None)], true);
+        assert_eq!(bridge.place("Trash"), Some(&Place::Excluded));
+        let path = Location::Folder(FolderPath::parse("Clients/Spam").unwrap());
+        let nested = named(&["INBOX", "Clients/Spam"], '/');
+        assert_eq!(nested.place("Clients/Spam"), Some(&Place::At(path)));
+    }
+
+    #[test]
+    fn the_closest_role_wins_and_a_flat_name_is_not_split() {
+        let inner = Folders::new(
+            vec![
+                raw("Trash", '/', Some(Role::Trash)),
+                raw("Trash/Junk", '/', Some(Role::Junk)),
+            ],
+            false,
+        );
+        assert_eq!(inner.place("Trash/Junk"), Some(&Place::At(Location::Junk)));
+        let flat = RawFolder {
+            delimiter: None,
+            ..raw("a/b", '/', None)
+        };
+        let path = Location::Folder(FolderPath::parse("a∕b").unwrap());
+        let flat = Folders::new(vec![flat], false);
+        assert_eq!(flat.place("a/b"), Some(&Place::At(path)));
     }
 }

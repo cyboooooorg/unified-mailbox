@@ -17,7 +17,7 @@ use ports::{
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::Instant;
 
-use crate::connection::{Connection, Dial, FetchedItems, LoginFailure, quoted};
+use crate::connection::{Connection, Dial, FetchedItems, LoginFailure, Opened, quoted};
 use crate::error::{failed, is_temporary_refusal, rejected, unavailable};
 use crate::folders::{Folders, Place};
 use crate::message::{self, Envelope};
@@ -26,7 +26,8 @@ use crate::tags::{self, ToolTag};
 use crate::{Shared, headers, index, login_refused};
 
 /// The most ids one `tagged` or `locked_ids` call returns, as Gmail's guard.
-const LISTING_LIMIT: usize = 1_000_000;
+/// Small in the tests, which could not fill it.
+const LISTING_LIMIT: usize = if cfg!(test) { 3 } else { 1_000_000 };
 
 /// How much of a mail is read. Its text comes before its attachments.
 const FETCH_BYTES: usize = 2 * 1024 * 1024;
@@ -102,11 +103,6 @@ fn key_of(mail: &FetchedItems) -> Option<MessageKey> {
     message::message_key(&headers::parse(mail.content()))
 }
 
-/// Whether a folder was removed while the mailbox was being walked.
-fn folder_gone(error: &MailProviderError) -> bool {
-    matches!(error, MailProviderError::NotFound)
-}
-
 /// One call's hold on the connection.
 struct Work<'a> {
     provider: &'a ImapProvider,
@@ -156,12 +152,20 @@ impl ImapProvider {
     }
 
     async fn connect(&self, slot: &mut Slot) -> Result<Connection, MailProviderError> {
-        let greeted = self.dial.dial(&self.settings).await?;
+        slot.folders = None;
+        slot.labels = None;
+        let greeted = match self.dial.dial(&self.settings).await {
+            Ok(greeted) => greeted,
+            Err(error) => {
+                self.shared.forget_refusals(self.account).await;
+                return Err(error);
+            }
+        };
         let bridge = greeted.bridge;
         let password = self.settings.password.expose();
         let error = match Connection::login(greeted, &self.settings.username, password).await {
             Ok(connection) => {
-                self.shared.accepted(self.account).await;
+                self.shared.forget_refusals(self.account).await;
                 return Ok(connection);
             }
             Err(LoginFailure::Other(error)) => return Err(error),
@@ -208,16 +212,55 @@ impl Work<'_> {
         {
             return Ok(folders.clone());
         }
+        self.list_folders().await
+    }
+
+    /// The folders as they are now. What concludes that a mail or a lock is
+    /// gone starts here: a folder made meanwhile would not be searched.
+    async fn list_folders(&mut self) -> Result<Arc<Folders>, MailProviderError> {
         let raw = self.connection.folders().await?;
+        if self.connection.bridge && !Folders::are_of_bridge(&raw) {
+            return Err(unavailable("imap_bridge_unconfirmed"));
+        }
         let folders = Arc::new(Folders::new(raw, self.connection.bridge));
         self.slot.folders = Some((folders.clone(), Instant::now()));
         Ok(folders)
     }
 
+    /// Whether nothing came into the folders `walked`, nor any folder, since
+    /// they were opened. A mail moved from a folder not read yet to one
+    /// already read is in neither: a walk with such a change saw less than
+    /// the mailbox.
+    async fn settled(
+        &mut self,
+        folders: &Folders,
+        walked: &[(&str, Opened)],
+    ) -> Result<bool, MailProviderError> {
+        if *self.list_folders().await? != *folders {
+            return Ok(false);
+        }
+        for (mailbox, before) in walked {
+            let now = match self.connection.examine(mailbox).await {
+                Err(MailProviderError::NotFound) => return Ok(false),
+                now => now?,
+            };
+            // A server that does not tell `UIDNEXT` cannot be checked.
+            if before.uid_next.is_none()
+                || (now.uid_validity, now.uid_next) != (before.uid_validity, before.uid_next)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Where the mail `id` is, its folder open. `NotFound` when the folder
     /// is not part of the mailbox, or no longer the one the id is of.
     async fn open(&mut self, id: &Uid<'_>) -> Result<Location, MailProviderError> {
-        let folders = self.folders().await?;
+        let mut folders = self.folders().await?;
+        if folders.place(id.mailbox).is_none() {
+            folders = self.list_folders().await?;
+        }
         let Some(Place::At(location)) = folders.place(id.mailbox) else {
             return Err(MailProviderError::NotFound);
         };
@@ -253,8 +296,15 @@ impl Work<'_> {
         // `SINCE` compares days, in the server's own time zone.
         let day = (since - TimeDelta::days(1)).format("%-d-%b-%Y");
         let mut found = Vec::new();
+        let mut whole = true;
         for mailbox in folders.all_at(location) {
-            let opened = self.connection.examine(mailbox).await?;
+            let opened = match self.connection.examine(mailbox).await {
+                Err(MailProviderError::NotFound) => {
+                    whole = false;
+                    continue;
+                }
+                opened => opened?,
+            };
             let uids = self
                 .connection
                 .search(&format!("UNDELETED SINCE {day}"))
@@ -262,7 +312,7 @@ impl Work<'_> {
             let mails = self.connection.fetch(&uids, LIST_ITEMS).await?;
             for (uid, mail) in &mails {
                 let date = mail.internal_date;
-                if date.is_some_and(|at| at < since) || uids.binary_search(uid).is_err() {
+                if date.is_some_and(|at| at < since) {
                     continue;
                 }
                 let listed = Listed {
@@ -274,7 +324,7 @@ impl Work<'_> {
             }
         }
         found.sort_by_key(|(date, uid, _)| std::cmp::Reverse((*date, *uid)));
-        let complete = found.len() <= limit;
+        let complete = whole && found.len() <= limit;
         found.truncate(limit);
         Ok(Listing {
             items: found.into_iter().map(|(_, _, listed)| listed).collect(),
@@ -338,39 +388,65 @@ impl Work<'_> {
             return Ok(labels.clone());
         }
         let folders = self.folders().await?;
-        let account = self.provider.shared.index(self.provider.account).await;
-        let mut account = account.lock().await;
+        let (labels, _) = self.read_labels(&folders).await?;
+        Ok(labels)
+    }
+
+    /// Reads the tool's labels, and whether all of them could be.
+    async fn read_labels(
+        &mut self,
+        folders: &Folders,
+    ) -> Result<(Arc<Labels>, bool), MailProviderError> {
+        let index = self.provider.shared.index(self.provider.account).await;
         let mut labels = Labels::new();
+        let mut whole = true;
         for (mailbox, tag) in folders.tool_labels() {
-            let (_, ids) = index::read(&mut account, &mut self.connection, mailbox).await?;
-            for id in ids.values() {
+            let folder = match index::read(&index, &mut self.connection, mailbox).await {
+                Err(MailProviderError::NotFound) => {
+                    whole = false;
+                    continue;
+                }
+                read => read?.1,
+            };
+            for id in folder.mails.values().filter_map(|m| m.internal.as_ref()) {
                 labels.entry(id.clone()).or_default().push(tag.clone());
             }
         }
         let labels = Arc::new(labels);
         self.slot.labels = Some((labels.clone(), Instant::now()));
-        Ok(labels)
+        Ok((labels, whole))
     }
 
     /// On Bridge, the mails under each of the tool's labels, by the id they
-    /// have in the folder where they sit.
+    /// have in the folder where they sit, at most `limit` in all, and
+    /// whether that is all of them.
     async fn labelled(
         &mut self,
-    ) -> Result<Vec<(ToolTag, HashSet<ProviderMailId>)>, MailProviderError> {
-        self.slot.labels = None;
-        let labels = self.labels().await?;
-        if labels.is_empty() {
-            return Ok(Vec::new());
-        }
-        let folders = self.folders().await?;
-        let account = self.provider.shared.index(self.provider.account).await;
-        let mut account = account.lock().await;
+        limit: usize,
+    ) -> Result<(Vec<(ToolTag, HashSet<ProviderMailId>)>, bool), MailProviderError> {
+        let folders = self.list_folders().await?;
+        let (labels, whole) = self.read_labels(&folders).await?;
         let mut found: Vec<(ToolTag, HashSet<ProviderMailId>)> = Vec::new();
+        if labels.is_empty() || !whole {
+            return Ok((found, whole));
+        }
+        let index = self.provider.shared.index(self.provider.account).await;
+        let mut left = limit;
+        let mut walked = Vec::new();
         for (mailbox, _) in folders.mailbox() {
-            let (validity, ids) = index::read(&mut account, &mut self.connection, mailbox).await?;
-            for (uid, internal) in ids {
-                for tag in labels.get(internal).into_iter().flatten() {
-                    let id = id_of(validity, *uid, mailbox);
+            let (opened, folder) = match index::read(&index, &mut self.connection, mailbox).await {
+                Err(MailProviderError::NotFound) => return Ok((found, false)),
+                read => read?,
+            };
+            for (uid, mail) in &folder.mails {
+                let tags = mail.internal.as_ref().and_then(|id| labels.get(id));
+                for tag in tags.into_iter().flatten() {
+                    if left == 0 {
+                        self.provider.log_cut("imap_label_listing_cut");
+                        return Ok((found, false));
+                    }
+                    left -= 1;
+                    let id = id_of(opened.uid_validity, *uid, mailbox);
                     match found.iter_mut().find(|(held, _)| held == tag) {
                         Some((_, mails)) => {
                             mails.insert(id);
@@ -379,8 +455,10 @@ impl Work<'_> {
                     }
                 }
             }
+            walked.push((mailbox, opened));
         }
-        Ok(found)
+        let settled = self.settled(&folders, &walked).await?;
+        Ok((found, settled))
     }
 
     /// Whether tags can be kept as keywords on this server.
@@ -405,12 +483,14 @@ impl Work<'_> {
             return Ok((found, false));
         }
         let mut left = limit;
-        let folders = self.folders().await?;
+        let mut walked = Vec::new();
+        let folders = self.list_folders().await?;
         for (mailbox, _) in folders.mailbox() {
             let opened = match self.connection.examine(mailbox).await {
-                Err(error) if folder_gone(&error) => continue,
+                Err(MailProviderError::NotFound) => return Ok((found, false)),
                 opened => opened?,
             };
+            walked.push((mailbox, opened.clone()));
             if opened.exists == 0 {
                 continue;
             }
@@ -429,42 +509,70 @@ impl Work<'_> {
                 }
             }
         }
-        Ok((found, true))
+        let settled = self.settled(&folders, &walked).await?;
+        Ok((found, settled))
     }
 
     async fn locate_by_key(&mut self, key: &MessageKey) -> Result<Located, MailProviderError> {
-        // Never `NotFound`: the caller would take the mail for gone.
-        let quoted = quoted(key.as_str()).ok_or_else(|| failed("imap_key_unsearchable"))?;
-        let query = format!("UNDELETED HEADER Message-ID {quoted}");
-        let folders = self.folders().await?;
+        let folders = self.list_folders().await?;
         let mut candidates = Vec::new();
+        let mut walked = Vec::new();
         for (mailbox, location) in folders.mailbox() {
-            let opened = match self.connection.examine(mailbox).await {
-                Err(error) if folder_gone(&error) => continue,
-                opened => opened?,
-            };
-            if opened.exists == 0 {
-                continue;
-            }
-            let uids = self.connection.search(&query).await?;
-            for (uid, mail) in self.connection.fetch(&uids, LIST_ITEMS).await? {
-                // The search matches a part of the header.
-                if key_of(&mail).as_ref() == Some(key) {
-                    candidates.push(Located {
-                        id: id_of(opened.uid_validity, uid, mailbox),
-                        location: location.clone(),
-                    });
+            let (opened, uids) = match self.with_key(mailbox, key).await {
+                Err(MailProviderError::NotFound) => {
+                    return Err(unavailable("imap_mailbox_changed"));
                 }
-            }
+                read => read?,
+            };
+            candidates.extend(uids.into_iter().map(|uid| Located {
+                id: id_of(opened.uid_validity, uid, mailbox),
+                location: location.clone(),
+            }));
+            walked.push((mailbox, opened));
         }
         if candidates.iter().any(|c| c.location != Location::Sent) {
             candidates.retain(|c| c.location != Location::Sent);
         }
-        match candidates.len() {
-            0 => Err(MailProviderError::NotFound),
-            1 => Ok(candidates.remove(0)),
-            _ => Err(failed("imap_key_ambiguous")),
+        if let [only] = candidates.as_slice() {
+            return Ok(only.clone());
         }
+        // Missed, or seen twice, because it was moved during the walk?
+        if !self.settled(&folders, &walked).await? {
+            return Err(unavailable("imap_mailbox_changed"));
+        }
+        Err(match candidates.is_empty() {
+            true => MailProviderError::NotFound,
+            false => failed("imap_key_ambiguous"),
+        })
+    }
+
+    /// The mails of one folder whose key is `key`.
+    async fn with_key(
+        &mut self,
+        mailbox: &str,
+        key: &MessageKey,
+    ) -> Result<(Opened, Vec<u32>), MailProviderError> {
+        if self.connection.bridge {
+            let index = self.provider.shared.index(self.provider.account).await;
+            let (opened, folder) = index::read(&index, &mut self.connection, mailbox).await?;
+            let mails = folder.mails.iter();
+            let uids = mails.filter(|(_, mail)| mail.key.as_ref() == Some(key));
+            return Ok((opened, uids.map(|(uid, _)| *uid).collect()));
+        }
+        // Never `NotFound`: the caller would take the mail for gone.
+        let quoted = quoted(key.as_str()).ok_or_else(|| failed("imap_key_unsearchable"))?;
+        let opened = self.connection.examine(mailbox).await?;
+        if opened.exists == 0 {
+            return Ok((opened, Vec::new()));
+        }
+        let query = format!("UNDELETED HEADER Message-ID {quoted}");
+        let uids = self.connection.search(&query).await?;
+        let mails = self.connection.fetch(&uids, LIST_ITEMS).await?;
+        // The search matches a part of the header.
+        let same = mails
+            .iter()
+            .filter(|(_, m)| key_of(m).as_ref() == Some(key));
+        Ok((opened, same.map(|(uid, _)| *uid).collect()))
     }
 
     async fn locate(
@@ -489,19 +597,20 @@ impl Work<'_> {
     }
 
     async fn inventory(&mut self, limit: usize) -> Result<Inventory, MailProviderError> {
-        self.slot.folders = None;
-        let folders = self.folders().await?;
+        let folders = self.list_folders().await?;
+        let mut walked = Vec::new();
         let mut mails = Vec::new();
         let mut complete = true;
         for (mailbox, location) in folders.mailbox() {
             let opened = match self.connection.examine(mailbox).await {
                 // Its mails may have gone to a folder already read.
-                Err(error) if folder_gone(&error) => {
+                Err(MailProviderError::NotFound) => {
                     complete = false;
                     continue;
                 }
                 opened => opened?,
             };
+            walked.push((mailbox, opened.clone()));
             if opened.exists == 0 {
                 continue;
             }
@@ -514,17 +623,14 @@ impl Work<'_> {
                 .connection
                 .fetch(&uids, "(UID FLAGS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
                 .await?;
-            mails.extend(
-                read.iter()
-                    .filter(|(uid, _)| uids.binary_search(uid).is_ok())
-                    .map(|(uid, mail)| Inventoried {
-                        provider_id: id_of(opened.uid_validity, *uid, mailbox),
-                        key: key_of(mail),
-                        location: Some(location.clone()),
-                        is_read: Some(mail.has(SEEN)),
-                    }),
-            );
+            mails.extend(read.iter().map(|(uid, mail)| Inventoried {
+                provider_id: id_of(opened.uid_validity, *uid, mailbox),
+                key: key_of(mail),
+                location: Some(location.clone()),
+                is_read: Some(mail.has(SEEN)),
+            }));
         }
+        complete = complete && self.settled(&folders, &walked).await?;
         if !complete {
             self.provider.log_cut("imap_inventory_cut");
         }
@@ -540,15 +646,16 @@ impl Work<'_> {
 
     async fn tagged(&mut self, keys: &[TagKey]) -> Result<Tagged, MailProviderError> {
         if self.connection.bridge {
-            let keys = self.labelled().await?.into_iter();
+            let (keys, complete) = self.labelled(LISTING_LIMIT).await?;
             return Ok(Tagged {
                 keys: keys
+                    .into_iter()
                     .filter_map(|(tag, mails)| match tag {
                         ToolTag::Key(key) => Some((key, mails)),
                         ToolTag::Lock => None,
                     })
                     .collect(),
-                complete: true,
+                complete,
             });
         }
         let keywords: Vec<String> = keys.iter().map(tags::keyword_of).collect();
@@ -565,13 +672,14 @@ impl Work<'_> {
 
     async fn locked_ids(&mut self) -> Result<LockedIds, MailProviderError> {
         if self.connection.bridge {
-            let locked = self.labelled().await?.into_iter();
+            let (locked, complete) = self.labelled(LISTING_LIMIT).await?;
             return Ok(LockedIds {
                 ids: locked
+                    .into_iter()
                     .filter(|(tag, _)| *tag == ToolTag::Lock)
                     .flat_map(|(_, mails)| mails)
                     .collect(),
-                complete: true,
+                complete,
             });
         }
         let keyword = [tags::LOCK_KEYWORD.to_owned()];

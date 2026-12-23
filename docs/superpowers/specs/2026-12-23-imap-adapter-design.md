@@ -93,10 +93,14 @@ have their own adapters), an account screen in the client.
   empty mailbox, and a complete inventory of nothing prunes every mail.
   Only a tagged `OK` ends an answer.
 
-### Bridge is recognised by its greeting
+### Recognising Bridge
 
-The greeting of Bridge's IMAP server holds `gluon session ID`. An account
-on such a server is "Bridge" below.
+The greeting of Bridge's IMAP server holds `gluon session ID`. With
+`STARTTLS` it comes in clear, where anyone on the way could write it, so the
+list of folders, read over TLS, must confirm it: Bridge always has the roots
+`Folders` and `Labels`, `\Noselect`. Without them every call is
+`Unavailable` (`imap_bridge_unconfirmed`), also while Bridge has not made
+them yet. An account on such a server is "Bridge" below.
 
 ### Login refusals
 
@@ -107,7 +111,9 @@ on such a server is "Bridge" below.
   is `Unavailable` (`imap_bridge_login_refused`, `retry_at` one minute
   later) until the same credentials have been refused for 10 minutes with
   no success in between; then it is `Reconnect`. The connector keeps the
-  time of the first refusal per account, in memory.
+  time of the first refusal per account, in memory. A connection that
+  cannot be opened starts the ten minutes again: Bridge was stopped, and
+  will load its accounts anew.
 - An answer with the code `UNAVAILABLE`, `INUSE`, `LIMIT` or `SERVERBUG` is
   `Unavailable` everywhere.
 - A provider whose login failed does not try again: it repeats the error.
@@ -124,7 +130,8 @@ on such a server is "Bridge" below.
   none.
 - `locate(id, key)`: by id; else by key, with `UID SEARCH HEADER` in every
   folder of the mailbox, keeping exact matches only (the search matches
-  substrings).
+  substrings). On Bridge, by key in the adapter's index instead: Bridge
+  reads every message whole to search a header.
   - A copy outside Sent is preferred.
   - One candidate: `Located`. Several: `Failed` (`imap_key_ambiguous`).
     None: `NotFound`.
@@ -148,7 +155,21 @@ on such a server is "Bridge" below.
 - Names are decoded from modified UTF-7; a `/` inside a name becomes `∕`
   (U+2215), as in the Outlook adapter.
 - Without a junk or sent folder, its listing is empty.
-- The folders and the labels read are kept for one minute.
+- The folders and the labels read are kept for one minute, for `list` and
+  `fetch` only. What may conclude that a mail or a lock is gone lists the
+  folders again.
+- A `NO` to `EXAMINE` does not say that the folder is gone: a server in
+  trouble answers it too. The folder is gone when a new list no longer has
+  it; else the error is `Unavailable`.
+- **Walks.** `locate` by key, `inventory`, `tagged` and `locked_ids` read
+  the folders one after the other. A mail moved meanwhile from a folder not
+  read yet to one already read is seen in neither. So at the end the folders
+  are listed and opened again (Bridge lists them in another order each time,
+  so the order does not count): if the list, a `UIDVALIDITY` or a `UIDNEXT`
+  changed, the walk is not complete, and `locate` answers `Unavailable`
+  (`imap_mailbox_changed`) instead of `NotFound` or `imap_key_ambiguous`. New
+  mail does the same; the next pass concludes. A server that gives no
+  `UIDNEXT` is never complete.
 
 ### Tags and lock
 
@@ -162,7 +183,10 @@ on such a server is "Bridge" below.
 - A mail read in a folder does not say which labels it carries on Bridge.
   The adapter matches the two by `X-Pm-Internal-Id`, which Bridge writes on
   every message. The connector keeps, per account and folder, the internal
-  ids by UID, and refreshes them with the UIDs added since.
+  id and the `Message-ID` by UID, and reads only the UIDs it lacks, 100 at a
+  time. Each batch is kept, so that a first reading cut short goes on where
+  it stopped. The index is locked to copy a folder out and in, never while
+  waiting for the server.
 
 ### Reading a mail
 
@@ -198,8 +222,8 @@ on such a server is "Bridge" below.
 - `list` searches by day (`SINCE`, one day earlier to cover time zones),
   keeps the mails at or after `since` by `INTERNALDATE`, newest first.
 - `inventory(limit)` reads each folder of the mailbox, at most `limit` mails
-  per folder. A cut folder, or one removed during the reading, clears the
-  three completeness flags.
+  per folder. A cut folder, or a walk that is not complete, clears the three
+  completeness flags.
 - `tagged` and `locked_ids` stop at 1,000,000 ids, as the other adapters.
 
 ### Errors
@@ -213,6 +237,7 @@ on such a server is "Bridge" below.
 | login refused | see "Login refusals" |
 | mail or folder of an id gone, other `UIDVALIDITY` | `NotFound` |
 | `NO` | `Unavailable` (`imap_no`) |
+| the mailbox changed during a lookup | `Unavailable` (`imap_mailbox_changed`) |
 | `BAD` | `Failed` (`imap_bad`) |
 | unreadable answer | `Failed` (`imap_response_unreadable`) |
 
@@ -254,6 +279,14 @@ PR 2 turns that off in `app`, whatever `RUST_LOG` says.
   fields.
 
 The details of the use case and the routes are added here by PR 2.
+
+**To decide in PR 2: a Bridge that fills its mailbox again.** After some
+events (a refresh asked by Proton, a change of address mode), Bridge removes
+the mailbox and fills it again while it serves it. Its folders are then
+short, and nothing in IMAP says so. The inventory is protected by the
+breaker and the delay of the application, but the reconciliation of an
+incremental pass could mark up to 100 mails as gone until Bridge has them
+again. It must be settled before `app` offers the provider.
 
 ## Tests
 

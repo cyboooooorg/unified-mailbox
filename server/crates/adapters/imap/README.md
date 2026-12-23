@@ -80,12 +80,21 @@ twice: Bridge blocks logins after three.
 An id is `<uidvalidity>:<uid>:<folder>`. It changes at every move. The
 `Message-ID` header is the key that follows a mail:
 
-- `locate` tries the id, then searches the key in every folder; a copy
+- `locate` tries the id, then looks for the key in every folder; a copy
   outside Sent is preferred.
 - Several copies: `Failed` (`imap_key_ambiguous`), so that the mail is not
   taken for gone.
 - A mail without a `Message-ID` that another client moves is seen as new.
 - A mail flagged `\Deleted` counts as gone.
+
+## Walks
+
+`locate` by key, `inventory`, `tagged` and `locked_ids` read every folder,
+one after the other. They list the folders first, and check at the end that
+nothing came in: a mail moved during the walk could be in neither of the two
+folders read. If something did, the listings are not complete and `locate`
+answers `Unavailable` (`imap_mailbox_changed`). A new mail is enough; the
+next pass concludes.
 
 ## Folders
 
@@ -94,7 +103,8 @@ attributes, else from usual names in English and French when a single
 folder has one. Drafts and views (`\All`, `\Flagged`, `\Important`) are left
 out.
 
-On Bridge, `Folders/A/B` is the folder `A/B`, and `Labels/` is left out: a
+Bridge is recognised by its greeting, and by its two roots `Folders` and
+`Labels`. On Bridge, `Folders/A/B` is the folder `A/B`, and `Labels/` is left out: a
 labelled mail also sits in a real folder.
 
 ## Tags and lock
@@ -107,7 +117,8 @@ labelled mail also sits in a real folder.
 
 Bridge would accept a keyword, but keeps it to itself: Proton never sees it.
 A label is matched with a mail by `X-Pm-Internal-Id`, which Bridge writes on
-every message.
+every message. The connector keeps that id and the `Message-ID` of each mail
+in memory. The first pass after a start reads them all, 100 at a time.
 
 ## DMARC
 
@@ -127,6 +138,8 @@ dropped first, because a sender can write some of them.
 | certificate refused | `Unavailable` (`imap_certificate_refused`) |
 | no `STARTTLS` | `Rejected` (`imap_starttls_missing`) |
 | `NO` | `Unavailable` (`imap_no`) |
+| the mailbox changed during a lookup | `Unavailable` (`imap_mailbox_changed`) |
+| greeting of Bridge without its folders | `Unavailable` (`imap_bridge_unconfirmed`) |
 | `BAD` | `Failed` (`imap_bad`) |
 | unreadable answer | `Failed` (`imap_response_unreadable`) |
 | no `UIDVALIDITY` | `Failed` (`imap_uidvalidity_missing`) |

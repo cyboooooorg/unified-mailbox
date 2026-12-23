@@ -181,4 +181,12 @@ mod tests {
             assert!(!check(&[forged]), "{forged}");
         }
     }
+
+    #[test]
+    fn a_verdict_below_another_server_changes_nothing() {
+        assert!(check(&[
+            PASS,
+            "mx.example.net; dmarc=fail header.from=example.com"
+        ]));
+    }
 }

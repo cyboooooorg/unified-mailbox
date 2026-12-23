@@ -120,36 +120,92 @@ impl ServerCertVerifier for Pinned {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use rcgen::{CertifiedKey, generate_simple_self_signed};
     use rustls::ServerConfig;
     use rustls::pki_types::PrivateKeyDer;
+    use rustls::version::{TLS12, TLS13};
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
 
     use super::*;
 
-    /// A loopback TLS server for one connection, and its fingerprint.
-    async fn server() -> (TcpStream, Fingerprint) {
-        let CertifiedKey { cert, signing_key } =
-            generate_simple_self_signed(vec!["mail.example.com".into()]).unwrap();
+    #[derive(Debug)]
+    struct Always(Arc<rustls::sign::CertifiedKey>);
+
+    impl rustls::server::ResolvesServerCert for Always {
+        fn resolve(
+            &self,
+            _: rustls::server::ClientHello<'_>,
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// A server with an invented certificate, and its fingerprint. A thief
+    /// shows the certificate without having its key.
+    pub(crate) fn acceptor(
+        thief: bool,
+        version: &'static rustls::SupportedProtocolVersion,
+    ) -> (TlsAcceptor, Fingerprint) {
+        let new = || generate_simple_self_signed(vec!["mail.example.com".into()]).unwrap();
+        let CertifiedKey { cert, signing_key } = new();
+        let key = if thief {
+            new().signing_key
+        } else {
+            signing_key
+        };
         let der = cert.der().clone();
         let print = fingerprint(&der);
-        let key = PrivateKeyDer::try_from(signing_key.serialize_der()).unwrap();
+        let key = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let key = provider.key_provider.load_private_key(key).unwrap();
+        let shown = rustls::sign::CertifiedKey::new(vec![der], key);
         let config = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&[version])
             .unwrap()
             .with_no_client_auth()
-            .with_single_cert(vec![der], key)
-            .unwrap();
+            .with_cert_resolver(Arc::new(Always(Arc::new(shown))));
+        (TlsAcceptor::from(Arc::new(config)), print)
+    }
+
+    async fn serve(acceptor: Option<TlsAcceptor>) -> TcpStream {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
-            let _ = TlsAcceptor::from(Arc::new(config)).accept(tcp).await;
+            if let Some(acceptor) = acceptor {
+                let _ = acceptor.accept(tcp).await;
+            }
         });
-        (TcpStream::connect(address).await.unwrap(), print)
+        TcpStream::connect(address).await.unwrap()
+    }
+
+    /// A loopback TLS server for one connection, and its fingerprint.
+    async fn server() -> (TcpStream, Fingerprint) {
+        let (acceptor, print) = acceptor(false, &TLS13);
+        (serve(Some(acceptor)).await, print)
+    }
+
+    #[tokio::test]
+    async fn a_pinned_certificate_shown_without_its_key_is_refused() {
+        for version in [&TLS12, &TLS13] {
+            for thief in [false, true] {
+                let (acceptor, print) = acceptor(thief, version);
+                let tcp = serve(Some(acceptor)).await;
+                let connected = connect(tcp, "mail.example.com", Some(print)).await;
+                assert_eq!(connected.is_err(), thief, "{version:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_closed_during_the_handshake_blames_no_certificate() {
+        let tcp = serve(None).await;
+        assert!(matches!(
+            connect(tcp, "mail.example.com", None).await,
+            Err(TlsFailure::Transport)
+        ));
     }
 
     #[tokio::test]

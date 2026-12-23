@@ -221,8 +221,11 @@ impl Connection {
         self.run("LIST \"\" \"*\"", |answer| {
             if let Response::MailboxData(MailboxDatum::List(folder)) = answer {
                 folders.push(RawFolder {
-                    name: folder.name.to_string(),
-                    delimiter: folder.delimiter.as_ref().and_then(|d| d.chars().next()),
+                    name: unescaped(&folder.name),
+                    delimiter: folder
+                        .delimiter
+                        .as_ref()
+                        .and_then(|d| unescaped(d).chars().next()),
                     selectable: !folder.name_attributes.iter().any(is_closed),
                     role: folder.name_attributes.iter().find_map(role),
                 });
@@ -264,10 +267,15 @@ impl Connection {
                 _ => {}
             })
             .await;
-        match examined {
-            Err(CommandError::No) => return Err(MailProviderError::NotFound),
-            examined => examined?,
+        if matches!(examined, Err(CommandError::No)) {
+            // Also the answer of a server in trouble, Bridge included. Only
+            // the list tells that the folder is gone.
+            let listed = self.folders().await?;
+            if !listed.iter().any(|f| f.selectable && f.name == mailbox) {
+                return Err(MailProviderError::NotFound);
+            }
         }
+        examined?;
         let opened = Opened {
             uid_validity: uid_validity.ok_or_else(|| failed("imap_uidvalidity_missing"))?,
             uid_next,
@@ -316,8 +324,7 @@ impl Connection {
         Ok(mails)
     }
 
-    /// Reads `items` of a set such as `7:*`; other mails may come too.
-    pub(crate) async fn fetch_set(
+    async fn fetch_set(
         &mut self,
         set: &str,
         items: &str,
@@ -441,6 +448,25 @@ fn mailbox_name(name: &str) -> Result<String, MailProviderError> {
     Ok(quote(name))
 }
 
+/// A name as the server means it. The crate gives a quoted string with its
+/// escapes, and a literal as it is, without saying which it was: a text
+/// that no quoted string could hold was a literal.
+fn unescaped(name: &str) -> String {
+    let mut out = String::new();
+    let mut chars = name.chars();
+    while let Some(char) = chars.next() {
+        match char {
+            '\\' => match chars.next() {
+                Some(escaped @ ('\\' | '"')) => out.push(escaped),
+                _ => return name.to_owned(),
+            },
+            '"' => return name.to_owned(),
+            char => out.push(char),
+        }
+    }
+    out
+}
+
 fn is_closed(attribute: &NameAttribute<'_>) -> bool {
     match attribute {
         NameAttribute::NoSelect => true,
@@ -497,6 +523,118 @@ fn quote(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    use crate::settings::Fingerprint;
+    use ports::Secret;
+
+    const BRIDGE: &str = "* OK [CAPABILITY IMAP4rev1] Bridge - gluon session ID 7\r\n";
+
+    /// A loopback server that greets, answers `STARTTLS` with `answer`, and
+    /// starts TLS when that is `OK`. Gives back what it was sent in clear.
+    async fn starttls(
+        greeting: &'static str,
+        answer: &'static str,
+    ) -> (ImapSettings, tokio::task::JoinHandle<Vec<String>>) {
+        let (acceptor, print) = tls::tests::acceptor(false, &rustls::version::TLS13);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tcp = BufReader::new(tcp);
+            tcp.write_all(greeting.as_bytes()).await.unwrap();
+            let (mut seen, mut line) = (Vec::new(), String::new());
+            while matches!(tcp.read_line(&mut line).await, Ok(n) if n > 0) {
+                let (tag, command) = line.trim_end().split_once(' ').unwrap();
+                seen.push(command.to_owned());
+                tcp.write_all(format!("{tag} {answer}\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                if answer.starts_with("OK") {
+                    let _ = acceptor.accept(tcp.into_inner()).await;
+                    break;
+                }
+                line.clear();
+            }
+            seen
+        });
+        let settings = ImapSettings {
+            host: "127.0.0.1".into(),
+            port,
+            tls: TlsMode::StartTls,
+            username: "ann@example.com".into(),
+            password: Secret::new("pw-test".into()),
+            certificate: Some(print),
+            authserv_id: None,
+        };
+        (settings, seen)
+    }
+
+    async fn refused(settings: &ImapSettings) -> MailProviderError {
+        Network.dial(settings).await.err().expect("a refusal")
+    }
+
+    #[tokio::test]
+    async fn starttls_encrypts_before_anything_else() {
+        for (greeting, bridge) in [(BRIDGE, true), ("* OK ready\r\n", false)] {
+            let (settings, seen) = starttls(greeting, "OK go").await;
+            let greeted = Network.dial(&settings).await.expect("a connection");
+            assert_eq!(greeted.bridge, bridge);
+            assert_eq!(seen.await.unwrap(), ["STARTTLS"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn without_starttls_nothing_more_is_sent() {
+        for answer in ["NO never", "BAD unknown"] {
+            let (settings, seen) = starttls(BRIDGE, answer).await;
+            assert_eq!(refused(&settings).await, rejected("imap_starttls_missing"));
+            assert_eq!(seen.await.unwrap(), ["STARTTLS"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_cannot_be_used_is_unavailable() {
+        let (mut settings, _) = starttls(BRIDGE, "OK go").await;
+        settings.certificate = Some(Fingerprint([7; 32]));
+        assert_eq!(
+            refused(&settings).await,
+            unavailable("imap_certificate_refused")
+        );
+
+        let (settings, _) = starttls("* BYE busy\r\n", "OK go").await;
+        assert_eq!(refused(&settings).await, unavailable("imap_unreachable"));
+
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let settings = ImapSettings { port, ..settings };
+        assert_eq!(refused(&settings).await, unavailable("imap_unreachable"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_says_nothing_is_given_fifteen_seconds() {
+        let (settings, _) = starttls("", "OK go").await;
+        let start = tokio::time::Instant::now();
+        assert_eq!(refused(&settings).await, unavailable("imap_timeout"));
+        assert_eq!(start.elapsed().as_secs(), 15);
+    }
+
+    #[test]
+    fn names_lose_their_escapes_unless_they_were_literals() {
+        for (given, name) in [
+            (r"plain", "plain"),
+            (r#"Say \"hi\""#, r#"Say "hi""#),
+            (r"a\\b", r"a\b"),
+            (r"\\", r"\"),
+            (r#"Say "hi""#, r#"Say "hi""#),
+            (r"a\b", r"a\b"),
+        ] {
+            assert_eq!(unescaped(given), name);
+        }
+    }
 
     #[test]
     fn uid_sets_are_compact() {

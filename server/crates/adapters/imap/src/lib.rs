@@ -89,7 +89,9 @@ impl Shared {
             .clone()
     }
 
-    pub(crate) async fn accepted(&self, account: AccountId) {
+    /// After a login that worked, or when the server is out of reach: a
+    /// Bridge that stopped loads its accounts again.
+    pub(crate) async fn forget_refusals(&self, account: AccountId) {
         self.refusals.lock().await.remove(&account);
     }
 

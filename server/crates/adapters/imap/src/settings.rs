@@ -128,7 +128,7 @@ impl ImapSettings {
                 .map(|c| c.parse())
                 .transpose()
                 .map_err(|_| unreadable())?,
-            authserv_id: raw.authserv_id,
+            authserv_id: raw.authserv_id.filter(|id| !id.trim().is_empty()),
         })
     }
 }
@@ -203,5 +203,12 @@ mod tests {
         ] {
             assert_eq!(bad.parse::<Fingerprint>(), Err(BadFingerprint), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_blank_trusted_server_is_none() {
+        let json = r#"{"v":1,"host":"h","port":1,"tls":"tls","username":"u","password":"p","certificate":null,"authserv_id":" "}"#;
+        let settings = ImapSettings::from_provider(&stored(json)).unwrap();
+        assert_eq!(settings.authserv_id, None);
     }
 }
