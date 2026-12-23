@@ -109,7 +109,7 @@ and the tests named below:
 - The move semantics above, including untrash followed by rescue.
 - Read state from the `UNREAD` label.
 - Polling (#18); the port does not assume push.
-- The DMARC rule, unchanged.
+- The DMARC rule, read more strictly since (see "`domain`: DMARC").
 - The `includeSpamTrash` rule (junk listing, presence listing,
   tagged and locked listings).
 
@@ -162,6 +162,20 @@ Option<&EmailAddress>) -> bool`, pure, porting B:169-182 and its edge
 cases (no header, `dmarc=pass` matched case-insensitively, `header.from`
 present and different from the sender's domain, no sender). Unit tests
 take Mailbot's cases.
+
+Deviation from Mailbot, added on 2026-12-23. Mailbot searches `dmarc=pass`
+anywhere in the header, but the receiving server copies there text the sender
+chose, such as the envelope address. The header is now read as RFC 8601
+defines it, by the same code for Gmail, Outlook and IMAP:
+
+- comments and quoted strings are dropped, a quoted string inside a comment
+  included; one that is not closed fails;
+- only a clause whose method is `dmarc` gives a verdict;
+- exactly one verdict is accepted, and at most one `header.from`. Mailbot
+  took the first `dmarc=pass` that names a domain.
+
+A pass that names no `header.from` still counts for Gmail and Outlook, as in
+Mailbot. No bypass was seen on a real mail: this closes the possibility.
 
 ### `ports`: the mail port
 
