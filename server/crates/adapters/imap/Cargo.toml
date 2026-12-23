@@ -1,0 +1,32 @@
+[package]
+name = "imap-mail"
+description = "Mail provider adapter over IMAP: Proton Mail through Bridge, any IMAP mailbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-imap.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+domain.workspace = true
+mail-parser.workspace = true
+ports.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
+tokio-rustls.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true
