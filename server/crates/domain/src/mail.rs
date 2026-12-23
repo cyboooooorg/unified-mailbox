@@ -26,8 +26,8 @@ impl std::fmt::Display for MailId {
     }
 }
 
-/// The provider's own identifier of a mail. Outlook changes it on every
-/// move; Gmail and IMAP keep it.
+/// The provider's own identifier of a mail. IMAP changes it on every move;
+/// Gmail keeps it, and so does Outlook within a mailbox.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProviderMailId(String);
 
