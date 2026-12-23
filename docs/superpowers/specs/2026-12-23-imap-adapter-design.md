@@ -160,16 +160,22 @@ them yet. An account on such a server is "Bridge" below.
   folders again.
 - A `NO` to `EXAMINE` does not say that the folder is gone: a server in
   trouble answers it too. The folder is gone when a new list no longer has
-  it; else the error is `Unavailable`.
+  it; else the error is `Unavailable`. With the code `NOPERM`, it is a
+  shared folder the user may see but not open: it is left out of the
+  mailbox, or it would stop every pass of the account.
 - **Walks.** `locate` by key, `inventory`, `tagged` and `locked_ids` read
   the folders one after the other. A mail moved meanwhile from a folder not
   read yet to one already read is seen in neither. So at the end the folders
   are listed and opened again (Bridge lists them in another order each time,
   so the order does not count): if the list, a `UIDVALIDITY` or a `UIDNEXT`
   changed, the walk is not complete, and `locate` answers `Unavailable`
-  (`imap_mailbox_changed`) instead of `NotFound` or `imap_key_ambiguous`. New
-  mail does the same; the next pass concludes. A server that gives no
-  `UIDNEXT` is never complete.
+  (`imap_mailbox_changed`) instead of `NotFound`, `imap_key_ambiguous` or a
+  copy in Sent alone. New mail does the same; the next pass concludes.
+  - The inventory is long on a large mailbox, where a new mail may always
+    come before its end. It reads again only what changed, at most 5 times.
+  - A server that gives no `UIDNEXT` is never complete. There, `locate`
+    answers `Failed` (`imap_uidnext_missing`) instead of `NotFound`: an
+    `Unavailable` would stop every pass at the first deleted mail.
 
 ### Tags and lock
 
@@ -238,6 +244,7 @@ them yet. An account on such a server is "Bridge" below.
 | mail or folder of an id gone, other `UIDVALIDITY` | `NotFound` |
 | `NO` | `Unavailable` (`imap_no`) |
 | the mailbox changed during a lookup | `Unavailable` (`imap_mailbox_changed`) |
+| folder that may not be opened (`NOPERM`) | left out of the mailbox |
 | `BAD` | `Failed` (`imap_bad`) |
 | unreadable answer | `Failed` (`imap_response_unreadable`) |
 
@@ -283,7 +290,8 @@ The details of the use case and the routes are added here by PR 2.
 **To decide in PR 2: a Bridge that fills its mailbox again.** After some
 events (a refresh asked by Proton, a change of address mode), Bridge removes
 the mailbox and fills it again while it serves it. Its folders are then
-short, and nothing in IMAP says so. The inventory is protected by the
+short. According to the sources, not tried: every folder gets another
+`UIDVALIDITY` at once, which could reveal it. The inventory is protected by the
 breaker and the delay of the application, but the reconciliation of an
 incremental pass could mark up to 100 mails as gone until Bridge has them
 again. It must be settled before `app` offers the provider.

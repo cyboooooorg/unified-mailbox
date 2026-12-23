@@ -94,7 +94,11 @@ one after the other. They list the folders first, and check at the end that
 nothing came in: a mail moved during the walk could be in neither of the two
 folders read. If something did, the listings are not complete and `locate`
 answers `Unavailable` (`imap_mailbox_changed`). A new mail is enough; the
-next pass concludes.
+next pass concludes. The inventory, which is longer, reads what changed
+again, up to 5 times.
+
+A shared folder the user may see but not open (`NOPERM`) is not part of the
+mailbox.
 
 ## Folders
 
@@ -140,6 +144,7 @@ dropped first, because a sender can write some of them.
 | `NO` | `Unavailable` (`imap_no`) |
 | the mailbox changed during a lookup | `Unavailable` (`imap_mailbox_changed`) |
 | greeting of Bridge without its folders | `Unavailable` (`imap_bridge_unconfirmed`) |
+| a lookup on a server that gives no `UIDNEXT` | `Failed` (`imap_uidnext_missing`) |
 | `BAD` | `Failed` (`imap_bad`) |
 | unreadable answer | `Failed` (`imap_response_unreadable`) |
 | no `UIDVALIDITY` | `Failed` (`imap_uidvalidity_missing`) |

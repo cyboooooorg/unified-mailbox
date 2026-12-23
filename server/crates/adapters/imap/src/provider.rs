@@ -1,6 +1,6 @@
 //! `MailProvider` over one IMAP connection.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +17,9 @@ use ports::{
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::Instant;
 
-use crate::connection::{Connection, Dial, FetchedItems, LoginFailure, Opened, quoted};
+use crate::connection::{
+    Connection, Dial, FetchedItems, LoginFailure, Opened, is_forbidden, quoted,
+};
 use crate::error::{failed, is_temporary_refusal, rejected, unavailable};
 use crate::folders::{Folders, Place};
 use crate::message::{self, Envelope};
@@ -28,6 +30,9 @@ use crate::{Shared, headers, index, login_refused};
 /// The most ids one `tagged` or `locked_ids` call returns, as Gmail's guard.
 /// Small in the tests, which could not fill it.
 const LISTING_LIMIT: usize = if cfg!(test) { 3 } else { 1_000_000 };
+
+/// How many times the inventory reads what came during its reading.
+const INVENTORY_ROUNDS: usize = 5;
 
 /// How much of a mail is read. Its text comes before its attachments.
 const FETCH_BYTES: usize = 2 * 1024 * 1024;
@@ -68,6 +73,14 @@ struct Slot {
 }
 
 type Labels = HashMap<String, Vec<ToolTag>>;
+
+/// What the inventory read of one folder.
+struct FolderInventory {
+    opened: Opened,
+    location: Location,
+    mails: BTreeMap<u32, Inventoried>,
+    cut: bool,
+}
 
 /// An id: the folder's `UIDVALIDITY`, the UID, and the folder.
 struct Uid<'a> {
@@ -264,7 +277,10 @@ impl Work<'_> {
         let Some(Place::At(location)) = folders.place(id.mailbox) else {
             return Err(MailProviderError::NotFound);
         };
-        let opened = self.connection.stay_in(id.mailbox).await?;
+        let opened = match self.connection.stay_in(id.mailbox).await {
+            Err(error) if is_forbidden(&error) => return Err(MailProviderError::NotFound),
+            opened => opened?,
+        };
         if opened.uid_validity != id.validity {
             return Err(MailProviderError::NotFound);
         }
@@ -277,7 +293,10 @@ impl Work<'_> {
         let mut found = self.connection.fetch(&[id.uid], items).await?;
         if !found.contains_key(&id.uid) {
             // The folder may have been opened before the mail came.
-            self.connection.examine(id.mailbox).await?;
+            let opened = self.connection.examine(id.mailbox).await?;
+            if opened.uid_validity != id.validity {
+                return Err(MailProviderError::NotFound);
+            }
             found = self.connection.fetch(&[id.uid], items).await?;
         }
         found
@@ -299,6 +318,7 @@ impl Work<'_> {
         let mut whole = true;
         for mailbox in folders.all_at(location) {
             let opened = match self.connection.examine(mailbox).await {
+                Err(error) if is_forbidden(&error) => continue,
                 Err(MailProviderError::NotFound) => {
                     whole = false;
                     continue;
@@ -435,6 +455,7 @@ impl Work<'_> {
         let mut walked = Vec::new();
         for (mailbox, _) in folders.mailbox() {
             let (opened, folder) = match index::read(&index, &mut self.connection, mailbox).await {
+                Err(error) if is_forbidden(&error) => continue,
                 Err(MailProviderError::NotFound) => return Ok((found, false)),
                 read => read?,
             };
@@ -487,6 +508,7 @@ impl Work<'_> {
         let folders = self.list_folders().await?;
         for (mailbox, _) in folders.mailbox() {
             let opened = match self.connection.examine(mailbox).await {
+                Err(error) if is_forbidden(&error) => continue,
                 Err(MailProviderError::NotFound) => return Ok((found, false)),
                 opened => opened?,
             };
@@ -519,6 +541,7 @@ impl Work<'_> {
         let mut walked = Vec::new();
         for (mailbox, location) in folders.mailbox() {
             let (opened, uids) = match self.with_key(mailbox, key).await {
+                Err(error) if is_forbidden(&error) => continue,
                 Err(MailProviderError::NotFound) => {
                     return Err(unavailable("imap_mailbox_changed"));
                 }
@@ -533,17 +556,25 @@ impl Work<'_> {
         if candidates.iter().any(|c| c.location != Location::Sent) {
             candidates.retain(|c| c.location != Location::Sent);
         }
-        if let [only] = candidates.as_slice() {
+        // A copy in Sent alone may be the other copy of a received mail that
+        // the walk missed.
+        if let [only] = candidates.as_slice()
+            && only.location != Location::Sent
+        {
             return Ok(only.clone());
+        }
+        if walked.iter().any(|(_, opened)| opened.uid_next.is_none()) {
+            return Err(failed("imap_uidnext_missing"));
         }
         // Missed, or seen twice, because it was moved during the walk?
         if !self.settled(&folders, &walked).await? {
             return Err(unavailable("imap_mailbox_changed"));
         }
-        Err(match candidates.is_empty() {
-            true => MailProviderError::NotFound,
-            false => failed("imap_key_ambiguous"),
-        })
+        match candidates.len() {
+            0 => Err(MailProviderError::NotFound),
+            1 => Ok(candidates.remove(0)),
+            _ => Err(failed("imap_key_ambiguous")),
+        }
     }
 
     /// The mails of one folder whose key is `key`.
@@ -596,51 +627,94 @@ impl Work<'_> {
         }
     }
 
+    /// Reads the whole mailbox, then what came meanwhile, until nothing
+    /// did: on a large mailbox the first reading is long, and one new mail
+    /// must not make it useless.
     async fn inventory(&mut self, limit: usize) -> Result<Inventory, MailProviderError> {
-        let folders = self.list_folders().await?;
-        let mut walked = Vec::new();
-        let mut mails = Vec::new();
-        let mut complete = true;
-        for (mailbox, location) in folders.mailbox() {
-            let opened = match self.connection.examine(mailbox).await {
-                // Its mails may have gone to a folder already read.
-                Err(MailProviderError::NotFound) => {
-                    complete = false;
-                    continue;
-                }
-                opened => opened?,
-            };
-            walked.push((mailbox, opened.clone()));
-            if opened.exists == 0 {
-                continue;
+        let mut read: BTreeMap<String, FolderInventory> = BTreeMap::new();
+        let mut complete = false;
+        for _ in 0..INVENTORY_ROUNDS {
+            let folders = self.list_folders().await?;
+            read.retain(|mailbox, _| folders.place(mailbox).is_some());
+            let mut walked = Vec::new();
+            let mut cut = false;
+            for (mailbox, location) in folders.mailbox() {
+                let held = read.remove(mailbox);
+                let folder = match self.inventoried(mailbox, location, held, limit).await {
+                    Err(error) if is_forbidden(&error) => continue,
+                    // The next list no longer has it.
+                    Err(MailProviderError::NotFound) => continue,
+                    folder => folder?,
+                };
+                cut |= folder.cut;
+                walked.push((mailbox, folder.opened.clone()));
+                read.insert(mailbox.to_owned(), folder);
             }
-            let mut uids = self.connection.search("UNDELETED").await?;
-            if uids.len() > limit {
-                complete = false;
-                uids.drain(..uids.len() - limit);
+            complete = !cut && self.settled(&folders, &walked).await?;
+            let hopeless = cut || walked.iter().any(|(_, o)| o.uid_next.is_none());
+            if complete || hopeless {
+                break;
             }
-            let read = self
-                .connection
-                .fetch(&uids, "(UID FLAGS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
-                .await?;
-            mails.extend(read.iter().map(|(uid, mail)| Inventoried {
-                provider_id: id_of(opened.uid_validity, *uid, mailbox),
-                key: key_of(mail),
-                location: Some(location.clone()),
-                is_read: Some(mail.has(SEEN)),
-            }));
         }
-        complete = complete && self.settled(&folders, &walked).await?;
         if !complete {
             self.provider.log_cut("imap_inventory_cut");
         }
+        let mut folders: Vec<FolderInventory> = read.into_values().collect();
+        folders.sort_by_key(|folder| folder.location != Location::Inbox);
         Ok(Inventory {
-            mails,
+            mails: folders
+                .into_iter()
+                .flat_map(|folder| folder.mails.into_values())
+                .collect(),
             complete: InventoryComplete {
                 present: complete,
                 locations: complete,
                 read: complete,
             },
+        })
+    }
+
+    /// The last `limit` mails of a folder; those `held` are not read again.
+    async fn inventoried(
+        &mut self,
+        mailbox: &str,
+        location: &Location,
+        held: Option<FolderInventory>,
+        limit: usize,
+    ) -> Result<FolderInventory, MailProviderError> {
+        let opened = self.connection.examine(mailbox).await?;
+        let mut mails = held
+            .filter(|held| held.opened.uid_validity == opened.uid_validity)
+            .map(|held| held.mails)
+            .unwrap_or_default();
+        let mut uids = match opened.exists {
+            0 => Vec::new(),
+            _ => self.connection.search("UNDELETED").await?,
+        };
+        let cut = uids.len() > limit;
+        if cut {
+            uids.drain(..uids.len() - limit);
+        }
+        mails.retain(|uid, _| uids.binary_search(uid).is_ok());
+        uids.retain(|uid| !mails.contains_key(uid));
+        let read = self
+            .connection
+            .fetch(&uids, "(UID FLAGS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+            .await?;
+        mails.extend(read.iter().map(|(uid, mail)| {
+            let mail = Inventoried {
+                provider_id: id_of(opened.uid_validity, *uid, mailbox),
+                key: key_of(mail),
+                location: Some(location.clone()),
+                is_read: Some(mail.has(SEEN)),
+            };
+            (*uid, mail)
+        }));
+        Ok(FolderInventory {
+            opened,
+            location: location.clone(),
+            mails,
+            cut,
         })
     }
 

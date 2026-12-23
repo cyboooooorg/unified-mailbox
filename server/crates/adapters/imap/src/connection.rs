@@ -192,10 +192,21 @@ impl Connection {
                 let answer = session.read_response().await?;
                 match answer.as_ref().ok_or(CommandError::Lost)?.parsed() {
                     Response::Done {
-                        tag: done, status, ..
+                        tag: done,
+                        status,
+                        outcome,
                     } if *done == tag => {
                         return match status {
                             Status::Ok => Ok(()),
+                            // The crate leaves the codes it does not know in
+                            // the text.
+                            Status::No
+                                if outcome.information.as_deref().is_some_and(|text| {
+                                    text.to_uppercase().contains("[NOPERM]")
+                                }) =>
+                            {
+                                Err(CommandError::Forbidden)
+                            }
                             Status::No => Err(CommandError::No),
                             Status::Bad => Err(CommandError::Bad),
                             _ => Err(CommandError::Unreadable),
@@ -208,7 +219,10 @@ impl Connection {
         let result = timeout(COMMAND_TIMEOUT, answer)
             .await
             .unwrap_or(Err(CommandError::Timeout));
-        self.broken = !matches!(result, Ok(()) | Err(CommandError::No | CommandError::Bad));
+        self.broken = !matches!(
+            result,
+            Ok(()) | Err(CommandError::No | CommandError::Forbidden | CommandError::Bad)
+        );
         result
     }
 
@@ -387,10 +401,20 @@ impl FetchedItems {
     }
 }
 
+const FORBIDDEN: &str = "imap_forbidden";
+
+/// Whether the user may see a folder but not open it: a shared one. It is
+/// not part of the mailbox.
+pub(crate) fn is_forbidden(error: &MailProviderError) -> bool {
+    matches!(error, MailProviderError::Rejected { detail } if detail == FORBIDDEN)
+}
+
 /// Why a command did not work.
 #[derive(Debug)]
 enum CommandError {
     No,
+    /// `NO`, with the code that says the user may not.
+    Forbidden,
     Bad,
     Lost,
     Timeout,
@@ -423,6 +447,7 @@ impl From<CommandError> for MailProviderError {
             // It may pass: Bridge answers it, with no code, when Proton is
             // out of reach.
             CommandError::No => unavailable("imap_no"),
+            CommandError::Forbidden => rejected(FORBIDDEN),
             CommandError::Bad => failed("imap_bad"),
             CommandError::Lost => unavailable("imap_unreachable"),
             CommandError::Timeout => unavailable("imap_timeout"),

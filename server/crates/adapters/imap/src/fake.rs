@@ -76,6 +76,8 @@ pub(crate) struct State {
     pub bridge: bool,
     /// Refuses every connection.
     pub down: bool,
+    /// A mail comes in the inbox, and goes, before each opening.
+    pub busy: bool,
     pub keywords: bool,
     /// The answer to a login: `OK …` or `NO …`.
     pub login: String,
@@ -90,6 +92,8 @@ pub(crate) struct State {
     pub zone: FixedOffset,
     /// Every command received, without its tag.
     pub commands: Vec<String>,
+    /// Leaves `UIDNEXT` out.
+    pub no_uid_next: bool,
     pub dials: usize,
 }
 
@@ -112,6 +116,7 @@ impl FakeServer {
         Self(Arc::new(Mutex::new(State {
             bridge,
             down: false,
+            busy: false,
             keywords: !bridge,
             login: "OK done".into(),
             folders: folders.collect(),
@@ -120,6 +125,7 @@ impl FakeServer {
             news: String::new(),
             zone: FixedOffset::east_opt(0).unwrap(),
             commands: Vec::new(),
+            no_uid_next: false,
             dials: 0,
         })))
     }
@@ -240,6 +246,13 @@ impl State {
         for verb in ["SELECT ", "EXAMINE "] {
             if let Some(name) = command.strip_prefix(verb) {
                 let name = unescape(name);
+                let held = self.folders.iter().find(|f| f.name == name);
+                if held.is_some_and(|f| f.attributes.contains("\\Forbidden")) {
+                    return format!("{tag} NO [NOPERM] Permission denied\r\n");
+                }
+                if self.busy && name == "INBOX" {
+                    self.folder("INBOX").next += 1;
+                }
                 let open_to = |f: &&FakeFolder| f.name == name && !closed(f);
                 let Some(folder) = self.folders.iter().find(open_to) else {
                     return format!("{tag} NO no such mailbox\r\n");
@@ -251,7 +264,7 @@ impl State {
                     (_, true) => "\\Seen \\Deleted \\*",
                     (_, false) => "\\Seen \\Deleted",
                 };
-                return format!(
+                let answer = format!(
                     "* {} EXISTS\r\n* OK [PERMANENTFLAGS ({flags})] x\r\n\
                      {}* OK [UIDNEXT {}] x\r\n{ok}",
                     folder.mails.len(),
@@ -261,6 +274,10 @@ impl State {
                     },
                     folder.next(),
                 );
+                return match self.no_uid_next {
+                    true => answer.replace("[UIDNEXT", "[X-NEXT"),
+                    false => answer,
+                };
             }
         }
         let folder = open

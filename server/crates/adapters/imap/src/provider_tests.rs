@@ -767,7 +767,8 @@ async fn a_folder_removed_during_a_walk_concludes_nothing() {
         assert!(!provider.tagged(&work()).await.unwrap().complete, "{gone}");
         if !gone.starts_with("Labels") {
             remove();
-            assert!(!provider.inventory(10).await.unwrap().complete.present);
+            // The inventory reads again what changed, and concludes.
+            assert!(provider.inventory(10).await.unwrap().complete.present);
             remove();
             assert_eq!(
                 provider
@@ -801,8 +802,10 @@ async fn a_mail_moved_during_a_walk_is_not_gone() {
         };
         env.server.with(back);
         env.moved_before(&before, clients, "INBOX");
-        let cut = provider.inventory(10).await.unwrap();
-        assert!(!cut.complete.present && cut.mails.is_empty());
+        let again = provider.inventory(10).await.unwrap();
+        assert!(again.complete.present);
+        assert_eq!(again.mails.len(), 1);
+        assert_eq!(again.mails[0].location, Some(Location::Inbox));
 
         env.server.with(back);
         env.moved_before(&before, clients, "INBOX");
@@ -1266,4 +1269,108 @@ async fn too_many_tagged_mails_cut_the_listing() {
         let cut = provider.tagged(&work()).await.unwrap();
         assert_eq!((cut.keys[0].1.len(), cut.complete), (3, false));
     }
+}
+
+#[tokio::test]
+async fn a_mailbox_that_never_settles_is_not_complete() {
+    for unsettle in [
+        (|s: &mut State| s.busy = true) as fn(&mut State),
+        |s: &mut State| s.no_uid_next = true,
+    ] {
+        let env = generic();
+        env.server.with(unsettle);
+        env.server.add("INBOX", &["MailbotLocked"], TODAY, &mail(1));
+        let provider = env.open().await;
+        let inventory = provider.inventory(10).await.unwrap();
+        assert_eq!(
+            (inventory.mails.len(), inventory.complete.present),
+            (1, false)
+        );
+        assert!(!provider.locked_ids().await.unwrap().complete);
+        let old = id("1:1:INBOX");
+        assert!(provider.locate(&old, Some(&key(1))).await.is_ok());
+        assert_ne!(
+            provider.locate(&old, Some(&key(9))).await.unwrap_err(),
+            MailProviderError::NotFound
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_server_without_uidnext_does_not_ask_to_try_again() {
+    let env = generic();
+    env.server.with(|s| s.no_uid_next = true);
+    let located = env
+        .open()
+        .await
+        .locate(&id("1:1:INBOX"), Some(&key(9)))
+        .await;
+    assert_eq!(
+        located.unwrap_err(),
+        MailProviderError::Failed {
+            detail: "imap_uidnext_missing".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_folder_the_user_may_not_open_is_outside_the_mailbox() {
+    let env = Env::new(FakeServer::new(
+        false,
+        &[
+            ("INBOX", ""),
+            ("Shared", "\\Forbidden"),
+            ("Shared junk", "\\Junk \\Forbidden"),
+        ],
+    ));
+    env.server.add("INBOX", &["MailbotLocked"], TODAY, &mail(1));
+    let provider = env.open().await;
+    let inventory = provider.inventory(10).await.unwrap();
+    assert_eq!(
+        (inventory.mails.len(), inventory.complete.present),
+        (1, true)
+    );
+    let locked = provider.locked_ids().await.unwrap();
+    assert_eq!((locked.ids.len(), locked.complete), (1, true));
+    let junk = provider.list(ListScope::Junk, since(), 10).await.unwrap();
+    assert!(junk.items.is_empty() && junk.complete);
+    for gone in ["1:1:INBOX", "101:1:Shared"] {
+        assert_eq!(
+            provider.locate(&id(gone), Some(&key(9))).await.unwrap_err(),
+            MailProviderError::NotFound
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_sent_copy_does_not_hide_a_mail_moved_during_the_walk() {
+    let env = generic();
+    env.server.add("Trash", &[], TODAY, &mail(1));
+    env.server.add("Sent", &[], TODAY, &mail(1));
+    env.moved_before("EXAMINE \"Trash", "Trash", "Clients");
+    let provider = env.open().await;
+    let old = id("1:1:INBOX");
+    assert_eq!(
+        provider.locate(&old, Some(&key(1))).await.unwrap_err(),
+        unavailable("imap_mailbox_changed")
+    );
+    let found = provider.locate(&old, Some(&key(1))).await.unwrap();
+    assert_eq!(found.id, id("105:1:Clients"));
+}
+
+#[tokio::test]
+async fn a_folder_made_anew_under_an_open_one_gives_no_other_mail() {
+    let env = generic();
+    env.server.add("Clients", &[], TODAY, &mail(1));
+    env.server.add("Clients", &[], TODAY, &mail(2));
+    let provider = env.open().await;
+    provider.fetch(&id("105:1:Clients")).await.unwrap();
+    env.server.with(|s| {
+        s.folder("Clients").validity = 700;
+        s.fault = Some(("UID FETCH", Fault::Nothing));
+    });
+    assert_eq!(
+        provider.fetch(&id("105:2:Clients")).await.unwrap_err(),
+        MailProviderError::NotFound
+    );
 }
