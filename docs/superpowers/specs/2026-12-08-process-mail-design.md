@@ -121,8 +121,9 @@ From `app/worker.py` (W), `app/db.py` (DB) and their tests:
 - The tag is applied with the move; a locked mail gets its tag, never
   a move.
 - A rescue from junk sets `review = 'rescued'`.
-- An apply failure keeps the mail stored, marked failed, not retried
-  by this use case.
+- An apply failure keeps the mail stored. Changed since by #182: a
+  transient failure leaves the action `pending` and is retried (see
+  "Retrying a transient failure"); any other marks it `failed`.
 - No audit entry for an action dry-run did not apply, nor for a
   failed one; no entry for an adopted, unclassified or old mail, nor
   for one stored without AI (`over_budget`, `rejected`, `failed`):
@@ -315,8 +316,9 @@ Steps:
    then, if the action is a move, `move_to(id, &location, &move)`. Both
    succeed → `applied`, new location from the move, new provider id;
    `Move::Inbox` from junk sets `review = rescued`. A failure →
-   `failed`, location and id unchanged, error code logged (`warn`),
-   returned in `apply_error`. `failed` also covers a tag written and a
+   `failed`, or `pending` when it is transient (see "Retrying a
+   transient failure"), location and id unchanged, error code logged
+   (`warn`), returned in `apply_error`. `failed` also covers a tag written and a
    move that failed (our call): the tag matches the stored category, so
    the mailbox is only short of the move, and no status tracks the tag
    separately.
@@ -328,6 +330,70 @@ Steps:
    was already recorded).
 
 Dry-run stores `simulated` and skips steps 8 and 9.
+
+### Retrying a transient failure (#182)
+
+Mailbot never retried a failed action: one 503 left a spam in the inbox
+for good, and a move whose answer was lost was credited to the mailbox
+in the audit. This is a deliberate deviation.
+
+**Which errors.** After a failed `set_tag` or `move_to`:
+
+| Error | Action |
+| --- | --- |
+| `Unavailable` | stays `pending`, one failure counted |
+| `Reconnect` | stays `pending`, nothing counted: the account waits for its reconnection |
+| `NotFound`, `Rejected`, `Failed` | `failed` |
+
+**A move whose answer was lost.** After a `move_to` that ended in
+`Unavailable` without a `retry_at`, or in `Failed` (an unreadable 2xx),
+the mail may have moved. It is located at once (`locate`, by id then by
+key). At the target: `applied`, with its `moved` or `rescued` entry, as
+if the answer had come. Anywhere else, or when the lookup fails too: the
+table above. With a `retry_at` nothing is asked: the service said to
+wait, and the retry reads the mail first anyway.
+
+**Limit.** The sixth failure marks the action `failed` (warn
+`action_gave_up`, no audit entry): the mail stays where it is. The
+waits between tries are 5 min, 30 min, 2 h, 6 h and 24 h, about 32 h in
+all, so an outage of a day is survived. A next try is never earlier than
+the error's `retry_at`.
+
+**Storage.** Migration `0023` adds `action_attempts` (failures so far)
+and `action_retry_at` (not before) to `mails`. `defer_action` writes
+both and leaves the row `pending`, its location and `touched_at` alone;
+`pending(account, now)` leaves out the rows that are not due;
+`record_action` clears `action_retry_at`. A restart keeps the wait.
+
+**The retry** is `ResumePendingAction` (sync-loop spec): it reads the
+mail before any write, so a mail already at the target is not moved
+again, and a mail the user moved, trashed or locked since is not moved
+at all (`failed`). A read that fails counts too, whatever its error but
+`Reconnect`: a mail that cannot be read must not stay `pending` forever.
+
+**Dry-run turned on meanwhile.** `simulated`, no write. When a try
+already failed, the mail is read first: at the target, the move was done
+before the switch and is recorded `applied` with its entry.
+
+**The pass.** `Reconnect`, and `Unavailable` with a `retry_at`, end the
+account's pass, as for a read. `Unavailable` without one does not: one
+stuck mail must not hold back the others. The mail counts as failed in
+the pass report (`mails_failed`).
+
+**Reads that leave `pending` rows out** (reconciliation, inventory,
+label check, prune) are unchanged: the retry owns the row. The stored
+location and read state of such a mail may lag until the retry settles
+it, then reconciliation catches up.
+
+**Rows already `failed`** are left alone: their cause was not stored, so
+a 503 cannot be told from a refusal or from the user's own move.
+
+**Accepted limit.** An action never moves a mail twice, but for one
+case: the answer is lost, the lookup fails too, and the user puts the
+mail back before the retry. Nothing tells it from a mail that never
+moved, and it is moved again. The alternative, giving up whenever the
+outcome is unknown, would drop the move at each outage that also fails
+the lookup: the case this section is for. The user chose to retry.
 
 `Deps` gains `mails: Arc<dyn MailRepository>`, `default_mode: Mode` (from
 `Config::dry_run`; the mode in effect is read per mail through
