@@ -79,6 +79,9 @@ pub struct PendingMail {
     pub subject: String,
     /// The model that classified it, when one did.
     pub model: Option<String>,
+    /// The tries that failed so far; 0 for a move never tried, or cut by a
+    /// crash.
+    pub attempts: u32,
 }
 
 /// How a planned move ended, to record on the stored mail.
@@ -193,8 +196,13 @@ pub trait MailRepository: Send + Sync {
     ) -> Result<HashSet<ProviderMailId>, RepositoryError>;
 
     /// The account's mails whose planned move is still pending, oldest
-    /// first.
-    async fn pending(&self, account: AccountId) -> Result<Vec<PendingMail>, RepositoryError>;
+    /// first, without those deferred ([`defer_action`](Self::defer_action))
+    /// to later than `now`.
+    async fn pending(
+        &self,
+        account: AccountId,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<PendingMail>, RepositoryError>;
 
     /// Stores the mail and, in the same transaction, `audit`, whose
     /// `resource_id` the adapter sets to the new id.
@@ -211,6 +219,17 @@ pub trait MailRepository: Send + Sync {
         id: MailId,
         result: ActionResult,
         audit: Option<AuditEntry>,
+    ) -> Result<(), RecordError>;
+
+    /// Leaves the planned move pending after its failure number
+    /// `attempts`, not to be tried before `retry_at`. Nothing else of the
+    /// mail changes. `NotFound` when the mail is gone or no longer
+    /// pending.
+    async fn defer_action(
+        &self,
+        id: MailId,
+        attempts: u32,
+        retry_at: DateTime<Utc>,
     ) -> Result<(), RecordError>;
 
     /// The account's mails outside the trash that are locked here or in

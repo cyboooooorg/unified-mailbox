@@ -136,7 +136,11 @@ impl MailRepository for Store {
         Ok(known)
     }
 
-    async fn pending(&self, account: AccountId) -> Result<Vec<PendingMail>, RepositoryError> {
+    async fn pending(
+        &self,
+        account: AccountId,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<PendingMail>, RepositoryError> {
         type Row = (
             i64,
             String,
@@ -147,18 +151,34 @@ impl MailRepository for Store {
             String,
             Option<String>,
             Option<String>,
+            u32,
         );
+        // Both sides are `to_db` text: the comparison orders instants.
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT id, provider_id, location, folder_path, category, action, subject, model, \
-             message_key FROM mails WHERE account_id = ? AND action_status = 'pending' ORDER BY id",
+             message_key, action_attempts FROM mails \
+             WHERE account_id = ? AND action_status = 'pending' \
+             AND (action_retry_at IS NULL OR action_retry_at <= ?) ORDER BY id",
         )
         .bind(account.get())
+        .bind(to_db(now))
         .fetch_all(self.read())
         .await
         .map_err(fail)?;
         rows.into_iter()
             .map(
-                |(id, provider_id, location, path, category, action, subject, model, key)| {
+                |(
+                    id,
+                    provider_id,
+                    location,
+                    path,
+                    category,
+                    action,
+                    subject,
+                    model,
+                    key,
+                    attempts,
+                )| {
                     let corrupt = || RepositoryError("stored pending mail is invalid".into());
                     Ok(PendingMail {
                         id: MailId::new(id),
@@ -176,10 +196,34 @@ impl MailRepository for Store {
                             .ok_or_else(corrupt)?,
                         subject,
                         model,
+                        attempts,
                     })
                 },
             )
             .collect()
+    }
+
+    async fn defer_action(
+        &self,
+        id: MailId,
+        attempts: u32,
+        retry_at: DateTime<Utc>,
+    ) -> Result<(), RecordError> {
+        let changed = sqlx::query(
+            "UPDATE mails SET action_attempts = ?, action_retry_at = ? \
+             WHERE id = ? AND action_status = 'pending'",
+        )
+        .bind(attempts)
+        .bind(to_db(retry_at))
+        .bind(id.get())
+        .execute(self.write())
+        .await
+        .map_err(fail)?
+        .rows_affected();
+        if changed == 0 {
+            return Err(RecordError::NotFound);
+        }
+        Ok(())
     }
 
     async fn insert(
@@ -279,7 +323,7 @@ impl MailRepository for Store {
              provider_id = ?, \
              review = CASE WHEN ? IS NULL THEN review ELSE ? END, \
              review_at = CASE WHEN ? IS NULL THEN review_at ELSE ? END, \
-             touched_at = ? \
+             touched_at = ?, action_retry_at = NULL \
              WHERE id = ?",
         )
         .bind(result.status.code())
@@ -1563,7 +1607,7 @@ mod tests {
         );
         stored(&store, other, "m4").await;
 
-        let pending = store.pending(a).await.unwrap();
+        let pending = store.pending(a, t0()).await.unwrap();
         assert_eq!(
             pending,
             vec![PendingMail {
@@ -1575,8 +1619,71 @@ mod tests {
                 action: PlannedAction::Junk,
                 subject: "Hello".into(),
                 model: Some("model-a".into()),
+                attempts: 0,
             }]
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_deferred_action_is_pending_again_once_due() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        store.defer_action(id, 2, at(1)).await.unwrap();
+
+        let early = at(1) - chrono::TimeDelta::milliseconds(1);
+        assert!(store.pending(a, early).await.unwrap().is_empty());
+        let due = store.pending(a, at(1)).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!((due[0].id, due[0].attempts), (id, 2));
+        // Nothing else moved: reconciliation still leaves the row out.
+        assert_eq!(due[0].location, Location::Inbox);
+        assert!(store.label_target(id).await.unwrap().unwrap().pending);
+        assert_eq!(
+            store.label_target(id).await.unwrap().unwrap().touched_at,
+            None
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn only_a_pending_action_is_deferred() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        store
+            .record_action(id, result(Location::Junk, None), None)
+            .await
+            .unwrap();
+        for id in [id, MailId::new(999)] {
+            assert!(matches!(
+                store.defer_action(id, 1, at(1)).await,
+                Err(RecordError::NotFound)
+            ));
+        }
+        assert!(store.pending(a, at(2)).await.unwrap().is_empty());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn record_action_clears_the_next_try() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        store.defer_action(id, 1, at(1)).await.unwrap();
+        let next = "SELECT action_retry_at FROM mails";
+        let before: Option<String> = sqlx::query_scalar(next)
+            .fetch_one(store.read())
+            .await
+            .unwrap();
+        assert!(before.is_some());
+        store
+            .record_action(id, result(Location::Junk, None), None)
+            .await
+            .unwrap();
+        let after: Option<String> = sqlx::query_scalar(next)
+            .fetch_one(store.read())
+            .await
+            .unwrap();
+        assert_eq!(after, None);
         store.close().await;
     }
 
@@ -1586,7 +1693,7 @@ mod tests {
         let mut refused = classified(a, "m1");
         refused.category = Some(Category::Unknown);
         store.insert(refused, None).await.unwrap();
-        assert!(store.pending(a).await.is_err());
+        assert!(store.pending(a, t0()).await.is_err());
         store.close().await;
     }
 
@@ -1594,11 +1701,11 @@ mod tests {
     async fn record_action_turns_pending_into_simulated() {
         let (store, _dir, a) = store_with_account().await;
         let id = stored(&store, a, "m1").await;
-        assert_eq!(store.pending(a).await.unwrap().len(), 1);
+        assert_eq!(store.pending(a, t0()).await.unwrap().len(), 1);
         let mut simulated = result(Location::Inbox, None);
         simulated.status = ActionStatus::Simulated;
         store.record_action(id, simulated, None).await.unwrap();
-        assert!(store.pending(a).await.unwrap().is_empty());
+        assert!(store.pending(a, t0()).await.unwrap().is_empty());
         store.close().await;
     }
 
