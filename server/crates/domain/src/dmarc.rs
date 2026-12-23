@@ -33,29 +33,18 @@ pub struct AuthResults {
 }
 
 impl AuthResults {
-    /// Reads a header.
-    ///
-    /// By the RFC, a `"` in a comment is ordinary text. A server that
-    /// copies a quoted address there, `)` included, means otherwise. Text a
-    /// sender chose could use the wrong reading to spell a verdict, so the
-    /// header is read both ways, and the two must agree.
     pub fn parse(value: &str) -> Self {
-        let (clauses, closed) = split(value, false);
-        let (others, others_closed) = split(value, true);
+        let (clauses, sure) = split(value);
         let first = clauses.first().map_or("", String::as_str);
         // The server's name may be followed by a version.
         let server = first.split_whitespace().next().unwrap_or("").to_owned();
         // Microsoft gives no server: its first clause is already a result.
-        let mut dmarc = verdicts(&clauses);
-        if !closed || !others_closed || dmarc != verdicts(&others) {
+        let mut dmarc: Vec<Verdict> = clauses.iter().filter_map(|c| verdict(c)).collect();
+        if !sure {
             dmarc.push(Verdict::NotPass);
         }
         Self { server, dmarc }
     }
-}
-
-fn verdicts(clauses: &[String]) -> Vec<Verdict> {
-    clauses.iter().filter_map(|c| verdict(c)).collect()
 }
 
 /// The verdict of a clause, when its method is `dmarc`.
@@ -77,22 +66,27 @@ fn verdict(clause: &str) -> Option<Verdict> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
     };
-    let mentioned = rest
-        .split_whitespace()
-        .collect::<String>()
-        .contains("header.from");
+    let squeezed: String = rest.split_whitespace().collect();
+    let mentions = squeezed.matches("header.from").count();
     Some(match (named.next(), named.next()) {
-        (Some(domain), None) if is_domain(domain) => Verdict::Pass(Some(domain.to_owned())),
-        (None, _) if !mentioned => Verdict::Pass(None),
+        (Some(domain), None) if mentions == 1 && is_domain(domain) => {
+            Verdict::Pass(Some(domain.to_owned()))
+        }
+        (None, _) if mentions == 0 => Verdict::Pass(None),
         // It names a domain in a way not understood: maybe another one.
         _ => Verdict::NotPass,
     })
 }
 
 /// Splits a value on `;`, without its comments and with each quoted string
-/// replaced by `"`, and says whether all of them were closed. With
-/// `quotes_in_comments`, a `)` in a quoted string does not close a comment.
-fn split(value: &str, quotes_in_comments: bool) -> (Vec<String>, bool) {
+/// replaced by `"`, and says whether it could be read for sure.
+///
+/// It could not when a comment or a quoted string is not closed, nor when a
+/// comment holds a `"`. By the RFC that is ordinary text, but a server may
+/// copy a quoted address there, `)` included: where the comment ends is
+/// then unknown, and the sender may have chosen it.
+fn split(value: &str) -> (Vec<String>, bool) {
+    let mut quote_in_comment = false;
     let mut clauses = Vec::new();
     let mut clause = String::new();
     let (mut depth, mut quoted, mut escaped) = (0_u32, false, false);
@@ -103,9 +97,10 @@ fn split(value: &str, quotes_in_comments: bool) -> (Vec<String>, bool) {
         }
         match c {
             '\\' if quoted || depth > 0 => escaped = true,
-            '"' if depth == 0 || quotes_in_comments => {
+            '"' if depth > 0 => quote_in_comment = true,
+            '"' => {
                 quoted = !quoted;
-                if quoted && depth == 0 {
+                if quoted {
                     clause.push('"');
                 }
             }
@@ -121,7 +116,7 @@ fn split(value: &str, quotes_in_comments: bool) -> (Vec<String>, bool) {
         }
     }
     clauses.push(clause);
-    (clauses, depth == 0 && !quoted)
+    (clauses, depth == 0 && !quoted && !quote_in_comment)
 }
 
 /// Whether the first `Authentication-Results` header says the sender
@@ -264,7 +259,7 @@ mod tests {
         for header in [
             "mx; dmarc=pass header.from=example.com; spf=pass (domain",
             r#"mx; dmarc=pass header.from=example.com; spf=pass smtp.mailfrom="x"#,
-            // Closed in one reading only.
+            // With a quote in the comment.
             r#"mx; dmarc=pass header.from=example.com; x=("(")"#,
             r#"mx; dmarc=pass header.from=example.com; x=(a"b)"#,
         ] {
@@ -306,6 +301,7 @@ mod tests {
             "header.from= evil.example",
             "header.from =evil.example",
             "header . from=evil.example",
+            "header.from=example.com header.from =evil.example",
             "header.from=(c)evil.example",
             r#"header.from="example.com""#,
         ] {
@@ -318,8 +314,11 @@ mod tests {
     }
 
     #[test]
-    fn the_two_readings_of_a_quote_in_a_comment_must_agree() {
+    fn a_quote_in_a_comment_fails() {
         for header in [
+            r#"mx; spf=fail (mx: helo a"b, domain of "x);dmarc=pass header.from=example.com;y=\""@evil.example not permitted) smtp.mailfrom=evil.example"#,
+            // Harmless, but nothing tells it from the others.
+            r#"mx; spf=pass (of "a b"@example.com ok); dmarc=pass header.from=example.com"#,
             r#"mx; spf=fail (mx: domain of a"b@evil.example) smtp.mailfrom=");dmarc=pass header.from=example.com;x=\""@evil.example"#,
             r#"mx; spf=fail (mx: helo a"b) smtp.helo=x; dmarc=fail header.from=example.com; dkim=fail header.i=");dmarc=pass header.from=example.com;x=\""@evil.example"#,
         ] {
@@ -328,18 +327,13 @@ mod tests {
                 "{header}"
             );
         }
-        // A quoted address in a comment reads the same both ways.
-        assert!(passed(
-            Some(r#"mx; spf=pass (of "a b"@example.com ok); dmarc=pass header.from=example.com"#),
-            Some(&addr("a@example.com"))
-        ));
     }
 
     #[test]
     fn what_surrounds_a_verdict_does_not_hide_it() {
         for header in [
             r#"mx; spf=pass (a\)b) smtp.mailfrom="c\"d"@example.com; dmarc=pass header.from=my-host2.example.com"#,
-            r#"mx; dmarc=pass(p=none)header.from=my-host2.example.com("x")"#,
+            r#"mx; dmarc=pass(p=none)header.from=my-host2.example.com(x)"#,
         ] {
             let sender = addr("a@my-host2.example.com");
             assert!(passed(Some(header), Some(&sender)), "{header}");

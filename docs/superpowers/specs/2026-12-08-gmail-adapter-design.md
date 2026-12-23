@@ -170,8 +170,8 @@ chose, such as the envelope address. The header is now read clause by clause
 
 - comments and quoted strings are dropped; one that is not closed fails;
 - by the RFC a `"` in a comment is ordinary text, but a server may copy a
-  quoted address there. The header is read both ways, and fails when the two
-  do not give the same verdicts;
+  quoted address there. Where the comment ends is then unknown, so a comment
+  that holds an unescaped `"` fails;
 - only a clause whose method is `dmarc` gives a verdict;
 - exactly one verdict is accepted, and at most one `header.from`. Mailbot
   took the first `dmarc=pass` that names a domain;
@@ -180,8 +180,8 @@ chose, such as the envelope address. The header is now read clause by clause
 
 A pass that does not mention `header.from` still counts for Gmail and
 Outlook, as in Mailbot. No bypass was seen on a real mail. Known limit: a
-server that copied the sender's text outside of any comment or quoted
-string, and wrote no `dmarc` result of its own, could still be fooled.
+server that copies the sender's text without escaping it, even inside a
+comment, can still be fooled, sometimes despite a `dmarc` result of its own.
 
 ### `ports`: the mail port
 
