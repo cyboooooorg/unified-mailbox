@@ -164,6 +164,8 @@ pub(crate) struct Opened {
     pub uid_validity: u32,
     pub uid_next: Option<u32>,
     pub exists: u32,
+    /// Whether a client may create keywords there. Told by `SELECT` only.
+    pub takes_keywords: bool,
 }
 
 /// A connection after the login.
@@ -188,7 +190,8 @@ impl Connection {
                 broken: false,
                 opened: None,
             }),
-            Ok(Err((Error::No(text), _))) => Err(LoginFailure::Refused(text)),
+            // `BAD`: the server cannot take these credentials.
+            Ok(Err((Error::No(text) | Error::Bad(text), _))) => Err(LoginFailure::Refused(text)),
             Ok(Err((error, _))) => Err(LoginFailure::Other(CommandError::from(error).into())),
             Err(_) => Err(LoginFailure::Other(unavailable("imap_timeout"))),
         }
@@ -280,24 +283,6 @@ impl Connection {
         Ok(folders)
     }
 
-    /// Whether the server lets a client create keywords in `mailbox`.
-    /// Selected, not examined: a mailbox opened read-only may announce no
-    /// permanent flag at all.
-    pub(crate) async fn takes_keywords(
-        &mut self,
-        mailbox: &str,
-    ) -> Result<bool, MailProviderError> {
-        self.opened = None;
-        let mut takes = false;
-        self.run(&format!("SELECT {}", mailbox_name(mailbox)?), |answer| {
-            if let Some(ResponseCode::PermanentFlags(flags)) = code(answer) {
-                takes = flags.iter().any(|flag| flag == "\\*");
-            }
-        })
-        .await?;
-        Ok(takes)
-    }
-
     /// Opens `mailbox` read-only, again if it is already open: that is how
     /// new mail shows.
     pub(crate) async fn examine(&mut self, mailbox: &str) -> Result<Opened, MailProviderError> {
@@ -307,7 +292,9 @@ impl Connection {
     }
 
     /// Opens `mailbox` to write in it. Not kept as the open one: the next
-    /// read opens it again, and sees what the write did.
+    /// read opens it again, and sees what the write did. A mailbox opened
+    /// read-only may announce no permanent flag at all: only this tells
+    /// whether it takes keywords.
     pub(crate) async fn select(&mut self, mailbox: &str) -> Result<Opened, MailProviderError> {
         self.open("SELECT", mailbox).await
     }
@@ -316,10 +303,14 @@ impl Connection {
         self.opened = None;
         let command = format!("{verb} {}", mailbox_name(mailbox)?);
         let (mut uid_validity, mut uid_next, mut exists) = (None, None, None);
+        let mut takes_keywords = false;
         let opened = self
             .run(&command, |answer| match (answer, code(answer)) {
                 (_, Some(ResponseCode::UidValidity(value))) => uid_validity = Some(*value),
                 (_, Some(ResponseCode::UidNext(value))) => uid_next = Some(*value),
+                (_, Some(ResponseCode::PermanentFlags(flags))) => {
+                    takes_keywords = flags.iter().any(|flag| flag == "\\*");
+                }
                 (Response::MailboxData(MailboxDatum::Exists(value)), _) => exists = Some(*value),
                 _ => {}
             })
@@ -337,6 +328,7 @@ impl Connection {
             uid_validity: uid_validity.ok_or_else(|| failed("imap_uidvalidity_missing"))?,
             uid_next,
             exists: exists.ok_or(CommandError::Unreadable)?,
+            takes_keywords,
         })
     }
 
@@ -584,7 +576,11 @@ impl From<Error> for CommandError {
 
 impl From<std::io::Error> for CommandError {
     /// The crate reports an answer it cannot parse as an `Other` error.
+    /// So does TLS, for an alert of the server: the connection is over.
     fn from(error: std::io::Error) -> Self {
+        if error.get_ref().is_some_and(|e| e.is::<rustls::Error>()) {
+            return Self::Lost;
+        }
         match error.kind() {
             std::io::ErrorKind::Other | std::io::ErrorKind::InvalidData => Self::Unreadable,
             _ => Self::Lost,
@@ -823,6 +819,22 @@ mod tests {
         ] {
             assert_eq!(unescaped(given), name);
         }
+    }
+
+    #[test]
+    fn a_tls_alert_is_a_lost_connection() {
+        use std::io::{Error, ErrorKind::InvalidData};
+        let alert = rustls::Error::AlertReceived(rustls::AlertDescription::InternalError);
+        let error = CommandError::from(Error::new(InvalidData, alert));
+        assert_eq!(
+            MailProviderError::from(error),
+            unavailable("imap_unreachable")
+        );
+        let error = CommandError::from(Error::new(InvalidData, "garbage"));
+        assert_eq!(
+            MailProviderError::from(error),
+            failed("imap_response_unreadable")
+        );
     }
 
     #[test]

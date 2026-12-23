@@ -12,7 +12,7 @@ use common::{
 };
 use ports::{
     ConnectFailure, ConnectedAccount, MailProviderError, ProviderCredentials, RepositoryError,
-    Secret,
+    Secret, ServerTls,
 };
 use serde_json::{Value, json};
 
@@ -678,7 +678,7 @@ async fn an_imap_account_connects_once_its_certificate_is_confirmed() {
     let id = answer["account_id"].as_i64().unwrap();
     let login = &password.logins()[1];
     assert_eq!((login.host.as_str(), login.port), ("127.0.0.1", 1143));
-    assert_eq!(login.tls, ports::ServerTls::StartTls);
+    assert_eq!(login.tls, ServerTls::StartTls);
     assert_eq!(login.username, "alice");
     assert_eq!(login.password.expose(), "pw-a");
     assert_eq!(login.certificate, Some("ab".repeat(32)));
@@ -731,16 +731,20 @@ async fn each_imap_refusal_has_its_code() {
     }
 
     password.push(accepted());
-    let body = imap_account("alice@example.com");
-    let mut last = Value::Null;
+    let body = imap_account("alice@example.com").replace("starttls", "tls");
+    let (mut id, mut last) = (0, Value::Null);
     for status in [200, 409] {
         let res = with_body(&h, &token, "POST", "/api/v1/accounts/imap", &body).await;
         assert_eq!(res.status(), status);
         last = json(res).await;
+        id = last["account_id"].as_i64().unwrap_or(id);
     }
     assert_eq!(last["error"]["code"], "account_exists");
 
-    let plain = body.replace("starttls", "none");
+    assert_eq!(password.logins().last().unwrap().tls, ServerTls::Tls);
+    h.accounts.begin_removal_now(domain::AccountId::new(id));
+    let plain = body.replace("\"tls\":\"tls\"", "\"tls\":\"none\"");
+    let unnamed = body.replace("alice@example.com", "alice");
     for (method, uri, body, status, code) in [
         (
             "POST",
@@ -748,6 +752,20 @@ async fn each_imap_refusal_has_its_code() {
             plain.as_str(),
             422,
             "invalid_request",
+        ),
+        (
+            "POST",
+            "/api/v1/accounts/imap",
+            &unnamed,
+            422,
+            "invalid_request",
+        ),
+        (
+            "POST",
+            "/api/v1/accounts/imap",
+            &body,
+            409,
+            "account_removing",
         ),
         (
             "POST",

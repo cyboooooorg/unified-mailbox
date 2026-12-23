@@ -297,8 +297,8 @@ The text of a server's answer is never logged nor put in `detail`.
 ### Tags and lock
 
 - **Keywords:** `UID STORE`, the new keyword first, then the others off. On
-  a server that takes none, writing does nothing and succeeds: the sorting
-  goes on.
+  a server, or in a folder, that takes none, writing does nothing and
+  succeeds: the sorting goes on.
 - **Bridge, a new tag:** `UID COPY` into the label, made when missing.
 - **Bridge, another tag:** `UID MOVE` from one label to the other, then any
   other tag label is taken off.
@@ -353,8 +353,10 @@ fills it: 64 mails of 149 at the first look. Every folder has another
   a step, not an error: nothing was sent to the server, and the client asks
   the user, then sends the request again with `certificate`. A certificate
   other than the one given answers the same.
+- A control character in the address or in a field is refused: it would end
+  the command that holds it.
 - Errors: `login_refused` (422), `server_unsupported` (422, no `STARTTLS`
-  or no `MOVE`), `provider_unavailable` (503), `account_exists` and
+  (`imap_starttls_missing`) or no `MOVE` (`imap_move_missing`)), `provider_unavailable` (503), `account_exists` and
   `account_removing` (409), `invalid_request` (422).
 - **An address already connected** is `account_exists`. IMAP does not prove
   the address, unlike OAuth: a typing error would replace another account's

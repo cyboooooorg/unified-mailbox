@@ -100,6 +100,10 @@ pub(crate) struct State {
     pub no_uid_next: bool,
     /// Leaves `COPYUID` out.
     pub no_copy_uid: bool,
+    /// Tells of the move of another mail in `COPYUID`.
+    pub other_copy_uid: bool,
+    /// Refuses `STARTTLS`.
+    pub no_starttls: bool,
     /// The answer to `CAPABILITY`.
     pub capabilities: &'static str,
     /// The certificate shown, when nothing else than a pin accepts it.
@@ -137,6 +141,8 @@ impl FakeServer {
             commands: Vec::new(),
             no_uid_next: false,
             no_copy_uid: false,
+            other_copy_uid: false,
+            no_starttls: false,
             capabilities: "IMAP4rev1 MOVE UIDPLUS",
             certificate: None,
             dials: 0,
@@ -183,6 +189,9 @@ impl Dial for FakeServer {
         self.with(|state| state.dials += 1);
         if self.with(|state| state.down) {
             return Err(crate::error::unavailable("imap_unreachable").into());
+        }
+        if self.with(|state| state.no_starttls) {
+            return Err(crate::error::rejected("imap_starttls_missing").into());
         }
         if let Some(shown) = self.with(|state| state.certificate)
             && settings.certificate != Some(shown)
@@ -285,7 +294,8 @@ impl State {
                 };
                 *open = Some((name.clone(), verb == "SELECT "));
                 // Dovecot announces no permanent flag on a read-only open.
-                let flags = match (verb, self.keywords) {
+                let keywords = self.keywords && !folder.attributes.contains("\\Keywordless");
+                let flags = match (verb, keywords) {
                     ("EXAMINE ", _) => "",
                     (_, true) => "\\Seen \\Deleted \\*",
                     (_, false) => "\\Seen \\Deleted",
@@ -410,6 +420,7 @@ impl State {
                 let folder = self.folder(&target);
                 let new = folder.take_in(mail);
                 let validity = folder.validity;
+                let uid = if self.other_copy_uid { 99 } else { uid };
                 let code = format!("[COPYUID {validity} {uid} {new}]");
                 Some(match (self.no_copy_uid, verb) {
                     (true, _) => ok,

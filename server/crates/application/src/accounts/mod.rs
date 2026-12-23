@@ -422,16 +422,12 @@ mod tests {
     #[tokio::test]
     async fn an_address_connected_during_the_login_keeps_its_credentials() {
         let (f, password) = password_fixture();
-        let accounts = f.accounts.clone();
+        let (accounts, now) = (f.accounts.clone(), f.deps.clock.now());
         password.during(move || {
-            let audit = domain::AuditEntry::new(
-                Utc::now(),
-                &actor(),
-                Resource::Account,
-                AuditAction::Added,
-            );
+            let audit =
+                domain::AuditEntry::new(now, &actor(), Resource::Account, AuditAction::Added);
             let (address, credentials) = (email("alice@example.com"), accepted("first").unwrap());
-            let write = accounts.upsert_connected(IMAP, &address, &credentials, Utc::now(), audit);
+            let write = accounts.upsert_connected(IMAP, &address, &credentials, now, audit);
             futures_util::FutureExt::now_or_never(write)
                 .unwrap()
                 .unwrap();

@@ -780,7 +780,8 @@ user name and password, encrypted with the [secret key](#secret-key).
 For Proton Mail, install Bridge on the machine that runs the server, sign in
 to your Proton account in it, and take the IMAP settings it shows: host
 `127.0.0.1`, port 1143, `STARTTLS`, and Bridge's own user name and password,
-not Proton's.
+not Proton's. In a container, `127.0.0.1` is the container itself: share the
+network of the machine that runs Bridge.
 
 For another mailbox, use the IMAP settings of your provider, often port 993
 with `tls`. Many providers ask for an application password. The server must

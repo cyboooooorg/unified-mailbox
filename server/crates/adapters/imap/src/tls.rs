@@ -52,7 +52,9 @@ pub(crate) async fn connect(
                 .get_ref()
                 .and_then(|e| e.downcast_ref::<Error>())
                 .is_some_and(|e| matches!(e, Error::InvalidCertificate(_)));
-            if refused {
+            // The pinned one, shown without its key, is not another one to
+            // confirm: someone else is answering.
+            if refused && (pinned.is_none() || pinned != shown.get().copied()) {
                 TlsFailure::Certificate(shown.get().copied())
             } else {
                 TlsFailure::Transport
@@ -242,7 +244,17 @@ pub(crate) mod tests {
                 let (acceptor, print) = acceptor(thief, version);
                 let tcp = serve(Some(acceptor)).await;
                 let connected = connect(tcp, "mail.example.com", Some(print)).await;
-                assert_eq!(connected.is_err(), thief, "{version:?}");
+                match connected {
+                    Ok(_) => assert!(!thief, "{version:?}"),
+                    // Not `Certificate`: the user would be asked to confirm
+                    // the one they already did.
+                    Err(failure) => {
+                        assert!(
+                            thief && matches!(failure, TlsFailure::Transport),
+                            "{version:?}"
+                        );
+                    }
+                }
             }
         }
     }

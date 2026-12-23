@@ -146,7 +146,7 @@ labelled mail also sits in a real folder.
 | Server | Tag | Lock |
 | --- | --- | --- |
 | Bridge | label `Mailbot: <key>` | label `Mailbot: Verrouillé` |
-| takes new keywords (`\*` in `PERMANENTFLAGS`) | keyword `Mailbot-<key>` | keyword `MailbotLocked` |
+| takes new keywords (`\*` in `PERMANENTFLAGS`), folder by folder | keyword `Mailbot-<key>` | keyword `MailbotLocked` |
 | any other | none: writing does nothing, and the listings say they are not complete | none |
 
 Bridge would accept a keyword, but keeps it to itself: Proton never sees it.
@@ -178,6 +178,7 @@ dropped first, because a sender can write some of them.
 | certificate refused | `Unavailable` (`imap_certificate_refused`) |
 | no `STARTTLS` | `Rejected` (`imap_starttls_missing`) |
 | `NO` | `Unavailable` (`imap_no`) |
+| `NO` with `[NOPERM]` | `Rejected` (`imap_forbidden`) |
 | the mailbox changed during a lookup | `Unavailable` (`imap_mailbox_changed`) |
 | greeting of Bridge without its folders | `Unavailable` (`imap_bridge_unconfirmed`) |
 | a lookup on a server that gives no `UIDNEXT` | `Failed` (`imap_uidnext_missing`) |

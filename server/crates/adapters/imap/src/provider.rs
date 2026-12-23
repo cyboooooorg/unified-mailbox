@@ -522,7 +522,7 @@ impl Work<'_> {
         if let Some(known) = self.slot.keywords {
             return Ok(known);
         }
-        let takes = self.connection.takes_keywords("INBOX").await?;
+        let takes = self.connection.select("INBOX").await?.takes_keywords;
         self.slot.keywords = Some(takes);
         Ok(takes)
     }
@@ -695,7 +695,7 @@ impl Work<'_> {
         &mut self,
         id: &Uid<'_>,
         items: &str,
-    ) -> Result<(Location, FetchedItems), MailProviderError> {
+    ) -> Result<(Location, Opened, FetchedItems), MailProviderError> {
         let mut folders = self.folders().await?;
         if folders.place(id.mailbox).is_none() {
             folders = self.list_folders().await?;
@@ -712,7 +712,8 @@ impl Work<'_> {
         }
         let mail = self.connection.fetch(&[id.uid], items).await?;
         let mail = mail.into_values().next().filter(|mail| !mail.has(DELETED));
-        Ok((location.clone(), mail.ok_or(MailProviderError::NotFound)?))
+        let mail = mail.ok_or(MailProviderError::NotFound)?;
+        Ok((location.clone(), opened, mail))
     }
 
     async fn move_to(
@@ -729,7 +730,7 @@ impl Work<'_> {
         };
         let uid = Uid::parse(id)?;
         // A server answers `OK` to a move of nothing: the mail is read first.
-        let (location, _) = self.select(&uid, "(UID FLAGS)").await?;
+        let (location, ..) = self.select(&uid, "(UID FLAGS)").await?;
         if location == to {
             return Ok(id.clone());
         }
@@ -790,9 +791,9 @@ impl Work<'_> {
         if self.connection.bridge {
             return self.label(&uid, wanted, kind).await;
         }
-        let takes = self.takes_keywords().await?;
-        let (_, mail) = self.select(&uid, "(UID FLAGS)").await?;
-        if !takes {
+        let (_, opened, mail) = self.select(&uid, "(UID FLAGS)").await?;
+        // A folder may refuse them alone: a shared one, for instance.
+        if !opened.takes_keywords {
             return Ok(());
         }
         if let Some(wanted) = wanted {
@@ -824,7 +825,7 @@ impl Work<'_> {
         wanted: Option<&ToolTag>,
         kind: fn(&ToolTag) -> bool,
     ) -> Result<(), MailProviderError> {
-        let (_, mail) = self.select(id, INTERNAL_ITEMS).await?;
+        let (_, _, mail) = self.select(id, INTERNAL_ITEMS).await?;
         let internal = headers::first(&headers::parse(mail.content()), index::INTERNAL_ID)
             .map(str::to_owned)
             .ok_or_else(|| failed("imap_internal_id_missing"))?;
@@ -933,7 +934,7 @@ impl Work<'_> {
 
     async fn set_read(&mut self, id: &ProviderMailId, read: bool) -> Result<(), MailProviderError> {
         let uid = Uid::parse(id)?;
-        let (_, mail) = self.select(&uid, "(UID FLAGS)").await?;
+        let (_, _, mail) = self.select(&uid, "(UID FLAGS)").await?;
         if mail.has(SEEN) == read {
             return Ok(());
         }

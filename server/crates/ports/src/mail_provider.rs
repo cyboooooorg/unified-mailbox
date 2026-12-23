@@ -337,7 +337,7 @@ pub trait MailProvider: Send + Sync {
     ) -> Result<Located, MailProviderError>;
 
     /// Moves a mail. `from` is where the caller knows it sits (its stored
-    /// location); the adapter does not read the mail first.
+    /// location); an adapter need not read the mail first.
     ///
     /// After the move, [`fetch`](Self::fetch) reports `to` as the mail's
     /// location: the provider leaves the mail in the target place and in

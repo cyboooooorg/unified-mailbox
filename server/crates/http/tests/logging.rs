@@ -236,3 +236,42 @@ async fn an_imap_login_is_not_logged() {
         assert!(!logs.contains(secret), "{secret} in {logs}");
     }
 }
+
+/// An IMAP account has no grant to revoke: its removal warns of nothing.
+#[tokio::test]
+async fn removing_an_imap_account_warns_of_no_grant() {
+    let (buffer, _guard) = capture();
+    let (h, password) = harness_with_imap();
+    let (_, token) = pair(&h, "Phone").await;
+    let bearer = format!("Bearer {token}");
+    password.push(Ok(ports::ProviderCredentials::new(ports::Secret::new(
+        "stored".to_owned(),
+    ))));
+    let res = send_with(
+        &h.router,
+        "POST",
+        "/api/v1/accounts/imap",
+        &[
+            ("authorization", &bearer),
+            ("content-type", "application/json"),
+        ],
+        r#"{"email":"ann@example.com","host":"h","port":993,"tls":"tls","username":"u","password":"p"}"#
+            .to_owned(),
+    )
+    .await;
+    let id = json(res).await["account_id"].as_i64().unwrap();
+    let res = send_auth(
+        &h.router,
+        "DELETE",
+        &format!("/api/v1/accounts/{id}"),
+        &token,
+    )
+    .await;
+    assert_eq!(res.status(), 202);
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    let logs = buffer.text();
+    assert!(logs.contains("account removed"), "{logs}");
+    assert!(!logs.contains("grant not revoked"), "{logs}");
+}
