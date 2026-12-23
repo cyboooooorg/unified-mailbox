@@ -374,7 +374,8 @@ since), and a mail the user moved, trashed or locked is not moved at all
 
 - the user relabelled the mail with another live tag: neither tagged nor
   moved, `failed`, warn `pending_relabelled`;
-- the user deleted the tag: the same, warn `pending_untagged`.
+- the user deleted the tag without refiling its mails: the same, warn
+  `pending_untagged`. Refiled mails get the new tag, and the move.
   `PendingMail.category` is then `None`; such a row used to fail the
   `pending` query, and with it every pass of the account.
 
