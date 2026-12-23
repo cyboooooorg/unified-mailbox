@@ -1,8 +1,8 @@
 //! Account routes: list the mailboxes, connect or reconnect one through
-//! the provider's OAuth consent, remove one, turn its history import on or
+//! the provider's OAuth consent or with a password, remove one, turn its history import on or
 //! off. The provider's callback is in [`crate::oauth`].
 
-use application::{AuthorizeUrl, HistoryView};
+use application::{AuthorizeUrl, HistoryView, PasswordConnected};
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use domain::{
     Account, AccountId, AccountStatus, HistoryErrorCode, ProviderKind, PruneState, PruneStatus,
 };
+use ports::{PasswordLogin, Secret, ServerTls};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
@@ -73,7 +74,8 @@ impl From<AccountStatus> for AccountStatusDto {
 pub struct AccountDto {
     pub id: i64,
     pub provider: ProviderDto,
-    /// The address the provider granted, lowercased.
+    /// The address the provider granted, or for `imap` the one the user
+    /// gave, lowercased.
     pub email: String,
     pub status: AccountStatusDto,
     /// Always present: `null`, or the snake_case code of the last failure,
@@ -271,8 +273,9 @@ impl AccountDto {
 pub struct AccountsDto {
     /// Oldest first.
     pub accounts: Vec<AccountDto>,
-    /// The providers configured with OAuth on the server, by code; empty
-    /// when none is: then no account can be connected.
+    /// The providers a new account can be connected to, by code: those with
+    /// an OAuth client configured on the server, through
+    /// `POST /accounts/connect`, and `imap`, through `POST /accounts/imap`.
     pub connectable: Vec<ProviderDto>,
 }
 
@@ -298,6 +301,102 @@ impl From<AuthorizeUrl> for AuthorizeDto {
     fn from(url: AuthorizeUrl) -> AuthorizeDto {
         AuthorizeDto {
             authorize_url: url.0,
+        }
+    }
+}
+
+/// How the connection to the mail server is encrypted. It always is.
+#[derive(Debug, Clone, Copy, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ImapTlsDto {
+    /// TLS from the first byte, usually on port 993.
+    Tls,
+    /// `STARTTLS` before the login: Proton Mail Bridge, on port 1143.
+    StartTls,
+}
+
+// Not `Debug`: it carries the password.
+/// How to reach an IMAP mailbox.
+#[derive(Deserialize, ToSchema)]
+pub struct ImapLoginDto {
+    /// As the server reaches it: for Proton Mail Bridge, the machine it
+    /// runs on.
+    pub host: String,
+    pub port: u16,
+    pub tls: ImapTlsDto,
+    pub username: String,
+    /// For Proton Mail Bridge, the password Bridge shows, not Proton's.
+    #[schema(format = Password)]
+    pub password: String,
+    /// The SHA-256 of the only certificate to accept, as 64 hexadecimal
+    /// digits: the `fingerprint` the user confirmed. Leave it out for the
+    /// usual verification.
+    pub certificate: Option<String>,
+    /// The server name whose `Authentication-Results` headers are believed.
+    /// Without it, no sender of a generic mailbox passes DMARC. Not needed
+    /// for Proton Mail.
+    pub authserv_id: Option<String>,
+}
+
+impl From<ImapLoginDto> for PasswordLogin {
+    fn from(dto: ImapLoginDto) -> PasswordLogin {
+        PasswordLogin {
+            host: dto.host,
+            port: dto.port,
+            tls: match dto.tls {
+                ImapTlsDto::Tls => ServerTls::Tls,
+                ImapTlsDto::StartTls => ServerTls::StartTls,
+            },
+            username: dto.username,
+            password: Secret::new(dto.password),
+            certificate: dto.certificate,
+            authserv_id: dto.authserv_id,
+        }
+    }
+}
+
+// Not `Debug`: it carries the password.
+/// A new IMAP account.
+#[derive(Deserialize, ToSchema)]
+pub struct ConnectImapRequest {
+    /// The address of the mailbox. The server cannot verify it.
+    pub email: String,
+    #[serde(flatten)]
+    pub login: ImapLoginDto,
+}
+
+/// Where the connection of an IMAP account stands.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ImapConnectDto {
+    Connected {
+        account_id: i64,
+    },
+    Reconnected {
+        account_id: i64,
+    },
+    /// The server's certificate is not trusted, or not the one given.
+    /// Nothing was sent to it and nothing is stored. Ask the user to compare
+    /// `fingerprint` with the server's, then send the request again with it
+    /// as `certificate`.
+    CertificateUnknown {
+        /// The SHA-256 of the certificate, as 64 hexadecimal digits.
+        fingerprint: String,
+    },
+}
+
+impl From<PasswordConnected> for ImapConnectDto {
+    fn from(connected: PasswordConnected) -> ImapConnectDto {
+        match connected {
+            PasswordConnected::Connected(id) => ImapConnectDto::Connected {
+                account_id: id.get(),
+            },
+            PasswordConnected::Reconnected(id) => ImapConnectDto::Reconnected {
+                account_id: id.get(),
+            },
+            PasswordConnected::CertificateUnknown { fingerprint } => {
+                ImapConnectDto::CertificateUnknown { fingerprint }
+            }
         }
     }
 }
@@ -362,7 +461,7 @@ async fn list_accounts(
         (status = 401, description = "Missing or invalid token", body = ErrorBody),
         (status = 413, description = "Body too large", body = ErrorBody),
         (status = 415, description = "Body is not JSON", body = ErrorBody),
-        (status = 422, description = "Unknown provider (`invalid_request`), or no OAuth client configured for it (`provider_not_configured`)", body = ErrorBody),
+        (status = 422, description = "Unknown provider (`invalid_request`), no OAuth client configured for it (`provider_not_configured`), or a provider that takes a password (`provider_uses_password`)", body = ErrorBody),
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn connect_account(
@@ -385,7 +484,7 @@ async fn connect_account(
         (status = 200, description = "The consent page to open", body = AuthorizeDto),
         (status = 401, description = "Missing or invalid token", body = ErrorBody),
         (status = 404, description = "Unknown account, or one being removed", body = ErrorBody),
-        (status = 422, description = "No OAuth client configured for its provider (`provider_not_configured`)", body = ErrorBody),
+        (status = 422, description = "No OAuth client configured for its provider (`provider_not_configured`), or a provider that takes a password (`provider_uses_password`)", body = ErrorBody),
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn reconnect_account(
@@ -398,6 +497,67 @@ async fn reconnect_account(
         .execute(AccountId::new(id), &device.actor())
         .await?;
     Ok(Json(url.into()))
+}
+
+/// Connects a new IMAP account: Proton Mail through Proton Mail Bridge, or
+/// any other IMAP mailbox. The login is tried once; the answer may take 30
+/// seconds.
+#[utoipa::path(post, path = "/accounts/imap", operation_id = "connect_imap_account",
+    request_body = ConnectImapRequest,
+    responses(
+        (status = 200, description = "Connected, or the certificate to confirm: see `status`", body = ImapConnectDto),
+        (status = 401, description = "Missing or invalid token", body = ErrorBody),
+        (status = 409, description = "Address already connected (`account_exists`) or being removed (`account_removing`)", body = ErrorBody),
+        (status = 413, description = "Body too large", body = ErrorBody),
+        (status = 415, description = "Body is not JSON", body = ErrorBody),
+        (status = 422, description = "Malformed body or invalid field (`invalid_request`), user name or password refused (`login_refused`), or server without `STARTTLS` or `MOVE` (`server_unsupported`)", body = ErrorBody),
+        (status = 500, description = "Internal error", body = ErrorBody),
+        (status = 503, description = "The mail server cannot be reached or used now (`provider_unavailable`)", body = ErrorBody),
+    ))]
+async fn connect_imap_account(
+    device: CurrentDevice,
+    State(state): State<AppState>,
+    ApiJson(body): ApiJson<ConnectImapRequest>,
+) -> Result<Json<ImapConnectDto>, ApiError> {
+    let connected = state
+        .connect_with_password
+        .execute(
+            ProviderKind::Imap,
+            &body.email,
+            &body.login.into(),
+            &device.actor(),
+        )
+        .await?;
+    Ok(Json(connected.into()))
+}
+
+/// Gives an IMAP account a new login, whatever its status. Every field is
+/// needed again: the refused ones are erased.
+#[utoipa::path(post, path = "/accounts/{id}/reconnect/imap", operation_id = "reconnect_imap_account",
+    params(("id" = i64, Path, description = "Account id")),
+    request_body = ImapLoginDto,
+    responses(
+        (status = 200, description = "Connected, or the certificate to confirm: see `status`", body = ImapConnectDto),
+        (status = 401, description = "Missing or invalid token", body = ErrorBody),
+        (status = 404, description = "Unknown account, one being removed, or not an IMAP one", body = ErrorBody),
+        (status = 409, description = "The removal started meanwhile (`account_removing`)", body = ErrorBody),
+        (status = 413, description = "Body too large", body = ErrorBody),
+        (status = 415, description = "Body is not JSON", body = ErrorBody),
+        (status = 422, description = "Malformed body or invalid field (`invalid_request`), user name or password refused (`login_refused`), or server without `STARTTLS` or `MOVE` (`server_unsupported`)", body = ErrorBody),
+        (status = 500, description = "Internal error", body = ErrorBody),
+        (status = 503, description = "The mail server cannot be reached or used now (`provider_unavailable`)", body = ErrorBody),
+    ))]
+async fn reconnect_imap_account(
+    device: CurrentDevice,
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<ImapLoginDto>,
+) -> Result<Json<ImapConnectDto>, ApiError> {
+    let connected = state
+        .reconnect_with_password
+        .execute(AccountId::new(id), &body.into(), &device.actor())
+        .await?;
+    Ok(Json(connected.into()))
 }
 
 /// Removes an account: it disappears from the list at once; its mails are
@@ -465,6 +625,8 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(list_accounts))
         .routes(routes!(connect_account))
         .routes(routes!(reconnect_account))
+        .routes(routes!(connect_imap_account))
+        .routes(routes!(reconnect_imap_account))
         .routes(routes!(remove_account))
         .routes(routes!(set_account_history))
 }

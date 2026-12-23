@@ -55,6 +55,12 @@ fn error_codes_are_an_enum_in_the_contract() {
             "trusted_sender_exists",
             "trusted_sender_from_config",
             "provider_not_configured",
+            "provider_uses_password",
+            "login_refused",
+            "server_unsupported",
+            "provider_unavailable",
+            "account_exists",
+            "account_removing",
             "confirmation_required",
             "internal"
         ])
@@ -92,7 +98,9 @@ fn contract_is_user_facing() {
             r#"get /api/v1/tags "list_tags""#,
             r#"get /api/v1/trusted-senders "list_trusted_senders""#,
             r#"post /api/v1/accounts/connect "connect_account""#,
+            r#"post /api/v1/accounts/imap "connect_imap_account""#,
             r#"post /api/v1/accounts/{id}/reconnect "reconnect_account""#,
+            r#"post /api/v1/accounts/{id}/reconnect/imap "reconnect_imap_account""#,
             r#"post /api/v1/devices/pairing-codes "create_pairing_code""#,
             r#"post /api/v1/pairing "pair_device""#,
             r#"post /api/v1/sync "request_sync""#,

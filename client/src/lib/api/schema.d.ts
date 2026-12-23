@@ -41,6 +41,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/accounts/imap": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Connects a new IMAP account: Proton Mail through Proton Mail Bridge, or
+         *     any other IMAP mailbox. The login is tried once; the answer may take 30
+         *     seconds.
+         */
+        post: operations["connect_imap_account"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/accounts/{id}": {
         parameters: {
             query?: never;
@@ -99,6 +120,26 @@ export interface paths {
          *     status; the provider must grant the same address.
          */
         post: operations["reconnect_account"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/accounts/{id}/reconnect/imap": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Gives an IMAP account a new login, whatever its status. Every field is
+         *     needed again: the refused ones are erased.
+         */
+        post: operations["reconnect_imap_account"];
         delete?: never;
         options?: never;
         head?: never;
@@ -497,7 +538,10 @@ export interface components {
         AccountDto: {
             /** Format: date-time */
             created_at: string;
-            /** @description The address the provider granted, lowercased. */
+            /**
+             * @description The address the provider granted, or for `imap` the one the user
+             *     gave, lowercased.
+             */
             email: string;
             /**
              * @description Where the import of the account's history stands. Always present,
@@ -601,8 +645,9 @@ export interface components {
             /** @description Oldest first. */
             accounts: components["schemas"]["AccountDto"][];
             /**
-             * @description The providers configured with OAuth on the server, by code; empty
-             *     when none is: then no account can be connected.
+             * @description The providers a new account can be connected to, by code: those with
+             *     an OAuth client configured on the server, through
+             *     `POST /accounts/connect`, and `imap`, through `POST /accounts/imap`.
              */
             connectable: components["schemas"]["ProviderDto"][];
         };
@@ -716,6 +761,11 @@ export interface components {
             /** @description The 80 % alert was raised this month. */
             warned: boolean;
         };
+        /** @description A new IMAP account. */
+        ConnectImapRequest: components["schemas"]["ImapLoginDto"] & {
+            /** @description The address of the mailbox. The server cannot verify it. */
+            email: string;
+        };
         /** @description The provider to connect a new account of. */
         ConnectRequest: {
             provider: components["schemas"]["ProviderDto"];
@@ -744,7 +794,7 @@ export interface components {
          * @description Machine-readable error code, stable across versions.
          * @enum {string}
          */
-        ErrorCode: "invalid_pairing_code" | "unauthorized" | "not_found" | "method_not_allowed" | "payload_too_large" | "unsupported_media_type" | "invalid_request" | "tag_name_taken" | "tag_protected" | "tag_in_use" | "trusted_sender_exists" | "trusted_sender_from_config" | "provider_not_configured" | "confirmation_required" | "internal";
+        ErrorCode: "invalid_pairing_code" | "unauthorized" | "not_found" | "method_not_allowed" | "payload_too_large" | "unsupported_media_type" | "invalid_request" | "tag_name_taken" | "tag_protected" | "tag_in_use" | "trusted_sender_exists" | "trusted_sender_from_config" | "provider_not_configured" | "provider_uses_password" | "login_refused" | "server_unsupported" | "provider_unavailable" | "account_exists" | "account_removing" | "confirmation_required" | "internal";
         ErrorDetail: {
             code: components["schemas"]["ErrorCode"];
             /** @description Human-readable, English; not meant to be parsed. */
@@ -828,6 +878,57 @@ export interface components {
         HistoryRequest: {
             enabled: boolean;
         };
+        /** @description Where the connection of an IMAP account stands. */
+        ImapConnectDto: {
+            /** Format: int64 */
+            account_id: number;
+            /** @enum {string} */
+            status: "connected";
+        } | {
+            /** Format: int64 */
+            account_id: number;
+            /** @enum {string} */
+            status: "reconnected";
+        } | {
+            /** @description The SHA-256 of the certificate, as 64 hexadecimal digits. */
+            fingerprint: string;
+            /** @enum {string} */
+            status: "certificate_unknown";
+        };
+        /** @description How to reach an IMAP mailbox. */
+        ImapLoginDto: {
+            /**
+             * @description The server name whose `Authentication-Results` headers are believed.
+             *     Without it, no sender of a generic mailbox passes DMARC. Not needed
+             *     for Proton Mail.
+             */
+            authserv_id?: string | null;
+            /**
+             * @description The SHA-256 of the only certificate to accept, as 64 hexadecimal
+             *     digits: the `fingerprint` the user confirmed. Leave it out for the
+             *     usual verification.
+             */
+            certificate?: string | null;
+            /**
+             * @description As the server reaches it: for Proton Mail Bridge, the machine it
+             *     runs on.
+             */
+            host: string;
+            /**
+             * Format: password
+             * @description For Proton Mail Bridge, the password Bridge shows, not Proton's.
+             */
+            password: string;
+            /** Format: int32 */
+            port: number;
+            tls: components["schemas"]["ImapTlsDto"];
+            username: string;
+        };
+        /**
+         * @description How the connection to the mail server is encrypted. It always is.
+         * @enum {string}
+         */
+        ImapTlsDto: "tls" | "starttls";
         /** @description A long operation and its progress. */
         JobDto: {
             /**
@@ -1220,7 +1321,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
-            /** @description Unknown provider (`invalid_request`), or no OAuth client configured for it (`provider_not_configured`) */
+            /** @description Unknown provider (`invalid_request`), no OAuth client configured for it (`provider_not_configured`), or a provider that takes a password (`provider_uses_password`) */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -1231,6 +1332,93 @@ export interface operations {
             };
             /** @description Internal error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    connect_imap_account: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectImapRequest"];
+            };
+        };
+        responses: {
+            /** @description Connected, or the certificate to confirm: see `status` */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImapConnectDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Address already connected (`account_exists`) or being removed (`account_removing`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body is not JSON */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Malformed body or invalid field (`invalid_request`), user name or password refused (`login_refused`), or server without `STARTTLS` or `MOVE` (`server_unsupported`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The mail server cannot be reached or used now (`provider_unavailable`) */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1410,7 +1598,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
-            /** @description No OAuth client configured for its provider (`provider_not_configured`) */
+            /** @description No OAuth client configured for its provider (`provider_not_configured`), or a provider that takes a password (`provider_uses_password`) */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -1421,6 +1609,105 @@ export interface operations {
             };
             /** @description Internal error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    reconnect_imap_account: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Account id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImapLoginDto"];
+            };
+        };
+        responses: {
+            /** @description Connected, or the certificate to confirm: see `status` */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImapConnectDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unknown account, one being removed, or not an IMAP one */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The removal started meanwhile (`account_removing`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body is not JSON */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Malformed body or invalid field (`invalid_request`), user name or password refused (`login_refused`), or server without `STARTTLS` or `MOVE` (`server_unsupported`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The mail server cannot be reached or used now (`provider_unavailable`) */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

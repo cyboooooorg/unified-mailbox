@@ -1539,6 +1539,7 @@ mod tests {
             MailConnectorEntry {
                 connector: std::sync::Arc::new(FakeMailConnector::new(FakeMailProvider::new())),
                 oauth: None,
+                password: None,
             },
         );
         assert!(with.get(domain::ProviderKind::Gmail).is_some());
@@ -4525,6 +4526,54 @@ impl ports::OAuthConnector for FakeOAuthConnector {
             .revoke_results
             .pop_front()
             .unwrap_or(Ok(()))
+    }
+}
+
+type ConnectHook = Box<dyn FnOnce() + Send>;
+
+/// A [`ports::PasswordConnector`] that answers from a script. Test-only: it
+/// records the passwords it receives as plain strings.
+#[derive(Default)]
+pub struct FakePasswordConnector {
+    results: Mutex<VecDeque<Result<ports::ProviderCredentials, ports::ConnectFailure>>>,
+    logins: Mutex<Vec<ports::PasswordLogin>>,
+    hook: Mutex<Option<ConnectHook>>,
+}
+
+impl FakePasswordConnector {
+    pub fn new() -> std::sync::Arc<FakePasswordConnector> {
+        std::sync::Arc::default()
+    }
+
+    /// Queues the answer of the next unanswered `connect`; without one the
+    /// login is refused.
+    pub fn push(&self, result: Result<ports::ProviderCredentials, ports::ConnectFailure>) {
+        self.results.lock().unwrap().push_back(result);
+    }
+
+    /// Runs `hook` during the next `connect`, to change the world meanwhile.
+    pub fn during(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// The login of each `connect`.
+    pub fn logins(&self) -> Vec<ports::PasswordLogin> {
+        self.logins.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ports::PasswordConnector for FakePasswordConnector {
+    async fn connect(
+        &self,
+        login: &ports::PasswordLogin,
+    ) -> Result<ports::ProviderCredentials, ports::ConnectFailure> {
+        self.logins.lock().unwrap().push(login.clone());
+        if let Some(hook) = self.hook.lock().unwrap().take() {
+            hook();
+        }
+        let next = self.results.lock().unwrap().pop_front();
+        next.unwrap_or(Err(ports::ConnectFailure::LoginRefused))
     }
 }
 

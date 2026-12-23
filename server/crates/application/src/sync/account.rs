@@ -1616,6 +1616,7 @@ pub(crate) mod tests {
                 MailConnectorEntry {
                     connector: connector.clone(),
                     oauth: None,
+                    password: None,
                 },
             ),
             accounts: accounts.clone(),

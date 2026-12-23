@@ -6,6 +6,8 @@
 //! - [`StartConnect`], [`StartReconnect`]: start an authorization and
 //!   return the provider's URL.
 //! - [`FinishConnect`]: complete it from the provider's callback.
+//! - [`ConnectWithPassword`], [`ReconnectWithPassword`]: the same in one
+//!   step, for a provider that takes a password.
 //! - [`RemoveAccount`]: hide an account at once and delete it in an
 //!   `account_removal` job; [`ResumeRemovals`] restarts the unfinished
 //!   ones at start.
@@ -16,6 +18,7 @@
 mod finish_connect;
 mod list_accounts;
 mod mark_for_reconnect;
+mod password;
 mod pending;
 mod remove_account;
 mod rotation;
@@ -25,6 +28,7 @@ mod start_connect;
 pub use finish_connect::*;
 pub use list_accounts::*;
 pub use mark_for_reconnect::*;
+pub use password::*;
 pub use pending::*;
 pub use remove_account::*;
 pub use rotation::*;
@@ -41,18 +45,18 @@ mod tests {
         ProviderKind, Resource,
     };
     use ports::{
-        AccountRepository, ConnectedAccount, MailProviderError, ProviderCredentials, Refused,
-        RepositoryError, Secret,
+        AccountRepository, ConnectFailure, ConnectedAccount, MailProviderError, PasswordLogin,
+        ProviderCredentials, Refused, RepositoryError, Secret, ServerTls,
     };
 
     use super::*;
     use crate::Deps;
     use crate::mail::{MailConnectorEntry, MailConnectors};
     use crate::testing::{
-        FakeMailConnector, FakeMailProvider, FakeOAuthConnector, FakeSleeper, FixedClock,
-        InMemoryAccounts, InMemoryAudit, InMemoryDevices, InMemoryJobs, InMemoryKnownSenders,
-        InMemorySettings, InMemoryTags, InMemoryTrustedSenders, RecordingBus, SeqSecrets,
-        SleepMode,
+        FakeMailConnector, FakeMailProvider, FakeOAuthConnector, FakePasswordConnector,
+        FakeSleeper, FixedClock, InMemoryAccounts, InMemoryAudit, InMemoryDevices, InMemoryJobs,
+        InMemoryKnownSenders, InMemorySettings, InMemoryTags, InMemoryTrustedSenders, RecordingBus,
+        SeqSecrets, SleepMode,
     };
 
     struct Fixture {
@@ -112,6 +116,14 @@ mod tests {
         MailConnectorEntry {
             connector: Arc::new(FakeMailConnector::new(FakeMailProvider::new())),
             oauth: oauth.map(|o| o as Arc<dyn ports::OAuthConnector>),
+            password: None,
+        }
+    }
+
+    fn password_entry(password: Arc<FakePasswordConnector>) -> MailConnectorEntry {
+        MailConnectorEntry {
+            password: Some(password),
+            ..entry(None)
         }
     }
 
@@ -275,7 +287,10 @@ mod tests {
                 ProviderKind::Outlook,
                 entry(Some(FakeOAuthConnector::new())),
             )
-            .with(ProviderKind::Imap, entry(None))
+            .with(
+                ProviderKind::Imap,
+                password_entry(FakePasswordConnector::new()),
+            )
             .with(ProviderKind::Gmail, entry(Some(FakeOAuthConnector::new())));
         let d = deps(
             mail,
@@ -287,8 +302,231 @@ mod tests {
         let list = ListAccounts::new(d).execute().await.unwrap();
         assert_eq!(
             list.connectable,
-            [ProviderKind::Gmail, ProviderKind::Outlook]
+            [
+                ProviderKind::Gmail,
+                ProviderKind::Imap,
+                ProviderKind::Outlook
+            ]
         );
+    }
+
+    // ConnectWithPassword, ReconnectWithPassword
+
+    const IMAP: ProviderKind = ProviderKind::Imap;
+
+    fn login() -> PasswordLogin {
+        PasswordLogin {
+            host: "mail.example.com".into(),
+            port: 993,
+            tls: ServerTls::Tls,
+            username: "alice".into(),
+            password: Secret::new("pw-a".into()),
+            certificate: None,
+            authserv_id: None,
+        }
+    }
+
+    fn accepted(stored: &str) -> Result<ProviderCredentials, ConnectFailure> {
+        Ok(ProviderCredentials::new(Secret::new(stored.into())))
+    }
+
+    /// A fixture where IMAP takes a password, and its connector.
+    fn password_fixture() -> (Fixture, Arc<FakePasswordConnector>) {
+        let mut f = fixture();
+        let password = FakePasswordConnector::new();
+        let mail = std::mem::take(&mut f.deps.mail);
+        f.deps.mail = mail.with(IMAP, password_entry(password.clone()));
+        (f, password)
+    }
+
+    async fn connect_imap(
+        f: &Fixture,
+        address: &str,
+    ) -> Result<PasswordConnected, PasswordConnectError> {
+        ConnectWithPassword::new(f.deps.clone())
+            .execute(IMAP, address, &login(), &actor())
+            .await
+    }
+
+    async fn reconnect_imap(
+        f: &Fixture,
+        id: AccountId,
+    ) -> Result<PasswordConnected, PasswordConnectError> {
+        ReconnectWithPassword::new(f.deps.clone())
+            .execute(id, &login(), &actor())
+            .await
+    }
+
+    async fn stored(f: &Fixture, id: AccountId) -> String {
+        let credentials = f.accounts.credentials(id).await.unwrap().unwrap();
+        credentials.expose().to_owned()
+    }
+
+    async fn alice_imap(f: &Fixture, password: &FakePasswordConnector) -> AccountId {
+        password.push(accepted("stored-a"));
+        match connect_imap(f, " Alice@Example.com ").await.unwrap() {
+            PasswordConnected::Connected(id) => id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_password_connects_then_reconnects_one_account() {
+        let (f, password) = password_fixture();
+        let id = alice_imap(&f, &password).await;
+        assert_eq!(stored(&f, id).await, "stored-a");
+        assert_eq!(changed(&f), 1);
+        let account = f.accounts.get(id).await.unwrap().unwrap();
+        assert_eq!(account.email, email("alice@example.com"));
+        assert_eq!(account.provider, IMAP);
+
+        password.push(accepted("stored-b"));
+        assert_eq!(
+            reconnect_imap(&f, id).await.unwrap(),
+            PasswordConnected::Reconnected(id)
+        );
+        assert_eq!(stored(&f, id).await, "stored-b");
+        assert_eq!(changed(&f), 2);
+        let audit = f.accounts.audit();
+        let actions: Vec<_> = audit.iter().map(|e| (e.action, e.actor.clone())).collect();
+        assert_eq!(
+            actions,
+            [
+                (AuditAction::Added, actor()),
+                (AuditAction::Reconnected, actor())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_address_already_connected_is_refused_before_the_server_is_reached() {
+        let (f, password) = password_fixture();
+        let id = alice_imap(&f, &password).await;
+        assert!(matches!(
+            connect_imap(&f, "alice@example.com").await,
+            Err(PasswordConnectError::AccountExists)
+        ));
+        f.begin_removal(id).await;
+        assert!(matches!(
+            connect_imap(&f, "alice@example.com").await,
+            Err(PasswordConnectError::AccountRemoving)
+        ));
+        assert!(matches!(
+            reconnect_imap(&f, id).await,
+            Err(PasswordConnectError::NotFound)
+        ));
+        assert_eq!(password.logins().len(), 1);
+        assert_eq!(stored(&f, id).await, "stored-a");
+    }
+
+    #[tokio::test]
+    async fn an_address_connected_during_the_login_keeps_its_credentials() {
+        let (f, password) = password_fixture();
+        let (accounts, now) = (f.accounts.clone(), f.deps.clock.now());
+        password.during(move || {
+            let audit =
+                domain::AuditEntry::new(now, &actor(), Resource::Account, AuditAction::Added);
+            let (address, credentials) = (email("alice@example.com"), accepted("first").unwrap());
+            let write = accounts.upsert_connected(IMAP, &address, &credentials, now, audit);
+            futures_util::FutureExt::now_or_never(write)
+                .unwrap()
+                .unwrap();
+        });
+        password.push(accepted("second"));
+        assert!(matches!(
+            connect_imap(&f, "alice@example.com").await,
+            Err(PasswordConnectError::AccountExists)
+        ));
+        let address = email("alice@example.com");
+        let found = f.accounts.find_by_email(IMAP, &address).await;
+        let id = found.unwrap().unwrap();
+        assert_eq!(stored(&f, id).await, "first");
+    }
+
+    #[tokio::test]
+    async fn an_account_removed_during_the_login_is_not_added_again() {
+        let (f, password) = password_fixture();
+        let id = alice_imap(&f, &password).await;
+        let accounts = f.accounts.clone();
+        password.during(move || {
+            accounts.begin_removal_now(id);
+            let delete = accounts.delete(id);
+            futures_util::FutureExt::now_or_never(delete)
+                .unwrap()
+                .unwrap();
+        });
+        password.push(accepted("stored-b"));
+        assert!(matches!(
+            reconnect_imap(&f, id).await,
+            Err(PasswordConnectError::NotFound)
+        ));
+        assert!(f.accounts.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refusal_or_an_unknown_certificate_stores_nothing() {
+        let (f, password) = password_fixture();
+        let id = alice_imap(&f, &password).await;
+        for _ in 0..2 {
+            password.push(Err(ConnectFailure::CertificateUnknown {
+                fingerprint: "ab".into(),
+            }));
+            password.push(Err(ConnectFailure::LoginRefused));
+        }
+        let unknown = PasswordConnected::CertificateUnknown {
+            fingerprint: "ab".into(),
+        };
+        assert_eq!(connect_imap(&f, "bob@example.com").await.unwrap(), unknown);
+        assert!(matches!(
+            connect_imap(&f, "bob@example.com").await,
+            Err(PasswordConnectError::Refused(ConnectFailure::LoginRefused))
+        ));
+        assert_eq!(reconnect_imap(&f, id).await.unwrap(), unknown);
+        assert!(matches!(
+            reconnect_imap(&f, id).await,
+            Err(PasswordConnectError::Refused(ConnectFailure::LoginRefused))
+        ));
+        assert_eq!(f.accounts.list().await.unwrap().len(), 1);
+        assert_eq!(stored(&f, id).await, "stored-a");
+        assert_eq!(changed(&f), 1);
+    }
+
+    #[tokio::test]
+    async fn a_password_is_only_for_the_providers_that_take_one() {
+        let (f, password) = password_fixture();
+        for address in ["", "alice", "a\u{1}b@example.com"] {
+            assert!(matches!(
+                connect_imap(&f, address).await,
+                Err(PasswordConnectError::InvalidEmail)
+            ));
+        }
+        let gmail = f.connect("alice@example.com", "token-a").await;
+        assert!(matches!(
+            reconnect_imap(&f, gmail).await,
+            Err(PasswordConnectError::NotFound)
+        ));
+        let connect = ConnectWithPassword::new(f.deps.clone());
+        assert!(matches!(
+            connect
+                .execute(ProviderKind::Gmail, "bob@example.com", &login(), &actor())
+                .await,
+            Err(PasswordConnectError::ProviderNotConfigured)
+        ));
+        assert!(password.logins().is_empty());
+
+        let id = alice_imap(&f, &password).await;
+        assert!(matches!(
+            StartConnect::new(f.deps.clone())
+                .execute(IMAP, &actor())
+                .await,
+            Err(ConnectError::UsesPassword)
+        ));
+        assert!(matches!(
+            StartReconnect::new(f.deps.clone())
+                .execute(id, &actor())
+                .await,
+            Err(ConnectError::UsesPassword)
+        ));
     }
 
     #[tokio::test]

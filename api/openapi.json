@@ -104,7 +104,7 @@
             }
           },
           "422": {
-            "description": "Unknown provider (`invalid_request`), or no OAuth client configured for it (`provider_not_configured`)",
+            "description": "Unknown provider (`invalid_request`), no OAuth client configured for it (`provider_not_configured`), or a provider that takes a password (`provider_uses_password`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -115,6 +115,104 @@
           },
           "500": {
             "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/accounts/imap": {
+      "post": {
+        "summary": "Connects a new IMAP account: Proton Mail through Proton Mail Bridge, or\nany other IMAP mailbox. The login is tried once; the answer may take 30\nseconds.",
+        "operationId": "connect_imap_account",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectImapRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Connected, or the certificate to confirm: see `status`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImapConnectDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Address already connected (`account_exists`) or being removed (`account_removing`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Body is not JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed body or invalid field (`invalid_request`), user name or password refused (`login_refused`), or server without `STARTTLS` or `MOVE` (`server_unsupported`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The mail server cannot be reached or used now (`provider_unavailable`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -335,7 +433,7 @@
             }
           },
           "422": {
-            "description": "No OAuth client configured for its provider (`provider_not_configured`)",
+            "description": "No OAuth client configured for its provider (`provider_not_configured`), or a provider that takes a password (`provider_uses_password`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -346,6 +444,126 @@
           },
           "500": {
             "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/accounts/{id}/reconnect/imap": {
+      "post": {
+        "summary": "Gives an IMAP account a new login, whatever its status. Every field is\nneeded again: the refused ones are erased.",
+        "operationId": "reconnect_imap_account",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Account id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImapLoginDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Connected, or the certificate to confirm: see `status`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImapConnectDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown account, one being removed, or not an IMAP one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The removal started meanwhile (`account_removing`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Body is not JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed body or invalid field (`invalid_request`), user name or password refused (`login_refused`), or server without `STARTTLS` or `MOVE` (`server_unsupported`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The mail server cannot be reached or used now (`provider_unavailable`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1902,7 +2120,7 @@
           },
           "email": {
             "type": "string",
-            "description": "The address the provider granted, lowercased."
+            "description": "The address the provider granted, or for `imap` the one the user\ngave, lowercased."
           },
           "history": {
             "$ref": "#/components/schemas/HistoryDto",
@@ -2038,7 +2256,7 @@
             "items": {
               "$ref": "#/components/schemas/ProviderDto"
             },
-            "description": "The providers configured with OAuth on the server, by code; empty\nwhen none is: then no account can be connected."
+            "description": "The providers a new account can be connected to, by code: those with\nan OAuth client configured on the server, through\n`POST /accounts/connect`, and `imap`, through `POST /accounts/imap`."
           }
         }
       },
@@ -2302,6 +2520,26 @@
           }
         }
       },
+      "ConnectImapRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ImapLoginDto"
+          },
+          {
+            "type": "object",
+            "required": [
+              "email"
+            ],
+            "properties": {
+              "email": {
+                "type": "string",
+                "description": "The address of the mailbox. The server cannot verify it."
+              }
+            }
+          }
+        ],
+        "description": "A new IMAP account."
+      },
       "ConnectRequest": {
         "type": "object",
         "description": "The provider to connect a new account of.",
@@ -2379,6 +2617,12 @@
           "trusted_sender_exists",
           "trusted_sender_from_config",
           "provider_not_configured",
+          "provider_uses_password",
+          "login_refused",
+          "server_unsupported",
+          "provider_unavailable",
+          "account_exists",
+          "account_removing",
           "confirmation_required",
           "internal"
         ]
@@ -2665,6 +2909,124 @@
             "type": "boolean"
           }
         }
+      },
+      "ImapConnectDto": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "account_id",
+              "status"
+            ],
+            "properties": {
+              "account_id": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "connected"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "account_id",
+              "status"
+            ],
+            "properties": {
+              "account_id": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "reconnected"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The server's certificate is not trusted, or not the one given.\nNothing was sent to it and nothing is stored. Ask the user to compare\n`fingerprint` with the server's, then send the request again with it\nas `certificate`.",
+            "required": [
+              "fingerprint",
+              "status"
+            ],
+            "properties": {
+              "fingerprint": {
+                "type": "string",
+                "description": "The SHA-256 of the certificate, as 64 hexadecimal digits."
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "certificate_unknown"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Where the connection of an IMAP account stands."
+      },
+      "ImapLoginDto": {
+        "type": "object",
+        "description": "How to reach an IMAP mailbox.",
+        "required": [
+          "host",
+          "port",
+          "tls",
+          "username",
+          "password"
+        ],
+        "properties": {
+          "authserv_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The server name whose `Authentication-Results` headers are believed.\nWithout it, no sender of a generic mailbox passes DMARC. Not needed\nfor Proton Mail."
+          },
+          "certificate": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The SHA-256 of the only certificate to accept, as 64 hexadecimal\ndigits: the `fingerprint` the user confirmed. Leave it out for the\nusual verification."
+          },
+          "host": {
+            "type": "string",
+            "description": "As the server reaches it: for Proton Mail Bridge, the machine it\nruns on."
+          },
+          "password": {
+            "type": "string",
+            "format": "password",
+            "description": "For Proton Mail Bridge, the password Bridge shows, not Proton's."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "tls": {
+            "$ref": "#/components/schemas/ImapTlsDto"
+          },
+          "username": {
+            "type": "string"
+          }
+        }
+      },
+      "ImapTlsDto": {
+        "type": "string",
+        "description": "How the connection to the mail server is encrypted. It always is.",
+        "enum": [
+          "tls",
+          "starttls"
+        ]
       },
       "JobDto": {
         "type": "object",

@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use async_imap::error::Error;
 use async_imap::imap_proto::{
-    AttributeValue, MailboxDatum, NameAttribute, Response, ResponseCode, Status,
+    AttributeValue, Capability, MailboxDatum, NameAttribute, Response, ResponseCode, Status,
+    rfc4315::UidSetMember,
 };
 use async_imap::{Client, Session};
 use async_trait::async_trait;
@@ -19,8 +20,8 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use crate::error::{failed, rejected, unavailable};
-use crate::folders::{RawFolder, Role};
-use crate::settings::{ImapSettings, TlsMode};
+use crate::folders::{RawFolder, Role, ToolLabel};
+use crate::settings::{Fingerprint, ImapSettings, TlsMode};
 use crate::tls::{self, TlsFailure};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -45,7 +46,31 @@ pub(crate) struct Greeted {
 /// Opens connections; tests give their own.
 #[async_trait]
 pub(crate) trait Dial: Send + Sync {
-    async fn dial(&self, settings: &ImapSettings) -> Result<Greeted, MailProviderError>;
+    async fn dial(&self, settings: &ImapSettings) -> Result<Greeted, DialError>;
+}
+
+/// Why there is no connection.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DialError {
+    /// The server's certificate is not the one to accept: this one, when it
+    /// showed any.
+    Certificate(Option<Fingerprint>),
+    Other(MailProviderError),
+}
+
+impl From<MailProviderError> for DialError {
+    fn from(error: MailProviderError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<DialError> for MailProviderError {
+    fn from(error: DialError) -> Self {
+        match error {
+            DialError::Certificate(_) => unavailable("imap_certificate_refused"),
+            DialError::Other(error) => error,
+        }
+    }
 }
 
 /// Opens an encrypted connection over TCP.
@@ -53,14 +78,14 @@ pub(crate) struct Network;
 
 #[async_trait]
 impl Dial for Network {
-    async fn dial(&self, settings: &ImapSettings) -> Result<Greeted, MailProviderError> {
+    async fn dial(&self, settings: &ImapSettings) -> Result<Greeted, DialError> {
         timeout(CONNECT_TIMEOUT, dial(settings))
             .await
             .map_err(|_| unavailable("imap_timeout"))?
     }
 }
 
-async fn dial(settings: &ImapSettings) -> Result<Greeted, MailProviderError> {
+async fn dial(settings: &ImapSettings) -> Result<Greeted, DialError> {
     let tcp = TcpStream::connect((settings.host.as_str(), settings.port))
         .await
         .map_err(|_| unavailable("imap_unreachable"))?;
@@ -69,7 +94,7 @@ async fn dial(settings: &ImapSettings) -> Result<Greeted, MailProviderError> {
     tcp.set_nodelay(true)
         .map_err(|_| unavailable("imap_unreachable"))?;
     match settings.tls {
-        TlsMode::Tls => greet(encrypt(tcp, settings).await?).await,
+        TlsMode::Tls => Ok(greet(encrypt(tcp, settings).await?).await?),
         TlsMode::StartTls => {
             let mut client = Client::new(tcp);
             let bridge = greeting(&mut client).await?;
@@ -78,7 +103,7 @@ async fn dial(settings: &ImapSettings) -> Result<Greeted, MailProviderError> {
                 .await
                 .map_err(|error| match error {
                     Error::No(_) | Error::Bad(_) => rejected("imap_starttls_missing"),
-                    error => CommandError::from(error).into(),
+                    error => MailProviderError::from(CommandError::from(error)),
                 })?;
             // What came before TLS is dropped with the client: nothing
             // sent in clear can pass for an answer.
@@ -91,14 +116,11 @@ async fn dial(settings: &ImapSettings) -> Result<Greeted, MailProviderError> {
     }
 }
 
-async fn encrypt(
-    tcp: TcpStream,
-    settings: &ImapSettings,
-) -> Result<Box<dyn Stream>, MailProviderError> {
+async fn encrypt(tcp: TcpStream, settings: &ImapSettings) -> Result<Box<dyn Stream>, DialError> {
     match tls::connect(tcp, &settings.host, settings.certificate).await {
         Ok(stream) => Ok(Box::new(stream)),
-        Err(TlsFailure::Certificate) => Err(unavailable("imap_certificate_refused")),
-        Err(TlsFailure::Transport) => Err(unavailable("imap_unreachable")),
+        Err(TlsFailure::Certificate(shown)) => Err(DialError::Certificate(shown)),
+        Err(TlsFailure::Transport) => Err(unavailable("imap_unreachable").into()),
     }
 }
 
@@ -142,6 +164,8 @@ pub(crate) struct Opened {
     pub uid_validity: u32,
     pub uid_next: Option<u32>,
     pub exists: u32,
+    /// Whether a client may create keywords there. Told by `SELECT` only.
+    pub takes_keywords: bool,
 }
 
 /// A connection after the login.
@@ -166,7 +190,8 @@ impl Connection {
                 broken: false,
                 opened: None,
             }),
-            Ok(Err((Error::No(text), _))) => Err(LoginFailure::Refused(text)),
+            // `BAD`: the server cannot take these credentials.
+            Ok(Err((Error::No(text) | Error::Bad(text), _))) => Err(LoginFailure::Refused(text)),
             Ok(Err((error, _))) => Err(LoginFailure::Other(CommandError::from(error).into())),
             Err(_) => Err(LoginFailure::Other(unavailable("imap_timeout"))),
         }
@@ -177,7 +202,7 @@ impl Connection {
     /// The crate's own `LIST`, `SEARCH`, `FETCH` and `NOOP` stop at the end
     /// of the stream or at a refusal as if the answer were whole: a lost
     /// connection would read as an empty mailbox. Here only a tagged `OK`
-    /// ends an answer.
+    /// ends an answer; `on` gets that one too, for its code.
     async fn run(
         &mut self,
         command: &str,
@@ -190,14 +215,18 @@ impl Connection {
             let tag = session.run_command(command).await?;
             loop {
                 let answer = session.read_response().await?;
-                match answer.as_ref().ok_or(CommandError::Lost)?.parsed() {
+                let answer = answer.as_ref().ok_or(CommandError::Lost)?.parsed();
+                match answer {
                     Response::Done {
                         tag: done,
                         status,
                         outcome,
                     } if *done == tag => {
                         return match status {
-                            Status::Ok => Ok(()),
+                            Status::Ok => {
+                                on(answer);
+                                Ok(())
+                            }
                             // The crate leaves the codes it does not know in
                             // the text.
                             Status::No
@@ -226,6 +255,11 @@ impl Connection {
         result
     }
 
+    /// Makes the next read open its folder again.
+    pub(crate) fn forget(&mut self) {
+        self.opened = None;
+    }
+
     pub(crate) async fn noop(&mut self) -> Result<(), MailProviderError> {
         Ok(self.run("NOOP", |_| {}).await?)
     }
@@ -249,39 +283,39 @@ impl Connection {
         Ok(folders)
     }
 
-    /// Whether the server lets a client create keywords in `mailbox`.
-    /// Selected, not examined: a mailbox opened read-only may announce no
-    /// permanent flag at all.
-    pub(crate) async fn takes_keywords(
-        &mut self,
-        mailbox: &str,
-    ) -> Result<bool, MailProviderError> {
-        self.opened = None;
-        let mut takes = false;
-        self.run(&format!("SELECT {}", mailbox_name(mailbox)?), |answer| {
-            if let Some(ResponseCode::PermanentFlags(flags)) = code(answer) {
-                takes = flags.iter().any(|flag| flag == "\\*");
-            }
-        })
-        .await?;
-        Ok(takes)
-    }
-
     /// Opens `mailbox` read-only, again if it is already open: that is how
     /// new mail shows.
     pub(crate) async fn examine(&mut self, mailbox: &str) -> Result<Opened, MailProviderError> {
+        let opened = self.open("EXAMINE", mailbox).await?;
+        self.opened = Some((mailbox.to_owned(), opened.clone()));
+        Ok(opened)
+    }
+
+    /// Opens `mailbox` to write in it. Not kept as the open one: the next
+    /// read opens it again, and sees what the write did. A mailbox opened
+    /// read-only may announce no permanent flag at all: only this tells
+    /// whether it takes keywords.
+    pub(crate) async fn select(&mut self, mailbox: &str) -> Result<Opened, MailProviderError> {
+        self.open("SELECT", mailbox).await
+    }
+
+    async fn open(&mut self, verb: &str, mailbox: &str) -> Result<Opened, MailProviderError> {
         self.opened = None;
-        let command = format!("EXAMINE {}", mailbox_name(mailbox)?);
+        let command = format!("{verb} {}", mailbox_name(mailbox)?);
         let (mut uid_validity, mut uid_next, mut exists) = (None, None, None);
-        let examined = self
+        let mut takes_keywords = false;
+        let opened = self
             .run(&command, |answer| match (answer, code(answer)) {
                 (_, Some(ResponseCode::UidValidity(value))) => uid_validity = Some(*value),
                 (_, Some(ResponseCode::UidNext(value))) => uid_next = Some(*value),
+                (_, Some(ResponseCode::PermanentFlags(flags))) => {
+                    takes_keywords = flags.iter().any(|flag| flag == "\\*");
+                }
                 (Response::MailboxData(MailboxDatum::Exists(value)), _) => exists = Some(*value),
                 _ => {}
             })
             .await;
-        if matches!(examined, Err(CommandError::No)) {
+        if matches!(opened, Err(CommandError::No)) {
             // Also the answer of a server in trouble, Bridge included. Only
             // the list tells that the folder is gone.
             let listed = self.folders().await?;
@@ -289,14 +323,13 @@ impl Connection {
                 return Err(MailProviderError::NotFound);
             }
         }
-        examined?;
-        let opened = Opened {
+        opened?;
+        Ok(Opened {
             uid_validity: uid_validity.ok_or_else(|| failed("imap_uidvalidity_missing"))?,
             uid_next,
             exists: exists.ok_or(CommandError::Unreadable)?,
-        };
-        self.opened = Some((mailbox.to_owned(), opened.clone()));
-        Ok(opened)
+            takes_keywords,
+        })
     }
 
     /// Opens `mailbox` unless it is the one open.
@@ -336,6 +369,116 @@ impl Connection {
         // A server may add news of mails that were not asked for.
         mails.retain(|uid, _| uids.binary_search(uid).is_ok());
         Ok(mails)
+    }
+
+    /// Whether the server has `MOVE` (RFC 6851).
+    pub(crate) async fn can_move(&mut self) -> Result<bool, MailProviderError> {
+        let mut can = false;
+        self.run("CAPABILITY", |answer| {
+            if let Response::Capabilities(all) = answer {
+                can |= all.iter().any(
+                    |one| matches!(one, Capability::Atom(name) if name.eq_ignore_ascii_case("MOVE")),
+                );
+            }
+        })
+        .await?;
+        Ok(can)
+    }
+
+    /// Makes the folder `name`, and subscribes to it, for the clients that
+    /// show only those. `false` when the server refused: it may be there
+    /// already.
+    pub(crate) async fn create(&mut self, name: &str) -> Result<bool, MailProviderError> {
+        let name = mailbox_name(name)?;
+        match self.run(&format!("CREATE {name}"), |_| {}).await {
+            Ok(()) => {}
+            Err(CommandError::No | CommandError::Forbidden | CommandError::Bad) => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        match self.run(&format!("SUBSCRIBE {name}"), |_| {}).await {
+            Ok(()) | Err(CommandError::No | CommandError::Forbidden | CommandError::Bad) => {
+                Ok(true)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Moves the mail `uid` of the selected mailbox to `target`, and gives
+    /// its `UIDVALIDITY` and UID there. Sent once: when the outcome is
+    /// unknown, `Unavailable`.
+    pub(crate) async fn move_mail(
+        &mut self,
+        uid: u32,
+        target: &str,
+    ) -> Result<(u32, u32), MailProviderError> {
+        self.transfer("MOVE", uid, target).await
+    }
+
+    /// Copies the mail `uid` of the selected mailbox to `label`, as
+    /// [`move_mail`](Self::move_mail) moves it.
+    pub(crate) async fn copy_mail(
+        &mut self,
+        uid: u32,
+        label: &ToolLabel,
+    ) -> Result<(u32, u32), MailProviderError> {
+        self.transfer("COPY", uid, label.name()).await
+    }
+
+    async fn transfer(
+        &mut self,
+        verb: &str,
+        uid: u32,
+        target: &str,
+    ) -> Result<(u32, u32), MailProviderError> {
+        let command = format!("UID {verb} {uid} {}", mailbox_name(target)?);
+        let mut new = None;
+        let done = self
+            .run(&command, |answer| {
+                if let Some(ResponseCode::CopyUid(validity, from, to)) = code(answer)
+                    && only(from) == Some(uid)
+                {
+                    new = only(to).map(|to| (*validity, to));
+                }
+            })
+            .await;
+        match done {
+            // `OK` is also the answer for a mail that is gone.
+            Ok(()) => new.ok_or_else(|| unavailable("imap_move_unconfirmed")),
+            Err(CommandError::Unreadable) => Err(unavailable("imap_move_unconfirmed")),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Adds `flags` to the mail `uid` of the selected mailbox, or takes them
+    /// off.
+    pub(crate) async fn store(
+        &mut self,
+        uid: u32,
+        add: bool,
+        flags: &str,
+    ) -> Result<(), MailProviderError> {
+        let sign = if add { '+' } else { '-' };
+        let command = format!("UID STORE {uid} {sign}FLAGS.SILENT ({flags})");
+        Ok(self.run(&command, |_| {}).await?)
+    }
+
+    /// Takes the mail `uid` out of one of the tool's labels. The only
+    /// `EXPUNGE` of the adapter: on Bridge it removes the label, and the
+    /// mail stays where it is. `NotFound` when the label is no longer the
+    /// one `uid` is of.
+    pub(crate) async fn unlabel(
+        &mut self,
+        label: &ToolLabel,
+        validity: u32,
+        uid: u32,
+    ) -> Result<(), MailProviderError> {
+        if self.select(label.name()).await?.uid_validity != validity {
+            return Err(MailProviderError::NotFound);
+        }
+        self.store(uid, true, "\\Deleted").await?;
+        Ok(self.run(&format!("UID EXPUNGE {uid}"), |_| {}).await?)
     }
 
     async fn fetch_set(
@@ -433,7 +576,11 @@ impl From<Error> for CommandError {
 
 impl From<std::io::Error> for CommandError {
     /// The crate reports an answer it cannot parse as an `Other` error.
+    /// So does TLS, for an alert of the server: the connection is over.
     fn from(error: std::io::Error) -> Self {
+        if error.get_ref().is_some_and(|e| e.is::<rustls::Error>()) {
+            return Self::Lost;
+        }
         match error.kind() {
             std::io::ErrorKind::Other | std::io::ErrorKind::InvalidData => Self::Unreadable,
             _ => Self::Lost,
@@ -456,10 +603,10 @@ impl From<CommandError> for MailProviderError {
     }
 }
 
-/// The code of an untagged status answer.
+/// The code of a status answer.
 fn code<'a>(answer: &'a Response<'_>) -> Option<&'a ResponseCode<'a>> {
     match answer {
-        Response::Data { outcome, .. } => outcome.code.as_ref(),
+        Response::Data { outcome, .. } | Response::Done { outcome, .. } => outcome.code.as_ref(),
         _ => None,
     }
 }
@@ -515,6 +662,15 @@ fn role(attribute: &NameAttribute<'_>) -> Option<Role> {
     }
 }
 
+/// The UID of a set that holds a single one.
+fn only(set: &[UidSetMember]) -> Option<u32> {
+    match set {
+        [UidSetMember::Uid(uid)] => Some(*uid),
+        [UidSetMember::UidRange(range)] if range.start() == range.end() => Some(*range.start()),
+        _ => None,
+    }
+}
+
 /// Sorted UIDs as an IMAP set: `1:3,7`.
 fn uid_set(uids: &[u32]) -> String {
     let mut ranges: Vec<(u32, u32)> = Vec::new();
@@ -552,7 +708,6 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
-    use crate::settings::Fingerprint;
     use ports::Secret;
 
     const BRIDGE: &str = "* OK [CAPABILITY IMAP4rev1] Bridge - gluon session ID 7\r\n";
@@ -598,7 +753,8 @@ mod tests {
     }
 
     async fn refused(settings: &ImapSettings) -> MailProviderError {
-        Network.dial(settings).await.err().expect("a refusal")
+        let error = Network.dial(settings).await.err().expect("a refusal");
+        error.into()
     }
 
     #[tokio::test]
@@ -622,6 +778,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_that_cannot_be_used_is_unavailable() {
+        let (mut settings, _) = starttls(BRIDGE, "OK go").await;
+        let print = settings.certificate.replace(Fingerprint([7; 32]));
+        let error = Network.dial(&settings).await.err();
+        assert_eq!(error, Some(DialError::Certificate(print)));
         let (mut settings, _) = starttls(BRIDGE, "OK go").await;
         settings.certificate = Some(Fingerprint([7; 32]));
         assert_eq!(
@@ -659,6 +819,22 @@ mod tests {
         ] {
             assert_eq!(unescaped(given), name);
         }
+    }
+
+    #[test]
+    fn a_tls_alert_is_a_lost_connection() {
+        use std::io::{Error, ErrorKind::InvalidData};
+        let alert = rustls::Error::AlertReceived(rustls::AlertDescription::InternalError);
+        let error = CommandError::from(Error::new(InvalidData, alert));
+        assert_eq!(
+            MailProviderError::from(error),
+            unavailable("imap_unreachable")
+        );
+        let error = CommandError::from(Error::new(InvalidData, "garbage"));
+        assert_eq!(
+            MailProviderError::from(error),
+            failed("imap_response_unreadable")
+        );
     }
 
     #[test]

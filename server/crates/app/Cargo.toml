@@ -25,6 +25,7 @@ futures-util.workspace = true
 getrandom.workspace = true
 gmail.workspace = true
 http-api.workspace = true
+imap-mail.workspace = true
 outlook.workspace = true
 ports.workspace = true
 sqlite.workspace = true
@@ -36,9 +37,11 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 application = { workspace = true, features = ["testing"] }
 cargo_metadata = "0.23"
+log = "0.4"
 sqlx.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tracing-log = "0.2"
 
 [lints]
 workspace = true

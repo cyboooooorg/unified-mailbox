@@ -6,14 +6,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
-use domain::{AccountId, Location, MessageKey, ProviderMailId, TagKey};
+use domain::{AccountId, FolderPath, Location, MessageKey, Move, ProviderMailId, TagKey};
 use ports::{
-    Clock, CredentialsSink, ListScope, MailConnector, MailProvider, MailProviderError,
-    ProviderCredentials, RepositoryError, Secret,
+    Clock, ConnectFailure, CredentialsSink, ListScope, MailConnector, MailProvider,
+    MailProviderError, PasswordConnector, PasswordLogin, ProviderCredentials, RepositoryError,
+    Secret, ServerTls,
 };
 
 use crate::fake::{FakeFolder, FakeServer, Fault, State};
-use crate::{ImapConnector, ImapSettings, TlsMode};
+use crate::{Fingerprint, ImapConnector, ImapSettings, TlsMode};
 
 const NOW: &str = "2026-12-23T12:00:00Z";
 const TODAY: &str = "2026-12-23T10:00:00Z";
@@ -677,23 +678,945 @@ async fn bridge_folders_are_read_again_only_for_what_changed() {
     assert_eq!(tagged().await, [("work".to_owned(), expected)]);
 }
 
-// --- writes ----------------------------------------------------------------
+// --- moves -----------------------------------------------------------------
+
+fn path(text: &str) -> FolderPath {
+    FolderPath::parse(text).unwrap()
+}
+
+fn rejected(detail: &str) -> MailProviderError {
+    MailProviderError::Rejected {
+        detail: detail.into(),
+    }
+}
+
+/// The UIDs in a folder.
+fn uids(env: &Env, name: &str) -> Vec<u32> {
+    env.server
+        .with(|s| s.folder(name).mails.iter().map(|m| m.uid).collect())
+}
 
 #[tokio::test]
-async fn writes_are_refused_for_now_without_a_command() {
+async fn a_move_is_one_command_and_gives_the_new_id() {
+    for (env, clients) in [(generic(), "Clients"), (bridge(), "Folders/Clients")] {
+        env.server.add("INBOX", &["\\Seen"], TODAY, &mail(1));
+        env.server.add(clients, &[], TODAY, &mail(2));
+        let provider = env.open().await;
+        let moved = provider
+            .move_to(
+                &id("100:1:INBOX"),
+                &Location::Inbox,
+                &Move::Folder(path("Clients")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved, id(&format!("105:2:{clients}")));
+        assert_eq!(uids(&env, "INBOX"), [0u32; 0]);
+        assert_eq!(env.server.commands("UID MOVE"), 1);
+        assert_eq!(env.server.commands("UID EXPUNGE"), 0);
+        let fetched = provider.fetch(&moved).await.unwrap();
+        assert_eq!(fetched.meta.location, Location::Folder(path("Clients")));
+    }
+}
+
+#[tokio::test]
+async fn each_place_has_its_folder_and_never_a_subfolder() {
     let env = generic();
+    env.server.with(|s| {
+        s.folders.insert(0, folder("Junk/Old", ""));
+        s.folders.push(folder("Archive", "\\Archive"));
+    });
+    let provider = env.open().await;
+    for (to, place) in [
+        (Move::Junk, "Junk"),
+        (Move::Trash, "Trash"),
+        (Move::Archive, "Archive"),
+    ] {
+        env.server.add("INBOX", &[], TODAY, &mail(1));
+        let uid = uids(&env, "INBOX")[0];
+        let moved = provider
+            .move_to(&id(&format!("100:{uid}:INBOX")), &Location::Inbox, &to)
+            .await
+            .unwrap();
+        assert!(moved.as_str().ends_with(&format!(":{place}")), "{moved:?}");
+        let back = provider
+            .move_to(&moved, &Location::Junk, &Move::Inbox)
+            .await;
+        assert!(back.unwrap().as_str().ends_with(":INBOX"));
+        env.server.with(|s| s.folder("INBOX").mails.clear());
+    }
+}
+
+#[tokio::test]
+async fn a_mail_already_there_or_gone_is_not_moved() {
+    let env = generic();
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    env.server.add("INBOX", &["\\Deleted"], TODAY, &mail(2));
     let provider = env.open().await;
     let one = id("100:1:INBOX");
-    let refused = Err(MailProviderError::Rejected {
-        detail: "imap_write_unsupported".into(),
-    });
-    assert_eq!(provider.set_read(&one, true).await, refused);
-    assert_eq!(provider.set_locked(&one, true).await, refused);
-    assert_eq!(provider.set_tag(&one, None).await, refused);
-    let moved = provider
-        .move_to(&one, &Location::Inbox, &domain::Move::Trash)
+    let stay = provider.move_to(&one, &Location::Junk, &Move::Inbox).await;
+    assert_eq!(stay.unwrap(), one);
+    for gone in [
+        "100:2:INBOX",
+        "100:9:INBOX",
+        "7:1:INBOX",
+        "100:1:Nowhere",
+        "x",
+    ] {
+        let moved = provider
+            .move_to(&id(gone), &Location::Inbox, &Move::Folder(path("New")))
+            .await;
+        assert_eq!(moved.unwrap_err(), MailProviderError::NotFound, "{gone}");
+    }
+    assert_eq!(env.server.commands("UID MOVE"), 0);
+    assert_eq!(env.server.commands("CREATE"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_move_whose_outcome_is_unknown_is_unavailable_and_sent_once() {
+    for (fault, detail, done) in [
+        (Fault::Drop, "imap_unreachable", false),
+        (Fault::DropAfter, "imap_unreachable", true),
+        (Fault::Stall, "imap_timeout", false),
+        (Fault::GarbageAfter, "imap_move_unconfirmed", true),
+        // Bridge, for a mail another session moved meanwhile.
+        (Fault::Nothing, "imap_move_unconfirmed", false),
+        // Bridge, when Proton failed halfway.
+        (Fault::No, "imap_no", false),
+    ] {
+        let env = generic();
+        env.server.add("INBOX", &[], TODAY, &mail(1));
+        env.server.with(|s| s.fault = Some(("UID MOVE", fault)));
+        let provider = env.open().await;
+        let one = id("100:1:INBOX");
+        let moved = provider.move_to(&one, &Location::Inbox, &Move::Trash).await;
+        assert_eq!(moved.unwrap_err(), unavailable(detail), "{fault:?}");
+        assert_eq!(env.server.commands("UID MOVE"), 1, "{fault:?}");
+        // What the application asks next tells what happened.
+        let found = provider.locate(&one, Some(&key(1))).await.unwrap();
+        let expected = if done { "103:1:Trash" } else { "100:1:INBOX" };
+        assert_eq!(found.id, id(expected), "{fault:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_move_without_copyuid_is_not_taken_as_done() {
+    let env = generic();
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    env.server.with(|s| s.no_copy_uid = true);
+    let provider = env.open().await;
+    let one = id("100:1:INBOX");
+    let moved = provider.move_to(&one, &Location::Inbox, &Move::Trash).await;
+    assert_eq!(moved.unwrap_err(), unavailable("imap_move_unconfirmed"));
+    let found = provider.locate(&one, Some(&key(1))).await.unwrap();
+    assert_eq!(found.location, Location::Trash);
+}
+
+#[tokio::test]
+async fn a_refused_move_is_final() {
+    let env = generic();
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    env.server
+        .with(|s| s.fault = Some(("UID MOVE", Fault::Bad)));
+    let moved = env
+        .open()
+        .await
+        .move_to(&id("100:1:INBOX"), &Location::Inbox, &Move::Trash)
         .await;
-    assert_eq!(moved.map(|_| ()), refused);
+    assert_eq!(
+        moved.unwrap_err(),
+        MailProviderError::Failed {
+            detail: "imap_bad".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_missing_folder_is_made_level_by_level_before_the_move() {
+    for (env, root) in [(generic(), ""), (bridge(), "Folders/")] {
+        env.server.add("INBOX", &[], TODAY, &mail(1));
+        let provider = env.open().await;
+        let to = Move::Folder(path("Clients/Été & fils/2026"));
+        let moved = provider
+            .move_to(&id("100:1:INBOX"), &Location::Inbox, &to)
+            .await
+            .unwrap();
+        let made: Vec<String> = env.server.with(|s| {
+            let made = s.commands.iter().filter_map(|c| c.strip_prefix("CREATE "));
+            made.map(str::to_owned).collect()
+        });
+        let level = format!("{root}Clients/&AMk-t&AOk- &- fils");
+        assert_eq!(made, [format!("\"{level}\""), format!("\"{level}/2026\"")]);
+        assert_eq!(env.server.commands("SUBSCRIBE"), 2);
+        let place = provider.fetch(&moved).await.unwrap().meta.location;
+        assert_eq!(place, Location::Folder(path("Clients/Été & fils/2026")));
+    }
+}
+
+#[tokio::test]
+async fn a_new_folder_goes_under_inbox_where_all_the_others_are() {
+    let env = Env::new(FakeServer::new(
+        false,
+        &[("INBOX", ""), ("INBOX/Trash", "\\Trash")],
+    ));
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    let to = Move::Folder(path("Clients"));
+    let moved = env
+        .open()
+        .await
+        .move_to(&id("100:1:INBOX"), &Location::Inbox, &to)
+        .await;
+    assert_eq!(moved.unwrap(), id("102:1:INBOX/Clients"));
+}
+
+#[tokio::test]
+async fn only_archive_is_made_among_the_special_folders() {
+    let env = Env::new(FakeServer::new(false, &[("INBOX", "")]));
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    let provider = env.open().await;
+    let one = id("100:1:INBOX");
+    for to in [Move::Junk, Move::Trash] {
+        let moved = provider.move_to(&one, &Location::Inbox, &to).await;
+        assert_eq!(moved.unwrap_err(), rejected("imap_folder_missing"));
+    }
+    assert_eq!(env.server.commands("CREATE"), 0);
+    let moved = provider
+        .move_to(&one, &Location::Inbox, &Move::Archive)
+        .await;
+    assert_eq!(moved.unwrap(), id("101:1:Archive"));
+
+    // Two folders look like the archive: neither is, and no third is made.
+    let env = Env::new(FakeServer::new(
+        false,
+        &[("INBOX", ""), ("Archives", ""), ("archive", "")],
+    ));
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    let provider = env.open().await;
+    let moved = provider
+        .move_to(&one, &Location::Inbox, &Move::Archive)
+        .await;
+    assert_eq!(moved.unwrap_err(), rejected("imap_folder_missing"));
+    assert_eq!(env.server.commands("CREATE"), 0);
+}
+
+#[tokio::test]
+async fn a_folder_that_cannot_be_made_stops_the_move() {
+    let env = generic();
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    env.server.with(|s| s.fault = Some(("CREATE", Fault::No)));
+    let provider = env.open().await;
+    let to = Move::Folder(path("New"));
+    let one = id("100:1:INBOX");
+    let moved = provider.move_to(&one, &Location::Inbox, &to).await;
+    assert_eq!(moved.unwrap_err(), unavailable("imap_no"));
+    // Another client made it just before.
+    env.server.with(|s| {
+        s.meanwhile = Some((
+            "CREATE".into(),
+            Box::new(|s| s.folders.push(folder("New", ""))),
+        ));
+    });
+    let moved = provider.move_to(&one, &Location::Inbox, &to).await;
+    assert_eq!(moved.unwrap(), id("900:1:New"));
+}
+
+#[tokio::test]
+async fn a_folder_removed_since_it_was_listed_is_made_at_the_next_try() {
+    let env = generic();
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    let provider = env.open().await;
+    provider.folders().await.unwrap();
+    env.server
+        .with(|s| s.folders.retain(|f| f.name != "Clients"));
+    let to = Move::Folder(path("Clients"));
+    let one = id("100:1:INBOX");
+    let moved = provider.move_to(&one, &Location::Inbox, &to).await;
+    assert_eq!(moved.unwrap_err(), unavailable("imap_no"));
+    assert_eq!(env.server.commands("UID MOVE"), 1);
+    assert!(provider.move_to(&one, &Location::Inbox, &to).await.is_ok());
+}
+
+#[tokio::test]
+async fn two_sessions_moving_one_mail_send_one_move() {
+    // Tried on real servers: two moves at once leave two copies on Dovecot,
+    // and none in any folder on Bridge.
+    for env in [generic(), bridge()] {
+        env.server.add("INBOX", &[], TODAY, &mail(1));
+        let (a, b) = (env.open().await, env.open().await);
+        let one = id("100:1:INBOX");
+        let to = Move::Folder(path("Clients"));
+        let (x, y) = tokio::join!(
+            a.move_to(&one, &Location::Inbox, &to),
+            b.move_to(&one, &Location::Inbox, &to)
+        );
+        assert_eq!(env.server.commands("UID MOVE"), 1);
+        assert_eq!([&x, &y].iter().filter(|r| r.is_ok()).count(), 1);
+        assert!([x, y].contains(&Err(MailProviderError::NotFound)));
+        for provider in [a, b] {
+            let found = provider.locate(&one, Some(&key(1))).await.unwrap();
+            assert_eq!(found.location, Location::Folder(path("Clients")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_session_sees_at_once_what_another_wrote() {
+    let env = bridge();
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    let (a, b) = (env.open().await, env.open().await);
+    let one = id("100:1:INBOX");
+    assert_eq!(b.fetch(&one).await.unwrap().tag, None);
+    a.set_tag(&one, Some(&tag("work"))).await.unwrap();
+    a.set_locked(&one, true).await.unwrap();
+    // Not from the folder and the labels it read before.
+    let examined = env.server.commands("EXAMINE \"INBOX\"");
+    let mail = b.fetch(&one).await.unwrap();
+    assert_eq!(
+        (mail.tag.as_deref(), mail.meta.locked),
+        (Some("work"), true)
+    );
+    assert_eq!(env.server.commands("EXAMINE \"INBOX\""), examined + 1);
+}
+
+#[tokio::test]
+async fn a_lookup_opens_the_folder_again() {
+    let env = generic();
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    let provider = env.open().await;
+    for examined in [1, 2] {
+        let found = provider.locate(&id("100:1:INBOX"), None).await;
+        assert!(found.is_ok());
+        assert_eq!(env.server.commands("EXAMINE"), examined);
+    }
+}
+
+#[tokio::test]
+async fn a_copyuid_of_another_mail_proves_nothing() {
+    let env = generic();
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    env.server.with(|s| s.other_copy_uid = true);
+    let moved = env
+        .open()
+        .await
+        .move_to(&id("100:1:INBOX"), &Location::Inbox, &Move::Trash)
+        .await;
+    assert_eq!(moved.unwrap_err(), unavailable("imap_move_unconfirmed"));
+}
+
+#[tokio::test]
+async fn a_read_state_written_by_one_session_is_seen_by_the_other() {
+    let env = generic();
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    let (a, b) = (env.open().await, env.open().await);
+    let one = id("100:1:INBOX");
+    b.fetch(&one).await.unwrap();
+    a.set_read(&one, true).await.unwrap();
+    let examined = env.server.commands("EXAMINE \"INBOX\"");
+    assert_eq!(b.fetch(&one).await.unwrap().meta.is_read, Some(true));
+    assert_eq!(env.server.commands("EXAMINE \"INBOX\""), examined + 1);
+}
+
+#[tokio::test]
+async fn a_refused_subscription_does_not_stop_the_move() {
+    let env = generic();
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    env.server
+        .with(|s| s.fault = Some(("SUBSCRIBE", Fault::No)));
+    let to = Move::Folder(path("New"));
+    let provider = env.open().await;
+    let moved = provider
+        .move_to(&id("100:1:INBOX"), &Location::Inbox, &to)
+        .await;
+    assert!(moved.is_ok(), "{moved:?}");
+}
+
+#[tokio::test]
+async fn a_folder_made_since_the_last_list_is_found() {
+    let env = generic();
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    let (moving, writing) = (env.open().await, env.open().await);
+    moving.folders().await.unwrap();
+    writing.folders().await.unwrap();
+    env.server.with(|s| s.folders.push(folder("New", "")));
+    env.server.add("New", &[], TODAY, &mail(2));
+    assert_eq!(writing.set_read(&id("900:1:New"), true).await, Ok(()));
+    let to = Move::Folder(path("New"));
+    let moved = moving
+        .move_to(&id("100:1:INBOX"), &Location::Inbox, &to)
+        .await;
+    assert_eq!(moved.unwrap(), id("900:2:New"));
+    assert_eq!(env.server.commands("CREATE"), 0);
+}
+
+#[tokio::test]
+async fn a_folder_the_user_may_not_open_takes_no_write() {
+    let env = Env::new(FakeServer::new(
+        false,
+        &[("INBOX", ""), ("Shared", "\\Forbidden")],
+    ));
+    let provider = env.open().await;
+    assert_eq!(
+        provider.set_read(&id("101:1:Shared"), true).await,
+        Err(MailProviderError::NotFound)
+    );
+}
+
+// --- writing tags, lock and read state -------------------------------------
+
+fn tag(name: &str) -> TagKey {
+    TagKey::from_stored(name).unwrap()
+}
+
+const LOCK: &str = "Labels/Mailbot: Verrouill&AOk-";
+
+#[tokio::test]
+async fn keywords_are_replaced_and_leave_the_others() {
+    let env = generic();
+    env.server.add(
+        "INBOX",
+        &["\\Seen", "$Forwarded", "mailbot-shop", "MailbotLocked"],
+        TODAY,
+        &mail(1),
+    );
+    let provider = env.open().await;
+    let one = id("100:1:INBOX");
+    let state = async || {
+        let got = provider.fetch(&one).await.unwrap();
+        (got.tag, got.meta.locked, got.meta.is_read == Some(true))
+    };
+    provider.set_tag(&one, Some(&tag("work"))).await.unwrap();
+    assert_eq!(state().await, (Some("work".into()), true, true));
+    provider.set_locked(&one, false).await.unwrap();
+    provider.set_read(&one, false).await.unwrap();
+    assert_eq!(state().await, (Some("work".into()), false, false));
+    provider.set_tag(&one, None).await.unwrap();
+    provider.set_locked(&one, true).await.unwrap();
+    provider.set_read(&one, true).await.unwrap();
+    assert_eq!(state().await, (None, true, true));
+    let flags = env
+        .server
+        .with(|s| s.folder("INBOX").mails[0].flags.clone());
+    assert!(flags.contains(&"$Forwarded".to_owned()));
+    assert_eq!(env.server.commands("UID EXPUNGE"), 0);
+}
+
+#[tokio::test]
+async fn a_server_without_keywords_lets_the_sorting_go_on() {
+    let env = generic();
+    env.server.with(|s| s.keywords = false);
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    let provider = env.open().await;
+    let one = id("100:1:INBOX");
+    assert_eq!(provider.set_tag(&one, Some(&tag("work"))).await, Ok(()));
+    assert_eq!(provider.set_locked(&one, true).await, Ok(()));
+    assert_eq!(env.server.commands("UID STORE"), 0);
+}
+
+#[tokio::test]
+async fn a_folder_without_keywords_does_not_stop_the_sorting() {
+    let env = generic();
+    env.server
+        .with(|s| s.folders.push(folder("Shared", "\\Keywordless")));
+    env.server.add("Shared", &[], TODAY, &mail(1));
+    let provider = env.open().await;
+    let one = id("900:1:Shared");
+    assert_eq!(provider.set_tag(&one, Some(&tag("work"))).await, Ok(()));
+    assert_eq!(env.server.commands("UID STORE"), 0);
+}
+
+#[tokio::test]
+async fn a_login_answered_bad_is_refused_and_not_tried_again() {
+    let env = generic();
+    env.server.with(|s| s.login = "BAD private words".into());
+    assert_eq!(
+        connect(&env, login()).await,
+        Err(ConnectFailure::LoginRefused)
+    );
+    let provider = env.open().await;
+    for _ in 0..2 {
+        assert_eq!(
+            provider.folders().await.unwrap_err(),
+            MailProviderError::Reconnect {
+                detail: "imap_login_refused".into(),
+                refused: Some(credentials("pw-test")),
+            }
+        );
+    }
+    assert_eq!(env.server.commands("LOGIN"), 2);
+}
+
+#[tokio::test]
+async fn a_mail_gone_takes_no_write() {
+    for env in [generic(), bridge()] {
+        env.server.add("INBOX", &["\\Deleted"], TODAY, &mail(1));
+        let provider = env.open().await;
+        let gone = id("100:1:INBOX");
+        let missing = Err(MailProviderError::NotFound);
+        assert_eq!(provider.set_tag(&gone, Some(&tag("work"))).await, missing);
+        assert_eq!(provider.set_locked(&gone, true).await, missing);
+        assert_eq!(provider.set_read(&gone, true).await, missing);
+        assert_eq!(env.server.commands("UID STORE"), 0);
+        assert_eq!(env.server.commands("UID COPY"), 0);
+    }
+}
+
+#[tokio::test]
+async fn bridge_labels_a_mail_and_leaves_it_where_it_is() {
+    let env = bridge();
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    let provider = env.open().await;
+    let one = id("100:1:INBOX");
+    let state = async || {
+        let got = provider.fetch(&one).await.unwrap();
+        (got.tag, got.meta.locked)
+    };
+    assert_eq!(state().await, (None, false));
+    provider.set_tag(&one, Some(&tag("work"))).await.unwrap();
+    provider.set_locked(&one, true).await.unwrap();
+    assert_eq!(state().await, (Some("work".into()), true));
+    // Already so: nothing to do.
+    provider.set_tag(&one, Some(&tag("work"))).await.unwrap();
+    assert_eq!(env.server.commands("UID COPY"), 2);
+
+    // Another tag, whose label is made; the lock is not a tag.
+    provider.set_tag(&one, Some(&tag("shop"))).await.unwrap();
+    assert_eq!(env.server.commands("CREATE \"Labels/Mailbot: shop\""), 1);
+    assert_eq!(state().await, (Some("shop".into()), true));
+    assert_eq!(uids(&env, "Labels/Mailbot: work"), [0u32; 0]);
+    assert_eq!(env.server.commands("UID EXPUNGE"), 0);
+
+    provider.set_tag(&one, None).await.unwrap();
+    assert_eq!(state().await, (None, true));
+    provider.set_locked(&one, false).await.unwrap();
+    assert_eq!(state().await, (None, false));
+    assert_eq!(uids(&env, "INBOX"), [1]);
+}
+
+#[tokio::test]
+async fn bridge_expunges_from_the_tools_labels_only() {
+    let env = bridge();
+    env.server.with(|s| {
+        s.folders.push(folder("Labels/Holidays", ""));
+        s.folders.push(folder("Labels/Mailbot: shop", ""));
+        s.folders.push(folder("Trash", "\\Trash"));
+    });
+    let all = ["Labels/Mailbot: work", "Labels/Mailbot: shop", LOCK];
+    for name in all.into_iter().chain(["Labels/Holidays", "Trash", "INBOX"]) {
+        env.server.add(name, &[], TODAY, &mail(9));
+        env.server.add(name, &["\\Deleted"], TODAY, &mail(8));
+        env.server.add(name, &[], TODAY, &mail(1));
+    }
+    let provider = env.open().await;
+    let one = id("100:3:INBOX");
+    provider.set_tag(&one, Some(&tag("new"))).await.unwrap();
+    provider.set_tag(&one, None).await.unwrap();
+    provider.set_locked(&one, false).await.unwrap();
+    provider.set_read(&one, true).await.unwrap();
+    provider
+        .move_to(&one, &Location::Inbox, &Move::Trash)
+        .await
+        .unwrap();
+
+    let commands = env.server.with(|s| s.commands.clone());
+    let mut open = "";
+    let mut expunged = 0;
+    for command in &commands {
+        if command.starts_with("SELECT ") || command.starts_with("EXAMINE ") {
+            open = command;
+        }
+        assert!(!command.starts_with("EXPUNGE") && !command.starts_with("CLOSE"));
+        if command.contains("EXPUNGE") || command.contains("\\Deleted") {
+            assert!(open.starts_with("SELECT \"Labels/Mailbot: "), "{open}");
+            expunged += 1;
+        }
+    }
+    assert!(expunged > 0);
+    // What another client flagged or labelled stays.
+    for name in all {
+        assert_eq!(uids(&env, name), [1, 2], "{name}");
+    }
+    assert_eq!(uids(&env, "Labels/Holidays"), [1, 2, 3]);
+    assert_eq!(uids(&env, "INBOX"), [1, 2]);
+    assert_eq!(uids(&env, "Trash"), [1, 2, 3, 4]);
+}
+
+#[tokio::test]
+async fn a_label_removal_cut_halfway_is_finished_by_the_next_write() {
+    let env = bridge();
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    env.server.add("Labels/Mailbot: work", &[], TODAY, &mail(1));
+    env.server
+        .with(|s| s.fault = Some(("UID EXPUNGE", Fault::Drop)));
+    let provider = env.open().await;
+    let one = id("100:1:INBOX");
+    assert_eq!(
+        provider.set_tag(&one, None).await,
+        Err(unavailable("imap_unreachable"))
+    );
+    assert_eq!(uids(&env, "Labels/Mailbot: work"), [1]);
+    provider.set_tag(&one, None).await.unwrap();
+    assert_eq!(uids(&env, "Labels/Mailbot: work"), [0u32; 0]);
+}
+
+#[tokio::test]
+async fn a_label_that_may_not_be_set_is_not_taken_as_set() {
+    for (with_other, command) in [(false, "UID COPY"), (true, "UID MOVE")] {
+        let env = bridge();
+        env.server.add("INBOX", &[], TODAY, &mail(1));
+        if with_other {
+            env.server.with(|s| {
+                s.folders.push(folder("Labels/Mailbot: shop", ""));
+            });
+            env.server.add("Labels/Mailbot: shop", &[], TODAY, &mail(1));
+        }
+        env.server
+            .with(|s| s.fault = Some((command, Fault::Nothing)));
+        assert_eq!(
+            env.open()
+                .await
+                .set_tag(&id("100:1:INBOX"), Some(&tag("work")))
+                .await,
+            Err(unavailable("imap_move_unconfirmed")),
+            "{command}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_mail_bridge_gives_no_id_for_is_not_labelled() {
+    let env = bridge();
+    env.server
+        .add("INBOX", &[], TODAY, "Message-ID: <m1@example.com>\n\n");
+    let provider = env.open().await;
+    assert_eq!(
+        provider.set_locked(&id("100:1:INBOX"), true).await,
+        Err(MailProviderError::Failed {
+            detail: "imap_internal_id_missing".into()
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_tag_or_a_lock_set_again_stays() {
+    let env = generic();
+    env.server.add(
+        "INBOX",
+        &["mailbot-Work", "MailbotLocked", "\\Seen"],
+        TODAY,
+        &mail(1),
+    );
+    let provider = env.open().await;
+    let one = id("100:1:INBOX");
+    provider.set_tag(&one, Some(&tag("work"))).await.unwrap();
+    provider.set_locked(&one, true).await.unwrap();
+    provider.set_read(&one, true).await.unwrap();
+    assert_eq!(env.server.commands("UID STORE"), 0);
+    let mail = provider.fetch(&one).await.unwrap();
+    assert!(mail.tag.is_some() && mail.meta.locked);
+
+    let env = bridge();
+    env.server
+        .with(|s| s.folder("Labels/Mailbot: work").name = "Labels/mailbot: Work".into());
+    env.server.add("INBOX", &[], TODAY, &self::mail(1));
+    env.server
+        .add("Labels/mailbot: Work", &[], TODAY, &self::mail(1));
+    let provider = env.open().await;
+    provider.set_tag(&one, Some(&tag("work"))).await.unwrap();
+    for command in ["CREATE", "UID COPY", "UID MOVE", "UID STORE"] {
+        assert_eq!(env.server.commands(command), 0, "{command}");
+    }
+}
+
+#[tokio::test]
+async fn the_new_keyword_is_written_before_the_old_goes() {
+    let env = generic();
+    env.server.add("INBOX", &["Mailbot-shop"], TODAY, &mail(1));
+    let provider = env.open().await;
+    provider
+        .set_tag(&id("100:1:INBOX"), Some(&tag("work")))
+        .await
+        .unwrap();
+    let stores = env.server.with(|s| {
+        let all = s.commands.iter().filter(|c| c.starts_with("UID STORE"));
+        all.cloned().collect::<Vec<_>>()
+    });
+    assert_eq!(
+        stores,
+        [
+            "UID STORE 1 +FLAGS.SILENT (Mailbot-work)",
+            "UID STORE 1 -FLAGS.SILENT (Mailbot-shop)"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_label_wanted_again_after_a_cut_removal_is_kept() {
+    let env = bridge();
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    for label in ["Labels/Mailbot: work", LOCK] {
+        env.server.add(label, &["\\Deleted"], TODAY, &mail(1));
+    }
+    let provider = env.open().await;
+    let one = id("100:1:INBOX");
+    provider.set_tag(&one, Some(&tag("work"))).await.unwrap();
+    provider.set_locked(&one, true).await.unwrap();
+    let mail = provider.fetch(&one).await.unwrap();
+    assert_eq!(
+        (mail.tag.as_deref(), mail.meta.locked),
+        (Some("work"), true)
+    );
+    assert_eq!(env.server.commands("UID COPY"), 0);
+    assert_eq!(env.server.commands("UID EXPUNGE"), 0);
+}
+
+/// A mail of the inbox under `Mailbot: shop`, flagged with `flags` there.
+fn shop(flags: &[&str]) -> Env {
+    let env = bridge();
+    env.server
+        .with(|s| s.folders.push(folder("Labels/Mailbot: shop", "")));
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    env.server
+        .add("Labels/Mailbot: shop", flags, TODAY, &mail(1));
+    env
+}
+
+#[tokio::test]
+async fn a_label_on_its_way_out_is_not_moved_to_another() {
+    let env = shop(&["\\Deleted"]);
+    let provider = env.open().await;
+    provider
+        .set_tag(&id("100:1:INBOX"), Some(&tag("work")))
+        .await
+        .unwrap();
+    assert_eq!(env.server.commands("UID MOVE"), 0);
+    assert_eq!(env.server.commands("UID COPY"), 1);
+    assert_eq!(uids(&env, "Labels/Mailbot: shop"), [0u32; 0]);
+    assert_eq!(uids(&env, "Labels/Mailbot: work"), [1]);
+}
+
+#[tokio::test]
+async fn a_label_made_anew_meanwhile_is_not_written_to() {
+    for wanted in [Some(tag("work")), None] {
+        let env = shop(&[]);
+        env.server.with(|s| {
+            s.meanwhile = Some((
+                "SELECT \"Labels/Mailbot: shop\"".into(),
+                Box::new(|s| s.folder("Labels/Mailbot: shop").validity = 999),
+            ));
+        });
+        let provider = env.open().await;
+        assert_eq!(
+            provider.set_tag(&id("100:1:INBOX"), wanted.as_ref()).await,
+            Err(unavailable("imap_mailbox_changed"))
+        );
+        assert_eq!(env.server.commands("UID MOVE"), 0);
+        assert_eq!(env.server.commands("UID STORE"), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_label_folder_removed_meanwhile_holds_the_mail_no_more() {
+    let env = shop(&[]);
+    env.server.with(|s| {
+        s.meanwhile = Some((
+            "EXAMINE \"Labels/Mailbot: shop\"".into(),
+            Box::new(|s| s.folders.retain(|f| f.name != "Labels/Mailbot: shop")),
+        ));
+    });
+    let provider = env.open().await;
+    assert_eq!(provider.set_tag(&id("100:1:INBOX"), None).await, Ok(()));
+}
+
+// --- a Bridge that fills its mailbox again ---------------------------------
+
+#[tokio::test]
+async fn a_mail_missing_from_a_folder_made_anew_is_not_gone() {
+    for env in [generic(), bridge()] {
+        env.server.add("INBOX", &[], TODAY, &mail(2));
+        let provider = env.open().await;
+        let renumbered = MailProviderError::Failed {
+            detail: "imap_folder_renumbered".into(),
+        };
+        for old in ["99:1:INBOX", "100:1:Vanished"] {
+            let old = id(old);
+            let located = provider.locate(&old, Some(&key(1))).await;
+            assert_eq!(located.unwrap_err(), renumbered);
+            // The mails that are back are found.
+            let located = provider.locate(&old, Some(&key(2))).await;
+            assert_eq!(located.unwrap().id, id("100:1:INBOX"));
+            // Without a key, the id is all there is.
+            let located = provider.locate(&old, None).await;
+            assert_eq!(located.unwrap_err(), MailProviderError::NotFound);
+        }
+        let located = provider.locate(&id("100:7:INBOX"), Some(&key(1))).await;
+        assert_eq!(located.unwrap_err(), MailProviderError::NotFound);
+    }
+}
+
+#[tokio::test]
+async fn a_label_filled_during_the_walk_concludes_nothing() {
+    let env = bridge();
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    let provider = env.open().await;
+    let arrive = |env: &Env| {
+        env.server.with(|s| {
+            let act = |s: &mut State| {
+                let mail = s.folder("INBOX").mails[0].clone();
+                s.folder(LOCK).take_in(mail);
+            };
+            s.meanwhile = Some(("EXAMINE \"INBOX\"".into(), Box::new(act)));
+        });
+    };
+    env.server.add("Labels/Mailbot: work", &[], TODAY, &mail(1));
+    arrive(&env);
+    assert!(!provider.locked_ids().await.unwrap().complete);
+    let locked = provider.locked_ids().await.unwrap();
+    assert_eq!(
+        (locked.ids, locked.complete),
+        (vec![id("100:1:INBOX")], true)
+    );
+}
+
+#[tokio::test]
+async fn a_lock_that_comes_while_no_label_holds_a_mail_concludes_nothing() {
+    let env = bridge();
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+    env.server.with(|s| {
+        let act = |s: &mut State| {
+            let mail = s.folder("INBOX").mails[0].clone();
+            s.folder(LOCK).take_in(mail);
+        };
+        s.meanwhile = Some(("EXAMINE \"Labels/Mailbot: work\"".into(), Box::new(act)));
+    });
+    assert!(!env.open().await.locked_ids().await.unwrap().complete);
+}
+
+// --- connecting an account -------------------------------------------------
+
+fn login() -> PasswordLogin {
+    PasswordLogin {
+        host: " mail.example.com ".into(),
+        port: 993,
+        tls: ServerTls::Tls,
+        username: "ann@example.com".into(),
+        password: Secret::new("pw-test".into()),
+        certificate: None,
+        authserv_id: None,
+    }
+}
+
+async fn connect(env: &Env, login: PasswordLogin) -> Result<ProviderCredentials, ConnectFailure> {
+    env.connector.connect(&login).await
+}
+
+#[tokio::test]
+async fn a_login_that_works_gives_the_credentials_to_store() {
+    for env in [generic(), bridge()] {
+        assert_eq!(connect(&env, login()).await, Ok(credentials("pw-test")));
+        assert_eq!(env.server.commands("LOGIN"), 1);
+        assert_eq!(env.server.commands("SELECT"), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_cannot_move_is_refused() {
+    let env = generic();
+    env.server
+        .with(|s| s.capabilities = "IMAP4rev1 UIDPLUS XMOVE");
+    assert_eq!(
+        connect(&env, login()).await,
+        Err(ConnectFailure::Unsupported {
+            detail: "imap_move_missing".into()
+        })
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_certificate_is_shown_before_any_login() {
+    let env = bridge();
+    let shown = Fingerprint([0xab; 32]);
+    env.server.with(|s| s.certificate = Some(shown));
+    let unknown = Err(ConnectFailure::CertificateUnknown {
+        fingerprint: "ab".repeat(32),
+    });
+    assert_eq!(connect(&env, login()).await, unknown);
+    let with = |certificate: &str| PasswordLogin {
+        certificate: Some(certificate.into()),
+        ..login()
+    };
+    assert_eq!(connect(&env, with(&"cd".repeat(32))).await, unknown);
+    assert_eq!(env.server.commands("LOGIN"), 0);
+    let stored = connect(&env, with(&"AB".repeat(32))).await.unwrap();
+    let stored = ImapSettings::from_provider(&stored).unwrap();
+    assert_eq!(stored.certificate, Some(shown));
+}
+
+#[tokio::test]
+async fn a_refused_login_is_said_at_once_and_tried_once() {
+    for env in [generic(), bridge()] {
+        env.server.with(|s| s.login = "NO private words".into());
+        assert_eq!(
+            connect(&env, login()).await,
+            Err(ConnectFailure::LoginRefused)
+        );
+        assert_eq!(env.server.commands("LOGIN"), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_cannot_answer_now_is_unavailable() {
+    let failure = |detail: &str| {
+        Err(ConnectFailure::Unavailable {
+            detail: detail.into(),
+        })
+    };
+    let env = generic();
+    env.server.with(|s| s.login = "NO [INUSE] later".into());
+    assert_eq!(
+        connect(&env, login()).await,
+        failure("imap_login_unavailable")
+    );
+    env.server.with(|s| s.down = true);
+    assert_eq!(connect(&env, login()).await, failure("imap_unreachable"));
+
+    let env = generic();
+    env.server
+        .with(|s| s.fault = Some(("CAPABILITY", Fault::Stall)));
+    let start = tokio::time::Instant::now();
+    assert_eq!(connect(&env, login()).await, failure("imap_timeout"));
+    assert_eq!(start.elapsed().as_secs(), 30);
+
+    // The greeting alone does not make a Bridge.
+    let env = Env::new(FakeServer::new(true, &[("INBOX", "")]));
+    assert_eq!(
+        connect(&env, login()).await,
+        failure("imap_bridge_unconfirmed")
+    );
+}
+
+#[tokio::test]
+async fn fields_that_cannot_work_are_refused_without_a_connection() {
+    let env = generic();
+    type Spoil = fn(&mut PasswordLogin);
+    let bad: [(&str, Spoil); 9] = [
+        ("host", |l| l.host = "mail example.com".into()),
+        ("password", |l| l.password = Secret::new(String::new())),
+        ("authserv_id", |l| l.authserv_id = Some("a\r\nb".into())),
+        ("host", |l| l.host = " ".into()),
+        ("port", |l| l.port = 0),
+        ("username", |l| l.username = "ann\r\nX".into()),
+        ("username", |l| l.username = " ".into()),
+        ("password", |l| l.password = Secret::new("a\nb".into())),
+        ("certificate", |l| l.certificate = Some("ab".into())),
+    ];
+    for (field, spoil) in bad {
+        let mut login = login();
+        spoil(&mut login);
+        assert_eq!(
+            connect(&env, login).await,
+            Err(ConnectFailure::Invalid { field })
+        );
+    }
     assert_eq!(env.server.with(|s| s.dials), 0);
 }
 
@@ -1169,7 +2092,10 @@ async fn bridge_leaves_out_deleted_mails_and_searches_no_header() {
         there
     );
     assert_eq!(
-        provider.locate(&old, Some(&key(1))).await.unwrap_err(),
+        provider
+            .locate(&id("100:1:INBOX"), Some(&key(1)))
+            .await
+            .unwrap_err(),
         MailProviderError::NotFound
     );
     assert_eq!(env.server.commands("UID SEARCH UNDELETED HEADER"), 0);
@@ -1228,7 +2154,12 @@ async fn another_uidvalidity_forgets_what_the_index_held() {
         inbox.mails[0].raw = mail(2).replace('\n', "\r\n");
     });
     assert_eq!(locate(2).await.unwrap().id, id("500:1:INBOX"));
-    assert_eq!(locate(1).await.unwrap_err(), MailProviderError::NotFound);
+    assert_eq!(
+        locate(1).await.unwrap_err(),
+        MailProviderError::Failed {
+            detail: "imap_folder_renumbered".into()
+        }
+    );
 }
 
 #[tokio::test]
@@ -1334,7 +2265,7 @@ async fn a_folder_the_user_may_not_open_is_outside_the_mailbox() {
     assert_eq!((locked.ids.len(), locked.complete), (1, true));
     let junk = provider.list(ListScope::Junk, since(), 10).await.unwrap();
     assert!(junk.items.is_empty() && junk.complete);
-    for gone in ["1:1:INBOX", "101:1:Shared"] {
+    for gone in ["100:9:INBOX", "101:1:Shared"] {
         assert_eq!(
             provider.locate(&id(gone), Some(&key(9))).await.unwrap_err(),
             MailProviderError::NotFound
@@ -1373,4 +2304,35 @@ async fn a_folder_made_anew_under_an_open_one_gives_no_other_mail() {
         provider.fetch(&id("105:2:Clients")).await.unwrap_err(),
         MailProviderError::NotFound
     );
+}
+
+#[tokio::test]
+async fn a_server_without_starttls_is_unsupported() {
+    let env = generic();
+    env.server.with(|s| s.no_starttls = true);
+    assert_eq!(
+        connect(&env, login()).await,
+        Err(ConnectFailure::Unsupported {
+            detail: "imap_starttls_missing".into()
+        })
+    );
+}
+
+#[tokio::test]
+async fn the_fields_are_stored_as_given_but_for_the_spaces() {
+    let env = generic();
+    for (given, kept) in [(" mx.example.com ", Some("mx.example.com")), ("  ", None)] {
+        let login = PasswordLogin {
+            tls: ServerTls::StartTls,
+            certificate: Some(format!(" {}\n", "ab".repeat(32))),
+            authserv_id: Some(given.into()),
+            ..login()
+        };
+        let stored = connect(&env, login).await.unwrap();
+        let stored = ImapSettings::from_provider(&stored).unwrap();
+        assert_eq!(stored.tls, TlsMode::StartTls);
+        assert_eq!(stored.host, "mail.example.com");
+        assert_eq!(stored.certificate, Some(Fingerprint([0xab; 32])));
+        assert_eq!(stored.authserv_id.as_deref(), kept);
+    }
 }

@@ -5,6 +5,7 @@ mod cli;
 mod config;
 mod env;
 mod history;
+mod logs;
 mod resync;
 mod sync;
 mod system;
@@ -32,8 +33,10 @@ use claude_code::ClaudeCodeClassifier;
 use cli::Command;
 use config::{ClassifierConfig, Config};
 use domain::{Actor, Mode, ProviderKind, SystemTask, Tag, TagKey};
-use ports::{Classifier, Clock, MailConnector, OAuthConnector, SettingsRepository};
-use tracing_subscriber::EnvFilter;
+use ports::{
+    Classifier, Clock, MailConnector, OAuthConnector, PasswordConnector, SettingsRepository,
+};
+use tracing_subscriber::util::SubscriberInitExt;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -61,12 +64,9 @@ async fn main() -> ExitCode {
         }
     };
 
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::new(&config.log_filter))
-        // Logs go to stderr: stdout holds only what a command prints, such
-        // as the two lines of `pair-code`.
-        .with_writer(std::io::stderr)
-        .init();
+    // Logs go to stderr: stdout holds only what a command prints, such as
+    // the two lines of `pair-code`.
+    logs::subscriber(&config.log_filter, std::io::stderr).init();
 
     // Fatal errors go to stderr: a `RUST_LOG` that filters this crate out
     // must not hide why the server stopped.
@@ -139,6 +139,7 @@ async fn main() -> ExitCode {
                     MailConnectorEntry {
                         connector: connector.clone() as Arc<dyn MailConnector>,
                         oauth: Some(connector as Arc<dyn OAuthConnector>),
+                        password: None,
                     },
                 );
             }
@@ -157,6 +158,7 @@ async fn main() -> ExitCode {
                     MailConnectorEntry {
                         connector: connector.clone() as Arc<dyn MailConnector>,
                         oauth: Some(connector as Arc<dyn OAuthConnector>),
+                        password: None,
                     },
                 );
             }
@@ -166,6 +168,16 @@ async fn main() -> ExitCode {
             }
         }
     }
+    // Nothing to configure: each account holds its server.
+    let imap = Arc::new(imap_mail::ImapConnector::new(clock.clone()));
+    mail = mail.with(
+        ProviderKind::Imap,
+        MailConnectorEntry {
+            connector: imap.clone() as Arc<dyn MailConnector>,
+            oauth: None,
+            password: Some(imap as Arc<dyn PasswordConnector>),
+        },
+    );
     // Shared by each loop and the waker the use cases call.
     let sync_wake = Arc::new(tokio::sync::Notify::new());
     let resync_wake = Arc::new(tokio::sync::Notify::new());

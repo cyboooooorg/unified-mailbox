@@ -1,12 +1,12 @@
 //! TLS, with the platform's verification or one pinned certificate.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, Error, SignatureScheme};
-use rustls_platform_verifier::BuilderVerifierExt;
+use rustls_platform_verifier::Verifier;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -17,7 +17,8 @@ use crate::settings::Fingerprint;
 /// Why a TLS session could not be set up.
 #[derive(Debug)]
 pub(crate) enum TlsFailure {
-    Certificate,
+    /// The certificate was refused: this one, when the server showed any.
+    Certificate(Option<Fingerprint>),
     Transport,
 }
 
@@ -31,16 +32,18 @@ pub(crate) async fn connect(
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|_| TlsFailure::Transport)?;
-    let config = match pinned {
-        Some(pinned) => builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(Pinned::new(pinned, &provider)))
-            .with_no_client_auth(),
-        None => builder
-            .with_platform_verifier()
-            .map_err(|_| TlsFailure::Transport)?
-            .with_no_client_auth(),
+    let inner: Arc<dyn ServerCertVerifier> = match pinned {
+        Some(pinned) => Arc::new(Pinned::new(pinned, &provider)),
+        None => Arc::new(Verifier::new(provider).map_err(|_| TlsFailure::Transport)?),
     };
+    let shown = Arc::new(OnceLock::new());
+    let config = builder
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Noting {
+            inner,
+            shown: shown.clone(),
+        }))
+        .with_no_client_auth();
     TlsConnector::from(Arc::new(config))
         .connect(name, tcp)
         .await
@@ -49,12 +52,59 @@ pub(crate) async fn connect(
                 .get_ref()
                 .and_then(|e| e.downcast_ref::<Error>())
                 .is_some_and(|e| matches!(e, Error::InvalidCertificate(_)));
-            if refused {
-                TlsFailure::Certificate
+            // The pinned one, shown without its key, is not another one to
+            // confirm: someone else is answering.
+            if refused && (pinned.is_none() || pinned != shown.get().copied()) {
+                TlsFailure::Certificate(shown.get().copied())
             } else {
                 TlsFailure::Transport
             }
         })
+}
+
+/// Leaves every decision to `inner`, and notes the certificate shown: the
+/// user may be asked about it.
+#[derive(Debug)]
+struct Noting {
+    inner: Arc<dyn ServerCertVerifier>,
+    shown: Arc<OnceLock<Fingerprint>>,
+}
+
+impl ServerCertVerifier for Noting {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        let _ = self.shown.set(fingerprint(end_entity));
+        self.inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
 }
 
 fn fingerprint(certificate: &CertificateDer<'_>) -> Fingerprint {
@@ -194,7 +244,17 @@ pub(crate) mod tests {
                 let (acceptor, print) = acceptor(thief, version);
                 let tcp = serve(Some(acceptor)).await;
                 let connected = connect(tcp, "mail.example.com", Some(print)).await;
-                assert_eq!(connected.is_err(), thief, "{version:?}");
+                match connected {
+                    Ok(_) => assert!(!thief, "{version:?}"),
+                    // Not `Certificate`: the user would be asked to confirm
+                    // the one they already did.
+                    Err(failure) => {
+                        assert!(
+                            thief && matches!(failure, TlsFailure::Transport),
+                            "{version:?}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -216,20 +276,20 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn another_certificate_than_the_pinned_one_is_refused() {
-        let (tcp, _) = server().await;
+        let (tcp, print) = server().await;
         let other = Fingerprint([7; 32]);
         assert!(matches!(
             connect(tcp, "mail.example.com", Some(other)).await,
-            Err(TlsFailure::Certificate)
+            Err(TlsFailure::Certificate(Some(shown))) if shown == print
         ));
     }
 
     #[tokio::test]
     async fn an_unknown_certificate_is_refused() {
-        let (tcp, _) = server().await;
+        let (tcp, print) = server().await;
         assert!(matches!(
             connect(tcp, "mail.example.com", None).await,
-            Err(TlsFailure::Certificate)
+            Err(TlsFailure::Certificate(Some(shown))) if shown == print
         ));
     }
 }

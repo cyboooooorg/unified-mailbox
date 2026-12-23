@@ -21,7 +21,7 @@ use crate::connection::{
     Connection, Dial, FetchedItems, LoginFailure, Opened, is_forbidden, quoted,
 };
 use crate::error::{failed, is_temporary_refusal, rejected, unavailable};
-use crate::folders::{Folders, Place};
+use crate::folders::{Folders, Place, ToolLabel};
 use crate::message::{self, Envelope};
 use crate::settings::ImapSettings;
 use crate::tags::{self, ToolTag};
@@ -48,6 +48,8 @@ const PROTON_AUTHSERV_ID: &str = "mail.protonmail.ch";
 
 const LIST_ITEMS: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])";
 
+const INTERNAL_ITEMS: &str = "(UID FLAGS BODY.PEEK[HEADER.FIELDS (X-PM-INTERNAL-ID)])";
+
 /// One mailbox, opened for one account, over one connection made at the
 /// first call. Calls wait for each other.
 pub(crate) struct ImapProvider {
@@ -70,9 +72,19 @@ struct Slot {
     /// On Bridge, the tool's labels by internal id.
     labels: Option<(Arc<Labels>, Instant)>,
     keywords: Option<bool>,
+    /// How many writes the account had seen at the last call.
+    writes: u64,
 }
 
 type Labels = HashMap<String, Vec<ToolTag>>;
+
+/// A mail under one of the tool's labels.
+struct Labelled {
+    validity: u32,
+    uid: u32,
+    /// Its removal was started.
+    deleted: bool,
+}
 
 /// What the inventory read of one folder.
 struct FolderInventory {
@@ -153,10 +165,17 @@ impl ImapProvider {
         {
             connection = Some(held);
         }
-        let connection = match connection {
+        let mut connection = match connection {
             Some(connection) => connection,
             None => self.connect(&mut slot).await?,
         };
+        let writes = self.shared.writes(self.account).await.done();
+        if slot.writes != writes {
+            // Another session may have written.
+            slot.writes = writes;
+            slot.labels = None;
+            connection.forget();
+        }
         Ok(Work {
             provider: self,
             slot,
@@ -171,7 +190,7 @@ impl ImapProvider {
             Ok(greeted) => greeted,
             Err(error) => {
                 self.shared.forget_refusals(self.account).await;
-                return Err(error);
+                return Err(error.into());
             }
         };
         let bridge = greeted.bridge;
@@ -218,6 +237,15 @@ macro_rules! work {
     }};
 }
 
+/// [`work!`], one write at a time for the account.
+macro_rules! write {
+    ($provider:expr, $work:ident => $call:expr) => {{
+        let writes = $provider.shared.writes($provider.account).await;
+        let _turn = writes.turn().await;
+        work!($provider, $work => $call)
+    }};
+}
+
 impl Work<'_> {
     async fn folders(&mut self) -> Result<Arc<Folders>, MailProviderError> {
         if let Some((folders, read)) = &self.slot.folders
@@ -247,7 +275,7 @@ impl Work<'_> {
     async fn settled(
         &mut self,
         folders: &Folders,
-        walked: &[(&str, Opened)],
+        walked: &[(String, Opened)],
     ) -> Result<bool, MailProviderError> {
         if *self.list_folders().await? != *folders {
             return Ok(false);
@@ -408,33 +436,37 @@ impl Work<'_> {
             return Ok(labels.clone());
         }
         let folders = self.folders().await?;
-        let (labels, _) = self.read_labels(&folders).await?;
-        Ok(labels)
+        Ok(self.read_labels(&folders).await?.0)
     }
 
-    /// Reads the tool's labels, and whether all of them could be.
+    /// Reads the tool's labels, and gives the folders read. `None` in place
+    /// of them when one was gone.
     async fn read_labels(
         &mut self,
         folders: &Folders,
-    ) -> Result<(Arc<Labels>, bool), MailProviderError> {
+    ) -> Result<(Arc<Labels>, Option<Vec<(String, Opened)>>), MailProviderError> {
         let index = self.provider.shared.index(self.provider.account).await;
         let mut labels = Labels::new();
-        let mut whole = true;
-        for (mailbox, tag) in folders.tool_labels() {
-            let folder = match index::read(&index, &mut self.connection, mailbox).await {
+        let mut walked = Some(Vec::new());
+        for (label, tag) in folders.tool_labels() {
+            let read = index::read(&index, &mut self.connection, label.name()).await;
+            let (opened, folder) = match read {
                 Err(MailProviderError::NotFound) => {
-                    whole = false;
+                    walked = None;
                     continue;
                 }
-                read => read?.1,
+                read => read?,
             };
+            if let Some(walked) = &mut walked {
+                walked.push((label.name().to_owned(), opened));
+            }
             for id in folder.mails.values().filter_map(|m| m.internal.as_ref()) {
                 labels.entry(id.clone()).or_default().push(tag.clone());
             }
         }
         let labels = Arc::new(labels);
         self.slot.labels = Some((labels.clone(), Instant::now()));
-        Ok((labels, whole))
+        Ok((labels, walked))
     }
 
     /// On Bridge, the mails under each of the tool's labels, by the id they
@@ -445,14 +477,17 @@ impl Work<'_> {
         limit: usize,
     ) -> Result<(Vec<(ToolTag, HashSet<ProviderMailId>)>, bool), MailProviderError> {
         let folders = self.list_folders().await?;
-        let (labels, whole) = self.read_labels(&folders).await?;
+        let (labels, walked) = self.read_labels(&folders).await?;
         let mut found: Vec<(ToolTag, HashSet<ProviderMailId>)> = Vec::new();
-        if labels.is_empty() || !whole {
-            return Ok((found, whole));
+        let Some(mut walked) = walked else {
+            return Ok((found, false));
+        };
+        if labels.is_empty() {
+            let settled = self.settled(&folders, &walked).await?;
+            return Ok((found, settled));
         }
         let index = self.provider.shared.index(self.provider.account).await;
         let mut left = limit;
-        let mut walked = Vec::new();
         for (mailbox, _) in folders.mailbox() {
             let (opened, folder) = match index::read(&index, &mut self.connection, mailbox).await {
                 Err(error) if is_forbidden(&error) => continue,
@@ -476,7 +511,7 @@ impl Work<'_> {
                     }
                 }
             }
-            walked.push((mailbox, opened));
+            walked.push((mailbox.to_owned(), opened));
         }
         let settled = self.settled(&folders, &walked).await?;
         Ok((found, settled))
@@ -487,7 +522,7 @@ impl Work<'_> {
         if let Some(known) = self.slot.keywords {
             return Ok(known);
         }
-        let takes = self.connection.takes_keywords("INBOX").await?;
+        let takes = self.connection.select("INBOX").await?.takes_keywords;
         self.slot.keywords = Some(takes);
         Ok(takes)
     }
@@ -512,7 +547,7 @@ impl Work<'_> {
                 Err(MailProviderError::NotFound) => return Ok((found, false)),
                 opened => opened?,
             };
-            walked.push((mailbox, opened.clone()));
+            walked.push((mailbox.to_owned(), opened.clone()));
             if opened.exists == 0 {
                 continue;
             }
@@ -551,7 +586,7 @@ impl Work<'_> {
                 id: id_of(opened.uid_validity, uid, mailbox),
                 location: location.clone(),
             }));
-            walked.push((mailbox, opened));
+            walked.push((mailbox.to_owned(), opened));
         }
         if candidates.iter().any(|c| c.location != Location::Sent) {
             candidates.retain(|c| c.location != Location::Sent);
@@ -611,6 +646,9 @@ impl Work<'_> {
         id: &ProviderMailId,
         key: Option<&MessageKey>,
     ) -> Result<Located, MailProviderError> {
+        // Another client may have moved it since the folder was opened: a
+        // server goes on showing it there.
+        self.connection.forget();
         let by_id = async {
             let uid = Uid::parse(id)?;
             let location = self.open(&uid).await?;
@@ -622,9 +660,285 @@ impl Work<'_> {
                 id: id.clone(),
                 location,
             }),
-            (Err(MailProviderError::NotFound), Some(key)) => self.locate_by_key(key).await,
+            (Err(MailProviderError::NotFound), Some(key)) => {
+                let found = self.locate_by_key(key).await;
+                if found == Err(MailProviderError::NotFound) && self.is_renumbered(id).await? {
+                    // Perhaps a Bridge that is filling its mailbox again:
+                    // only the inventory may tell that the mail is gone.
+                    return Err(failed("imap_folder_renumbered"));
+                }
+                found
+            }
             (Err(error), _) => Err(error),
         }
+    }
+
+    /// Whether the folder of `id` is gone, or was made anew since.
+    async fn is_renumbered(&mut self, id: &ProviderMailId) -> Result<bool, MailProviderError> {
+        let Ok(id) = Uid::parse(id) else {
+            return Ok(false);
+        };
+        let folders = self.folders().await?;
+        if !matches!(folders.place(id.mailbox), Some(Place::At(_))) {
+            return Ok(true);
+        }
+        match self.connection.stay_in(id.mailbox).await {
+            Err(MailProviderError::NotFound) => Ok(true),
+            Err(error) if is_forbidden(&error) => Ok(false),
+            opened => Ok(opened?.uid_validity != id.validity),
+        }
+    }
+
+    /// Selects the folder of `id` and reads `items` of the mail. What
+    /// [`open`](Self::open) and [`one`](Self::one) do, to write.
+    async fn select(
+        &mut self,
+        id: &Uid<'_>,
+        items: &str,
+    ) -> Result<(Location, Opened, FetchedItems), MailProviderError> {
+        let mut folders = self.folders().await?;
+        if folders.place(id.mailbox).is_none() {
+            folders = self.list_folders().await?;
+        }
+        let Some(Place::At(location)) = folders.place(id.mailbox) else {
+            return Err(MailProviderError::NotFound);
+        };
+        let opened = match self.connection.select(id.mailbox).await {
+            Err(error) if is_forbidden(&error) => return Err(MailProviderError::NotFound),
+            opened => opened?,
+        };
+        if opened.uid_validity != id.validity {
+            return Err(MailProviderError::NotFound);
+        }
+        let mail = self.connection.fetch(&[id.uid], items).await?;
+        let mail = mail.into_values().next().filter(|mail| !mail.has(DELETED));
+        let mail = mail.ok_or(MailProviderError::NotFound)?;
+        Ok((location.clone(), opened, mail))
+    }
+
+    async fn move_to(
+        &mut self,
+        id: &ProviderMailId,
+        to: &Move,
+    ) -> Result<ProviderMailId, MailProviderError> {
+        let to = match to {
+            Move::Inbox => Location::Inbox,
+            Move::Archive => Location::Archive,
+            Move::Junk => Location::Junk,
+            Move::Trash => Location::Trash,
+            Move::Folder(path) => Location::Folder(path.clone()),
+        };
+        let uid = Uid::parse(id)?;
+        // A server answers `OK` to a move of nothing: the mail is read first.
+        let (location, ..) = self.select(&uid, "(UID FLAGS)").await?;
+        if location == to {
+            return Ok(id.clone());
+        }
+        let target = self.target(&to).await?;
+        let moved = self.connection.move_mail(uid.uid, &target).await;
+        if moved.is_err() {
+            // The folder may be gone: read them again at the next try.
+            self.slot.folders = None;
+        }
+        let (validity, new) = moved?;
+        Ok(id_of(validity, new, &target))
+    }
+
+    /// The folder for `location`, made when it is missing. The selected
+    /// mailbox stays so.
+    async fn target(&mut self, location: &Location) -> Result<String, MailProviderError> {
+        let folders = self.folders().await?;
+        if let Some(name) = folders.target(location) {
+            return Ok(name.to_owned());
+        }
+        let folders = self.list_folders().await?;
+        if let Some(name) = folders.target(location) {
+            return Ok(name.to_owned());
+        }
+        let missing = folders.missing(location);
+        let (folders, refused) = self.make(missing).await?;
+        match folders.target(location) {
+            Some(name) => Ok(name.to_owned()),
+            None => Err(refused),
+        }
+    }
+
+    /// Makes folders, and reads the list again: whatever the server
+    /// answered, it tells whether they are there. Gives also the error for
+    /// when they are not.
+    async fn make(
+        &mut self,
+        names: Option<Vec<String>>,
+    ) -> Result<(Arc<Folders>, MailProviderError), MailProviderError> {
+        let mut refused = rejected("imap_folder_missing");
+        for name in names.unwrap_or_default() {
+            if !self.connection.create(&name).await? {
+                refused = unavailable("imap_no");
+            }
+        }
+        Ok((self.list_folders().await?, refused))
+    }
+
+    /// Puts `wanted` on a mail in place of every other mark of the tool of
+    /// the same `kind`.
+    async fn mark(
+        &mut self,
+        id: &ProviderMailId,
+        wanted: Option<&ToolTag>,
+        kind: fn(&ToolTag) -> bool,
+    ) -> Result<(), MailProviderError> {
+        let uid = Uid::parse(id)?;
+        if self.connection.bridge {
+            return self.label(&uid, wanted, kind).await;
+        }
+        let (_, opened, mail) = self.select(&uid, "(UID FLAGS)").await?;
+        // A folder may refuse them alone: a shared one, for instance.
+        if !opened.takes_keywords {
+            return Ok(());
+        }
+        if let Some(wanted) = wanted {
+            let keyword = tags::keyword_for(wanted);
+            if !mail.has(&keyword) {
+                self.connection.store(uid.uid, true, &keyword).await?;
+            }
+        }
+        let others: Vec<&str> = mail
+            .flags
+            .iter()
+            .filter(|flag| {
+                tags::from_keyword(flag)
+                    .is_some_and(|tag| kind(&tag) && !wanted.is_some_and(|w| w.is(&tag)))
+            })
+            .map(String::as_str)
+            .collect();
+        if !others.is_empty() {
+            let others = others.join(" ");
+            self.connection.store(uid.uid, false, &others).await?;
+        }
+        Ok(())
+    }
+
+    /// [`mark`](Self::mark) on Bridge, with labels.
+    async fn label(
+        &mut self,
+        id: &Uid<'_>,
+        wanted: Option<&ToolTag>,
+        kind: fn(&ToolTag) -> bool,
+    ) -> Result<(), MailProviderError> {
+        let (_, _, mail) = self.select(id, INTERNAL_ITEMS).await?;
+        let internal = headers::first(&headers::parse(mail.content()), index::INTERNAL_ID)
+            .map(str::to_owned)
+            .ok_or_else(|| failed("imap_internal_id_missing"))?;
+        let folders = self.list_folders().await?;
+        let mut held = Vec::new();
+        for (label, tag) in folders.tool_labels().filter(|(_, tag)| kind(tag)) {
+            match self.under(&label, &internal).await {
+                Err(MailProviderError::NotFound) => {}
+                found => held.extend(found?.into_iter().map(|at| (label.clone(), tag, at))),
+            }
+        }
+
+        if let Some(wanted) = wanted {
+            let same = held.iter().position(|(_, tag, _)| wanted.is(tag));
+            if let Some(same) = same {
+                let (label, _, at) = held.swap_remove(same);
+                if at.deleted {
+                    // A removal cut halfway: the label is wanted again.
+                    self.select_label(&label, &at).await?;
+                    self.connection.store(at.uid, false, DELETED).await?;
+                }
+            } else {
+                let target = self.label_for(&folders, wanted).await?;
+                match held.iter().position(|(_, _, at)| !at.deleted) {
+                    Some(other) => {
+                        let (label, _, at) = held.swap_remove(other);
+                        self.select_label(&label, &at).await?;
+                        self.connection.move_mail(at.uid, target.name()).await?;
+                    }
+                    None => {
+                        self.select(id, "(UID FLAGS)").await?;
+                        self.connection.copy_mail(id.uid, &target).await?;
+                    }
+                }
+            }
+        }
+        for (label, _, at) in held {
+            match self.connection.unlabel(&label, at.validity, at.uid).await {
+                // The label itself is gone, or was made anew.
+                Err(MailProviderError::NotFound) => {
+                    return Err(unavailable("imap_mailbox_changed"));
+                }
+                done => done?,
+            }
+        }
+        Ok(())
+    }
+
+    async fn select_label(
+        &mut self,
+        label: &ToolLabel,
+        at: &Labelled,
+    ) -> Result<(), MailProviderError> {
+        match self.connection.select(label.name()).await {
+            Ok(opened) if opened.uid_validity == at.validity => Ok(()),
+            Ok(_) | Err(MailProviderError::NotFound) => Err(unavailable("imap_mailbox_changed")),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The label folder for `tag`, made when it is missing.
+    async fn label_for(
+        &mut self,
+        folders: &Folders,
+        tag: &ToolTag,
+    ) -> Result<ToolLabel, MailProviderError> {
+        if let Some(label) = folders.label(tag) {
+            return Ok(label);
+        }
+        let (folders, refused) = self.make(folders.missing_label(tag)).await?;
+        folders.label(tag).ok_or(refused)
+    }
+
+    /// Where the mail Bridge calls `internal` is under a label, flagged as
+    /// deleted or not.
+    async fn under(
+        &mut self,
+        label: &ToolLabel,
+        internal: &str,
+    ) -> Result<Vec<Labelled>, MailProviderError> {
+        let index = self.provider.shared.index(self.provider.account).await;
+        let (opened, folder) = index::read(&index, &mut self.connection, label.name()).await?;
+        let is_it = |id: Option<&str>| id == Some(internal);
+        let mut found: Vec<(u32, bool)> = folder
+            .mails
+            .iter()
+            .filter(|(_, mail)| is_it(mail.internal.as_deref()))
+            .map(|(uid, _)| (*uid, false))
+            .collect();
+        if opened.exists > 0 {
+            let deleted = self.connection.search("DELETED").await?;
+            let deleted = self.connection.fetch(&deleted, INTERNAL_ITEMS).await?;
+            found.extend(deleted.iter().filter_map(|(uid, mail)| {
+                let headers = headers::parse(mail.content());
+                is_it(headers::first(&headers, index::INTERNAL_ID)).then_some((*uid, true))
+            }));
+        }
+        let validity = opened.uid_validity;
+        let at = |(uid, deleted)| Labelled {
+            validity,
+            uid,
+            deleted,
+        };
+        Ok(found.into_iter().map(at).collect())
+    }
+
+    async fn set_read(&mut self, id: &ProviderMailId, read: bool) -> Result<(), MailProviderError> {
+        let uid = Uid::parse(id)?;
+        let (_, _, mail) = self.select(&uid, "(UID FLAGS)").await?;
+        if mail.has(SEEN) == read {
+            return Ok(());
+        }
+        self.connection.store(uid.uid, read, SEEN).await
     }
 
     /// Reads the whole mailbox, then what came meanwhile, until nothing
@@ -647,7 +961,7 @@ impl Work<'_> {
                     folder => folder?,
                 };
                 cut |= folder.cut;
-                walked.push((mailbox, folder.opened.clone()));
+                walked.push((mailbox.to_owned(), folder.opened.clone()));
                 read.insert(mailbox.to_owned(), folder);
             }
             complete = !cut && self.settled(&folders, &walked).await?;
@@ -765,10 +1079,6 @@ impl Work<'_> {
     }
 }
 
-fn unsupported() -> MailProviderError {
-    rejected("imap_write_unsupported")
-}
-
 #[async_trait]
 impl MailProvider for ImapProvider {
     /// A mailbox without the folder of `scope` has no mail there.
@@ -800,31 +1110,31 @@ impl MailProvider for ImapProvider {
 
     async fn move_to(
         &self,
-        _id: &ProviderMailId,
+        id: &ProviderMailId,
         _from: &Location,
-        _to: &Move,
+        to: &Move,
     ) -> Result<ProviderMailId, MailProviderError> {
-        Err(unsupported())
+        write!(self, work => work.move_to(id, to))
     }
 
     async fn set_tag(
         &self,
-        _id: &ProviderMailId,
-        _tag: Option<&TagKey>,
+        id: &ProviderMailId,
+        tag: Option<&TagKey>,
     ) -> Result<(), MailProviderError> {
-        Err(unsupported())
+        let tag = tag.map(|key| ToolTag::Key(key.as_str().to_owned()));
+        let kind = |tag: &ToolTag| matches!(tag, ToolTag::Key(_));
+        write!(self, work => work.mark(id, tag.as_ref(), kind))
     }
 
-    async fn set_locked(
-        &self,
-        _id: &ProviderMailId,
-        _locked: bool,
-    ) -> Result<(), MailProviderError> {
-        Err(unsupported())
+    async fn set_locked(&self, id: &ProviderMailId, locked: bool) -> Result<(), MailProviderError> {
+        let lock = locked.then_some(ToolTag::Lock);
+        let kind = |tag: &ToolTag| matches!(tag, ToolTag::Lock);
+        write!(self, work => work.mark(id, lock.as_ref(), kind))
     }
 
-    async fn set_read(&self, _id: &ProviderMailId, _read: bool) -> Result<(), MailProviderError> {
-        Err(unsupported())
+    async fn set_read(&self, id: &ProviderMailId, read: bool) -> Result<(), MailProviderError> {
+        write!(self, work => work.set_read(id, read))
     }
 
     async fn tagged(&self, keys: &[TagKey]) -> Result<Tagged, MailProviderError> {

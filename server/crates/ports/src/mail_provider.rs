@@ -255,6 +255,61 @@ pub trait OAuthConnector: Send + Sync {
     async fn revoke(&self, credentials: &ProviderCredentials) -> Result<(), MailProviderError>;
 }
 
+/// How the connection to a mail server is encrypted. There is no
+/// plain-text mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerTls {
+    /// TLS from the first byte.
+    Tls,
+    /// Plain text upgraded with `STARTTLS` before the login.
+    StartTls,
+}
+
+/// What the user gives to connect an account by password. `Debug` never
+/// shows the password.
+#[derive(Clone, Debug)]
+pub struct PasswordLogin {
+    pub host: String,
+    pub port: u16,
+    pub tls: ServerTls,
+    pub username: String,
+    pub password: Secret,
+    /// The only certificate to accept, by its SHA-256 in hexadecimal, for a
+    /// self-signed one the user confirmed. `None`: the usual verification.
+    pub certificate: Option<String>,
+    /// The server whose `Authentication-Results` headers are believed.
+    pub authserv_id: Option<String>,
+}
+
+/// Why an account could not be connected by password. `detail` and `field`
+/// are codes: they never hold what the server or the user wrote.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum ConnectFailure {
+    /// The server showed another certificate than the one to accept. No
+    /// login was sent: the user may confirm this one.
+    #[error("unknown certificate")]
+    CertificateUnknown { fingerprint: String },
+    #[error("login refused")]
+    LoginRefused,
+    /// The server lacks something the provider needs.
+    #[error("server unsupported: {detail}")]
+    Unsupported { detail: String },
+    #[error("invalid field: {field}")]
+    Invalid { field: &'static str },
+    /// The server cannot be reached or used now.
+    #[error("server unavailable: {detail}")]
+    Unavailable { detail: String },
+}
+
+/// Connects an account with a user name and a password.
+#[async_trait]
+pub trait PasswordConnector: Send + Sync {
+    /// Checks that the server can be used and accepts `login`, and returns
+    /// the credentials to store. Sends the login once at most, and only
+    /// over an encrypted connection.
+    async fn connect(&self, login: &PasswordLogin) -> Result<ProviderCredentials, ConnectFailure>;
+}
+
 /// One mailbox.
 #[async_trait]
 pub trait MailProvider: Send + Sync {
@@ -282,7 +337,7 @@ pub trait MailProvider: Send + Sync {
     ) -> Result<Located, MailProviderError>;
 
     /// Moves a mail. `from` is where the caller knows it sits (its stored
-    /// location); the adapter does not read the mail first.
+    /// location); an adapter need not read the mail first.
     ///
     /// After the move, [`fetch`](Self::fetch) reports `to` as the mail's
     /// location: the provider leaves the mail in the target place and in
