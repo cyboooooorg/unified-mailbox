@@ -10,7 +10,7 @@ use ports::{
 };
 use tracing::warn;
 
-use super::apply::{apply_action, location_entry};
+use super::apply::{Subject, apply_action, location_entry, postpone};
 use super::judge::{Judged, Judgment, classified_entry, classify_request, judge, stored_usage};
 use crate::Deps;
 use crate::senders::{SenderStanding, Standing};
@@ -60,9 +60,11 @@ pub enum Processed {
         /// What the code planned; `None` for a mail that was not decided.
         action: Option<PlannedAction>,
         /// How the action stands; `None` when there is no action.
+        /// `Pending`: it failed for now, `ResumePendingAction` tries it
+        /// again.
         status: Option<ActionStatus>,
-        /// The provider error that failed the action, so the sync can
-        /// react (`Reconnect` marks the account).
+        /// The provider error that failed the action, for now or for good,
+        /// so the sync can react (`Reconnect` marks the account).
         apply_error: Option<MailProviderError>,
     },
 }
@@ -243,14 +245,36 @@ impl ProcessMail {
             });
         };
 
-        let applied = apply_action(
+        let mut applied = apply_action(
+            deps,
             mail.provider.as_ref(),
-            &mail.id,
-            &fetched.meta.location,
-            &classification.category,
+            Subject {
+                account: mail.account,
+                id: &mail.id,
+                key: fetched.message_key.as_ref(),
+                from: &fetched.meta.location,
+            },
+            Some(&classification.category),
             action.and_then(PlannedAction::as_move),
         )
         .await;
+        if applied.status == ActionStatus::Pending
+            && let Some(error) = &applied.error
+        {
+            if postpone(deps, stored, 0, error)
+                .await
+                .map_err(ProcessError::Storage)?
+            {
+                return Ok(Processed::Stored {
+                    mail: stored,
+                    outcome: judgment.outcome,
+                    action,
+                    status: Some(ActionStatus::Pending),
+                    apply_error: applied.error,
+                });
+            }
+            applied.status = ActionStatus::Failed;
+        }
         let moved = applied.status == ActionStatus::Applied && applied.location != meta.location;
         let entry = moved.then(|| {
             location_entry(
@@ -1220,16 +1244,150 @@ mod tests {
         else {
             panic!("not stored");
         };
-        assert_eq!(status, Some(ActionStatus::Failed));
+        assert_eq!(status, Some(ActionStatus::Pending));
         assert_eq!(action, Some(PlannedAction::Junk));
         assert_eq!(apply_error, Some(unavailable_error()));
-        assert!(f.provider.calls().iter().all(|c| !c.starts_with("move_to")));
+        // No move was sent: there is no answer to look for.
+        assert!(
+            f.provider
+                .calls()
+                .iter()
+                .all(|c| !c.starts_with("move_to") && !c.starts_with("locate"))
+        );
         assert_eq!(f.mails.audit().len(), 1);
         let rows = f.mails.rows();
-        let result = rows[0].2.as_ref().unwrap();
-        assert_eq!(result.status, ActionStatus::Failed);
-        assert_eq!(result.location, Location::Inbox);
-        assert_eq!(result.provider_id, pid("m1"));
+        assert!(rows[0].2.is_none());
+        assert_eq!(
+            f.mails.deferred(rows[0].0),
+            Some((1, t0() + TimeDelta::minutes(5)))
+        );
+    }
+
+    /// Runs the fixture's mail, sorted as spam, and gives its status and
+    /// error.
+    async fn run_spam(f: &Fixture) -> (Option<ActionStatus>, Option<MailProviderError>) {
+        f.classifier.push(answer("spam", 99));
+        match f.run().await {
+            Processed::Stored {
+                status,
+                apply_error,
+                ..
+            } => (status, apply_error),
+            other => panic!("not stored: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_move_stays_pending() {
+        let f = fixture();
+        f.provider.fail_on("move_to", unavailable_error());
+        assert_eq!(
+            run_spam(&f).await,
+            (Some(ActionStatus::Pending), Some(unavailable_error()))
+        );
+        let rows = f.mails.rows();
+        assert!(rows[0].2.is_none());
+        assert_eq!(
+            f.mails.deferred(rows[0].0),
+            Some((1, t0() + TimeDelta::minutes(5)))
+        );
+        // `classified` only.
+        assert_eq!(f.mails.audit().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_next_try_waits_for_the_providers_retry_at() {
+        // Later than our own wait, then sooner.
+        for (asked, next) in [
+            (TimeDelta::hours(3), TimeDelta::hours(3)),
+            (TimeDelta::minutes(1), TimeDelta::minutes(5)),
+        ] {
+            let f = fixture();
+            f.provider.fail_on(
+                "move_to",
+                MailProviderError::Unavailable {
+                    detail: "throttled".to_owned(),
+                    retry_at: Some(t0() + asked),
+                },
+            );
+            run_spam(&f).await;
+            assert_eq!(
+                f.mails.deferred(f.mails.rows()[0].0),
+                Some((1, t0() + next))
+            );
+            // The service said to wait: it is not asked where the mail is.
+            assert!(f.provider.calls().iter().all(|c| !c.starts_with("locate")));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_move_whose_answer_was_lost_is_applied_and_audited() {
+        let unreadable = MailProviderError::Failed {
+            detail: "unreadable".to_owned(),
+        };
+        for error in [unavailable_error(), unreadable] {
+            let f = fixture();
+            f.provider.lose_move_answer(error);
+            assert_eq!(run_spam(&f).await, (Some(ActionStatus::Applied), None));
+            let calls = f.provider.calls();
+            assert_eq!(calls.last().unwrap(), "locate m1");
+            assert_eq!(calls.iter().filter(|c| c.starts_with("move_to")).count(), 1);
+            let result = f.mails.rows()[0].2.clone().unwrap();
+            assert_eq!(result.location, Location::Junk);
+            let audit = f.mails.audit();
+            assert_eq!(audit.len(), 2);
+            assert_eq!(audit[1].action, AuditAction::Moved);
+            assert_eq!(audit[1].actor.kind, domain::ActorKind::Claude);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_is_found_under_the_mails_new_id() {
+        let mut mail = fetched("m1", Location::Inbox);
+        mail.message_key = Some(domain::MessageKey::new("<k1@example.test>").unwrap());
+        let f = fixture_for(mail, Mode::Active, Budget::Unlimited);
+        f.provider
+            .lose_move_answer_and_id(unavailable_error(), "m2");
+        assert_eq!(run_spam(&f).await, (Some(ActionStatus::Applied), None));
+        let result = f.mails.rows()[0].2.clone().unwrap();
+        assert_eq!(result.provider_id, pid("m2"));
+        assert_eq!(f.mails.audit()[1].action, AuditAction::Moved);
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_nobody_can_check_stays_pending() {
+        let f = fixture();
+        f.provider.lose_move_answer(unavailable_error());
+        f.provider.fail_on("locate", unavailable_error());
+        assert_eq!(
+            run_spam(&f).await,
+            (Some(ActionStatus::Pending), Some(unavailable_error()))
+        );
+        assert_eq!(f.mails.audit().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_permanent_error_fails_the_action() {
+        let detail = || "invalid".to_owned();
+        for error in [
+            MailProviderError::NotFound,
+            MailProviderError::Rejected { detail: detail() },
+            MailProviderError::Failed { detail: detail() },
+        ] {
+            let f = fixture();
+            f.provider.fail_on("move_to", error.clone());
+            assert_eq!(
+                run_spam(&f).await,
+                (Some(ActionStatus::Failed), Some(error))
+            );
+            let rows = f.mails.rows();
+            let result = rows[0].2.as_ref().unwrap();
+            assert_eq!(result.status, ActionStatus::Failed);
+            assert_eq!(result.location, Location::Inbox);
+            assert_eq!(result.provider_id, pid("m1"));
+            assert_eq!(f.mails.deferred(rows[0].0), None);
+            assert_eq!(f.mails.audit().len(), 1);
+        }
     }
 
     #[tokio::test]
@@ -1249,13 +1407,13 @@ mod tests {
         else {
             panic!("not stored");
         };
-        assert_eq!(status, Some(ActionStatus::Failed));
+        // Pending for after the reconnection, no try spent.
+        assert_eq!(status, Some(ActionStatus::Pending));
         assert_eq!(apply_error, Some(reconnect));
         assert_eq!(f.mails.audit().len(), 1);
-        assert_eq!(
-            f.mails.rows()[0].2.as_ref().unwrap().location,
-            Location::Inbox
-        );
+        let rows = f.mails.rows();
+        assert!(rows[0].2.is_none());
+        assert_eq!(f.mails.deferred(rows[0].0), None);
     }
 
     #[tokio::test]

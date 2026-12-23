@@ -1298,3 +1298,43 @@ async fn migration_0022_adds_history_columns() {
     .unwrap();
     assert_eq!(row, (None, None, None, 0));
 }
+
+#[tokio::test]
+async fn migration_0023_keeps_pending_mails_due_at_once() {
+    use chrono::{TimeZone, Utc};
+    use domain::{AccountId, MailId};
+    use ports::MailRepository;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    database_at_version(&dir, 22).await;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(crate::store::config(&dir).database)
+        .foreign_keys(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let a = account(&pool, "gmail", "bob@example.test").await.unwrap();
+    let pending = mail(
+        &pool,
+        a,
+        &[
+            ("category", "'work'"),
+            ("action", "'archive'"),
+            ("action_status", "'pending'"),
+        ],
+    )
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let store = crate::store::Store::open(crate::store::config(&dir))
+        .await
+        .unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 23, 0, 0, 0).unwrap();
+    let rows = store.pending(AccountId::new(a), now).await.unwrap();
+    let seen: Vec<_> = rows.iter().map(|r| (r.id, r.attempts)).collect();
+    assert_eq!(seen, [(MailId::new(pending), 0)]);
+    store.close().await;
+}

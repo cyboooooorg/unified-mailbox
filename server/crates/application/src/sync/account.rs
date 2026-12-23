@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
-    Account, AccountId, ActionStatus, Actor, AuditAction, AuditEntry, Details, Event, MailId,
-    Resource, SyncError, SyncFolder, SystemTask,
+    Account, AccountId, Actor, AuditAction, AuditEntry, Details, Event, MailId, Resource,
+    SyncError, SyncFolder, SystemTask,
 };
 use futures_util::{StreamExt, stream};
 use ports::{
@@ -19,11 +19,12 @@ use super::inventory::{InventoryOutcome, InventoryReconcile};
 use super::label_check::{LabelCheck, LabelCounts, LabelOutcome, LabelStall};
 use super::locks::{LockOutcome, MirrorLocks};
 use super::reconcile::{Reconcile, ReconcileCounts, ReconcileOutcome};
-use super::resume::{ResumeError, ResumePendingAction};
+use super::resume::{ResumeError, ResumePendingAction, Resumed};
 use super::runtime::AccountGuard;
 use crate::Deps;
 use crate::accounts::{AccountCredentialsSink, MarkForReconnect};
 use crate::jobs::Progress;
+use crate::mails::apply::ends_pass;
 use crate::mails::{
     IndexSentMail, Indexed, MailToProcess, ProcessError, ProcessMail, Processed, SentMailToIndex,
 };
@@ -291,7 +292,7 @@ enum Outcome {
     /// Nothing to count (stored meanwhile, or gone from the mailbox).
     Ignored,
     Stored,
-    /// Stored, but its action failed.
+    /// Stored, but its action failed, for now or for good.
     StoredFailed,
     /// Not stored: relisted on a later pass.
     Failed,
@@ -308,13 +309,13 @@ impl Outcome {
             Ok(Processed::AccountGone) => Outcome::Gone,
             Ok(Processed::Deferred(_)) => Outcome::Deferred,
             Ok(Processed::Stored {
-                status: Some(ActionStatus::Failed),
-                apply_error,
+                apply_error: Some(error),
                 ..
-            }) => match apply_error {
-                Some(error @ MailProviderError::Reconnect { .. }) => Outcome::Provider(error),
-                _ => Outcome::StoredFailed,
-            },
+            }) if ends_pass(&error) => Outcome::Provider(error),
+            Ok(Processed::Stored {
+                apply_error: Some(_),
+                ..
+            }) => Outcome::StoredFailed,
             Ok(Processed::Stored { .. }) => Outcome::Stored,
             Err(error) => Outcome::of_error(error, account),
         }
@@ -395,8 +396,8 @@ struct Tally {
     skipped: u64,
 }
 
-/// One sync pass on one account: finishes the actions a crash left
-/// pending, then lists the inbox and the junk folder, reconciles the
+/// One sync pass on one account: finishes the actions a crash or a
+/// transient failure left pending, then lists the inbox and the junk folder, reconciles the
 /// stored mails with both listings ([`Reconcile`]), stores the mails it
 /// does not know yet through [`ProcessMail`] (a listing error ends the
 /// pass before any reconciliation or indexing), mirrors the locks
@@ -814,7 +815,8 @@ impl SyncAccount {
         Ok(())
     }
 
-    /// Step 2: the actions a crash left pending, before any new mail.
+    /// Step 2: the pending actions that are due, left by a crash or by a
+    /// failure for now, before any new mail.
     async fn resume_pending(
         &self,
         id: AccountId,
@@ -823,7 +825,7 @@ impl SyncAccount {
         pass: &mut Pass,
     ) -> Result<(), RepositoryError> {
         let deps = &self.0;
-        let rows = deps.mails.pending(id).await?;
+        let rows = deps.mails.pending(id, deps.clock.now()).await?;
         let resume = ResumePendingAction::new(deps.clone());
         for row in rows {
             if stop.stopped() {
@@ -834,6 +836,7 @@ impl SyncAccount {
             let result = resume.execute(provider, id, row).await;
             drop(permit);
             match result {
+                Ok(Resumed::Postponed | Resumed::GaveUp) => pass.report.failed += 1,
                 Ok(_) => {}
                 Err(ResumeError::Provider(
                     error @ (MailProviderError::Reconnect { .. }
@@ -1255,10 +1258,10 @@ pub(crate) mod tests {
 
     use chrono::TimeZone;
     use domain::{
-        AccountStatus, Actor, AiOutcome, AuditAction, AuditEntry, Budget, Classification,
-        EmailAddress, FolderPath, JobKind, Language, Location, MailId, MailMeta, Mode, Move,
-        PlannedAction, Priority, ProviderKind, ProviderMailId, Resource, SpamConfidence,
-        SyncPolicy, SystemTask, TagKey,
+        AccountStatus, ActionStatus, Actor, AiOutcome, AuditAction, AuditEntry, Budget,
+        Classification, EmailAddress, FolderPath, JobKind, Language, Location, MailId, MailMeta,
+        Mode, Move, PlannedAction, Priority, ProviderKind, ProviderMailId, Resource,
+        SpamConfidence, SyncPolicy, SystemTask, TagKey,
     };
     use ports::{
         AccountRepository, Billing, ClassifierError, ClassifierOutcome, ClassifyRequest,
@@ -2627,10 +2630,11 @@ pub(crate) mod tests {
             provider_id: pid("p1"),
             message_key: None,
             location: Location::Inbox,
-            category: TagKey::from_stored("work").unwrap(),
+            category: Some(TagKey::from_stored("work").unwrap()),
             action: PlannedAction::Archive,
             subject: "Invented subject".to_owned(),
             model: None,
+            attempts: 0,
         });
         f.pass().await;
         let calls = f.calls();
@@ -2647,6 +2651,143 @@ pub(crate) mod tests {
         );
     }
 
+    /// A mail sorted as spam, whose move the box fails with `error`.
+    fn failing_move(error: MailProviderError) -> Fixture {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(1));
+        f.classifier.push(answer("spam", 99));
+        f.provider.fail_on("move_to", error);
+        f
+    }
+
+    fn moves_sent(f: &Fixture) -> usize {
+        let calls = f.calls();
+        calls.iter().filter(|c| c.starts_with("move_to")).count()
+    }
+
+    #[tokio::test]
+    async fn a_move_failed_for_now_is_applied_on_a_later_pass() {
+        let f = failing_move(unavailable(None));
+        let report = f.pass().await;
+        assert_eq!((report.processed, report.failed), (1, 1));
+        assert_eq!(f.accounts.synced(f.id()).1, Some("mails_failed".to_owned()));
+        // Not due yet: left alone.
+        f.clock.advance(TimeDelta::minutes(4));
+        f.pass().await;
+        assert_eq!(moves_sent(&f), 1);
+
+        f.clock.advance(TimeDelta::minutes(1));
+        let report = f.pass().await;
+        assert_eq!(report.failed, 0);
+        assert_eq!(moves_sent(&f), 2);
+        assert_eq!(f.provider.mail("m1").unwrap().meta.location, Location::Junk);
+        let moved = f.mails.audit();
+        let moved = moved.iter().filter(|e| e.action == AuditAction::Moved);
+        assert_eq!(moved.count(), 1);
+        // Settled: never tried again.
+        f.clock.advance(days(2));
+        f.pass().await;
+        assert_eq!(moves_sent(&f), 2);
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_found_out_later_moves_once() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(1));
+        f.classifier.push(answer("spam", 99));
+        f.provider.lose_move_answer(unavailable(None));
+        f.provider.fail_on("locate", unavailable(None));
+        f.pass().await;
+        assert!(f.mails.recorded().is_empty());
+
+        f.clock.advance(TimeDelta::minutes(5));
+        f.pass().await;
+        assert_eq!(moves_sent(&f), 1);
+        assert_eq!(f.mails.recorded()[0].1.status, ActionStatus::Applied);
+        let moved = f.mails.audit();
+        let moved: Vec<_> = moved
+            .iter()
+            .filter(|e| e.action == AuditAction::Moved)
+            .collect();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].actor.kind, domain::ActorKind::Claude);
+    }
+
+    #[tokio::test]
+    async fn a_mail_the_user_moved_before_the_retry_stays_there() {
+        let f = failing_move(unavailable(None));
+        f.pass().await;
+        f.provider.set_box_location("m1", Location::Archive);
+        f.clock.advance(TimeDelta::minutes(5));
+        f.pass().await;
+        assert_eq!(moves_sent(&f), 1);
+        assert_eq!(
+            f.provider.mail("m1").unwrap().meta.location,
+            Location::Archive
+        );
+        assert_eq!(f.mails.recorded()[0].1.status, ActionStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn a_move_that_keeps_failing_is_given_up_at_the_sixth_try() {
+        let f = failing_move(unavailable(None));
+        f.pass().await;
+        for tries in 2..=6 {
+            assert!(f.mails.recorded().is_empty(), "given up before {tries}");
+            f.provider.fail_on("move_to", unavailable(None));
+            f.clock.advance(TimeDelta::hours(24));
+            let report = f.pass().await;
+            // The pass that gives up shows the failure too.
+            assert_eq!(report.failed, 1);
+            assert_eq!(moves_sent(&f), tries);
+        }
+        assert_eq!(f.mails.recorded()[0].1.status, ActionStatus::Failed);
+        f.clock.advance(days(2));
+        f.pass().await;
+        assert_eq!(moves_sent(&f), 6);
+        assert_eq!(
+            f.provider.mail("m1").unwrap().meta.location,
+            Location::Inbox
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_mails_move_told_to_wait_ends_the_pass() {
+        let retry_at = t0() + TimeDelta::hours(1);
+        let f = failing_move(unavailable(Some(retry_at)));
+        f.pass().await;
+        assert_eq!(
+            f.deps.sync.retry_at.lock().unwrap().get(&f.id()),
+            Some(&retry_at)
+        );
+        assert_eq!(
+            f.accounts.synced(f.id()).1,
+            Some("provider_unavailable".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retry_that_fails_without_a_time_lets_the_pass_go_on() {
+        let f = failing_move(unavailable(None));
+        f.pass().await;
+        let listed = f.lists("Inbox").len();
+        f.provider.fail_on("move_to", unavailable(None));
+        f.clock.advance(TimeDelta::minutes(5));
+        let report = f.pass().await;
+        assert_eq!(report.failed, 1);
+        assert_eq!(f.lists("Inbox").len(), listed + 1);
+    }
+
+    #[tokio::test]
+    async fn a_move_refused_for_its_token_is_applied_after_the_reconnection() {
+        let f = failing_move(reconnect());
+        f.pass().await;
+        assert_marked(&f, "token_expired").await;
+        reconnect_account(&f.accounts, "r-new");
+        f.pass().await;
+        assert_eq!(f.provider.mail("m1").unwrap().meta.location, Location::Junk);
+    }
+
     #[tokio::test]
     async fn reconnect_while_resuming_ends_the_pass() {
         let f = fixture();
@@ -2656,10 +2797,11 @@ pub(crate) mod tests {
             provider_id: pid("p1"),
             message_key: None,
             location: Location::Inbox,
-            category: TagKey::from_stored("work").unwrap(),
+            category: Some(TagKey::from_stored("work").unwrap()),
             action: PlannedAction::Archive,
             subject: "Invented subject".to_owned(),
             model: None,
+            attempts: 0,
         });
         f.provider.fail_on("fetch p1", reconnect());
         f.pass().await;
@@ -2676,10 +2818,11 @@ pub(crate) mod tests {
             provider_id: pid("p1"),
             message_key: None,
             location: Location::Archive,
-            category: TagKey::from_stored("work").unwrap(),
+            category: Some(TagKey::from_stored("work").unwrap()),
             action: PlannedAction::Archive,
             subject: "Invented subject".to_owned(),
             model: None,
+            attempts: 0,
         });
         let mails = f.mails.clone();
         // The next repository call after the fetch records the result.

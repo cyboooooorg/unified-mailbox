@@ -269,7 +269,18 @@ incremental pass described below; the full resync runs in a loop of its
 own, so it never delays the sync of the other accounts nor a manual
 sync.
 
-- Each pass finishes the actions a crash left pending, then reads the
+- A label or a move that fails for now (the provider is unavailable,
+  too busy or unreachable) is tried again by later passes: after 5
+  minutes, 30 minutes, 2 hours, 6 hours, then 24 hours, or later when the
+  provider asks for it. After the sixth failure the mail stays where it
+  is (`action_gave_up` in the logs). An action stopped by refused
+  credentials waits for the reconnection. Each retry reads the mail
+  first: a move already done is not done again, and a mail you moved,
+  locked or relabelled meanwhile, or whose tag you deleted without
+  refiling its mails, stays where you left it. An error that is not
+  transient is not retried.
+- Each pass finishes the actions a crash or such a failure left pending,
+  once they are due, then reads the
   inbox and the junk folder and stores the mails it does not know yet,
   newest first, `INDEX_PER_CYCLE` per folder at most. The inbox is read
   over the larger of `INDEX_DAYS` and `BACKFILL_DAYS`, the junk folder

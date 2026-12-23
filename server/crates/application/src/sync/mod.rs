@@ -12,8 +12,8 @@
 //! - `locate`: where the mailbox has one stored mail now.
 //! - [`control`]: pause, manual sync and resync requests, and status.
 //! - [`reconcile`]: `Reconcile`, the database follows the mailbox.
-//! - [`resume`]: [`ResumePendingAction`], the actions a crash left
-//!   pending.
+//! - [`resume`]: [`ResumePendingAction`], the actions a crash or a
+//!   transient failure left pending.
 //! - [`runtime`]: [`SyncRuntime`], the loops' in-memory state and the
 //!   per-account pass locks.
 

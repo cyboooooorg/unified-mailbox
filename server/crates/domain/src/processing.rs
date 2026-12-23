@@ -4,6 +4,8 @@
 //! These enums only carry stable codes. They are stored and exposed as
 //! codes, never as sentences: the client translates them.
 
+use chrono::TimeDelta;
+
 use crate::audit::coded_enum;
 use crate::moves::Move;
 
@@ -73,6 +75,19 @@ impl ActionOrigin {
             | ActionOrigin::LockPush
             | ActionOrigin::CategoryChange => true,
         }
+    }
+}
+
+/// How long a planned action waits after its failure number `failures`
+/// (from 1) before the next try; `None` once it must be given up.
+pub fn action_retry_delay(failures: u32) -> Option<TimeDelta> {
+    match failures {
+        0 | 1 => Some(TimeDelta::minutes(5)),
+        2 => Some(TimeDelta::minutes(30)),
+        3 => Some(TimeDelta::hours(2)),
+        4 => Some(TimeDelta::hours(6)),
+        5 => Some(TimeDelta::hours(24)),
+        _ => None,
     }
 }
 
@@ -211,6 +226,23 @@ mod tests {
         }
         assert_eq!(Mode::from_code("live"), None);
         assert_eq!(PlannedAction::from_code("trash"), None);
+    }
+
+    #[test]
+    fn an_action_is_given_up_at_its_sixth_failure() {
+        let waits: Vec<_> = (1..=7).map(action_retry_delay).collect();
+        assert_eq!(
+            waits,
+            [
+                Some(TimeDelta::minutes(5)),
+                Some(TimeDelta::minutes(30)),
+                Some(TimeDelta::hours(2)),
+                Some(TimeDelta::hours(6)),
+                Some(TimeDelta::hours(24)),
+                None,
+                None,
+            ]
+        );
     }
 
     #[test]

@@ -2043,7 +2043,7 @@ mod tests {
             now.message_key = Some(message_key.clone());
         });
 
-        let pending = mails.pending(AccountId::new(1)).await.unwrap();
+        let pending = mails.pending(AccountId::new(1), since()).await.unwrap();
 
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].provider_id, pid("m2"));
@@ -2301,6 +2301,8 @@ struct MailState {
     /// Fails the next call whose line starts with the prefix, each entry
     /// once, in order.
     fail_on: Vec<(String, ports::MailProviderError)>,
+    /// Fails the next `move_to` once the mail has moved.
+    lose_move: Option<(ports::MailProviderError, Option<ProviderMailId>)>,
     /// The next `locked_ids` answers `complete: false`.
     cut_locked: bool,
     cut_tagged: bool,
@@ -2597,6 +2599,19 @@ impl FakeMailProvider {
             .fail_on
             .push((prefix.to_owned(), error));
     }
+
+    /// The next `move_to` moves the mail, then fails with `error`: a move
+    /// whose answer was lost.
+    pub fn lose_move_answer(&self, error: ports::MailProviderError) {
+        self.0.lock().unwrap().lose_move = Some((error, None));
+    }
+
+    /// As [`lose_move_answer`](Self::lose_move_answer), on a provider that
+    /// gives the moved mail another id.
+    pub fn lose_move_answer_and_id(&self, error: ports::MailProviderError, new: &str) {
+        let new = ProviderMailId::new(new).unwrap();
+        self.0.lock().unwrap().lose_move = Some((error, Some(new)));
+    }
 }
 
 #[async_trait]
@@ -2683,7 +2698,15 @@ impl ports::MailProvider for FakeMailProvider {
             domain::Move::Trash => Location::Trash,
             domain::Move::Folder(path) => Location::Folder(path.clone()),
         };
-        Ok(id.clone())
+        match state.lose_move.take() {
+            Some((error, new)) => {
+                if let Some(new) = new {
+                    state.find(id)?.meta.provider_id = new;
+                }
+                Err(error)
+            }
+            None => Ok(id.clone()),
+        }
     }
 
     async fn set_tag(
@@ -2989,6 +3012,8 @@ struct MailsState {
     repair_bounds: Vec<(DateTime<Utc>, DateTime<Utc>)>,
     /// Rows set with `set_pending`, replacing the derived ones by id.
     pending: Vec<PendingMail>,
+    /// The last `defer_action` of each row: failures, not before.
+    deferred: std::collections::HashMap<MailId, (u32, DateTime<Utc>)>,
     /// Every `record_action` that was accepted, in order.
     recorded: Vec<(MailId, ActionResult, Option<AuditEntry>)>,
     /// Locks set with `set_lock` or `mirror_lock`: (locked, locked_remote).
@@ -3125,6 +3150,12 @@ impl InMemoryMails {
     /// the account is removed meanwhile: `record_action` returns `NotFound`.
     pub fn vanish_on_record(&self) {
         self.0.lock().unwrap().vanish_on_record = true;
+    }
+
+    /// The failures and the next try `defer_action` last wrote for the row,
+    /// `None` when it never did.
+    pub fn deferred(&self, id: MailId) -> Option<(u32, DateTime<Utc>)> {
+        self.0.lock().unwrap().deferred.get(&id).copied()
     }
 
     /// `insert` reports `AlreadyKnown` while `exists` says no: a concurrent
@@ -3299,7 +3330,11 @@ impl MailRepository for InMemoryMails {
             .collect())
     }
 
-    async fn pending(&self, account: AccountId) -> Result<Vec<PendingMail>, RepositoryError> {
+    async fn pending(
+        &self,
+        account: AccountId,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<PendingMail>, RepositoryError> {
         let mut state = self.0.lock().unwrap();
         if let Some(error) = state.fail_next.take() {
             return Err(error);
@@ -3317,16 +3352,17 @@ impl MailRepository for InMemoryMails {
             else {
                 continue;
             };
-            let now = &state.current[id];
+            let row = &state.current[id];
             pending.push(PendingMail {
                 id: *id,
-                provider_id: now.provider_id.clone(),
-                message_key: now.message_key.clone(),
-                location: now.location.clone(),
-                category: category.clone(),
+                provider_id: row.provider_id.clone(),
+                message_key: row.message_key.clone(),
+                location: row.location.clone(),
+                category: Some(category.clone()),
                 action,
                 subject: mail.meta.subject.clone(),
                 model: mail.usage.as_ref().and_then(|u| u.model.clone()),
+                attempts: 0,
             });
         }
         for set in &state.pending {
@@ -3335,7 +3371,41 @@ impl MailRepository for InMemoryMails {
                 None => pending.push(set.clone()),
             }
         }
+        for mail in &mut pending {
+            if let Some((attempts, _)) = state.deferred.get(&mail.id) {
+                mail.attempts = *attempts;
+            }
+        }
+        pending.retain(|mail| {
+            state
+                .deferred
+                .get(&mail.id)
+                .is_none_or(|(_, retry_at)| *retry_at <= now)
+        });
         Ok(pending)
+    }
+
+    async fn defer_action(
+        &self,
+        id: MailId,
+        attempts: u32,
+        retry_at: DateTime<Utc>,
+    ) -> Result<(), RecordError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(RecordError::Repository(error));
+        }
+        let pending = state.pending.iter().any(|p| p.id == id)
+            || state.rows.iter().any(|(row, mail, result)| {
+                *row == id
+                    && result.is_none()
+                    && mail.action_status == Some(domain::ActionStatus::Pending)
+            });
+        if state.vanish_on_record || !pending {
+            return Err(RecordError::NotFound);
+        }
+        state.deferred.insert(id, (attempts, retry_at));
+        Ok(())
     }
 
     async fn insert(

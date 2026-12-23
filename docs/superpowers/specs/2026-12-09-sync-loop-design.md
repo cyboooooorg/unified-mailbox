@@ -16,7 +16,7 @@ reaches the server. This step adds the background loop that, every
 poll interval, lists each connected account's Inbox and Junk, picks
 the mails the server does not know yet, and hands them to
 `ProcessMail`, a bounded number per cycle and a few at a time. It
-resumes the actions a crash left `pending`, retries the mails the
+resumes the actions a crash (or a transient failure, #182) left `pending`, retries the mails the
 classifier deferred, marks an account for reconnection when the
 provider refuses its credentials, and records how the last pass went
 on the account. The user can pause the automatic sync (the pause
@@ -230,8 +230,9 @@ README Configuration table and `.env.example` gain the five lines.
   - `known(account, &[ProviderMailId]) -> HashSet<ProviderMailId>`:
     which of these ids are stored (one query per chunk of 500, over
     the `UNIQUE (account_id, provider_id)` index).
-  - `pending(account) -> Vec<PendingMail>`: rows with `action_status
-    = 'pending'` (partial index of `0009`), with `MailId`,
+  - `pending(account, now) -> Vec<PendingMail>`: rows with
+    `action_status = 'pending'` (partial index of `0009`) whose retry
+    is due (#182, process-mail spec), with `MailId`,
     `provider_id`, `location`, `folder_path`, `category`, `action`,
     `subject`.
 - `AccountRepository` gains `record_sync(id, at: Option<DateTime>,
@@ -272,8 +273,10 @@ Output: `PassReport { processed, failed, deferred, backlog: bool }`.
    `Failed`, `Rejected`, `NotFound`) at open or list ends the pass
    like `Unavailable`; only `Unavailable` can carry a `retry_at`.
 2. **Resume `pending`** (`ResumePendingAction`, below), each row in
-   turn. A `Reconnect` ends the pass as in 1; an `Unavailable` ends
-   the pass, leaving the row `pending`.
+   turn. A `Reconnect` ends the pass as in 1, and so does a read that is
+   `Unavailable`, or a write that is with a `retry_at`; the row stays
+   `pending` until its last try (#182). A write that is `Unavailable`
+   without a time counts failed and the pass goes on.
 3. **Each folder, Inbox then Junk**:
    1. `state = sync_state.get`; `complete = state.days >=
       window(folder)`; `since = complete ? now - 2 days :
@@ -316,9 +319,10 @@ Output: `PassReport { processed, failed, deferred, backlog: bool }`.
       | `AlreadyKnown` | none (a concurrent insert won) |
       | `AccountGone` | end the pass, no `record_sync` |
       | `Deferred(_)` | deferred += 1; `retry_from = min(retry_from, since)` |
-      | `Stored`, status not `failed` | processed += 1 |
-      | `Stored`, `failed`, `apply_error = Reconnect` | `MarkForReconnect`, end the pass |
-      | `Stored`, `failed`, other | processed += 1, failed += 1 (logged by `ProcessMail`) |
+      | `Stored`, no `apply_error` | processed += 1 |
+      | `Stored`, `apply_error = Reconnect` | `MarkForReconnect`, end the pass |
+      | `Stored`, `apply_error = Unavailable` with a `retry_at` | keep it, end the pass (#182) |
+      | `Stored`, other `apply_error` | processed += 1, failed += 1 (logged by `ProcessMail`) |
       | `Err(Provider(NotFound))` | none (gone between list and fetch) |
       | `Err(Provider(Reconnect))` | `MarkForReconnect`, end the pass |
       | `Err(Provider(Unavailable { retry_at }))` | end the pass; the account is skipped until `retry_at` (none: next cycle; in memory, lost on restart) |
@@ -368,12 +372,15 @@ a following job fails with it).
 1. Mode through `EffectiveMode`. `!mode.applies(ClaudeDecision)` →
    `record_action(id, simulated, location and id unchanged, no
    entry)` (the repository test covers `pending` → `simulated`).
-   Done.
+   Done. After a failed try the mail is read first, in case the move
+   was done (#182).
 2. `provider.fetch(provider_id)` for the current location and lock.
    `NotFound` → `failed`, warn `pending_not_found` (on Outlook/IMAP a
    stale id; #29 resolves it through `message_key` before this step
-   once those providers exist). `Reconnect`, `Unavailable`: returned
-   to `SyncAccount`, row left `pending`.
+   once those providers exist). Any other error is returned to
+   `SyncAccount`, row left `pending`; all but `Reconnect` count towards
+   the limit of the process-mail spec ("Retrying a transient failure"),
+   whose last failure records `failed`.
 3. `set_tag(id, Some(category))`.
 4. The mail is now locked → no move, `failed`, warn `pending_locked`
    (the user's lock came after Claude's decision and wins). The
@@ -382,14 +389,17 @@ a following job fails with it).
    `rescued`). The current location differs from both the
    stored one and the target → the user moved it in the webmail
    since: no move, `failed`, warn `pending_moved` (same rule as the
-   lock). Otherwise `move_to(id, &current, &move)`.
+   lock). Otherwise `move_to(id, &current, &move)`. Since #182 the
+   target is checked first (a move already done is `applied` even on a
+   locked mail), a lock does not matter when no move is owed, and a tag
+   the user changed or deleted stops the action (process-mail spec).
 5. `record_action` as `ProcessMail` step 9 (shared helper): `applied`
    with the new location and id; entry `moved` or `rescued` (actor
    `Actor::claude`, the decision is Claude's; detail from the stored
    `model`) only when the location changed from the stored one; a
-   failure → `failed`, no entry. A failure from the lock or the user's
-   move records the mail's current location; `NotFound` keeps the
-   stored one.
+   failure → `pending` or `failed` as in `ProcessMail` (#182), no
+   entry. A failure keeps the stored location (#182):
+   reconciliation takes the user's move and audits it as theirs.
 
 #### Pause and manual sync
 

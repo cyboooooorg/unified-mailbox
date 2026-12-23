@@ -4,13 +4,27 @@
 use chrono::{DateTime, Utc};
 use domain::{
     AccountId, ActionStatus, Actor, AuditAction, AuditEntry, AuditValue, Changes, Location, MailId,
-    Move, ProviderMailId, Resource, Review, TagKey,
+    MessageKey, Move, ProviderMailId, Resource, Review, TagKey, action_retry_delay,
 };
-use ports::{MailProvider, MailProviderError};
+use ports::{MailProvider, MailProviderError, RecordError, RepositoryError};
 use tracing::warn;
+
+use crate::Deps;
+use crate::sync::locate::locate_row;
+
+/// The mail an action applies to, as the mailbox has it.
+pub(crate) struct Subject<'a> {
+    pub(crate) account: AccountId,
+    pub(crate) id: &'a ProviderMailId,
+    pub(crate) key: Option<&'a MessageKey>,
+    /// Where it sits.
+    pub(crate) from: &'a Location,
+}
 
 /// How the action ended.
 pub(crate) struct Applied {
+    /// `Applied`, `Failed`, or `Pending` for a failure worth another try:
+    /// the caller then calls [`postpone`].
     pub(crate) status: ActionStatus,
     pub(crate) location: Location,
     pub(crate) provider_id: ProviderMailId,
@@ -18,27 +32,41 @@ pub(crate) struct Applied {
     pub(crate) error: Option<MailProviderError>,
 }
 
-/// Writes the tag, then the move. A failed tag skips the move; a tag
-/// written and a move that failed counts as failed too: the tag matches
-/// the stored category, so only the move is missing.
+/// Writes the tag, when there is one, then the move. A failed tag skips
+/// the move; a tag written and a move that failed counts as a failure
+/// too: the tag matches the stored category, so only the move is missing.
+///
+/// A move that failed without saying whether it was done is looked up at
+/// once: found at its target, it is applied.
 pub(crate) async fn apply_action(
+    deps: &Deps,
     provider: &dyn MailProvider,
-    id: &ProviderMailId,
-    from: &Location,
-    category: &TagKey,
+    mail: Subject<'_>,
+    category: Option<&TagKey>,
     planned: Option<Move>,
 ) -> Applied {
+    let Subject { id, from, .. } = mail;
     let failed = |error: MailProviderError| {
         warn!(mail = id.as_str(), %error, "mail action failed");
+        let transient = matches!(
+            error,
+            MailProviderError::Unavailable { .. } | MailProviderError::Reconnect { .. }
+        );
         Applied {
-            status: ActionStatus::Failed,
+            status: if transient {
+                ActionStatus::Pending
+            } else {
+                ActionStatus::Failed
+            },
             location: from.clone(),
             provider_id: id.clone(),
             review: None,
             error: Some(error),
         }
     };
-    if let Err(error) = provider.set_tag(id, Some(category)).await {
+    if category.is_some()
+        && let Err(error) = provider.set_tag(id, category).await
+    {
         return failed(error);
     }
     let Some(target) = planned else {
@@ -50,21 +78,114 @@ pub(crate) async fn apply_action(
             error: None,
         };
     };
-    match provider.move_to(id, from, &target).await {
-        Ok(provider_id) => Applied {
-            status: ActionStatus::Applied,
-            review: (target == Move::Inbox && *from == Location::Junk).then_some(Review::Rescued),
-            location: match target {
-                Move::Inbox => Location::Inbox,
-                Move::Archive => Location::Archive,
-                Move::Junk => Location::Junk,
-                Move::Trash => Location::Trash,
-                Move::Folder(path) => Location::Folder(path),
-            },
-            provider_id,
-            error: None,
+    let provider_id = match provider.move_to(id, from, &target).await {
+        Ok(provider_id) => provider_id,
+        Err(error) => match moved_anyway(deps, provider, &mail, &target, &error).await {
+            Ok(Some(provider_id)) => provider_id,
+            Ok(None) => return failed(error),
+            Err(lookup) => return failed(lookup),
         },
-        Err(error) => failed(error),
+    };
+    Applied {
+        status: ActionStatus::Applied,
+        review: rescue(from, &target),
+        location: match target {
+            Move::Inbox => Location::Inbox,
+            Move::Archive => Location::Archive,
+            Move::Junk => Location::Junk,
+            Move::Trash => Location::Trash,
+            Move::Folder(path) => Location::Folder(path),
+        },
+        provider_id,
+        error: None,
+    }
+}
+
+/// The mail's id when a move that ended in `error` was done all the same.
+/// `None` when it was not, when the error rules it out, or when nobody can
+/// tell: a retry reads the mail again. A service that said when to come
+/// back is not asked before; when the lookup is the one that says so, or
+/// asks for a reconnection, that is the error to act on.
+async fn moved_anyway(
+    deps: &Deps,
+    provider: &dyn MailProvider,
+    mail: &Subject<'_>,
+    target: &Move,
+    error: &MailProviderError,
+) -> Result<Option<ProviderMailId>, MailProviderError> {
+    if !matches!(
+        error,
+        MailProviderError::Unavailable { retry_at: None, .. } | MailProviderError::Failed { .. }
+    ) {
+        return Ok(None);
+    }
+    match locate_row(deps, mail.account, provider, mail.id, mail.key).await {
+        Ok(Ok(located)) if is_at(&located.location, target) => Ok(Some(located.id)),
+        Ok(Err(lookup)) if ends_pass(&lookup) => Err(lookup),
+        _ => Ok(None),
+    }
+}
+
+/// Whether an action that failed with `error` ends the account's pass: a
+/// reconnection, or a service that says when to come back. Any other
+/// failure is the mail's own and lets the pass go on.
+pub(crate) fn ends_pass(error: &MailProviderError) -> bool {
+    matches!(
+        error,
+        MailProviderError::Reconnect { .. }
+            | MailProviderError::Unavailable {
+                retry_at: Some(_),
+                ..
+            }
+    )
+}
+
+/// The review of a move out of the junk folder to the inbox.
+pub(crate) fn rescue(from: &Location, target: &Move) -> Option<Review> {
+    (*target == Move::Inbox && *from == Location::Junk).then_some(Review::Rescued)
+}
+
+/// Whether the mail already sits where the move would put it.
+pub(crate) fn is_at(current: &Location, target: &Move) -> bool {
+    match (current, target) {
+        (Location::Inbox, Move::Inbox)
+        | (Location::Archive, Move::Archive)
+        | (Location::Junk, Move::Junk)
+        | (Location::Trash, Move::Trash) => true,
+        (Location::Folder(at), Move::Folder(to)) => at == to,
+        _ => false,
+    }
+}
+
+/// Keeps the pending action of `id` for a later try, after `error` and
+/// `attempts` earlier failures. `false` when it was the last one: the
+/// caller records the action failed. A `Reconnect` spends no try: the
+/// account waits for its reconnection.
+pub(crate) async fn postpone(
+    deps: &Deps,
+    id: MailId,
+    attempts: u32,
+    error: &MailProviderError,
+) -> Result<bool, RepositoryError> {
+    let asked = match error {
+        MailProviderError::Reconnect { .. } => return Ok(true),
+        MailProviderError::Unavailable { retry_at, .. } => *retry_at,
+        _ => None,
+    };
+    let failures = attempts.saturating_add(1);
+    let Some(delay) = action_retry_delay(failures) else {
+        warn!(mail = %id, failures, code = "action_gave_up", "mail action given up");
+        return Ok(false);
+    };
+    let ours = deps.clock.now() + delay;
+    let next = asked.map_or(ours, |asked| asked.max(ours));
+    match deps.mails.defer_action(id, failures, next).await {
+        Ok(()) => Ok(true),
+        Err(RecordError::NotFound) => {
+            warn!(mail = %id, "mail gone before its action was deferred");
+            Ok(true)
+        }
+        Err(RecordError::Repository(error)) => Err(error),
     }
 }
 
