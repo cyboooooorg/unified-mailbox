@@ -30,6 +30,16 @@ use crate::secret::Secret;
 #[derive(Clone)]
 pub struct ProviderCredentials(Secret);
 
+/// Whether both hold the same value: to tell refused credentials from
+/// newer ones.
+impl PartialEq for ProviderCredentials {
+    fn eq(&self, other: &Self) -> bool {
+        self.expose() == other.expose()
+    }
+}
+
+impl Eq for ProviderCredentials {}
+
 impl ProviderCredentials {
     pub fn new(secret: Secret) -> Self {
         Self(secret)
@@ -155,9 +165,17 @@ pub enum MailProviderError {
         retry_at: Option<DateTime<Utc>>,
     },
     /// The credentials no longer work: the user must connect the account
-    /// again. The caller sets the account's credentials to `NULL`.
+    /// again. The caller clears the account's credentials, only while they
+    /// are still the `refused` ones.
     #[error("mail provider needs a reconnection: {detail}")]
-    Reconnect { detail: String },
+    Reconnect {
+        detail: String,
+        /// The refused credentials, as last known to be stored: they may
+        /// be newer than those the provider was opened with. `None` when
+        /// the adapter cannot tell which ones failed, or when none were
+        /// stored yet (a code exchange).
+        refused: Option<ProviderCredentials>,
+    },
     /// The mail, or what a call names, does not exist (any more).
     #[error("mail provider: not found")]
     NotFound,
@@ -168,6 +186,20 @@ pub enum MailProviderError {
     /// Anything else.
     #[error("mail provider failed: {detail}")]
     Failed { detail: String },
+}
+
+impl MailProviderError {
+    /// Names `credentials` as the refused ones on a `Reconnect`; any other
+    /// error is left as it is.
+    pub fn refusing(self, credentials: &ProviderCredentials) -> Self {
+        match self {
+            Self::Reconnect { detail, .. } => Self::Reconnect {
+                detail,
+                refused: Some(credentials.clone()),
+            },
+            other => other,
+        }
+    }
 }
 
 /// Where a provider writes back credentials its service rotated, for the
@@ -367,6 +399,24 @@ mod tests {
         assert_eq!(out, "ProviderCredentials(***)");
         assert!(!out.contains("r-test"));
         assert_eq!(c.clone().expose(), "r-test");
+    }
+
+    #[test]
+    fn refusing_names_the_credentials_of_a_reconnect_only() {
+        let c = ProviderCredentials::new(Secret::new("r-test".into()));
+        let refused = |refused| MailProviderError::Reconnect {
+            detail: "x".into(),
+            refused,
+        };
+
+        let named = refused(None).refusing(&c);
+
+        assert_eq!(named, refused(Some(c.clone())));
+        assert!(!format!("{named:?} {named}").contains("r-test"));
+        assert_eq!(
+            MailProviderError::NotFound.refusing(&c),
+            MailProviderError::NotFound
+        );
     }
 
     #[test]

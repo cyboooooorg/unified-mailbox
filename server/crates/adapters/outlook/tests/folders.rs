@@ -89,13 +89,14 @@ async fn open_refuses_unreadable_credentials() {
 
     let result = env
         .connector
-        .open(AccountId::new(1), unreadable, env.sink.clone())
+        .open(AccountId::new(1), unreadable.clone(), env.sink.clone())
         .await;
 
     assert_eq!(
         result.err(),
         Some(MailProviderError::Reconnect {
-            detail: "outlook_credentials_unreadable".into()
+            detail: "outlook_credentials_unreadable".into(),
+            refused: Some(unreadable),
         })
     );
 }

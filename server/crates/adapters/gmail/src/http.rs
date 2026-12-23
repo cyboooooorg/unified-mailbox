@@ -22,6 +22,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::GmailConfig;
+use crate::credentials::Grant;
 use crate::error::{
     ClientBuildError, Failure, gmail_failure, token_failure, unauthorized, unreachable, unreadable,
 };
@@ -300,11 +301,23 @@ impl Api {
         &self.core.config
     }
 
-    /// Calls the Gmail API for `account`, whose refresh token is
-    /// `refresh`: takes the access token from the cache (refreshing it when
-    /// needed), applies the retry policy, and on a 401 refreshes the token
-    /// and tries once more; a second 401 is `Reconnect`.
+    /// Calls the Gmail API for `account`, opened with `grant`: takes the
+    /// access token from the cache (refreshing it when needed), applies the
+    /// retry policy, and on a 401 refreshes the token and tries once more; a
+    /// second 401 is `Reconnect`. A `Reconnect` names the grant's
+    /// credentials.
     pub(crate) async fn send(
+        &self,
+        account: AccountId,
+        grant: &Grant,
+        request: RequestSpec,
+    ) -> Result<Value, MailProviderError> {
+        self.send_with_refresh(account, &grant.refresh_token, request)
+            .await
+            .map_err(|error| error.refusing(&grant.credentials))
+    }
+
+    async fn send_with_refresh(
         &self,
         account: AccountId,
         refresh: &Secret,

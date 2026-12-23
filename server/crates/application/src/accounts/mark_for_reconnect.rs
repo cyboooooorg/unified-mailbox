@@ -1,5 +1,5 @@
 use domain::{AccountId, Actor, AuditAction, AuditEntry, Details, Event, Resource, SystemTask};
-use ports::RepositoryError;
+use ports::{Refused, RepositoryError};
 
 use crate::Deps;
 
@@ -17,9 +17,15 @@ impl MarkForReconnect {
     /// Drops the credentials and records `code` as the account's last
     /// error, with an audit `disconnected` by the `sync` system task.
     /// True only when the state changed: an unknown account, one being
-    /// removed or one already marked is false, with no audit entry and
-    /// no event.
-    pub async fn execute(&self, account: AccountId, code: &str) -> Result<bool, RepositoryError> {
+    /// removed, one already marked or one that holds other credentials
+    /// than the `refused` ones (reconnected since) is false, with no audit
+    /// entry and no event.
+    pub async fn execute(
+        &self,
+        account: AccountId,
+        refused: &Refused,
+        code: &str,
+    ) -> Result<bool, RepositoryError> {
         let deps = &self.0;
         let Some(found) = deps.accounts.get(account).await? else {
             return Ok(false);
@@ -36,11 +42,17 @@ impl MarkForReconnect {
         .details(Details::new().with("code", code));
         let changed = deps
             .accounts
-            .mark_for_reconnect(account, code, audit)
+            .mark_for_reconnect(account, refused, code, audit)
             .await?;
         if changed {
             deps.events.publish(Event::AccountsChanged);
             tracing::info!(account = account.get(), code, "account needs reconnecting");
+        } else {
+            tracing::debug!(
+                account = account.get(),
+                code,
+                "not marked: reconnected, already marked or being removed"
+            );
         }
         Ok(changed)
     }

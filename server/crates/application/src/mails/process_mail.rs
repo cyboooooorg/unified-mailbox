@@ -1237,6 +1237,7 @@ mod tests {
         let f = fixture();
         let reconnect = MailProviderError::Reconnect {
             detail: "revoked".to_owned(),
+            refused: None,
         };
         f.provider.fail_on("move_to", reconnect.clone());
         f.classifier.push(answer("spam", 99));

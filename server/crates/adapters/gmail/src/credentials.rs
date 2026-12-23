@@ -25,6 +25,26 @@ struct Raw {
     scope: String,
 }
 
+/// The grant an account was opened with. No `Debug`: nothing in it is for
+/// a log.
+#[derive(Clone)]
+pub(crate) struct Grant {
+    pub(crate) refresh_token: Secret,
+    /// The stored value it was read from. Google never rotates it, so it is
+    /// the one a refusal names.
+    pub(crate) credentials: ProviderCredentials,
+}
+
+impl Grant {
+    pub(crate) fn read(credentials: ProviderCredentials) -> Result<Self, MailProviderError> {
+        let stored = StoredCredentials::from_provider(&credentials)?;
+        Ok(Self {
+            refresh_token: stored.refresh_token,
+            credentials,
+        })
+    }
+}
+
 impl StoredCredentials {
     /// The opaque value the application stores.
     pub fn to_provider(&self) -> ProviderCredentials {
@@ -41,6 +61,7 @@ impl StoredCredentials {
     pub fn from_provider(credentials: &ProviderCredentials) -> Result<Self, MailProviderError> {
         let unreadable = || MailProviderError::Reconnect {
             detail: "gmail_credentials_unreadable".into(),
+            refused: Some(credentials.clone()),
         };
         // The serde error is dropped: it may quote the value.
         let raw: Raw = serde_json::from_str(credentials.expose()).map_err(|_| unreadable())?;

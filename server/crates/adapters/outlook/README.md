@@ -87,6 +87,11 @@ connected again.
   grant keeps the slot; a new grant (a reconnection) replaces it.
 - A refresh refused with `invalid_grant` (expired token, consent
   withdrawn) gives `Reconnect`.
+- A `Reconnect` names the credentials it is about (`refused`): those of the
+  refused token's grant, as last known to be stored, which a rotation may
+  have replaced since `open`. A slot another pass has emptied names none:
+  the caller then clears nothing, and the next `open` starts from the
+  database.
 
 ## Ids
 

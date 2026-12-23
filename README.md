@@ -317,7 +317,8 @@ sync.
   the inbox when `BACKFILL_DAYS=0` (no inbox mail is asked about).
 - A provider that is unavailable, or asks to wait, is left alone until
   its time; an account whose credentials no longer work is marked
-  `needs_reconnect`. The pass is recorded in the account's `last_sync_at`
+  `needs_reconnect`, unless it was reconnected during the pass: the new
+  credentials are kept. The pass is recorded in the account's `last_sync_at`
   and `last_error` (`provider_unavailable`, `mails_failed`,
   `locks_failed` or `classifier_paused`; see [Accounts](#accounts)).
 - Every pass ends with the lock mirror, over the whole account. The

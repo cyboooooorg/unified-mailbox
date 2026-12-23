@@ -4168,6 +4168,7 @@ impl ports::AccountRepository for InMemoryAccounts {
     async fn mark_for_reconnect(
         &self,
         id: AccountId,
+        refused: &ports::Refused,
         code: &str,
         audit: AuditEntry,
     ) -> Result<bool, RepositoryError> {
@@ -4176,7 +4177,13 @@ impl ports::AccountRepository for InMemoryAccounts {
         let Some(row) = s.row(id) else {
             return Ok(false);
         };
-        if row.removing || row.credentials.is_none() {
+        let still_held = match refused {
+            ports::Refused::Credentials(refused) => {
+                !row.undecryptable && row.credentials.as_deref() == Some(refused.expose())
+            }
+            ports::Refused::Undecryptable => row.undecryptable && row.credentials.is_some(),
+        };
+        if row.removing || !still_held {
             return Ok(false);
         }
         row.credentials = None;

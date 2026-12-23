@@ -256,6 +256,7 @@ mod tests {
     fn reconnect() -> MailProviderError {
         MailProviderError::Reconnect {
             detail: "token_expired".to_owned(),
+            refused: None,
         }
     }
 

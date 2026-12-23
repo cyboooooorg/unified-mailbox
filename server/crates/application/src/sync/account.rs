@@ -10,8 +10,8 @@ use domain::{
 };
 use futures_util::{StreamExt, stream};
 use ports::{
-    CredentialsError, ListScope, Listing, MailProvider, MailProviderError, RepositoryError,
-    StopSignal, SyncState,
+    CredentialsError, ListScope, Listing, MailProvider, MailProviderError, Refused,
+    RepositoryError, StopSignal, SyncState,
 };
 use tracing::{info, warn};
 
@@ -150,19 +150,23 @@ enum End {
     /// The provider was unavailable: recorded as `provider_unavailable`.
     Unavailable,
     /// The credentials no longer work: the account is marked with this
-    /// code.
-    Reconnect(String),
+    /// code, unless it holds others by then. `None` when the provider
+    /// could not tell which ones failed: nothing is marked.
+    Reconnect(String, Option<Refused>),
     /// The account was removed meanwhile: nothing is recorded.
     Gone,
 }
 
 impl End {
     /// Which end wins when mails in flight end the pass differently.
+    /// Of two reconnections, the one that names the refused credentials:
+    /// the account can be marked.
     fn rank(&self) -> u8 {
         match self {
             End::Unavailable => 0,
-            End::Reconnect(_) => 1,
-            End::Gone => 2,
+            End::Reconnect(_, None) => 1,
+            End::Reconnect(_, Some(_)) => 2,
+            End::Gone => 3,
         }
     }
 }
@@ -225,7 +229,7 @@ impl Pass {
             ResyncStatus::Abandoned
         } else {
             match self.end {
-                Some(End::Gone | End::Reconnect(_)) => ResyncStatus::Abandoned,
+                Some(End::Gone | End::Reconnect(..)) => ResyncStatus::Abandoned,
                 Some(End::Unavailable) | None => ResyncStatus::Pending,
             }
         };
@@ -410,8 +414,8 @@ struct Tally {
 /// mails are taken per folder, newest first, 4 at a time, each holding a
 /// `SyncRuntime::slots` permit while it is processed.
 ///
-/// A `Reconnect` from the provider marks the account and ends the pass;
-/// an `Unavailable` ends it and keeps its `retry_at` in
+/// A `Reconnect` from the provider ends the pass and marks the account,
+/// while it still holds the credentials the error names; an `Unavailable` ends it and keeps its `retry_at` in
 /// `SyncRuntime::retry_at`. Logs carry codes, never a mail's content.
 pub struct SyncAccount(Deps);
 
@@ -443,8 +447,8 @@ impl SyncAccount {
     /// next cycle. A cut or an unavailable provider leaves the run to
     /// resume on a later cycle, at its phase; its outcome is in
     /// [`PassReport::resync`]. A provider error during the check writes
-    /// no second pass record: a `Reconnect` marks the account, an
-    /// `Unavailable` keeps its `retry_at`.
+    /// no second pass record: a `Reconnect` marks the account as
+    /// above, an `Unavailable` keeps its `retry_at`.
     pub async fn execute(
         &self,
         account: &Account,
@@ -524,10 +528,8 @@ impl SyncAccount {
                 .await?;
             // `finish` ran: the account is marked here, and nothing more
             // is recorded (`ended_by` kept an `Unavailable`'s `retry_at`).
-            if let Some(End::Reconnect(code)) = &pass.end {
-                MarkForReconnect::new(self.0.clone())
-                    .execute(account.id, code)
-                    .await?;
+            if let Some(End::Reconnect(code, refused)) = &pass.end {
+                self.mark(account.id, code, refused.as_ref()).await?;
             }
         }
         report.resync = pass.resync(false, self.0.clock.now());
@@ -550,7 +552,10 @@ impl SyncAccount {
             // Needs a reconnection: nothing to read.
             Ok(None) => return Ok(Run::Unopened),
             Err(CredentialsError::Undecryptable) => {
-                pass.end = Some(End::Reconnect("secret_undecryptable".to_owned()));
+                pass.end = Some(End::Reconnect(
+                    "secret_undecryptable".to_owned(),
+                    Some(Refused::Undecryptable),
+                ));
                 return Ok(Run::Ran(None));
             }
             Err(CredentialsError::Repository(error)) => return Err(error),
@@ -1002,7 +1007,7 @@ impl SyncAccount {
             pass.cut = true;
         }
         match pass.end {
-            Some(End::Gone | End::Reconnect(_)) => return Ok(()),
+            Some(End::Gone | End::Reconnect(..)) => return Ok(()),
             Some(End::Unavailable) | None => {}
         }
         let ended = pass.end.is_some();
@@ -1133,7 +1138,9 @@ impl SyncAccount {
     /// than `Reconnect` ends it the same way, without a time.
     fn ended_by(&self, id: AccountId, error: MailProviderError) -> End {
         let (code, retry_at) = match error {
-            MailProviderError::Reconnect { detail } => return End::Reconnect(detail),
+            MailProviderError::Reconnect { detail, refused } => {
+                return End::Reconnect(detail, refused.map(Refused::Credentials));
+            }
             MailProviderError::Unavailable { detail, retry_at } => (detail, retry_at),
             other => (error_code(&other).to_owned(), None),
         };
@@ -1150,6 +1157,28 @@ impl SyncAccount {
         End::Unavailable
     }
 
+    /// Marks the account, whose `refused` credentials ended the pass with
+    /// `code`. Without them nothing is marked: they may not be the stored
+    /// ones, and the next pass opens on those and finds out.
+    async fn mark(
+        &self,
+        id: AccountId,
+        code: &str,
+        refused: Option<&Refused>,
+    ) -> Result<(), RepositoryError> {
+        let Some(refused) = refused else {
+            info!(
+                account = id.get(),
+                code, "sync: reconnection asked without naming the credentials"
+            );
+            return Ok(());
+        };
+        MarkForReconnect::new(self.0.clone())
+            .execute(id, refused, code)
+            .await?;
+        Ok(())
+    }
+
     /// Step 4: marks the account, or records the pass on it.
     async fn finish(&self, account: &Account, pass: &Pass) -> Result<PassReport, RepositoryError> {
         let deps = &self.0;
@@ -1163,10 +1192,8 @@ impl SyncAccount {
                 );
                 return Ok(pass.report);
             }
-            Some(End::Reconnect(code)) => {
-                MarkForReconnect::new(deps.clone())
-                    .execute(id, code)
-                    .await?;
+            Some(End::Reconnect(code, refused)) => {
+                self.mark(id, code, refused.as_ref()).await?;
                 return Ok(pass.report);
             }
             Some(End::Unavailable) => Some(SyncError::ProviderUnavailable),
@@ -1213,7 +1240,7 @@ fn scope(folder: SyncFolder) -> ListScope {
 pub(super) fn error_code(error: &MailProviderError) -> &str {
     match error {
         MailProviderError::Unavailable { detail, .. }
-        | MailProviderError::Reconnect { detail }
+        | MailProviderError::Reconnect { detail, .. }
         | MailProviderError::Rejected { detail }
         | MailProviderError::Failed { detail } => detail,
         MailProviderError::NotFound => "not_found",
@@ -1312,10 +1339,24 @@ pub(crate) mod tests {
         })
     }
 
-    fn reconnect() -> MailProviderError {
+    /// The credentials every fixture account holds, refused.
+    pub(crate) fn reconnect() -> MailProviderError {
+        reconnect_over(Some("r-test"))
+    }
+
+    fn reconnect_over(refused: Option<&str>) -> MailProviderError {
         MailProviderError::Reconnect {
             detail: "token_expired".to_owned(),
+            refused: refused.map(creds),
         }
+    }
+
+    fn creds(raw: &str) -> ProviderCredentials {
+        ProviderCredentials::new(Secret::new(raw.into()))
+    }
+
+    pub(crate) fn refused(raw: &str) -> Refused {
+        Refused::Credentials(creds(raw))
     }
 
     pub(crate) fn unavailable(retry_at: Option<DateTime<Utc>>) -> MailProviderError {
@@ -1615,7 +1656,7 @@ pub(crate) mod tests {
             .upsert_connected(
                 ProviderKind::Gmail,
                 &EmailAddress::parse(email).unwrap(),
-                &ProviderCredentials::new(Secret::new("r-test".into())),
+                &creds("r-test"),
                 t0(),
                 AuditEntry::new(
                     t0(),
@@ -1659,7 +1700,6 @@ pub(crate) mod tests {
         /// Rotates the credentials through the sink of the last `open`,
         /// and checks that the account repository holds the new ones.
         pub(crate) async fn assert_sink_reaches_the_account(&self) {
-            let creds = |raw: &str| ProviderCredentials::new(Secret::new(raw.into()));
             let sink = self.connector.sink().expect("the pass opened a provider");
             let stored = sink
                 .store(self.id(), &creds("r-test"), &creds("r-rotated"))
@@ -2096,6 +2136,7 @@ pub(crate) mod tests {
         f.accounts
             .mark_for_reconnect(
                 f.id(),
+                &refused("r-test"),
                 "token_expired",
                 AuditEntry::new(
                     t0(),
@@ -2181,6 +2222,103 @@ pub(crate) mod tests {
         assert_marked(&f, "token_expired").await;
     }
 
+    /// Reconnects the fixture's account with `raw`, from a hook: the
+    /// in-memory repository answers at once.
+    pub(crate) fn reconnect_account(accounts: &InMemoryAccounts, raw: &str) {
+        let audit = AuditEntry::new(
+            t0(),
+            &Actor::system(SystemTask::Sync),
+            Resource::Account,
+            AuditAction::Added,
+        );
+        let email = EmailAddress::parse("me@example.test").unwrap();
+        let credentials = creds(raw);
+        let upserted =
+            accounts.upsert_connected(ProviderKind::Gmail, &email, &credentials, t0(), audit);
+        let upserted = futures_util::FutureExt::now_or_never(upserted).unwrap();
+        assert!(matches!(upserted, Ok(ports::Upserted::Reconnected(_))));
+    }
+
+    /// The account still holds `raw`: no mark, no audit entry, no event.
+    pub(crate) async fn assert_not_marked(f: &Fixture, raw: &str) {
+        let held = f.accounts.credentials(f.id()).await.unwrap().unwrap();
+        assert_eq!(held.expose(), raw);
+        let account = f.accounts.get(f.id()).await.unwrap().unwrap();
+        assert_eq!(account.status, AccountStatus::Connected);
+        assert_eq!(account.last_error, None);
+        assert!(f.reconnect_entries().is_empty());
+        assert_eq!(f.accounts_changed(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_reconnection_during_a_failing_pass_is_kept() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        let accounts = f.accounts.clone();
+        f.provider
+            .on_fetch("m1", move || reconnect_account(&accounts, "r-new"));
+        f.provider.fail_on("fetch", reconnect());
+        f.pass().await;
+        assert_eq!(f.fetches(), 1);
+        assert_not_marked(&f, "r-new").await;
+        assert_eq!(f.accounts.record_sync_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_older_grant_refused_leaves_the_stored_one() {
+        // Opened with the stored grant, failed on the one a late pass put
+        // back in the adapter's cache.
+        let f = fixture();
+        f.provider
+            .fail_on("list Inbox", reconnect_over(Some("r-old")));
+        f.pass().await;
+        assert_not_marked(&f, "r-test").await;
+    }
+
+    #[tokio::test]
+    async fn credentials_rotated_during_the_pass_then_refused_are_marked() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        let connector = f.connector.clone();
+        let id = f.id();
+        f.provider.on_fetch("m1", move || {
+            let sink = connector.sink().unwrap();
+            let (old, new) = (creds("r-test"), creds("r-rotated"));
+            let stored = futures_util::FutureExt::now_or_never(sink.store(id, &old, &new));
+            assert!(stored.unwrap().unwrap());
+        });
+        f.provider
+            .fail_on("fetch", reconnect_over(Some("r-rotated")));
+        f.pass().await;
+        assert_marked(&f, "token_expired").await;
+        assert!(f.accounts.credentials(id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_account_removed_during_a_failing_pass_is_left() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        let (accounts, id) = (f.accounts.clone(), f.id());
+        f.provider
+            .on_fetch("m1", move || accounts.begin_removal_now(id));
+        f.provider.fail_on("fetch", reconnect());
+        f.pass().await;
+        assert!(f.reconnect_entries().is_empty());
+        assert_eq!(f.accounts_changed(), 0);
+        // The removal job still has them to revoke.
+        assert!(f.accounts.credentials(id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn an_unnamed_refusal_marks_nothing() {
+        let f = fixture();
+        f.provider.fail_on("list Inbox", reconnect_over(None));
+        f.pass().await;
+        assert!(f.lists("Junk").is_empty());
+        assert_not_marked(&f, "r-test").await;
+        assert_eq!(f.accounts.record_sync_calls(), 0);
+    }
+
     // What ends a pass.
 
     #[tokio::test]
@@ -2215,11 +2353,17 @@ pub(crate) mod tests {
     fn end_with_keeps_the_strongest_end() {
         let mut pass = Pass::default();
         pass.end_with(End::Unavailable);
-        pass.end_with(End::Reconnect("token_expired".to_owned()));
-        assert!(matches!(pass.end, Some(End::Reconnect(_))));
+        pass.end_with(End::Reconnect("token_expired".to_owned(), None));
+        assert!(matches!(pass.end, Some(End::Reconnect(_, None))));
+        // One that names the credentials wins over one that does not,
+        // whichever comes first: the account can be marked.
+        for refused in [Some(refused("r-test")), None] {
+            pass.end_with(End::Reconnect("token_expired".to_owned(), refused));
+            assert!(matches!(pass.end, Some(End::Reconnect(_, Some(_)))));
+        }
         pass.end_with(End::Gone);
         pass.end_with(End::Unavailable);
-        pass.end_with(End::Reconnect("token_expired".to_owned()));
+        pass.end_with(End::Reconnect("token_expired".to_owned(), None));
         assert!(matches!(pass.end, Some(End::Gone)));
     }
 

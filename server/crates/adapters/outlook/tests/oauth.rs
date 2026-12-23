@@ -222,7 +222,8 @@ async fn a_403_on_me_is_reconnect() {
     assert_eq!(
         result.unwrap_err(),
         MailProviderError::Reconnect {
-            detail: "outlook_insufficient_scope".into()
+            detail: "outlook_insufficient_scope".into(),
+            refused: None,
         }
     );
 }

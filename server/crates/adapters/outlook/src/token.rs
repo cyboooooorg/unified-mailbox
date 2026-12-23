@@ -43,6 +43,15 @@ struct Access {
     expires_at: DateTime<Utc>,
 }
 
+/// What [`TokenCache::access`] hands out. No `Debug`: nothing in it is for
+/// a log.
+pub(crate) struct Granted {
+    pub(crate) token: Secret,
+    /// The credentials to name when `token` is refused for good: those of
+    /// its grant, as last known to be in the database.
+    pub(crate) stored: ProviderCredentials,
+}
+
 /// What an account's slot holds. No `Debug`: nothing in it is for a log.
 struct Grant {
     current: StoredCredentials,
@@ -134,19 +143,24 @@ impl TokenCache {
 
     /// A valid access token for `account`: the cached one, or a new one
     /// when none is cached or it expires within 60 s. Without a grant (never
-    /// opened, forgotten or refused), `Reconnect`.
+    /// opened, forgotten or refused), a `Reconnect` that names no
+    /// credentials: which ones failed is not known here.
     ///
     /// A refresh that ends in `Reconnect` empties the slot: the grant is
     /// dead at Microsoft, and the next [`Self::adopt`] starts from what the
-    /// database holds. Any other failure keeps the grant.
-    pub(crate) async fn access(&self, account: AccountId) -> Result<Secret, MailProviderError> {
+    /// database holds. The error names the credentials last known to be
+    /// stored. Any other failure keeps the grant.
+    pub(crate) async fn access(&self, account: AccountId) -> Result<Granted, MailProviderError> {
         let slot = self.slot(account);
         let mut slot = slot.lock().await;
         let grant = slot.as_mut().ok_or_else(unauthorized)?;
         if let Some(access) = &grant.access
             && self.core.now() < access.expires_at - REFRESH_MARGIN
         {
-            return Ok(access.token.clone());
+            return Ok(Granted {
+                token: access.token.clone(),
+                stored: grant.stored.clone(),
+            });
         }
         let config = self.core.config();
         // No `scope`: the grant keeps what the user consented to.
@@ -165,6 +179,7 @@ impl TokenCache {
         let response = match refreshed {
             Ok(response) => response,
             Err(error) => {
+                let error = error.refusing(&grant.stored);
                 if matches!(error, MailProviderError::Reconnect { .. }) {
                     *slot = None;
                 }
@@ -196,7 +211,10 @@ impl TokenCache {
         if grant.unsaved {
             grant.save(account).await;
         }
-        Ok(token)
+        Ok(Granted {
+            token,
+            stored: grant.stored.clone(),
+        })
     }
 
     /// Drops the access token of `account` after Graph refused it (401),
@@ -379,8 +397,13 @@ mod tests {
         }
 
         async fn access(&self) -> String {
-            let token = self.cache.access(account()).await.unwrap();
-            token.expose().to_owned()
+            let granted = self.cache.access(account()).await.unwrap();
+            granted.token.expose().to_owned()
+        }
+
+        async fn refused(&self) -> MailProviderError {
+            let result = self.cache.access(account()).await;
+            result.map(|_| ()).unwrap_err()
         }
 
         /// The access token expires: the next `access` refreshes.
@@ -714,7 +737,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(env.access().await, "at-1");
-        assert_eq!(env.cache.access(other).await.unwrap().expose(), "at-2");
+        assert_eq!(
+            env.cache.access(other).await.unwrap().token.expose(),
+            "at-2"
+        );
         assert_eq!(env.posted().await, ["rt-1", "rt-b"]);
         // Each rotated grant is stored for its own account.
         assert_eq!(env.sink.accounts(), [account(), other]);
@@ -818,7 +844,7 @@ mod tests {
         env.adopt("rt-1").await;
 
         assert_eq!(
-            env.cache.access(account()).await.unwrap_err(),
+            env.refused().await,
             MailProviderError::Rejected {
                 detail: "outlook_http_400_temporary_problem".into()
             }
@@ -840,7 +866,7 @@ mod tests {
         env.expire();
 
         assert_eq!(
-            env.cache.access(account()).await.unwrap_err(),
+            env.refused().await,
             MailProviderError::Unavailable {
                 detail: "outlook_http_503".into(),
                 retry_at: None,
@@ -857,22 +883,22 @@ mod tests {
         env.respond(ResponseTemplate::new(400).set_body_json(json!({"error": "invalid_grant"})))
             .await;
         env.answer("at-9", None).await;
-        let reconnect = |detail: &str| MailProviderError::Reconnect {
+        let reconnect = |detail: &str, refused| MailProviderError::Reconnect {
             detail: detail.into(),
+            refused,
         };
         // Opened after a restart, then by a pass that read the database
         // before the reconnection.
         env.adopt("rt-9").await;
         env.adopt("rt-1").await;
         assert_eq!(
-            env.cache.access(account()).await.unwrap_err(),
-            reconnect("outlook_invalid_grant")
+            env.refused().await,
+            // The grant that failed, not the newer one also opened.
+            reconnect("outlook_invalid_grant", Some(credentials("rt-1")))
         );
-        // A caller still holding a provider does not ask Microsoft again.
-        assert_eq!(
-            env.cache.access(account()).await.unwrap_err(),
-            reconnect("outlook_unauthorized")
-        );
+        // A caller still holding a provider does not ask Microsoft again,
+        // and cannot tell which grant failed.
+        assert_eq!(env.refused().await, reconnect("outlook_unauthorized", None));
         assert_eq!(env.posted().await, ["rt-1"]);
 
         env.adopt("rt-9").await;
@@ -882,12 +908,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_refresh_names_the_stored_credentials() {
+        // Whether the rotated token was stored or not.
+        for (fails, named) in [(false, "rt-2"), (true, "rt-1")] {
+            let env = env().await;
+            env.answer("at-1", Some("rt-2")).await;
+            env.respond(
+                ResponseTemplate::new(400).set_body_json(json!({"error": "invalid_grant"})),
+            )
+            .await;
+            env.adopt("rt-1").await;
+            if fails {
+                env.sink.fail_next();
+            }
+            env.access().await;
+            env.expire();
+
+            assert_eq!(
+                env.refused().await,
+                MailProviderError::Reconnect {
+                    detail: "outlook_invalid_grant".into(),
+                    refused: Some(credentials(named)),
+                }
+            );
+            assert_eq!(env.posted().await, ["rt-1", "rt-2"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_access_token_comes_with_the_stored_credentials() {
+        let env = env().await;
+        env.answer("at-1", Some("rt-2")).await;
+        env.answer("at-2", None).await;
+        env.adopt("rt-1").await;
+        env.sink.fail_next();
+        // Just refreshed, then cached: the database still holds `rt-1`.
+        for _ in 0..2 {
+            let granted = env.cache.access(account()).await.unwrap();
+            assert_eq!(granted.token.expose(), "at-1");
+            assert_eq!(granted.stored, credentials("rt-1"));
+        }
+
+        // The next refresh stores `rt-2`.
+        env.expire();
+        let granted = env.cache.access(account()).await.unwrap();
+        assert_eq!(granted.stored, credentials("rt-2"));
+    }
+
+    #[tokio::test]
     async fn invalidate_drops_only_the_stale_access_token() {
         let env = env().await;
         env.answer("at-1", Some("rt-2")).await;
         env.answer("at-2", None).await;
         env.adopt("rt-1").await;
-        let first = env.cache.access(account()).await.unwrap();
+        let first = env.cache.access(account()).await.unwrap().token;
 
         env.cache.invalidate(account(), &first).await;
         assert_eq!(env.access().await, "at-2");
@@ -914,9 +988,10 @@ mod tests {
 
             env.cache.forget(&Secret::new(token.into())).await;
             assert_eq!(
-                env.cache.access(account()).await.unwrap_err(),
+                env.refused().await,
                 MailProviderError::Reconnect {
-                    detail: "outlook_unauthorized".into()
+                    detail: "outlook_unauthorized".into(),
+                    refused: None,
                 }
             );
             assert_eq!(env.posted().await.len(), 1);
@@ -957,12 +1032,16 @@ mod tests {
         env.adopt("rt-1").await;
 
         let bad = ProviderCredentials::new(Secret::new("not json".into()));
-        let result = env.cache.adopt(account(), bad, env.sink.clone()).await;
+        let result = env
+            .cache
+            .adopt(account(), bad.clone(), env.sink.clone())
+            .await;
 
         assert_eq!(
             result,
             Err(MailProviderError::Reconnect {
-                detail: "outlook_credentials_unreadable".into()
+                detail: "outlook_credentials_unreadable".into(),
+                refused: Some(bad),
             })
         );
         assert_eq!(env.access().await, "at-1");

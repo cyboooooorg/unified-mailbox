@@ -7,10 +7,11 @@ use domain::{
     ProviderKind,
 };
 use ports::{
-    AccountRepository, CredentialsError, ProviderCredentials, RepositoryError, Secret, Upserted,
+    AccountRepository, CredentialsError, ProviderCredentials, Refused, RepositoryError, Secret,
+    Upserted,
 };
-use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
+use sqlx::{Row, Sqlite, Transaction};
 
 use crate::audit::insert_entry;
 use crate::store::Store;
@@ -70,6 +71,33 @@ fn account_from_row(row: &SqliteRow) -> Result<Account, RepositoryError> {
         })
     };
     build().ok_or_else(|| corrupt("account"))
+}
+
+/// The encrypted credentials of an account not being removed, for a
+/// compare-and-set in `tx`. The comparison is on the decrypted value: two
+/// ciphertexts of one value differ. The write pool has one connection:
+/// nothing changes the row between this read and the update.
+async fn held_credentials(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: AccountId,
+) -> Result<Option<Vec<u8>>, RepositoryError> {
+    sqlx::query_scalar(
+        "SELECT credentials FROM accounts \
+         WHERE id = ? AND credentials IS NOT NULL AND removing_at IS NULL",
+    )
+    .bind(id.get())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(fail)
+}
+
+impl Store {
+    /// The credentials sealed in `blob`; `None` when they cannot be read.
+    fn open_credentials(&self, id: AccountId, blob: &[u8]) -> Option<ProviderCredentials> {
+        let plain = self.decrypt_secret(id.get(), blob).ok()?;
+        let text = String::from_utf8(plain).ok()?;
+        Some(ProviderCredentials::new(Secret::new(text)))
+    }
 }
 
 #[async_trait::async_trait]
@@ -194,36 +222,39 @@ impl AccountRepository for Store {
         let Some(Some(blob)) = blob else {
             return Ok(None);
         };
-        let plain = self
-            .decrypt_secret(id.get(), &blob)
-            .map_err(|_| CredentialsError::Undecryptable)?;
-        let text = String::from_utf8(plain).map_err(|_| CredentialsError::Undecryptable)?;
-        Ok(Some(ProviderCredentials::new(Secret::new(text))))
+        self.open_credentials(id, &blob)
+            .map(Some)
+            .ok_or(CredentialsError::Undecryptable)
     }
 
     async fn mark_for_reconnect(
         &self,
         id: AccountId,
+        refused: &Refused,
         code: &str,
         audit: AuditEntry,
     ) -> Result<bool, RepositoryError> {
         let mut tx = self.write().begin().await.map_err(fail)?;
-        let done = sqlx::query(
-            "UPDATE accounts SET credentials = NULL, last_error = ? \
-             WHERE id = ? AND credentials IS NOT NULL AND removing_at IS NULL",
-        )
-        .bind(code)
-        .bind(id.get())
-        .execute(&mut *tx)
-        .await
-        .map_err(fail)?
-        .rows_affected()
-            == 1;
-        if done {
-            insert_entry(&mut tx, &audit).await.map_err(fail)?;
+        let Some(blob) = held_credentials(&mut tx, id).await? else {
+            return Ok(false);
+        };
+        let held = self.open_credentials(id, &blob);
+        let still_held = match refused {
+            Refused::Credentials(refused) => held.as_ref() == Some(refused),
+            Refused::Undecryptable => held.is_none(),
+        };
+        if !still_held {
+            return Ok(false);
         }
+        sqlx::query("UPDATE accounts SET credentials = NULL, last_error = ? WHERE id = ?")
+            .bind(code)
+            .bind(id.get())
+            .execute(&mut *tx)
+            .await
+            .map_err(fail)?;
+        insert_entry(&mut tx, &audit).await.map_err(fail)?;
         tx.commit().await.map_err(fail)?;
-        Ok(done)
+        Ok(true)
     }
 
     async fn rotate_credentials(
@@ -232,22 +263,11 @@ impl AccountRepository for Store {
         previous: &ProviderCredentials,
         new: &ProviderCredentials,
     ) -> Result<bool, RepositoryError> {
-        // The comparison is on the decrypted value: two ciphertexts of one
-        // value differ. The write pool has one connection: nothing changes
-        // the row between the read and the update.
         let mut tx = self.write().begin().await.map_err(fail)?;
-        let blob: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT credentials FROM accounts \
-             WHERE id = ? AND credentials IS NOT NULL AND removing_at IS NULL",
-        )
-        .bind(id.get())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(fail)?;
-        let unchanged = blob
-            .and_then(|blob| self.decrypt_secret(id.get(), &blob).ok())
-            .is_some_and(|plain| plain == previous.expose().as_bytes());
-        if !unchanged {
+        let held = held_credentials(&mut tx, id)
+            .await?
+            .and_then(|blob| self.open_credentials(id, &blob));
+        if held.as_ref() != Some(previous) {
             return Ok(false);
         }
         let blob = self.encrypt_secret(id.get(), new.expose().as_bytes());
@@ -625,15 +645,15 @@ mod tests {
     async fn mark_for_reconnect_once() {
         let (store, _dir) = test_store().await;
         let id = added(&store, "alice@example.com").await;
-        let mark = || async {
+        let mark_it = || async {
             let e = entry(AuditAction::Disconnected).resource_id(id.get().to_string());
             store
-                .mark_for_reconnect(id, "invalid_grant", e)
+                .mark_for_reconnect(id, &refused("secret-1"), "invalid_grant", e)
                 .await
                 .unwrap()
         };
-        assert!(mark().await);
-        assert!(!mark().await);
+        assert!(mark_it().await);
+        assert!(!mark_it().await);
         let rows = audit_rows(store.write()).await;
         assert_eq!(rows.iter().filter(|r| r.0 == "disconnected").count(), 1);
         let account = store.get(id).await.unwrap().unwrap();
@@ -644,8 +664,86 @@ mod tests {
         let other = added(&store, "bob@example.com").await;
         assert!(begin(&store, other).await);
         let e = entry(AuditAction::Disconnected);
-        assert!(!store.mark_for_reconnect(other, "x", e).await.unwrap());
+        assert!(!mark(&store, other, &refused("secret-1"), e).await);
         assert!(store.credentials(other).await.unwrap().is_some());
+    }
+
+    fn refused(raw: &str) -> Refused {
+        Refused::Credentials(creds(raw))
+    }
+
+    async fn mark(store: &Store, id: AccountId, refused: &Refused, e: AuditEntry) -> bool {
+        store.mark_for_reconnect(id, refused, "x", e).await.unwrap()
+    }
+
+    /// Writes a value no key decrypts.
+    async fn spoil(store: &Store, id: AccountId) {
+        sqlx::query("UPDATE accounts SET credentials = ? WHERE id = ?")
+            .bind(b"not a sealed value".to_vec())
+            .bind(id.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+    }
+
+    /// `mark_for_reconnect` over `refused` changes nothing.
+    async fn assert_left(store: &Store, id: AccountId, refused: &Refused) {
+        let row = async || -> (Option<Vec<u8>>, Option<String>) {
+            sqlx::query_as("SELECT credentials, last_error FROM accounts WHERE id = ?")
+                .bind(id.get())
+                .fetch_one(store.write())
+                .await
+                .unwrap()
+        };
+        let (before, audited) = (row().await, audit_rows(store.write()).await.len());
+        assert!(before.0.is_some());
+
+        assert!(!mark(store, id, refused, entry(AuditAction::Disconnected)).await);
+
+        assert_eq!(row().await, before, "{refused:?}");
+        assert_eq!(audit_rows(store.write()).await.len(), audited);
+    }
+
+    #[tokio::test]
+    async fn mark_for_reconnect_keeps_a_newer_grant() {
+        let (store, _dir) = test_store().await;
+        let id = added(&store, "alice@example.com").await;
+        connect(&store, "alice@example.com", "secret-9").await;
+
+        assert_left(&store, id, &refused("secret-1")).await;
+        // Unreadable when the pass opened, reconnected since.
+        assert_left(&store, id, &Refused::Undecryptable).await;
+
+        let e = entry(AuditAction::Disconnected);
+        assert!(mark(&store, id, &refused("secret-9"), e).await);
+    }
+
+    #[tokio::test]
+    async fn mark_for_reconnect_of_an_undecryptable_value() {
+        let (store, _dir) = test_store().await;
+        let id = added(&store, "alice@example.com").await;
+        spoil(&store, id).await;
+
+        assert_left(&store, id, &refused("secret-1")).await;
+
+        let e = entry(AuditAction::Disconnected);
+        assert!(mark(&store, id, &Refused::Undecryptable, e).await);
+        assert!(store.credentials(id).await.unwrap().is_none());
+
+        for id in [id, AccountId::new(999)] {
+            let e = entry(AuditAction::Disconnected);
+            assert!(!mark(&store, id, &Refused::Undecryptable, e).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn mark_for_reconnect_leaves_a_removing_account() {
+        let (store, _dir) = test_store().await;
+        let id = added(&store, "alice@example.com").await;
+        assert!(begin(&store, id).await);
+        assert_left(&store, id, &refused("secret-1")).await;
+        spoil(&store, id).await;
+        assert_left(&store, id, &Refused::Undecryptable).await;
     }
 
     async fn rotate(store: &Store, id: AccountId, previous: &str, new: &str) -> bool {
@@ -695,7 +793,7 @@ mod tests {
         let (store, _dir) = test_store().await;
         let marked = added(&store, "alice@example.com").await;
         let e = entry(AuditAction::Disconnected);
-        assert!(store.mark_for_reconnect(marked, "x", e).await.unwrap());
+        assert!(mark(&store, marked, &refused("secret-1"), e).await);
         assert!(!rotate(&store, marked, "secret-1", "secret-2").await);
         assert!(store.credentials(marked).await.unwrap().is_none());
 
@@ -1068,7 +1166,7 @@ mod tests {
         let e = entry(AuditAction::Disconnected).resource_id(id.get().to_string());
         assert!(
             store
-                .mark_for_reconnect(id, "invalid_grant", e)
+                .mark_for_reconnect(id, &refused("secret-1"), "invalid_grant", e)
                 .await
                 .unwrap()
         );
