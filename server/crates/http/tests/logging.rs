@@ -3,7 +3,9 @@ mod common;
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use common::{harness, harness_with_accounts, json, pair, send, send_auth, send_with};
+use common::{
+    harness, harness_with_accounts, harness_with_imap, json, pair, send, send_auth, send_with,
+};
 use tracing_subscriber::fmt::MakeWriter;
 
 /// Captures the INFO logs of the current thread until the guard drops.
@@ -192,4 +194,45 @@ async fn connect_does_not_log_the_authorize_url() {
     assert!(logs.contains("/api/v1/accounts/connect"), "{logs}");
     assert!(!logs.contains("auth.example.com"), "{logs}");
     assert!(!logs.contains(state), "{logs}");
+}
+
+/// An IMAP connection logs its outcome, never the login.
+#[tokio::test]
+async fn an_imap_login_is_not_logged() {
+    let (buffer, _guard) = capture();
+    let (h, password) = harness_with_imap();
+    let (_, token) = pair(&h, "Phone").await;
+    let bearer = format!("Bearer {token}");
+    password.push(Ok(ports::ProviderCredentials::new(ports::Secret::new(
+        "STOREDSECRET".to_owned(),
+    ))));
+    let good = r#"{"email":"USERSECRET@example.com","host":"HOSTSECRET","port":993,"tls":"tls","username":"USERSECRET","password":"PASSSECRET"}"#;
+    // The second is refused: its address is connected. The third by the
+    // server. The last is malformed.
+    let bodies = [
+        (good.to_owned(), 200),
+        (good.to_owned(), 409),
+        (good.replace("@example.com", "@example.org"), 422),
+        (good.replace("993", "\"PASSSECRET\""), 422),
+    ];
+    for (body, status) in bodies {
+        let res = send_with(
+            &h.router,
+            "POST",
+            "/api/v1/accounts/imap",
+            &[
+                ("authorization", &bearer),
+                ("content-type", "application/json"),
+            ],
+            body,
+        )
+        .await;
+        assert_eq!(res.status(), status);
+    }
+    let logs = buffer.text();
+    assert!(logs.contains("connection finished"), "{logs}");
+    assert!(logs.contains("login refused"), "{logs}");
+    for secret in ["PASSSECRET", "USERSECRET", "HOSTSECRET", "STOREDSECRET"] {
+        assert!(!logs.contains(secret), "{secret} in {logs}");
+    }
 }

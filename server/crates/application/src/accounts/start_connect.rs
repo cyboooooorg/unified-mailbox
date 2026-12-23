@@ -9,6 +9,10 @@ pub enum ConnectError {
     /// No OAuth connector is wired for that provider.
     #[error("provider_not_configured")]
     ProviderNotConfigured,
+    /// The provider connects with a password: see
+    /// [`ConnectWithPassword`](super::ConnectWithPassword).
+    #[error("provider_uses_password")]
+    UsesPassword,
     /// Unknown account, or one being removed.
     #[error("not_found")]
     NotFound,
@@ -71,10 +75,13 @@ fn authorize(
     actor: &Actor,
     reconnect: Option<AccountId>,
 ) -> Result<AuthorizeUrl, ConnectError> {
-    let oauth = deps
-        .mail
-        .oauth(provider)
-        .ok_or(ConnectError::ProviderNotConfigured)?;
+    let oauth = deps.mail.oauth(provider).ok_or_else(|| {
+        if deps.mail.password(provider).is_some() {
+            ConnectError::UsesPassword
+        } else {
+            ConnectError::ProviderNotConfigured
+        }
+    })?;
     let started = deps.pending.start(
         deps.clock.now(),
         deps.secrets.as_ref(),

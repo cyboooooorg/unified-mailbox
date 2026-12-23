@@ -128,7 +128,7 @@ from (`server/.env` with the command above) to start.
 | `MS_CLIENT_ID` | unset | Application (client) ID of your Microsoft Entra app registration. Unset or blank: Outlook is disabled and `MS_CLIENT_SECRET` is ignored. See [Connect Outlook](#connect-outlook). |
 | `MS_CLIENT_SECRET` | unset | Client secret value of that registration. Required when `MS_CLIENT_ID` is set. Visible ASCII only (else the server refuses to start). A secret, never logged or quoted in an error. |
 | `BASE_URL` | unset | Public URL of the server, such as `https://box.example-tailnet.ts.net`. Required when `GOOGLE_CLIENT_ID` or `MS_CLIENT_ID` is set, and checked whenever set: `https://`, or `http://` on `localhost` or `127.0.0.1`; no path, query or fragment. Google redirects to `BASE_URL/oauth/google/callback`, Microsoft to `BASE_URL/oauth/microsoft/callback`. |
-| `RUST_LOG` | `info` | Log filter, in [`tracing-subscriber` `EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) syntax, such as `info,sqlite=debug`. Logs go to stderr. |
+| `RUST_LOG` | `info` | Log filter, in [`tracing-subscriber` `EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) syntax, such as `info,sqlite=debug`. Logs go to stderr. The records of the IMAP library are never written, whatever the filter: they hold passwords and mails. |
 
 Each later feature adds its variables to this table and to
 `.env.example`.
@@ -599,6 +599,16 @@ notes name Gmail or its labels with these differences:
   plausibility rule and first-seen fallback as Gmail.
 - Labels are re-applied one mail at a time (no batch call).
 
+IMAP accounts do too, with these differences:
+
+- An id changes at every move: a mail is followed by its `Message-ID`. One
+  without it that another client moves is seen as new.
+- Moving a mail to a folder that does not exist makes the folder. Junk and
+  trash must exist.
+- Bridge sometimes fills its whole mailbox again. Meanwhile, a mail that is
+  not back yet is not taken for gone: only a complete inventory concludes,
+  after the usual 12 hours.
+
 Every change of the status sends a `sync_changed` event. The sync polls:
 the providers' push notifications are not used yet. What changed in the
 webmail to older mails, or to mails outside the inbox and the junk
@@ -761,6 +771,60 @@ Connecting, reading and sorting have been tried on personal accounts. A
 work or school account has not been tried yet. The adapter is described in
 [its README](server/crates/adapters/outlook/README.md).
 
+### Connect Proton Mail or another IMAP mailbox
+
+The server reaches Proton Mail through Proton Mail Bridge, and any other
+mailbox over IMAP. It needs no variable: each account keeps its own server,
+user name and password, encrypted with the [secret key](#secret-key).
+
+For Proton Mail, install Bridge on the machine that runs the server, sign in
+to your Proton account in it, and take the IMAP settings it shows: host
+`127.0.0.1`, port 1143, `STARTTLS`, and Bridge's own user name and password,
+not Proton's.
+
+For another mailbox, use the IMAP settings of your provider, often port 993
+with `tls`. Many providers ask for an application password. The server must
+have the `MOVE` extension.
+
+1. Send the settings with a device's token. `read -rs` keeps the password out
+   of the shell's history:
+
+   ```bash
+   read -rs PASSWORD && export PASSWORD
+   jq -n '{email: "ann@example.com", host: "127.0.0.1", port: 1143,
+           tls: "starttls", username: "ann@example.com",
+           password: env.PASSWORD}' |
+     curl -s "$BASE_URL/api/v1/accounts/imap" -H "Authorization: Bearer $TOKEN" \
+       -H 'Content-Type: application/json' -d @-
+   ```
+
+2. Bridge signs its own certificate, so the first answer is
+   `{"status": "certificate_unknown", "fingerprint": …}`. No password was sent
+   to it. Compare the fingerprint with Bridge's:
+
+   ```bash
+   openssl s_client -starttls imap -connect 127.0.0.1:1143 </dev/null 2>/dev/null |
+     openssl x509 -outform DER | sha256sum
+   ```
+
+3. Send the same request with `"certificate": "<fingerprint>"`. The answer is
+   `{"status": "connected", "account_id": …}`.
+
+- `authserv_id` (optional) is the name your provider writes at the start of
+  the `Authentication-Results` headers. Without it, no sender of a generic
+  mailbox counts as [known](#trusted-senders). Proton Mail does not need it.
+- Tags and the lock are labels `Mailbot: …` on Proton Mail. Elsewhere they are
+  IMAP keywords, which most webmails do not show; a server that accepts none
+  is sorted without them.
+- When Bridge gets another certificate, for instance after a reinstallation,
+  the account shows as unavailable (`provider_unavailable`): reconnect it.
+- Bridge blocks logins for a while after three refusals. It also refuses an
+  account it is still loading: wait before trying again.
+
+Connecting, reading and sorting have been tried on Dovecot, and on Bridge with
+a simulated Proton server, not yet on a real Proton account (#188). The
+adapter is described in [its README](server/crates/adapters/imap/README.md).
+
 ### Accounts
 
 The mailboxes the server sorts. Every route is under `/api/v1` and needs
@@ -769,18 +833,29 @@ the bearer token.
 - `GET /accounts` lists the accounts (`status` is `connected` or
   `needs_reconnect`, `last_error` a snake_case code or `null`, `prune`
   the state of the last prune run, see [Sync](#sync)) and
-  `connectable`, the providers configured with OAuth (`"gmail"` once the
-  Google variables are set, `"outlook"` once the Microsoft ones are).
+  `connectable`, the providers a new account can use: `"imap"` always,
+  `"gmail"` once the Google variables are set, `"outlook"` once the
+  Microsoft ones are.
 - `POST /accounts/connect` with `{"provider": "gmail"}` or
   `{"provider": "outlook"}` returns `{"authorize_url": …}`, the
   provider's consent page, valid ten minutes and single use;
   `422 provider_not_configured` without that provider's variables.
 - `POST /accounts/{id}/reconnect` does the same for an existing account;
-  the provider must grant the same address.
+  the provider must grant the same address. Both answer
+  `422 provider_uses_password` for `imap`.
+- `POST /accounts/imap` connects an IMAP mailbox (see
+  [above](#connect-proton-mail-or-another-imap-mailbox)). It answers `200`
+  with a `status`: `connected`, or `certificate_unknown` with the
+  `fingerprint` to confirm. It tries the login once and may take 30 seconds.
+  Errors: `login_refused`, `server_unsupported` (no `STARTTLS` or no `MOVE`)
+  and `invalid_request` (422), `provider_unavailable` (503), `account_exists`
+  and `account_removing` (409).
+- `POST /accounts/{id}/reconnect/imap` takes the same fields without `email`,
+  the password included, and answers `reconnected`.
 - `DELETE /accounts/{id}` answers `202 {"job_id": …}`: the account
   disappears at once, then an `account_removal` job revokes its grant
   (Outlook: only forgets its tokens, see
-  [Connect Outlook](#connect-outlook)) and deletes its mails from the
+  [Connect Outlook](#connect-outlook); IMAP: only forgets its password) and deletes its mails from the
   server (never from the mailbox). The job follows the usual `/jobs/{id}`
   and event stream; if the server stops before it ends, the next start
   resumes the removal as a new job.

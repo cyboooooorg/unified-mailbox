@@ -16,7 +16,7 @@ pub struct AccountList {
     pub prune: HashMap<AccountId, PruneState>,
     /// The history view of each account in `accounts`.
     pub history: HashMap<AccountId, HistoryView>,
-    /// The provider kinds wired with an OAuth connector, sorted by code.
+    /// The provider kinds a new account can be connected to, sorted by code.
     pub connectable: Vec<ProviderKind>,
 }
 

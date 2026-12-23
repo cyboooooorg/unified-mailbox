@@ -219,6 +219,7 @@ async fn env(accounts: usize) -> Env {
             MailConnectorEntry {
                 connector: routing.clone(),
                 oauth: None,
+                password: None,
             },
         ),
         accounts: store.clone(),

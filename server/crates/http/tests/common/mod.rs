@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use application::mail::MailConnectors;
 use application::testing::{
-    FakeMailConnector, FakeMailProvider, FakeOAuthConnector, FixedClock, InMemoryAccounts,
-    InMemoryAudit, InMemoryClassifierSpend, InMemoryDevices, InMemoryJobs, InMemoryKnownSenders,
-    InMemorySettings, InMemoryTags, InMemoryTrustedSenders, ScriptedClassifier, SeqSecrets,
+    FakeMailConnector, FakeMailProvider, FakeOAuthConnector, FakePasswordConnector, FixedClock,
+    InMemoryAccounts, InMemoryAudit, InMemoryClassifierSpend, InMemoryDevices, InMemoryJobs,
+    InMemoryKnownSenders, InMemorySettings, InMemoryTags, InMemoryTrustedSenders,
+    ScriptedClassifier, SeqSecrets,
 };
 use application::{ClassifierGate, Deps, MailConnectorEntry, UnsavedJobEnds};
 use axum::Router;
@@ -67,11 +68,26 @@ pub fn harness_with_accounts() -> (Harness, Arc<InMemoryAccounts>, Arc<FakeOAuth
         MailConnectorEntry {
             connector: Arc::new(FakeMailConnector::new(FakeMailProvider::new())),
             oauth: Some(oauth.clone()),
+            password: None,
         },
     );
     let h = harness_mail(mail);
     let accounts = h.accounts.clone();
     (h, accounts, oauth)
+}
+
+/// A harness where IMAP takes a password, and its connector double.
+pub fn harness_with_imap() -> (Harness, Arc<FakePasswordConnector>) {
+    let password = FakePasswordConnector::new();
+    let mail = MailConnectors::default().with(
+        ProviderKind::Imap,
+        MailConnectorEntry {
+            connector: Arc::new(FakeMailConnector::new(FakeMailProvider::new())),
+            oauth: None,
+            password: Some(password.clone()),
+        },
+    );
+    (harness_mail(mail), password)
 }
 
 /// A harness with both providers, each with its own OAuth fake: Google's
@@ -83,6 +99,7 @@ pub fn harness_with_both_providers() -> (Harness, Arc<FakeOAuthConnector>, Arc<F
     let entry = |oauth: &Arc<FakeOAuthConnector>| MailConnectorEntry {
         connector: Arc::new(FakeMailConnector::new(FakeMailProvider::new())),
         oauth: Some(oauth.clone()),
+        password: None,
     };
     let mail = MailConnectors::default()
         .with(ProviderKind::Gmail, entry(&google))

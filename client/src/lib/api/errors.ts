@@ -18,6 +18,12 @@ const MESSAGES: Record<ErrorCode, () => string> = {
 	trusted_sender_exists: () => m.error_trusted_sender_exists(),
 	trusted_sender_from_config: () => m.error_trusted_sender_from_config(),
 	provider_not_configured: () => m.error_provider_not_configured(),
+	provider_uses_password: () => m.error_provider_uses_password(),
+	login_refused: () => m.error_login_refused(),
+	server_unsupported: () => m.error_server_unsupported(),
+	provider_unavailable: () => m.error_provider_unavailable(),
+	account_exists: () => m.error_account_exists(),
+	account_removing: () => m.error_account_removing(),
 	confirmation_required: () => m.error_confirmation_required(),
 	internal: () => m.error_internal()
 };

@@ -144,6 +144,8 @@ async fn run_removal(
             Some(oauth) => {
                 revoke_best_effort(&deps, oauth.as_ref(), &credentials, provider).await;
             }
+            // Nothing was granted: the password goes with the account.
+            None if deps.mail.password(provider).is_some() => {}
             None => tracing::warn!(
                 provider = provider.as_code(),
                 "provider not configured, grant not revoked"

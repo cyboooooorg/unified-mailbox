@@ -137,6 +137,7 @@ async fn env() -> Env {
             MailConnectorEntry {
                 connector,
                 oauth: None,
+                password: None,
             },
         ),
         accounts: store.clone(),

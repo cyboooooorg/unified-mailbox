@@ -25,6 +25,20 @@ pub enum ErrorCode {
     TrustedSenderFromConfig,
     /// The provider has no OAuth client configured on the server.
     ProviderNotConfigured,
+    /// The provider connects with a password, not through OAuth: use
+    /// `POST /accounts/imap`.
+    ProviderUsesPassword,
+    /// The mail server refused the user name or the password.
+    LoginRefused,
+    /// The mail server lacks what the server needs: `STARTTLS` when asked
+    /// for, or `MOVE`.
+    ServerUnsupported,
+    /// The mail server cannot be reached or used now: try again later.
+    ProviderUnavailable,
+    /// The address is already connected: reconnect that account.
+    AccountExists,
+    /// The account with that address is being removed: try again once it is.
+    AccountRemoving,
     /// Going active needs `confirm: true`.
     ConfirmationRequired,
     Internal,
@@ -39,14 +53,19 @@ impl ErrorCode {
             ErrorCode::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             ErrorCode::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ErrorCode::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            ErrorCode::InvalidRequest | ErrorCode::ProviderNotConfigured => {
-                StatusCode::UNPROCESSABLE_ENTITY
-            }
+            ErrorCode::InvalidRequest
+            | ErrorCode::ProviderNotConfigured
+            | ErrorCode::ProviderUsesPassword
+            | ErrorCode::LoginRefused
+            | ErrorCode::ServerUnsupported => StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::ProviderUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::TagNameTaken
             | ErrorCode::TagProtected
             | ErrorCode::TagInUse
             | ErrorCode::TrustedSenderExists
             | ErrorCode::TrustedSenderFromConfig
+            | ErrorCode::AccountExists
+            | ErrorCode::AccountRemoving
             | ErrorCode::ConfirmationRequired => StatusCode::CONFLICT,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -160,7 +179,51 @@ impl From<application::ConnectError> for ApiError {
                 ErrorCode::ProviderNotConfigured,
                 "provider not configured on the server",
             ),
+            E::UsesPassword => ApiError::new(
+                ErrorCode::ProviderUsesPassword,
+                "this provider connects with a password",
+            ),
             E::NotFound => ApiError::new(ErrorCode::NotFound, "account not found"),
+            E::Repository(e) => e.into(),
+        }
+    }
+}
+
+impl From<application::PasswordConnectError> for ApiError {
+    fn from(err: application::PasswordConnectError) -> ApiError {
+        use application::PasswordConnectError as E;
+        use ports::ConnectFailure as F;
+        match err {
+            E::ProviderNotConfigured => ApiError::new(
+                ErrorCode::ProviderNotConfigured,
+                "provider not configured on the server",
+            ),
+            E::InvalidEmail => ApiError::new(ErrorCode::InvalidRequest, "invalid email"),
+            E::AccountExists => ApiError::new(
+                ErrorCode::AccountExists,
+                "this address is already connected",
+            ),
+            E::AccountRemoving => {
+                ApiError::new(ErrorCode::AccountRemoving, "this account is being removed")
+            }
+            E::NotFound => ApiError::new(ErrorCode::NotFound, "account not found"),
+            E::Refused(F::LoginRefused) => ApiError::new(
+                ErrorCode::LoginRefused,
+                "the mail server refused the login; Proton Mail Bridge also does while it loads",
+            ),
+            E::Refused(F::Unsupported { detail }) => {
+                ApiError::new(ErrorCode::ServerUnsupported, detail)
+            }
+            E::Refused(F::Invalid { field }) => {
+                ApiError::new(ErrorCode::InvalidRequest, format!("invalid {field}"))
+            }
+            E::Refused(F::Unavailable { detail }) => {
+                ApiError::new(ErrorCode::ProviderUnavailable, detail)
+            }
+            // The use case answers it as a step, not as an error.
+            E::Refused(F::CertificateUnknown { .. }) => {
+                ApiError::new(ErrorCode::ProviderUnavailable, "unknown certificate")
+            }
             E::Repository(e) => e.into(),
         }
     }

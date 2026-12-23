@@ -221,6 +221,7 @@ pub(crate) mod tests {
             MailConnectorEntry {
                 connector: Arc::new(connector),
                 oauth: None,
+                password: None,
             },
         );
     }
@@ -472,6 +473,7 @@ pub(crate) mod tests {
             MailConnectorEntry {
                 connector: Arc::new(FakeMailConnector::new(FakeMailProvider::new())),
                 oauth: None,
+                password: None,
             },
         );
         let mut outlook = f.account.clone();

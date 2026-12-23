@@ -7,10 +7,13 @@ use axum::body::Body;
 use axum::http::Response;
 use chrono::TimeZone;
 use common::{
-    Harness, harness, harness_with_accounts, harness_with_both_providers, json, pair, send,
-    send_auth, send_with,
+    Harness, harness, harness_with_accounts, harness_with_both_providers, harness_with_imap, json,
+    pair, send, send_auth, send_with,
 };
-use ports::{ConnectedAccount, MailProviderError, ProviderCredentials, RepositoryError, Secret};
+use ports::{
+    ConnectFailure, ConnectedAccount, MailProviderError, ProviderCredentials, RepositoryError,
+    Secret,
+};
 use serde_json::{Value, json};
 
 const CALLBACK: &str = "/oauth/google/callback";
@@ -109,6 +112,8 @@ async fn every_account_route_requires_a_token() {
         ("GET", "/api/v1/accounts"),
         ("POST", "/api/v1/accounts/connect"),
         ("POST", "/api/v1/accounts/1/reconnect"),
+        ("POST", "/api/v1/accounts/imap"),
+        ("POST", "/api/v1/accounts/1/reconnect/imap"),
         ("DELETE", "/api/v1/accounts/1"),
         ("PUT", "/api/v1/accounts/1/history"),
     ] {
@@ -627,4 +632,140 @@ async fn account_with_a_running_history_job_lists_it() {
     assert_eq!(history["running"], true);
     assert_eq!(history["job_id"], 42);
     assert!(history["next_run_at"].is_null());
+}
+
+fn imap_login() -> Value {
+    json!({
+        "host": "127.0.0.1", "port": 1143, "tls": "starttls",
+        "username": "alice", "password": "pw-a",
+    })
+}
+
+fn imap_account(email: &str) -> String {
+    let mut body = imap_login();
+    body["email"] = email.into();
+    body.to_string()
+}
+
+fn accepted() -> Result<ProviderCredentials, ConnectFailure> {
+    Ok(ProviderCredentials::new(Secret::new("stored".to_owned())))
+}
+
+#[tokio::test]
+async fn an_imap_account_connects_once_its_certificate_is_confirmed() {
+    let (h, password) = harness_with_imap();
+    let (_, token) = pair(&h, "Phone").await;
+    let uri = "/api/v1/accounts/imap";
+    password.push(Err(ConnectFailure::CertificateUnknown {
+        fingerprint: "ab".repeat(32),
+    }));
+    let res = with_body(&h, &token, "POST", uri, &imap_account("alice@example.com")).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        json(res).await,
+        json!({"status": "certificate_unknown", "fingerprint": "ab".repeat(32)})
+    );
+
+    password.push(accepted());
+    let mut body = imap_login();
+    body["email"] = "alice@example.com".into();
+    body["certificate"] = "ab".repeat(32).into();
+    body["authserv_id"] = "mx.example.com".into();
+    let res = with_body(&h, &token, "POST", uri, &body.to_string()).await;
+    assert_eq!(res.status(), 200);
+    let answer = json(res).await;
+    assert_eq!(answer["status"], "connected");
+    let id = answer["account_id"].as_i64().unwrap();
+    let login = &password.logins()[1];
+    assert_eq!((login.host.as_str(), login.port), ("127.0.0.1", 1143));
+    assert_eq!(login.tls, ports::ServerTls::StartTls);
+    assert_eq!(login.username, "alice");
+    assert_eq!(login.password.expose(), "pw-a");
+    assert_eq!(login.certificate, Some("ab".repeat(32)));
+    assert_eq!(login.authserv_id.as_deref(), Some("mx.example.com"));
+
+    let res = send_auth(&h.router, "GET", "/api/v1/accounts", &token).await;
+    let list = json(res).await;
+    assert_eq!(list["connectable"], json!(["imap"]));
+    assert_eq!(list["accounts"][0]["email"], "alice@example.com");
+    assert_eq!(list["accounts"][0]["provider"], "imap");
+
+    password.push(accepted());
+    let uri = format!("/api/v1/accounts/{id}/reconnect/imap");
+    let res = with_body(&h, &token, "POST", &uri, &imap_login().to_string()).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        json(res).await,
+        json!({"status": "reconnected", "account_id": id})
+    );
+}
+
+#[tokio::test]
+async fn each_imap_refusal_has_its_code() {
+    let (h, password) = harness_with_imap();
+    let (_, token) = pair(&h, "Phone").await;
+    let detail = || "imap_move_missing".to_owned();
+    for (failure, status, code) in [
+        (ConnectFailure::LoginRefused, 422, "login_refused"),
+        (
+            ConnectFailure::Unsupported { detail: detail() },
+            422,
+            "server_unsupported",
+        ),
+        (
+            ConnectFailure::Invalid { field: "host" },
+            422,
+            "invalid_request",
+        ),
+        (
+            ConnectFailure::Unavailable { detail: detail() },
+            503,
+            "provider_unavailable",
+        ),
+    ] {
+        password.push(Err(failure));
+        let body = imap_account("alice@example.com");
+        let res = with_body(&h, &token, "POST", "/api/v1/accounts/imap", &body).await;
+        assert_eq!(res.status(), status, "{code}");
+        assert_eq!(json(res).await["error"]["code"], code);
+    }
+
+    password.push(accepted());
+    let body = imap_account("alice@example.com");
+    let mut last = Value::Null;
+    for status in [200, 409] {
+        let res = with_body(&h, &token, "POST", "/api/v1/accounts/imap", &body).await;
+        assert_eq!(res.status(), status);
+        last = json(res).await;
+    }
+    assert_eq!(last["error"]["code"], "account_exists");
+
+    let plain = body.replace("starttls", "none");
+    for (method, uri, body, status, code) in [
+        (
+            "POST",
+            "/api/v1/accounts/imap",
+            plain.as_str(),
+            422,
+            "invalid_request",
+        ),
+        (
+            "POST",
+            "/api/v1/accounts/99/reconnect/imap",
+            &imap_login().to_string(),
+            404,
+            "not_found",
+        ),
+        (
+            "POST",
+            "/api/v1/accounts/connect",
+            r#"{"provider":"imap"}"#,
+            422,
+            "provider_uses_password",
+        ),
+    ] {
+        let res = with_body(&h, &token, method, uri, body).await;
+        assert_eq!(res.status(), status, "{uri}");
+        assert_eq!(json(res).await["error"]["code"], code, "{uri}");
+    }
 }

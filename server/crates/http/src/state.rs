@@ -3,11 +3,11 @@ use std::time::Duration;
 
 use application::sync::{GetSyncStatus, RequestResync, RequestSync, SetSyncPaused};
 use application::{
-    AddTrustedSender, AuthenticateDevice, ClassifierStatus, CreatePairingCode, CreateTag,
-    DeleteTag, Deps, DeviceIsActive, EffectiveMode, FinishConnect, GetJob, GetLanguage,
+    AddTrustedSender, AuthenticateDevice, ClassifierStatus, ConnectWithPassword, CreatePairingCode,
+    CreateTag, DeleteTag, Deps, DeviceIsActive, EffectiveMode, FinishConnect, GetJob, GetLanguage,
     ListAccounts, ListActiveJobs, ListAudit, ListDevices, ListTags, ListTrustedSenders, PairDevice,
-    RemoveAccount, RemoveTrustedSender, RevokeDevice, SetHistory, SetLanguage, SetMode,
-    StartConnect, StartReconnect, SubscribeEvents, UpdateTag,
+    ReconnectWithPassword, RemoveAccount, RemoveTrustedSender, RevokeDevice, SetHistory,
+    SetLanguage, SetMode, StartConnect, StartReconnect, SubscribeEvents, UpdateTag,
 };
 
 /// The use cases the routes call, built once in `app`.
@@ -39,6 +39,8 @@ pub struct AppState {
     pub start_connect: Arc<StartConnect>,
     pub start_reconnect: Arc<StartReconnect>,
     pub finish_connect: Arc<FinishConnect>,
+    pub connect_with_password: Arc<ConnectWithPassword>,
+    pub reconnect_with_password: Arc<ReconnectWithPassword>,
     pub remove_account: Arc<RemoveAccount>,
     pub set_history: Arc<SetHistory>,
     pub get_sync_status: Arc<GetSyncStatus>,
@@ -79,6 +81,8 @@ impl AppState {
             start_connect: Arc::new(StartConnect::new(deps.clone())),
             start_reconnect: Arc::new(StartReconnect::new(deps.clone())),
             finish_connect: Arc::new(FinishConnect::new(deps.clone())),
+            connect_with_password: Arc::new(ConnectWithPassword::new(deps.clone())),
+            reconnect_with_password: Arc::new(ReconnectWithPassword::new(deps.clone())),
             remove_account: Arc::new(RemoveAccount::new(deps.clone())),
             set_history: Arc::new(SetHistory::new(deps.clone())),
             get_sync_status: Arc::new(GetSyncStatus::new(deps.clone())),
