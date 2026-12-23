@@ -165,17 +165,23 @@ take Mailbot's cases.
 
 Deviation from Mailbot, added on 2026-12-23. Mailbot searches `dmarc=pass`
 anywhere in the header, but the receiving server copies there text the sender
-chose, such as the envelope address. The header is now read as RFC 8601
-defines it, by the same code for Gmail, Outlook and IMAP:
+chose, such as the envelope address. The header is now read clause by clause
+(RFC 8601), by the same code for Gmail, Outlook and IMAP:
 
-- comments and quoted strings are dropped, a quoted string inside a comment
-  included; one that is not closed fails;
+- comments and quoted strings are dropped; one that is not closed fails;
+- by the RFC a `"` in a comment is ordinary text, but a server may copy a
+  quoted address there. The header is read both ways, and fails when the two
+  do not give the same verdicts;
 - only a clause whose method is `dmarc` gives a verdict;
 - exactly one verdict is accepted, and at most one `header.from`. Mailbot
-  took the first `dmarc=pass` that names a domain.
+  took the first `dmarc=pass` that names a domain;
+- a clause that mentions `header.from` without a domain that can be read
+  fails. Mailbot took it for a pass that names none.
 
-A pass that names no `header.from` still counts for Gmail and Outlook, as in
-Mailbot. No bypass was seen on a real mail: this closes the possibility.
+A pass that does not mention `header.from` still counts for Gmail and
+Outlook, as in Mailbot. No bypass was seen on a real mail. Known limit: a
+server that copied the sender's text outside of any comment or quoted
+string, and wrote no `dmarc` result of its own, could still be fooled.
 
 ### `ports`: the mail port
 

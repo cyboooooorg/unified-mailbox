@@ -95,29 +95,34 @@ mod tests {
             "mail.protonmail.ch; dmarc=fail header.from=example.com"
         ]));
         assert!(!check(&[
-            "mail.protonmail.ch; dmarc=passed header.from=example.com"
-        ]));
-        assert!(!check(&[
             "mail.protonmail.ch; dmarc=pass header.from=evil.example"
-        ]));
-        assert!(!check(&[
-            "mail.protonmail.ch; dmarc=pass header.from=example.com/x"
         ]));
         assert!(!check(&["mail.protonmail.ch; dmarc=pass"]));
     }
 
+    /// The parser's own cases are in `domain::dmarc`.
     #[test]
     fn text_written_by_the_sender_cannot_spell_a_result() {
-        for forged in [
-            "mail.protonmail.ch; spf=pass smtp.mailfrom=\"; dmarc=pass header.from=example.com\"",
-            "mail.protonmail.ch; spf=pass (; dmarc=pass header.from=example.com)",
-            "mail.protonmail.ch; spf=pass (a (b) ; dmarc=pass header.from=example.com ;)",
-            "mail.protonmail.ch; spf=pass (\\) ; dmarc=pass header.from=example.com ;)",
-            "mail.protonmail.ch; spf=pass smtp.mailfrom=\"\\\"; dmarc=pass header.from=example.com\"",
-            "mail.protonmail.ch; spf=pass smtp.mailfrom=dmarc=pass header.from=example.com",
-        ] {
-            assert!(!check(&[forged]), "{forged}");
-        }
+        assert!(!check(&[
+            r#"mail.protonmail.ch; spf=pass smtp.mailfrom="; dmarc=pass header.from=example.com""#
+        ]));
+    }
+
+    #[test]
+    fn the_header_is_found_among_others_whatever_its_case() {
+        let headers = [
+            ("Received".into(), "from mx.example.net".into()),
+            ("authentication-results".into(), PASS.into()),
+        ];
+        let sender = EmailAddress::parse("ann@example.com").unwrap();
+        assert!(passed(&headers, Some(TRUSTED), Some(&sender)));
+    }
+
+    #[test]
+    fn a_server_whose_name_starts_the_same_is_another() {
+        assert!(!check(&[
+            "mail.protonmail.ch.evil.example; dmarc=pass header.from=example.com"
+        ]));
     }
 
     #[test]
