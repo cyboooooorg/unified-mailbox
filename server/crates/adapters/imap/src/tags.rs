@@ -37,6 +37,33 @@ pub(crate) fn keyword_of(key: &TagKey) -> String {
     format!("{KEYWORD_PREFIX}{}", key.as_str())
 }
 
+/// The keyword for `tag`.
+pub(crate) fn keyword_for(tag: &ToolTag) -> String {
+    match tag {
+        ToolTag::Key(key) => format!("{KEYWORD_PREFIX}{key}"),
+        ToolTag::Lock => LOCK_KEYWORD.to_owned(),
+    }
+}
+
+/// The name of the label for `tag`.
+pub(crate) fn label_of(tag: &ToolTag) -> String {
+    match tag {
+        ToolTag::Key(key) => format!("{LABEL_PREFIX}{key}"),
+        ToolTag::Lock => LOCK_LABEL.to_owned(),
+    }
+}
+
+impl ToolTag {
+    /// Whether both stand for the same thing, whatever the case.
+    pub(crate) fn is(&self, other: &ToolTag) -> bool {
+        match (self, other) {
+            (Self::Lock, Self::Lock) => true,
+            (Self::Key(a), Self::Key(b)) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        }
+    }
+}
+
 fn key_after(name: &str, prefix: &str) -> Option<ToolTag> {
     let head = name.get(..prefix.len())?;
     let key = name[prefix.len()..].trim();
@@ -59,6 +86,13 @@ mod tests {
         assert_eq!(from_keyword("mailbotlocked"), Some(ToolTag::Lock));
         assert_eq!(from_keyword("Mailbot-"), None);
         assert_eq!(from_keyword("$Forwarded"), None);
+    }
+
+    #[test]
+    fn a_label_reads_back_as_its_tag() {
+        for tag in [ToolTag::Key("order-tracking".into()), ToolTag::Lock] {
+            assert_eq!(from_label(&label_of(&tag)), Some(tag));
+        }
     }
 
     #[test]

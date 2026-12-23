@@ -40,10 +40,33 @@ pub(crate) enum Place {
     Excluded,
 }
 
-/// The folders of a mailbox that can be opened, with their places: the
-/// inbox first, then by name.
+/// The folders of a mailbox, with what making another one needs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Folders(Vec<(String, Place)>);
+pub(crate) struct Folders {
+    /// Those that can be opened, with their places: the inbox first, then by
+    /// name.
+    open: Vec<(String, Place)>,
+    /// Every folder by its levels, those that cannot be opened included.
+    names: Vec<(Vec<String>, String)>,
+    /// The levels of the folders that have a role themselves.
+    roles: Vec<(Vec<String>, Role)>,
+    delimiter: Option<char>,
+    /// Where the server puts the top-level folders: `INBOX/`, or nothing.
+    prefix: String,
+    bridge: bool,
+}
+
+/// The name of one of the tool's labels on Bridge. Only [`Folders`] makes
+/// one, from a folder it placed as such: a mail is expunged from nothing
+/// else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ToolLabel(String);
+
+impl ToolLabel {
+    pub(crate) fn name(&self) -> &str {
+        &self.0
+    }
+}
 
 /// Names servers and clients give to these folders, lowercase. Used only
 /// for a role no attribute gives.
@@ -98,7 +121,12 @@ impl Folders {
             .collect();
         // Bridge lists its folders in another order each time.
         folders.sort_by(|(a, x), (b, y)| (!is_inbox(x), &a.name).cmp(&(!is_inbox(y), &b.name)));
-        drop_inbox_prefix(&mut folders);
+        let delimiter = folders.iter().find_map(|(folder, _)| folder.delimiter);
+        let prefix = drop_inbox_prefix(&mut folders).unwrap_or_default();
+        let names = folders
+            .iter()
+            .map(|(folder, levels)| (levels.clone(), folder.name.clone()))
+            .collect();
         if !bridge {
             roles_by_name(&mut folders);
         }
@@ -106,16 +134,22 @@ impl Folders {
             .iter()
             .filter_map(|(folder, levels)| Some((levels.clone(), folder.role?)))
             .collect();
-        Self(
-            folders
-                .into_iter()
-                .filter(|(folder, _)| folder.selectable)
-                .map(|(folder, levels)| {
-                    let place = place(&levels, &roles, bridge);
-                    (folder.name, place)
-                })
-                .collect(),
-        )
+        let open = folders
+            .into_iter()
+            .filter(|(folder, _)| folder.selectable)
+            .map(|(folder, levels)| {
+                let place = place(&levels, &roles, bridge);
+                (folder.name, place)
+            })
+            .collect();
+        Self {
+            open,
+            names,
+            roles,
+            delimiter,
+            prefix,
+            bridge,
+        }
     }
 
     /// Whether a list is Bridge's: it always holds these two roots. Bridge
@@ -129,7 +163,7 @@ impl Folders {
 
     /// The place of the folder the server calls `name`.
     pub(crate) fn place(&self, name: &str) -> Option<&Place> {
-        self.0.iter().find(|(n, _)| n == name).map(|(_, p)| p)
+        self.open.iter().find(|(n, _)| n == name).map(|(_, p)| p)
     }
 
     /// Every folder at `location`, the subfolders of junk, trash and sent
@@ -142,17 +176,98 @@ impl Folders {
 
     /// Every folder whose mails are part of the mailbox.
     pub(crate) fn mailbox(&self) -> impl Iterator<Item = (&str, &Location)> {
-        self.0.iter().filter_map(|(name, place)| match place {
+        self.open.iter().filter_map(|(name, place)| match place {
             Place::At(location) => Some((name.as_str(), location)),
             _ => None,
         })
     }
 
-    pub(crate) fn tool_labels(&self) -> impl Iterator<Item = (&str, &tags::ToolTag)> {
-        self.0.iter().filter_map(|(name, place)| match place {
-            Place::ToolLabel(tag) => Some((name.as_str(), tag)),
+    pub(crate) fn tool_labels(&self) -> impl Iterator<Item = (ToolLabel, &tags::ToolTag)> {
+        self.open.iter().filter_map(|(name, place)| match place {
+            Place::ToolLabel(tag) if self.bridge => Some((ToolLabel(name.clone()), tag)),
             _ => None,
         })
+    }
+
+    /// The folder a mail moved to `location` goes in: never a subfolder of
+    /// junk or trash.
+    pub(crate) fn target(&self, location: &Location) -> Option<&str> {
+        let has_role = |name: &str| {
+            let levels = self.names.iter().find(|(_, n)| n == name).map(|(l, _)| l);
+            self.roles.iter().any(|(at, _)| Some(at) == levels)
+        };
+        let mut there = self.mailbox().filter(|(_, at)| *at == location);
+        there.find_map(|(name, _)| {
+            let fits = match location {
+                Location::Inbox | Location::Folder(_) => true,
+                Location::Archive | Location::Junk | Location::Trash | Location::Sent => {
+                    has_role(name)
+                }
+            };
+            fits.then_some(name)
+        })
+    }
+
+    /// The folders to make, in order, for `location` to have one, as the
+    /// server is to call them. `None` when the tool does not make it, or
+    /// cannot name it.
+    pub(crate) fn missing(&self, location: &Location) -> Option<Vec<String>> {
+        match location {
+            // Two folders with such a name: neither is the archive, and a
+            // third would not be either.
+            Location::Archive if !self.bridge => {
+                let (_, names) = &NAMES[0];
+                let taken = self.names.iter().any(|(levels, _)| {
+                    matches!(levels.as_slice(), [name] if names.contains(&name.to_lowercase().as_str()))
+                });
+                (!taken).then(|| self.under(&["Archive".to_owned()]))?
+            }
+            Location::Folder(path) if self.bridge => {
+                let root = std::iter::once("Folders".to_owned());
+                self.under(
+                    &root
+                        .chain(path.levels().iter().cloned())
+                        .collect::<Vec<_>>(),
+                )
+            }
+            Location::Folder(path) => self.under(path.levels()),
+            _ => None,
+        }
+    }
+
+    /// The label for `tag` on Bridge.
+    pub(crate) fn label(&self, tag: &tags::ToolTag) -> Option<ToolLabel> {
+        self.tool_labels()
+            .find(|(_, held)| held.is(tag))
+            .map(|(label, _)| label)
+    }
+
+    /// The label to make for `tag` on Bridge.
+    pub(crate) fn missing_label(&self, tag: &tags::ToolTag) -> Option<Vec<String>> {
+        self.under(&["Labels".to_owned(), tags::label_of(tag)])
+    }
+
+    /// The names of the folders missing on the way to `levels`.
+    fn under(&self, levels: &[String]) -> Option<Vec<String>> {
+        let known = |upto: usize| self.names.iter().find(|(l, _)| l == &levels[..upto]);
+        let (from, mut name) = (1..=levels.len())
+            .rev()
+            .find_map(|upto| Some((upto, known(upto)?.1.clone())))
+            .unwrap_or_default();
+        let mut made = Vec::new();
+        for level in &levels[from..] {
+            let encoded = encode_utf7(level);
+            if self.delimiter.is_some_and(|d| encoded.contains(d)) {
+                return None;
+            }
+            name = match (name.is_empty(), self.delimiter) {
+                (true, _) => format!("{}{encoded}", self.prefix),
+                (false, Some(delimiter)) => format!("{name}{delimiter}{encoded}"),
+                (false, None) => return None,
+            };
+            made.push(name.clone());
+        }
+        Some(made)
     }
 }
 
@@ -173,15 +288,23 @@ fn is_inbox(levels: &[String]) -> bool {
 }
 
 /// Some servers put every folder under `INBOX`: that prefix says nothing.
-fn drop_inbox_prefix(folders: &mut [(RawFolder, Vec<String>)]) {
+/// Gives it back as the server writes it.
+fn drop_inbox_prefix(folders: &mut [(RawFolder, Vec<String>)]) -> Option<String> {
     let under = |levels: &[String]| levels.len() > 1 && levels[0].eq_ignore_ascii_case("inbox");
     let mut others = folders.iter().filter(|(_, l)| !is_inbox(l)).peekable();
-    if others.peek().is_none() || !others.all(|(_, l)| under(l)) {
-        return;
+    let (first, _) = others.peek()?;
+    let prefix = first
+        .name
+        .split_inclusive(first.delimiter?)
+        .next()?
+        .to_owned();
+    if !others.all(|(_, l)| under(l)) {
+        return None;
     }
     for (_, levels) in folders.iter_mut().filter(|(_, l)| !is_inbox(l)) {
         levels.remove(0);
     }
+    Some(prefix)
 }
 
 /// Gives a role by name to a top-level folder, when no attribute gave the
@@ -265,6 +388,33 @@ fn decode_utf7(name: &str) -> String {
     out
 }
 
+/// Writes a level in modified UTF-7.
+fn encode_utf7(level: &str) -> String {
+    let mut out = String::new();
+    let mut run: Vec<u8> = Vec::new();
+    let flush = |run: &mut Vec<u8>, out: &mut String| {
+        if !run.is_empty() {
+            *out += &format!("&{}-", MUTF7.encode(&*run));
+            run.clear();
+        }
+    };
+    for char in level.chars() {
+        if matches!(char, ' '..='~') {
+            flush(&mut run, &mut out);
+            out.push(char);
+            if char == '&' {
+                out.push('-');
+            }
+        } else {
+            let mut units = [0; 2];
+            let units = char.encode_utf16(&mut units);
+            run.extend(units.iter().flat_map(|unit| unit.to_be_bytes()));
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
 fn decode_run(encoded: &str) -> Option<String> {
     let bytes = MUTF7.decode(encoded).ok()?;
     if bytes.len() % 2 != 0 {
@@ -299,6 +449,58 @@ mod tests {
 
     fn folder(path: &str) -> Place {
         Place::At(Location::Folder(FolderPath::parse(path).unwrap()))
+    }
+
+    #[test]
+    fn a_closed_trash_does_not_send_mails_to_its_subfolder() {
+        let mut closed = raw("Trash", '/', Some(Role::Trash));
+        closed.selectable = false;
+        let old = raw("Trash/Old", '/', None);
+        let folders = Folders::new(vec![raw("INBOX", '/', None), closed, old], false);
+        assert_eq!(folders.all_at(&Location::Trash).count(), 1);
+        assert_eq!(folders.target(&Location::Trash), None);
+    }
+
+    #[test]
+    fn a_name_encoded_reads_back() {
+        for (name, encoded) in [
+            ("Clients", "Clients"),
+            ("R&D", "R&-D"),
+            ("Été", "&AMk-t&AOk-"),
+            ("a\r\nb", "a&AA0ACg-b"),
+            ("日本語", "&ZeVnLIqe-"),
+            ("😀 ok", "&2D3eAA- ok"),
+        ] {
+            assert_eq!(encode_utf7(name), encoded);
+            assert_eq!(decode_utf7(encoded), name);
+        }
+    }
+
+    #[test]
+    fn only_what_is_missing_is_made() {
+        let at = |path: &str| Location::Folder(FolderPath::parse(path).unwrap());
+        let made = |names: &[&str]| Some(names.iter().map(|n| (*n).to_owned()).collect());
+
+        let dotted = named(&["INBOX", "INBOX.Trash", "INBOX.A"], '.');
+        assert_eq!(dotted.missing(&at("A/B")), made(&["INBOX.A.B"]));
+        assert_eq!(dotted.missing(&at("C")), made(&["INBOX.C"]));
+        assert_eq!(dotted.missing(&Location::Archive), made(&["INBOX.Archive"]));
+        // The server would read two levels.
+        assert_eq!(dotted.missing(&at("v1.2")), None);
+        for never in [Location::Junk, Location::Trash, Location::Sent] {
+            assert_eq!(dotted.missing(&never), None);
+        }
+
+        let mut closed = raw("A", '/', None);
+        closed.selectable = false;
+        let folders = Folders::new(vec![raw("INBOX", '/', None), closed], false);
+        assert_eq!(folders.missing(&at("A/B/C")), made(&["A/B", "A/B/C"]));
+
+        let mut flat = raw("INBOX", '/', None);
+        flat.delimiter = None;
+        let flat = Folders::new(vec![flat], false);
+        assert_eq!(flat.missing(&at("A")), made(&["A"]));
+        assert_eq!(flat.missing(&at("A/B")), None);
     }
 
     #[test]

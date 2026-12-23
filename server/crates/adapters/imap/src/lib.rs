@@ -1,8 +1,9 @@
 //! Mail provider adapter over IMAP: Proton Mail through Proton Mail Bridge,
 //! and any other IMAP mailbox.
 //!
-//! This part reads: listings, one mail, its place, the inventory, the tags
-//! and the lock. Every write is refused for now (#28).
+//! A mail is never deleted: `EXPUNGE` only takes it out of one of the
+//! tool's labels on Bridge, and a move whose outcome is unknown is never
+//! sent again.
 
 mod auth_results;
 mod connection;
@@ -10,6 +11,7 @@ mod error;
 mod folders;
 mod headers;
 mod index;
+mod login;
 mod message;
 mod provider;
 mod settings;
@@ -24,6 +26,7 @@ mod provider_tests;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -31,7 +34,7 @@ use domain::AccountId;
 use ports::{
     Clock, CredentialsSink, MailConnector, MailProvider, MailProviderError, ProviderCredentials,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
 use crate::connection::{Dial, Network};
 use crate::error::unavailable_until;
@@ -60,6 +63,42 @@ pub(crate) struct Shared {
     /// The credentials Bridge refuses, and since when.
     refusals: Mutex<HashMap<AccountId, (ProviderCredentials, DateTime<Utc>)>>,
     indexes: Mutex<HashMap<AccountId, Arc<Mutex<AccountIndex>>>>,
+    writes: Mutex<HashMap<AccountId, Arc<Writes>>>,
+}
+
+/// What the sessions of one account tell each other of their writes.
+#[derive(Default)]
+pub(crate) struct Writes {
+    /// Held during a write: two sessions moving the same mail at once leave
+    /// two copies on some servers, and none on Bridge.
+    turn: Mutex<()>,
+    /// How many writes were made: what was read before the last is old.
+    done: AtomicU64,
+}
+
+impl Writes {
+    pub(crate) async fn turn(&self) -> Turn<'_> {
+        Turn {
+            _held: self.turn.lock().await,
+            done: &self.done,
+        }
+    }
+
+    pub(crate) fn done(&self) -> u64 {
+        self.done.load(Ordering::SeqCst)
+    }
+}
+
+/// The right to write. Counts one write when it ends, even cut short.
+pub(crate) struct Turn<'a> {
+    _held: MutexGuard<'a, ()>,
+    done: &'a AtomicU64,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.done.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 impl ImapConnector {
@@ -74,6 +113,7 @@ impl ImapConnector {
                 clock,
                 refusals: Mutex::default(),
                 indexes: Mutex::default(),
+                writes: Mutex::default(),
             }),
         }
     }
@@ -87,6 +127,10 @@ impl Shared {
             .entry(account)
             .or_default()
             .clone()
+    }
+
+    pub(crate) async fn writes(&self, account: AccountId) -> Arc<Writes> {
+        self.writes.lock().await.entry(account).or_default().clone()
     }
 
     /// After a login that worked, or when the server is out of reach: a

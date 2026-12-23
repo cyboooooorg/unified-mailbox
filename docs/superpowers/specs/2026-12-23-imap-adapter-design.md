@@ -134,7 +134,8 @@ them yet. An account on such a server is "Bridge" below.
   reads every message whole to search a header.
   - A copy outside Sent is preferred.
   - One candidate: `Located`. Several: `Failed` (`imap_key_ambiguous`).
-    None: `NotFound`.
+    None: `NotFound`, or `Failed` (`imap_folder_renumbered`), see "A Bridge
+    that fills its mailbox again".
 - A mail without a `Message-ID` that another client moves is seen as a new
   mail: nothing links the two.
 - A mail flagged `\Deleted` is treated as absent everywhere: another client
@@ -247,54 +248,128 @@ them yet. An account on such a server is "Bridge" below.
 | folder that may not be opened (`NOPERM`) | left out of the mailbox |
 | `BAD` | `Failed` (`imap_bad`) |
 | unreadable answer | `Failed` (`imap_response_unreadable`) |
+| move or copy whose outcome is unknown | `Unavailable` (`imap_move_unconfirmed`) |
+| target folder that is not made | `Rejected` (`imap_folder_missing`) |
 
 The text of a server's answer is never logged nor put in `detail`.
 `async-imap` writes what it receives to the `log` crate at the `trace` level:
-PR 2 turns that off in `app`, whatever `RUST_LOG` says.
+`app` turns that off, whatever `RUST_LOG` says.
 
 ## PR 2, writes
 
-- **`move_to`.** Nothing when the mail is already there. Else the adapter
-  checks that the UID exists (a server answers `OK` to a move of nothing),
-  notes the target's `UIDNEXT`, and sends `UID MOVE` once.
-  - The new id comes from `COPYUID`; else from a search of the key among the
-    UIDs added to the target; else the old id is returned and the
-    reconciliation finds the mail by its key.
-  - A timeout or a dropped connection is `Unavailable`; the application then
-    asks `locate`. The adapter never sends the move again.
-  - `TRYCREATE` creates the folder, and the move is sent then: nothing had
-    moved. Any other `NO` is `Unavailable`: Bridge gives no code when
-    Proton is unreachable. The number of tries is bounded by the
-    application.
-  - Tried on Bridge: a move of a UID that is gone answers `OK`, with no
-    `COPYUID`.
-- **Folders.** A missing user folder is created (`Folders/…` on Bridge), and
-  so is `Archive`. Junk and trash are never created: a move there without
-  the folder is `Rejected` (`imap_folder_missing`).
-- **Tags on Bridge.** A new tag is a `UID COPY` into the label, created when
-  missing. Replacing a tag moves the mail from one label to the other.
+### Moves
+
+- **`move_to`** opens the source with `SELECT`, reads the mail there (a
+  server answers `OK` to a move of nothing) and does nothing when it is
+  already in the target place. Else it sends one `UID MOVE`.
+- The new id comes from `COPYUID`, for that UID alone.
+- **The outcome is unknown** after a timeout, a lost connection, an
+  unreadable answer, or an `OK` without `COPYUID`
+  (`imap_move_unconfirmed`): all are `Unavailable`. The application then
+  asks `locate`, and a retry reads the mail first. The adapter never sends a
+  move again. Tried on Bridge: a move of a UID that is gone answers `OK`,
+  with no `COPYUID`.
+- **The writes of one account go one at a time**, whatever the session, and
+  a session opens its folder again after a write of another. Tried with two
+  sessions moving the same mail at once: Dovecot kept two copies, and Bridge
+  left the mail in no folder, only in All Mail.
+- Another client that moves the same mail at the same instant is not
+  covered: nothing in IMAP prevents it.
+- Bridge may show a mail in its former folder again for a moment, when the
+  event of an earlier move comes late from Proton. The key finds it.
+- `NO` is `Unavailable`. Bridge moves in two calls to Proton: it may answer
+  `NO` to a move that Proton did.
+- A mail without a `Message-ID` on a server without `COPYUID` cannot be
+  followed: its move is done, and the application records it as failed.
+
+### Folders
+
+- The target folder is made before the move when it is missing: a user
+  folder (`Folders/…` on Bridge) level by level, and `Archive`. It is
+  subscribed to, best effort. `TRYCREATE` is a `NO` like another: the folders
+  are read again at the next try.
+- Junk and trash are never made: `Rejected` (`imap_folder_missing`). So is a
+  name the server cannot hold, or an `Archive` that would be the second
+  folder with such a name.
+- A refused `CREATE` is an error only when the folder is still missing after
+  it.
+
+### Tags and lock
+
+- **Keywords:** `UID STORE`, the new keyword first, then the others off. On
+  a server that takes none, writing does nothing and succeeds: the sorting
+  goes on.
+- **Bridge, a new tag:** `UID COPY` into the label, made when missing.
+- **Bridge, another tag:** `UID MOVE` from one label to the other, then any
+  other tag label is taken off.
 - **`EXPUNGE`** is sent in one case: to take a mail out of a `Mailbot: …`
-  label on Bridge, with `UID EXPUNGE` on that UID alone, after checking that
-  the selected mailbox is such a label. Bridge then removes the label and
-  keeps the mail; it erases only from Trash and Drafts. Tried on Bridge with
-  the fake API: the mail stays in the inbox and in All Mail. A test asserts
-  that no other path sends it.
-- **Connection.** `POST /api/v1/accounts/imap` takes the settings and the
-  address, opens a connection, checks `MOVE` and the login, and stores the
-  account. An unknown certificate is answered with its fingerprint, before
-  any password is sent, for the user to confirm. Reconnecting takes the same
-  fields.
+  label on Bridge. `UID STORE \Deleted`, then `UID EXPUNGE` on that UID
+  alone. Bridge removes the label and keeps the mail; it erases only from
+  Trash and Drafts. The command takes a type that only the list of folders
+  makes, for a tool label. A test asserts that no other path sends it.
+- A removal cut between the two commands leaves the mail flagged `\Deleted`
+  in the label. The next write of a tag or of the lock on that mail finishes
+  it.
+- After any write the folder is opened again before it is read.
 
-The details of the use case and the routes are added here by PR 2.
+### A Bridge that fills its mailbox again
 
-**To decide in PR 2: a Bridge that fills its mailbox again.** After some
-events (a refresh asked by Proton, a change of address mode), Bridge removes
-the mailbox and fills it again while it serves it. Its folders are then
-short. According to the sources, not tried: every folder gets another
-`UIDVALIDITY` at once, which could reveal it. The inventory is protected by the
-breaker and the delay of the application, but the reconciliation of an
-incremental pass could mark up to 100 mails as gone until Bridge has them
-again. It must be settled before `app` offers the provider.
+Tried on Bridge with the fake API (`/refresh` of the trial bench, 150
+mails). When Proton asks for a refresh, Bridge closes every session, refuses
+the logins (`no such user`) for a moment, then serves a new mailbox while it
+fills it: 64 mails of 149 at the first look. Every folder has another
+`UIDVALIDITY`. A mail comes with all its labels.
+
+- **Picked:** `locate` answers `Failed` (`imap_folder_renumbered`), not
+  `NotFound`, when the key finds nothing and the folder of the id is gone or
+  has another `UIDVALIDITY`. An incremental pass then marks nothing as gone,
+  and a pending action waits. Only the inventory concludes, with its breaker
+  and its 12 hours.
+- **Rejected:** detecting the refill and suspending the account. Nothing
+  tells when it is over.
+- `tagged` and `locked_ids` also check that nothing came into the labels
+  during the walk.
+- Cost: a mail deleted for good at that moment is seen at the next
+  inventory only.
+- Limits: a mail without a `Message-ID` is not protected. A lock whose mail
+  arrives between the listing and the lookup is taken as removed until the
+  next pass.
+
+### Connecting an account
+
+- Port `PasswordConnector::connect(login)`: checks the login and returns the
+  credentials to store. Nothing is stored by the adapter.
+- In order: the fields, the certificate, `STARTTLS`, the login, Bridge's
+  folders when it says it is Bridge, then `MOVE` in the capabilities. The
+  whole takes 30 seconds at most, with one login only: Bridge blocks logins
+  after three refusals.
+- `POST /api/v1/accounts/imap`: `email`, `host`, `port`, `tls` (`tls` or
+  `starttls`), `username`, `password`, and optionally `certificate` and
+  `authserv_id`. `POST /api/v1/accounts/{id}/reconnect/imap` takes the same
+  without `email`. Everything is given again: refused credentials are
+  erased.
+- Both answer `200` with a `status`: `connected` or `reconnected` with
+  `account_id`, or `certificate_unknown` with `fingerprint`. The last one is
+  a step, not an error: nothing was sent to the server, and the client asks
+  the user, then sends the request again with `certificate`. A certificate
+  other than the one given answers the same.
+- Errors: `login_refused` (422), `server_unsupported` (422, no `STARTTLS`
+  or no `MOVE`), `provider_unavailable` (503), `account_exists` and
+  `account_removing` (409), `invalid_request` (422).
+- **An address already connected** is `account_exists`. IMAP does not prove
+  the address, unlike OAuth: a typing error would replace another account's
+  credentials. Checked before the server is reached and again before
+  writing.
+- Reconnecting to another mailbox under the same address cannot be told: the
+  breaker of the inventory is the only protection.
+- `connectable` lists `imap`, always wired and without a variable. The OAuth
+  routes answer `provider_uses_password` (422) for it.
+- Removing an IMAP account has no grant to revoke, and says nothing of it.
+
+### Logs
+
+`app` drops every record of `async_imap`, whatever `RUST_LOG` says: at
+`trace` they hold the login and the mails.
 
 ## Tests
 

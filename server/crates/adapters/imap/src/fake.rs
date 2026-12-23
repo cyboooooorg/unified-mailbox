@@ -6,12 +6,11 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
-use ports::MailProviderError;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
-use crate::connection::{Dial, Greeted, greet};
+use crate::connection::{Dial, DialError, Greeted, greet};
 use crate::headers;
-use crate::settings::ImapSettings;
+use crate::settings::{Fingerprint, ImapSettings};
 
 #[derive(Clone, Debug)]
 pub(crate) struct FakeMail {
@@ -37,10 +36,11 @@ impl FakeFolder {
     }
 
     /// Takes a mail in, as a move by another client does.
-    pub(crate) fn take_in(&mut self, mail: FakeMail) {
+    pub(crate) fn take_in(&mut self, mail: FakeMail) -> u32 {
         let uid = self.next();
         self.next = uid + 1;
         self.mails.push(FakeMail { uid, ..mail });
+        uid
     }
 }
 
@@ -61,10 +61,14 @@ fn unescape(quoted: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
     Drop,
+    /// The command is done, and its answer lost.
+    DropAfter,
     Stall,
     No,
     Bad,
     Garbage,
+    /// The command is done, and its answer cannot be read.
+    GarbageAfter,
     /// `OK`, with no answer before it.
     Nothing,
 }
@@ -94,6 +98,12 @@ pub(crate) struct State {
     pub commands: Vec<String>,
     /// Leaves `UIDNEXT` out.
     pub no_uid_next: bool,
+    /// Leaves `COPYUID` out.
+    pub no_copy_uid: bool,
+    /// The answer to `CAPABILITY`.
+    pub capabilities: &'static str,
+    /// The certificate shown, when nothing else than a pin accepts it.
+    pub certificate: Option<Fingerprint>,
     pub dials: usize,
 }
 
@@ -126,6 +136,9 @@ impl FakeServer {
             zone: FixedOffset::east_opt(0).unwrap(),
             commands: Vec::new(),
             no_uid_next: false,
+            no_copy_uid: false,
+            capabilities: "IMAP4rev1 MOVE UIDPLUS",
+            certificate: None,
             dials: 0,
         })))
     }
@@ -166,14 +179,19 @@ impl State {
 
 #[async_trait]
 impl Dial for FakeServer {
-    async fn dial(&self, _settings: &ImapSettings) -> Result<Greeted, MailProviderError> {
+    async fn dial(&self, settings: &ImapSettings) -> Result<Greeted, DialError> {
         self.with(|state| state.dials += 1);
         if self.with(|state| state.down) {
-            return Err(crate::error::unavailable("imap_unreachable"));
+            return Err(crate::error::unavailable("imap_unreachable").into());
+        }
+        if let Some(shown) = self.with(|state| state.certificate)
+            && settings.certificate != Some(shown)
+        {
+            return Err(DialError::Certificate(Some(shown)));
         }
         let (ours, theirs) = tokio::io::duplex(64 * 1024);
         tokio::spawn(serve(self.clone(), theirs));
-        greet(Box::new(ours)).await
+        Ok(greet(Box::new(ours)).await?)
     }
 }
 
@@ -186,7 +204,7 @@ async fn serve(server: FakeServer, stream: DuplexStream) {
     if stream.write_all(greeting.as_bytes()).await.is_err() {
         return;
     }
-    let mut open: Option<String> = None;
+    let mut open: Option<(String, bool)> = None;
     let mut line = String::new();
     while matches!(stream.read_line(&mut line).await, Ok(n) if n > 0) {
         let (tag, command) = line.trim_end().split_once(' ').unwrap();
@@ -207,6 +225,14 @@ async fn serve(server: FakeServer, stream: DuplexStream) {
         });
         let answer = match fault {
             Some(Fault::Drop) => return,
+            Some(Fault::DropAfter) => {
+                server.with(|state| state.answer(tag, command, &mut open));
+                return;
+            }
+            Some(Fault::GarbageAfter) => {
+                server.with(|state| state.answer(tag, command, &mut open));
+                "* 1 FETCH (((\r\n".to_owned()
+            }
             Some(Fault::Stall) => std::future::pending().await,
             Some(Fault::No) => format!("{tag} NO private words\r\n"),
             Some(Fault::Nothing) => format!("{tag} OK done\r\n"),
@@ -222,7 +248,7 @@ async fn serve(server: FakeServer, stream: DuplexStream) {
 }
 
 impl State {
-    fn answer(&mut self, tag: &str, command: &str, open: &mut Option<String>) -> String {
+    fn answer(&mut self, tag: &str, command: &str, open: &mut Option<(String, bool)>) -> String {
         let ok = format!("{tag} OK done\r\n");
         if command.starts_with("LOGIN ") {
             return format!("{tag} {}\r\n", self.login);
@@ -257,7 +283,7 @@ impl State {
                 let Some(folder) = self.folders.iter().find(open_to) else {
                     return format!("{tag} NO no such mailbox\r\n");
                 };
-                *open = Some(name.clone());
+                *open = Some((name.clone(), verb == "SELECT "));
                 // Dovecot announces no permanent flag on a read-only open.
                 let flags = match (verb, self.keywords) {
                     ("EXAMINE ", _) => "",
@@ -280,9 +306,34 @@ impl State {
                 };
             }
         }
+        if command == "CAPABILITY" {
+            return format!("* CAPABILITY {}\r\n{ok}", self.capabilities);
+        }
+        if let Some(name) = command.strip_prefix("CREATE ") {
+            let name = unescape(name);
+            let nested = self.bridge && !name.contains('/');
+            if nested || self.folders.iter().any(|f| f.name == name) {
+                return format!("{tag} NO private words\r\n");
+            }
+            let validity = 100 + self.folders.len() as u32;
+            self.folders.push(FakeFolder {
+                name,
+                attributes: String::new(),
+                validity,
+                mails: Vec::new(),
+                next: 0,
+            });
+            return ok;
+        }
+        if command.starts_with("SUBSCRIBE ") {
+            return ok;
+        }
+        if let Some(answer) = self.write(tag, command, open.as_ref()) {
+            return answer;
+        }
         let folder = open
             .as_ref()
-            .and_then(|name| self.folders.iter().find(|f| f.name == *name));
+            .and_then(|(name, _)| self.folders.iter().find(|f| f.name == *name));
         if let (Some(query), Some(folder)) = (command.strip_prefix("UID SEARCH "), folder) {
             let uids: String = folder
                 .mails
@@ -311,6 +362,66 @@ impl State {
     }
 }
 
+impl State {
+    /// `STORE`, `COPY`, `MOVE` and `EXPUNGE`, by UID.
+    fn write(&mut self, tag: &str, command: &str, open: Option<&(String, bool)>) -> Option<String> {
+        let ok = format!("{tag} OK done\r\n");
+        let (verb, rest) = command.strip_prefix("UID ")?.split_once(' ')?;
+        if !["STORE", "COPY", "MOVE", "EXPUNGE"].contains(&verb) {
+            return None;
+        }
+        let Some((name, true)) = open else {
+            return Some(format!("{tag} NO [READ-ONLY] private words\r\n"));
+        };
+        let (uid, rest) = rest.split_once(' ').unwrap_or((rest, ""));
+        let uid: u32 = uid.parse().expect("one UID");
+        let at = self.folder(name).mails.iter().position(|m| m.uid == uid);
+        match verb {
+            "STORE" => {
+                let (how, flags) = rest.split_once(' ').unwrap();
+                let flags = flags.trim_matches(['(', ')']).split(' ');
+                if let Some(at) = at {
+                    let held = &mut self.folder(name).mails[at].flags;
+                    for flag in flags {
+                        held.retain(|f| !f.eq_ignore_ascii_case(flag));
+                        if how == "+FLAGS.SILENT" {
+                            held.push(flag.to_owned());
+                        }
+                    }
+                }
+                Some(ok)
+            }
+            "EXPUNGE" => {
+                let mails = &mut self.folder(name).mails;
+                mails.retain(|m| m.uid != uid || !m.flags.iter().any(|f| f == "\\Deleted"));
+                Some(ok)
+            }
+            _ => {
+                let target = unescape(rest);
+                if !self.folders.iter().any(|f| f.name == target) {
+                    return Some(format!("{tag} NO [TRYCREATE] private words\r\n"));
+                }
+                // Bridge answers so to a UID that is gone.
+                let Some(at) = at else { return Some(ok) };
+                let mail = match verb {
+                    "MOVE" => self.folder(name).mails.remove(at),
+                    _ => self.folder(name).mails[at].clone(),
+                };
+                let folder = self.folder(&target);
+                let new = folder.take_in(mail);
+                let validity = folder.validity;
+                let code = format!("[COPYUID {validity} {uid} {new}]");
+                Some(match (self.no_copy_uid, verb) {
+                    (true, _) => ok,
+                    // RFC 6851 has it before the end, RFC 4315 at the end.
+                    (_, "MOVE") => format!("* OK {code} x\r\n{ok}"),
+                    _ => format!("{tag} OK {code} done\r\n"),
+                })
+            }
+        }
+    }
+}
+
 fn uids_of(set: &str, last: u32) -> HashSet<u32> {
     let number = |text: &str| match text {
         "*" => last,
@@ -334,6 +445,9 @@ fn matches(mail: &FakeMail, query: &str, zone: FixedOffset) -> bool {
     };
     if query.is_empty() || query == "ALL" {
         return true;
+    }
+    if query == "DELETED" {
+        return has("\\Deleted");
     }
     match query.split_once(' ').unwrap() {
         ("SINCE", day) => {

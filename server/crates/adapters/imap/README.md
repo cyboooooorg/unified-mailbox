@@ -5,13 +5,13 @@ The mail adapter over IMAP, for Proton Mail through
 mailbox. It implements `ports::MailConnector` and the `MailProvider` it
 opens.
 
-This is the reading half (#28): `list`, `fetch`, `locate`, `inventory`,
-`tagged`, `locked_ids` and `folders`. Every write answers `Rejected`
-(`imap_write_unsupported`), and `app` does not offer the provider yet.
+It also implements `ports::PasswordConnector`, which checks a login before
+an account is stored.
 
 ## Prerequisites
 
-- A server that speaks IMAP4rev1 over TLS or `STARTTLS`.
+- A server that speaks IMAP4rev1 over TLS or `STARTTLS`, with `MOVE` (RFC
+  6851) and preferably `UIDPLUS`.
 - For Proton Mail: Bridge running on the same machine as the server, which
   needs a paid Proton plan. The user name and the password are those Bridge
   shows, not those of the Proton account.
@@ -27,6 +27,7 @@ use imap_mail::TlsMode;
 // let credentials = ImapSettings { host, port, tls: TlsMode::StartTls, … }.to_provider();
 // let connector = ImapConnector::new(clock);
 // let provider = connector.open(account, credentials, sink).await?;
+// To connect an account: connector.connect(&login).await? gives the credentials.
 assert_ne!(TlsMode::Tls, TlsMode::StartTls);
 ```
 
@@ -63,6 +64,21 @@ provider removes that header from incoming mail.
 - `ID` is never sent: Bridge limits the connections of a client that names
   itself.
 
+## Connecting an account
+
+`PasswordConnector::connect` checks, in 30 seconds at most: the fields, the
+certificate, the login (sent once), Bridge's folders when it says it is
+Bridge, and `MOVE`. It stores nothing.
+
+- A certificate that is not accepted answers `CertificateUnknown` with its
+  SHA-256, before any login. The user compares it, and the caller starts
+  again with it in `certificate`.
+- A refused login is final here, on Bridge too: the ten minutes below do not
+  apply.
+- When Bridge makes itself another certificate, its accounts become
+  `Unavailable` (`imap_certificate_refused`): reconnect them to confirm the
+  new one.
+
 ## Refused logins
 
 A refused login is `Reconnect` (`imap_login_refused`) and names the
@@ -86,6 +102,20 @@ An id is `<uidvalidity>:<uid>:<folder>`. It changes at every move. The
   taken for gone.
 - A mail without a `Message-ID` that another client moves is seen as new.
 - A mail flagged `\Deleted` counts as gone.
+- When the key finds nothing and the folder of the id is gone or has another
+  `UIDVALIDITY`, `locate` answers `Failed` (`imap_folder_renumbered`): Bridge
+  sometimes fills its whole mailbox again, and the mail may be on its way.
+
+## Moves
+
+- One `UID MOVE` per call. The new id comes from `COPYUID`.
+- A timeout, a lost connection, an unreadable answer or an `OK` without
+  `COPYUID` leave the outcome unknown: `Unavailable`. The adapter never sends
+  the move again; the caller asks `locate` first.
+- A missing user folder or archive is made first, level by level. Junk and
+  trash are not: `Rejected` (`imap_folder_missing`).
+- The writes of one account go one at a time, in every session of the
+  connector: two moves of one mail at once duplicate it on some servers.
 
 ## Walks
 
@@ -117,12 +147,18 @@ labelled mail also sits in a real folder.
 | --- | --- | --- |
 | Bridge | label `Mailbot: <key>` | label `Mailbot: Verrouillé` |
 | takes new keywords (`\*` in `PERMANENTFLAGS`) | keyword `Mailbot-<key>` | keyword `MailbotLocked` |
-| any other | none: the listings say they are not complete | none |
+| any other | none: writing does nothing, and the listings say they are not complete | none |
 
 Bridge would accept a keyword, but keeps it to itself: Proton never sees it.
 A label is matched with a mail by `X-Pm-Internal-Id`, which Bridge writes on
 every message. The connector keeps that id and the `Message-ID` of each mail
 in memory. The first pass after a start reads them all, 100 at a time.
+
+A label is set with `UID COPY`, replaced with `UID MOVE`, and made when it is
+missing. Taking a mail out of one needs `UID EXPUNGE`: Bridge then removes the
+label, and the mail stays in its folder. That is the only `EXPUNGE` the
+adapter sends, on that UID alone, and it takes a `ToolLabel`, which only a
+label `Mailbot: …` of Bridge gives. No mail is ever deleted.
 
 ## DMARC
 
@@ -147,6 +183,10 @@ dropped first, because a sender can write some of them.
 | a lookup on a server that gives no `UIDNEXT` | `Failed` (`imap_uidnext_missing`) |
 | `BAD` | `Failed` (`imap_bad`) |
 | unreadable answer | `Failed` (`imap_response_unreadable`) |
+| a move or a copy that may have been made | `Unavailable` (`imap_move_unconfirmed`) |
+| the target folder is missing and is not made | `Rejected` (`imap_folder_missing`) |
+| the key finds nothing, in a mailbox made anew | `Failed` (`imap_folder_renumbered`) |
+| Bridge gives no id for the mail to label | `Failed` (`imap_internal_id_missing`) |
 | no `UIDVALIDITY` | `Failed` (`imap_uidvalidity_missing`) |
 | a `Message-ID` that cannot be searched | `Failed` (`imap_key_unsearchable`) |
 | stored settings unreadable | `Reconnect` (`imap_credentials_unreadable`) |
@@ -169,6 +209,9 @@ cargo run -p imap-mail --example probe
 ```
 
 `IMAP_CERTIFICATE` and `IMAP_AUTHSERV_ID` are optional.
+
+At `trace`, `async_imap` logs the login and the mails: an application must
+filter that target out, as `app` does.
 
 ## Testing
 
