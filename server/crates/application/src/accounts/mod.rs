@@ -388,6 +388,11 @@ mod tests {
         assert_eq!(stored(&f, id).await, "stored-b");
         assert_eq!(changed(&f), 2);
         let audit = f.accounts.audit();
+        assert!(
+            audit
+                .iter()
+                .all(|e| e.resource_label.as_deref() == Some("alice@example.com"))
+        );
         let actions: Vec<_> = audit.iter().map(|e| (e.action, e.actor.clone())).collect();
         assert_eq!(
             actions,
