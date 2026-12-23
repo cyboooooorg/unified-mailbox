@@ -4216,6 +4216,34 @@ impl ports::AccountRepository for InMemoryAccounts {
         })
     }
 
+    async fn insert_connected(
+        &self,
+        provider: domain::ProviderKind,
+        email: &EmailAddress,
+        credentials: &ports::ProviderCredentials,
+        at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<ports::InsertedAccount, RepositoryError> {
+        let removing = {
+            let mut s = self.0.lock().unwrap();
+            s.take_failure()?;
+            let mut rows = s.rows.iter();
+            rows.find(|r| r.account.provider == provider && &r.account.email == email)
+                .map(|r| r.removing)
+        };
+        match removing {
+            Some(true) => Ok(ports::InsertedAccount::Removing),
+            Some(false) => Ok(ports::InsertedAccount::Exists),
+            None => {
+                let added = self.upsert_connected(provider, email, credentials, at, audit);
+                let ports::Upserted::Added(id) = added.await? else {
+                    unreachable!("no account has that address");
+                };
+                Ok(ports::InsertedAccount::Added(id))
+            }
+        }
+    }
+
     async fn credentials(
         &self,
         id: AccountId,

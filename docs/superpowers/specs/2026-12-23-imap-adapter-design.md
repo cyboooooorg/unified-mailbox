@@ -360,8 +360,9 @@ fills it: 64 mails of 149 at the first look. Every folder has another
   `account_removing` (409), `invalid_request` (422).
 - **An address already connected** is `account_exists`. IMAP does not prove
   the address, unlike OAuth: a typing error would replace another account's
-  credentials. Checked before the server is reached and again before
-  writing.
+  credentials. Checked before the server is reached, and again by the
+  write itself (`insert_connected`, one transaction): of two requests at
+  once, the second replaces nothing.
 - Reconnecting to another mailbox under the same address cannot be told: the
   breaker of the inventory is the only protection.
 - `connectable` lists `imap`, always wired and without a variable. The OAuth

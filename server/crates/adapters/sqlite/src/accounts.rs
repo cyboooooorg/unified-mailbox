@@ -7,8 +7,8 @@ use domain::{
     ProviderKind,
 };
 use ports::{
-    AccountRepository, CredentialsError, ProviderCredentials, Refused, RepositoryError, Secret,
-    Upserted,
+    AccountRepository, CredentialsError, InsertedAccount, ProviderCredentials, Refused,
+    RepositoryError, Secret, Upserted,
 };
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, Sqlite, Transaction};
@@ -100,6 +100,73 @@ impl Store {
     }
 }
 
+impl Store {
+    /// Adds the account or, with `replace`, gives an existing one these
+    /// credentials. Without it, `Reconnected` says that the account exists,
+    /// and nothing was written.
+    async fn write_connected(
+        &self,
+        provider: ProviderKind,
+        email: &EmailAddress,
+        credentials: &ProviderCredentials,
+        at: DateTime<Utc>,
+        mut audit: AuditEntry,
+        replace: bool,
+    ) -> Result<Upserted, RepositoryError> {
+        let mut tx = self.write().begin().await.map_err(fail)?;
+        let existing: Option<(i64, Option<String>)> =
+            sqlx::query_as("SELECT id, removing_at FROM accounts WHERE provider = ? AND email = ?")
+                .bind(provider.as_code())
+                .bind(email.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(fail)?;
+        if let Some((_, Some(_))) = existing {
+            tx.rollback().await.map_err(fail)?;
+            return Ok(Upserted::Removing);
+        }
+        if let Some((id, None)) = existing
+            && !replace
+        {
+            tx.rollback().await.map_err(fail)?;
+            return Ok(Upserted::Reconnected(AccountId::new(id)));
+        }
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO accounts (provider, email, created_at) VALUES (?, ?, ?) \
+             ON CONFLICT (provider, email) DO UPDATE SET last_error = NULL RETURNING id",
+        )
+        .bind(provider.as_code())
+        .bind(email.as_str())
+        .bind(to_db(at))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(fail)?;
+        let blob = self.encrypt_secret(id, credentials.expose().as_bytes());
+        sqlx::query("UPDATE accounts SET credentials = ? WHERE id = ?")
+            .bind(blob)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(fail)?;
+        let account_id = AccountId::new(id);
+        let reconnected = existing.is_some();
+        audit.resource_id = Some(id.to_string());
+        audit.account_id = Some(account_id);
+        audit.action = if reconnected {
+            AuditAction::Reconnected
+        } else {
+            AuditAction::Added
+        };
+        insert_entry(&mut tx, &audit).await.map_err(fail)?;
+        tx.commit().await.map_err(fail)?;
+        Ok(if reconnected {
+            Upserted::Reconnected(account_id)
+        } else {
+            Upserted::Added(account_id)
+        })
+    }
+}
+
 #[async_trait::async_trait]
 impl AccountRepository for Store {
     async fn list(&self) -> Result<Vec<Account>, RepositoryError> {
@@ -160,52 +227,27 @@ impl AccountRepository for Store {
         email: &EmailAddress,
         credentials: &ProviderCredentials,
         at: DateTime<Utc>,
-        mut audit: AuditEntry,
+        audit: AuditEntry,
     ) -> Result<Upserted, RepositoryError> {
-        let mut tx = self.write().begin().await.map_err(fail)?;
-        let existing: Option<(i64, Option<String>)> =
-            sqlx::query_as("SELECT id, removing_at FROM accounts WHERE provider = ? AND email = ?")
-                .bind(provider.as_code())
-                .bind(email.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(fail)?;
-        if let Some((_, Some(_))) = existing {
-            tx.rollback().await.map_err(fail)?;
-            return Ok(Upserted::Removing);
-        }
-        let id: i64 = sqlx::query_scalar(
-            "INSERT INTO accounts (provider, email, created_at) VALUES (?, ?, ?) \
-             ON CONFLICT (provider, email) DO UPDATE SET last_error = NULL RETURNING id",
-        )
-        .bind(provider.as_code())
-        .bind(email.as_str())
-        .bind(to_db(at))
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(fail)?;
-        let blob = self.encrypt_secret(id, credentials.expose().as_bytes());
-        sqlx::query("UPDATE accounts SET credentials = ? WHERE id = ?")
-            .bind(blob)
-            .bind(id)
-            .execute(&mut *tx)
+        self.write_connected(provider, email, credentials, at, audit, true)
             .await
-            .map_err(fail)?;
-        let account_id = AccountId::new(id);
-        let reconnected = existing.is_some();
-        audit.resource_id = Some(id.to_string());
-        audit.account_id = Some(account_id);
-        audit.action = if reconnected {
-            AuditAction::Reconnected
-        } else {
-            AuditAction::Added
-        };
-        insert_entry(&mut tx, &audit).await.map_err(fail)?;
-        tx.commit().await.map_err(fail)?;
-        Ok(if reconnected {
-            Upserted::Reconnected(account_id)
-        } else {
-            Upserted::Added(account_id)
+    }
+
+    async fn insert_connected(
+        &self,
+        provider: ProviderKind,
+        email: &EmailAddress,
+        credentials: &ProviderCredentials,
+        at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<InsertedAccount, RepositoryError> {
+        let written = self
+            .write_connected(provider, email, credentials, at, audit, false)
+            .await?;
+        Ok(match written {
+            Upserted::Added(id) => InsertedAccount::Added(id),
+            Upserted::Reconnected(_) => InsertedAccount::Exists,
+            Upserted::Removing => InsertedAccount::Removing,
         })
     }
 
@@ -478,7 +520,9 @@ impl AccountRepository for Store {
 mod tests {
     use chrono::TimeZone;
     use domain::{AccountStatus, Actor, AuditAction, AuditEntry, Resource, SystemTask};
-    use ports::{AccountRepository, CredentialsError, ProviderCredentials, Secret, Upserted};
+    use ports::{
+        AccountRepository, CredentialsError, InsertedAccount, ProviderCredentials, Secret, Upserted,
+    };
     use sqlx::SqlitePool;
 
     use super::*;
@@ -852,6 +896,51 @@ mod tests {
         );
         let rows = audit_rows(store.write()).await;
         assert_eq!(rows.iter().filter(|r| r.0 == "removed").count(), 1);
+    }
+
+    async fn insert(store: &Store, address: &str, secret: &str) -> InsertedAccount {
+        store
+            .insert_connected(
+                ProviderKind::Imap,
+                &email(address),
+                &creds(secret),
+                t0(),
+                entry(AuditAction::Added).resource_label(address),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn of_two_inserts_at_once_the_second_replaces_nothing() {
+        let (store, _dir) = test_store().await;
+        let (a, b) = tokio::join!(
+            insert(&store, "alice@example.com", "secret-a"),
+            insert(&store, "alice@example.com", "secret-b"),
+        );
+        let (id, kept) = match (a, b) {
+            (InsertedAccount::Added(id), InsertedAccount::Exists) => (id, "secret-a"),
+            (InsertedAccount::Exists, InsertedAccount::Added(id)) => (id, "secret-b"),
+            other => panic!("unexpected {other:?}"),
+        };
+        let stored = store.credentials(id).await.unwrap().unwrap();
+        assert_eq!(stored.expose(), kept);
+        let rows = audit_rows(store.write()).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].0.as_str(), rows[0].3), ("added", Some(id.get())));
+
+        // The same address at another provider is another account.
+        added(&store, "alice@example.com").await;
+
+        assert!(begin(&store, id).await);
+        let before = audit_rows(store.write()).await.len();
+        assert_eq!(
+            insert(&store, "alice@example.com", "secret-c").await,
+            InsertedAccount::Removing
+        );
+        let stored = store.credentials(id).await.unwrap().unwrap();
+        assert_eq!(stored.expose(), kept);
+        assert_eq!(audit_rows(store.write()).await.len(), before);
     }
 
     #[tokio::test]

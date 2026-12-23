@@ -444,6 +444,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_address_whose_removal_starts_during_the_login_is_refused() {
+        let (f, password) = password_fixture();
+        let (accounts, now) = (f.accounts.clone(), f.deps.clock.now());
+        password.during(move || {
+            let audit =
+                domain::AuditEntry::new(now, &actor(), Resource::Account, AuditAction::Added);
+            let (address, credentials) = (email("alice@example.com"), accepted("first").unwrap());
+            let write = accounts.upsert_connected(IMAP, &address, &credentials, now, audit);
+            let added = futures_util::FutureExt::now_or_never(write).unwrap();
+            let Ok(ports::Upserted::Added(id)) = added else {
+                panic!("unexpected {added:?}");
+            };
+            accounts.begin_removal_now(id);
+        });
+        password.push(accepted("second"));
+        assert!(matches!(
+            connect_imap(&f, "alice@example.com").await,
+            Err(PasswordConnectError::AccountRemoving)
+        ));
+    }
+
+    #[tokio::test]
     async fn an_account_removed_during_the_login_is_not_added_again() {
         let (f, password) = password_fixture();
         let id = alice_imap(&f, &password).await;

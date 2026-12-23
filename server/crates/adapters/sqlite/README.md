@@ -143,7 +143,8 @@ environment variable.
   still cannot be decrypted, and writes nothing otherwise. `removing_at`
   marks an account whose removal has started: `list` and `get` skip it,
   `find_by_email` and `removing` do not, and `upsert_connected` answers
-  `Removing` without writing. Each other write and its audit entry share one transaction.
+  `Removing` without writing. `insert_connected` never replaces: it answers
+  `Exists` without writing when the address has an account. Each other write and its audit entry share one transaction.
   `delete_mails` deletes at most `limit` mails per call (the FTS index
   follows through triggers); `delete` only removes an account being
   removed, cascading to its muted threads and sync state.
