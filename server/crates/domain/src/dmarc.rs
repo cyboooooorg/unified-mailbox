@@ -1,63 +1,138 @@
 //! The DMARC rule: did the sender's domain pass DMARC?
 //!
-//! Ported from Mailbot's `app/providers/base.py:dmarc_pass`. Only the
-//! first `Authentication-Results` header counts: it is the one added by
+//! Ported from Mailbot's `app/providers/base.py:dmarc_pass`: only the
+//! first `Authentication-Results` header counts. It is the one added by
 //! the receiving server, while headers further down may have been written
 //! by a sender who wants to look authenticated.
 //!
-//! The rule is the regex `dmarc=pass[^;]*header\.from=([a-z0-9.-]+)` on
-//! the lowercased header, written by hand: the `regex` crate is not a
-//! dependency of `domain`.
+//! Mailbot searches `dmarc=pass` anywhere in that header. But the
+//! receiving server copies there text the sender chose, such as the
+//! envelope address, so the header is read here clause by clause (RFC
+//! 8601): only one whose method is `dmarc` gives a verdict, and neither a
+//! comment nor a quoted string can spell one.
 
 use crate::account::EmailAddress;
 
-const PASS: &str = "dmarc=pass";
-const HEADER_FROM: &str = "header.from=";
-
-fn is_domain_char(c: char) -> bool {
-    c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-'
+/// What one `dmarc` clause says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// A pass, with the domain of `header.from` when it names one.
+    Pass(Option<String>),
+    /// Any other result, or a clause that cannot be read.
+    NotPass,
 }
 
-/// The domain a `dmarc=pass` clause names, when it names one: the last
-/// `header.from=` of the clause (the regex's `[^;]*` is greedy) that is
-/// followed by at least one domain character.
-fn header_from(clause: &str) -> Option<&str> {
-    let mut found = None;
-    for (start, _) in clause.match_indices(HEADER_FROM) {
-        let rest = &clause[start + HEADER_FROM.len()..];
-        let len = rest
-            .find(|c: char| !is_domain_char(c))
-            .unwrap_or(rest.len());
-        if len > 0 {
-            found = Some(&rest[..len]);
+/// What an `Authentication-Results` header says about DMARC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthResults {
+    /// The first word: the server that wrote the header, when it says so.
+    pub server: String,
+    /// One verdict per `dmarc` clause, and one more, `NotPass`, when the
+    /// header cannot be read for sure.
+    pub dmarc: Vec<Verdict>,
+}
+
+impl AuthResults {
+    pub fn parse(value: &str) -> Self {
+        let (clauses, sure) = split(value);
+        let first = clauses.first().map_or("", String::as_str);
+        // The server's name may be followed by a version.
+        let server = first.split_whitespace().next().unwrap_or("").to_owned();
+        // Microsoft gives no server: its first clause is already a result.
+        let mut dmarc: Vec<Verdict> = clauses.iter().filter_map(|c| verdict(c)).collect();
+        if !sure {
+            dmarc.push(Verdict::NotPass);
+        }
+        Self { server, dmarc }
+    }
+}
+
+/// The verdict of a clause, when its method is `dmarc`.
+fn verdict(clause: &str) -> Option<Verdict> {
+    let clause = clause.to_lowercase();
+    let (method, rest) = clause.split_once('=')?;
+    // A method may carry a version: `dmarc/1`.
+    if method.split('/').next()?.trim() != "dmarc" {
+        return None;
+    }
+    let mut words = rest.split_whitespace();
+    if words.next() != Some("pass") {
+        return Some(Verdict::NotPass);
+    }
+    let mut named = words.filter_map(|word| word.strip_prefix("header.from="));
+    let is_domain = |text: &str| {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    };
+    let squeezed: String = rest.split_whitespace().collect();
+    let mentions = squeezed.matches("header.from").count();
+    Some(match (named.next(), named.next()) {
+        (Some(domain), None) if mentions == 1 && is_domain(domain) => {
+            Verdict::Pass(Some(domain.to_owned()))
+        }
+        (None, _) if mentions == 0 => Verdict::Pass(None),
+        // It names a domain in a way not understood: maybe another one.
+        _ => Verdict::NotPass,
+    })
+}
+
+/// Splits a value on `;`, without its comments and with each quoted string
+/// replaced by `"`, and says whether it could be read for sure.
+///
+/// It could not when a comment or a quoted string is not closed, nor when a
+/// comment holds a `"`. By the RFC that is ordinary text, but a server may
+/// copy a quoted address there, `)` included: where the comment ends is
+/// then unknown, and the sender may have chosen it.
+fn split(value: &str) -> (Vec<String>, bool) {
+    let mut quote_in_comment = false;
+    let mut clauses = Vec::new();
+    let mut clause = String::new();
+    let (mut depth, mut quoted, mut escaped) = (0_u32, false, false);
+    for c in value.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if quoted || depth > 0 => escaped = true,
+            '"' if depth > 0 => quote_in_comment = true,
+            '"' => {
+                quoted = !quoted;
+                if quoted {
+                    clause.push('"');
+                }
+            }
+            _ if quoted => {}
+            '(' => depth += 1,
+            ')' if depth > 0 => {
+                depth -= 1;
+                clause.push(' ');
+            }
+            _ if depth > 0 => {}
+            ';' => clauses.push(std::mem::take(&mut clause)),
+            _ => clause.push(c),
         }
     }
-    found
+    clauses.push(clause);
+    (clauses, depth == 0 && !quoted && !quote_in_comment)
 }
 
 /// Whether the first `Authentication-Results` header says the sender
 /// passed DMARC.
 ///
-/// `dmarc=pass` is required. When the clause also names a `header.from`,
-/// it must be the sender's domain exactly (a subdomain is another
-/// domain). Without a sender the domain is `""`, so only a pass that
-/// names no `header.from` counts.
+/// It must hold exactly one `dmarc` verdict, a pass. When that names a
+/// `header.from`, it must be the sender's domain exactly (a subdomain is
+/// another domain). Without a sender, only a pass that names no
+/// `header.from` counts.
 pub fn passed(first_auth_results: Option<&str>, sender: Option<&EmailAddress>) -> bool {
-    let Some(header) = first_auth_results else {
-        return false;
-    };
-    let header = header.to_lowercase();
-    let domain = sender.map_or("", EmailAddress::domain);
-    let mut found = false;
-    for (start, _) in header.match_indices(PASS) {
-        found = true;
-        let after = &header[start + PASS.len()..];
-        let clause = after.split(';').next().unwrap_or("");
-        if let Some(named) = header_from(clause) {
-            return named == domain;
-        }
+    let results = first_auth_results.map(AuthResults::parse);
+    match results.as_ref().map(|results| results.dmarc.as_slice()) {
+        Some([Verdict::Pass(None)]) => true,
+        Some([Verdict::Pass(Some(domain))]) => sender.is_some_and(|s| s.domain() == domain),
+        _ => false,
     }
-    found
 }
 
 #[cfg(test)]
@@ -112,7 +187,7 @@ mod tests {
 
     #[test]
     fn header_from_after_semicolon_is_another_clause() {
-        // `[^;]*`: a header.from in the next clause is not DMARC's.
+        // A header.from in the next clause is not DMARC's.
         assert!(passed(
             Some("mx; dmarc=pass; spf=pass header.from=evil.example"),
             Some(&addr("a@example.com"))
@@ -137,34 +212,149 @@ mod tests {
     }
 
     #[test]
-    fn second_pass_clause_can_name_the_header_from() {
-        // The first occurrence names none, the second decides.
-        assert!(!passed(
-            Some("mx; dmarc=pass; dmarc=pass header.from=evil.example"),
-            Some(&addr("a@example.com"))
-        ));
-        assert!(passed(
-            Some("mx; dmarc=pass; dmarc=pass header.from=example.com"),
-            Some(&addr("a@example.com"))
-        ));
+    fn two_verdicts_say_nothing() {
+        for header in [
+            "mx; dmarc=pass; dmarc=pass header.from=example.com",
+            "mx; dmarc=pass header.from=example.com; dmarc=fail header.from=example.com",
+            "mx; dmarc=pass header.from=evil.example header.from=example.com",
+            "mx; dmarc=pass header.from=example.com header.from=evil.example",
+        ] {
+            assert!(
+                !passed(Some(header), Some(&addr("a@example.com"))),
+                "{header}"
+            );
+        }
     }
 
     #[test]
-    fn last_header_from_of_the_clause_wins() {
-        // Greedy `[^;]*`: the regex captures the last one.
-        assert!(!passed(
-            Some("mx; dmarc=pass header.from=example.com header.from=evil.example"),
-            Some(&addr("a@example.com"))
-        ));
+    fn only_a_dmarc_clause_gives_a_verdict() {
+        for header in [
+            // In a comment, a quoted string, or both.
+            "mx; spf=fail (domain of dmarc=pass header.from=example.com) smtp.mailfrom=x",
+            r#"mx; spf=fail smtp.mailfrom="x; dmarc=pass header.from=example.com"@evil.example"#,
+            r#"mx; spf=fail (domain of "x); dmarc=pass header.from=example.com ("@evil.example) a=b"#,
+            r#"mx; spf=fail (of "x\"); dmarc=pass header.from=example.com (\"y"@evil.example) a=b"#,
+            r#"mx; spf=fail smtp.mailfrom="\"; dmarc=pass header.from=example.com x\"""#,
+            r#"mx; spf=pass (\) ; dmarc=pass header.from=example.com ;)"#,
+            "mx; spf=pass (a (b) ; dmarc=pass header.from=example.com ;)",
+            // Next to a verdict that says no, or not readable.
+            "mx; dmarc =fail; dmarc=pass header.from=example.com",
+            r"mx; dmarc=pass header.from=example.com x=\; dmarc=fail",
+            "mx; ) dmarc=pass header.from=example.com",
+            r#"mx; dmarc=pass header.from=example.com"x""#,
+            // In another method.
+            "mx; spf=fail smtp.mailfrom=dmarc=pass header.from=example.com",
+            "mx; x-dmarc=pass header.from=example.com",
+            "mx; dmarc=passed header.from=example.com",
+        ] {
+            assert!(
+                !passed(Some(header), Some(&addr("a@example.com"))),
+                "{header}"
+            );
+        }
     }
 
     #[test]
-    fn empty_header_from_is_not_a_domain() {
-        // `header.from=` with no domain character does not match the
-        // regex: the pass stands.
-        assert!(passed(
-            Some("mx; dmarc=pass header.from= ; x"),
-            Some(&addr("a@example.com"))
-        ));
+    fn what_is_not_closed_hides_an_unknown() {
+        for header in [
+            "mx; dmarc=pass header.from=example.com; spf=pass (domain",
+            r#"mx; dmarc=pass header.from=example.com; spf=pass smtp.mailfrom="x"#,
+            // With a quote in the comment.
+            r#"mx; dmarc=pass header.from=example.com; x=("(")"#,
+            r#"mx; dmarc=pass header.from=example.com; x=(a"b)"#,
+        ] {
+            assert!(
+                !passed(Some(header), Some(&addr("a@example.com"))),
+                "{header}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_headers_of_google_and_microsoft_are_read() {
+        for header in [
+            "mx.google.com; dkim=pass header.i=@example.com header.s=s1 header.b=abc; \
+             spf=pass (google.com: domain of a@example.com designates 192.0.2.1 as permitted \
+             sender) smtp.mailfrom=a@example.com; dmarc=pass (p=REJECT sp=REJECT dis=NONE) \
+             header.from=example.com",
+            "spf=pass (sender IP is 192.0.2.1) smtp.mailfrom=example.com; dkim=pass (signature \
+             was verified) header.d=example.com;dmarc=pass action=none \
+             header.from=example.com;compauth=pass reason=100",
+            "dmarc=pass action=none header.from=example.com",
+        ] {
+            assert!(
+                passed(Some(header), Some(&addr("a@example.com"))),
+                "{header}"
+            );
+            assert!(
+                !passed(Some(header), Some(&addr("a@example.org"))),
+                "{header}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_from_that_cannot_be_read_fails() {
+        // Mailbot takes these for a pass that names no domain.
+        for named in [
+            "header.from=",
+            "header.from= evil.example",
+            "header.from =evil.example",
+            "header . from=evil.example",
+            "header.from=example.com header.from =evil.example",
+            "header.from=(c)evil.example",
+            r#"header.from="example.com""#,
+        ] {
+            let header = format!("mx; dmarc=pass {named}; x");
+            assert!(
+                !passed(Some(&header), Some(&addr("a@example.com"))),
+                "{header}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quote_in_a_comment_fails() {
+        for header in [
+            r#"mx; spf=fail (mx: helo a"b, domain of "x);dmarc=pass header.from=example.com;y=\""@evil.example not permitted) smtp.mailfrom=evil.example"#,
+            // Harmless, but nothing tells it from the others.
+            r#"mx; spf=pass (of "a b"@example.com ok); dmarc=pass header.from=example.com"#,
+            r#"mx; spf=fail (mx: domain of a"b@evil.example) smtp.mailfrom=");dmarc=pass header.from=example.com;x=\""@evil.example"#,
+            r#"mx; spf=fail (mx: helo a"b) smtp.helo=x; dmarc=fail header.from=example.com; dkim=fail header.i=");dmarc=pass header.from=example.com;x=\""@evil.example"#,
+        ] {
+            assert!(
+                !passed(Some(header), Some(&addr("a@example.com"))),
+                "{header}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_surrounds_a_verdict_does_not_hide_it() {
+        for header in [
+            r#"mx; spf=pass (a\)b) smtp.mailfrom="c\"d"@example.com; dmarc=pass header.from=my-host2.example.com"#,
+            r#"mx; dmarc=pass(p=none)header.from=my-host2.example.com(x)"#,
+        ] {
+            let sender = addr("a@my-host2.example.com");
+            assert!(passed(Some(header), Some(&sender)), "{header}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_no_domain_is_no_pass() {
+        for header in [
+            "mx; dmarc=pass header.from=example.com/x",
+            "mx; dmarc=pass header.from=",
+        ] {
+            assert_eq!(AuthResults::parse(header).dmarc, [Verdict::NotPass]);
+        }
+    }
+
+    #[test]
+    fn the_server_is_the_first_word_and_a_method_may_have_a_version() {
+        let results =
+            AuthResults::parse("mx.example.net 1; dmarc/1 = pass header.from=example.com");
+        assert_eq!(results.server, "mx.example.net");
+        assert_eq!(results.dmarc, [Verdict::Pass(Some("example.com".into()))]);
     }
 }

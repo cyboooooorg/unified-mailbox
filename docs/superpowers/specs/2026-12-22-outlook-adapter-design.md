@@ -168,7 +168,8 @@ each.
   `deleteditems`.
 - Custom folders matched case-insensitively from `msgfolderroot`,
   missing levels created (PR 2).
-- The DMARC rule (`domain::dmarc::passed`, first header only).
+- The DMARC rule (`domain::dmarc::passed`, first header only; read more
+  strictly since, see the Gmail spec).
 
 ### Changed from Mailbot
 

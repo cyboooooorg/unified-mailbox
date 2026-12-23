@@ -4,7 +4,8 @@
 //! the trusted server count, read from the top, where a receiving server
 //! adds its own, up to the first of another server.
 
-use domain::{EmailAddress, dmarc};
+use domain::EmailAddress;
+use domain::dmarc::{AuthResults, Verdict};
 
 use crate::headers::Header;
 
@@ -15,84 +16,21 @@ pub(crate) fn passed(
     trusted: Option<&str>,
     sender: Option<&EmailAddress>,
 ) -> bool {
-    let Some(trusted) = trusted else { return false };
-    let mut results = Vec::new();
+    let (Some(trusted), Some(sender)) = (trusted, sender) else {
+        return false;
+    };
+    let mut verdicts = Vec::new();
     for (_, value) in headers
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case("authentication-results"))
     {
-        let mut clauses = clauses(value).into_iter();
-        let server = clauses.next().unwrap_or_default();
-        // The server's name may be followed by a version.
-        let server = server.split_whitespace().next().unwrap_or("");
-        if !server.eq_ignore_ascii_case(trusted) {
+        let results = AuthResults::parse(value);
+        if !results.server.eq_ignore_ascii_case(trusted) {
             break;
         }
-        results.extend(clauses.filter_map(|clause| dmarc_result(&clause)));
+        verdicts.extend(results.dmarc);
     }
-    let [(result, Some(domain))] = results.as_slice() else {
-        return false;
-    };
-    if result != "pass" {
-        return false;
-    }
-    // The rule itself stays in `domain`, fed with the parts already read.
-    let clean = format!("{trusted}; dmarc=pass header.from={domain}");
-    dmarc::passed(Some(&clean), sender)
-}
-
-/// The result and the `header.from` of a clause, when it is a `dmarc` one.
-fn dmarc_result(clause: &str) -> Option<(String, Option<String>)> {
-    let clause = clause.to_lowercase();
-    let (method, rest) = clause.split_once('=')?;
-    // A method may carry a version: `dmarc/1`.
-    if method.split('/').next()?.trim() != "dmarc" {
-        return None;
-    }
-    let mut words = rest.split_whitespace();
-    let result = words.next().unwrap_or("").to_owned();
-    let domain = words
-        .find_map(|word| word.strip_prefix("header.from="))
-        .filter(|domain| {
-            !domain.is_empty()
-                && domain
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-        })
-        .map(str::to_owned);
-    Some((result, domain))
-}
-
-/// Splits a value on `;`, without its comments and with each quoted string
-/// replaced by `"`, so that neither can spell a result.
-fn clauses(value: &str) -> Vec<String> {
-    let mut clauses = vec![String::new()];
-    let (mut depth, mut quoted, mut escaped) = (0_u32, false, false);
-    for c in value.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match c {
-            '\\' if quoted || depth > 0 => escaped = true,
-            '"' if depth == 0 => {
-                quoted = !quoted;
-                if quoted {
-                    clauses.last_mut().expect("never empty").push('"');
-                }
-            }
-            _ if quoted => {}
-            '(' => depth += 1,
-            ')' if depth > 0 => {
-                depth -= 1;
-                clauses.last_mut().expect("never empty").push(' ');
-            }
-            _ if depth > 0 => {}
-            ';' => clauses.push(String::new()),
-            _ => clauses.last_mut().expect("never empty").push(c),
-        }
-    }
-    clauses
+    matches!(verdicts.as_slice(), [Verdict::Pass(Some(domain))] if domain == sender.domain())
 }
 
 #[cfg(test)]
@@ -157,29 +95,34 @@ mod tests {
             "mail.protonmail.ch; dmarc=fail header.from=example.com"
         ]));
         assert!(!check(&[
-            "mail.protonmail.ch; dmarc=passed header.from=example.com"
-        ]));
-        assert!(!check(&[
             "mail.protonmail.ch; dmarc=pass header.from=evil.example"
-        ]));
-        assert!(!check(&[
-            "mail.protonmail.ch; dmarc=pass header.from=example.com/x"
         ]));
         assert!(!check(&["mail.protonmail.ch; dmarc=pass"]));
     }
 
+    /// The parser's own cases are in `domain::dmarc`.
     #[test]
     fn text_written_by_the_sender_cannot_spell_a_result() {
-        for forged in [
-            "mail.protonmail.ch; spf=pass smtp.mailfrom=\"; dmarc=pass header.from=example.com\"",
-            "mail.protonmail.ch; spf=pass (; dmarc=pass header.from=example.com)",
-            "mail.protonmail.ch; spf=pass (a (b) ; dmarc=pass header.from=example.com ;)",
-            "mail.protonmail.ch; spf=pass (\\) ; dmarc=pass header.from=example.com ;)",
-            "mail.protonmail.ch; spf=pass smtp.mailfrom=\"\\\"; dmarc=pass header.from=example.com\"",
-            "mail.protonmail.ch; spf=pass smtp.mailfrom=dmarc=pass header.from=example.com",
-        ] {
-            assert!(!check(&[forged]), "{forged}");
-        }
+        assert!(!check(&[
+            r#"mail.protonmail.ch; spf=pass smtp.mailfrom="; dmarc=pass header.from=example.com""#
+        ]));
+    }
+
+    #[test]
+    fn the_header_is_found_among_others_whatever_its_case() {
+        let headers = [
+            ("Received".into(), "from mx.example.net".into()),
+            ("authentication-results".into(), PASS.into()),
+        ];
+        let sender = EmailAddress::parse("ann@example.com").unwrap();
+        assert!(passed(&headers, Some(TRUSTED), Some(&sender)));
+    }
+
+    #[test]
+    fn a_server_whose_name_starts_the_same_is_another() {
+        assert!(!check(&[
+            "mail.protonmail.ch.evil.example; dmarc=pass header.from=example.com"
+        ]));
     }
 
     #[test]

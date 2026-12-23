@@ -109,7 +109,7 @@ and the tests named below:
 - The move semantics above, including untrash followed by rescue.
 - Read state from the `UNREAD` label.
 - Polling (#18); the port does not assume push.
-- The DMARC rule, unchanged.
+- The DMARC rule, read more strictly since (see "`domain`: DMARC").
 - The `includeSpamTrash` rule (junk listing, presence listing,
   tagged and locked listings).
 
@@ -162,6 +162,26 @@ Option<&EmailAddress>) -> bool`, pure, porting B:169-182 and its edge
 cases (no header, `dmarc=pass` matched case-insensitively, `header.from`
 present and different from the sender's domain, no sender). Unit tests
 take Mailbot's cases.
+
+Deviation from Mailbot, added on 2026-12-23. Mailbot searches `dmarc=pass`
+anywhere in the header, but the receiving server copies there text the sender
+chose, such as the envelope address. The header is now read clause by clause
+(RFC 8601), by the same code for Gmail, Outlook and IMAP:
+
+- comments and quoted strings are dropped; one that is not closed fails;
+- by the RFC a `"` in a comment is ordinary text, but a server may copy a
+  quoted address there. Where the comment ends is then unknown, so a comment
+  that holds an unescaped `"` fails;
+- only a clause whose method is `dmarc` gives a verdict;
+- exactly one verdict is accepted, and at most one `header.from`. Mailbot
+  took the first `dmarc=pass` that names a domain;
+- a clause that mentions `header.from` without a domain that can be read
+  fails. Mailbot took it for a pass that names none.
+
+A pass that does not mention `header.from` still counts for Gmail and
+Outlook, as in Mailbot. No bypass was seen on a real mail. Known limit: a
+server that copies the sender's text without escaping it, even inside a
+comment, can still be fooled, sometimes despite a `dmarc` result of its own.
 
 ### `ports`: the mail port
 
