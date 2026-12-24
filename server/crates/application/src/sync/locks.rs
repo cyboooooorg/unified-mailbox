@@ -4,8 +4,8 @@
 use std::collections::HashSet;
 
 use domain::{
-    Account, ActionOrigin, Actor, AuditAction, AuditEntry, AuditValue, Changes, LockStep, Resource,
-    lock_step,
+    Account, ActionOrigin, Actor, AuditAction, AuditEntry, AuditValue, BLOCKED_PASSES, Changes,
+    LockStep, Resource, lock_step,
 };
 use ports::{LockState, MailProvider, MailProviderError, RepositoryError, StopSignal};
 use tracing::{info, warn};
@@ -41,7 +41,9 @@ pub(crate) enum LockOutcome {
 /// listing holds is still locked; the new id is not written here. At most [`LOCATE_PER_PASS`] mails
 /// are located per pass, the others wait for the next one. Rows are read once: a
 /// lock changed meanwhile fails the compare-and-set and wins, and the
-/// mirror catches up on the next pass. Logs carry codes, never a mail id
+/// mirror catches up on the next pass. A push or a lookup the mailbox
+/// refuses for now ends the pass, until [`BLOCKED_PASSES`]: from then on it
+/// is still tried, but the locks after it are mirrored too. Logs carry codes, never a mail id
 /// or an address.
 pub(crate) struct MirrorLocks(Deps);
 
@@ -146,6 +148,13 @@ impl MirrorLocks {
                                 }
                                 continue;
                             }
+                            Err(error @ MailProviderError::Unavailable { retry_at: None, .. }) => {
+                                if !gives_up(deps, account, &row).await? {
+                                    return Ok(LockOutcome::Ended(error));
+                                }
+                                failed = true;
+                                continue;
+                            }
                             Err(
                                 error @ (MailProviderError::Reconnect { .. }
                                 | MailProviderError::Unavailable { .. }),
@@ -203,6 +212,12 @@ impl MirrorLocks {
                                 to_box += 1;
                             }
                         }
+                        Err(error @ MailProviderError::Unavailable { retry_at: None, .. }) => {
+                            if !gives_up(deps, account, &row).await? {
+                                return Ok(LockOutcome::Ended(error));
+                            }
+                            failed = true;
+                        }
                         Err(
                             error @ (MailProviderError::Reconnect { .. }
                             | MailProviderError::Unavailable { .. }),
@@ -238,6 +253,29 @@ impl MirrorLocks {
     }
 }
 
+/// Whether the mirror goes on after the mailbox refused, for now, the
+/// lookup or the lock of `row`: from the [`BLOCKED_PASSES`]th such pass on.
+/// Counts this one.
+async fn gives_up(
+    deps: &Deps,
+    account: &Account,
+    row: &LockState,
+) -> Result<bool, RepositoryError> {
+    let tries = row.lock_tries.saturating_add(1);
+    if tries <= BLOCKED_PASSES {
+        deps.mails.lock_refused(row.id, tries).await?;
+    }
+    if tries < BLOCKED_PASSES {
+        return Ok(false);
+    }
+    warn!(
+        account = account.id.get(),
+        code = "lock_refused",
+        "sync: lock not mirrored"
+    );
+    Ok(true)
+}
+
 /// The two lock columns as read.
 fn state(row: &LockState) -> (bool, bool) {
     (row.locked, row.locked_remote)
@@ -248,7 +286,7 @@ mod tests {
     use domain::{AuditAction, Location, MailId, MessageKey};
 
     use super::*;
-    use crate::sync::account::tests::{Fixture, hours, row, seed_keyed, t0};
+    use crate::sync::account::tests::{Fixture, hours, row, seed_keyed, t0, unavailable};
     use crate::testing::StopFlag;
 
     /// A mail locked on both sides, which the box then renames `m2`.
@@ -324,5 +362,94 @@ mod tests {
         assert_eq!(f.mails.lock(ids[0]), (true, true));
         assert_eq!(row(&f, ids[1]).gone_since, None);
         assert_eq!(lock_actions(&f), []);
+    }
+
+    /// Two mails locked on the server only.
+    async fn two_to_push() -> (Fixture, [MailId; 2]) {
+        let f = crate::sync::account::tests::fixture();
+        let mut ids = Vec::new();
+        for id in ["m1", "m2"] {
+            let received = t0() - hours(1);
+            let id = seed_keyed(&f, id, Location::Inbox, received, Some(false), None, None).await;
+            f.mails.set_lock(id, true, false);
+            ids.push(id);
+        }
+        (f, [ids[0], ids[1]])
+    }
+
+    async fn outcome(f: &Fixture) -> LockOutcome {
+        MirrorLocks::new(f.deps.clone())
+            .execute(&f.account, f.provider.as_ref(), &StopFlag::new())
+            .await
+            .unwrap()
+    }
+
+    async fn tries(f: &Fixture, id: MailId) -> u32 {
+        let states = f.deps.mails.lock_states(f.account.id, &[]).await.unwrap();
+        states.iter().find(|s| s.id == id).unwrap().lock_tries
+    }
+
+    #[tokio::test]
+    async fn a_lock_refused_at_every_pass_lets_the_next_ones_through() {
+        let (f, [first, second]) = two_to_push().await;
+        for pass in 1..BLOCKED_PASSES {
+            f.provider.fail_on("set_locked m1", unavailable(None));
+            assert!(matches!(outcome(&f).await, LockOutcome::Ended(_)));
+            assert_eq!(tries(&f, first).await, pass);
+            assert_eq!(f.mails.lock(second), (true, false));
+        }
+        // From the last allowed pass on, and still tried.
+        for _ in 0..2 {
+            f.provider.fail_on("set_locked m1", unavailable(None));
+            assert!(matches!(
+                outcome(&f).await,
+                LockOutcome::Done { failed: true }
+            ));
+            assert_eq!(tries(&f, first).await, BLOCKED_PASSES);
+            assert_eq!(f.mails.lock(second), (true, true));
+        }
+        assert!(matches!(
+            outcome(&f).await,
+            LockOutcome::Done { failed: false }
+        ));
+        assert_eq!(f.mails.lock(first), (true, true));
+        assert_eq!(tries(&f, first).await, 0);
+    }
+
+    #[tokio::test]
+    async fn only_a_refusal_for_now_counts_against_a_lock() {
+        let reconnect = || MailProviderError::Reconnect {
+            detail: "token_expired".to_owned(),
+            refused: None,
+        };
+        let later = || unavailable(Some(t0() + hours(1)));
+        for error in [&reconnect as &dyn Fn() -> MailProviderError, &later] {
+            let (f, [first, _]) = two_to_push().await;
+            for _ in 0..=BLOCKED_PASSES {
+                f.provider.fail_on("set_locked m1", error());
+                assert!(matches!(outcome(&f).await, LockOutcome::Ended(_)));
+            }
+            assert_eq!(tries(&f, first).await, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unlocked_mail_never_found_lets_the_next_ones_through() {
+        let (f, [first, second]) = two_to_push().await;
+        // Unlocked in the mailbox: looked up before that is believed.
+        f.mails.set_lock(first, true, true);
+        for _ in 1..BLOCKED_PASSES {
+            f.provider.fail_on("locate m1", unavailable(None));
+            assert!(matches!(outcome(&f).await, LockOutcome::Ended(_)));
+            assert_eq!(f.mails.lock(second), (true, false));
+        }
+        f.provider.fail_on("locate m1", unavailable(None));
+        assert!(matches!(
+            outcome(&f).await,
+            LockOutcome::Done { failed: true }
+        ));
+        assert_eq!(f.mails.lock(first), (true, true));
+        assert_eq!(f.mails.lock(second), (true, true));
+        assert_eq!(tries(&f, first).await, BLOCKED_PASSES);
     }
 }

@@ -107,6 +107,9 @@ pub struct LockState {
     pub locked: bool,
     /// The lock last seen in the mailbox.
     pub locked_remote: bool,
+    /// The passes in which the mailbox refused, for now, to find the mail
+    /// or to take its lock.
+    pub lock_tries: u32,
 }
 
 /// A stored mail as reconciliation reads it.
@@ -243,7 +246,7 @@ pub trait MailRepository: Send + Sync {
     /// Sets both lock columns when they still read `expected` (locked,
     /// locked in the mailbox), and then writes `audit` in the same
     /// transaction. Returns whether the row changed: a lock set meanwhile
-    /// leaves it alone.
+    /// leaves it alone. A row changed starts with no refused pass.
     async fn mirror_lock(
         &self,
         id: MailId,
@@ -252,6 +255,10 @@ pub trait MailRepository: Send + Sync {
         locked_remote: bool,
         audit: Option<AuditEntry>,
     ) -> Result<bool, RepositoryError>;
+
+    /// Records that the mailbox refused the mail, for now, in `tries` passes
+    /// ([`LockState::lock_tries`]). A mail gone meanwhile changes nothing.
+    async fn lock_refused(&self, id: MailId, tries: u32) -> Result<(), RepositoryError>;
 
     /// The account's rows reconciliation looks at, newest first: not
     /// pending, and either listed in `listed` (queried in chunks of 500)

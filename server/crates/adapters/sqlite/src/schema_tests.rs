@@ -1338,3 +1338,44 @@ async fn migration_0023_keeps_pending_mails_due_at_once() {
     assert_eq!(seen, [(MailId::new(pending), 0)]);
     store.close().await;
 }
+
+#[tokio::test]
+async fn migration_0024_keeps_a_run_in_progress_unblocked() {
+    use domain::{AccountId, MailId};
+    use ports::ResyncRepository;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    database_at_version(&dir, 23).await;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(crate::store::config(&dir).database)
+        .foreign_keys(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let a = account(&pool, "gmail", "bob@example.test").await.unwrap();
+    mail(&pool, a, &[("locked", "1")]).await.unwrap();
+    sqlx::query(
+        "INSERT INTO resync (account_id, started_at, label_after) \
+         VALUES (?, '2026-12-24T09:00:00.000Z', 4)",
+    )
+    .bind(a)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let store = crate::store::Store::open(crate::store::config(&dir))
+        .await
+        .unwrap();
+    let state = store.get(AccountId::new(a)).await.unwrap();
+    assert_eq!(state.label_after, Some(MailId::new(4)));
+    assert_eq!(state.label_blocked, None);
+    let tries: i64 = sqlx::query_scalar("SELECT lock_tries FROM mails")
+        .fetch_one(store.read())
+        .await
+        .unwrap();
+    assert_eq!(tries, 0);
+    store.close().await;
+}

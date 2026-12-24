@@ -42,8 +42,8 @@ pub trait ResyncRepository: Send + Sync {
         at: DateTime<Utc>,
     ) -> Result<(), RepositoryError>;
 
-    /// Stores the label check's cursor, stall, abandon, walked mark and
-    /// failure mark of the run in progress in one write: only when a run
+    /// Stores the label check's cursor, stall, abandon, walked mark,
+    /// failure mark and blocked mail of the run in progress in one write: only when a run
     /// is in progress (`started_at` set), else nothing changes. A `None`
     /// field keeps what is stored; `failed: Some(ids)` replaces the whole
     /// failure mark; an abandon already stored is never replaced.

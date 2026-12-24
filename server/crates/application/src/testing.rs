@@ -1600,6 +1600,7 @@ mod tests {
         repo.label_checkpoint(
             a,
             &domain::LabelCheckpoint {
+                blocked: None,
                 walked: None,
                 failed: None,
                 after: None,
@@ -1689,6 +1690,7 @@ mod tests {
         let repo = InMemoryResync::new();
         let a = AccountId::new(1);
         let full = domain::LabelCheckpoint {
+            blocked: None,
             walked: None,
             failed: None,
             after: Some(MailId::new(7)),
@@ -1718,6 +1720,7 @@ mod tests {
         let a = AccountId::new(1);
         repo.start(a, at(1)).await.unwrap();
         let full = domain::LabelCheckpoint {
+            blocked: None,
             walked: None,
             failed: None,
             after: Some(MailId::new(7)),
@@ -1835,6 +1838,7 @@ mod tests {
         let repo = InMemoryResync::new();
         let a = AccountId::new(1);
         let checkpoint = domain::LabelCheckpoint {
+            blocked: None,
             walked: None,
             failed: None,
             after: Some(MailId::new(3)),
@@ -1904,6 +1908,7 @@ mod tests {
         let a = AccountId::new(1);
         repo.start(a, at(1)).await.unwrap();
         let first = domain::LabelCheckpoint {
+            blocked: None,
             walked: None,
             failed: None,
             after: Some(MailId::new(3)),
@@ -3019,6 +3024,8 @@ struct MailsState {
     recorded: Vec<(MailId, ActionResult, Option<AuditEntry>)>,
     /// Locks set with `set_lock` or `mirror_lock`: (locked, locked_remote).
     locks: std::collections::HashMap<MailId, (bool, bool)>,
+    /// The passes that refused a mail to the lock mirror.
+    lock_tries: std::collections::HashMap<MailId, u32>,
     /// Applied right after the next `lock_states` returns.
     change_after_read: Option<(MailId, bool, bool)>,
     /// The current state of each row, written by `insert`, `record_action`
@@ -3517,6 +3524,7 @@ impl MailRepository for InMemoryMails {
                 subject: mail.meta.subject.clone(),
                 locked,
                 locked_remote,
+                lock_tries: state.lock_tries.get(id).copied().unwrap_or(0),
             });
         }
         if let Some((id, locked, locked_remote)) = state.change_after_read.take() {
@@ -3546,10 +3554,16 @@ impl MailRepository for InMemoryMails {
             return Ok(false);
         }
         state.locks.insert(id, (locked, locked_remote));
+        state.lock_tries.remove(&id);
         if let Some(entry) = audit {
             state.audit.push(entry);
         }
         Ok(true)
+    }
+
+    async fn lock_refused(&self, id: MailId, tries: u32) -> Result<(), RepositoryError> {
+        self.0.lock().unwrap().lock_tries.insert(id, tries);
+        Ok(())
     }
 
     async fn reconcile_rows(
@@ -4967,6 +4981,7 @@ impl ports::ResyncRepository for InMemoryResync {
             state.label_after = None;
             state.label_walked = None;
             state.label_failed.clear();
+            state.label_blocked = None;
             state.label_stalled_since = None;
             state.label_abandoned = None;
         }
@@ -5009,6 +5024,9 @@ impl ports::ResyncRepository for InMemoryResync {
             if let Some(failed) = &checkpoint.failed {
                 state.label_failed = failed.clone();
             }
+            if checkpoint.blocked.is_some() {
+                state.label_blocked = checkpoint.blocked;
+            }
             if let Some(since) = checkpoint.stalled_since {
                 state.label_stalled_since = since;
             }
@@ -5046,6 +5064,7 @@ impl ports::ResyncRepository for InMemoryResync {
         state.label_after = None;
         state.label_walked = None;
         state.label_failed.clear();
+        state.label_blocked = None;
         state.label_stalled_since = None;
         state.label_abandoned = None;
         if let Some(entry) = audit {

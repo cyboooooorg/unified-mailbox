@@ -32,6 +32,9 @@ pub struct ResyncState {
     /// written, ascending, without duplicates: the next pass counts them
     /// once. Empty when no run is in progress or nothing is marked.
     pub label_failed: Vec<MailId>,
+    /// The mail the last blocked pass of the label check stopped at;
+    /// `None` when no pass of the run in progress was blocked.
+    pub label_blocked: Option<BlockedMail>,
     /// How the last prune ended; `None` until a run writes one.
     pub prune: Option<PruneState>,
     /// Since when the label check of the run in progress waits for an
@@ -44,6 +47,18 @@ pub struct ResyncState {
     pub sync_labels: bool,
     /// The run in progress is a label sync.
     pub run_sync_labels: bool,
+}
+
+/// The passes in a row blocked on one mail before the walk goes on
+/// without it: a provider that always refuses it would block for ever.
+pub const BLOCKED_PASSES: u32 = 5;
+
+/// A mail the provider would not take, or give, for now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockedMail {
+    pub mail: MailId,
+    /// The passes in a row that stopped at it.
+    pub passes: u32,
 }
 
 /// Why a label check stopped asking the classifier. Not to be confused
@@ -101,6 +116,8 @@ pub struct LabelCheckpoint {
     /// keep the stored set; `Some(ids)` replaces it; `Some(vec![])`
     /// clears it.
     pub failed: Option<Vec<MailId>>,
+    /// `None`: keep the stored one.
+    pub blocked: Option<BlockedMail>,
 }
 
 impl LabelCheckpoint {
@@ -111,6 +128,7 @@ impl LabelCheckpoint {
             && self.abandon.is_none()
             && self.walked.is_none()
             && self.failed.is_none()
+            && self.blocked.is_none()
     }
 }
 

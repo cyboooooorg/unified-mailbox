@@ -3,8 +3,8 @@
 
 use chrono::{DateTime, Utc};
 use domain::{
-    AbandonCause, AccountId, AuditEntry, LabelAbandon, LabelCheckpoint, MailId, PruneState,
-    PruneStatus, ResyncState,
+    AbandonCause, AccountId, AuditEntry, BlockedMail, LabelAbandon, LabelCheckpoint, MailId,
+    PruneState, PruneStatus, ResyncState,
 };
 use ports::{RepositoryError, ResyncRepository};
 
@@ -79,6 +79,8 @@ impl ResyncRepository for Store {
             last_done_at: Option<String>,
             label_after: Option<i64>,
             label_walked: Option<i64>,
+            label_blocked_mail: Option<i64>,
+            label_blocked_passes: u32,
             prune_status: Option<String>,
             prune_at: Option<String>,
             prune_kept: Option<i64>,
@@ -93,7 +95,7 @@ impl ResyncRepository for Store {
         }
         let row: Option<Row> = sqlx::query_as(
             "SELECT requested_at, classify, sync_labels, run_sync_labels, started_at, inventoried_at, last_done_at, \
-             label_after, label_walked, prune_status, prune_at, prune_kept, prune_missing, prune_removed, \
+             label_after, label_walked, label_blocked_mail, label_blocked_passes, prune_status, prune_at, prune_kept, prune_missing, prune_removed, \
              prune_waiting, prune_accepted, pruned_total, label_stalled_since, \
              label_abandon_cause, label_abandon_detail \
              FROM resync WHERE account_id = ?",
@@ -121,6 +123,10 @@ impl ResyncRepository for Store {
             label_after: row.label_after.map(MailId::new),
             label_walked: row.label_walked.map(MailId::new),
             label_failed: failed.into_iter().map(|(id,)| MailId::new(id)).collect(),
+            label_blocked: row.label_blocked_mail.map(|mail| BlockedMail {
+                mail: MailId::new(mail),
+                passes: row.label_blocked_passes,
+            }),
             prune: prune_state((
                 row.prune_status,
                 row.prune_at,
@@ -195,6 +201,10 @@ impl ResyncRepository for Store {
              ON CONFLICT (account_id) DO UPDATE SET \
              label_after = CASE WHEN started_at IS NULL THEN NULL ELSE label_after END, \
              label_walked = CASE WHEN started_at IS NULL THEN NULL ELSE label_walked END, \
+             label_blocked_mail = CASE WHEN started_at IS NULL THEN NULL \
+             ELSE label_blocked_mail END, \
+             label_blocked_passes = CASE WHEN started_at IS NULL THEN 0 \
+             ELSE label_blocked_passes END, \
              label_stalled_since = CASE WHEN started_at IS NULL THEN NULL \
              ELSE label_stalled_since END, \
              label_abandon_cause = CASE WHEN started_at IS NULL THEN NULL \
@@ -248,7 +258,9 @@ impl ResyncRepository for Store {
              label_abandon_detail = CASE WHEN label_abandon_cause IS NULL AND ?4 IS NOT NULL \
              THEN ?5 ELSE label_abandon_detail END, \
              label_abandon_cause = COALESCE(label_abandon_cause, ?4), \
-             label_walked = CASE WHEN ?7 THEN ?8 ELSE label_walked END \
+             label_walked = CASE WHEN ?7 THEN ?8 ELSE label_walked END, \
+             label_blocked_mail = COALESCE(?9, label_blocked_mail), \
+             label_blocked_passes = COALESCE(?10, label_blocked_passes) \
              WHERE account_id = ?6 AND started_at IS NOT NULL",
         )
         .bind(checkpoint.after.map(|after| after.get()))
@@ -264,6 +276,8 @@ impl ResyncRepository for Store {
         .bind(account.get())
         .bind(checkpoint.walked.is_some())
         .bind(checkpoint.walked.flatten().map(|walked| walked.get()))
+        .bind(checkpoint.blocked.map(|blocked| blocked.mail.get()))
+        .bind(checkpoint.blocked.map(|blocked| blocked.passes))
         .execute(&mut *tx)
         .await
         .map_err(fail)?;
@@ -310,7 +324,8 @@ impl ResyncRepository for Store {
         // decided before `requested_at` is cleared.
         sqlx::query(
             "UPDATE resync SET last_done_at = ?2, started_at = NULL, inventoried_at = NULL, \
-             label_after = NULL, label_walked = NULL, label_stalled_since = NULL, \
+             label_after = NULL, label_walked = NULL, label_blocked_mail = NULL, \
+             label_blocked_passes = 0, label_stalled_since = NULL, \
              label_abandon_cause = NULL, \
              label_abandon_detail = NULL, run_sync_labels = 0, \
              classify = CASE WHEN requested_at <= ?2 THEN 0 ELSE classify END, \
@@ -467,6 +482,7 @@ mod tests {
         abandon: Option<LabelAbandon>,
     ) -> LabelCheckpoint {
         LabelCheckpoint {
+            blocked: None,
             after: after.map(MailId::new),
             stalled_since,
             abandon,
@@ -847,6 +863,43 @@ mod tests {
         store.done(a, at(1), None).await.unwrap();
         assert_eq!(store.get(a).await.unwrap().label_failed, ids(&[]));
         assert_eq!(failed_rows(&store).await, 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_blocked_mail_goes_with_its_run() {
+        let (store, _dir, a) = store_with_account().await;
+        let blocked = |passes| BlockedMail {
+            mail: MailId::new(7),
+            passes,
+        };
+        let stop_at = |passes| LabelCheckpoint {
+            blocked: Some(blocked(passes)),
+            ..LabelCheckpoint::default()
+        };
+        // Stored in a run only.
+        store.label_checkpoint(a, &stop_at(1)).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap().label_blocked, None);
+        store.start(a, at(1)).await.unwrap();
+        store.label_checkpoint(a, &stop_at(1)).await.unwrap();
+        store.label_checkpoint(a, &stop_at(2)).await.unwrap();
+        // Another field, and a run that resumes, keep it.
+        store
+            .label_checkpoint(a, &checkpoint(Some(3), None, None))
+            .await
+            .unwrap();
+        store.start(a, at(2)).await.unwrap();
+        let stored = store.get(a).await.unwrap().label_blocked;
+        assert_eq!(stored, Some(blocked(2)));
+        // The end of the run clears it, and so does a new one.
+        store.done(a, at(1), None).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap().label_blocked, None);
+        sqlx::query("UPDATE resync SET label_blocked_mail = 7, label_blocked_passes = 4")
+            .execute(store.write())
+            .await
+            .unwrap();
+        store.start(a, at(3)).await.unwrap();
+        assert_eq!(store.get(a).await.unwrap().label_blocked, None);
         store.close().await;
     }
 

@@ -755,6 +755,7 @@ impl SyncAccount {
                 full.label_after,
                 state.label_walked,
                 &state.label_failed,
+                state.label_blocked,
                 stored,
                 stop,
             )

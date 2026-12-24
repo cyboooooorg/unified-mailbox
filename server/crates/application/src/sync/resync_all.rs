@@ -2100,6 +2100,28 @@ mod tests {
         assert_eq!(f.resync.state(f.id()).last_done_at, Some(t0()));
     }
 
+    #[tokio::test]
+    async fn a_label_refused_at_every_pass_does_not_keep_the_run() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        let id = request(&f).await;
+        for pass in 1..=domain::BLOCKED_PASSES {
+            assert_eq!(f.resync.state(f.id()).last_done_at, None, "pass {pass}");
+            f.clock.set(t0() + hours(pass.into()));
+            f.provider.fail_on(
+                "set_tag_many",
+                MailProviderError::Unavailable {
+                    detail: "imap_no".to_owned(),
+                    retry_at: None,
+                },
+            );
+            round(&f).await.unwrap();
+        }
+        assert!(f.resync.state(f.id()).last_done_at.is_some());
+        let job = job(&f, id).await;
+        assert_eq!(job.progress.counters["label_failed"], 1);
+    }
+
     // The round apart from the sync cycle.
 
     #[tokio::test]
