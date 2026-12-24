@@ -41,6 +41,7 @@ Run from `client/`:
 | `npm run lint`             | Prettier and ESLint.                                                                        |
 | `npm run browsers:install` | Installs the test browsers; run it again after an update of Playwright.                     |
 | `npm test`                 | Vitest: plain modules in Node, components in Chromium, Firefox and WebKit.                  |
+| `npm run test:e2e`         | Checks the built app under its CSP, in the three browsers.                                  |
 
 ## Layout
 
@@ -59,6 +60,10 @@ Run from `client/`:
   Chromium, Firefox and WebKit. A real browser is needed for focus and
   placement. `$app/*` modules, the API and the session are replaced with
   `vi.mock`; `getByText` matches the whole text.
+- `e2e/*.test.ts`: the built app, served with a fake API (`e2e/serve.ts`) and
+  driven by Playwright in the three browsers. This is where the real policy
+  applies: a test collects the CSP violations of the page. Run
+  `npm run build` first.
 
 `npx vitest --project unit` or `--project browser` runs one kind.
 

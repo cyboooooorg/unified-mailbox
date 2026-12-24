@@ -18,6 +18,7 @@
 		"lint": "prettier --check . && eslint .",
 		"format": "prettier --write .",
 		"test": "vitest run --project unit --project browser",
+		"test:e2e": "vitest run --project e2e",
 		"browsers:install": "playwright install chromium-headless-shell firefox webkit",
 		"generate": "openapi-typescript ../api/openapi.json -o src/lib/api/schema.d.ts",
 		"check:contract": "node scripts/check-contract.mjs",

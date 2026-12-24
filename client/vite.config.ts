@@ -71,6 +71,15 @@ export default defineConfig({
 						instances: [{ browser: 'chromium' }, { browser: 'firefox' }, { browser: 'webkit' }]
 					}
 				}
+			},
+			{
+				// The built app under its real policy: needs `npm run build` first.
+				test: {
+					name: 'e2e',
+					environment: 'node',
+					include: ['e2e/**/*.test.ts'],
+					testTimeout: 30_000
+				}
 			}
 		]
 	}
