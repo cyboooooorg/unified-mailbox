@@ -23,18 +23,19 @@ Node, installed by `mise install` at the repository root (version pinned in
 
 Run from `client/`:
 
-| Script                   | What it does                                                                              |
-| ------------------------ | ----------------------------------------------------------------------------------------- |
-| `npm ci`                 | Installs the pinned dependencies.                                                         |
-| `npm run dev`            | Dev server; `/api` is proxied to `http://127.0.0.1:8000` (`API_PROXY_TARGET` changes it). |
-| `npm run build`          | Builds the static app into `build/`, to serve with `CLIENT_DIR`.                          |
-| `npm run generate`       | Regenerates `src/lib/api/schema.d.ts` after `mise run openapi`.                           |
-| `npm run messages`       | Compiles `messages/*.json` into `src/lib/paraglide/` (also run by `prepare` and `check`). |
-| `npm run check`          | `svelte-check` (types).                                                                   |
-| `npm run check:contract` | Fails when `schema.d.ts` is stale.                                                        |
-| `npm run check:csp`      | Fails unless the built page has a hashed CSP without `'unsafe-inline'`.                   |
-| `npm run lint`           | Prettier and ESLint.                                                                      |
-| `npm test`               | Vitest.                                                                                   |
+| Script                     | What it does                                                                              |
+| -------------------------- | ----------------------------------------------------------------------------------------- |
+| `npm ci`                   | Installs the pinned dependencies.                                                         |
+| `npm run dev`              | Dev server; `/api` is proxied to `http://127.0.0.1:8000` (`API_PROXY_TARGET` changes it). |
+| `npm run build`            | Builds the static app into `build/`, to serve with `CLIENT_DIR`.                          |
+| `npm run generate`         | Regenerates `src/lib/api/schema.d.ts` after `mise run openapi`.                           |
+| `npm run messages`         | Compiles `messages/*.json` into `src/lib/paraglide/` (also run by `prepare` and `check`). |
+| `npm run check`            | `svelte-check` (types).                                                                   |
+| `npm run check:contract`   | Fails when `schema.d.ts` is stale.                                                        |
+| `npm run check:csp`        | Fails unless the built page has a hashed CSP without `'unsafe-inline'`.                   |
+| `npm run lint`             | Prettier and ESLint.                                                                      |
+| `npm run browsers:install` | Installs the test browsers; run it again after an update of Playwright.                   |
+| `npm test`                 | Vitest: plain modules in Node, components in Chromium, Firefox and WebKit.                |
 
 ## Layout
 
@@ -45,6 +46,16 @@ Run from `client/`:
 - `src/lib/events/`: the event stream reader.
 - `src/lib/status/`: keeps the job and device lists right while a load and the
   event stream race (drops older responses, replays the events a load missed).
+
+## Tests
+
+- `*.test.ts`: plain modules, run in Node.
+- `*.svelte.test.ts`: components, run by Vitest's browser mode in headless
+  Chromium, Firefox and WebKit. A real browser is needed for focus and
+  placement. `$app/*` modules, the API and the session are replaced with
+  `vi.mock`; `getByText` matches the whole text.
+
+`npx vitest --project unit` or `--project browser` runs one kind.
 
 ## API client and session
 

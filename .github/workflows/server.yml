@@ -27,6 +27,14 @@ jobs:
       - name: Install client dependencies
         run: npm ci
         working-directory: client
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ hashFiles('client/package-lock.json') }}
+      # Always run: it skips the cached browsers, but installs their system packages.
+      - name: Install the test browsers
+        run: npm run browsers:install -- --with-deps
+        working-directory: client
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: server

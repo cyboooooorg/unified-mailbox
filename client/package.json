@@ -17,7 +17,8 @@
 		"check:watch": "npm run messages && svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
 		"lint": "prettier --check . && eslint .",
 		"format": "prettier --write .",
-		"test": "vitest run",
+		"test": "vitest run --project unit --project browser",
+		"browsers:install": "playwright install chromium-headless-shell firefox webkit",
 		"generate": "openapi-typescript ../api/openapi.json -o src/lib/api/schema.d.ts",
 		"check:contract": "node scripts/check-contract.mjs",
 		"check:csp": "node scripts/check-csp.mjs"
@@ -30,11 +31,13 @@
 		"@sveltejs/kit": "^3.2.0",
 		"@sveltejs/vite-plugin-svelte": "^7.3.1",
 		"@types/node": "^26",
+		"@vitest/browser-playwright": "5.1.2",
 		"eslint": "^10.15.0",
 		"eslint-config-prettier": "^10.1.8",
 		"eslint-plugin-svelte": "^3.24.1",
 		"globals": "^17.14.0",
 		"openapi-typescript": "^7.13.0",
+		"playwright": "1.66.1",
 		"prettier": "^3.10.1",
 		"prettier-plugin-svelte": "^4.1.1",
 		"svelte": "^5.57.3",
@@ -42,7 +45,8 @@
 		"typescript": "^6.0.3",
 		"typescript-eslint": "^8.72.2",
 		"vite": "^8.3.8",
-		"vitest": "^5.1.0"
+		"vitest": "^5.1.0",
+		"vitest-browser-svelte": "3.1.0"
 	},
 	"overrides": {
 		"openapi-typescript": {
