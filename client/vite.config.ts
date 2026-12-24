@@ -26,7 +26,11 @@ export default defineConfig({
 					'img-src': ['self', 'data:'],
 					'object-src': ['none'],
 					'base-uri': ['none'],
-					'form-action': ['self']
+					'form-action': ['self'],
+					// Only the style attribute of SvelteKit's route announcer, by its hash.
+					// When an update of SvelteKit changes it, `npm run check:csp` gives the
+					// new one.
+					'style-src-attr': ['unsafe-hashes', 'sha256-S8qMpvofolR8Mpjy4kQvEm7m1q8clzU4dfDH0AmvZjo=']
 				}
 			}
 		}),
@@ -49,7 +53,7 @@ export default defineConfig({
 				test: {
 					name: 'unit',
 					environment: 'node',
-					include: ['src/**/*.{test,spec}.{js,ts}'],
+					include: ['src/**/*.{test,spec}.{js,ts}', 'scripts/**/*.test.ts'],
 					exclude: ['src/**/*.svelte.{test,spec}.{js,ts}']
 				}
 			},

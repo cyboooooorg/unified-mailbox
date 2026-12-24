@@ -35,18 +35,3 @@
 {#if session.signedIn !== onPairPage}
 	{@render children()}
 {/if}
-
-<style>
-	/* SvelteKit styles its route announcer with a style attribute, which the CSP
-	   blocks (no style-src): the same rules here keep it visually hidden. */
-	:global(#svelte-announcer) {
-		position: absolute;
-		left: 0;
-		top: 0;
-		clip-path: inset(50%);
-		overflow: hidden;
-		white-space: nowrap;
-		width: 1px;
-		height: 1px;
-	}
-</style>

@@ -1119,7 +1119,8 @@ The dev server proxies `/api` to `http://127.0.0.1:8000`; set
 `API_PROXY_TARGET` to use another server. Start the server first. The
 CI fails while `schema.d.ts` is stale, and checks that the built
 `index.html` carries a hashed Content-Security-Policy without
-`'unsafe-inline'` (`npm run check:contract`, `npm run check:csp`).
+`'unsafe-inline'`, whose only allowed style attribute is the one of
+SvelteKit's route announcer (`npm run check:contract`, `npm run check:csp`).
 
 ## License
 

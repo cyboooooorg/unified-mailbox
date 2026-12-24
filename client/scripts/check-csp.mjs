@@ -1,21 +1,16 @@
-// Fails unless build/index.html carries a Content-Security-Policy <meta>
-// whose script-src holds a sha256 hash and no 'unsafe-inline'.
-import { readFileSync } from 'node:fs';
+// Fails unless the policy of build/index.html follows the rules of csp.mjs.
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { policyErrors, readPolicy } from './csp.mjs';
 
-const html = readFileSync('build/index.html', 'utf8');
-const meta = [...html.matchAll(/<meta\b[^>]*>/gi)]
-	.map((m) => m[0])
-	.find((tag) => /http-equiv=["']content-security-policy["']/i.test(tag));
-const content = meta?.match(/content="([^"]*)"/i)?.[1] ?? '';
-const scriptSrc =
-	content
-		.split(';')
-		.map((d) => d.trim())
-		.find((d) => d.startsWith('script-src ')) ?? '';
+const assets = readdirSync('build/_app', { recursive: true, encoding: 'utf8' })
+	.filter((file) => file.endsWith('.js'))
+	.map((file) => readFileSync(join('build/_app', file), 'utf8'));
+const policy = readPolicy(readFileSync('build/index.html', 'utf8'));
+const errors = policyErrors(policy, assets);
 
-if (!scriptSrc.includes("'sha256-") || scriptSrc.includes("'unsafe-inline'")) {
-	console.error(
-		`build/index.html has no hashed script-src without 'unsafe-inline': "${scriptSrc}"`
-	);
+if (errors.length > 0) {
+	console.error(`The policy of build/index.html is wrong: "${policy}"`);
+	for (const error of errors) console.error(`- ${error}`);
 	process.exit(1);
 }
