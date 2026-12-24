@@ -65,6 +65,10 @@ for the user. Both end the pass as before.
 
 - Many refused mails are slow to clear, since each one takes five passes. At
   one pass a minute, a hundred of them hold the check for about eight hours.
+- A mail in a folder that takes no keywords is written, without effect, at each
+  pass: while another mail blocks the check, it counts `labeled` each time.
+- Lookups left out still use the 50 lookups of a pass: fifty of them hold back
+  the unlocks of the mails after them.
 - A tag or lock listing that is always refused still ends every pass: nothing
   can be compared without it.
 

@@ -3024,7 +3024,7 @@ struct MailsState {
     recorded: Vec<(MailId, ActionResult, Option<AuditEntry>)>,
     /// Locks set with `set_lock` or `mirror_lock`: (locked, locked_remote).
     locks: std::collections::HashMap<MailId, (bool, bool)>,
-    /// The refused pushes of a mail's lock.
+    /// The passes that refused a mail to the lock mirror.
     lock_tries: std::collections::HashMap<MailId, u32>,
     /// Applied right after the next `lock_states` returns.
     change_after_read: Option<(MailId, bool, bool)>,

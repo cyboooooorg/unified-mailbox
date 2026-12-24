@@ -971,8 +971,8 @@ impl<'a> Run<'a> {
     ///
     /// A `Reconnect` or `Unavailable` ends the pass, nothing counted for
     /// the group. A group does not say which mail was refused: its first
-    /// one stands for it, and the next pass blocked there writes each mail
-    /// alone to find it ([`Run::gives_up`]). Any other error retries each mail alone with
+    /// one stands for it, and the next refused group that holds the blocked
+    /// mail is written one mail at a time ([`Run::gives_up`]). Any other error retries each mail alone with
     /// [`MailProvider::set_tag`], each row read again and checked by
     /// [`writable`] first (a row now skipped counts nothing), with its
     /// current provider id, the stop read before each: a stop ends
@@ -1011,10 +1011,10 @@ impl<'a> Run<'a> {
                     }
                     group.clear();
                 }
-                // One mail: the refused one. Or a group a pass was already
-                // blocked on: written mail by mail, to find it.
+                // One mail: the refused one. Or a group that holds the mail
+                // the last pass was blocked at: written mail by mail.
                 Err(error @ MailProviderError::Unavailable { retry_at: None, .. })
-                    if group.len() == 1 || self.blocked_at(group[0].0) =>
+                    if group.len() == 1 || group.iter().any(|(id, _, _)| self.blocked_at(*id)) =>
                 {
                     if let [(id, _, _)] = group[..] {
                         if !self.gives_up(id, &error) {
@@ -5371,6 +5371,27 @@ pub(crate) mod tests {
         assert_eq!(done_counts(&outcome), (1, 1));
         assert_eq!(box_label(&f, "m2"), None);
         assert_eq!(box_label(&f, "m3").as_deref(), Some("work"));
+    }
+
+    #[tokio::test]
+    async fn a_label_that_never_shows_does_not_hide_the_refused_mail() {
+        let f = checking().await;
+        started(&f).await;
+        stored(&f, "m1", tagged("work"), None).await;
+        let refused = stored(&f, "m2", tagged("work"), None).await;
+        let calls = ["set_tag_many", "set_tag m2"];
+        refused_pass(&f, false, &["set_tag_many"]).await;
+        for pass in 1..BLOCKED_PASSES {
+            let outcome = refused_pass(&f, false, &calls).await;
+            assert!(matches!(outcome, LabelOutcome::Ended(..)), "{outcome:?}");
+            assert_eq!(blocked(&f), Some((refused, pass)));
+            // Taken, but absent from the next listing: a folder without
+            // keywords does that. It is in every group again.
+            let taken = ProviderMailId::new("m1").unwrap();
+            f.provider.set_tag(&taken, None).await.unwrap();
+        }
+        let outcome = refused_pass(&f, false, &calls).await;
+        assert_eq!(done_counts(&outcome), (1, 1));
     }
 
     #[tokio::test]
