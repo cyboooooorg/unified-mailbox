@@ -346,7 +346,9 @@ sync.
   the mailbox still has it. A locked mail deleted for good is marked
   gone and keeps its lock, with no `unlocked` entry (at most 50 lookups
   per pass; the others wait for the next one). A listing or a write
-  that fails shows as `locks_failed`.
+  that fails shows as `locks_failed`. A lock the provider refuses for now
+  ends the pass, and is tried again at the next one; from the fifth pass on
+  it no longer holds back the locks after it.
 - A full resync takes the mailbox back to what it really holds. The
   incremental pass above only sees the last 2 days of the inbox and the
   junk folder; the full resync covers every mail, whatever its age or
@@ -479,7 +481,10 @@ sync.
   the provider, before writing a group goes back to the first mail of that group,
   and also saves how far it went. The next pass walks the mails up to there
   again only to write their labels: it does not adopt, fetch, classify or
-  count them a second time. A classifier still paused when a
+  count them a second time. A mail that stops the check five passes in a row,
+  because the provider refuses its label or its content for now each time,
+  counts `label_failed` and the check goes on without it until the next
+  resync. A classifier still paused when a
   resync that classifies resumes skips the check for that round, without listing
   the labels. A spent monthly budget ends the check instead, before it fetches
   any mail for the classifier: the mails left are counted `unclassified` and the

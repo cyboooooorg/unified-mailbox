@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
     AbandonCause, Account, ActionOrigin, Actor, AiOutcome, AuditAction, AuditEntry, AuditValue,
-    Category, Changes, LabelAbandon, LabelCheckpoint, LabelScope, LabelStep, Location, MailId,
-    ProviderMailId, Resource, SyncFolder, TagKey, box_tag, label_check_step, rejection_remembered,
+    BLOCKED_PASSES, BlockedMail, Category, Changes, LabelAbandon, LabelCheckpoint, LabelScope,
+    LabelStep, Location, MailId, ProviderMailId, Resource, SyncFolder, TagKey, box_tag,
+    label_check_step, rejection_remembered,
 };
 use ports::{
     LabelRow, LabelTarget, MailProvider, MailProviderError, RepositoryError, StopSignal,
@@ -214,6 +215,11 @@ enum Step {
 /// action pending, recategorized or touched since the listing meanwhile
 /// is left to whoever changed it.
 ///
+/// A mail the provider refuses for now (`Unavailable` without a
+/// `retry_at`) ends the pass, and the next one resumes before it. Once
+/// [`BLOCKED_PASSES`] passes in a row stopped there, it counts
+/// `label_failed` and the walk goes on ([`Run::gives_up`]).
+///
 /// Nothing is ever moved. Writes are compare-and-set on the stored
 /// category: a change made meanwhile wins. A cut listing concludes
 /// nothing for a mail it does not list. Logs carry codes and counters,
@@ -249,6 +255,7 @@ impl LabelCheck {
         after: Option<MailId>,
         walked: Option<MailId>,
         failed: &[MailId],
+        blocked_mail: Option<BlockedMail>,
         mut stall: LabelStall,
         stop: &dyn StopSignal,
     ) -> Result<(LabelOutcome, LabelStall), RepositoryError> {
@@ -281,7 +288,17 @@ impl LabelCheck {
             }
         }
         let mut run = Run::start(
-            deps, account, provider, classify, sync, after, walked, failed, stall, pending,
+            deps,
+            account,
+            provider,
+            classify,
+            sync,
+            after,
+            walked,
+            failed,
+            blocked_mail,
+            stall,
+            pending,
         )
         .await?;
         // With the budget spent, no mail is fetched for the classifier.
@@ -422,6 +439,10 @@ struct Run<'a> {
     /// The failure mark the run state holds: the one given, then the
     /// last one written.
     stored_failed: BTreeSet<MailId>,
+    /// The mail the last blocked pass stopped at, this one included.
+    blocked_mail: Option<BlockedMail>,
+    /// The one the run state holds.
+    stored_blocked_mail: Option<BlockedMail>,
     /// The stall the run state held when the pass started.
     read_since: Option<DateTime<Utc>>,
     /// The stall last written this pass, if any.
@@ -451,6 +472,7 @@ impl<'a> Run<'a> {
         after: Option<MailId>,
         walked: Option<MailId>,
         failed: &[MailId],
+        blocked_mail: Option<BlockedMail>,
         stall: LabelStall,
         pending: Option<LabelAbandon>,
     ) -> Result<Run<'a>, RepositoryError> {
@@ -483,6 +505,8 @@ impl<'a> Run<'a> {
             stored_walked: walked,
             failed: failed.iter().copied().collect(),
             stored_failed: failed.iter().copied().collect(),
+            blocked_mail,
+            stored_blocked_mail: blocked_mail,
             read_since,
             written_since: None,
             abandon_stored,
@@ -641,6 +665,9 @@ impl<'a> Run<'a> {
         let checkpoint = LabelCheckpoint {
             walked: (walked != self.stored_walked).then_some(walked),
             failed: (kept != self.stored_failed).then(|| kept.iter().copied().collect()),
+            blocked: self
+                .blocked_mail
+                .filter(|_| self.blocked_mail != self.stored_blocked_mail),
             after: cursor.filter(|&after| Some(after) != self.stored_after),
             stalled_since: (since != self.read_since && self.written_since != Some(since))
                 .then_some(since),
@@ -661,6 +688,7 @@ impl<'a> Run<'a> {
             self.stored_walked = walked;
         }
         self.stored_failed = kept;
+        self.stored_blocked_mail = self.blocked_mail;
         if checkpoint.after.is_some() {
             self.stored_after = checkpoint.after;
         }
@@ -942,7 +970,9 @@ impl<'a> Run<'a> {
     /// each counts `labeled` or `relabeled`, and toward the cap.
     ///
     /// A `Reconnect` or `Unavailable` ends the pass, nothing counted for
-    /// the group. Any other error retries each mail alone with
+    /// the group, its first mail blocked; once that mail is given up
+    /// ([`Run::gives_up`]), each mail is written alone, and the first one
+    /// refused is the one given up. Any other error retries each mail alone with
     /// [`MailProvider::set_tag`], each row read again and checked by
     /// [`writable`] first (a row now skipped counts nothing), with its
     /// current provider id, the stop read before each: a stop ends
@@ -974,42 +1004,79 @@ impl<'a> Run<'a> {
             }
             let provider_ids: Vec<ProviderMailId> =
                 group.iter().map(|(_, id, _)| id.clone()).collect();
+            // Set when the group is given up: its first refused mail is
+            // passed over. A group does not say which one it is.
+            let mut pass_over = false;
             match self.provider.set_tag_many(&provider_ids, key).await {
                 Ok(()) => {
                     for (_, _, replace) in &group {
                         self.count_written(*replace);
                     }
+                    group.clear();
+                }
+                Err(error) if self.gives_up(group[0].0, &error) => {
+                    if let [(id, _, _)] = group[..] {
+                        self.write_failed(id);
+                        group.clear();
+                    }
+                    pass_over = true;
                 }
                 Err(
                     error @ (MailProviderError::Reconnect { .. }
                     | MailProviderError::Unavailable { .. }),
                 ) => return Ok(Step::Ended(error)),
-                Err(_) => {
-                    for (id, _, replace) in &group {
-                        if stop.stopped() {
-                            return Ok(Step::Cut);
-                        }
-                        // The retry can last minutes: read the row again.
-                        let Some(target) = self.deps.mails.label_target(*id).await? else {
-                            continue;
-                        };
-                        if !writable(&target, key, Some(self.listed_at)) {
-                            continue;
-                        }
-                        match self.provider.set_tag(&target.provider_id, Some(key)).await {
-                            Ok(()) => self.count_written(*replace),
-                            Err(
-                                error @ (MailProviderError::Reconnect { .. }
-                                | MailProviderError::Unavailable { .. }),
-                            ) => return Ok(Step::Ended(error)),
-                            Err(_) => self.write_failed(*id),
-                        }
+                Err(_) => {}
+            }
+            for (id, _, replace) in &group {
+                if stop.stopped() {
+                    return Ok(Step::Cut);
+                }
+                // The retry can last minutes: read the row again.
+                let Some(target) = self.deps.mails.label_target(*id).await? else {
+                    continue;
+                };
+                if !writable(&target, key, Some(self.listed_at)) {
+                    continue;
+                }
+                match self.provider.set_tag(&target.provider_id, Some(key)).await {
+                    Ok(()) => self.count_written(*replace),
+                    Err(MailProviderError::Unavailable { retry_at: None, .. }) if pass_over => {
+                        pass_over = false;
+                        self.write_failed(*id);
                     }
+                    Err(error) if self.gives_up(*id, &error) => self.write_failed(*id),
+                    Err(
+                        error @ (MailProviderError::Reconnect { .. }
+                        | MailProviderError::Unavailable { .. }),
+                    ) => return Ok(Step::Ended(error)),
+                    Err(_) => self.write_failed(*id),
                 }
             }
         }
         self.buffer.remove(key);
         Ok(Step::Next)
+    }
+
+    /// Whether the walk goes on without the mail `id` after `error`: the
+    /// provider refused it for now, for the [`BLOCKED_PASSES`]th pass in a
+    /// row. Before that, notes the pass, which ends. A provider that says
+    /// when to come back refuses nothing, and is not counted.
+    fn gives_up(&mut self, id: MailId, error: &MailProviderError) -> bool {
+        if !matches!(error, MailProviderError::Unavailable { retry_at: None, .. }) {
+            return false;
+        }
+        let before = self.blocked_mail.filter(|blocked| blocked.mail == id);
+        let passes = before.map_or(0, |blocked| blocked.passes).saturating_add(1);
+        self.blocked_mail = Some(BlockedMail { mail: id, passes });
+        if passes < BLOCKED_PASSES {
+            return false;
+        }
+        warn!(
+            account = self.account.id.get(),
+            code = "label_check_gave_up",
+            "sync: a mail refused at every pass is left"
+        );
+        true
     }
 
     /// Counts a label write on `id` that failed without ending the pass,
@@ -1045,6 +1112,7 @@ impl<'a> Run<'a> {
         }
         match self.provider.set_tag(&target.provider_id, Some(key)).await {
             Ok(()) => self.counts.labeled += 1,
+            Err(error) if self.gives_up(id, &error) => self.write_failed(id),
             Err(
                 error @ (MailProviderError::Reconnect { .. }
                 | MailProviderError::Unavailable { .. }),
@@ -1106,6 +1174,10 @@ impl<'a> Run<'a> {
         let fetched = match self.provider.fetch(&target.provider_id).await {
             Ok(fetched) => fetched,
             Err(MailProviderError::NotFound) => return Ok(Step::Next),
+            Err(error) if self.gives_up(row.id, &error) => {
+                self.counts.label_failed += 1;
+                return Ok(Step::Next);
+            }
             Err(
                 error @ (MailProviderError::Reconnect { .. }
                 | MailProviderError::Unavailable { .. }),
@@ -1487,6 +1559,7 @@ pub(crate) mod tests {
         state.label_abandoned = stall.abandon.clone();
         let walked = state.label_walked;
         let failed = state.label_failed.clone();
+        let blocked = state.label_blocked;
         f.resync.set(f.id(), state);
         LabelCheck::new(f.deps.clone())
             .execute(
@@ -1497,6 +1570,7 @@ pub(crate) mod tests {
                 after,
                 walked,
                 &failed,
+                blocked,
                 stall,
                 stop,
             )
@@ -3998,6 +4072,7 @@ pub(crate) mod tests {
                 state.label_after,
                 state.label_walked,
                 &state.label_failed,
+                state.label_blocked,
                 stall,
                 stop,
             )
@@ -4293,6 +4368,7 @@ pub(crate) mod tests {
         let written = f.resync.written_checkpoints();
         assert_eq!(written.len(), before + 3, "{written:?}");
         let cleared = domain::LabelCheckpoint {
+            blocked: None,
             walked: None,
             failed: None,
             after: Some(ids[0]),
@@ -5209,5 +5285,141 @@ pub(crate) mod tests {
         assert_eq!(state.label_walked, Some(m2));
         // The next pass resumes after m1: no replay of it to skip.
         assert!(state.label_failed.is_empty(), "{:?}", state.label_failed);
+    }
+
+    // A mail the provider always refuses for now.
+
+    /// The blocked mail stored, as its id and its passes.
+    fn blocked(f: &Fixture) -> Option<(MailId, u32)> {
+        let blocked = f.resync.state(f.id()).label_blocked;
+        blocked.map(|b| (b.mail, b.passes))
+    }
+
+    /// Runs the passes before the last allowed one, each ended by the
+    /// refusal of the calls starting with `refused`, blocked at `at`.
+    async fn blocked_passes(f: &Fixture, classify: bool, refused: &str, at: MailId) {
+        for pass in 1..BLOCKED_PASSES {
+            f.provider.fail_on(refused, unavailable(None));
+            let (outcome, _) = resume(f, classify).await.unwrap();
+            assert!(matches!(outcome, LabelOutcome::Ended(..)), "{outcome:?}");
+            assert_eq!(outcome.counts().label_failed, 0);
+            assert_eq!(blocked(f), Some((at, pass)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mail_refused_at_every_pass_is_left_and_the_walk_goes_on() {
+        capture_warnings();
+        let f = checking().await;
+        started(&f).await;
+        let refused = stored(&f, "m1", tagged("news"), None).await;
+        stored(&f, "m2", tagged("work"), None).await;
+        blocked_passes(&f, false, "set_tag_many news", refused).await;
+        assert_eq!(box_label(&f, "m2"), None);
+
+        f.provider.fail_on("set_tag_many news", unavailable(None));
+        let (outcome, _) = resume(&f, false).await.unwrap();
+        let LabelOutcome::Done(counts) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!((counts.labeled, counts.label_failed), (1, 1));
+        assert_eq!(box_label(&f, "m2").as_deref(), Some("work"));
+        assert!(singles(&f).is_empty(), "{:?}", singles(&f));
+        assert!(logs().contains("label_check_gave_up"), "{}", logs());
+        assert!(!logs().contains("m1"), "no mail id in the log: {}", logs());
+    }
+
+    #[tokio::test]
+    async fn a_group_refused_at_every_pass_loses_only_the_refused_mail() {
+        let f = checking().await;
+        started(&f).await;
+        let first = stored(&f, "m1", tagged("work"), None).await;
+        stored(&f, "m2", tagged("work"), None).await;
+        stored(&f, "m3", tagged("work"), None).await;
+        blocked_passes(&f, false, "set_tag_many", first).await;
+
+        f.provider.fail_on("set_tag_many", unavailable(None));
+        f.provider.fail_on("set_tag m2", unavailable(None));
+        let (outcome, _) = resume(&f, false).await.unwrap();
+        let LabelOutcome::Done(counts) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!((counts.labeled, counts.label_failed), (2, 1));
+        assert_eq!(box_label(&f, "m1").as_deref(), Some("work"));
+        assert_eq!(box_label(&f, "m2"), None);
+        assert_eq!(box_label(&f, "m3").as_deref(), Some("work"));
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_is_down_loses_one_mail_not_all() {
+        let f = checking().await;
+        started(&f).await;
+        let first = stored(&f, "m1", tagged("work"), None).await;
+        let second = stored(&f, "m2", tagged("work"), None).await;
+        stored(&f, "m3", tagged("work"), None).await;
+        blocked_passes(&f, false, "set_tag_many", first).await;
+
+        for call in ["set_tag_many", "set_tag m1", "set_tag m2"] {
+            f.provider.fail_on(call, unavailable(None));
+        }
+        let (outcome, _) = resume(&f, false).await.unwrap();
+        assert!(matches!(outcome, LabelOutcome::Ended(..)), "{outcome:?}");
+        assert_eq!(outcome.counts().label_failed, 1);
+        assert_eq!(blocked(&f), Some((second, 1)));
+
+        // Back up: the mail left is not written again in this run.
+        let (outcome, _) = resume(&f, false).await.unwrap();
+        let LabelOutcome::Done(counts) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!((counts.labeled, counts.label_failed), (2, 0));
+        assert_eq!(box_label(&f, "m1"), None);
+        assert_eq!(box_label(&f, "m3").as_deref(), Some("work"));
+    }
+
+    #[tokio::test]
+    async fn another_blocked_mail_starts_again_from_one() {
+        let f = checking().await;
+        started(&f).await;
+        let first = stored(&f, "m1", tagged("news"), None).await;
+        let second = stored(&f, "m2", tagged("work"), None).await;
+        blocked_passes(&f, false, "set_tag_many news", first).await;
+        f.provider.fail_on("set_tag_many work", unavailable(None));
+        let (outcome, _) = resume(&f, false).await.unwrap();
+        assert!(matches!(outcome, LabelOutcome::Ended(..)), "{outcome:?}");
+        assert_eq!(blocked(&f), Some((second, 1)));
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_says_when_to_come_back_refuses_nothing() {
+        let f = checking().await;
+        started(&f).await;
+        stored(&f, "m1", tagged("work"), None).await;
+        for _ in 0..=BLOCKED_PASSES {
+            let later = Some(t0() + TimeDelta::hours(1));
+            f.provider.fail_on("set_tag_many", unavailable(later));
+            let (outcome, _) = resume(&f, false).await.unwrap();
+            assert!(matches!(outcome, LabelOutcome::Ended(..)), "{outcome:?}");
+        }
+        assert_eq!(blocked(&f), None);
+    }
+
+    #[tokio::test]
+    async fn a_mail_never_given_is_left_and_the_next_one_classified() {
+        let f = checking().await;
+        started(&f).await;
+        let first = stored(&f, "m1", None, None).await;
+        let second = stored(&f, "m2", None, None).await;
+        blocked_passes(&f, true, "fetch m1", first).await;
+
+        f.provider.fail_on("fetch m1", unavailable(None));
+        f.classifier.push(answer("work"));
+        let (outcome, _) = resume(&f, true).await.unwrap();
+        let LabelOutcome::Done(counts) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        assert_eq!((counts.classified, counts.label_failed), (1, 1));
+        assert_eq!(category(&f, first), None);
+        assert_eq!(category(&f, second), tagged("work"));
     }
 }

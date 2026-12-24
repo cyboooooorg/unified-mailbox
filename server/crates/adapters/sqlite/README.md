@@ -86,6 +86,9 @@ environment variable.
   `history_done_at`, `history_error` (a `HistoryErrorCode` string) and
   `history_indexed` (#31). Switching history on clears `history_done_at`
   and `history_error`.
+- 0024 adds `resync.label_blocked_mail`, `resync.label_blocked_passes`
+  (see Resync state) and `mails.lock_push_tries` (#191). No backfill: no
+  mail counts as refused.
 - `build.rs` makes cargo rebuild the crate when a migration file is
   added, since `sqlx::migrate!` does not watch the directory on stable.
 
@@ -210,7 +213,9 @@ environment variable.
   locked here or in the mailbox, or whose provider id is in the given
   list (queried in chunks of 500). `mirror_lock` is a compare-and-set on
   `(locked, locked_remote)`: it writes the audit entry only when a row
-  changed, and returns whether it did.
+  changed, and returns whether it did. `lock_push_tries` (0024) counts the
+  passes in which the mailbox refused the lock: `lock_push_refused` writes
+  it, `mirror_lock` sets it back to 0.
 - `touched_at` (0012) is when the server last moved the mail itself:
   `record_action` writes it from the result's time, `reconcile` never
   does. It lets reconciliation tell a server write that raced its
@@ -315,6 +320,11 @@ that ended with labels unwritten); no foreign key, like `label_after`.
 `label_checkpoint` writes it when the checkpoint carries it
 (`Some(None)` clears it); `start` of a new run and `done` clear it with
 the cursor.
+
+The blocked mail (0024), `label_blocked_mail` and `label_blocked_passes`, is
+the mail the last blocked pass stopped at and the passes in a row that
+stopped there. `label_checkpoint` writes both together when the checkpoint
+carries them; `start` of a new run and `done` clear them.
 
 `label_rows` takes an optional `since`: `None` reads the whole index
 with no `received_at` bound, and every row carries its `received_at`.

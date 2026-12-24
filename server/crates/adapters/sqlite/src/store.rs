@@ -305,9 +305,13 @@ mod tests {
         .unwrap();
         // Forget the last migration so the next open runs it again: the
         // check only follows a start that applied a migration. Undo what
-        // 0023 adds first: `ADD COLUMN` cannot run twice.
-        for column in ["action_attempts", "action_retry_at"] {
-            sqlx::query(&format!("ALTER TABLE mails DROP COLUMN {column}"))
+        // 0024 adds first: `ADD COLUMN` cannot run twice.
+        for (table, column) in [
+            ("resync", "label_blocked_mail"),
+            ("resync", "label_blocked_passes"),
+            ("mails", "lock_push_tries"),
+        ] {
+            sqlx::query(&format!("ALTER TABLE {table} DROP COLUMN {column}"))
                 .execute(&mut *conn)
                 .await
                 .unwrap();
