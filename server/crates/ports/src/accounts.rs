@@ -17,6 +17,16 @@ pub enum Upserted {
     Removing,
 }
 
+/// The outcome of [`AccountRepository::insert_connected`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InsertedAccount {
+    Added(AccountId),
+    /// An account has that address; nothing was written.
+    Exists,
+    /// The account with that address is being removed; nothing was written.
+    Removing,
+}
+
 /// Why the credentials of an account could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum CredentialsError {
@@ -69,6 +79,19 @@ pub trait AccountRepository: Send + Sync {
         at: DateTime<Utc>,
         audit: AuditEntry,
     ) -> Result<Upserted, RepositoryError>;
+
+    /// Like [`upsert_connected`](Self::upsert_connected) for an address
+    /// that has no account, and writes nothing when it has one. For a
+    /// provider whose login does not prove the address: of two requests at
+    /// once, the second must not replace the credentials of the first.
+    async fn insert_connected(
+        &self,
+        provider: ProviderKind,
+        email: &EmailAddress,
+        credentials: &ProviderCredentials,
+        at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<InsertedAccount, RepositoryError>;
 
     /// Also for an account being removed (its job revokes the grant).
     async fn credentials(

@@ -3,7 +3,10 @@ use std::sync::Arc;
 use domain::{
     AccountId, Actor, AuditAction, AuditEntry, EmailAddress, Event, ProviderKind, Resource,
 };
-use ports::{ConnectFailure, PasswordConnector, PasswordLogin, RepositoryError, Upserted};
+use ports::{
+    ConnectFailure, InsertedAccount, PasswordConnector, PasswordLogin, ProviderCredentials,
+    RepositoryError, Upserted,
+};
 
 use crate::Deps;
 
@@ -75,21 +78,30 @@ impl ConnectWithPassword {
             return Err(PasswordConnectError::InvalidEmail);
         }
         self.free(provider, &email).await?;
-        connect(
-            deps,
-            provider,
-            &email,
-            connector,
-            login,
-            actor,
-            async || {
-                // Another request may have connected it meanwhile.
-                self.free(provider, &email).await
-            },
-        )
-        .await
+        let credentials = match check(provider, connector, login).await? {
+            Checked::Accepted(credentials) => credentials,
+            Checked::CertificateUnknown(fingerprint) => {
+                return Ok(PasswordConnected::CertificateUnknown { fingerprint });
+            }
+        };
+        let now = deps.clock.now();
+        let audit = AuditEntry::new(now, actor, Resource::Account, AuditAction::Added)
+            .resource_label(email.as_str());
+        // Another request may have connected it since `free`.
+        let id = match deps
+            .accounts
+            .insert_connected(provider, &email, &credentials, now, audit)
+            .await?
+        {
+            InsertedAccount::Added(id) => id,
+            InsertedAccount::Exists => return Err(PasswordConnectError::AccountExists),
+            InsertedAccount::Removing => return Err(PasswordConnectError::AccountRemoving),
+        };
+        finished(deps, provider, id);
+        Ok(PasswordConnected::Connected(id))
     }
 
+    /// Spares a login on the server when the answer is known already.
     async fn free(
         &self,
         provider: ProviderKind,
@@ -128,42 +140,54 @@ impl ReconnectWithPassword {
             .mail
             .password(found.provider)
             .ok_or(PasswordConnectError::NotFound)?;
-        connect(
-            deps,
-            found.provider,
-            &found.email,
-            connector,
-            login,
-            actor,
-            async || match deps.accounts.get(account).await? {
-                Some(_) => Ok(()),
-                // Removed meanwhile: writing would add it again.
-                None => Err(PasswordConnectError::NotFound),
-            },
-        )
-        .await
+        let credentials = match check(found.provider, connector, login).await? {
+            Checked::Accepted(credentials) => credentials,
+            Checked::CertificateUnknown(fingerprint) => {
+                return Ok(PasswordConnected::CertificateUnknown { fingerprint });
+            }
+        };
+        // Removed meanwhile: writing would add it again.
+        if deps.accounts.get(account).await?.is_none() {
+            return Err(PasswordConnectError::NotFound);
+        }
+        let now = deps.clock.now();
+        // The repository sets the id and the action, `Reconnected`.
+        let audit = AuditEntry::new(now, actor, Resource::Account, AuditAction::Added)
+            .resource_label(found.email.as_str());
+        let upserted = deps
+            .accounts
+            .upsert_connected(found.provider, &found.email, &credentials, now, audit)
+            .await?;
+        let (id, connected) = match upserted {
+            Upserted::Added(id) => (id, PasswordConnected::Connected(id)),
+            Upserted::Reconnected(id) => (id, PasswordConnected::Reconnected(id)),
+            Upserted::Removing => return Err(PasswordConnectError::AccountRemoving),
+        };
+        finished(deps, found.provider, id);
+        Ok(connected)
     }
 }
 
-/// `still_allowed` runs between the server's answer, which may take long,
-/// and the write.
-async fn connect(
-    deps: &Deps,
+/// What the server said of a login.
+enum Checked {
+    Accepted(ProviderCredentials),
+    /// Holds the fingerprint to confirm.
+    CertificateUnknown(String),
+}
+
+async fn check(
     provider: ProviderKind,
-    email: &EmailAddress,
     connector: Arc<dyn PasswordConnector>,
     login: &PasswordLogin,
-    actor: &Actor,
-    still_allowed: impl AsyncFnOnce() -> Result<(), PasswordConnectError>,
-) -> Result<PasswordConnected, PasswordConnectError> {
-    let credentials = match connector.connect(login).await {
-        Ok(credentials) => credentials,
+) -> Result<Checked, PasswordConnectError> {
+    match connector.connect(login).await {
+        Ok(credentials) => Ok(Checked::Accepted(credentials)),
         Err(ConnectFailure::CertificateUnknown { fingerprint }) => {
             tracing::info!(
                 provider = provider.as_code(),
                 "connection needs the certificate confirmed"
             );
-            return Ok(PasswordConnected::CertificateUnknown { fingerprint });
+            Ok(Checked::CertificateUnknown(fingerprint))
         }
         Err(failure) => {
             tracing::info!(
@@ -171,29 +195,16 @@ async fn connect(
                 reason = %failure,
                 "connection refused"
             );
-            return Err(PasswordConnectError::Refused(failure));
+            Err(PasswordConnectError::Refused(failure))
         }
-    };
-    still_allowed().await?;
-    let now = deps.clock.now();
-    // The repository sets the id and turns the action into `Reconnected`
-    // when the account existed.
-    let audit = AuditEntry::new(now, actor, Resource::Account, AuditAction::Added)
-        .resource_label(email.as_str());
-    let upserted = deps
-        .accounts
-        .upsert_connected(provider, email, &credentials, now, audit)
-        .await?;
-    let (id, connected) = match upserted {
-        Upserted::Added(id) => (id, PasswordConnected::Connected(id)),
-        Upserted::Reconnected(id) => (id, PasswordConnected::Reconnected(id)),
-        Upserted::Removing => return Err(PasswordConnectError::AccountRemoving),
-    };
+    }
+}
+
+fn finished(deps: &Deps, provider: ProviderKind, id: AccountId) {
     deps.events.publish(Event::AccountsChanged);
     tracing::info!(
         provider = provider.as_code(),
         account = id.get(),
         "connection finished"
     );
-    Ok(connected)
 }
