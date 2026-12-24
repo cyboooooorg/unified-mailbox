@@ -1,8 +1,6 @@
 // The rules of the built page's Content-Security-Policy, used by check-csp.mjs.
 import { createHash } from 'node:crypto';
 
-const NO_INLINE = ['default-src', 'script-src', 'style-src', 'style-src-elem', 'style-src-attr'];
-
 /**
  * The content of the CSP `<meta>` tag of a page, '' when it has none.
  * @param {string} html
@@ -32,9 +30,9 @@ export function policyErrors(policy, assets) {
 			return [name, sources];
 		})
 	);
-	const errors = NO_INLINE.filter((name) => directives.get(name)?.includes("'unsafe-inline'")).map(
-		(name) => `${name} allows 'unsafe-inline'`
-	);
+	const errors = [...directives]
+		.filter(([, sources]) => sources.includes("'unsafe-inline'"))
+		.map(([name]) => `${name} allows 'unsafe-inline'`);
 	if (!directives.get('script-src')?.some((source) => source.startsWith("'sha256-"))) {
 		errors.push('script-src has no hash');
 	}

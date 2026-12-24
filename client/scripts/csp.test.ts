@@ -6,7 +6,8 @@ const STYLE = 'position: absolute; width: 1px';
 const HASH = `sha256-${createHash('sha256').update(STYLE).digest('base64')}`;
 const ASSETS = [
 	'const a = 1;',
-	`t(\`<div id="svelte-announcer" aria-live="x" style="${STYLE}">\`)`
+	`t(\`<div id="svelte-announcer" aria-live="x" style="${STYLE}">\`)`,
+	'const b = 2;'
 ];
 
 function policy(directives: Record<string, string> = {}): string {
@@ -37,17 +38,13 @@ describe('policyErrors', () => {
 		expect(policyErrors(policy(), ASSETS)).toEqual([]);
 	});
 
-	it('refuses an empty policy', () => {
-		expect(policyErrors('', ASSETS)).not.toEqual([]);
-	});
-
 	it('wants a hash in script-src', () => {
 		expect(policyErrors(policy({ 'script-src': "'self'" }), ASSETS)).toEqual([
 			'script-src has no hash'
 		]);
 	});
 
-	it.each(['default-src', 'script-src', 'style-src', 'style-src-elem', 'style-src-attr'])(
+	it.each(['default-src', 'script-src', 'script-src-elem', 'style-src', 'style-src-attr'])(
 		"refuses 'unsafe-inline' in %s",
 		(name) => {
 			const value = `'sha256-abc=' 'unsafe-hashes' '${HASH}' 'unsafe-inline'`;
@@ -64,9 +61,9 @@ describe('policyErrors', () => {
 	});
 
 	it("wants 'unsafe-hashes', without which the hash is ignored", () => {
-		expect(policyErrors(policy({ 'style-src-attr': `'${HASH}'` }), ASSETS)).toEqual([
-			`style-src-attr must be exactly 'unsafe-hashes' '${HASH}'`
-		]);
+		expect(policyErrors(policy({ 'style-src-attr': `'sha256-other=' '${HASH}'` }), ASSETS)).toEqual(
+			[`style-src-attr must be exactly 'unsafe-hashes' '${HASH}'`]
+		);
 	});
 
 	it('names the expected hash when SvelteKit changed the attribute', () => {

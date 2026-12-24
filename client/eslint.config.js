@@ -55,7 +55,7 @@ export default defineConfig(
 			'no-restricted-syntax': [
 				'error',
 				{
-					selector: 'SvelteAttribute[key.name="style"]',
+					selector: 'SvelteAttribute[key.name="style"], SvelteShorthandAttribute[key.name="style"]',
 					message: 'The CSP blocks style attributes: use a style: directive.'
 				}
 			]
