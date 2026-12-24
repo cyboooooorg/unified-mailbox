@@ -9,8 +9,10 @@ It has two screens: `/pair` (pairing code and device name, the name suggested
 from the browser) and `/` (server health, paired devices with this one marked,
 running jobs, and the state of the event stream). An unpaired browser is sent
 to `/pair`, a paired one away from it. Styling is plain CSS in component
-`<style>` blocks, kept minimal until #77: the Content-Security-Policy has no
-`style-src`, so there is no `style=` attribute and no injected style.
+`<style>` blocks, kept minimal until the first screens follow
+[the visual style](../docs/superpowers/specs/2026-12-24-ui-style-design.md):
+the Content-Security-Policy has no `style-src`, so there is no `style=`
+attribute and no injected style.
 
 ## Prerequisites
 
