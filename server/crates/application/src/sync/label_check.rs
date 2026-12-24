@@ -970,9 +970,9 @@ impl<'a> Run<'a> {
     /// each counts `labeled` or `relabeled`, and toward the cap.
     ///
     /// A `Reconnect` or `Unavailable` ends the pass, nothing counted for
-    /// the group, its first mail blocked; once that mail is given up
-    /// ([`Run::gives_up`]), each mail is written alone, and the first one
-    /// refused is the one given up. Any other error retries each mail alone with
+    /// the group. A group does not say which mail was refused: its first
+    /// one stands for it, and the next pass blocked there writes each mail
+    /// alone to find it ([`Run::gives_up`]). Any other error retries each mail alone with
     /// [`MailProvider::set_tag`], each row read again and checked by
     /// [`writable`] first (a row now skipped counts nothing), with its
     /// current provider id, the stop read before each: a stop ends
@@ -1004,9 +1004,6 @@ impl<'a> Run<'a> {
             }
             let provider_ids: Vec<ProviderMailId> =
                 group.iter().map(|(_, id, _)| id.clone()).collect();
-            // Set when the group is given up: its first refused mail is
-            // passed over. A group does not say which one it is.
-            let mut pass_over = false;
             match self.provider.set_tag_many(&provider_ids, key).await {
                 Ok(()) => {
                     for (_, _, replace) in &group {
@@ -1014,17 +1011,26 @@ impl<'a> Run<'a> {
                     }
                     group.clear();
                 }
-                Err(error) if self.gives_up(group[0].0, &error) => {
+                // One mail: the refused one. Or a group a pass was already
+                // blocked on: written mail by mail, to find it.
+                Err(error @ MailProviderError::Unavailable { retry_at: None, .. })
+                    if group.len() == 1 || self.blocked_at(group[0].0) =>
+                {
                     if let [(id, _, _)] = group[..] {
+                        if !self.gives_up(id, &error) {
+                            return Ok(Step::Ended(error));
+                        }
                         self.write_failed(id);
                         group.clear();
                     }
-                    pass_over = true;
                 }
                 Err(
                     error @ (MailProviderError::Reconnect { .. }
                     | MailProviderError::Unavailable { .. }),
-                ) => return Ok(Step::Ended(error)),
+                ) => {
+                    self.gives_up(group[0].0, &error);
+                    return Ok(Step::Ended(error));
+                }
                 Err(_) => {}
             }
             for (id, _, replace) in &group {
@@ -1040,10 +1046,6 @@ impl<'a> Run<'a> {
                 }
                 match self.provider.set_tag(&target.provider_id, Some(key)).await {
                     Ok(()) => self.count_written(*replace),
-                    Err(MailProviderError::Unavailable { retry_at: None, .. }) if pass_over => {
-                        pass_over = false;
-                        self.write_failed(*id);
-                    }
                     Err(error) if self.gives_up(*id, &error) => self.write_failed(*id),
                     Err(
                         error @ (MailProviderError::Reconnect { .. }
@@ -1057,6 +1059,11 @@ impl<'a> Run<'a> {
         Ok(Step::Next)
     }
 
+    /// Whether the last blocked pass stopped at the mail `id`.
+    fn blocked_at(&self, id: MailId) -> bool {
+        self.blocked_mail.is_some_and(|blocked| blocked.mail == id)
+    }
+
     /// Whether the walk goes on without the mail `id` after `error`: the
     /// provider refused it for now, for the [`BLOCKED_PASSES`]th pass in a
     /// row. Before that, notes the pass, which ends. A provider that says
@@ -1065,7 +1072,7 @@ impl<'a> Run<'a> {
         if !matches!(error, MailProviderError::Unavailable { retry_at: None, .. }) {
             return false;
         }
-        let before = self.blocked_mail.filter(|blocked| blocked.mail == id);
+        let before = self.blocked_mail.filter(|_| self.blocked_at(id));
         let passes = before.map_or(0, |blocked| blocked.passes).saturating_add(1);
         self.blocked_mail = Some(BlockedMail { mail: id, passes });
         if passes < BLOCKED_PASSES {
@@ -5295,16 +5302,35 @@ pub(crate) mod tests {
         blocked.map(|b| (b.mail, b.passes))
     }
 
-    /// Runs the passes before the last allowed one, each ended by the
-    /// refusal of the calls starting with `refused`, blocked at `at`.
-    async fn blocked_passes(f: &Fixture, classify: bool, refused: &str, at: MailId) {
-        for pass in 1..BLOCKED_PASSES {
-            f.provider.fail_on(refused, unavailable(None));
-            let (outcome, _) = resume(f, classify).await.unwrap();
+    /// Runs a pass whose calls starting with each of `refused` are.
+    async fn refused_pass(f: &Fixture, classify: bool, refused: &[&str]) -> LabelOutcome {
+        for call in refused {
+            f.provider.fail_on(call, unavailable(None));
+        }
+        resume(f, classify).await.unwrap().0
+    }
+
+    /// Runs passes `from` to the one before the last allowed, each ended
+    /// by the refusal of `refused` and blocked at `at`.
+    async fn blocked_passes(f: &Fixture, classify: bool, refused: &[&str], at: MailId, from: u32) {
+        for pass in from..BLOCKED_PASSES {
+            let outcome = refused_pass(f, classify, refused).await;
             assert!(matches!(outcome, LabelOutcome::Ended(..)), "{outcome:?}");
             assert_eq!(outcome.counts().label_failed, 0);
             assert_eq!(blocked(f), Some((at, pass)));
         }
+    }
+
+    fn done_counts(outcome: &LabelOutcome) -> (u64, u64) {
+        let LabelOutcome::Done(counts) = outcome else {
+            panic!("not done: {outcome:?}");
+        };
+        (counts.labeled, counts.label_failed)
+    }
+
+    #[test]
+    fn five_blocked_passes_are_allowed() {
+        assert_eq!(BLOCKED_PASSES, 5);
     }
 
     #[tokio::test]
@@ -5314,15 +5340,11 @@ pub(crate) mod tests {
         started(&f).await;
         let refused = stored(&f, "m1", tagged("news"), None).await;
         stored(&f, "m2", tagged("work"), None).await;
-        blocked_passes(&f, false, "set_tag_many news", refused).await;
+        blocked_passes(&f, false, &["set_tag_many news"], refused, 1).await;
         assert_eq!(box_label(&f, "m2"), None);
 
-        f.provider.fail_on("set_tag_many news", unavailable(None));
-        let (outcome, _) = resume(&f, false).await.unwrap();
-        let LabelOutcome::Done(counts) = outcome else {
-            panic!("not done: {outcome:?}");
-        };
-        assert_eq!((counts.labeled, counts.label_failed), (1, 1));
+        let outcome = refused_pass(&f, false, &["set_tag_many news"]).await;
+        assert_eq!(done_counts(&outcome), (1, 1));
         assert_eq!(box_label(&f, "m2").as_deref(), Some("work"));
         assert!(singles(&f).is_empty(), "{:?}", singles(&f));
         assert!(logs().contains("label_check_gave_up"), "{}", logs());
@@ -5334,20 +5356,36 @@ pub(crate) mod tests {
         let f = checking().await;
         started(&f).await;
         let first = stored(&f, "m1", tagged("work"), None).await;
-        stored(&f, "m2", tagged("work"), None).await;
+        let refused = stored(&f, "m2", tagged("work"), None).await;
         stored(&f, "m3", tagged("work"), None).await;
-        blocked_passes(&f, false, "set_tag_many", first).await;
-
-        f.provider.fail_on("set_tag_many", unavailable(None));
-        f.provider.fail_on("set_tag m2", unavailable(None));
-        let (outcome, _) = resume(&f, false).await.unwrap();
-        let LabelOutcome::Done(counts) = outcome else {
-            panic!("not done: {outcome:?}");
-        };
-        assert_eq!((counts.labeled, counts.label_failed), (2, 1));
+        // The group names no mail: its first one stands for it.
+        refused_pass(&f, false, &["set_tag_many"]).await;
+        assert_eq!(blocked(&f), Some((first, 1)));
+        assert!(singles(&f).is_empty(), "{:?}", singles(&f));
+        // Then the refused one is found, and counted from there.
+        let calls = ["set_tag_many", "set_tag m2"];
+        blocked_passes(&f, false, &calls, refused, 1).await;
         assert_eq!(box_label(&f, "m1").as_deref(), Some("work"));
+
+        let outcome = refused_pass(&f, false, &calls).await;
+        assert_eq!(done_counts(&outcome), (1, 1));
         assert_eq!(box_label(&f, "m2"), None);
         assert_eq!(box_label(&f, "m3").as_deref(), Some("work"));
+    }
+
+    #[tokio::test]
+    async fn a_mail_refused_once_is_not_left_for_the_one_before_it() {
+        let f = checking().await;
+        started(&f).await;
+        let first = stored(&f, "m1", tagged("work"), None).await;
+        let second = stored(&f, "m2", tagged("work"), None).await;
+        refused_pass(&f, false, &["set_tag_many"]).await;
+        blocked_passes(&f, false, &["set_tag_many", "set_tag m1"], first, 2).await;
+        // The first one is taken at last; the second is refused.
+        let outcome = refused_pass(&f, false, &["set_tag_many", "set_tag m2"]).await;
+        assert!(matches!(outcome, LabelOutcome::Ended(..)), "{outcome:?}");
+        assert_eq!(outcome.counts().label_failed, 0);
+        assert_eq!(blocked(&f), Some((second, 1)));
     }
 
     #[tokio::test]
@@ -5357,22 +5395,18 @@ pub(crate) mod tests {
         let first = stored(&f, "m1", tagged("work"), None).await;
         let second = stored(&f, "m2", tagged("work"), None).await;
         stored(&f, "m3", tagged("work"), None).await;
-        blocked_passes(&f, false, "set_tag_many", first).await;
+        refused_pass(&f, false, &["set_tag_many"]).await;
+        blocked_passes(&f, false, &["set_tag_many", "set_tag m1"], first, 2).await;
 
-        for call in ["set_tag_many", "set_tag m1", "set_tag m2"] {
-            f.provider.fail_on(call, unavailable(None));
-        }
-        let (outcome, _) = resume(&f, false).await.unwrap();
+        let calls = ["set_tag_many", "set_tag m1", "set_tag m2"];
+        let outcome = refused_pass(&f, false, &calls).await;
         assert!(matches!(outcome, LabelOutcome::Ended(..)), "{outcome:?}");
         assert_eq!(outcome.counts().label_failed, 1);
         assert_eq!(blocked(&f), Some((second, 1)));
 
         // Back up: the mail left is not written again in this run.
-        let (outcome, _) = resume(&f, false).await.unwrap();
-        let LabelOutcome::Done(counts) = outcome else {
-            panic!("not done: {outcome:?}");
-        };
-        assert_eq!((counts.labeled, counts.label_failed), (2, 0));
+        let outcome = refused_pass(&f, false, &[]).await;
+        assert_eq!(done_counts(&outcome), (2, 0));
         assert_eq!(box_label(&f, "m1"), None);
         assert_eq!(box_label(&f, "m3").as_deref(), Some("work"));
     }
@@ -5383,25 +5417,36 @@ pub(crate) mod tests {
         started(&f).await;
         let first = stored(&f, "m1", tagged("news"), None).await;
         let second = stored(&f, "m2", tagged("work"), None).await;
-        blocked_passes(&f, false, "set_tag_many news", first).await;
-        f.provider.fail_on("set_tag_many work", unavailable(None));
-        let (outcome, _) = resume(&f, false).await.unwrap();
+        blocked_passes(&f, false, &["set_tag_many news"], first, 1).await;
+        let outcome = refused_pass(&f, false, &["set_tag_many work"]).await;
         assert!(matches!(outcome, LabelOutcome::Ended(..)), "{outcome:?}");
         assert_eq!(blocked(&f), Some((second, 1)));
     }
 
     #[tokio::test]
-    async fn a_provider_that_says_when_to_come_back_refuses_nothing() {
-        let f = checking().await;
-        started(&f).await;
-        stored(&f, "m1", tagged("work"), None).await;
-        for _ in 0..=BLOCKED_PASSES {
-            let later = Some(t0() + TimeDelta::hours(1));
-            f.provider.fail_on("set_tag_many", unavailable(later));
-            let (outcome, _) = resume(&f, false).await.unwrap();
-            assert!(matches!(outcome, LabelOutcome::Ended(..)), "{outcome:?}");
+    async fn only_a_refusal_for_now_counts_as_a_blocked_pass() {
+        let reconnect = || MailProviderError::Reconnect {
+            detail: "token_expired".to_owned(),
+            refused: None,
+        };
+        let later = || unavailable(Some(t0() + TimeDelta::hours(1)));
+        for error in [&reconnect as &dyn Fn() -> MailProviderError, &later] {
+            let f = checking().await;
+            started(&f).await;
+            stored(&f, "m1", tagged("work"), None).await;
+            stored(&f, "m2", tagged("work"), None).await;
+            // By the group, then by a mail alone.
+            for _ in 0..=BLOCKED_PASSES {
+                f.provider.fail_on("set_tag_many", error());
+                let (outcome, _) = resume(&f, false).await.unwrap();
+                assert!(matches!(outcome, LabelOutcome::Ended(..)), "{outcome:?}");
+                f.provider.fail_on("set_tag_many", failed());
+                f.provider.fail_on("set_tag m1", error());
+                let (outcome, _) = resume(&f, false).await.unwrap();
+                assert!(matches!(outcome, LabelOutcome::Ended(..)), "{outcome:?}");
+            }
+            assert_eq!(blocked(&f), None);
         }
-        assert_eq!(blocked(&f), None);
     }
 
     #[tokio::test]
@@ -5410,16 +5455,39 @@ pub(crate) mod tests {
         started(&f).await;
         let first = stored(&f, "m1", None, None).await;
         let second = stored(&f, "m2", None, None).await;
-        blocked_passes(&f, true, "fetch m1", first).await;
+        blocked_passes(&f, true, &["fetch m1"], first, 1).await;
 
-        f.provider.fail_on("fetch m1", unavailable(None));
         f.classifier.push(answer("work"));
-        let (outcome, _) = resume(&f, true).await.unwrap();
-        let LabelOutcome::Done(counts) = outcome else {
-            panic!("not done: {outcome:?}");
-        };
-        assert_eq!((counts.classified, counts.label_failed), (1, 1));
+        let outcome = refused_pass(&f, true, &["fetch m1"]).await;
+        assert_eq!(done_counts(&outcome), (1, 1));
         assert_eq!(category(&f, first), None);
         assert_eq!(category(&f, second), tagged("work"));
+    }
+
+    #[tokio::test]
+    async fn the_label_of_a_mail_just_classified_counts_with_its_fetch() {
+        let f = checking().await;
+        started(&f).await;
+        let id = stored(&f, "m1", None, None).await;
+        blocked_passes(&f, true, &["fetch m1"], id, 1).await;
+        f.classifier.push(answer("work"));
+        let outcome = refused_pass(&f, true, &["set_tag m1"]).await;
+        assert_eq!(done_counts(&outcome), (0, 1));
+        assert_eq!(category(&f, id), tagged("work"));
+    }
+
+    #[tokio::test]
+    async fn a_mail_left_at_its_fetch_is_not_counted_again_when_replayed() {
+        let f = checking().await;
+        started(&f).await;
+        stored(&f, "m1", tagged("work"), None).await;
+        let never_given = stored(&f, "m2", None, None).await;
+        blocked_passes(&f, true, &["fetch m2"], never_given, 1).await;
+        // Left, then the label waiting before it ends the pass.
+        let outcome = refused_pass(&f, true, &["fetch m2", "set_tag_many"]).await;
+        assert!(matches!(outcome, LabelOutcome::Ended(..)), "{outcome:?}");
+        assert_eq!(outcome.counts().label_failed, 1);
+        let outcome = refused_pass(&f, true, &[]).await;
+        assert_eq!(done_counts(&outcome), (1, 0));
     }
 }

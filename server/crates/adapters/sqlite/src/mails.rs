@@ -359,7 +359,7 @@ impl MailRepository for Store {
         // The rows locked on either side, once, whatever the box says.
         let flagged = sqlx::query_as::<_, Row>(
             "SELECT id, provider_id, message_key, subject, locked, locked_remote, \
-             lock_push_tries FROM mails \
+             lock_tries FROM mails \
              WHERE account_id = ? AND location <> 'trash' AND gone_since IS NULL \
              AND (locked = 1 OR locked_remote = 1)",
         )
@@ -372,7 +372,7 @@ impl MailRepository for Store {
         for chunk in box_ids.chunks(KNOWN_CHUNK) {
             let sql = format!(
                 "SELECT id, provider_id, message_key, subject, locked, locked_remote, \
-             lock_push_tries FROM mails \
+             lock_tries FROM mails \
                  WHERE account_id = ? AND location <> 'trash' AND gone_since IS NULL \
                  AND provider_id IN ({})",
                 vec!["?"; chunk.len()].join(", ")
@@ -388,7 +388,7 @@ impl MailRepository for Store {
         found
             .into_values()
             .map(
-                |(id, provider_id, key, subject, locked, locked_remote, push_tries)| {
+                |(id, provider_id, key, subject, locked, locked_remote, lock_tries)| {
                     Ok(LockState {
                         id: MailId::new(id),
                         provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
@@ -396,7 +396,7 @@ impl MailRepository for Store {
                         subject,
                         locked,
                         locked_remote,
-                        push_tries,
+                        lock_tries,
                     })
                 },
             )
@@ -413,7 +413,7 @@ impl MailRepository for Store {
     ) -> Result<bool, RepositoryError> {
         let mut tx = self.write().begin().await.map_err(fail)?;
         let changed = sqlx::query(
-            "UPDATE mails SET locked = ?, locked_remote = ?, lock_push_tries = 0 \
+            "UPDATE mails SET locked = ?, locked_remote = ?, lock_tries = 0 \
              WHERE id = ? AND locked = ? AND locked_remote = ?",
         )
         .bind(locked)
@@ -435,8 +435,8 @@ impl MailRepository for Store {
         Ok(true)
     }
 
-    async fn lock_push_refused(&self, id: MailId, tries: u32) -> Result<(), RepositoryError> {
-        sqlx::query("UPDATE mails SET lock_push_tries = ? WHERE id = ?")
+    async fn lock_refused(&self, id: MailId, tries: u32) -> Result<(), RepositoryError> {
+        sqlx::query("UPDATE mails SET lock_tries = ? WHERE id = ?")
             .bind(tries)
             .bind(id.get())
             .execute(self.write())
@@ -1481,14 +1481,14 @@ mod tests {
     async fn refused_lock_pushes_are_counted_until_the_lock_is_mirrored() {
         async fn tries(store: &Store, a: AccountId) -> Vec<u32> {
             let states = store.lock_states(a, &[pid("m2")]).await.unwrap();
-            states.iter().map(|s| s.push_tries).collect()
+            states.iter().map(|s| s.lock_tries).collect()
         }
         let (store, _dir, a) = store_with_account().await;
         let id = stored(&store, a, "m1").await;
         stored(&store, a, "m2").await;
         set_lock(&store, id, true, false).await;
         assert_eq!(tries(&store, a).await, [0, 0]);
-        store.lock_push_refused(id, 3).await.unwrap();
+        store.lock_refused(id, 3).await.unwrap();
         assert_eq!(tries(&store, a).await, [3, 0]);
         // A stale compare-and-set changes nothing.
         let stale = store.mirror_lock(id, (false, false), true, true, None);

@@ -3025,7 +3025,7 @@ struct MailsState {
     /// Locks set with `set_lock` or `mirror_lock`: (locked, locked_remote).
     locks: std::collections::HashMap<MailId, (bool, bool)>,
     /// The refused pushes of a mail's lock.
-    push_tries: std::collections::HashMap<MailId, u32>,
+    lock_tries: std::collections::HashMap<MailId, u32>,
     /// Applied right after the next `lock_states` returns.
     change_after_read: Option<(MailId, bool, bool)>,
     /// The current state of each row, written by `insert`, `record_action`
@@ -3524,7 +3524,7 @@ impl MailRepository for InMemoryMails {
                 subject: mail.meta.subject.clone(),
                 locked,
                 locked_remote,
-                push_tries: state.push_tries.get(id).copied().unwrap_or(0),
+                lock_tries: state.lock_tries.get(id).copied().unwrap_or(0),
             });
         }
         if let Some((id, locked, locked_remote)) = state.change_after_read.take() {
@@ -3554,15 +3554,15 @@ impl MailRepository for InMemoryMails {
             return Ok(false);
         }
         state.locks.insert(id, (locked, locked_remote));
-        state.push_tries.remove(&id);
+        state.lock_tries.remove(&id);
         if let Some(entry) = audit {
             state.audit.push(entry);
         }
         Ok(true)
     }
 
-    async fn lock_push_refused(&self, id: MailId, tries: u32) -> Result<(), RepositoryError> {
-        self.0.lock().unwrap().push_tries.insert(id, tries);
+    async fn lock_refused(&self, id: MailId, tries: u32) -> Result<(), RepositoryError> {
+        self.0.lock().unwrap().lock_tries.insert(id, tries);
         Ok(())
     }
 

@@ -309,7 +309,7 @@ mod tests {
         for (table, column) in [
             ("resync", "label_blocked_mail"),
             ("resync", "label_blocked_passes"),
-            ("mails", "lock_push_tries"),
+            ("mails", "lock_tries"),
         ] {
             sqlx::query(&format!("ALTER TABLE {table} DROP COLUMN {column}"))
                 .execute(&mut *conn)

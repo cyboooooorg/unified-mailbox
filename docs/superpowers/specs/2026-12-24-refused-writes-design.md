@@ -36,14 +36,14 @@ for the user. Both end the pass as before.
   from 1. A new run starts without one.
 - Before the limit, the pass ends as today: nothing is counted, and the next
   pass resumes before the mail.
-- A group write names no mail, so its first one stands for it. An adapter that
-  writes one by one (IMAP) leaves the mails before the refused one labelled:
-  the next group starts at the refused one.
-- At the limit, the group is written one mail at a time. The first one refused
-  counts `label_failed`, is marked like any failed write (not written again
-  during the run) and the walk goes on. A second one refused in the same pass
-  ends it, blocked for the first time: when the provider is down, one mail is
-  skipped every five passes, not all of them.
+- A group write names no mail, so its first one stands for it. When the next
+  pass is refused there too, the group is written one mail at a time, and the
+  refused mail is counted itself: a mail refused once is never left in the
+  place of another.
+- At the limit, the mail counts `label_failed`, is marked like any failed write
+  (not written again during the run) and the walk goes on. The next one refused
+  is blocked for the first time and ends the pass: when the provider is down,
+  one mail is left out every five passes, not all of them.
 - A mail to classify that the provider will not give counts the same way: its
   fetch blocks the check just as well.
 - A provider out of reach usually fails the tag listing first, which ends the
@@ -51,17 +51,26 @@ for the user. Both end the pass as before.
 
 ### Lock mirror
 
-- Each mail stores its blocked pushes (`lock_push_tries`), since the mirror has
-  no run of its own. A lock written or taken from the mailbox sets it to 0.
-- Before the limit, the pass ends as today. From the limit on, a refused push
-  is logged (`lock_push_failed`), shows as `locks_failed`, and the mirror goes
-  on with the next mail.
-- The push is still tried at every pass: a lock is the user's own request, and
+- Each mail stores the passes that refused it (`lock_tries`), whether the push
+  of its lock or, for a lock removed in the mailbox, the lookup that comes
+  first. The mirror has no run of its own to store them. A lock mirrored sets
+  the count to 0.
+- Before the limit, the pass ends as today. From the limit on, a refusal is
+  logged (`lock_refused`), shows as `locks_failed`, and the mirror goes on with
+  the next mail.
+- The mail is still tried at every pass: a lock is the user's own request, and
   nothing else would send it.
+
+## Limits
+
+- Many refused mails are slow to clear, since each one takes five passes. At
+  one pass a minute, a hundred of them hold the check for about eight hours.
+- A tag or lock listing that is always refused still ends every pass: nothing
+  can be compared without it.
 
 ## Storage
 
 Migration 0024: `resync.label_blocked_mail` and `resync.label_blocked_passes`,
-`mails.lock_push_tries`.
+`mails.lock_tries`.
 
 The API does not change.

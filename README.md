@@ -346,9 +346,9 @@ sync.
   the mailbox still has it. A locked mail deleted for good is marked
   gone and keeps its lock, with no `unlocked` entry (at most 50 lookups
   per pass; the others wait for the next one). A listing or a write
-  that fails shows as `locks_failed`. A lock the provider refuses for now
-  ends the pass, and is tried again at the next one; from the fifth pass on
-  it no longer holds back the locks after it.
+  that fails shows as `locks_failed`. A locked mail the provider refuses for
+  now ends the pass, and is tried again at the next one; from the fifth pass
+  on it no longer holds back the locks after it.
 - A full resync takes the mailbox back to what it really holds. The
   incremental pass above only sees the last 2 days of the inbox and the
   junk folder; the full resync covers every mail, whatever its age or

@@ -1372,7 +1372,7 @@ async fn migration_0024_keeps_a_run_in_progress_unblocked() {
     let state = store.get(AccountId::new(a)).await.unwrap();
     assert_eq!(state.label_after, Some(MailId::new(4)));
     assert_eq!(state.label_blocked, None);
-    let tries: i64 = sqlx::query_scalar("SELECT lock_push_tries FROM mails")
+    let tries: i64 = sqlx::query_scalar("SELECT lock_tries FROM mails")
         .fetch_one(store.read())
         .await
         .unwrap();

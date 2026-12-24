@@ -7,5 +7,5 @@
 ALTER TABLE resync ADD COLUMN label_blocked_mail INTEGER;
 ALTER TABLE resync ADD COLUMN label_blocked_passes INTEGER NOT NULL DEFAULT 0
     CHECK (label_blocked_passes >= 0);
-ALTER TABLE mails ADD COLUMN lock_push_tries INTEGER NOT NULL DEFAULT 0
-    CHECK (lock_push_tries >= 0);
+ALTER TABLE mails ADD COLUMN lock_tries INTEGER NOT NULL DEFAULT 0
+    CHECK (lock_tries >= 0);

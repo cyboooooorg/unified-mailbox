@@ -87,7 +87,7 @@ environment variable.
   `history_indexed` (#31). Switching history on clears `history_done_at`
   and `history_error`.
 - 0024 adds `resync.label_blocked_mail`, `resync.label_blocked_passes`
-  (see Resync state) and `mails.lock_push_tries` (#191). No backfill: no
+  (see Resync state) and `mails.lock_tries` (#191). No backfill: no
   mail counts as refused.
 - `build.rs` makes cargo rebuild the crate when a migration file is
   added, since `sqlx::migrate!` does not watch the directory on stable.
@@ -213,8 +213,8 @@ environment variable.
   locked here or in the mailbox, or whose provider id is in the given
   list (queried in chunks of 500). `mirror_lock` is a compare-and-set on
   `(locked, locked_remote)`: it writes the audit entry only when a row
-  changed, and returns whether it did. `lock_push_tries` (0024) counts the
-  passes in which the mailbox refused the lock: `lock_push_refused` writes
+  changed, and returns whether it did. `lock_tries` (0024) counts the
+  passes in which the mailbox refused the mail for now: `lock_refused` writes
   it, `mirror_lock` sets it back to 0.
 - `touched_at` (0012) is when the server last moved the mail itself:
   `record_action` writes it from the result's time, `reconcile` never
