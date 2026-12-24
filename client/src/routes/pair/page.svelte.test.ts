@@ -49,7 +49,7 @@ it('refuses a blank name without asking the server', async () => {
 
 it('signs in with the token, then leaves the page', async () => {
 	mocks.post.mockResolvedValue({ data: { device_id: 1, token: 'invented-token' } });
-	const screen = await submit();
+	const screen = await submit('  My phone  ');
 	await vi.waitFor(() => expect(mocks.goto).toHaveBeenCalledWith('/', { replaceState: true }));
 	expect(mocks.signIn).toHaveBeenCalledWith('invented-token');
 	expect(mocks.post).toHaveBeenCalledWith('/api/v1/pairing', {

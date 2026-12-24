@@ -12,6 +12,19 @@ beforeEach(() => {
 	locale.set('en');
 });
 
+it('shows that it is connecting before the stream says anything', async () => {
+	const screen = await render(Page);
+	await expect.element(screen.getByText('Connecting…')).toBeVisible();
+});
+
+it('closes the stream when the page goes away', async () => {
+	const screen = await render(Page);
+	const [options] = mocks.connectEvents.mock.calls[0] as [EventStreamOptions];
+	expect(options.signal.aborted).toBe(false);
+	await screen.unmount();
+	expect(options.signal.aborted).toBe(true);
+});
+
 it.each<[StreamState, string]>([
 	['connecting', 'Connecting…'],
 	['connected', 'Connected'],

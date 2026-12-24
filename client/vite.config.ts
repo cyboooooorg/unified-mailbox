@@ -78,7 +78,8 @@ export default defineConfig({
 					name: 'e2e',
 					environment: 'node',
 					include: ['e2e/**/*.test.ts'],
-					testTimeout: 30_000
+					testTimeout: 30_000,
+					hookTimeout: 30_000
 				}
 			}
 		]

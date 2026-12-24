@@ -1079,7 +1079,9 @@ together.
 Run the checks as the CI does on every pull request (server format,
 clippy and tests, then the client checks, defined in `mise.toml`). The
 client dependencies must be installed first, and the browsers its tests
-run in (Chromium, Firefox and WebKit; again after an update of Playwright):
+run in (Chromium, Firefox and WebKit; again after an update of Playwright).
+On Linux, add `-- --with-deps` to also install the system packages they
+need, which asks for administrator rights:
 
 ```bash
 (cd client && npm ci && npm run browsers:install)

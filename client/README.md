@@ -28,20 +28,20 @@ Node, installed by `mise install` at the repository root (version pinned in
 
 Run from `client/`:
 
-| Script                     | What it does                                                                                |
-| -------------------------- | ------------------------------------------------------------------------------------------- |
-| `npm ci`                   | Installs the pinned dependencies.                                                           |
-| `npm run dev`              | Dev server; `/api` is proxied to `http://127.0.0.1:8000` (`API_PROXY_TARGET` changes it).   |
-| `npm run build`            | Builds the static app into `build/`, to serve with `CLIENT_DIR`.                            |
-| `npm run generate`         | Regenerates `src/lib/api/schema.d.ts` after `mise run openapi`.                             |
-| `npm run messages`         | Compiles `messages/*.json` into `src/lib/paraglide/` (also run by `prepare` and `check`).   |
-| `npm run check`            | `svelte-check` (types).                                                                     |
-| `npm run check:contract`   | Fails when `schema.d.ts` is stale.                                                          |
-| `npm run check:csp`        | Fails unless the built page has a hashed CSP without `'unsafe-inline'` (`scripts/csp.mjs`). |
-| `npm run lint`             | Prettier and ESLint.                                                                        |
-| `npm run browsers:install` | Installs the test browsers; run it again after an update of Playwright.                     |
-| `npm test`                 | Vitest: plain modules in Node, components in Chromium, Firefox and WebKit.                  |
-| `npm run test:e2e`         | Checks the built app under its CSP, in the three browsers.                                  |
+| Script                     | What it does                                                                                                                   |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `npm ci`                   | Installs the pinned dependencies.                                                                                              |
+| `npm run dev`              | Dev server; `/api` is proxied to `http://127.0.0.1:8000` (`API_PROXY_TARGET` changes it).                                      |
+| `npm run build`            | Builds the static app into `build/`, to serve with `CLIENT_DIR`.                                                               |
+| `npm run generate`         | Regenerates `src/lib/api/schema.d.ts` after `mise run openapi`.                                                                |
+| `npm run messages`         | Compiles `messages/*.json` into `src/lib/paraglide/` (also run by `prepare` and `check`).                                      |
+| `npm run check`            | `svelte-check` (types).                                                                                                        |
+| `npm run check:contract`   | Fails when `schema.d.ts` is stale.                                                                                             |
+| `npm run check:csp`        | Fails unless the built page has a hashed CSP without `'unsafe-inline'` (`scripts/csp.mjs`).                                    |
+| `npm run lint`             | Prettier and ESLint.                                                                                                           |
+| `npm run browsers:install` | Installs the test browsers; run it again after an update of Playwright. On Linux, `-- --with-deps` adds their system packages. |
+| `npm test`                 | Vitest: plain modules in Node, components in Chromium, Firefox and WebKit.                                                     |
+| `npm run test:e2e`         | Checks the built app under its CSP, in the three browsers.                                                                     |
 
 ## Layout
 
