@@ -9,6 +9,7 @@
 	"error_unsupported_media_type": "Le format de la requête n'est pas pris en charge.",
 	"error_invalid_request": "La requête est invalide.",
 	"error_internal": "Une erreur est survenue. Réessayez.",
+	"action_undo": "Annuler",
 	"app_title": "Unified Mailbox",
 	"status_loading": "Chargement…",
 	"status_unreachable": "Serveur injoignable",

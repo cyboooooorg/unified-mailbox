@@ -9,6 +9,7 @@
 	"error_unsupported_media_type": "The request format is not supported.",
 	"error_invalid_request": "The request is invalid.",
 	"error_internal": "Something went wrong. Try again.",
+	"action_undo": "Undo",
 	"app_title": "Unified Mailbox",
 	"status_loading": "Loading…",
 	"status_unreachable": "Server unreachable",

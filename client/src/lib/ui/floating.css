@@ -1,0 +1,36 @@
+/* The shape shared by Panel and Menu, whose content Bits UI places from 600 px. */
+.floating {
+	z-index: 10;
+	border-radius: var(--radius);
+	background: var(--bg);
+	box-shadow: var(--shadow);
+	overflow-y: auto;
+	overscroll-behavior: contain;
+}
+
+/* Its edge, where the shadow of a dark mode hardly shows. */
+.floating:not(.sheet) {
+	min-width: 12rem;
+	max-width: min(24rem, 100vw - 1rem);
+	max-height: var(--bits-floating-available-height, 80vh);
+	border: 1px solid var(--line);
+}
+
+.sheet {
+	position: fixed;
+	inset: auto 0 0;
+	max-height: 85%;
+	padding-bottom: env(safe-area-inset-bottom);
+	border-radius: var(--radius) var(--radius) 0 0;
+	/* The second shadow dims the page behind. */
+	box-shadow:
+		var(--shadow),
+		0 0 0 100vmax var(--scrim);
+	animation: rise 0.18s ease-out;
+}
+
+@keyframes rise {
+	from {
+		transform: translateY(100%);
+	}
+}

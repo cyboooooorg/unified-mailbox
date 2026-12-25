@@ -1,19 +1,18 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
+	import type { HTMLButtonAttributes } from 'svelte/elements';
 
-	interface Props {
+	interface Props extends Omit<HTMLButtonAttributes, 'class' | 'style'> {
 		/** `primary`: the one main action of a form or a dialog. */
 		variant?: 'primary' | 'quiet';
 		type?: 'button' | 'submit';
-		disabled?: boolean;
-		onclick?: () => void;
 		children: Snippet;
 	}
 
-	let { variant = 'quiet', type = 'button', disabled = false, onclick, children }: Props = $props();
+	let { variant = 'quiet', type = 'button', children, ...button }: Props = $props();
 </script>
 
-<button {type} {disabled} class={variant} onclick={() => onclick?.()}>
+<button {...button} {type} class={variant}>
 	{@render children()}
 </button>
 

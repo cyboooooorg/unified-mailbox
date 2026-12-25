@@ -1,0 +1,86 @@
+<script lang="ts" module>
+	export interface MenuItem {
+		label: string;
+		/** Kept in its place, so that nothing moves from one mail to another. */
+		disabled?: boolean;
+		onselect: () => void;
+	}
+</script>
+
+<script lang="ts">
+	import type { Component } from 'svelte';
+	import { DropdownMenu } from 'bits-ui';
+	import Button from './Button.svelte';
+	import IconButton from './IconButton.svelte';
+	import { narrow } from './width.svelte';
+	import './floating.css';
+
+	interface Props {
+		label: string;
+		/** Makes the button an icon button. */
+		icon?: Component<{ size?: number }>;
+		items: MenuItem[];
+	}
+
+	let { label, icon, items }: Props = $props();
+</script>
+
+{#snippet list()}
+	{#each items as item (item.label)}
+		<DropdownMenu.Item disabled={item.disabled} onSelect={item.onselect}>
+			{#snippet child({ props })}
+				<div {...props} class="item">{item.label}</div>
+			{/snippet}
+		</DropdownMenu.Item>
+	{/each}
+{/snippet}
+
+<DropdownMenu.Root>
+	<DropdownMenu.Trigger>
+		{#snippet child({ props })}
+			{#if icon}
+				<IconButton {...props} {label} {icon} />
+			{:else}
+				<Button {...props}>{label}</Button>
+			{/if}
+		{/snippet}
+	</DropdownMenu.Trigger>
+	<DropdownMenu.Portal>
+		<!-- As in Panel: a sheet cannot be inside the wrapper of Content. -->
+		{#if narrow.current}
+			<DropdownMenu.ContentStatic>
+				{#snippet child({ props })}
+					<div {...props} class="floating sheet">{@render list()}</div>
+				{/snippet}
+			</DropdownMenu.ContentStatic>
+		{:else}
+			<DropdownMenu.Content align="start" sideOffset={6} collisionPadding={8}>
+				{#snippet child({ wrapperProps, props })}
+					<div {...wrapperProps}>
+						<div {...props} class="floating">{@render list()}</div>
+					</div>
+				{/snippet}
+			</DropdownMenu.Content>
+		{/if}
+	</DropdownMenu.Portal>
+</DropdownMenu.Root>
+
+<style>
+	.item {
+		display: flex;
+		align-items: center;
+		min-height: var(--control);
+		padding: 0.375rem 1rem;
+		cursor: pointer;
+	}
+	/* Bits UI moves the focus with the pointer too: one row at most is marked. */
+	.item:focus {
+		outline: 2px solid var(--accent);
+		outline-offset: -2px;
+		background: var(--sel);
+	}
+	.item[aria-disabled='true'] {
+		opacity: 0.5;
+		cursor: default;
+	}
+</style>

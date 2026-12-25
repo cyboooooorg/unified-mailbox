@@ -21,12 +21,10 @@
 		</Tooltip.Trigger>
 		<Tooltip.Portal>
 			<Tooltip.Content sideOffset={6} collisionPadding={8}>
-				{#snippet child({ wrapperProps, props, open })}
-					{#if open}
-						<div {...wrapperProps}>
-							<div {...props} role="tooltip" class="tooltip">{text}</div>
-						</div>
-					{/if}
+				{#snippet child({ wrapperProps, props })}
+					<div {...wrapperProps}>
+						<div {...props} role="tooltip" class="tooltip">{text}</div>
+					</div>
 				{/snippet}
 			</Tooltip.Content>
 		</Tooltip.Portal>

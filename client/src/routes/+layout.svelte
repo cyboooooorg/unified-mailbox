@@ -7,6 +7,7 @@
 	import '../lib/ui/base.css';
 	import { locale } from '../lib/i18n/locale.svelte';
 	import { session } from '../lib/auth/session.svelte';
+	import { Messages } from '../lib/ui';
 	import type { LayoutProps } from './$types';
 
 	let { children }: LayoutProps = $props();
@@ -37,3 +38,4 @@
 {#if session.signedIn !== onPairPage}
 	{@render children()}
 {/if}
+<Messages />
