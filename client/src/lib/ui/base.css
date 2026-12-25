@@ -1,0 +1,79 @@
+/* The font, the sizes and the element defaults every screen starts from. */
+@import '@fontsource-variable/schibsted-grotesk/wght.css';
+
+:root {
+	/* The least height of a button, a field, a menu item, and an icon button's side. */
+	--control: 2.375rem;
+	/* What a field is written in. */
+	--field: 0.9375rem;
+	--radius: 0.375rem;
+	--small: 0.8125rem;
+}
+
+@media (max-width: 599.98px) {
+	:root {
+		--control: 2.75rem;
+		/* Safari on iOS zooms the page when a smaller field takes the focus. */
+		--field: 1rem;
+	}
+}
+
+*,
+::before,
+::after {
+	box-sizing: border-box;
+}
+
+html {
+	/* Safari on iOS enlarges some texts when the phone is turned. */
+	-webkit-text-size-adjust: 100%;
+	text-size-adjust: 100%;
+}
+
+body {
+	margin: 0;
+	background: var(--bg);
+	color: var(--ink);
+	font-family: 'Schibsted Grotesk Variable', system-ui, sans-serif;
+	font-size: 0.9375rem;
+	line-height: 1.45;
+}
+
+button,
+input,
+select {
+	color: inherit;
+	font: inherit;
+}
+
+h1,
+h2,
+p {
+	margin: 0;
+}
+
+h1 {
+	font-size: 1.625rem;
+	font-weight: 700;
+	line-height: 1.2;
+}
+
+h2 {
+	font-size: 1.125rem;
+	font-weight: 700;
+	line-height: 1.3;
+}
+
+:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	*,
+	::before,
+	::after {
+		animation: none !important;
+		transition: none !important;
+	}
+}
