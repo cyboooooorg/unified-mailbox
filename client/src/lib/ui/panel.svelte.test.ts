@@ -146,6 +146,27 @@ describe('Menu', () => {
 		await expect.element(content.Menu()).not.toBeInTheDocument();
 	});
 
+	it('rings the item reached with the keyboard', async () => {
+		await show('Menu');
+		await userEvent.keyboard('{Tab}{Enter}');
+		await expect.element(item('Move to inbox')).toHaveFocus();
+		await expect
+			.element(item('Move to inbox'))
+			.toHaveStyle({ outlineStyle: 'solid', outlineWidth: '2px' });
+	});
+
+	it('marks the current item without a ring after a press, and still with the arrows', async () => {
+		document.documentElement.dataset.palette = 'ledger';
+		document.documentElement.dataset.mode = 'light';
+		await page.viewport(390, 700);
+		await (await show('Menu')).click();
+		await expect.element(item('Move to inbox')).toHaveFocus();
+		await expect.element(item('Move to inbox')).toHaveStyle({ outlineStyle: 'none' });
+		await userEvent.keyboard('{ArrowDown}');
+		await expect.element(item('Spam')).toHaveFocus();
+		expect(getComputedStyle(item('Spam').element()).boxShadow).toContain('rgb(10, 106, 76)');
+	});
+
 	it('keeps a disabled item in its place, without effect', async () => {
 		await (await show('Menu')).click();
 		await expect.element(item('Mute')).toHaveAttribute('aria-disabled', 'true');

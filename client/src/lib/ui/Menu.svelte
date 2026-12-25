@@ -73,11 +73,17 @@
 		padding: 0.375rem 1rem;
 		cursor: pointer;
 	}
-	/* Bits UI moves the focus with the pointer too: one row at most is marked. */
+	/*
+	 * Bits UI moves the focus with the pointer too, so the ring is for the keyboard.
+	 * The bar is always there: --sel is too faint alone, and Firefox shows no ring
+	 * to someone who opens the menu with the mouse, then uses the arrows.
+	 */
 	.item:focus {
-		outline: 2px solid var(--accent);
-		outline-offset: -2px;
 		background: var(--sel);
+		box-shadow: inset 3px 0 var(--accent);
+	}
+	.item:focus-visible {
+		outline-offset: -2px;
 	}
 	.item[aria-disabled='true'] {
 		opacity: 0.5;
