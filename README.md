@@ -1078,10 +1078,13 @@ together.
 
 Run the checks as the CI does on every pull request (server format,
 clippy and tests, then the client checks, defined in `mise.toml`). The
-client dependencies must be installed first:
+client dependencies must be installed first, and the browsers its tests
+run in (Chromium, Firefox and WebKit; again after an update of Playwright).
+On Linux, add `-- --with-deps` to also install the system packages they
+need, which asks for administrator rights:
 
 ```bash
-(cd client && npm ci)
+(cd client && npm ci && npm run browsers:install)
 mise run ci
 ```
 
@@ -1118,7 +1121,8 @@ The dev server proxies `/api` to `http://127.0.0.1:8000`; set
 `API_PROXY_TARGET` to use another server. Start the server first. The
 CI fails while `schema.d.ts` is stale, and checks that the built
 `index.html` carries a hashed Content-Security-Policy without
-`'unsafe-inline'` (`npm run check:contract`, `npm run check:csp`).
+`'unsafe-inline'`, whose only allowed style attribute is the one of
+SvelteKit's route announcer (`npm run check:contract`, `npm run check:csp`).
 
 ## License
 

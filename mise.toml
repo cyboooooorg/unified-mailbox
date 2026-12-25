@@ -16,7 +16,7 @@ run = [
 ]
 
 [tasks."ci:client"]
-description = "Check the client (run `npm ci` in client/ first)"
+description = "Check the client (run `npm ci` and `npm run browsers:install` in client/ first)"
 dir = "{{config_root}}/client"
 run = [
   "npm run check:contract",
@@ -25,6 +25,7 @@ run = [
   "npm test",
   "npm run build",
   "npm run check:csp",
+  "npm run test:e2e",
 ]
 
 [tasks.openapi]

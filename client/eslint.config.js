@@ -47,5 +47,18 @@ export default defineConfig(
 		// Override or add rule settings here, such as:
 		// 'svelte/button-has-type': 'error'
 		rules: {}
+	},
+	{
+		// The CSP blocks a style attribute; Svelte applies a style: directive from script.
+		files: ['**/*.svelte'],
+		rules: {
+			'no-restricted-syntax': [
+				'error',
+				{
+					selector: 'SvelteAttribute[key.name="style"], SvelteShorthandAttribute[key.name="style"]',
+					message: 'The CSP blocks style attributes: use a style: directive.'
+				}
+			]
+		}
 	}
 );

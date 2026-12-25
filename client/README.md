@@ -11,8 +11,13 @@ running jobs, and the state of the event stream). An unpaired browser is sent
 to `/pair`, a paired one away from it. Styling is plain CSS in component
 `<style>` blocks, kept minimal until the first screens follow
 [the visual style](../docs/superpowers/specs/2026-12-24-ui-style-design.md):
-the Content-Security-Policy has no `style-src`, so there is no `style=`
-attribute and no injected style.
+the Content-Security-Policy has no `style-src`, so there is no
+literal `style=` attribute (ESLint refuses it) and no injected style.
+`style:` directives work, since Svelte applies them from script. The one
+exception is the attribute of SvelteKit's route announcer, which
+`style-src-attr` allows by its hash; when an update of SvelteKit changes the
+attribute, `npm run check:csp` fails and gives the new hash to put in
+`vite.config.ts`.
 
 ## Prerequisites
 
@@ -23,18 +28,20 @@ Node, installed by `mise install` at the repository root (version pinned in
 
 Run from `client/`:
 
-| Script                   | What it does                                                                              |
-| ------------------------ | ----------------------------------------------------------------------------------------- |
-| `npm ci`                 | Installs the pinned dependencies.                                                         |
-| `npm run dev`            | Dev server; `/api` is proxied to `http://127.0.0.1:8000` (`API_PROXY_TARGET` changes it). |
-| `npm run build`          | Builds the static app into `build/`, to serve with `CLIENT_DIR`.                          |
-| `npm run generate`       | Regenerates `src/lib/api/schema.d.ts` after `mise run openapi`.                           |
-| `npm run messages`       | Compiles `messages/*.json` into `src/lib/paraglide/` (also run by `prepare` and `check`). |
-| `npm run check`          | `svelte-check` (types).                                                                   |
-| `npm run check:contract` | Fails when `schema.d.ts` is stale.                                                        |
-| `npm run check:csp`      | Fails unless the built page has a hashed CSP without `'unsafe-inline'`.                   |
-| `npm run lint`           | Prettier and ESLint.                                                                      |
-| `npm test`               | Vitest.                                                                                   |
+| Script                     | What it does                                                                                                                   |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `npm ci`                   | Installs the pinned dependencies.                                                                                              |
+| `npm run dev`              | Dev server; `/api` is proxied to `http://127.0.0.1:8000` (`API_PROXY_TARGET` changes it).                                      |
+| `npm run build`            | Builds the static app into `build/`, to serve with `CLIENT_DIR`.                                                               |
+| `npm run generate`         | Regenerates `src/lib/api/schema.d.ts` after `mise run openapi`.                                                                |
+| `npm run messages`         | Compiles `messages/*.json` into `src/lib/paraglide/` (also run by `prepare` and `check`).                                      |
+| `npm run check`            | `svelte-check` (types).                                                                                                        |
+| `npm run check:contract`   | Fails when `schema.d.ts` is stale.                                                                                             |
+| `npm run check:csp`        | Fails unless the built page has a hashed CSP without `'unsafe-inline'` (`scripts/csp.mjs`).                                    |
+| `npm run lint`             | Prettier and ESLint.                                                                                                           |
+| `npm run browsers:install` | Installs the test browsers; run it again after an update of Playwright. On Linux, `-- --with-deps` adds their system packages. |
+| `npm test`                 | Vitest: plain modules in Node, components in Chromium, Firefox and WebKit.                                                     |
+| `npm run test:e2e`         | Checks the built app under its CSP, in the three browsers.                                                                     |
 
 ## Layout
 
@@ -45,6 +52,20 @@ Run from `client/`:
 - `src/lib/events/`: the event stream reader.
 - `src/lib/status/`: keeps the job and device lists right while a load and the
   event stream race (drops older responses, replays the events a load missed).
+
+## Tests
+
+- `*.test.ts`: plain modules, run in Node.
+- `*.svelte.test.ts`: components, run by Vitest's browser mode in headless
+  Chromium, Firefox and WebKit. A real browser is needed for focus and
+  placement. `$app/*` modules, the API and the session are replaced with
+  `vi.mock`; `getByText` matches the whole text.
+- `e2e/*.test.ts`: the built app, served with a fake API (`e2e/serve.ts`) and
+  driven by Playwright in the three browsers. This is where the real policy
+  applies: a test collects the CSP violations of the page. Run
+  `npm run build` first.
+
+`npx vitest --project unit` or `--project browser` runs one kind.
 
 ## API client and session
 

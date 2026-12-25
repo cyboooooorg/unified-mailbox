@@ -87,9 +87,10 @@ them.
 `mise run ci` runs what the pipeline runs, defined in `mise.toml`: the
 server (format, clippy and tests, task `ci:server`) and the client
 (contract, `svelte-check`, lint, tests, build and CSP checks, task
-`ci:client`). Run `npm ci` in `client/` first, then `mise run ci` before
-every pull request, from anywhere in the repository. Tools, Node
-included, are pinned in `mise.toml`.
+`ci:client`). Run `npm ci` and `npm run browsers:install` (the browsers of
+the component tests) in `client/` first, then `mise run ci` before every
+pull request, from anywhere in the repository. Tools, Node included, are
+pinned in `mise.toml`.
 
 ## Tests
 
