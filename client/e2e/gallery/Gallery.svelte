@@ -84,7 +84,7 @@
 				items={[
 					{ label: 'Move to inbox', onselect: () => messages.show('Moved.') },
 					{ label: 'Mute the conversation', disabled: true, onselect: () => {} },
-					{ label: 'Leave out of statistics', onselect: () => messages.show('Left out.') }
+					{ label: 'Remove the account…', onselect: () => (dialogOpen = true) }
 				]}
 			/>
 		</div>

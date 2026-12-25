@@ -17,6 +17,21 @@ async function store(page: Page, appearance: Record<string, string>) {
 	}, JSON.stringify(appearance));
 }
 
+/** Nothing is cut at the right, and the page does not scroll sideways. */
+async function expectNothingWider(page: Page) {
+	const wider = await page.evaluate(() =>
+		[...document.querySelectorAll('body *')]
+			.filter((element) => element.getBoundingClientRect().right > window.innerWidth)
+			.map((element) => element.outerHTML.slice(0, 80))
+	);
+	expect(wider).toEqual([]);
+	const [scroll, client] = await page.evaluate(() => [
+		document.documentElement.scrollWidth,
+		document.documentElement.clientWidth
+	]);
+	expect(scroll).toBe(client);
+}
+
 const mode = (page: Page) => page.evaluate(() => document.documentElement.dataset.mode);
 
 eachBrowser('the appearance is applied without the app', async (page, violations) => {
@@ -63,17 +78,7 @@ eachBrowser('everything fits a small phone, in French and twice as large', async
 	await page.evaluate(() => {
 		document.documentElement.style.fontSize = '200%';
 	});
-	const wider = await page.evaluate(() =>
-		[...document.querySelectorAll('body *')]
-			.filter((element) => element.getBoundingClientRect().right > window.innerWidth)
-			.map((element) => element.outerHTML.slice(0, 80))
-	);
-	expect(wider).toEqual([]);
-	const [scroll, client] = await page.evaluate(() => [
-		document.documentElement.scrollWidth,
-		document.documentElement.clientWidth
-	]);
-	expect(scroll).toBe(client);
+	await expectNothingWider(page);
 
 	// The bar stays at the bottom, and the end of the page can be read above it.
 	const place = async () => (await page.getByRole('navigation').boundingBox())!;
@@ -84,4 +89,15 @@ eachBrowser('everything fits a small phone, in French and twice as large', async
 	const end = (await page.getByRole('main').boundingBox())!;
 	expect(end.y + end.height).toBeLessThanOrEqual((await place()).y);
 	expect((await place()).y).toBeLessThan(740);
+});
+
+eachBrowser('pairing fits it too', async (page) => {
+	await page.addInitScript(() => localStorage.setItem('PARAGLIDE_LOCALE', 'fr'));
+	await page.setViewportSize({ width: 360, height: 740 });
+	await page.goto(app.url);
+	await page.getByRole('heading', { name: 'Associer cet appareil' }).waitFor();
+	await page.evaluate(() => {
+		document.documentElement.style.fontSize = '200%';
+	});
+	await expectNothingWider(page);
 });

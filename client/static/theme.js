@@ -67,6 +67,12 @@
 	}
 
 	deviceIsDark.addEventListener('change', apply);
+	// Another tab changed it. No key: the whole storage was emptied.
+	addEventListener('storage', (event) => {
+		if (event.key !== KEY && event.key !== null) return;
+		appearance = clean(read());
+		apply();
+	});
 	apply();
 
 	window.unifiedMailboxTheme = {

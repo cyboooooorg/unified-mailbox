@@ -5,6 +5,7 @@ import { page, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import './tokens.css';
 import './base.css';
+import MenuFixture from './fixtures/MenuFixture.svelte';
 import { Menu, Panel } from './index';
 
 const children = createRawSnippet(() => ({ render: () => '<p>Unread only</p>' }));
@@ -141,7 +142,7 @@ describe('Menu', () => {
 		await userEvent.keyboard('{ArrowDown}');
 		await expect.element(item('Spam')).toHaveFocus();
 		await userEvent.keyboard('{Enter}');
-		expect(onselect.spam).toHaveBeenCalledOnce();
+		await vi.waitFor(() => expect(onselect.spam).toHaveBeenCalledOnce());
 		expect(onselect.move).not.toHaveBeenCalled();
 		await expect.element(content.Menu()).not.toBeInTheDocument();
 	});
@@ -183,5 +184,20 @@ describe('Menu', () => {
 		await (await show('Menu')).click();
 		await expect.element(item('Spam')).toBeVisible();
 		expect(item('Spam').element().getBoundingClientRect().height).toBeGreaterThanOrEqual(height);
+	});
+
+	it.each([1000, 390])('at %i px wide, opens above the dialog it is in', async (width) => {
+		await page.viewport(width, 700);
+		const onselect = vi.fn();
+		await render(MenuFixture, { onselect });
+		await page.getByRole('button', { name: 'More actions' }).click();
+		await item('Confirm spam').click();
+		await page.getByRole('button', { name: 'Folder' }).click();
+		await expect.element(item('Archive')).toBeVisible();
+		await vi.waitFor(() => {
+			const { left, top, width, height } = item('Archive').element().getBoundingClientRect();
+			const above = document.elementFromPoint(left + width / 2, top + height / 2);
+			expect(item('Archive').element().contains(above)).toBe(true);
+		});
 	});
 });

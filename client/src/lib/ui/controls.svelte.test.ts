@@ -98,6 +98,13 @@ describe('TextField', () => {
 });
 
 describe('Select', () => {
+	it('is large enough on a phone for Safari not to zoom the page', async () => {
+		await page.viewport(390, 700);
+		const props = { label: 'Mode', value: 'light', options, onchange: vi.fn() };
+		const screen = await render(Select, props);
+		await expect.element(screen.getByLabelText('Mode')).toHaveStyle({ fontSize: '16px' });
+	});
+
 	it('gives the chosen value', async () => {
 		const onchange = vi.fn();
 		const screen = await render(Select, { label: 'Mode', value: 'light', options, onchange });
@@ -165,6 +172,21 @@ describe('Checkbox', () => {
 		await expect.element(box).toHaveStyle({ borderTopColor: MUTE });
 		await userEvent.keyboard('{Tab} ');
 		await expect.element(box).toBeChecked();
+	});
+
+	it('gives its state back', async () => {
+		const state = $state({ checked: false });
+		await render(Checkbox, {
+			label: 'Hide spam',
+			get checked() {
+				return state.checked;
+			},
+			set checked(value) {
+				state.checked = value;
+			}
+		});
+		await userEvent.keyboard('{Tab} ');
+		expect(state.checked).toBe(true);
 	});
 
 	it('does not change when disabled', async () => {

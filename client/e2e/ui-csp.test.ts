@@ -62,3 +62,58 @@ eachBrowser('the policy is the one that refuses a style attribute', async (page,
 	});
 	expect(await violations()).toEqual(['style-src-attr: inline']);
 });
+
+eachBrowser(
+	'a finger beside a sheet closes it, and presses nothing behind',
+	async (page) => {
+		await page.goto(gallery.url);
+		// "Save" is behind what the sheet dims, and shows a message when pressed.
+		const save = (await button(page, 'Save').boundingBox())!;
+		for (const [opener, role] of [
+			['Filters', 'dialog'],
+			['More actions', 'menu']
+		] as const) {
+			await button(page, opener).tap();
+			const sheet = page.getByRole(role);
+			await sheet.waitFor();
+			await page.touchscreen.tap(save.x + save.width / 2, save.y + save.height / 2);
+			await sheet.waitFor({ state: 'detached' });
+			expect(await page.getByRole('status').textContent()).not.toContain('Saved.');
+		}
+		// The page answers again.
+		await button(page, 'Save').tap();
+		await page.getByText('Saved.').waitFor();
+	},
+	{ hasTouch: true, viewport: { width: 390, height: 800 } }
+);
+
+eachBrowser(
+	'a sheet does not move for someone who asked for less motion',
+	async (page) => {
+		await page.goto(gallery.url);
+		await button(page, 'Filters').click();
+		const sheet = page.getByRole('dialog', { name: 'Filters' });
+		await sheet.waitFor();
+		const animation = () => sheet.evaluate((element) => getComputedStyle(element).animationName);
+		expect(await animation()).toBe('none');
+		await page.emulateMedia({ reducedMotion: 'no-preference' });
+		expect(await animation()).not.toBe('none');
+	},
+	{ reducedMotion: 'reduce', viewport: { width: 390, height: 800 } }
+);
+
+eachBrowser('a dialog opened from a menu with the keyboard has the focus', async (page) => {
+	await page.goto(gallery.url);
+	await button(page, 'More actions').focus();
+	await page.keyboard.press('Enter');
+	await page.getByRole('menuitem', { name: 'Move to inbox' }).and(page.locator(':focus')).waitFor();
+	await page.keyboard.press('ArrowDown');
+	const item = page.getByRole('menuitem', { name: 'Remove the account…' });
+	await item.and(page.locator(':focus')).waitFor();
+	await page.keyboard.press('Enter');
+	const dialog = page.getByRole('dialog', { name: 'Remove the account?' });
+	await dialog.waitFor();
+	// The menu gives the focus back as it closes: only what holds after that counts.
+	await page.waitForTimeout(300);
+	expect(await dialog.evaluate((element) => element.contains(document.activeElement))).toBe(true);
+});

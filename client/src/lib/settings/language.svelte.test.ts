@@ -34,3 +34,13 @@ it('says that the server refused, and shows the language kept', async () => {
 		.toHaveTextContent('Something went wrong. Try again.');
 	await expect.element(select).toHaveValue('en');
 });
+
+it('forgets the error once a choice is accepted', async () => {
+	mocks.choose.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+	const screen = await render(LanguageSection);
+	const select = screen.getByLabelText('Language of the interface');
+	await userEvent.selectOptions(select, 'Français');
+	await expect.element(screen.getByRole('alert')).toBeVisible();
+	await userEvent.selectOptions(select, 'Français');
+	await expect.element(screen.getByRole('alert')).not.toBeInTheDocument();
+});

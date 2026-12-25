@@ -1,8 +1,10 @@
 import { createRawSnippet } from 'svelte';
 import { beforeEach, expect, it, vi } from 'vitest';
+import { page as browserPage } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import { locale } from '../lib/i18n/locale.svelte';
 import { runThemeScript } from '../lib/theme/script';
+import { messages } from '../lib/ui';
 import Layout from './+layout.svelte';
 
 const mocks = vi.hoisted(() => ({
@@ -71,4 +73,18 @@ it('shows no navigation on the pairing page', async () => {
 	const screen = await open('/pair', false);
 	await expect.element(screen.getByText('The page')).toBeVisible();
 	await expect.element(screen.getByRole('navigation')).not.toBeInTheDocument();
+});
+
+it('shows the messages, above the navigation of a phone', async () => {
+	await browserPage.viewport(390, 700);
+	const screen = await open('/settings', true);
+	messages.show('Saved.');
+	await expect.element(screen.getByRole('status')).toHaveTextContent('Saved.');
+	const message = screen.getByRole('status').element().firstElementChild!;
+	const bar = screen.getByRole('navigation').element();
+	expect(message.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+		bar.getBoundingClientRect().top
+	);
+	messages.hide();
+	await browserPage.viewport(1000, 700);
 });

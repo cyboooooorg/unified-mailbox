@@ -23,11 +23,18 @@
 	}
 
 	let { label, icon, items }: Props = $props();
+
+	let open = $state(false);
+
+	/** Once the menu has given the focus back, so that a dialog opened by the item keeps it. */
+	function select(item: MenuItem) {
+		setTimeout(item.onselect);
+	}
 </script>
 
 {#snippet list()}
 	{#each items as item (item.label)}
-		<DropdownMenu.Item disabled={item.disabled} onSelect={item.onselect}>
+		<DropdownMenu.Item disabled={item.disabled} onSelect={() => select(item)}>
 			{#snippet child({ props })}
 				<div {...props} class="item">{item.label}</div>
 			{/snippet}
@@ -35,7 +42,7 @@
 	{/each}
 {/snippet}
 
-<DropdownMenu.Root>
+<DropdownMenu.Root bind:open>
 	<DropdownMenu.Trigger>
 		{#snippet child({ props })}
 			{#if icon}
@@ -48,6 +55,7 @@
 	<DropdownMenu.Portal>
 		<!-- As in Panel: a sheet cannot be inside the wrapper of Content. -->
 		{#if narrow.current}
+			{#if open}<div class="sheet-scrim"></div>{/if}
 			<DropdownMenu.ContentStatic>
 				{#snippet child({ props })}
 					<div {...props} class="floating sheet">{@render list()}</div>

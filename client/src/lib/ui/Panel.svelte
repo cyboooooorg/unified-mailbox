@@ -32,7 +32,8 @@
 	<Popover.Portal>
 		<!-- The wrapper of Content has a transform: a sheet inside could not be fixed to the window. -->
 		{#if narrow.current}
-			<Popover.ContentStatic aria-label={label}>
+			{#if open}<div class="sheet-scrim"></div>{/if}
+			<Popover.ContentStatic aria-label={label} preventScroll>
 				{#snippet child({ props })}
 					<div {...props} class="floating sheet panel">{@render children()}</div>
 				{/snippet}

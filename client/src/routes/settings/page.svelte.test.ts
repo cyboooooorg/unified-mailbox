@@ -1,8 +1,9 @@
-import { beforeEach, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
 import type { components } from '../../lib/api/schema';
 import type { EventStreamOptions, StreamState } from '../../lib/events/stream';
 import { locale } from '../../lib/i18n/locale.svelte';
+import '../../lib/ui/tokens.css';
 import { runThemeScript } from '../../lib/theme/script';
 import Page from './+page.svelte';
 
@@ -84,15 +85,62 @@ it('marks the device that is used, and only that one', async () => {
 	await expect.element(device('Phone')).not.toMatchTextContent(/This device/);
 });
 
-it('shows what it could load when a part fails', async () => {
-	delete answers['/api/v1/devices'];
-	const screen = await connected();
+it('has its four sections', async () => {
+	const screen = await render(Page);
 	const part = (name: string) => screen.getByRole('region', { name });
-	await expect.element(part('Devices').getByText('Server unreachable')).toBeVisible();
-	await expect.element(part('System status').getByText('No running job.')).toBeVisible();
+	for (const name of ['Mode', 'Palette', 'Density']) {
+		await expect.element(part('Appearance').getByRole('group', { name })).toBeVisible();
+	}
 	await expect
-		.element(part('System status').getByText('Status: Operational, version 1.2.3'))
-		.toBeVisible();
+		.element(part('Language').getByLabelText('Language of the interface'))
+		.toHaveValue('en');
+	await expect.element(part('Devices')).toBeVisible();
+	await expect.element(part('System status')).toBeVisible();
+});
+
+describe('when a part fails, the others show', () => {
+	const PARTS = [
+		['/api/v1/devices', 'Devices', 'Phone'],
+		['/api/v1/health', 'System status', 'Status: Operational, version 1.2.3'],
+		['/api/v1/jobs', 'System status', 'No running job.']
+	] as const;
+
+	it.each(PARTS)('%s', async (failing, section) => {
+		delete answers[failing];
+		const screen = await connected();
+		const part = (name: string) => screen.getByRole('region', { name });
+		await expect.element(part(section).getByText('Server unreachable')).toBeVisible();
+		expect(screen.getByText('Server unreachable').elements()).toHaveLength(1);
+		for (const [path, name, text] of PARTS) {
+			const shown = expect.element(part(name).getByText(text));
+			if (path === failing) await shown.not.toBeInTheDocument();
+			else await shown.toBeVisible();
+		}
+	});
+});
+
+it('says that the server fails when it answers an error', async () => {
+	answers['/api/v1/health'] = undefined;
+	const screen = await connected();
+	await expect.element(screen.getByText('Server unreachable')).toBeVisible();
+});
+
+it('tightens the lists when compact', async () => {
+	const screen = await connected();
+	const phone = screen.getByRole('listitem').filter({ hasText: 'Tablet' });
+	document.documentElement.dataset.density = 'airy';
+	await expect.element(phone).toHaveStyle({ paddingTop: '12px' });
+	document.documentElement.dataset.density = 'compact';
+	await expect.element(phone).toHaveStyle({ paddingTop: '7px' });
+});
+
+it('shows a job whose total is not known', async () => {
+	answers['/api/v1/jobs'] = [
+		{ id: 7, kind: 'invented', status: 'running', done: 12, total: null, failed: 0 }
+	];
+	const screen = await connected();
+	await expect.element(screen.getByText('invented: 12', { exact: true })).toBeVisible();
+	await expect.element(screen.getByText(/failed/)).not.toBeInTheDocument();
 });
 
 it('shows a running job, and how many of its mails failed', async () => {

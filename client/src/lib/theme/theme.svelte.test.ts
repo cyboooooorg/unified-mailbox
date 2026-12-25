@@ -109,3 +109,18 @@ it('tells the browser which colours to use', async () => {
 	expect(root.style.colorScheme).toBe('light');
 	expect(themeColors()).toEqual(['#ffffff']);
 });
+
+it.each([
+	['key', KEY],
+	['whole storage', null]
+])('follows another tab that changed the %s', async (_, key) => {
+	await openPage();
+	const other: Appearance = { mode: 'dark', palette: 'ledger', density: 'compact' };
+	localStorage.setItem(KEY, JSON.stringify(other));
+	window.dispatchEvent(new StorageEvent('storage', { key }));
+	expect(theme.appearance).toEqual(other);
+	expect(root.dataset.mode).toBe('dark');
+	// So a later choice here does not undo the one made there.
+	theme.set({ palette: 'indigo' });
+	expect(JSON.parse(localStorage.getItem(KEY) ?? '')).toEqual({ ...other, palette: 'indigo' });
+});

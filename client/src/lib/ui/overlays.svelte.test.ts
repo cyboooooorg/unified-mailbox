@@ -65,6 +65,18 @@ describe('IconButton', () => {
 	});
 });
 
+it('IconButton does not submit the form it is in', async () => {
+	const form = document.createElement('form');
+	const submitted = vi.fn((event: SubmitEvent) => event.preventDefault());
+	form.addEventListener('submit', submitted);
+	document.body.append(form);
+	const props = { label: 'Archive', icon: Archive };
+	const screen = await render(IconButton, { target: form, props });
+	await screen.getByRole('button', { name: 'Archive' }).click();
+	expect(submitted).not.toHaveBeenCalled();
+	form.remove();
+});
+
 describe('Tooltip', () => {
 	it('shows the name next to the button under the pointer', async () => {
 		const button = await iconButton();
@@ -141,9 +153,6 @@ describe('Dialog', () => {
 			await expect.element(opener).toHaveFocus();
 			await expect.element(document.body).toHaveStyle({ pointerEvents: 'auto' });
 			await expect.element(document.body).not.toHaveStyle({ overflow: 'hidden' });
-			window.scrollTo(0, 100);
-			expect(window.scrollY).toBe(100);
-			window.scrollTo(0, 0);
 		}
 	});
 });

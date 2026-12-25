@@ -1,4 +1,11 @@
-import { chromium, firefox, webkit, type Browser, type Page } from 'playwright';
+import {
+	chromium,
+	firefox,
+	webkit,
+	type Browser,
+	type BrowserContextOptions,
+	type Page
+} from 'playwright';
 import { afterAll, beforeAll, describe, it } from 'vitest';
 
 const ENGINES = { chromium, firefox, webkit };
@@ -12,7 +19,8 @@ export type Violations = () => Promise<string[]>;
  */
 export function eachBrowser(
 	name: string,
-	run: (page: Page, violations: Violations) => Promise<void>
+	run: (page: Page, violations: Violations) => Promise<void>,
+	options: BrowserContextOptions = {}
 ): void {
 	describe.concurrent.each(Object.entries(ENGINES))(`${name} (%s)`, (_, engine) => {
 		let browser: Browser;
@@ -22,7 +30,7 @@ export function eachBrowser(
 		afterAll(() => browser.close());
 
 		it('passes', async () => {
-			const page = await browser.newPage({ locale: 'en-US' });
+			const page = await browser.newPage({ locale: 'en-US', ...options });
 			page.setDefaultTimeout(10_000);
 			const seen: string[] = [];
 			await page.exposeFunction('reportViolation', (violation: string) => {

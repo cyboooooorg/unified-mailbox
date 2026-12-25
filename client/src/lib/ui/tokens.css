@@ -4,7 +4,7 @@
  * A component uses these variables only, never a literal colour.
  */
 
-/* Also what shows if theme.js did not run. */
+/* Also the colours of a root without attributes, as in a component's test. */
 :root,
 :root[data-palette='highlighter'][data-mode='light'] {
 	--bg: #ffffff;

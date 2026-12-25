@@ -53,19 +53,21 @@
 <style>
 	[role='status'] {
 		position: fixed;
-		z-index: 15;
+		z-index: 28;
 		right: 0;
 		bottom: calc(1rem + var(--bottom-bar, 0px) + env(safe-area-inset-bottom));
 		left: 0;
 		display: grid;
+		grid-template-columns: minmax(0, max-content);
 		justify-content: center;
 		padding: 0 1rem;
 		pointer-events: none;
 	}
 	.message {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
-		gap: 1rem;
+		gap: 0.25rem 1rem;
 		min-height: 3.25rem;
 		padding: 0.375rem 0.5rem 0.375rem 1rem;
 		border: 1px solid var(--line);
@@ -75,6 +77,8 @@
 		pointer-events: auto;
 	}
 	span {
+		min-width: 0;
 		padding-right: 0.5rem;
+		overflow-wrap: anywhere;
 	}
 </style>

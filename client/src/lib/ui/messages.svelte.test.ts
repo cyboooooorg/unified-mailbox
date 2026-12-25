@@ -5,6 +5,7 @@ import { render } from 'vitest-browser-svelte';
 import './tokens.css';
 import './base.css';
 import { locale } from '../i18n/locale.svelte';
+import DialogFixture from './fixtures/DialogFixture.svelte';
 import { MESSAGE_MS, Messages, messages } from './index';
 
 beforeEach(async () => {
@@ -97,7 +98,9 @@ it('waits while Undo has the focus', () => {
 	expect(region().element().textContent).toContain('Archived.');
 	button.blur();
 	flushSync();
-	wait(MESSAGE_MS);
+	wait(7900);
+	expect(region().element().textContent).toContain('Archived.');
+	wait(100);
 	expect(region().element().textContent?.trim()).toBe('');
 });
 
@@ -108,4 +111,45 @@ it('does not wait for a button that a second message took away', () => {
 	show('Saved.');
 	wait(MESSAGE_MS);
 	expect(region().element().textContent?.trim()).toBe('');
+});
+
+it('lets the next message go after a press on Undo', async () => {
+	show('Archived.', { undo: vi.fn() });
+	await undoButton().click();
+	show('Saved.');
+	wait(MESSAGE_MS);
+	expect(region().element().textContent?.trim()).toBe('');
+});
+
+it('says the same text twice', () => {
+	show('Archived.');
+	const first = page.getByText('Archived.').element();
+	show('Archived.');
+	expect(page.getByText('Archived.').element()).not.toBe(first);
+});
+
+it('keeps a long text and Undo inside a small phone, twice as large', async () => {
+	await page.viewport(360, 700);
+	document.documentElement.style.fontSize = '200%';
+	try {
+		show(`https://example.org/${'long'.repeat(30)}`, { undo: vi.fn() });
+		for (const element of [undoButton().element(), region().element().firstElementChild!]) {
+			const { left, right } = element.getBoundingClientRect();
+			expect(left).toBeGreaterThanOrEqual(0);
+			expect(right).toBeLessThanOrEqual(360);
+		}
+	} finally {
+		document.documentElement.style.fontSize = '';
+	}
+});
+
+it('can be undone while a dialog is open', async () => {
+	const undo = vi.fn();
+	const screen = await render(DialogFixture);
+	await screen.getByRole('button', { name: 'Remove' }).click();
+	await expect.element(page.getByRole('dialog')).toBeVisible();
+	show('Archived.', { undo });
+	// Hidden from the accessibility tree by the dialog, but on screen.
+	await page.getByRole('button', { name: 'Undo', includeHidden: true }).click();
+	expect(undo).toHaveBeenCalledOnce();
 });

@@ -1,6 +1,10 @@
-/* The shape shared by Panel and Menu, whose content Bits UI places from 600 px. */
+/*
+ * The shape shared by Panel and Menu, whose content Bits UI places from 600 px.
+ * What floats, from back to front: navigation 5, dialog 20, menu and panel 25, message 28,
+ * tooltip 30. A menu can be in a dialog, and a message can be undone over one.
+ */
 .floating {
-	z-index: 10;
+	z-index: 25;
 	border-radius: var(--radius);
 	background: var(--bg);
 	box-shadow: var(--shadow);
@@ -22,11 +26,19 @@
 	max-height: 85%;
 	padding-bottom: env(safe-area-inset-bottom);
 	border-radius: var(--radius) var(--radius) 0 0;
-	/* The second shadow dims the page behind. */
-	box-shadow:
-		var(--shadow),
-		0 0 0 100vmax var(--scrim);
 	animation: rise 0.18s ease-out;
+}
+
+/*
+ * Behind a sheet: takes the press that closes it. Bits UI stops the pointer on the body,
+ * and Safari sends no click for a finger on nothing.
+ */
+.sheet-scrim {
+	position: fixed;
+	z-index: 25;
+	inset: 0;
+	background: var(--scrim);
+	pointer-events: auto;
 }
 
 @keyframes rise {

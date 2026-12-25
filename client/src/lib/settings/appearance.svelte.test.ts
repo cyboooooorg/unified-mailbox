@@ -26,6 +26,21 @@ it.each([
 	await expect.element(radio).toBeChecked();
 });
 
+it('goes back to the defaults', async () => {
+	const stored = { mode: 'dark', palette: 'indigo', density: 'compact' };
+	localStorage.setItem('unified-mailbox.appearance', JSON.stringify(stored));
+	await runThemeScript();
+	const screen = await render(AppearanceSection);
+	for (const name of ['Same as the device', 'Highlighter', 'Airy']) {
+		await screen.getByRole('radio', { name }).click();
+	}
+	expect(JSON.parse(localStorage.getItem('unified-mailbox.appearance') ?? '')).toEqual({
+		mode: 'device',
+		palette: 'highlighter',
+		density: 'airy'
+	});
+});
+
 it('opens on the stored choice', async () => {
 	localStorage.setItem(
 		'unified-mailbox.appearance',

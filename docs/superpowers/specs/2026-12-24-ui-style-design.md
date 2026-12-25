@@ -119,15 +119,20 @@ counting `securitypolicyviolation` events:
 A second page confirmed the hash: the hashed attribute applied, another
 `style` attribute and an injected `<style>` stayed blocked.
 
-Not checked, to do while building the foundations:
+Checked while building the foundations (#201), in Playwright's Chromium,
+Firefox and WebKit on Linux, under the app's own policy
+(`client/e2e/ui-csp.test.ts`):
 
-- Firefox, Safari, and the iOS and Android web views;
-- the tooltip's position: it was at the top left corner when measured,
-  the menu, popover and select were placed correctly;
-- closing a dialog: Bits UI's scroll lock had a CSP bug
-  ([#1995](https://github.com/huntabyte/bits-ui/issues/1995)), with a fix
-  merged in October 2026. The trial saw no violation, but a test must
-  open and close one.
+- dialog, menu, panel, tooltip and message: no violation;
+- the tooltip's position: next to its button. The top left corner of the
+  first trial was not seen again;
+- closing a dialog: the page scrolls and answers again. Bits UI's scroll
+  lock had a CSP bug
+  ([#1995](https://github.com/huntabyte/bits-ui/issues/1995)), fixed
+  since its version 2.19.3.
+
+Still not checked: Safari itself on macOS and iOS, the iOS and Android
+web views (#58), and engines as old as iOS 16.
 
 ## Design
 
@@ -160,6 +165,10 @@ Every text pair above reaches at least 5.4:1 (WCAG AA asks 4.5:1).
 of its state: checkbox and search field borders use `--mute`. The focus
 ring is `--accent`, and `--on-hl` on the highlighter, where `--accent`
 would not show in dark mode.
+
+Three more variables have no colour of a palette: `--shadow`, `--scrim`
+(what dims the page behind a dialog or a sheet) and `--row-y`, the space
+above and below a list row (`0.75rem` airy, `0.4375rem` compact).
 
 A tag's colour is chosen by the user, so it is never a text colour nor
 the only sign: it fills a dot, next to the tag's name in `--mute`. It is
@@ -208,6 +217,10 @@ Unread is bold plus the "unread" state for assistive technology.
   19 px.
 - An action used often is an icon button: 38 px on a computer, 44 px on a
   phone. It always has an accessible name, and a tooltip on a computer.
+- Buttons, fields, navigation and menu items are at least as tall as an
+  icon button.
+- A field is written in 16 px on a phone: Safari on iOS zooms the page
+  when a smaller one takes the focus.
 - Text stays on navigation, on rare actions (in the menus), and on the
   main button of a form or dialog.
 - A toggle (lock) shows its state with `aria-pressed` and another icon
@@ -348,7 +361,8 @@ theme.
 | Selection | Archive, read or unread, lock, trash, and in its "…" menu: move to inbox, spam, snooze |
 
 - An action that can be undone applies at once and shows a message with
-  Undo for 8 seconds (Mailbot's delay). One that cannot, asks first.
+  Undo for 8 seconds (Mailbot's delay). One that cannot, asks first. The
+  time stops while the pointer or the focus is on the message.
 - An action that does not apply to a mail is disabled, in the menu as
   among the icon buttons: nothing moves from one mail to another.
 
