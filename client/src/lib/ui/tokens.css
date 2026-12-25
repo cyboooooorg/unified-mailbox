@@ -1,12 +1,13 @@
 /*
  * The tokens of the visual style (docs/superpowers/specs/2026-12-24-ui-style-design.md).
- * static/theme.js sets data-palette, data-mode and data-density on the root.
+ * static/theme.js sets data-palette, data-mode and data-density on the root. An element
+ * that carries the first two shows another palette, as the choice of colours does.
  * A component uses these variables only, never a literal colour.
  */
 
 /* Also the colours of a root without attributes, as in a component's test. */
 :root,
-:root[data-palette='highlighter'][data-mode='light'] {
+[data-palette='highlighter'][data-mode='light'] {
 	--bg: #ffffff;
 	--ink: #17171a;
 	--mute: #62626b;
@@ -18,7 +19,7 @@
 	--on-hl: #17171a;
 }
 
-:root[data-palette='highlighter'][data-mode='dark'] {
+[data-palette='highlighter'][data-mode='dark'] {
 	--bg: #17171a;
 	--ink: #f2f2f5;
 	--mute: #a5a5af;
@@ -30,7 +31,7 @@
 	--on-hl: #17171a;
 }
 
-:root[data-palette='ledger'][data-mode='light'] {
+[data-palette='ledger'][data-mode='light'] {
 	--bg: #ffffff;
 	--ink: #13201b;
 	--mute: #52635b;
@@ -42,7 +43,7 @@
 	--on-hl: #0b2a1e;
 }
 
-:root[data-palette='ledger'][data-mode='dark'] {
+[data-palette='ledger'][data-mode='dark'] {
 	--bg: #101614;
 	--ink: #e6eeea;
 	--mute: #9aaca3;
@@ -54,7 +55,7 @@
 	--on-hl: #08130f;
 }
 
-:root[data-palette='indigo'][data-mode='light'] {
+[data-palette='indigo'][data-mode='light'] {
 	--bg: #ffffff;
 	--ink: #1a2140;
 	--mute: #58607f;
@@ -66,7 +67,7 @@
 	--on-hl: #1a2140;
 }
 
-:root[data-palette='indigo'][data-mode='dark'] {
+[data-palette='indigo'][data-mode='dark'] {
 	--bg: #14172c;
 	--ink: #e8ebfa;
 	--mute: #a2aac9;
@@ -80,7 +81,7 @@
 
 /* What floats: a menu, a panel, a message, a dialog. */
 :root {
-	--shadow: 0 0.5rem 1.5rem rgb(0 0 0 / 0.16);
+	--shadow: 0 0.75rem 2.5rem rgb(0 0 0 / 0.27);
 	--scrim: rgb(0 0 0 / 0.4);
 }
 

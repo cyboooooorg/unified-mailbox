@@ -37,7 +37,7 @@ const SPEC: [palette: string, mode: string, values: string][] = [
 
 /** The variables of the rule written for one palette and mode. */
 function colors(palette: string, mode: string): Colors {
-	const selector = `:root[data-palette='${palette}'][data-mode='${mode}']`;
+	const selector = `[data-palette='${palette}'][data-mode='${mode}']`;
 	const start = css.indexOf(`${selector} {`);
 	const body = start === -1 ? '' : css.slice(css.indexOf('{', start) + 1, css.indexOf('}', start));
 	const found = [...body.matchAll(/(--[a-z-]+):\s*(#[0-9a-f]{6});/g)];

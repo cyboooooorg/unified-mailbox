@@ -66,7 +66,7 @@
 		width: 100%;
 		max-width: 26rem;
 		margin: 0 auto;
-		padding: 2rem 1rem;
+		padding: 2rem 1.125rem;
 	}
 	@media (min-width: 600px) {
 		main {
@@ -75,7 +75,11 @@
 	}
 	form {
 		display: grid;
+		justify-items: start;
 		gap: 1.25rem;
+	}
+	form > :global(label) {
+		width: 100%;
 	}
 	code {
 		padding: 0.125rem 0.375rem;

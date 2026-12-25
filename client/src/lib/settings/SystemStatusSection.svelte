@@ -85,17 +85,30 @@
 	dl {
 		margin: 0;
 	}
+	/* The table of facts of the reader: the name in --mute, then the value. */
 	div {
-		padding: var(--row-y) 0;
+		display: grid;
+		grid-template-columns: 11rem minmax(0, 1fr);
+		gap: 0 1.125rem;
+		padding: calc(var(--row-y) / 2) 0;
 	}
 	div:first-child {
 		padding-top: 0;
 	}
-	div + div {
-		border-top: 1px solid var(--line);
+	div:last-child {
+		padding-bottom: 0;
 	}
 	dt {
-		font-weight: 600;
+		grid-row: 1 / span 99;
+		color: var(--mute);
+	}
+	@media (max-width: 599.98px) {
+		div {
+			grid-template-columns: minmax(0, 1fr);
+		}
+		dt {
+			grid-row: auto;
+		}
 	}
 	dd {
 		margin: 0;

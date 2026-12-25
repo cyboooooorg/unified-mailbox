@@ -18,20 +18,15 @@
 
 <style>
 	section {
-		display: grid;
-		gap: 1rem;
-		padding: 1.5rem 0;
+		padding: 1.75rem 0;
 		border-top: 1px solid var(--line);
+	}
+	h2 {
+		margin-bottom: 1.25rem;
 	}
 	div {
 		display: grid;
-		gap: 1.25rem;
+		gap: 1.625rem;
 		min-width: 0;
-	}
-	@media (min-width: 900px) {
-		section {
-			grid-template-columns: 14rem minmax(0, 1fr);
-			gap: 2rem;
-		}
 	}
 </style>

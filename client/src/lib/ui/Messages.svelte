@@ -1,7 +1,7 @@
 <!-- Shows what `messages.show` is given. Mounted once, in the layout. -->
 <script lang="ts">
+	import Undo from '@lucide/svelte/icons/undo-2';
 	import { m } from '#lib/paraglide/messages.js';
-	import Button from './Button.svelte';
 	import { MESSAGE_MS, messages } from './messages.svelte';
 
 	let hovered = $state(false);
@@ -43,7 +43,7 @@
 					onfocusout={() => (focused = false)}
 					{@attach () => () => (focused = false)}
 				>
-					<Button onclick={undo}>{m.action_undo()}</Button>
+					<button type="button" onclick={undo}><Undo size={19} />{m.action_undo()}</button>
 				</div>
 			{/if}
 		</div>
@@ -67,14 +67,31 @@
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
-		gap: 0.25rem 1rem;
-		min-height: 3.25rem;
-		padding: 0.375rem 0.5rem 0.375rem 1rem;
-		border: 1px solid var(--line);
-		border-radius: var(--radius);
-		background: var(--bg);
+		gap: 0 0.875rem;
+		min-height: 2.75rem;
+		padding: 0.25rem 0.5rem 0.25rem 1rem;
+		border-radius: 0.5rem;
+		background: var(--ink);
 		box-shadow: var(--shadow);
+		color: var(--bg);
 		pointer-events: auto;
+	}
+	button {
+		display: flex;
+		align-items: center;
+		gap: 0.375rem;
+		min-height: var(--control);
+		padding: 0 0.625rem;
+		border: 0;
+		border-radius: var(--radius);
+		background: none;
+		font-weight: 650;
+		cursor: pointer;
+	}
+	/* --accent would not show on --ink. */
+	button:focus-visible {
+		outline-color: var(--bg);
+		outline-offset: -2px;
 	}
 	span {
 		min-width: 0;

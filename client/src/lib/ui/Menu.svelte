@@ -78,7 +78,8 @@
 		display: flex;
 		align-items: center;
 		min-height: var(--control);
-		padding: 0.375rem 1rem;
+		padding: 0.375rem 0.75rem;
+		border-radius: var(--radius);
 		cursor: pointer;
 	}
 	/*

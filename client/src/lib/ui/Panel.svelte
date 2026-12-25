@@ -52,12 +52,6 @@
 
 <style>
 	.panel {
-		padding-top: 1rem;
 		padding-inline: 1rem;
-	}
-	.panel::after {
-		display: block;
-		height: 1rem;
-		content: '';
 	}
 </style>

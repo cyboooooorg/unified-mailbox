@@ -31,14 +31,16 @@ it('marks the current page only', async () => {
 	await expect.element(link('Inbox')).not.toHaveAttribute('aria-current');
 });
 
-it('has no mode button on a phone, where icons show above the labels', async () => {
+it('shows each icon beside its label, above it on a phone without mode button', async () => {
 	const screen = await render(Nav, { items, current: '/settings' });
 	const icon = screen.getByRole('link', { name: 'Inbox' }).element().querySelector('svg')!;
 	await expect.element(screen.getByRole('button', { name: /mode/ })).toBeVisible();
-	await expect.element(icon).not.toBeVisible();
+	const label = screen.getByText('Inbox').element();
+	const rect = (element: Element) => element.getBoundingClientRect();
+	expect(rect(icon).right).toBeLessThanOrEqual(rect(label).left);
 	await page.viewport(390, 700);
 	await expect.element(screen.getByRole('button', { name: /mode/ })).not.toBeInTheDocument();
-	await expect.element(icon).toBeVisible();
+	expect(rect(icon).bottom).toBeLessThanOrEqual(rect(label).top);
 });
 
 it.each([

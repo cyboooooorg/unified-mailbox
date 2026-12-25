@@ -50,9 +50,14 @@
 	li:first-child {
 		padding-top: 0;
 	}
+	li:last-child {
+		padding-bottom: 0;
+	}
+	span {
+		font-weight: 600;
+	}
 	strong {
 		color: var(--mute);
-		font-size: var(--small);
-		font-weight: 600;
+		font-weight: 400;
 	}
 </style>

@@ -63,7 +63,7 @@
 		margin: auto;
 		padding: 1.25rem;
 		overflow-y: auto;
-		border-radius: var(--radius);
+		border-radius: var(--radius-large);
 		background: var(--bg);
 		box-shadow: var(--shadow);
 		overscroll-behavior: contain;

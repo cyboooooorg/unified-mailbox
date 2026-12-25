@@ -20,7 +20,7 @@
 	button {
 		min-height: var(--control);
 		padding: 0.375rem 1rem;
-		border: 1px solid var(--mute);
+		border: 1px solid var(--line);
 		border-radius: var(--radius);
 		background: var(--bg);
 		font-weight: 600;

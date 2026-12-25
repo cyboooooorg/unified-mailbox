@@ -44,6 +44,10 @@
 		background: none;
 		cursor: pointer;
 	}
+	button[aria-pressed='true'] {
+		background: var(--sel);
+		box-shadow: inset 0 0 0 1px var(--line);
+	}
 	button:disabled {
 		opacity: 0.4;
 		cursor: default;

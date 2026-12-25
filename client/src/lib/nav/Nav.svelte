@@ -28,7 +28,7 @@
 					<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
 					<a {href} aria-current={href === current ? 'page' : undefined}>
 						<Icon size={19} />
-						{label}
+						<span>{label}</span>
 					</a>
 				</li>
 			{/each}
@@ -47,20 +47,19 @@
 	header {
 		display: flex;
 		align-items: center;
-		gap: 1.5rem;
-		padding: 0.5rem 1rem;
-		border-bottom: 1px solid var(--line);
+		gap: 1.25rem;
+		padding: 0.75rem 1.5rem;
 		background: var(--bg);
 	}
 	.name {
-		font-weight: 750;
+		font-weight: 700;
 	}
 	.mode {
 		margin-left: auto;
 	}
 	ul {
 		display: flex;
-		gap: 0.25rem;
+		gap: 0.375rem;
 		margin: 0;
 		padding: 0;
 		list-style: none;
@@ -68,20 +67,16 @@
 	a {
 		display: flex;
 		align-items: center;
+		gap: 0.5rem;
 		min-height: var(--control);
-		padding: 0 0.75rem;
+		padding: 0.375rem 0.6875rem;
 		border-radius: var(--radius);
-		color: var(--mute);
+		color: var(--ink);
 		text-decoration: none;
 	}
 	a[aria-current='page'] {
-		color: var(--ink);
-		font-weight: 700;
-		text-decoration: underline 2px var(--accent);
-		text-underline-offset: 0.375rem;
-	}
-	a > :global(svg) {
-		display: none;
+		background: var(--sel);
+		font-weight: 650;
 	}
 	@media (hover: hover) {
 		a:hover {
@@ -98,7 +93,6 @@
 			order: 1;
 			padding: 0.25rem 0.5rem calc(0.25rem + env(safe-area-inset-bottom));
 			border-top: 1px solid var(--line);
-			border-bottom: 0;
 		}
 		.name,
 		.mode {
@@ -119,8 +113,8 @@
 			font-size: var(--small);
 			text-align: center;
 		}
-		a > :global(svg) {
-			display: block;
+		a[aria-current='page'] {
+			background: none;
 		}
 		/* What takes the focus, and the messages, stay above the bar. */
 		:global(:root) {

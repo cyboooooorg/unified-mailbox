@@ -88,7 +88,7 @@ it('marks the device that is used, and only that one', async () => {
 it('has its four sections', async () => {
 	const screen = await render(Page);
 	const part = (name: string) => screen.getByRole('region', { name });
-	for (const name of ['Mode', 'Palette', 'Density']) {
+	for (const name of ['Mode', 'Colours', 'Density']) {
 		await expect.element(part('Appearance').getByRole('group', { name })).toBeVisible();
 	}
 	await expect
