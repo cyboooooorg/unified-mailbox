@@ -1,0 +1,131 @@
+<!-- One bar: on top from 600 px, at the bottom of the window below. -->
+<script lang="ts">
+	import type { Component } from 'svelte';
+	import Moon from '@lucide/svelte/icons/moon';
+	import Sun from '@lucide/svelte/icons/sun';
+	import { m } from '#lib/paraglide/messages.js';
+	import { theme } from '../theme/theme.svelte';
+	import { IconButton } from '../ui';
+
+	interface Props {
+		items: { href: string; label: string; icon: Component<{ size?: number }> }[];
+		/** The path of the page on screen. */
+		current: string;
+	}
+
+	let { items, current }: Props = $props();
+
+	const other = $derived(theme.resolvedMode === 'dark' ? 'light' : 'dark');
+</script>
+
+<header>
+	<span class="name">{m.app_title()}</span>
+	<nav aria-label={m.nav_label()}>
+		<ul>
+			{#each items as { href, label, icon: Icon } (href)}
+				<li>
+					<!-- A fixed app path: there is nothing to resolve against a base. -->
+					<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
+					<a {href} aria-current={href === current ? 'page' : undefined}>
+						<Icon size={19} />
+						{label}
+					</a>
+				</li>
+			{/each}
+		</ul>
+	</nav>
+	<span class="mode">
+		<IconButton
+			label={other === 'dark' ? m.nav_to_dark() : m.nav_to_light()}
+			icon={other === 'dark' ? Moon : Sun}
+			onclick={() => theme.set({ mode: other })}
+		/>
+	</span>
+</header>
+
+<style>
+	header {
+		display: flex;
+		align-items: center;
+		gap: 1.5rem;
+		padding: 0.5rem 1rem;
+		border-bottom: 1px solid var(--line);
+		background: var(--bg);
+	}
+	.name {
+		font-weight: 750;
+	}
+	.mode {
+		margin-left: auto;
+	}
+	ul {
+		display: flex;
+		gap: 0.25rem;
+		margin: 0;
+		padding: 0;
+		list-style: none;
+	}
+	a {
+		display: flex;
+		align-items: center;
+		min-height: var(--control);
+		padding: 0 0.75rem;
+		border-radius: var(--radius);
+		color: var(--mute);
+		text-decoration: none;
+	}
+	a[aria-current='page'] {
+		color: var(--ink);
+		font-weight: 700;
+		text-decoration: underline 2px var(--accent);
+		text-underline-offset: 0.375rem;
+	}
+	a > :global(svg) {
+		display: none;
+	}
+	@media (hover: hover) {
+		a:hover {
+			background: var(--sel);
+		}
+	}
+
+	@media (max-width: 599.98px) {
+		/* Last in the layout's column, so that it never covers the end of the page. */
+		header {
+			position: sticky;
+			z-index: 5;
+			bottom: 0;
+			order: 1;
+			padding: 0.25rem 0.5rem calc(0.25rem + env(safe-area-inset-bottom));
+			border-top: 1px solid var(--line);
+			border-bottom: 0;
+		}
+		.name,
+		.mode {
+			display: none;
+		}
+		nav {
+			flex: 1;
+		}
+		li {
+			flex: 1;
+		}
+		a {
+			flex-direction: column;
+			justify-content: center;
+			gap: 0.125rem;
+			min-height: 3rem;
+			padding: 0.25rem;
+			font-size: var(--small);
+			text-align: center;
+		}
+		a > :global(svg) {
+			display: block;
+		}
+		/* What takes the focus, and the messages, stay above the bar. */
+		:global(:root) {
+			--bottom-bar: 3.5rem;
+			scroll-padding-bottom: 5rem;
+		}
+	}
+</style>

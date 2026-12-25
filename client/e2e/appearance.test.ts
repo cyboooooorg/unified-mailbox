@@ -50,3 +50,38 @@ eachBrowser('a chosen mode ignores the device', async (page) => {
 	await page.waitForFunction(() => matchMedia('(prefers-color-scheme: dark)').matches);
 	expect(await mode(page)).toBe('light');
 });
+
+eachBrowser('everything fits a small phone, in French and twice as large', async (page) => {
+	await page.addInitScript(() => {
+		localStorage.setItem('unified-mailbox.token', 'invented-token');
+		localStorage.setItem('PARAGLIDE_LOCALE', 'fr');
+	});
+	await page.setViewportSize({ width: 360, height: 740 });
+	await page.goto(app.url);
+	await page.getByRole('heading', { level: 1, name: 'Réglages' }).waitFor();
+	await page.getByText('Office computer').waitFor();
+	await page.evaluate(() => {
+		document.documentElement.style.fontSize = '200%';
+	});
+	const wider = await page.evaluate(() =>
+		[...document.querySelectorAll('body *')]
+			.filter((element) => element.getBoundingClientRect().right > window.innerWidth)
+			.map((element) => element.outerHTML.slice(0, 80))
+	);
+	expect(wider).toEqual([]);
+	const [scroll, client] = await page.evaluate(() => [
+		document.documentElement.scrollWidth,
+		document.documentElement.clientWidth
+	]);
+	expect(scroll).toBe(client);
+
+	// The bar stays at the bottom, and the end of the page can be read above it.
+	const place = async () => (await page.getByRole('navigation').boundingBox())!;
+	const before = await place();
+	expect(before.y).toBeGreaterThan(370);
+	expect(before.y + before.height).toBeLessThanOrEqual(740);
+	await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+	const end = (await page.getByRole('main').boundingBox())!;
+	expect(end.y + end.height).toBeLessThanOrEqual((await place()).y);
+	expect((await place()).y).toBeLessThan(740);
+});

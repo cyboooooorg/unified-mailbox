@@ -1,21 +1,15 @@
 import { flushSync } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runThemeScript } from './script';
 import { theme, type Appearance } from './theme.svelte';
 
 const KEY = 'unified-mailbox.appearance';
 const root = document.documentElement;
 
-/** Runs static/theme.js again, as a page that opens does. */
+/** Opens the page on a browser that stored something, or nothing. */
 async function openPage(stored?: string) {
 	if (stored !== undefined) localStorage.setItem(KEY, stored);
-	const script = document.createElement('script');
-	script.src = `/theme.js?${Math.random()}`;
-	await new Promise((resolve, reject) => {
-		script.onload = resolve;
-		script.onerror = reject;
-		document.head.append(script);
-	});
-	script.remove();
+	await runThemeScript();
 }
 
 const themeColors = () =>

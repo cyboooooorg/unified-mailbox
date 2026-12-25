@@ -1,6 +1,8 @@
 import { createRawSnippet } from 'svelte';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
+import { locale } from '../lib/i18n/locale.svelte';
+import { runThemeScript } from '../lib/theme/script';
 import Layout from './+layout.svelte';
 
 const mocks = vi.hoisted(() => ({
@@ -20,8 +22,10 @@ function open(path: string, signedIn: boolean) {
 	return render(Layout, { children, data: {}, params: {} });
 }
 
-beforeEach(() => {
+beforeEach(async () => {
 	mocks.goto.mockClear();
+	locale.set('en');
+	await runThemeScript();
 });
 
 it('sends an unpaired browser to /pair', async () => {
@@ -46,4 +50,25 @@ it('shows the pairing page to an unpaired browser', async () => {
 	const screen = await open('/pair', false);
 	await expect.element(screen.getByText('The page')).toBeVisible();
 	expect(mocks.goto).not.toHaveBeenCalled();
+});
+
+it('says in which language the page is', async () => {
+	locale.set('fr');
+	// What app.html carries, whatever the stored language.
+	document.documentElement.lang = 'en';
+	await open('/settings', true);
+	expect(document.documentElement.lang).toBe('fr');
+});
+
+it('shows the navigation, with the current page, to a paired browser', async () => {
+	const screen = await open('/settings', true);
+	await expect
+		.element(screen.getByRole('navigation').getByRole('link', { name: 'Settings' }))
+		.toHaveAttribute('aria-current', 'page');
+});
+
+it('shows no navigation on the pairing page', async () => {
+	const screen = await open('/pair', false);
+	await expect.element(screen.getByText('The page')).toBeVisible();
+	await expect.element(screen.getByRole('navigation')).not.toBeInTheDocument();
 });

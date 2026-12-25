@@ -1,12 +1,15 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import Settings from '@lucide/svelte/icons/settings';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import favicon from '#lib/assets/favicon.svg';
+	import { m } from '#lib/paraglide/messages.js';
 	import '../lib/ui/tokens.css';
 	import '../lib/ui/base.css';
 	import { locale } from '../lib/i18n/locale.svelte';
 	import { session } from '../lib/auth/session.svelte';
+	import Nav from '../lib/nav/Nav.svelte';
 	import { Messages } from '../lib/ui';
 	import type { LayoutProps } from './$types';
 
@@ -18,6 +21,9 @@
 	});
 
 	const onPairPage = $derived(page.url.pathname === '/pair');
+
+	// Only the screens that exist.
+	const items = $derived([{ href: '/settings', label: m.settings_title(), icon: Settings }]);
 
 	// The routes are fixed app paths, so there is nothing to resolve against a base.
 	$effect(() => {
@@ -35,7 +41,28 @@
 	<link rel="icon" href={favicon} />
 </svelte:head>
 
-{#if session.signedIn !== onPairPage}
-	{@render children()}
-{/if}
+<div class="app">
+	{#if session.signedIn !== onPairPage}
+		{#if !onPairPage}
+			<Nav {items} current={page.url.pathname} />
+		{/if}
+		<div class="page">
+			{@render children()}
+		</div>
+	{/if}
+</div>
 <Messages />
+
+<style>
+	.app {
+		display: flex;
+		flex-direction: column;
+		min-height: 100vh;
+		min-height: 100dvh;
+		padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+	}
+	.page {
+		flex: 1;
+		min-width: 0;
+	}
+</style>
