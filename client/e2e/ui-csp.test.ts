@@ -76,6 +76,9 @@ eachBrowser(
 			await button(page, opener).tap();
 			const sheet = page.getByRole(role);
 			await sheet.waitFor();
+			expect(await sheet.evaluate((element) => getComputedStyle(element).outlineStyle)).toBe(
+				'none'
+			);
 			await page.touchscreen.tap(save.x + save.width / 2, save.y + save.height / 2);
 			await sheet.waitFor({ state: 'detached' });
 			expect(await page.getByRole('status').textContent()).not.toContain('Saved.');

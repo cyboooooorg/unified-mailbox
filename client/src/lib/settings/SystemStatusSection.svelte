@@ -85,12 +85,13 @@
 	dl {
 		margin: 0;
 	}
-	/* The table of facts of the reader: the name in --mute, then the value. */
+	/* As the devices: the name on the left, what is true of it on the right. */
 	div {
-		display: grid;
-		grid-template-columns: 11rem minmax(0, 1fr);
-		gap: 0 1.125rem;
-		padding: calc(var(--row-y) / 2) 0;
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: 0 1rem;
+		padding: var(--row-y) 0;
 	}
 	div:first-child {
 		padding-top: 0;
@@ -98,20 +99,21 @@
 	div:last-child {
 		padding-bottom: 0;
 	}
-	dt {
-		grid-row: 1 / span 99;
-		color: var(--mute);
+	div + div {
+		border-top: 1px solid var(--line);
 	}
-	@media (max-width: 599.98px) {
-		div {
-			grid-template-columns: minmax(0, 1fr);
-		}
-		dt {
-			grid-row: auto;
-		}
+	dt {
+		flex: 1;
+		font-weight: 600;
+	}
+	/* Several jobs: each on its line, under the name. */
+	dd + dd,
+	dd:not(:last-child) {
+		flex-basis: 100%;
 	}
 	dd {
 		margin: 0;
+		color: var(--mute);
 		overflow-wrap: anywhere;
 	}
 </style>

@@ -101,3 +101,30 @@ eachBrowser('pairing fits it too', async (page) => {
 	});
 	await expectNothingWider(page);
 });
+
+for (const width of [360, 390, 1280]) {
+	eachBrowser(`the choices of a setting share one line at ${width} px`, async (page) => {
+		await page.addInitScript(() => {
+			localStorage.setItem('unified-mailbox.token', 'invented-token');
+			localStorage.setItem('PARAGLIDE_LOCALE', 'fr');
+		});
+		await page.setViewportSize({ width, height: 800 });
+		await page.goto(app.url);
+		for (const name of ['Mode', 'Couleurs', 'Densité']) {
+			const group = page.getByRole('group', { name });
+			await group.waitFor();
+			const line = (await group.boundingBox())!;
+			const boxes = await group.locator('label').evaluateAll((labels) =>
+				labels.map((label) => {
+					const { left, right, top, width } = label.getBoundingClientRect();
+					return { left, right, top, width, cut: label.scrollWidth > label.clientWidth };
+				})
+			);
+			expect(new Set(boxes.map((box) => Math.round(box.top))).size).toBe(1);
+			expect(boxes.some((box) => box.cut)).toBe(false);
+			for (const box of boxes) expect(box.width).toBeCloseTo(boxes[0].width, 0);
+			expect(boxes[0].left).toBeCloseTo(line.x, 0);
+			expect(boxes.at(-1)!.right).toBeCloseTo(line.x + line.width, 0);
+		}
+	});
+}

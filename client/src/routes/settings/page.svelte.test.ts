@@ -101,7 +101,7 @@ it('has its four sections', async () => {
 describe('when a part fails, the others show', () => {
 	const PARTS = [
 		['/api/v1/devices', 'Devices', 'Phone'],
-		['/api/v1/health', 'System status', 'Status: Operational, version 1.2.3'],
+		['/api/v1/health', 'System status', 'Operational, version 1.2.3'],
 		['/api/v1/jobs', 'System status', 'No running job.']
 	] as const;
 

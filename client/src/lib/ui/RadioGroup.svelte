@@ -42,15 +42,15 @@
 		border: 0;
 	}
 	legend {
-		margin-bottom: 0.625rem;
+		margin-bottom: 0.5rem;
 		padding: 0;
-		font-size: 1.0625rem;
-		font-weight: 700;
+		font-weight: 600;
 	}
 	div {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 0.625rem;
+		/* Equal columns; fewer of them when the text is large. */
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 6.25rem), 1fr));
+		gap: 0.5rem;
 	}
 	label {
 		position: relative;
@@ -58,9 +58,9 @@
 		flex-direction: column;
 		justify-content: center;
 		gap: 0.5rem;
-		min-width: 8.125rem;
 		min-height: max(var(--control), 2.625rem);
-		padding: 0.5625rem 0.875rem;
+		padding: 0.5625rem 0.5rem;
+		text-align: center;
 		border: 1px solid var(--line);
 		border-radius: var(--radius);
 		cursor: pointer;

@@ -179,8 +179,9 @@ what floats (menu, panel, message) has a shadow.
 
 ### Modes, palettes and density
 
-- Settings, Appearance: mode (light, dark, same as the device),
-  palette, density. Defaults: same as the device, Highlighter, airy.
+- Settings, Appearance: mode (light, dark, same as the device, shown as
+  "Auto"), palette, density. The choices of a setting share one line, in
+  equal columns, on a phone too. Defaults: same as the device, Highlighter, airy.
 - On a computer, an icon in the top bar also switches light and dark.
 - A palette or a mode changes colours only.
 - Compact hides the summary in the list and tightens rows; it changes no

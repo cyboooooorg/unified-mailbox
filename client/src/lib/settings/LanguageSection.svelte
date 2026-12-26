@@ -17,21 +17,14 @@
 </script>
 
 <Section title={m.language_label()}>
-	<div>
-		<Select
-			label={m.language_interface()}
-			value={locale.current}
-			{options}
-			onchange={(language: Language) => choose(language)}
-		/>
-	</div>
+	<Select
+		label={m.language_interface()}
+		hideLabel
+		value={locale.current}
+		{options}
+		onchange={(language: Language) => choose(language)}
+	/>
 	{#if error}
 		<ErrorMessage>{error}</ErrorMessage>
 	{/if}
 </Section>
-
-<style>
-	div {
-		max-width: 20rem;
-	}
-</style>

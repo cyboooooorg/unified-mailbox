@@ -3,13 +3,15 @@
 
 	interface Props {
 		label: string;
+		/** For a select whose title already says what it is: the label is only read. */
+		hideLabel?: boolean;
 		value: T;
 		options: { value: T; label: string }[];
 		/** Until it settles, the choice shows; then `value` does, changed or not. */
 		onchange: (value: T) => void | Promise<void>;
 	}
 
-	let { label, value, options, onchange }: Props = $props();
+	let { label, hideLabel = false, value, options, onchange }: Props = $props();
 
 	const id = $props.id();
 
@@ -21,7 +23,7 @@
 </script>
 
 <div>
-	<label for={id}>{label}</label>
+	<label for={id} class:hidden={hideLabel}>{label}</label>
 	<span>
 		<select {id} {value} onchange={change}>
 			{#each options as option (option.value)}
@@ -39,6 +41,14 @@
 	}
 	label {
 		font-weight: 600;
+	}
+	.hidden {
+		position: absolute;
+		overflow: hidden;
+		width: 1px;
+		height: 1px;
+		clip-path: inset(50%);
+		white-space: nowrap;
 	}
 	span {
 		display: grid;

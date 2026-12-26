@@ -13,6 +13,11 @@
 	overscroll-behavior: contain;
 }
 
+/* What opens takes the focus itself after a press: that it opened is the sign. */
+.floating:focus-visible {
+	outline: none;
+}
+
 /* Its edge, where the shadow of a dark mode hardly shows. */
 .floating:not(.sheet) {
 	min-width: 12rem;

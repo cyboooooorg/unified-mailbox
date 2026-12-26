@@ -98,4 +98,12 @@
 		padding-right: 0.5rem;
 		overflow-wrap: anywhere;
 	}
+	@media (max-width: 599.98px) {
+		[role='status'] {
+			grid-template-columns: minmax(0, 1fr);
+		}
+		.message {
+			justify-content: space-between;
+		}
+	}
 </style>

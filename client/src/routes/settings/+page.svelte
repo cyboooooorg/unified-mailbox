@@ -77,11 +77,11 @@
 <style>
 	main {
 		width: 100%;
-		max-width: 45rem;
+		max-width: 40rem;
 		margin: 0 auto;
 		padding: 1.75rem 1.125rem;
 	}
 	h1 {
-		margin-bottom: 1.75rem;
+		margin-bottom: 1.25rem;
 	}
 </style>

@@ -81,8 +81,17 @@
 	form > :global(label) {
 		width: 100%;
 	}
+	/* A thumb reaches it anywhere. */
+	@media (max-width: 599.98px) {
+		form > :global(button) {
+			width: 100%;
+		}
+	}
+	/* Goes whole to the next line rather than being cut at a hyphen. */
 	code {
-		padding: 0.125rem 0.375rem;
+		display: inline-block;
+		max-width: 100%;
+		padding: 0 0.375rem;
 		border-radius: 0.25rem;
 		background: var(--sel);
 		font-size: 0.875rem;

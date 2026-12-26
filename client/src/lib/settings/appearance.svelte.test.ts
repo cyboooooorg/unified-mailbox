@@ -33,7 +33,7 @@ it('goes back to the defaults', async () => {
 	localStorage.setItem('unified-mailbox.appearance', JSON.stringify(stored));
 	await runThemeScript();
 	const screen = await render(AppearanceSection);
-	for (const name of ['Same as the device', 'Highlighter', 'Airy']) {
+	for (const name of ['Auto', 'Highlighter', 'Airy']) {
 		await screen.getByRole('radio', { name }).click();
 	}
 	expect(JSON.parse(localStorage.getItem('unified-mailbox.appearance') ?? '')).toEqual({

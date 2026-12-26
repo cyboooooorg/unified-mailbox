@@ -18,15 +18,15 @@
 
 <style>
 	section {
-		padding: 1.75rem 0;
+		padding: 1.5rem 0;
 		border-top: 1px solid var(--line);
 	}
 	h2 {
-		margin-bottom: 1.25rem;
+		margin-bottom: 0.875rem;
 	}
 	div {
 		display: grid;
-		gap: 1.625rem;
+		gap: 1.25rem;
 		min-width: 0;
 	}
 </style>
