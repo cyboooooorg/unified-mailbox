@@ -54,6 +54,14 @@ it('shows the pairing page to an unpaired browser', async () => {
 	expect(mocks.goto).not.toHaveBeenCalled();
 });
 
+// A phone's in-app browser is not paired: it only shows how the consent ended.
+it.each([true, false])('shows the end of a consent (paired: %s)', async (signedIn) => {
+	const screen = await open('/accounts/oauth?result=denied', signedIn);
+	await expect.element(screen.getByText('The page')).toBeVisible();
+	expect(screen.getByRole('navigation').elements()).toHaveLength(signedIn ? 1 : 0);
+	expect(mocks.goto).not.toHaveBeenCalled();
+});
+
 it('says in which language the page is', async () => {
 	locale.set('fr');
 	// What app.html carries, whatever the stored language.
@@ -67,6 +75,13 @@ it('shows the navigation, with the current page, to a paired browser', async () 
 	await expect
 		.element(screen.getByRole('navigation').getByRole('link', { name: 'Settings' }))
 		.toHaveAttribute('aria-current', 'page');
+});
+
+it('marks Settings from a page under it', async () => {
+	const screen = await open('/settings/accounts/imap', true);
+	await expect
+		.element(screen.getByRole('navigation').getByRole('link', { name: 'Settings' }))
+		.toHaveAttribute('aria-current', 'true');
 });
 
 it('shows no navigation on the pairing page', async () => {

@@ -3,14 +3,23 @@ import { render } from 'vitest-browser-svelte';
 import type { components } from '../../lib/api/schema';
 import type { EventStreamOptions, StreamState } from '../../lib/events/stream';
 import { locale } from '../../lib/i18n/locale.svelte';
+import { messages } from '../../lib/ui';
 import '../../lib/ui/tokens.css';
 import { runThemeScript } from '../../lib/theme/script';
 import Page from './+page.svelte';
 
 type Schemas = components['schemas'];
 
-const mocks = vi.hoisted(() => ({ connectEvents: vi.fn(), get: vi.fn(), put: vi.fn() }));
-vi.mock('../../lib/api/app', () => ({ api: { GET: mocks.get, PUT: mocks.put } }));
+const mocks = vi.hoisted(() => ({
+	connectEvents: vi.fn(),
+	get: vi.fn(),
+	put: vi.fn(),
+	del: vi.fn()
+}));
+vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
+vi.mock('../../lib/api/app', () => ({
+	api: { GET: mocks.get, PUT: mocks.put, DELETE: mocks.del }
+}));
 vi.mock('../../lib/events/stream', () => ({ connectEvents: mocks.connectEvents }));
 
 const health: Schemas['HealthDto'] = { status: 'ok', version: '1.2.3' };
@@ -19,6 +28,26 @@ const devices: Schemas['DeviceDto'][] = [
 	{ id: 2, name: 'Tablet', created_at: '2026-01-05T09:00:00Z', last_seen_at: null, current: true }
 ];
 
+const account = {
+	id: 3,
+	provider: 'gmail',
+	email: 'ann@example.com',
+	status: 'connected',
+	last_error: null,
+	last_sync_at: null
+};
+const removal: Schemas['JobDto'] = {
+	id: 12,
+	kind: 'account_removal',
+	status: 'running',
+	done: 0,
+	failed: 0,
+	total: null,
+	error: null,
+	created_at: '2026-01-05T09:00:00Z',
+	finished_at: null
+};
+
 /** Invented answers; a path that is missing cannot be reached. */
 let answers: Record<string, unknown>;
 
@@ -26,17 +55,19 @@ beforeEach(async () => {
 	answers = {
 		'/api/v1/health': health,
 		'/api/v1/devices': devices,
+		'/api/v1/accounts': { accounts: [account], connectable: ['imap'] },
 		'/api/v1/jobs': [],
 		'/api/v1/settings/language': { language: 'en' }
 	};
 	mocks.connectEvents.mockReset().mockResolvedValue(undefined);
-	mocks.get
-		.mockReset()
-		.mockImplementation((path: string) =>
-			path in answers
-				? Promise.resolve({ data: answers[path] })
-				: Promise.reject(new TypeError('Failed to fetch'))
-		);
+	mocks.get.mockReset().mockImplementation((path: string) =>
+		path in answers
+			? Promise.resolve({
+					data: answers[path],
+					response: { status: answers[path] === undefined ? 404 : 200 }
+				})
+			: Promise.reject(new TypeError('Failed to fetch'))
+	);
 	localStorage.clear();
 	await runThemeScript();
 	locale.set('en');
@@ -85,7 +116,7 @@ it('marks the device that is used, and only that one', async () => {
 	await expect.element(device('Phone')).not.toMatchTextContent(/This device/);
 });
 
-it('has its four sections', async () => {
+it('has its five sections', async () => {
 	const screen = await render(Page);
 	const part = (name: string) => screen.getByRole('region', { name });
 	for (const name of ['Mode', 'Colours', 'Density']) {
@@ -94,12 +125,14 @@ it('has its four sections', async () => {
 	await expect
 		.element(part('Language').getByLabelText('Language of the interface'))
 		.toHaveValue('en');
+	await expect.element(part('Accounts')).toBeVisible();
 	await expect.element(part('Devices')).toBeVisible();
 	await expect.element(part('System status')).toBeVisible();
 });
 
 describe('when a part fails, the others show', () => {
 	const PARTS = [
+		['/api/v1/accounts', 'Accounts', 'ann@example.com'],
 		['/api/v1/devices', 'Devices', 'Phone'],
 		['/api/v1/health', 'System status', 'Operational, version 1.2.3'],
 		['/api/v1/jobs', 'System status', 'No running job.']
@@ -149,4 +182,81 @@ it('shows a running job, and how many of its mails failed', async () => {
 	];
 	const screen = await connected();
 	await expect.element(screen.getByText('invented: 1,200 of 3,000 (2 failed)')).toBeVisible();
+});
+
+it('removes an account and follows its job to the end', async () => {
+	mocks.del.mockResolvedValue({ data: { job_id: 12 }, response: { status: 202 } });
+	answers['/api/v1/jobs/{id}'] = removal;
+	const screen = await connected();
+	const [{ onEvent }] = mocks.connectEvents.mock.calls[0] as [EventStreamOptions];
+	const accounts = screen.getByRole('region', { name: 'Accounts' });
+	await accounts.getByRole('button', { name: 'Actions for ann@example.com' }).click();
+	await screen.getByRole('menuitem', { name: 'Remove' }).click();
+	// The server no longer lists it.
+	answers['/api/v1/accounts'] = { accounts: [], connectable: ['imap'] };
+	await screen.getByRole('dialog').getByRole('button', { name: 'Remove' }).click();
+	const row = accounts.getByRole('listitem').filter({ hasText: 'ann@example.com' });
+	await expect.element(row).toMatchTextContent('Removing…');
+	onEvent({ type: 'job', job: { ...removal, done: 1000, total: 1500 } });
+	await expect.element(row).toMatchTextContent('Removing: 1,000 of 1,500');
+	onEvent({ type: 'job', job: { ...removal, status: 'succeeded', done: 1500, total: 1500 } });
+	await expect.element(accounts.getByText('No account is connected yet.')).toBeVisible();
+	expect(messages.current?.text).toBe('ann@example.com is removed.');
+	messages.hide();
+});
+
+/** Removes the account, whose job is number 12, and gives the section and the stream. */
+async function remove() {
+	const screen = await connected();
+	const accounts = screen.getByRole('region', { name: 'Accounts' });
+	await accounts.getByRole('button', { name: 'Actions for ann@example.com' }).click();
+	await screen.getByRole('menuitem', { name: 'Remove' }).click();
+	answers['/api/v1/accounts'] = { accounts: [], connectable: ['imap'] };
+	await screen.getByRole('dialog').getByRole('button', { name: 'Remove' }).click();
+	const [stream] = mocks.connectEvents.mock.calls[0] as [EventStreamOptions];
+	return { accounts, stream };
+}
+
+it('follows no job when another device removed the account', async () => {
+	mocks.del.mockResolvedValue({ error: {}, response: { status: 404 } });
+	const { accounts } = await remove();
+	await expect.element(accounts.getByText('No account is connected yet.')).toBeVisible();
+});
+
+it('keeps following a job that cannot be read, and forgets one that is gone', async () => {
+	mocks.del.mockResolvedValue({ data: { job_id: 14 }, response: { status: 202 } });
+	// Missing from the answers: the server cannot be reached.
+	const { accounts, stream } = await remove();
+	await expect.element(accounts.getByText('Removing…')).toBeVisible();
+	answers['/api/v1/jobs/{id}'] = undefined;
+	stream.onConnect();
+	await expect.element(accounts.getByText('No account is connected yet.')).toBeVisible();
+});
+
+it('shows a failed removal until it is hidden', async () => {
+	mocks.del.mockResolvedValue({ data: { job_id: 15 }, response: { status: 202 } });
+	answers['/api/v1/jobs/{id}'] = { ...removal, id: 15, status: 'failed' };
+	const { accounts } = await remove();
+	await expect.element(accounts.getByText(/resumes when the server restarts/)).toBeVisible();
+	await accounts.getByRole('button', { name: 'Hide' }).click();
+	await expect.element(accounts.getByText('No account is connected yet.')).toBeVisible();
+});
+
+it('shows a removal that was already running', async () => {
+	answers['/api/v1/jobs'] = [{ ...removal, id: 13, done: 5, total: 10 }];
+	const screen = await connected();
+	const accounts = screen.getByRole('region', { name: 'Accounts' });
+	await expect.element(accounts.getByText('Removing: 5 of 10')).toBeVisible();
+	const [{ onEvent }] = mocks.connectEvents.mock.calls[0] as [EventStreamOptions];
+	onEvent({ type: 'job', job: { ...removal, id: 13, status: 'succeeded' } });
+	await expect.element(accounts.getByText('Removing: 5 of 10')).not.toBeInTheDocument();
+});
+
+it('reloads the accounts when the server says that they changed', async () => {
+	const screen = await connected();
+	await expect.element(screen.getByText('ann@example.com')).toBeVisible();
+	answers['/api/v1/accounts'] = { accounts: [], connectable: ['imap'] };
+	const [{ onEvent }] = mocks.connectEvents.mock.calls[0] as [EventStreamOptions];
+	onEvent({ type: 'accounts_changed' });
+	await expect.element(screen.getByText('No account is connected yet.')).toBeVisible();
 });

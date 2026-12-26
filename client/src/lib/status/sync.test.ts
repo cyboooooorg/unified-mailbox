@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createDeviceSync, createJobSync, type Loaded } from './sync';
+import { createReloadSync, createJobSync, type Loaded } from './sync';
 import type { components } from '../api/schema';
 
 type Device = components['schemas']['DeviceDto'];
@@ -155,21 +155,21 @@ describe('createJobSync', () => {
 	});
 });
 
-describe('createDeviceSync', () => {
+describe('createReloadSync', () => {
 	it('shows the loaded devices', async () => {
 		const { fetcher, calls } = controlled<Device>();
-		const sync = createDeviceSync(fetcher, () => {});
+		const sync = createReloadSync(fetcher, () => {});
 		const loading = sync.load();
 		calls[0].resolve([device(1)]);
 		await loading;
 		expect(ids(sync.state())).toEqual([1]);
 	});
 
-	it('loads again after a device_revoked received during a load', async () => {
+	it('loads again after a change received during a load', async () => {
 		const { fetcher, calls } = controlled<Device>();
-		const sync = createDeviceSync(fetcher, () => {});
+		const sync = createReloadSync(fetcher, () => {});
 		const loading = sync.load();
-		sync.deviceRevoked();
+		sync.changed();
 		calls[0].resolve([device(1), device(2)]);
 		await Promise.resolve();
 		await Promise.resolve();
@@ -179,10 +179,10 @@ describe('createDeviceSync', () => {
 		expect(ids(sync.state())).toEqual([1]);
 	});
 
-	it('loads at once on device_revoked when idle', async () => {
+	it('loads at once on a change when idle', async () => {
 		const { fetcher, calls } = controlled<Device>();
-		const sync = createDeviceSync(fetcher, () => {});
-		sync.deviceRevoked();
+		const sync = createReloadSync(fetcher, () => {});
+		sync.changed();
 		expect(calls).toHaveLength(1);
 		calls[0].resolve([device(1)]);
 		await Promise.resolve();
@@ -193,7 +193,7 @@ describe('createDeviceSync', () => {
 
 	it('drops a response older than the latest request', async () => {
 		const { fetcher, calls } = controlled<Device>();
-		const sync = createDeviceSync(fetcher, () => {});
+		const sync = createReloadSync(fetcher, () => {});
 		const first = sync.load();
 		const second = sync.load();
 		calls[1].resolve([device(2)]);
@@ -205,7 +205,7 @@ describe('createDeviceSync', () => {
 
 	it('flags a failed load and keeps the data', async () => {
 		const { fetcher, calls } = controlled<Device>();
-		const sync = createDeviceSync(fetcher, () => {});
+		const sync = createReloadSync(fetcher, () => {});
 		let loading = sync.load();
 		calls[0].resolve([device(1)]);
 		await loading;

@@ -5,11 +5,18 @@ The web client of Unified Mailbox: a SvelteKit single-page app in TypeScript
 generated from `api/openapi.json`, and the Rust server serves its build (see
 "Web client" in the repository README).
 
-It has two screens: `/pair` (pairing code and device name, the name suggested
-from the browser) and `/settings` (appearance, language, paired devices with
-this one marked, and the system status: server health, event stream, running
-jobs). `/` opens Settings until there is a Home. An unpaired browser is sent to
-`/pair`, a paired one away from it.
+Its screens:
+
+- `/pair`: pairing code and device name, the name suggested from the browser.
+- `/settings`: appearance, language, accounts, paired devices with this one
+  marked, and the system status (server health, event stream, running jobs).
+- `/settings/accounts/imap`: connects a Proton Mail (`?kind=proton`) or
+  another IMAP mailbox (`?kind=other`), or reconnects one (`?account=<id>`).
+- `/accounts/oauth?result=<outcome>`: where the server sends the browser after
+  a consent page.
+
+`/` opens Settings until there is a Home. An unpaired browser is sent to
+`/pair`, except from `/accounts/oauth`, and a paired one away from it.
 
 The look follows
 [the visual style](../docs/superpowers/specs/2026-12-24-ui-style-design.md);
@@ -45,16 +52,19 @@ Run from `client/`:
 - `static/theme.js`: the appearance, applied before the first paint.
 - `src/routes/`: the screens (`+layout.svelte` holds the sign-in redirects, the
   navigation and the messages, `pair/` the pairing page, `settings/` the
-  settings).
+  settings and the IMAP form, `accounts/oauth/` the end of a consent).
 - `src/lib/ui/`: the tokens, the base styles and the components.
 - `src/lib/theme/`: typed access to `static/theme.js`.
 - `src/lib/nav/`: the navigation.
+- `src/lib/accounts/`: starts a consent, follows the removals to their end,
+  the rules of the IMAP form.
 - `src/lib/settings/`: one component per section of Settings.
 - `src/lib/api/`: the typed client, the error messages, the generated types.
 - `src/lib/auth/`: the token store, the session, the device name rules.
 - `src/lib/events/`: the event stream reader.
-- `src/lib/status/`: keeps the job and device lists right while a load and the
-  event stream race (drops older responses, replays the events a load missed).
+- `src/lib/status/`: keeps the job, device and account lists right while a load
+  and the event stream race (drops older responses, replays the events a load
+  missed).
 
 ## Components and appearance
 
@@ -159,8 +169,12 @@ void connectEvents({
 ```
 
 The settings page starts it in an `$effect` and aborts it when the page is left.
-Its `onConnect` reloads health, devices and jobs; `job` events add, update or
-drop a running job and `device_revoked` reloads the devices. A `resync` is
+Its `onConnect` reloads health, devices, accounts and jobs; `job` events add,
+update or drop a running job, `device_revoked` reloads the devices, and
+`accounts_changed` and `sync_changed` reload the accounts (the time of the last
+sync changes without an `accounts_changed`). `src/lib/accounts/removals.ts`
+follows a removal from the `job` events, and asks `GET /jobs/{id}` when it may
+have missed the end. A `resync` is
 already handled by the reader (it calls `onConnect`), so the page does not
 reload again on it.
 
