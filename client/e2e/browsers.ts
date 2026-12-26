@@ -6,12 +6,22 @@ import {
 	type BrowserContextOptions,
 	type Page
 } from 'playwright';
-import { afterAll, beforeAll, describe, it } from 'vitest';
+import { afterAll, beforeAll, describe, it, type ExpectStatic } from 'vitest';
 
 const ENGINES = { chromium, firefox, webkit };
 
 /** The CSP violations a page reported since it was opened, as "directive: blocked URI". */
 export type Violations = () => Promise<string[]>;
+
+export interface Tools {
+	page: Page;
+	violations: Violations;
+	/**
+	 * The one of this test, never the global one: the engines run at the same time, and
+	 * Vitest counts a global assertion for whichever test started last.
+	 */
+	expect: ExpectStatic;
+}
 
 /**
  * Declares the same test in Chromium, Firefox and WebKit, each with a page of
@@ -19,7 +29,7 @@ export type Violations = () => Promise<string[]>;
  */
 export function eachBrowser(
 	name: string,
-	run: (page: Page, violations: Violations) => Promise<void>,
+	run: (tools: Tools) => Promise<void>,
 	options: BrowserContextOptions = {}
 ): void {
 	describe.concurrent.each(Object.entries(ENGINES))(`${name} (%s)`, (_, engine) => {
@@ -29,7 +39,7 @@ export function eachBrowser(
 		});
 		afterAll(() => browser.close());
 
-		it('passes', async () => {
+		it('passes', async ({ expect }) => {
 			const page = await browser.newPage({ locale: 'en-US', ...options });
 			page.setDefaultTimeout(10_000);
 			const seen: string[] = [];
@@ -44,10 +54,14 @@ export function eachBrowser(
 					reportViolation(`${event.effectiveDirective}: ${event.blockedURI}`);
 				});
 			});
-			await run(page, async () => {
-				// Lets the events already queued in the page reach Node.
-				await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 100)));
-				return [...seen];
+			await run({
+				page,
+				expect,
+				violations: async () => {
+					// Lets the events already queued in the page reach Node.
+					await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 100)));
+					return [...seen];
+				}
 			});
 		});
 	});

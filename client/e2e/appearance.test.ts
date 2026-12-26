@@ -1,6 +1,6 @@
 import type { Page } from 'playwright';
-import { afterAll, beforeAll, expect } from 'vitest';
-import { eachBrowser } from './browsers';
+import { afterAll, beforeAll } from 'vitest';
+import { eachBrowser, type Tools } from './browsers';
 import { serve } from './serve';
 
 let app: Awaited<ReturnType<typeof serve>>;
@@ -18,7 +18,7 @@ async function store(page: Page, appearance: Record<string, string>) {
 }
 
 /** Nothing is cut at the right, and the page does not scroll sideways. */
-async function expectNothingWider(page: Page) {
+async function expectNothingWider({ page, expect }: Pick<Tools, 'page' | 'expect'>) {
 	const wider = await page.evaluate(() =>
 		[...document.querySelectorAll('body *')]
 			.filter((element) => element.getBoundingClientRect().right > window.innerWidth)
@@ -34,7 +34,7 @@ async function expectNothingWider(page: Page) {
 
 const mode = (page: Page) => page.evaluate(() => document.documentElement.dataset.mode);
 
-eachBrowser('the appearance is applied without the app', async (page, violations) => {
+eachBrowser('the appearance is applied without the app', async ({ page, violations, expect }) => {
 	await store(page, { mode: 'dark', palette: 'ledger', density: 'airy' });
 	// Neither the app nor its stylesheet: only what comes before the first paint.
 	await page.route('**/_app/**', (route) => route.abort());
@@ -47,7 +47,7 @@ eachBrowser('the appearance is applied without the app', async (page, violations
 	expect(await violations()).toEqual([]);
 });
 
-eachBrowser('the same as the device follows the device', async (page, violations) => {
+eachBrowser('the same as the device follows the device', async ({ page, violations, expect }) => {
 	await page.emulateMedia({ colorScheme: 'light' });
 	await page.goto(app.url);
 	expect(await mode(page)).toBe('light');
@@ -56,7 +56,7 @@ eachBrowser('the same as the device follows the device', async (page, violations
 	expect(await violations()).toEqual([]);
 });
 
-eachBrowser('a chosen mode ignores the device', async (page) => {
+eachBrowser('a chosen mode ignores the device', async ({ page, expect }) => {
 	await store(page, { mode: 'light', palette: 'highlighter', density: 'airy' });
 	await page.emulateMedia({ colorScheme: 'light' });
 	await page.goto(app.url);
@@ -66,32 +66,35 @@ eachBrowser('a chosen mode ignores the device', async (page) => {
 	expect(await mode(page)).toBe('light');
 });
 
-eachBrowser('everything fits a small phone, in French and twice as large', async (page) => {
-	await page.addInitScript(() => {
-		localStorage.setItem('unified-mailbox.token', 'invented-token');
-		localStorage.setItem('PARAGLIDE_LOCALE', 'fr');
-	});
-	await page.setViewportSize({ width: 360, height: 740 });
-	await page.goto(app.url);
-	await page.getByRole('heading', { level: 1, name: 'Réglages' }).waitFor();
-	await page.getByText('Office computer').waitFor();
-	await page.evaluate(() => {
-		document.documentElement.style.fontSize = '200%';
-	});
-	await expectNothingWider(page);
+eachBrowser(
+	'everything fits a small phone, in French and twice as large',
+	async ({ page, expect }) => {
+		await page.addInitScript(() => {
+			localStorage.setItem('unified-mailbox.token', 'invented-token');
+			localStorage.setItem('PARAGLIDE_LOCALE', 'fr');
+		});
+		await page.setViewportSize({ width: 360, height: 740 });
+		await page.goto(app.url);
+		await page.getByRole('heading', { level: 1, name: 'Réglages' }).waitFor();
+		await page.getByText('Office computer').waitFor();
+		await page.evaluate(() => {
+			document.documentElement.style.fontSize = '200%';
+		});
+		await expectNothingWider({ page, expect });
 
-	// The bar stays at the bottom, and the end of the page can be read above it.
-	const place = async () => (await page.getByRole('navigation').boundingBox())!;
-	const before = await place();
-	expect(before.y).toBeGreaterThan(370);
-	expect(before.y + before.height).toBeLessThanOrEqual(740);
-	await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
-	const end = (await page.getByRole('main').boundingBox())!;
-	expect(end.y + end.height).toBeLessThanOrEqual((await place()).y);
-	expect((await place()).y).toBeLessThan(740);
-});
+		// The bar stays at the bottom, and the end of the page can be read above it.
+		const place = async () => (await page.getByRole('navigation').boundingBox())!;
+		const before = await place();
+		expect(before.y).toBeGreaterThan(370);
+		expect(before.y + before.height).toBeLessThanOrEqual(740);
+		await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+		const end = (await page.getByRole('main').boundingBox())!;
+		expect(end.y + end.height).toBeLessThanOrEqual((await place()).y);
+		expect((await place()).y).toBeLessThan(740);
+	}
+);
 
-eachBrowser('pairing fits it too', async (page) => {
+eachBrowser('pairing fits it too', async ({ page, expect }) => {
 	await page.addInitScript(() => localStorage.setItem('PARAGLIDE_LOCALE', 'fr'));
 	await page.setViewportSize({ width: 360, height: 740 });
 	await page.goto(app.url);
@@ -99,32 +102,35 @@ eachBrowser('pairing fits it too', async (page) => {
 	await page.evaluate(() => {
 		document.documentElement.style.fontSize = '200%';
 	});
-	await expectNothingWider(page);
+	await expectNothingWider({ page, expect });
 });
 
 for (const width of [360, 390, 1280]) {
-	eachBrowser(`the choices of a setting share one line at ${width} px`, async (page) => {
-		await page.addInitScript(() => {
-			localStorage.setItem('unified-mailbox.token', 'invented-token');
-			localStorage.setItem('PARAGLIDE_LOCALE', 'fr');
-		});
-		await page.setViewportSize({ width, height: 800 });
-		await page.goto(app.url);
-		for (const name of ['Mode', 'Couleurs', 'Densité']) {
-			const group = page.getByRole('group', { name });
-			await group.waitFor();
-			const line = (await group.boundingBox())!;
-			const boxes = await group.locator('label').evaluateAll((labels) =>
-				labels.map((label) => {
-					const { left, right, top, width } = label.getBoundingClientRect();
-					return { left, right, top, width, cut: label.scrollWidth > label.clientWidth };
-				})
-			);
-			expect(new Set(boxes.map((box) => Math.round(box.top))).size).toBe(1);
-			expect(boxes.some((box) => box.cut)).toBe(false);
-			for (const box of boxes) expect(box.width).toBeCloseTo(boxes[0].width, 0);
-			expect(boxes[0].left).toBeCloseTo(line.x, 0);
-			expect(boxes.at(-1)!.right).toBeCloseTo(line.x + line.width, 0);
+	eachBrowser(
+		`the choices of a setting share one line at ${width} px`,
+		async ({ page, expect }) => {
+			await page.addInitScript(() => {
+				localStorage.setItem('unified-mailbox.token', 'invented-token');
+				localStorage.setItem('PARAGLIDE_LOCALE', 'fr');
+			});
+			await page.setViewportSize({ width, height: 800 });
+			await page.goto(app.url);
+			for (const name of ['Mode', 'Couleurs', 'Densité']) {
+				const group = page.getByRole('group', { name });
+				await group.waitFor();
+				const line = (await group.boundingBox())!;
+				const boxes = await group.locator('label').evaluateAll((labels) =>
+					labels.map((label) => {
+						const { left, right, top, width } = label.getBoundingClientRect();
+						return { left, right, top, width, cut: label.scrollWidth > label.clientWidth };
+					})
+				);
+				expect(new Set(boxes.map((box) => Math.round(box.top))).size).toBe(1);
+				expect(boxes.some((box) => box.cut)).toBe(false);
+				for (const box of boxes) expect(box.width).toBeCloseTo(boxes[0].width, 0);
+				expect(boxes[0].left).toBeCloseTo(line.x, 0);
+				expect(boxes.at(-1)!.right).toBeCloseTo(line.x + line.width, 0);
+			}
 		}
-	});
+	);
 }

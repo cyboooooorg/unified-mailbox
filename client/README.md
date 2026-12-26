@@ -102,8 +102,9 @@ of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
   timers move on their own during a browser action: leave seconds of margin.
 - `e2e/*.test.ts`: the built app, served with a fake API (`e2e/serve.ts`) and
   driven by Playwright in the three browsers. This is where the real policy
-  applies: a test collects the CSP violations of the page. Run
-  `npm run build` first.
+  applies: a test collects the CSP violations of the page. Use the `expect`
+  that `eachBrowser` gives, not the one of `vitest`: the browsers run at the
+  same time. Run `npm run build` first.
 
 `npx vitest --project unit` or `--project browser` runs one kind.
 

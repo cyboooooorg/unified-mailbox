@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import type { Page } from 'playwright';
-import { afterAll, beforeAll, expect } from 'vitest';
+import { afterAll, beforeAll } from 'vitest';
 import { readPolicy } from '../scripts/csp.mjs';
 import { eachBrowser } from './browsers';
 import { serve } from './serve';
@@ -9,7 +9,7 @@ let gallery: Awaited<ReturnType<typeof serve>>;
 
 beforeAll(async () => {
 	const policy = readPolicy(readFileSync('build/index.html', 'utf8'));
-	expect(policy).toContain("default-src 'self'");
+	if (!policy.includes("default-src 'self'")) throw new Error(`No policy in the build: ${policy}`);
 	gallery = await serve('e2e/gallery/dist', { csp: policy });
 });
 afterAll(() => gallery.close());
@@ -46,26 +46,32 @@ async function useEverything(page: Page) {
 }
 
 for (const width of [1000, 390]) {
-	eachBrowser(`the components follow the policy at ${width} px`, async (page, violations) => {
-		await page.setViewportSize({ width, height: 800 });
-		await page.goto(gallery.url);
-		await useEverything(page);
-		expect(await violations()).toEqual([]);
-	});
+	eachBrowser(
+		`the components follow the policy at ${width} px`,
+		async ({ page, violations, expect }) => {
+			await page.setViewportSize({ width, height: 800 });
+			await page.goto(gallery.url);
+			await useEverything(page);
+			expect(await violations()).toEqual([]);
+		}
+	);
 }
 
-eachBrowser('the policy is the one that refuses a style attribute', async (page, violations) => {
-	await page.goto(gallery.url);
-	await button(page, 'Archive').waitFor();
-	await page.evaluate(() => {
-		document.body.insertAdjacentHTML('beforeend', '<p style="color: red">Refused</p>');
-	});
-	expect(await violations()).toEqual(['style-src-attr: inline']);
-});
+eachBrowser(
+	'the policy is the one that refuses a style attribute',
+	async ({ page, violations, expect }) => {
+		await page.goto(gallery.url);
+		await button(page, 'Archive').waitFor();
+		await page.evaluate(() => {
+			document.body.insertAdjacentHTML('beforeend', '<p style="color: red">Refused</p>');
+		});
+		expect(await violations()).toEqual(['style-src-attr: inline']);
+	}
+);
 
 eachBrowser(
 	'a finger beside a sheet closes it, and presses nothing behind',
-	async (page) => {
+	async ({ page, expect }) => {
 		await page.goto(gallery.url);
 		// "Save" is behind what the sheet dims, and shows a message when pressed.
 		const save = (await button(page, 'Save').boundingBox())!;
@@ -92,7 +98,7 @@ eachBrowser(
 
 eachBrowser(
 	'a sheet does not move for someone who asked for less motion',
-	async (page) => {
+	async ({ page, expect }) => {
 		await page.goto(gallery.url);
 		await button(page, 'Filters').click();
 		const sheet = page.getByRole('dialog', { name: 'Filters' });
@@ -105,18 +111,24 @@ eachBrowser(
 	{ reducedMotion: 'reduce', viewport: { width: 390, height: 800 } }
 );
 
-eachBrowser('a dialog opened from a menu with the keyboard has the focus', async (page) => {
-	await page.goto(gallery.url);
-	await button(page, 'More actions').focus();
-	await page.keyboard.press('Enter');
-	await page.getByRole('menuitem', { name: 'Move to inbox' }).and(page.locator(':focus')).waitFor();
-	await page.keyboard.press('ArrowDown');
-	const item = page.getByRole('menuitem', { name: 'Remove the account…' });
-	await item.and(page.locator(':focus')).waitFor();
-	await page.keyboard.press('Enter');
-	const dialog = page.getByRole('dialog', { name: 'Remove the account?' });
-	await dialog.waitFor();
-	// The menu gives the focus back as it closes: only what holds after that counts.
-	await page.waitForTimeout(300);
-	expect(await dialog.evaluate((element) => element.contains(document.activeElement))).toBe(true);
-});
+eachBrowser(
+	'a dialog opened from a menu with the keyboard has the focus',
+	async ({ page, expect }) => {
+		await page.goto(gallery.url);
+		await button(page, 'More actions').focus();
+		await page.keyboard.press('Enter');
+		await page
+			.getByRole('menuitem', { name: 'Move to inbox' })
+			.and(page.locator(':focus'))
+			.waitFor();
+		await page.keyboard.press('ArrowDown');
+		const item = page.getByRole('menuitem', { name: 'Remove the account…' });
+		await item.and(page.locator(':focus')).waitFor();
+		await page.keyboard.press('Enter');
+		const dialog = page.getByRole('dialog', { name: 'Remove the account?' });
+		await dialog.waitFor();
+		// The menu gives the focus back as it closes: only what holds after that counts.
+		await page.waitForTimeout(300);
+		expect(await dialog.evaluate((element) => element.contains(document.activeElement))).toBe(true);
+	}
+);
