@@ -15,6 +15,10 @@
 
 	let { items, current }: Props = $props();
 
+	/** A page under an item belongs to it, without being its page. */
+	const ariaCurrent = (href: string) =>
+		href === current ? 'page' : current.startsWith(`${href}/`) ? 'true' : undefined;
+
 	const other = $derived(theme.resolvedMode === 'dark' ? 'light' : 'dark');
 </script>
 
@@ -26,7 +30,7 @@
 				<li>
 					<!-- A fixed app path: there is nothing to resolve against a base. -->
 					<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
-					<a {href} aria-current={href === current ? 'page' : undefined}>
+					<a {href} aria-current={ariaCurrent(href)}>
 						<Icon size={19} />
 						<span>{label}</span>
 					</a>
@@ -74,7 +78,7 @@
 		color: var(--ink);
 		text-decoration: none;
 	}
-	a[aria-current='page'] {
+	a[aria-current] {
 		background: var(--sel);
 		font-weight: 650;
 	}
@@ -113,7 +117,7 @@
 			font-size: var(--small);
 			text-align: center;
 		}
-		a[aria-current='page'] {
+		a[aria-current] {
 			background: none;
 		}
 		/* What takes the focus, and the messages, stay above the bar. */

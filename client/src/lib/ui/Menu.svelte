@@ -9,7 +9,7 @@
 
 <script lang="ts">
 	import type { Component } from 'svelte';
-	import { DropdownMenu } from 'bits-ui';
+	import { DropdownMenu, mergeProps } from 'bits-ui';
 	import Button from './Button.svelte';
 	import IconButton from './IconButton.svelte';
 	import { narrow } from './width.svelte';
@@ -29,6 +29,17 @@
 	/** Once the menu has given the focus back, so that a dialog opened by the item keeps it. */
 	function select(item: MenuItem) {
 		setTimeout(item.onselect);
+	}
+
+	let pressed = false;
+
+	/**
+	 * With a mouse, the menu opens on the press and the sheet comes under the
+	 * pointer: without this, the release would choose what happens to be there.
+	 */
+	function release(event: PointerEvent) {
+		if (!pressed) event.stopPropagation();
+		pressed = false;
 	}
 </script>
 
@@ -58,7 +69,15 @@
 			{#if open}<div class="sheet-scrim"></div>{/if}
 			<DropdownMenu.ContentStatic>
 				{#snippet child({ props })}
-					<div {...props} class="floating sheet">{@render list()}</div>
+					<div
+						{...mergeProps(props, {
+							onpointerdowncapture: () => (pressed = true),
+							onpointerupcapture: release
+						})}
+						class="floating sheet"
+					>
+						{@render list()}
+					</div>
 				{/snippet}
 			</DropdownMenu.ContentStatic>
 		{:else}

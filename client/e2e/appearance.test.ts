@@ -1,6 +1,7 @@
 import type { Page } from 'playwright';
 import { afterAll, beforeAll } from 'vitest';
-import { eachBrowser, type Tools } from './browsers';
+import { eachBrowser } from './browsers';
+import { expectNothingWider } from './layout';
 import { serve } from './serve';
 
 let app: Awaited<ReturnType<typeof serve>>;
@@ -15,21 +16,6 @@ async function store(page: Page, appearance: Record<string, string>) {
 	await page.addInitScript((value) => {
 		localStorage.setItem('unified-mailbox.appearance', value);
 	}, JSON.stringify(appearance));
-}
-
-/** Nothing is cut at the right, and the page does not scroll sideways. */
-async function expectNothingWider({ page, expect }: Pick<Tools, 'page' | 'expect'>) {
-	const wider = await page.evaluate(() =>
-		[...document.querySelectorAll('body *')]
-			.filter((element) => element.getBoundingClientRect().right > window.innerWidth)
-			.map((element) => element.outerHTML.slice(0, 80))
-	);
-	expect(wider).toEqual([]);
-	const [scroll, client] = await page.evaluate(() => [
-		document.documentElement.scrollWidth,
-		document.documentElement.clientWidth
-	]);
-	expect(scroll).toBe(client);
 }
 
 const mode = (page: Page) => page.evaluate(() => document.documentElement.dataset.mode);

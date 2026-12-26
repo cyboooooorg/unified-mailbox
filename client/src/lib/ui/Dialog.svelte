@@ -74,4 +74,10 @@
 		justify-content: flex-end;
 		gap: 0.5rem;
 	}
+	/* The whole width, side by side or, when the labels are long, one above the other. */
+	@media (max-width: 599.98px) {
+		.actions > :global(button) {
+			flex: 1 1 auto;
+		}
+	}
 </style>

@@ -17,7 +17,9 @@ const job: components['schemas']['JobDto'] = {
 function setup() {
 	const deps = {
 		loadHealth: vi.fn(() => Promise.resolve()),
-		deviceSync: { load: vi.fn(() => Promise.resolve()), deviceRevoked: vi.fn() },
+		deviceSync: { load: vi.fn(() => Promise.resolve()), changed: vi.fn() },
+		accountSync: { load: vi.fn(() => Promise.resolve()), changed: vi.fn() },
+		removals: { apply: vi.fn(), refresh: vi.fn() },
 		jobSync: { load: vi.fn(() => Promise.resolve()), apply: vi.fn() },
 		languageSync: { sync: vi.fn(() => Promise.resolve()) }
 	};
@@ -30,6 +32,8 @@ describe('status handlers', () => {
 		handlers.onConnect();
 		expect(deps.loadHealth).toHaveBeenCalledOnce();
 		expect(deps.deviceSync.load).toHaveBeenCalledOnce();
+		expect(deps.accountSync.load).toHaveBeenCalledOnce();
+		expect(deps.removals.refresh).toHaveBeenCalledOnce();
 		expect(deps.jobSync.load).toHaveBeenCalledOnce();
 		expect(deps.languageSync.sync).toHaveBeenCalledOnce();
 	});
@@ -45,13 +49,22 @@ describe('status handlers', () => {
 		const { deps, handlers } = setup();
 		handlers.onEvent({ type: 'job', job });
 		expect(deps.jobSync.apply).toHaveBeenCalledExactlyOnceWith(job);
+		expect(deps.removals.apply).toHaveBeenCalledExactlyOnceWith(job);
 		expect(deps.languageSync.sync).not.toHaveBeenCalled();
 	});
 
 	it('device_revoked_reloads_devices', () => {
 		const { deps, handlers } = setup();
 		handlers.onEvent({ type: 'device_revoked', device_id: 7 });
-		expect(deps.deviceSync.deviceRevoked).toHaveBeenCalledOnce();
+		expect(deps.deviceSync.changed).toHaveBeenCalledOnce();
+	});
+
+	// The last sync changes without an `accounts_changed`.
+	it.each(['accounts_changed', 'sync_changed'] as const)('%s_reloads_accounts', (type) => {
+		const { deps, handlers } = setup();
+		handlers.onEvent({ type });
+		expect(deps.accountSync.changed).toHaveBeenCalledOnce();
+		expect(deps.deviceSync.changed).not.toHaveBeenCalled();
 	});
 
 	it('resync_does_not_reload_again', () => {

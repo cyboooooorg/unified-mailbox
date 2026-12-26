@@ -21,13 +21,15 @@
 	});
 
 	const onPairPage = $derived(page.url.pathname === '/pair');
+	// A provider's consent page may come back to a browser that is not paired.
+	const onConsentPage = $derived(page.url.pathname === '/accounts/oauth');
 
 	// Only the screens that exist.
 	const items = $derived([{ href: '/settings', label: m.settings_title(), icon: Settings }]);
 
 	// The routes are fixed app paths, so there is nothing to resolve against a base.
 	$effect(() => {
-		if (!session.signedIn && !onPairPage) {
+		if (!session.signedIn && !onPairPage && !onConsentPage) {
 			// eslint-disable-next-line svelte/no-navigation-without-resolve
 			void goto('/pair', { replaceState: true });
 		} else if (session.signedIn && onPairPage) {
@@ -42,8 +44,8 @@
 </svelte:head>
 
 <div class="app">
-	{#if session.signedIn !== onPairPage}
-		{#if !onPairPage}
+	{#if onConsentPage || session.signedIn !== onPairPage}
+		{#if session.signedIn}
 			<Nav {items} current={page.url.pathname} />
 		{/if}
 		<div class="page">
