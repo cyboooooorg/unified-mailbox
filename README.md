@@ -66,10 +66,10 @@ Tailscale, the address `tailscale serve` gives). An unpaired browser
 shows the pairing page: print a code with `cargo run -p app -- pair-code`,
 enter it and keep the suggested device name or change it. Settings then
 opens: the appearance (light, dark or same as the device, three palettes,
-two densities, kept on each device), the language, the paired devices
-(this one is marked), and the system status, which follows the event
-stream. Revoking the browser's device from another one sends it back to
-the pairing page.
+two densities, kept on each device), the language, the accounts (see
+[Accounts](#accounts)), the paired devices (this one is marked), and the
+system status, which follows the event stream. Revoking the browser's
+device from another one sends it back to the pairing page.
 
 ### Configuration
 
@@ -715,7 +715,8 @@ third party holds your mail or your tokens.
    ```
 
 The startup log line "store ready" shows `gmail = true` once the
-connector is wired.
+connector is wired. Then connect the mailbox from the app: Settings,
+Accounts, "Connect an account".
 
 Registering a redirect URI on a `ts.net` name is still to be confirmed
 with a real Google project. The adapter is described in
@@ -765,7 +766,7 @@ also when the mailbox is a personal one.
    ```
 
 The startup log line "store ready" shows `outlook = true` once the
-connector is wired.
+connector is wired. Then connect the mailbox from the app, as for Gmail.
 
 Removing an account forgets its tokens but does not withdraw the consent
 you gave: Microsoft offers no way to revoke one application's grant from
@@ -793,6 +794,14 @@ network of the machine that runs Bridge.
 For another mailbox, use the IMAP settings of your provider, often port 993
 with `tls`. Many providers ask for an application password. The server must
 have the `MOVE` extension.
+
+In the app, open Settings, Accounts, "Connect an account", then choose
+Proton Mail or another mailbox. When the certificate is unknown, the app shows
+its fingerprint, to compare with the output of the command of step 2 below
+for Bridge, or with the one the provider gives for another mailbox: on the
+server's own network, an interceptor would fool the command too.
+
+With the API:
 
 1. Send the settings with a device's token. `read -rs` keeps the password out
    of the shell's history:
@@ -835,7 +844,13 @@ adapter is described in [its README](server/crates/adapters/imap/README.md).
 
 ### Accounts
 
-The mailboxes the server sorts. Every route is under `/api/v1` and needs
+The mailboxes the server sorts. In the app, Settings, Accounts connects,
+reconnects and removes them, and shows what went wrong at the last sync.
+Open the app at the address of `BASE_URL` to connect Gmail or Outlook: the
+consent page comes back there, and at another address the browser is not
+paired (the account is connected all the same).
+
+Every route is under `/api/v1` and needs
 the bearer token.
 
 - `GET /accounts` lists the accounts (`status` is `connected` or

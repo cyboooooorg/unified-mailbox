@@ -1,6 +1,7 @@
 import { createReadStream, existsSync, statSync } from 'node:fs';
 import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { text } from 'node:stream/consumers';
 import { extname, join, normalize } from 'node:path';
 import type { components } from '../src/lib/api/schema';
 
@@ -13,6 +14,9 @@ const TYPES: Record<string, string> = {
 	'.svg': 'image/svg+xml',
 	'.woff2': 'font/woff2'
 };
+
+/** The one the fake mail server shows. */
+export const FINGERPRINT = '0123456789abcdef'.repeat(4);
 
 const health: Schemas['HealthDto'] = { status: 'ok', version: '0.0.0-test' };
 const devices: Schemas['DeviceDto'][] = [
@@ -31,12 +35,73 @@ const devices: Schemas['DeviceDto'][] = [
 		current: false
 	}
 ];
+const account = (
+	id: number,
+	provider: Schemas['ProviderDto'],
+	email: string,
+	over: Partial<Schemas['AccountDto']> = {}
+): Schemas['AccountDto'] => ({
+	id,
+	provider,
+	email,
+	status: 'connected',
+	last_error: null,
+	history_enabled: false,
+	created_at: '2026-01-05T09:00:00Z',
+	last_sync_at: new Date(Date.now() - 4 * 60_000).toISOString(),
+	prune: null,
+	history: {
+		running: false,
+		job_id: null,
+		indexed: 0,
+		last_run_at: null,
+		done_at: null,
+		next_run_at: null,
+		error: null
+	},
+	...over
+});
+/** One in each state. */
+const accounts: Schemas['AccountsDto'] = {
+	accounts: [
+		account(1, 'gmail', 'ann@example.com'),
+		account(2, 'outlook', 'ann.with.a.rather.long.name@example.org', {
+			status: 'needs_reconnect',
+			last_error: 'outlook_invalid_grant'
+		}),
+		account(3, 'imap', 'ann@example.net', { last_error: 'provider_unavailable' })
+	],
+	connectable: ['gmail', 'imap', 'outlook']
+};
+const removal: Schemas['JobDto'] = {
+	id: 12,
+	kind: 'account_removal',
+	status: 'running',
+	done: 1200,
+	failed: 0,
+	total: 5400,
+	error: null,
+	created_at: '2026-01-05T09:00:00Z',
+	finished_at: null
+};
 const jobs: Schemas['JobDto'][] = [];
 const language: Schemas['LanguageSettingDto'] = { language: null };
 const pairing: Schemas['PairingResponse'] = { device_id: 1, token: 'invented-token' };
 
-/** Invented answers, by method and path. */
+/** The certificate is unknown until the request accepts it; the password is then wrong. */
+function connectImap(request: Schemas['ConnectImapRequest']): [number, unknown] {
+	if (request.certificate === FINGERPRINT) {
+		return [422, { error: { code: 'login_refused', message: 'login refused' } }];
+	}
+	return [200, { status: 'certificate_unknown', fingerprint: FINGERPRINT }];
+}
+
+/** Invented answers, by method and path: a body, or what gives a status and a body. */
 const API: Record<string, unknown> = {
+	'GET /api/v1/accounts': accounts,
+	'POST /api/v1/accounts/imap': connectImap,
+	'DELETE /api/v1/accounts/1': (): [number, unknown] => [202, { job_id: removal.id }],
+	'GET /api/v1/jobs/12': removal,
 	'GET /api/v1/health': health,
 	'GET /api/v1/devices': devices,
 	'GET /api/v1/jobs': jobs,
@@ -67,7 +132,12 @@ export async function serve(
 		if (path.startsWith('/api/')) {
 			const answer = API[`${request.method} ${path}`];
 			if (answer === undefined) json(response, 404, { error: { code: 'not_found' } });
-			else json(response, request.method === 'POST' ? 201 : 200, answer);
+			else if (typeof answer === 'function') {
+				void text(request).then((body) => {
+					const give = answer as (body: unknown) => [number, unknown];
+					json(response, ...give(body ? JSON.parse(body) : undefined));
+				});
+			} else json(response, request.method === 'POST' ? 201 : 200, answer);
 			return;
 		}
 		let file = join(directory, normalize(path));

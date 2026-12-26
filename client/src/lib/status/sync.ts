@@ -1,6 +1,5 @@
 import type { components } from '../api/schema';
 
-type Device = components['schemas']['DeviceDto'];
 type Job = components['schemas']['JobDto'];
 
 /** What a part of the page shows: the last good data, and whether the last load failed. */
@@ -12,7 +11,7 @@ export interface Loaded<T> {
 /** Loads a list; `null` (or a throw) means the load failed. */
 export type Fetcher<T> = () => Promise<T[] | null>;
 
-async function attempt<T>(fetcher: Fetcher<T>): Promise<T[] | null> {
+async function attempt<T>(fetcher: () => Promise<T | null>): Promise<T | null> {
 	try {
 		return (await fetcher()) ?? null;
 	} catch {
@@ -66,20 +65,20 @@ export function createJobSync(fetchJobs: Fetcher<Job>, onChange: (state: Loaded<
 }
 
 /**
- * The active devices. A response older than the latest request is dropped;
- * a `device_revoked` event received while a load is in flight may be missing
- * from its result, so it triggers one more load once that one is done.
+ * Something loaded whole. A response older than the latest request is dropped;
+ * a change received while a load is in flight may be missing from its result,
+ * so it triggers one more load once that one is done.
  */
-export function createDeviceSync(
-	fetchDevices: Fetcher<Device>,
-	onChange: (state: Loaded<Device[]>) => void
+export function createReloadSync<T>(
+	fetcher: () => Promise<T | null>,
+	onChange: (state: Loaded<T>) => void
 ) {
-	let state: Loaded<Device[]> = { data: null, failed: false };
+	let state: Loaded<T> = { data: null, failed: false };
 	let latest = 0;
 	let inFlight = 0;
 	let stale = false;
 
-	const set = (next: Loaded<Device[]>) => {
+	const set = (next: Loaded<T>) => {
 		state = next;
 		onChange(state);
 	};
@@ -87,10 +86,10 @@ export function createDeviceSync(
 	async function load(): Promise<void> {
 		const id = ++latest;
 		inFlight++;
-		const devices = await attempt(fetchDevices);
+		const data = await attempt(fetcher);
 		inFlight--;
 		if (id === latest) {
-			set(devices ? { data: devices, failed: false } : { ...state, failed: true });
+			set(data ? { data, failed: false } : { ...state, failed: true });
 			if (stale) {
 				stale = false;
 				return load();
@@ -101,8 +100,8 @@ export function createDeviceSync(
 	return {
 		state: () => state,
 		load,
-		/** A `device_revoked` event. */
-		deviceRevoked() {
+		/** An event said that it changed. */
+		changed() {
 			if (inFlight > 0) stale = true;
 			else void load();
 		}

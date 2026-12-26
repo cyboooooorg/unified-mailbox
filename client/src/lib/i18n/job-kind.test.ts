@@ -6,6 +6,10 @@ describe('jobKindLabel', () => {
 		expect(jobKindLabel('relabel', { relabel: () => 'Relabelling' })).toBe('Relabelling');
 	});
 
+	it('labels_the_removal_of_an_account', () => {
+		expect(jobKindLabel('account_removal')).toBe('Account removal');
+	});
+
 	it('unknown_kind_is_shown_raw', () => {
 		expect(jobKindLabel('labels_sync')).toBe('labels_sync');
 	});

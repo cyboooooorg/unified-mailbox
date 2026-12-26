@@ -5,12 +5,14 @@
 	import { session } from '../../lib/auth/session.svelte';
 	import { connectEvents, type StreamState } from '../../lib/events/stream';
 	import { languageSync } from '../../lib/i18n/app';
+	import { removals } from '../../lib/accounts/removals.svelte';
+	import AccountsSection from '../../lib/settings/AccountsSection.svelte';
 	import AppearanceSection from '../../lib/settings/AppearanceSection.svelte';
 	import DevicesSection from '../../lib/settings/DevicesSection.svelte';
 	import LanguageSection from '../../lib/settings/LanguageSection.svelte';
 	import SystemStatusSection from '../../lib/settings/SystemStatusSection.svelte';
 	import { createStatusHandlers } from '../../lib/status/handlers';
-	import { createDeviceSync, createJobSync, type Loaded } from '../../lib/status/sync';
+	import { createJobSync, createReloadSync, type Loaded } from '../../lib/status/sync';
 
 	type Schemas = components['schemas'];
 
@@ -18,16 +20,25 @@
 	let health = $state<Schemas['HealthDto'] | null>(null);
 	let healthFailed = $state(false);
 	let devices = $state<Loaded<Schemas['DeviceDto'][]>>({ data: null, failed: false });
+	let accounts = $state<Loaded<Schemas['AccountsDto']>>({ data: null, failed: false });
 	let jobs = $state<Loaded<Schemas['JobDto'][]>>({ data: null, failed: false });
 	let stream = $state<StreamState>('connecting');
 
 	// Loads and events race (separate connections): the sync modules reconcile them.
-	const deviceSync = createDeviceSync(
+	const accountSync = createReloadSync(
+		async () => (await api.GET('/api/v1/accounts')).data ?? null,
+		(state) => (accounts = state)
+	);
+	const deviceSync = createReloadSync(
 		async () => (await api.GET('/api/v1/devices')).data ?? null,
 		(state) => (devices = state)
 	);
 	const jobSync = createJobSync(
-		async () => (await api.GET('/api/v1/jobs')).data ?? null,
+		async () => {
+			const { data } = await api.GET('/api/v1/jobs');
+			if (data) removals.running(data);
+			return data ?? null;
+		},
 		(state) => (jobs = state)
 	);
 
@@ -44,9 +55,16 @@
 	const { onConnect, onEvent } = createStatusHandlers({
 		loadHealth,
 		deviceSync,
+		accountSync,
+		removals,
 		jobSync,
 		languageSync
 	});
+
+	function onremove(account: { id: number; email: string }, jobId: number | null) {
+		if (jobId !== null) void removals.start(jobId, account);
+		accountSync.changed();
+	}
 
 	$effect(() => {
 		const controller = new AbortController();
@@ -70,6 +88,7 @@
 	<h1>{m.settings_title()}</h1>
 	<AppearanceSection />
 	<LanguageSection />
+	<AccountsSection {accounts} removals={removals.list} {onremove} ondismiss={removals.dismiss} />
 	<DevicesSection {devices} />
 	<SystemStatusSection {health} {healthFailed} {jobs} {stream} />
 </main>
