@@ -5,7 +5,7 @@ import { render } from 'vitest-browser-svelte';
 import './tokens.css';
 import './base.css';
 import DialogFixture from './fixtures/DialogFixture.svelte';
-import { IconButton } from './index';
+import { IconButton, Menu } from './index';
 
 beforeEach(async () => {
 	await page.viewport(1000, 700);
@@ -155,4 +155,26 @@ describe('Dialog', () => {
 			await expect.element(document.body).not.toHaveStyle({ overflow: 'hidden' });
 		}
 	});
+});
+
+// The menu opens when the button of the mouse goes down: in a narrow window, the
+// sheet comes under the pointer before it goes up.
+it('chooses nothing in a sheet when the press started before it', async () => {
+	await page.viewport(390, 700);
+	const onselect = vi.fn();
+	const screen = await render(Menu, { label: 'More', items: [{ label: 'Remove', onselect }] });
+	const mouse = { bubbles: true, cancelable: true, pointerType: 'mouse', button: 0 };
+	screen
+		.getByRole('button', { name: 'More' })
+		.element()
+		.dispatchEvent(new PointerEvent('pointerdown', mouse));
+	const item = screen.getByRole('menuitem', { name: 'Remove' });
+	await expect.element(item).toBeVisible();
+	item.element().dispatchEvent(new PointerEvent('pointerup', mouse));
+	await new Promise((resolve) => setTimeout(resolve, 50));
+	expect(onselect).not.toHaveBeenCalled();
+	await expect.element(item).toBeVisible();
+	await item.click();
+	await vi.waitFor(() => expect(onselect).toHaveBeenCalledOnce());
+	await page.viewport(1000, 700);
 });
