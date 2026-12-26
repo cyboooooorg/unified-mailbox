@@ -22,7 +22,7 @@
 		<Tooltip.Portal>
 			<Tooltip.Content sideOffset={6} collisionPadding={8}>
 				{#snippet child({ wrapperProps, props })}
-					<div {...wrapperProps}>
+					<div {...wrapperProps} class="layer">
 						<div {...props} role="tooltip" class="tooltip">{text}</div>
 					</div>
 				{/snippet}
@@ -32,6 +32,10 @@
 </Tooltip.Provider>
 
 <style>
+	/* Over the inline style of Bits UI, as in floating.css. */
+	.layer {
+		z-index: 30 !important;
+	}
 	.tooltip {
 		z-index: 30;
 		max-width: 20rem;

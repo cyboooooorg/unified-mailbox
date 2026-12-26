@@ -64,7 +64,7 @@
 		{:else}
 			<DropdownMenu.Content align="start" sideOffset={6} collisionPadding={8}>
 				{#snippet child({ wrapperProps, props })}
-					<div {...wrapperProps}>
+					<div {...wrapperProps} class="floating-layer">
 						<div {...props} class="floating">{@render list()}</div>
 					</div>
 				{/snippet}

@@ -200,4 +200,34 @@ describe('Menu', () => {
 			expect(item('Archive').element().contains(above)).toBe(true);
 		});
 	});
+
+	it('is above the dialog before the browser draws a frame', async () => {
+		await page.viewport(1000, 700);
+		await render(MenuFixture, { onselect: vi.fn() });
+		await page.getByRole('button', { name: 'More actions' }).click();
+		await item('Confirm spam').click();
+		await expect.element(page.getByRole('button', { name: 'Folder' })).toBeVisible();
+		// Bits UI copies the order of the content to its wrapper in a frame, late on a slow device.
+		const frame = vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(0);
+		try {
+			page
+				.getByRole('button', { name: 'Folder' })
+				.element()
+				.dispatchEvent(
+					new PointerEvent('pointerdown', {
+						bubbles: true,
+						cancelable: true,
+						button: 0,
+						pointerType: 'mouse'
+					})
+				);
+			await vi.waitFor(() => {
+				const { left, top, width, height } = item('Archive').element().getBoundingClientRect();
+				const above = document.elementFromPoint(left + width / 2, top + height / 2);
+				expect(item('Archive').element().contains(above)).toBe(true);
+			});
+		} finally {
+			frame.mockRestore();
+		}
+	});
 });

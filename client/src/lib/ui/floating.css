@@ -13,6 +13,14 @@
 	overscroll-behavior: contain;
 }
 
+/*
+ * The box Bits UI places. It copies the order of its content in a later frame, inline:
+ * until then, a menu opened in a dialog would be behind it.
+ */
+.floating-layer {
+	z-index: 25 !important;
+}
+
 /* What opens takes the focus itself after a press: that it opened is the sign. */
 .floating:focus-visible {
 	outline: none;

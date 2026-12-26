@@ -41,7 +41,7 @@
 		{:else}
 			<Popover.Content aria-label={label} align="start" sideOffset={6} collisionPadding={8}>
 				{#snippet child({ wrapperProps, props })}
-					<div {...wrapperProps}>
+					<div {...wrapperProps} class="floating-layer">
 						<div {...props} class="floating panel">{@render children()}</div>
 					</div>
 				{/snippet}
