@@ -1,3 +1,5 @@
+import { m } from '#lib/paraglide/messages.js';
+
 const MAX_LENGTH = 64;
 const FALLBACK = 'Web browser';
 
@@ -32,11 +34,12 @@ export function suggestDeviceName(userAgent: string): string {
 	return system ? `${browser} on ${system}` : browser;
 }
 
-/** The server's rule (`PairingRequest`): trimmed, 1 to 64 characters, no control character. */
+/** The server's rule (`PairingRequest`): trimmed, 1 to 64 characters, no control character.
+ * Answers what is wrong, in the language of the app. */
 export function validateDeviceName(name: string): string | null {
 	const trimmed = name.trim();
-	if (trimmed === '') return 'Enter a name.';
-	if ([...trimmed].length > MAX_LENGTH) return 'At most 64 characters.';
-	if (/\p{Cc}/u.test(trimmed)) return 'No control characters.';
+	if (trimmed === '') return m.pair_name_empty();
+	if ([...trimmed].length > MAX_LENGTH) return m.pair_name_too_long();
+	if (/\p{Cc}/u.test(trimmed)) return m.pair_name_control();
 	return null;
 }

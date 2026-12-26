@@ -64,10 +64,12 @@ CLIENT_DIR=../client/build cargo run -p app
 Open the server address (`http://127.0.0.1:8000` by default; over
 Tailscale, the address `tailscale serve` gives). An unpaired browser
 shows the pairing page: print a code with `cargo run -p app -- pair-code`,
-enter it and keep the suggested device name or change it. The status page
-then shows the server health, the paired devices (this one is marked) and
-the running jobs, and follows the event stream. Revoking the browser's
-device from another one sends it back to the pairing page.
+enter it and keep the suggested device name or change it. Settings then
+opens: the appearance (light, dark or same as the device, three palettes,
+two densities, kept on each device), the language, the paired devices
+(this one is marked), and the system status, which follows the event
+stream. Revoking the browser's device from another one sends it back to
+the pairing page.
 
 ### Configuration
 

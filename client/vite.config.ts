@@ -59,6 +59,9 @@ export default defineConfig({
 			},
 			{
 				extends: './vite.config.ts',
+				// Found while a test runs, a dependency would reload the page under it. The
+				// icons are served as they are, so that a new one needs no line here.
+				optimizeDeps: { include: ['bits-ui'], exclude: ['@lucide/svelte'] },
 				test: {
 					// Components run in real browsers: jsdom does no layout and enforces no CSP.
 					name: 'browser',

@@ -1,5 +1,5 @@
 import type { Page } from 'playwright';
-import { afterAll, beforeAll, expect } from 'vitest';
+import { afterAll, beforeAll } from 'vitest';
 import { eachBrowser } from './browsers';
 import { serve } from './serve';
 
@@ -19,10 +19,11 @@ async function pair(page: Page, url: string) {
 	await page.waitForURL('**/pair');
 	await page.getByLabel('Pairing code').fill('ABCD-1234');
 	await page.getByRole('button', { name: 'Pair' }).click();
+	await page.waitForURL('**/settings');
 	await page.getByText('Office computer').waitFor();
 }
 
-eachBrowser('the app pairs without a CSP violation', async (page, violations) => {
+eachBrowser('the app pairs without a CSP violation', async ({ page, violations, expect }) => {
 	await pair(page, app.url);
 	await page.getByText('Connected', { exact: true }).waitFor();
 	const announcer = await page.locator('#svelte-announcer').boundingBox();
@@ -30,7 +31,7 @@ eachBrowser('the app pairs without a CSP violation', async (page, violations) =>
 	expect(await violations()).toEqual([]);
 });
 
-eachBrowser('a blocked style attribute is reported', async (page, violations) => {
+eachBrowser('a blocked style attribute is reported', async ({ page, violations, expect }) => {
 	await pair(page, strict.url);
 	expect(await violations()).toContain('style-src-attr: inline');
 });

@@ -6,18 +6,14 @@ generated from `api/openapi.json`, and the Rust server serves its build (see
 "Web client" in the repository README).
 
 It has two screens: `/pair` (pairing code and device name, the name suggested
-from the browser) and `/` (server health, paired devices with this one marked,
-running jobs, and the state of the event stream). An unpaired browser is sent
-to `/pair`, a paired one away from it. Styling is plain CSS in component
-`<style>` blocks, kept minimal until the first screens follow
-[the visual style](../docs/superpowers/specs/2026-12-24-ui-style-design.md):
-the Content-Security-Policy has no `style-src`, so there is no
-literal `style=` attribute (ESLint refuses it) and no injected style.
-`style:` directives work, since Svelte applies them from script. The one
-exception is the attribute of SvelteKit's route announcer, which
-`style-src-attr` allows by its hash; when an update of SvelteKit changes the
-attribute, `npm run check:csp` fails and gives the new hash to put in
-`vite.config.ts`.
+from the browser) and `/settings` (appearance, language, paired devices with
+this one marked, and the system status: server health, event stream, running
+jobs). `/` opens Settings until there is a Home. An unpaired browser is sent to
+`/pair`, a paired one away from it.
+
+The look follows
+[the visual style](../docs/superpowers/specs/2026-12-24-ui-style-design.md);
+see [Components and appearance](#components-and-appearance).
 
 ## Prerequisites
 
@@ -41,17 +37,60 @@ Run from `client/`:
 | `npm run lint`             | Prettier and ESLint.                                                                                                           |
 | `npm run browsers:install` | Installs the test browsers; run it again after an update of Playwright. On Linux, `-- --with-deps` adds their system packages. |
 | `npm test`                 | Vitest: plain modules in Node, components in Chromium, Firefox and WebKit.                                                     |
-| `npm run test:e2e`         | Checks the built app under its CSP, in the three browsers.                                                                     |
+| `npm run build:gallery`    | Builds the page of every component into `e2e/gallery/dist/`.                                                                   |
+| `npm run test:e2e`         | Builds the gallery, then checks it and the built app under the app's CSP, in the three browsers.                               |
 
 ## Layout
 
-- `src/routes/`: the screens (`+layout.svelte` holds the sign-in redirects,
-  `pair/` the pairing page, `+page.svelte` the status page).
+- `static/theme.js`: the appearance, applied before the first paint.
+- `src/routes/`: the screens (`+layout.svelte` holds the sign-in redirects, the
+  navigation and the messages, `pair/` the pairing page, `settings/` the
+  settings).
+- `src/lib/ui/`: the tokens, the base styles and the components.
+- `src/lib/theme/`: typed access to `static/theme.js`.
+- `src/lib/nav/`: the navigation.
+- `src/lib/settings/`: one component per section of Settings.
 - `src/lib/api/`: the typed client, the error messages, the generated types.
 - `src/lib/auth/`: the token store, the session, the device name rules.
 - `src/lib/events/`: the event stream reader.
 - `src/lib/status/`: keeps the job and device lists right while a load and the
   event stream race (drops older responses, replays the events a load missed).
+
+## Components and appearance
+
+- **Tokens.** `src/lib/ui/tokens.css` holds the colours of the three palettes,
+  light and dark, and the density. A component uses these variables only, never
+  a literal colour.
+- **Appearance.** `static/theme.js` alone reads, applies and stores it
+  (`localStorage`, key `unified-mailbox.appearance`, per device). `app.html`
+  loads it before the first paint: the CSP allows no unhashed inline script. It
+  sets `data-palette`, `data-mode` and `data-density` on the root, and follows
+  the device in "same as the device". Components use `theme` from
+  `src/lib/theme/theme.svelte.ts`. A new palette goes in both files;
+  `tokens.test.ts` compares them and checks the contrasts.
+- **Components.** A screen imports from `src/lib/ui` (`index.ts`), never from
+  Bits UI, which only backs `Menu`, `Panel`, `Dialog` and `Tooltip`. Their
+  content uses the `child` snippet without `{#if open}`: Bits UI removes it
+  itself, and removing it first leaves the page locked.
+- **Messages.** `messages.show('Archived.', { undo })` shows a message for 8
+  seconds. The time stops while the pointer or the focus is on it.
+- **Icons.** Lucide, imported one by one:
+  `import Archive from '@lucide/svelte/icons/archive'`.
+- **Widths.** Under 600 px the navigation is at the bottom, a panel or a menu is
+  a sheet, and controls are 44 px tall instead of 38 px.
+- **Navigation.** The layout gives `Nav` the screens that exist: add a new one
+  to its `items`.
+- **Style attributes.** The Content-Security-Policy has no `style-src`, so there
+  is no literal `style=` attribute (ESLint refuses it) and no injected style.
+  `style:` directives work, since Svelte applies them from script. The one
+  exception is the attribute of SvelteKit's route announcer, which
+  `style-src-attr` allows by its hash; when an update of SvelteKit changes the
+  attribute, `npm run check:csp` fails and gives the new hash to put in
+  `vite.config.ts`.
+
+To see every component, run `npm run build:gallery`, then
+`npx vite preview --config e2e/gallery/vite.config.ts`. The gallery is not part
+of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
 
 ## Tests
 
@@ -59,11 +98,13 @@ Run from `client/`:
 - `*.svelte.test.ts`: components, run by Vitest's browser mode in headless
   Chromium, Firefox and WebKit. A real browser is needed for focus and
   placement. `$app/*` modules, the API and the session are replaced with
-  `vi.mock`; `getByText` matches the whole text.
+  `vi.mock`; `getByText` and `toHaveTextContent` match the whole text. Fake
+  timers move on their own during a browser action: leave seconds of margin.
 - `e2e/*.test.ts`: the built app, served with a fake API (`e2e/serve.ts`) and
   driven by Playwright in the three browsers. This is where the real policy
-  applies: a test collects the CSP violations of the page. Run
-  `npm run build` first.
+  applies: a test collects the CSP violations of the page. Use the `expect`
+  that `eachBrowser` gives, not the one of `vitest`: the browsers run at the
+  same time. Run `npm run build` first.
 
 `npx vitest --project unit` or `--project browser` runs one kind.
 
@@ -117,7 +158,7 @@ void connectEvents({
 });
 ```
 
-The status page starts it in an `$effect` and aborts it when the page is left.
+The settings page starts it in an `$effect` and aborts it when the page is left.
 Its `onConnect` reloads health, devices and jobs; `job` events add, update or
 drop a running job and `device_revoked` reloads the devices. A `resync` is
 already handled by the reader (it calls `onConnect`), so the page does not
@@ -145,7 +186,7 @@ Messages are compiled by [Paraglide](https://paraglidejs.com) (`@inlang/paraglid
   browser language, then English) and `locale.set(language)` stores the choice,
   sets `<html lang>` and re-renders every message in place. Paraglide's
   `getLocale` is overridden to read that state, so a language change does not
-  reload or remount the page (the status page keeps its event stream).
+  reload or remount the page (the settings page keeps its event stream).
 - Formatting: never build a number, date or relative time by hand. Use
   `src/lib/i18n/format.ts` (`formatNumber`, `formatDate`, `formatDateTime`,
   `formatRelative`, all `Intl`-based) and pass `locale.current`, so the screen
@@ -160,12 +201,12 @@ Messages are compiled by [Paraglide](https://paraglidejs.com) (`@inlang/paraglid
   is only a cache that makes the first paint right, and it is kept on
   sign-out. The first device to connect, when the server has no language yet,
   stores the language it shows (Paraglide's resolution: `localStorage`, then the
-  browser language, then English). The status page syncs on every stream connect
+  browser language, then English). The settings page syncs on every stream connect
   (reconnects and `resync` included) and on `settings_changed`; a failed
-  request keeps the cached language. `LanguagePicker.svelte` stores the
+  request keeps the cached language. `LanguageSection.svelte` stores the
   choice on the server first and applies it only when that succeeded.
 - Language names are written in their own language and are not translated
-  (`LANGUAGE_NAMES` in `locale.svelte.ts`; the picker lists Paraglide's
+  (`LANGUAGE_NAMES` in `locale.svelte.ts`; the choice lists Paraglide's
   `locales`); `Unified Mailbox` is not translated either. The server status
   code is translated through `healthLabel` (`src/lib/i18n/health.ts`).
 

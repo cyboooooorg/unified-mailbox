@@ -1,0 +1,100 @@
+/*
+ * The tokens of the visual style (docs/superpowers/specs/2026-12-24-ui-style-design.md).
+ * static/theme.js sets data-palette, data-mode and data-density on the root. An element
+ * that carries the first two shows another palette, as the choice of colours does.
+ * A component uses these variables only, never a literal colour.
+ */
+
+/* Also the colours of a root without attributes, as in a component's test. */
+:root,
+[data-palette='highlighter'][data-mode='light'] {
+	--bg: #ffffff;
+	--ink: #17171a;
+	--mute: #62626b;
+	--line: #e4e4e8;
+	--accent: #17171a;
+	--on-accent: #ffffff;
+	--sel: #f2f2f5;
+	--hl: #ffe14d;
+	--on-hl: #17171a;
+}
+
+[data-palette='highlighter'][data-mode='dark'] {
+	--bg: #17171a;
+	--ink: #f2f2f5;
+	--mute: #a5a5af;
+	--line: #303036;
+	--accent: #f2f2f5;
+	--on-accent: #17171a;
+	--sel: #26262b;
+	--hl: #ffe14d;
+	--on-hl: #17171a;
+}
+
+[data-palette='ledger'][data-mode='light'] {
+	--bg: #ffffff;
+	--ink: #13201b;
+	--mute: #52635b;
+	--line: #d3ddd8;
+	--accent: #0a6a4c;
+	--on-accent: #ffffff;
+	--sel: #eaf4ef;
+	--hl: #b9ead2;
+	--on-hl: #0b2a1e;
+}
+
+[data-palette='ledger'][data-mode='dark'] {
+	--bg: #101614;
+	--ink: #e6eeea;
+	--mute: #9aaca3;
+	--line: #2a3631;
+	--accent: #5fcba2;
+	--on-accent: #08130f;
+	--sel: #1b2c25;
+	--hl: #7fdcb7;
+	--on-hl: #08130f;
+}
+
+[data-palette='indigo'][data-mode='light'] {
+	--bg: #ffffff;
+	--ink: #1a2140;
+	--mute: #58607f;
+	--line: #d9deec;
+	--accent: #3b4cc8;
+	--on-accent: #ffffff;
+	--sel: #eef0fc;
+	--hl: #ccd3ff;
+	--on-hl: #1a2140;
+}
+
+[data-palette='indigo'][data-mode='dark'] {
+	--bg: #14172c;
+	--ink: #e8ebfa;
+	--mute: #a2aac9;
+	--line: #2d3458;
+	--accent: #a0acff;
+	--on-accent: #12152a;
+	--sel: #242a50;
+	--hl: #b4bdff;
+	--on-hl: #12152a;
+}
+
+/* What floats: a menu, a panel, a message, a dialog. */
+:root {
+	--shadow: 0 0.75rem 2.5rem rgb(0 0 0 / 0.27);
+	--scrim: rgb(0 0 0 / 0.4);
+}
+
+:root[data-mode='dark'] {
+	--shadow: 0 0.5rem 1.5rem rgb(0 0 0 / 0.6);
+	--scrim: rgb(0 0 0 / 0.6);
+}
+
+/* The space above and below the content of a list row. */
+:root {
+	--row-y: 0.75rem;
+}
+
+:root[data-density='compact'] {
+	--row-y: 0.4375rem;
+}

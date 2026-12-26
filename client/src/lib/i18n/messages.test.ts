@@ -60,7 +60,6 @@ describe('french punctuation', () => {
 		const { m } = await import('#lib/paraglide/messages.js');
 		const { locale } = await import('./locale.svelte');
 		locale.set('fr');
-		expect(m.status_server_line({ status: 'OK', version: '1' })).toBe('État\u202f: OK, version 1');
 		expect(m.status_job_progress({ kind: 'k', done: '1', total: '2' })).toBe('k\u202f: 1 sur 2');
 		expect(m.status_job_progress_open({ kind: 'k', done: '1' })).toBe('k\u202f: 1');
 	});

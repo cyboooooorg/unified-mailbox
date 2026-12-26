@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { locale } from '../i18n/locale.svelte';
 import { suggestDeviceName, validateDeviceName } from './device-name';
 
 const FIREFOX_LINUX = 'Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0';
@@ -52,6 +53,15 @@ describe('suggestDeviceName', () => {
 });
 
 describe('validateDeviceName', () => {
+	beforeEach(() => locale.set('en'));
+
+	it('answers in the language of the app', () => {
+		locale.set('fr');
+		expect(validateDeviceName('')).toBe('Saisissez un nom.');
+		expect(validateDeviceName('a'.repeat(65))).toBe('64 caractères au maximum.');
+		expect(validateDeviceName('a\u0007b')).toBe('Les caractères de contrôle sont refusés.');
+	});
+
 	it('accepts a name once trimmed', () => {
 		expect(validateDeviceName('  Phone  ')).toBeNull();
 	});

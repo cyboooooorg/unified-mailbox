@@ -39,8 +39,8 @@ export default defineConfig(
 		}
 	},
 	{
-		// Plain Node scripts are outside the TypeScript project.
-		files: ['scripts/**/*.mjs'],
+		// Plain scripts are outside the TypeScript project.
+		files: ['scripts/**/*.mjs', 'static/**/*.js'],
 		...ts.configs.disableTypeChecked
 	},
 	{

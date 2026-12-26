@@ -5,6 +5,7 @@
 	import { session } from '../../lib/auth/session.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import { suggestDeviceName, validateDeviceName } from '../../lib/auth/device-name';
+	import { Button, ErrorMessage, TextField } from '../../lib/ui';
 
 	let code = $state('');
 	let name = $state(suggestDeviceName(globalThis.navigator?.userAgent ?? ''));
@@ -35,42 +36,65 @@
 	}
 </script>
 
+<svelte:head>
+	<title>{m.pair_title()} – {m.app_title()}</title>
+</svelte:head>
+
 <main>
 	<h1>{m.pair_title()}</h1>
 	<p>{m.pair_intro_before()} <code>unified-mailbox pair-code</code>{m.pair_intro_after()}</p>
 	<form onsubmit={pair}>
-		<label>
-			{m.pair_code_label()}
-			<input bind:value={code} autocomplete="off" autocapitalize="characters" required />
-		</label>
-		<label>
-			{m.pair_name_label()}
-			<input bind:value={name} maxlength="64" required />
-		</label>
+		<TextField
+			label={m.pair_code_label()}
+			bind:value={code}
+			autocomplete="off"
+			autocapitalize="characters"
+			required
+		/>
+		<TextField label={m.pair_name_label()} bind:value={name} maxlength={64} required />
 		{#if error}
-			<p role="alert">{error}</p>
+			<ErrorMessage>{error}</ErrorMessage>
 		{/if}
-		<button type="submit" disabled={busy}>{m.pair_submit()}</button>
+		<Button type="submit" variant="primary" disabled={busy}>{m.pair_submit()}</Button>
 	</form>
 </main>
 
 <style>
 	main {
-		max-width: 28rem;
-		margin: 2rem auto;
-		padding: 0 1rem;
-		font-family: system-ui, sans-serif;
+		display: grid;
+		gap: 1.5rem;
+		width: 100%;
+		max-width: 26rem;
+		margin: 0 auto;
+		padding: 2rem 1.125rem;
+	}
+	@media (min-width: 600px) {
+		main {
+			padding-top: 15vh;
+		}
 	}
 	form {
 		display: grid;
-		gap: 1rem;
+		justify-items: start;
+		gap: 1.25rem;
 	}
-	label {
-		display: grid;
-		gap: 0.25rem;
+	form > :global(label) {
+		width: 100%;
 	}
-	[role='alert'] {
-		color: #b00020;
-		margin: 0;
+	/* A thumb reaches it anywhere. */
+	@media (max-width: 599.98px) {
+		form > :global(button) {
+			width: 100%;
+		}
+	}
+	/* Goes whole to the next line rather than being cut at a hyphen. */
+	code {
+		display: inline-block;
+		max-width: 100%;
+		padding: 0 0.375rem;
+		border-radius: 0.25rem;
+		background: var(--sel);
+		font-size: 0.875rem;
+		overflow-wrap: anywhere;
 	}
 </style>
