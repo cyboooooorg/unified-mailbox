@@ -28,14 +28,18 @@ export const DEFAULT_RETRY_MS = 3000;
 export const WATCHDOG_MS = 45_000;
 
 const EVENTS_PATH = '/api/v1/events';
-const KNOWN_TYPES: ReadonlySet<string> = new Set<EventDto['type']>([
-	'job',
-	'device_revoked',
-	'resync',
-	'settings_changed',
-	'tags_changed',
-	'sync_changed'
-]);
+/** A `Record` over every type: one the server adds fails `npm run check` until it is listed. */
+const KNOWN_TYPES: Record<EventDto['type'], true> = {
+	job: true,
+	device_revoked: true,
+	resync: true,
+	settings_changed: true,
+	tags_changed: true,
+	sync_changed: true,
+	accounts_changed: true,
+	trusted_senders_changed: true,
+	classifier_budget: true
+};
 
 /** How one connection ended. */
 type Outcome = 'retry' | 'unauthorized' | 'aborted';
@@ -166,7 +170,7 @@ function parseEvent(data: string): EventDto | undefined {
 	}
 	const type =
 		typeof value === 'object' && value !== null ? (value as { type?: unknown }).type : undefined;
-	if (typeof type !== 'string' || !KNOWN_TYPES.has(type)) {
+	if (typeof type !== 'string' || !Object.hasOwn(KNOWN_TYPES, type)) {
 		console.warn('events: ignored an event of an unknown type');
 		return undefined;
 	}
