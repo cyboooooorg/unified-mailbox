@@ -1,8 +1,11 @@
 import type { Page } from 'playwright';
 import { afterAll, beforeAll } from 'vitest';
+import type { components } from '../src/lib/api/schema';
 import { eachBrowser } from './browsers';
 import { expectNothingWider } from './layout';
 import { FINGERPRINT, serve } from './serve';
+
+type AccountsDto = components['schemas']['AccountsDto'];
 
 let app: Awaited<ReturnType<typeof serve>>;
 
@@ -74,9 +77,9 @@ eachBrowser('an account reconnected elsewhere, on a page left open', async (tool
 	let reconnected = false;
 	await page.route('**/api/v1/accounts', async (route) => {
 		const response = await route.fetch();
-		const body = await response.json();
+		const body = (await response.json()) as AccountsDto;
 		if (reconnected) {
-			for (const account of body.accounts) Object.assign(account, { status: 'connected' });
+			for (const account of body.accounts) account.status = 'connected';
 		}
 		await route.fulfill({ response, json: body });
 	});
