@@ -230,10 +230,12 @@ describe('connectEvents', () => {
 		s.last().push('data: {"type":"future","secret":"secret-payload"}\n\n');
 		s.last().push('data: "secret-payload"\n\n');
 		s.last().push('data: null\n\n');
+		s.last().push('data: {"type":"toString"}\n\n');
+		s.last().push('data: {"type":["job"]}\n\n');
 		s.last().push(`data: ${JSON.stringify(JOB)}\n\n`);
 		await flush();
 		expect(s.onEvent).toHaveBeenCalledExactlyOnceWith(JOB);
-		expect(warn).toHaveBeenCalledTimes(4);
+		expect(warn).toHaveBeenCalledTimes(6);
 		expect(JSON.stringify(warn.mock.calls)).not.toContain('secret-payload');
 		// Still connected: nothing was ignored by dropping the stream.
 		expect(s.fetch).toHaveBeenCalledOnce();
@@ -260,34 +262,21 @@ describe('connectEvents', () => {
 		await s.done;
 	});
 
-	it('settings_changed reaches onEvent', async () => {
+	// `job` and `resync` have their own tests above.
+	it.each<EventDto>([
+		{ type: 'device_revoked', device_id: 7 },
+		{ type: 'settings_changed' },
+		{ type: 'tags_changed' },
+		{ type: 'sync_changed' },
+		{ type: 'accounts_changed' },
+		{ type: 'trusted_senders_changed' },
+		{ type: 'classifier_budget', level: 'warning' }
+	])('$type reaches onEvent', async (event) => {
 		const s = start();
 		await flush();
-		s.last().push('data: {"type":"settings_changed"}\n\n');
+		s.last().push(`data: ${JSON.stringify(event)}\n\n`);
 		await flush();
-		expect(s.onEvent).toHaveBeenCalledExactlyOnceWith({ type: 'settings_changed' });
-		expect(s.onConnect).toHaveBeenCalledTimes(1);
-		s.controller.abort();
-		await s.done;
-	});
-
-	it('tags_changed reaches onEvent', async () => {
-		const s = start();
-		await flush();
-		s.last().push('data: {"type":"tags_changed"}\n\n');
-		await flush();
-		expect(s.onEvent).toHaveBeenCalledExactlyOnceWith({ type: 'tags_changed' });
-		expect(s.onConnect).toHaveBeenCalledTimes(1);
-		s.controller.abort();
-		await s.done;
-	});
-
-	it('sync_changed reaches onEvent', async () => {
-		const s = start();
-		await flush();
-		s.last().push('data: {"type":"sync_changed"}\n\n');
-		await flush();
-		expect(s.onEvent).toHaveBeenCalledExactlyOnceWith({ type: 'sync_changed' });
+		expect(s.onEvent).toHaveBeenCalledExactlyOnceWith(event);
 		expect(s.onConnect).toHaveBeenCalledTimes(1);
 		s.controller.abort();
 		await s.done;
