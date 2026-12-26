@@ -118,15 +118,18 @@ function json(response: ServerResponse, status: number, body: unknown): void {
 export async function serve(
 	directory: string,
 	options: { csp?: string } = {}
-): Promise<{ url: string; close(): Promise<void> }> {
+): Promise<{ url: string; publish(event: Schemas['EventDto']): void; close(): Promise<void> }> {
 	if (!existsSync(join(directory, 'index.html'))) {
 		throw new Error(`${directory} has no index.html: build it first`);
 	}
+	const streams = new Set<ServerResponse>();
 	const server = createServer((request, response) => {
 		const path = new URL(request.url ?? '/', 'http://localhost').pathname;
 		if (path === '/api/v1/events') {
 			// Stays open, as the server's stream does.
 			response.writeHead(200, { 'content-type': 'text/event-stream' }).write(': open\n\n');
+			streams.add(response);
+			response.on('close', () => streams.delete(response));
 			return;
 		}
 		if (path.startsWith('/api/')) {
@@ -158,6 +161,10 @@ export async function serve(
 	const { port } = server.address() as AddressInfo;
 	return {
 		url: `http://127.0.0.1:${port}`,
+		/** Sends an event to every open stream. */
+		publish: (event) => {
+			for (const stream of streams) stream.write(`data: ${JSON.stringify(event)}\n\n`);
+		},
 		close: () =>
 			new Promise((resolve) => {
 				server.close(() => resolve());

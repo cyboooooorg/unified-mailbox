@@ -69,6 +69,29 @@ eachBrowser('removing an account, and following it', async (tools) => {
 	expect(await violations()).toEqual([]);
 });
 
+eachBrowser('an account reconnected elsewhere, on a page left open', async (tools) => {
+	const { page, violations, expect } = tools;
+	let reconnected = false;
+	await page.route('**/api/v1/accounts', async (route) => {
+		const response = await route.fetch();
+		const body = await response.json();
+		if (reconnected) {
+			for (const account of body.accounts) Object.assign(account, { status: 'connected' });
+		}
+		await route.fulfill({ response, json: body });
+	});
+	await phone(page, '/settings');
+	const reconnect = page.getByRole('button', { name: 'Reconnecter' });
+	await reconnect.waitFor();
+	// The loads of the page and of the stream's connection are over: only the event is left.
+	await page.waitForTimeout(500);
+
+	reconnected = true;
+	app.publish({ type: 'accounts_changed' });
+	await reconnect.waitFor({ state: 'detached' });
+	expect(await violations()).toEqual([]);
+});
+
 eachBrowser('the end of a consent, in a browser that is not paired', async (tools) => {
 	const { page, violations, expect } = tools;
 	await page.goto(`${app.url}/accounts/oauth?result=denied`);
