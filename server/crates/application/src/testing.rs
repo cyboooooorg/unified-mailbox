@@ -3110,6 +3110,7 @@ pub struct MailNow {
     pub touched_at: Option<DateTime<Utc>>,
     /// Set by `set_read`.
     pub read_set_at: Option<DateTime<Utc>>,
+    pub read_asked_at: Option<DateTime<Utc>>,
 }
 
 impl MailsState {
@@ -3500,6 +3501,7 @@ impl MailRepository for InMemoryMails {
                 gone_since: None,
                 touched_at: None,
                 read_set_at: None,
+                read_asked_at: None,
             },
         );
         state.rows.push((id, mail, None));
@@ -3784,7 +3786,7 @@ impl MailRepository for InMemoryMails {
                     message_key: now.message_key.clone(),
                     subject: mail.meta.subject.clone(),
                     is_read: now.is_read,
-                    read_set_at: now.read_set_at,
+                    read_asked_at: now.read_asked_at,
                 }
             })
             .collect())
@@ -3794,6 +3796,7 @@ impl MailRepository for InMemoryMails {
         &self,
         id: MailId,
         read: bool,
+        asked_at: DateTime<Utc>,
         at: DateTime<Utc>,
         audit: AuditEntry,
     ) -> Result<bool, RepositoryError> {
@@ -3807,6 +3810,7 @@ impl MailRepository for InMemoryMails {
         let changed = now.is_read != Some(read);
         now.is_read = Some(read);
         now.read_set_at = Some(at);
+        now.read_asked_at = Some(asked_at);
         if changed {
             state.audit.push(audit);
         }

@@ -108,8 +108,9 @@ This settles #118: a reconciliation that changed nothing publishes nothing.
   mail for a labelled one. No account lock: a pass can hold it for minutes.
 - In a job, once a mailbox must be reconnected, asks to wait, or was out of
   reach three times in a row, its remaining mails fail without a call. Each
-  mail is read again right before its write: one the user marked since the job
-  started keeps that choice. A mail moved under another id is found by its key.
+  mail is read again right before its write. The last choice asked for wins,
+  whichever job writes last (`read_asked_at`): Undo works while a job runs. A
+  mail moved under another id is found by its key.
 - A provider that asked the sync to wait is still called: the user is waiting.
 - New origin `ActionOrigin::MarkRead`, which applies in dry-run: the user
   asked for it. Audited with the device, one entry per mail changed.

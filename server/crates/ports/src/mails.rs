@@ -171,8 +171,9 @@ pub struct ReadTarget {
     pub subject: String,
     /// `None`: unknown.
     pub is_read: Option<bool>,
-    /// When the user last marked it from here (`set_read`).
-    pub read_set_at: Option<DateTime<Utc>>,
+    /// When the user asked for the last state written from here
+    /// (`set_read`).
+    pub read_asked_at: Option<DateTime<Utc>>,
 }
 
 /// The answer of a late classification, to store on a mail that has none.
@@ -340,7 +341,8 @@ pub trait MailRepository: Send + Sync {
     /// The rows of `ids`, by id; an unknown id has none. At most 1,000 ids.
     async fn read_targets(&self, ids: &[MailId]) -> Result<Vec<ReadTarget>, RepositoryError>;
 
-    /// Stores the read state the mailbox took at `at`: `reconcile` leaves
+    /// Stores the read state the user asked for at `asked_at` and the
+    /// mailbox took at `at`: `reconcile` leaves
     /// it to a listing asked for later. Returns whether the state differs
     /// from the one stored; `audit` is written, in the same transaction,
     /// only then. False too when the row no longer exists.
@@ -348,6 +350,7 @@ pub trait MailRepository: Send + Sync {
         &self,
         id: MailId,
         read: bool,
+        asked_at: DateTime<Utc>,
         at: DateTime<Utc>,
         audit: AuditEntry,
     ) -> Result<bool, RepositoryError>;

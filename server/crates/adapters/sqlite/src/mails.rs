@@ -609,7 +609,7 @@ impl MailRepository for Store {
             Option<String>,
         );
         let sql = format!(
-            "SELECT id, account_id, provider_id, message_key, subject, is_read, read_set_at \
+            "SELECT id, account_id, provider_id, message_key, subject, is_read, read_asked_at \
              FROM mails WHERE id IN ({}) ORDER BY id",
             vec!["?"; ids.len()].join(", ")
         );
@@ -620,7 +620,7 @@ impl MailRepository for Store {
         let rows = query.fetch_all(self.read()).await.map_err(fail)?;
         rows.into_iter()
             .map(
-                |(id, account, provider_id, key, subject, is_read, set_at)| {
+                |(id, account, provider_id, key, subject, is_read, asked_at)| {
                     Ok(ReadTarget {
                         id: MailId::new(id),
                         account: AccountId::new(account),
@@ -628,7 +628,7 @@ impl MailRepository for Store {
                         message_key: key.map(MessageKey::new).transpose().map_err(fail)?,
                         subject,
                         is_read,
-                        read_set_at: set_at
+                        read_asked_at: asked_at
                             .as_deref()
                             .map(|raw| {
                                 from_db(raw)
@@ -645,6 +645,7 @@ impl MailRepository for Store {
         &self,
         id: MailId,
         read: bool,
+        asked_at: DateTime<Utc>,
         at: DateTime<Utc>,
         audit: AuditEntry,
     ) -> Result<bool, RepositoryError> {
@@ -658,8 +659,9 @@ impl MailRepository for Store {
                 .map_err(fail)?
                 .rows_affected()
                 > 0;
-        sqlx::query("UPDATE mails SET read_set_at = ? WHERE id = ?")
+        sqlx::query("UPDATE mails SET read_set_at = ?, read_asked_at = ? WHERE id = ?")
             .bind(to_db(at))
+            .bind(to_db(asked_at))
             .bind(id.get())
             .execute(&mut *tx)
             .await
@@ -3128,10 +3130,20 @@ mod tests {
         let (store, _dir, a) = store_with_account().await;
         let id = settled(&store, a, "m1").await;
         let entry = || moved_audit(id);
-        assert!(store.set_read(id, true, at(3), entry()).await.unwrap());
+        assert!(
+            store
+                .set_read(id, true, at(1), at(3), entry())
+                .await
+                .unwrap()
+        );
         assert_eq!(row_of(&store, id).await.2, Some(true));
         assert_eq!(audit_count(&store).await, 1);
-        assert!(!store.set_read(id, true, at(4), entry()).await.unwrap());
+        assert!(
+            !store
+                .set_read(id, true, at(1), at(4), entry())
+                .await
+                .unwrap()
+        );
         assert_eq!(column(&store, id, "read_set_at").await, Some(to_db(at(4))));
         assert_eq!(audit_count(&store).await, 1);
         // The label check takes `touched_at` for a label written.
@@ -3140,10 +3152,20 @@ mod tests {
             .execute(store.write())
             .await
             .unwrap();
-        assert!(store.set_read(id, true, at(4), entry()).await.unwrap());
+        assert!(
+            store
+                .set_read(id, true, at(1), at(4), entry())
+                .await
+                .unwrap()
+        );
         assert_eq!(audit_count(&store).await, 2);
         let unknown = MailId::new(999);
-        assert!(!store.set_read(unknown, true, at(4), entry()).await.unwrap());
+        assert!(
+            !store
+                .set_read(unknown, true, at(1), at(4), entry())
+                .await
+                .unwrap()
+        );
         assert_eq!(audit_count(&store).await, 2);
         store.close().await;
     }
@@ -3161,12 +3183,15 @@ mod tests {
         assert_eq!(targets[1].provider_id, pid("m2"));
         let key = MessageKey::new("<k1@example.test>").unwrap();
         assert_eq!(targets[1].message_key, Some(key));
-        assert_eq!(targets[1].read_set_at, None);
+        assert_eq!(targets[1].read_asked_at, None);
         let entry = moved_audit(second);
-        store.set_read(second, true, at(3), entry).await.unwrap();
+        store
+            .set_read(second, true, at(3), at(4), entry)
+            .await
+            .unwrap();
         let marked = store.read_targets(&[second]).await.unwrap().remove(0);
         assert_eq!(
-            (marked.is_read, marked.read_set_at),
+            (marked.is_read, marked.read_asked_at),
             (Some(true), Some(at(3)))
         );
         assert!(store.read_targets(&[]).await.unwrap().is_empty());
@@ -3184,7 +3209,7 @@ mod tests {
             ..MailUpdate::default()
         };
         store
-            .set_read(id, true, at(0), moved_audit(id))
+            .set_read(id, true, at(1), at(0), moved_audit(id))
             .await
             .unwrap();
         assert!(!reconcile_at(&store, id, &stored, &unread, None).await);
@@ -3193,7 +3218,7 @@ mod tests {
         let stored = stored_of("m1", Location::Junk, Some(true));
         let before = at(0) - chrono::TimeDelta::milliseconds(1);
         store
-            .set_read(id, true, before, moved_audit(id))
+            .set_read(id, true, at(1), before, moved_audit(id))
             .await
             .unwrap();
         assert!(reconcile_at(&store, id, &stored, &unread, None).await);

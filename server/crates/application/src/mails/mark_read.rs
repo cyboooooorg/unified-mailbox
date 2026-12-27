@@ -63,10 +63,11 @@ impl MarkRead {
         actor: &Actor,
     ) -> Result<(), MarkReadError> {
         let deps = &self.0;
+        let asked_at = deps.clock.now();
         let target = deps.mails.read_targets(&[id]).await?.pop();
         let target = target.ok_or(MarkReadError::NotFound)?;
         let provider = open(deps, target.account).await?;
-        mark(deps, provider.as_ref(), id, read, actor, None).await
+        mark(deps, provider.as_ref(), id, read, actor, asked_at).await
     }
 }
 
@@ -98,6 +99,7 @@ impl MarkManyRead {
         actor: &Actor,
     ) -> Result<MarkReadStarted, RepositoryError> {
         let deps = self.0.clone();
+        let asked_at = deps.clock.now();
         let mut seen = HashSet::new();
         let ids: Vec<MailId> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
         let kind = JobKind::new(MARK_READ_JOB).map_err(|err| RepositoryError(Box::new(err)))?;
@@ -109,7 +111,7 @@ impl MarkManyRead {
         let work = async move {
             handle
                 .run(move |progress| async move {
-                    mark_many(&deps, &ids, read, &actor, &progress)
+                    mark_many(&deps, &ids, read, &actor, asked_at, &progress)
                         .await
                         .map_err(|error| {
                             tracing::warn!(%error, "marking mails read or unread failed");
@@ -132,9 +134,9 @@ async fn mark_many(
     ids: &[MailId],
     read: bool,
     actor: &Actor,
+    asked_at: DateTime<Utc>,
     progress: &Arc<Progress>,
 ) -> Result<(), RepositoryError> {
-    let started = deps.clock.now();
     let targets = deps.mails.read_targets(ids).await?;
     for _ in targets.len()..ids.len() {
         progress.step(false).await;
@@ -154,7 +156,7 @@ async fn mark_many(
                 progress.step(false).await;
                 continue;
             };
-            let marked = mark(deps, opened.as_ref(), id, read, actor, Some(started)).await;
+            let marked = mark(deps, opened.as_ref(), id, read, actor, asked_at).await;
             progress.step(marked.is_ok()).await;
             match marked {
                 Err(MarkReadError::Unavailable { over }) => {
@@ -207,15 +209,15 @@ async fn open(deps: &Deps, id: AccountId) -> Result<Arc<dyn MailProvider>, MarkR
     }
 }
 
-/// `asked_at`: when the job that marks the mail started. A choice the user
-/// made since then wins over it.
+/// A state the user asked for after `asked_at` wins over this one: an older
+/// job may only now reach the mail.
 async fn mark(
     deps: &Deps,
     provider: &dyn MailProvider,
     id: MailId,
     read: bool,
     actor: &Actor,
-    asked_at: Option<DateTime<Utc>>,
+    asked_at: DateTime<Utc>,
 ) -> Result<(), MarkReadError> {
     // Read right before the write: during a long job a pass may give the
     // mail another id, and the user may remove the account.
@@ -224,7 +226,7 @@ async fn mark(
     if deps.accounts.get(target.account).await?.is_none() {
         return Err(MarkReadError::NotFound);
     }
-    if asked_at.is_some_and(|asked| target.read_set_at.is_some_and(|set| set > asked)) {
+    if target.read_asked_at.is_some_and(|last| last > asked_at) {
         return Ok(());
     }
     let mut sent = provider.set_read(&target.provider_id, read).await;
@@ -248,7 +250,9 @@ async fn mark(
         .resource_label(target.subject.clone())
         .account_id(target.account)
         .changes(Changes::diff([("is_read", before, AuditValue::from(read))]));
-    deps.mails.set_read(target.id, read, now, audit).await?;
+    deps.mails
+        .set_read(target.id, read, asked_at, now, audit)
+        .await?;
     Ok(())
 }
 
@@ -569,7 +573,7 @@ mod tests {
             Box::new(move || {
                 mails.edit(b, |_, now| {
                     now.is_read = Some(false);
-                    now.read_set_at = Some(t0() + hours(1));
+                    now.read_asked_at = Some(t0() + hours(1));
                 });
             })
         })
@@ -577,6 +581,21 @@ mod tests {
         assert_eq!(failed, 0);
         assert_eq!(f.calls(), ["set_read a true"]);
         assert_eq!(row(&f, b).is_read, Some(false));
+    }
+
+    #[tokio::test]
+    async fn an_undo_wins_over_the_marks_an_older_job_writes_after_it() {
+        // Asked for one minute after the job, which marks `b` later still.
+        let f = fixture();
+        let b = inbox(&f, "b").await;
+        f.mails.edit(b, |_, now| {
+            now.is_read = Some(true);
+            now.read_asked_at = Some(t0());
+            now.read_set_at = Some(t0() + hours(2));
+        });
+        f.clock.advance(hours(1));
+        assert_eq!(many(&f, &[b]).await.1, (1, 0, Some(1)));
+        assert_eq!(f.calls(), ["set_read b true"]);
     }
 
     #[tokio::test]
