@@ -183,10 +183,11 @@ impl MailRepository for AnnouncedMails {
         &self,
         id: MailId,
         read: bool,
+        asked_at: DateTime<Utc>,
         at: DateTime<Utc>,
         audit: AuditEntry,
     ) -> Result<bool, RepositoryError> {
-        let result = self.inner.set_read(id, read, at, audit).await;
+        let result = self.inner.set_read(id, read, asked_at, at, audit).await;
         if matches!(result, Ok(true)) {
             self.waker.wake();
         }
@@ -419,7 +420,10 @@ mod tests {
     async fn a_read_state_is_announced_when_it_changes() {
         let s = setup().await;
         for read in [true, true] {
-            s.mails.set_read(s.id, read, at(9), entry()).await.unwrap();
+            s.mails
+                .set_read(s.id, read, at(9), at(9), entry())
+                .await
+                .unwrap();
             assert_eq!(s.waker.wakes(), 1);
         }
     }

@@ -306,10 +306,12 @@ mod tests {
         // Forget the last migration so the next open runs it again: the
         // check only follows a start that applied a migration. Undo what
         // 0026 adds first: `ADD COLUMN` cannot run twice.
-        sqlx::query("ALTER TABLE mails DROP COLUMN read_set_at")
-            .execute(&mut *conn)
-            .await
-            .unwrap();
+        for column in ["read_set_at", "read_asked_at"] {
+            sqlx::query(&format!("ALTER TABLE mails DROP COLUMN {column}"))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
         sqlx::query(
             "DELETE FROM _sqlx_migrations WHERE version = (SELECT max(version) FROM _sqlx_migrations)",
         )
