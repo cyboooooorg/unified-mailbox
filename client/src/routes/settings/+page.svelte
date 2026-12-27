@@ -1,9 +1,9 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import { api } from '../../lib/api/app';
 	import type { components } from '../../lib/api/schema';
-	import { session } from '../../lib/auth/session.svelte';
-	import { connectEvents, type StreamState } from '../../lib/events/stream';
+	import { events } from '../../lib/events/hub.svelte';
 	import { languageSync } from '../../lib/i18n/app';
 	import { removals } from '../../lib/accounts/removals.svelte';
 	import AccountsSection from '../../lib/settings/AccountsSection.svelte';
@@ -22,7 +22,6 @@
 	let devices = $state<Loaded<Schemas['DeviceDto'][]>>({ data: null, failed: false });
 	let accounts = $state<Loaded<Schemas['AccountsDto']>>({ data: null, failed: false });
 	let jobs = $state<Loaded<Schemas['JobDto'][]>>({ data: null, failed: false });
-	let stream = $state<StreamState>('connecting');
 
 	// Loads and events race (separate connections): the sync modules reconcile them.
 	const accountSync = createReloadSync(
@@ -66,17 +65,10 @@
 		accountSync.changed();
 	}
 
-	$effect(() => {
-		const controller = new AbortController();
-		void connectEvents({
-			tokens: session.tokens,
-			onConnect,
-			onEvent,
-			onUnauthorized: () => session.signOut(),
-			onState: (state) => (stream = state),
-			signal: controller.signal
-		});
-		return () => controller.abort();
+	onMount(() => {
+		// A stream already open connected before this page could hear it.
+		if (events.state === 'connected') onConnect();
+		return events.subscribe({ onConnect, onEvent });
 	});
 </script>
 
@@ -90,7 +82,7 @@
 	<LanguageSection />
 	<AccountsSection {accounts} removals={removals.list} {onremove} ondismiss={removals.dismiss} />
 	<DevicesSection {devices} />
-	<SystemStatusSection {health} {healthFailed} {jobs} {stream} />
+	<SystemStatusSection {health} {healthFailed} {jobs} stream={events.state} />
 </main>
 
 <style>

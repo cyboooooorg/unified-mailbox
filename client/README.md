@@ -8,6 +8,8 @@ generated from `api/openapi.json`, and the Rust server serves its build (see
 Its screens:
 
 - `/pair`: pairing code and device name, the name suggested from the browser.
+- `/inbox`: the mails of every account in one list, newest first, with filters,
+  read and unread, a selection and keyboard shortcuts; see [Inbox](#inbox).
 - `/settings`: appearance, language, accounts, paired devices with this one
   marked, and the system status (server health, event stream, running jobs).
 - `/settings/accounts/imap`: connects a Proton Mail (`?kind=proton`) or
@@ -15,7 +17,7 @@ Its screens:
 - `/accounts/oauth?result=<outcome>`: where the server sends the browser after
   a consent page.
 
-`/` opens Settings until there is a Home. An unpaired browser is sent to
+`/` opens the inbox until there is a Home. An unpaired browser is sent to
 `/pair`, except from `/accounts/oauth`, and a paired one away from it.
 
 The look follows
@@ -51,20 +53,23 @@ Run from `client/`:
 
 - `static/theme.js`: the appearance, applied before the first paint.
 - `src/routes/`: the screens (`+layout.svelte` holds the sign-in redirects, the
-  navigation and the messages, `pair/` the pairing page, `settings/` the
-  settings and the IMAP form, `accounts/oauth/` the end of a consent).
+  navigation, the event stream and the messages, `pair/` the pairing page,
+  `inbox/` the list of mails, `settings/` the settings and the IMAP form, `accounts/oauth/` the end of a consent).
 - `src/lib/ui/`: the tokens, the base styles and the components.
 - `src/lib/theme/`: typed access to `static/theme.js`.
 - `src/lib/nav/`: the navigation.
 - `src/lib/accounts/`: starts a consent, follows the removals to their end,
   the rules of the IMAP form.
+- `src/lib/inbox/`: the filters and their address, the list and how it follows
+  the server, the row of a mail, the Filters panel.
 - `src/lib/settings/`: one component per section of Settings.
 - `src/lib/api/`: the typed client, the error messages, the generated types.
 - `src/lib/auth/`: the token store, the session, the device name rules.
-- `src/lib/events/`: the event stream reader.
+- `src/lib/events/`: the event stream reader, and the hub that shares it between
+  the screens.
 - `src/lib/status/`: keeps the job, device and account lists right while a load
   and the event stream race (drops older responses, replays the events a load
-  missed).
+  missed), and follows a job to its end (`follow-job.ts`).
 
 ## Components and appearance
 
@@ -84,6 +89,8 @@ Run from `client/`:
   itself, and removing it first leaves the page locked.
 - **Messages.** `messages.show('Archived.', { undo })` shows a message for 8
   seconds. The time stops while the pointer or the focus is on it.
+- **Tooltips.** Only where the pointer can hover: a tooltip never holds anything
+  the accessible name does not say.
 - **Icons.** Lucide, imported one by one:
   `import Archive from '@lucide/svelte/icons/archive'`.
 - **Widths.** Under 600 px the navigation is at the bottom, after the page in
@@ -118,6 +125,32 @@ of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
   same time. Run `npm run build` first.
 
 `npx vitest --project unit` or `--project browser` runs one kind.
+
+## Inbox
+
+- **Filters.** The address holds them, so a link or Back restores them:
+  `src/lib/inbox/filters.ts` reads it (`parseFilters`), writes it (`toSearch`)
+  and makes the query of `GET /api/v1/mails` (`toQuery`). `/inbox` alone is the
+  inbox with spam hidden. A part that cannot be read is ignored.
+
+  | Parameter                  | Values                                                                          |
+  | -------------------------- | ------------------------------------------------------------------------------- |
+  | `in`                       | `inbox`, `archive`, `junk`, `sent`, `trash`; `everywhere` or `folders` for none |
+  | `folder`                   | `<account id>:<path>`, its subfolders included                                  |
+  | `is`                       | `unread`, `locked`, `gone`                                                      |
+  | `tag`, `untagged`          | the key of a tag; `1` for mails without a tag                                   |
+  | `account`                  | an account id                                                                   |
+  | `date`, or `from` and `to` | `today`, `7d`, `30d`; days such as `2026-12-24`, both included                  |
+  | `spam`                     | `shown`                                                                         |
+
+- **Following the server.** `mails_changed` is grouped for 800 ms. The list then
+  refreshes by itself at its top, with one page loaded and no selection; anywhere
+  else it only offers to, and only when what is on screen changed.
+- **Read and unread.** Shown at once, and put back when the mailbox refuses. One
+  mail uses `PUT /mails/{id}/read`; a selection is a job, and can be undone for 8
+  seconds.
+- **Keyboard.** `j`, `k` and the arrows, `x`, `u`, `Escape` and `?` work while the
+  focus is in the list, which has one stop for Tab.
 
 ## API client and session
 
@@ -170,8 +203,13 @@ void connectEvents({
 });
 ```
 
-The settings page starts it in an `$effect` and aborts it when the page is left.
-Its `onConnect` reloads health, devices, accounts and jobs; `job` events add,
+`src/lib/events/hub.svelte.ts` opens it once for the whole app: the layout calls
+`events.start` while the browser is paired, and a screen calls
+`events.subscribe({ onConnect, onEvent })` in `onMount`, which returns what
+unsubscribes. `events.state` is the state of the stream: a screen that loads only
+on connect also loads when it is already `connected`.
+
+On connect, Settings reloads health, devices, accounts and jobs; `job` events add,
 update or drop a running job, `device_revoked` reloads the devices, and
 `accounts_changed` and `sync_changed` reload the accounts (the time of the last
 sync changes without an `accounts_changed`). `src/lib/accounts/removals.ts`

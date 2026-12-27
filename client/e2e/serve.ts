@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { text } from 'node:stream/consumers';
 import { extname, join, normalize } from 'node:path';
 import type { components } from '../src/lib/api/schema';
+import { folders, inventedMails, mailPage, tags } from './mails';
 
 type Schemas = components['schemas'];
 
@@ -102,6 +103,8 @@ const API: Record<string, unknown> = {
 	'POST /api/v1/accounts/imap': connectImap,
 	'DELETE /api/v1/accounts/1': (): [number, unknown] => [202, { job_id: removal.id }],
 	'GET /api/v1/jobs/12': removal,
+	'GET /api/v1/tags': tags,
+	'GET /api/v1/folders': folders,
 	'GET /api/v1/health': health,
 	'GET /api/v1/devices': devices,
 	'GET /api/v1/jobs': jobs,
@@ -117,14 +120,42 @@ function json(response: ServerResponse, status: number, body: unknown): void {
 /** Serves a built directory as the Rust server does, with a fake API. */
 export async function serve(
 	directory: string,
-	options: { csp?: string } = {}
-): Promise<{ url: string; publish(event: Schemas['EventDto']): void; close(): Promise<void> }> {
+	options: { csp?: string; accounts?: Schemas['AccountsDto'] } = {}
+): Promise<{
+	url: string;
+	fail(now: boolean): void;
+	arrive(subject: string): void;
+	publish(event: Schemas['EventDto']): void;
+	close(): Promise<void>;
+}> {
 	if (!existsSync(join(directory, 'index.html'))) {
 		throw new Error(`${directory} has no index.html: build it first`);
 	}
 	const streams = new Set<ServerResponse>();
+	// Each server has its own mails: the tests mark them.
+	let mails = inventedMails(Date.now());
+	let failing = false;
+	const mark = (ids: number[], read: boolean) => {
+		mails = mails.map((mail) => (ids.includes(mail.id) ? { ...mail, is_read: read } : mail));
+	};
+	const markJob: Schemas['JobDto'] = {
+		...removal,
+		id: 20,
+		kind: 'mails_read',
+		status: 'succeeded',
+		finished_at: '2026-01-05T09:00:01Z'
+	};
+	const inbox: Record<string, (body: unknown, query: URLSearchParams) => [number, unknown]> = {
+		'GET /api/v1/mails': (_, query) => [200, mailPage(mails, query)],
+		'POST /api/v1/mails/read': (body) => {
+			const { ids, read } = body as Schemas['MarkManyReadRequest'];
+			mark(ids, read);
+			return [202, { job_id: markJob.id }];
+		},
+		'GET /api/v1/jobs/20': () => [200, markJob]
+	};
 	const server = createServer((request, response) => {
-		const path = new URL(request.url ?? '/', 'http://localhost').pathname;
+		const { pathname: path, searchParams } = new URL(request.url ?? '/', 'http://localhost');
 		if (path === '/api/v1/events') {
 			// Stays open, as the server's stream does.
 			response.writeHead(200, { 'content-type': 'text/event-stream' }).write(': open\n\n');
@@ -133,12 +164,28 @@ export async function serve(
 			return;
 		}
 		if (path.startsWith('/api/')) {
-			const answer = API[`${request.method} ${path}`];
+			const route = `${request.method} ${path}`;
+			if (failing && path.startsWith('/api/v1/mails')) {
+				json(response, 503, { error: { code: 'provider_unavailable', message: 'invented' } });
+				return;
+			}
+			const one = /^PUT \/api\/v1\/mails\/(\d+)\/read$/.exec(route);
+			if (one) {
+				void text(request).then((body) => {
+					mark([Number(one[1])], (JSON.parse(body) as Schemas['MarkReadRequest']).read);
+					response.writeHead(204).end();
+				});
+				return;
+			}
+			const answer =
+				route === 'GET /api/v1/accounts' && options.accounts
+					? options.accounts
+					: (inbox[route] ?? API[route]);
 			if (answer === undefined) json(response, 404, { error: { code: 'not_found' } });
 			else if (typeof answer === 'function') {
 				void text(request).then((body) => {
-					const give = answer as (body: unknown) => [number, unknown];
-					json(response, ...give(body ? JSON.parse(body) : undefined));
+					const give = answer;
+					json(response, ...give(body ? JSON.parse(body) : undefined, searchParams));
 				});
 			} else json(response, request.method === 'POST' ? 201 : 200, answer);
 			return;
@@ -161,6 +208,15 @@ export async function serve(
 	const { port } = server.address() as AddressInfo;
 	return {
 		url: `http://127.0.0.1:${port}`,
+		/** Makes every request about mails fail, or work again. */
+		fail: (now: boolean) => {
+			failing = now;
+		},
+		/** A mail arrives, newer than the others. */
+		arrive: (subject: string) => {
+			const id = Math.max(...mails.map((mail) => mail.id)) + 1;
+			mails = [{ ...mails[1], id, subject, received_at: new Date().toISOString() }, ...mails];
+		},
 		/** Sends an event to every open stream. */
 		publish: (event) => {
 			for (const stream of streams) stream.write(`data: ${JSON.stringify(event)}\n\n`);

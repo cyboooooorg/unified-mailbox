@@ -81,6 +81,8 @@ export default defineConfig({
 					name: 'e2e',
 					environment: 'node',
 					include: ['e2e/**/*.test.ts'],
+					// Each file starts three browsers: all the files at once starve Firefox.
+					maxWorkers: 2,
 					testTimeout: 30_000,
 					hookTimeout: 30_000
 				}

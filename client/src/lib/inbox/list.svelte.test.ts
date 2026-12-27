@@ -1,0 +1,278 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CHANGES_MS, createMailList, MARK_MAX, type Mail } from './list.svelte';
+
+const mail = (id: number, over: Partial<Mail> = {}): Mail => ({
+	id,
+	account_id: 1,
+	received_at: '2026-12-08T09:00:00Z',
+	sender: 'shop@example.com',
+	sender_name: 'Shop',
+	recipients: [],
+	subject: `Mail ${id}`,
+	location: 'inbox',
+	folder_path: null,
+	sent: false,
+	tag: 'work',
+	sorted: true,
+	is_phishing: false,
+	is_read: false,
+	locked: false,
+	gone: false,
+	summary: null,
+	preview: '',
+	...over
+});
+const page = (ids: number[], next: string | null = null, total = ids.length) => ({
+	items: ids.map((id) => mail(id)),
+	total,
+	next_before: next
+});
+
+/** A promise settled by the test. */
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>((done) => (resolve = done));
+	return { promise, resolve };
+}
+
+function setup() {
+	const deps = {
+		fetchPage: vi.fn(),
+		markOne: vi.fn().mockResolvedValue(true),
+		markMany: vi.fn().mockResolvedValue(0),
+		mayRefresh: vi.fn().mockReturnValue(true)
+	};
+	const list = createMailList(deps);
+	return { deps, list, ids: () => list.items.map((one) => one.id) };
+}
+
+beforeEach(() => void vi.useFakeTimers());
+afterEach(() => void vi.useRealTimers());
+
+describe('loading', () => {
+	it('drops the answer of filters that were left', async () => {
+		const { deps, list, ids } = setup();
+		const slow = deferred<ReturnType<typeof page>>();
+		deps.fetchPage.mockReturnValueOnce(slow.promise).mockResolvedValueOnce(page([2]));
+		const first = list.open(() => ({}));
+		await list.open(() => ({ unread: true }));
+		slow.resolve(page([1]));
+		await first;
+		expect(ids()).toEqual([2]);
+		expect(list.loading).toBe(false);
+	});
+
+	it('never leaves the old mails under new filters, even when they fail', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([1])).mockRejectedValueOnce(new TypeError());
+		await list.open(() => ({}));
+		await list.open(() => ({ unread: true }));
+		expect(ids()).toEqual([]);
+		expect([list.failed, list.loaded]).toEqual([true, false]);
+	});
+
+	it('keeps the mails on screen when a refresh fails', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([1])).mockResolvedValueOnce(null);
+		await list.open(() => ({}));
+		await list.refresh();
+		expect(ids()).toEqual([1]);
+		expect([list.failed, list.loaded]).toEqual([true, true]);
+	});
+
+	it('continues the same list, without a mail twice', async () => {
+		const { deps, list, ids } = setup();
+		let day = 'one';
+		deps.fetchPage
+			.mockResolvedValueOnce(page([3, 2], 'after-2', 3))
+			.mockResolvedValueOnce(page([2, 1], null, 3));
+		await list.open(() => ({ since: day }));
+		day = 'two';
+		await list.more();
+		expect(deps.fetchPage.mock.calls[1]).toEqual([{ since: 'one', before: 'after-2' }]);
+		expect(ids()).toEqual([3, 2, 1]);
+		expect(list.hasMore).toBe(false);
+		await list.more();
+		expect(deps.fetchPage).toHaveBeenCalledTimes(2);
+	});
+
+	it('asks once for the next page, and can ask again after a failure', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage
+			.mockResolvedValueOnce(page([2], 'after-2', 2))
+			.mockResolvedValueOnce(null)
+			.mockResolvedValueOnce(page([1], null, 2));
+		await list.open(() => ({}));
+		await Promise.all([list.more(), list.more()]);
+		expect(deps.fetchPage).toHaveBeenCalledTimes(2);
+		expect([list.moreFailed, list.hasMore]).toEqual([true, true]);
+		await list.more();
+		expect(ids()).toEqual([2, 1]);
+		expect(list.moreFailed).toBe(false);
+	});
+
+	it('drops the next page of filters that were left', async () => {
+		const { deps, list, ids } = setup();
+		const slow = deferred<ReturnType<typeof page>>();
+		deps.fetchPage
+			.mockResolvedValueOnce(page([2], 'after-2', 2))
+			.mockReturnValueOnce(slow.promise)
+			.mockResolvedValueOnce(page([9]));
+		await list.open(() => ({}));
+		const more = list.more();
+		await list.open(() => ({ unread: true }));
+		slow.resolve(page([1]));
+		await more;
+		expect(ids()).toEqual([9]);
+		expect(list.loadingMore).toBe(false);
+	});
+});
+
+describe('staying fresh', () => {
+	it('groups the changes, then refreshes by itself', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([1])).mockResolvedValue(page([2, 1]));
+		await list.open(() => ({}));
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS - 1);
+		list.changed();
+		expect(deps.fetchPage).toHaveBeenCalledTimes(1);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(deps.fetchPage).toHaveBeenCalledTimes(2);
+		expect(ids()).toEqual([2, 1]);
+		await vi.advanceTimersByTimeAsync(CHANGES_MS * 3);
+		expect(deps.fetchPage).toHaveBeenCalledTimes(2);
+	});
+
+	it('only says so while the user is in the list', async () => {
+		const { deps, list, ids } = setup();
+		deps.mayRefresh.mockReturnValue(false);
+		deps.fetchPage.mockResolvedValueOnce(page([1])).mockResolvedValue(page([2, 1]));
+		await list.open(() => ({}));
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(ids()).toEqual([1]);
+		expect(list.outdated).toBe(true);
+		await list.refresh();
+		expect(ids()).toEqual([2, 1]);
+		expect(list.outdated).toBe(false);
+	});
+
+	it('only says so once more than one page is loaded', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage
+			.mockResolvedValueOnce(page([3], 'after-3', 2))
+			.mockResolvedValueOnce(page([2], null, 2))
+			.mockResolvedValue(page([4], 'after-4', 3));
+		await list.open(() => ({}));
+		await list.more();
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(list.outdated).toBe(true);
+	});
+
+	it('says nothing when the change is not on screen', async () => {
+		const { deps, list } = setup();
+		deps.mayRefresh.mockReturnValue(false);
+		deps.fetchPage.mockImplementation(() => Promise.resolve(page([2, 1])));
+		await list.open(() => ({}));
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(deps.fetchPage).toHaveBeenCalledTimes(2);
+		expect(list.outdated).toBe(false);
+	});
+
+	it('is silent once the screen is left', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValue(page([1]));
+		await list.open(() => ({}));
+		list.changed();
+		list.stop();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(deps.fetchPage).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe('marking', () => {
+	const states = (list: ReturnType<typeof setup>['list']) => list.items.map((one) => one.is_read);
+
+	it('shows at once, and stays whatever is loaded meanwhile', async () => {
+		const { deps, list } = setup();
+		const answer = deferred<boolean>();
+		deps.fetchPage.mockImplementation(() => Promise.resolve(page([2, 1])));
+		deps.markOne.mockReturnValueOnce(answer.promise);
+		await list.open(() => ({}));
+		const marking = list.mark([2], true);
+		expect(states(list)).toEqual([true, false]);
+		await list.refresh();
+		expect(states(list)).toEqual([true, false]);
+		answer.resolve(true);
+		expect(await marking).toBe(0);
+		expect(deps.markOne.mock.calls).toEqual([[2, true]]);
+		expect(states(list)).toEqual([true, false]);
+	});
+
+	it('puts a mail back when its mailbox does not take it', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValue(page([2, 1]));
+		deps.markOne.mockRejectedValueOnce(new TypeError());
+		await list.open(() => ({}));
+		expect(await list.mark([2], true)).toBe(1);
+		expect(states(list)).toEqual([false, false]);
+	});
+
+	it('leaves the last choice when an older one fails after it', async () => {
+		const { deps, list } = setup();
+		const older = deferred<boolean>();
+		deps.fetchPage.mockResolvedValue({ ...page([1]), items: [mail(1, { is_read: true })] });
+		deps.markOne.mockReturnValueOnce(older.promise).mockResolvedValueOnce(true);
+		await list.open(() => ({}));
+		const first = list.mark([1], true);
+		await list.mark([1], false);
+		older.resolve(false);
+		await first;
+		expect(states(list)).toEqual([false]);
+	});
+
+	it('takes a read mail out of the unread ones, once it is read', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValue(page([3, 2, 1], 'after-1', 10));
+		await list.open(() => ({ unread: true }));
+		await list.mark([2], true);
+		expect(ids()).toEqual([3, 1]);
+		expect(list.total).toBe(9);
+	});
+
+	it('sends a selection at once, in parts the server takes', async () => {
+		const { deps, list } = setup();
+		const all = Array.from({ length: MARK_MAX + 1 }, (_, at) => at + 1);
+		deps.fetchPage.mockResolvedValue(page(all));
+		await list.open(() => ({}));
+		await list.mark(all, true);
+		expect(deps.markMany.mock.calls.map(([ids]) => (ids as number[]).length)).toEqual([
+			MARK_MAX,
+			1
+		]);
+		expect(deps.markOne).not.toHaveBeenCalled();
+	});
+
+	it('reads the list again when some mails of a selection failed', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage
+			.mockResolvedValueOnce(page([2, 1]))
+			.mockResolvedValueOnce({ ...page([2, 1]), items: [mail(2, { is_read: true }), mail(1)] });
+		deps.markMany.mockResolvedValueOnce(1);
+		await list.open(() => ({}));
+		expect(await list.mark([2, 1], true)).toBe(1);
+		expect(states(list)).toEqual([true, false]);
+	});
+
+	it('puts a whole selection back when the server did not take it', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValue(page([2, 1]));
+		deps.markMany.mockResolvedValueOnce(null);
+		await list.open(() => ({}));
+		expect(await list.mark([2, 1], true)).toBe(2);
+		expect(states(list)).toEqual([false, false]);
+	});
+});

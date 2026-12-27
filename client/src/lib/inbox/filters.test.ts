@@ -1,0 +1,212 @@
+import { describe, expect, it } from 'vitest';
+import {
+	chipsOf,
+	folderTree,
+	hidesSpam,
+	parseFilters,
+	START,
+	startOfDay,
+	toQuery,
+	toSearch,
+	type Chip,
+	type Filters
+} from './filters';
+
+const parse = (search: string) => parseFilters(new URLSearchParams(search));
+const filters = (change: Partial<Filters>): Filters => ({ ...START, ...change });
+const kinds = (of: Filters) => chipsOf(of).map((chip) => chip.kind);
+const chip = (of: Filters, kind: Chip['kind']) => chipsOf(of).find((one) => one.kind === kind)!;
+const noon = new Date(2026, 11, 27, 12, 0);
+
+describe('the URL', () => {
+	it('is empty for the two starting chips', () => {
+		expect(toSearch(START)).toBe('');
+		expect(parse('')).toEqual(START);
+	});
+
+	it.each<[string, Partial<Filters>]>([
+		['?in=everywhere', { places: [] }],
+		['?in=inbox&in=archive', { places: ['inbox', 'archive'] }],
+		['?in=trash', { places: ['trash'] }],
+		['?folder=3%3AClients%2FAcme', { folders: [{ account: 3, path: 'Clients/Acme' }] }],
+		[
+			'?in=folders&folder=3%3A%C3%89t%C3%A9%3A+100%25',
+			{ places: [], folders: [{ account: 3, path: 'Été: 100%' }] }
+		],
+		['?is=unread&is=gone', { states: ['unread', 'gone'] }],
+		['?tag=work&tag=none&untagged=1', { tags: ['work', 'none'], untagged: true }],
+		['?account=2&account=5', { accounts: [2, 5] }],
+		['?date=7d', { period: { last: '7d' } }],
+		['?from=2026-12-01', { period: { from: '2026-12-01', to: null } }],
+		['?from=2026-12-01&to=2026-12-24', { period: { from: '2026-12-01', to: '2026-12-24' } }],
+		['?spam=shown', { spamHidden: false }]
+	])('%s is read and written back', (search, change) => {
+		expect(parse(search)).toEqual(filters(change));
+		expect(toSearch(filters(change))).toBe(search);
+	});
+
+	it.each([
+		'in=nowhere',
+		'folder=Clients',
+		'folder=0:Clients',
+		'folder=3:',
+		'folder=3:a//b',
+		'is=muted',
+		'tag=',
+		'tag=Not a key',
+		'tag=a--b',
+		'tag=unknown',
+		'untagged=true',
+		'account=abc',
+		'account=-1',
+		'date=toString',
+		'from=2026-02-31',
+		'to=yesterday',
+		'spam=1',
+		'unknown=1'
+	])('%s is ignored', (search) => {
+		expect(parse(search)).toEqual(START);
+	});
+
+	it('keeps what is valid beside what is not, and once', () => {
+		expect(parse('in=trash&in=nowhere&tag=work&tag=work&account=x&account=2')).toEqual(
+			filters({ places: ['trash'], tags: ['work'], accounts: [2] })
+		);
+		expect(parse('folder=3:A&folder=3:A&folder=4:A').folders).toHaveLength(2);
+	});
+
+	it('puts a reversed period in order', () => {
+		expect(parse('from=2026-12-24&to=2026-12-01').period).toEqual({
+			from: '2026-12-01',
+			to: '2026-12-24'
+		});
+	});
+});
+
+describe('the query', () => {
+	it('asks for the inbox without spam at first', () => {
+		expect(toQuery(START, noon)).toEqual({ location: ['inbox'], hide_spam: true });
+	});
+
+	it('names no place for everywhere', () => {
+		expect(toQuery(filters({ places: [] }), noon)).toEqual({ hide_spam: true });
+	});
+
+	it('carries every filter', () => {
+		const all = filters({
+			places: ['inbox', 'sent'],
+			folders: [{ account: 3, path: 'Clients/Acme' }],
+			states: ['unread', 'locked', 'gone'],
+			tags: ['work'],
+			untagged: true,
+			accounts: [2],
+			spamHidden: false
+		});
+		expect(toQuery(all, noon)).toEqual({
+			location: ['inbox', 'sent'],
+			folder: ['3:Clients/Acme'],
+			unread: true,
+			locked: true,
+			gone: true,
+			tag: ['work'],
+			untagged: true,
+			account_id: [2]
+		});
+	});
+
+	it.each([
+		['today', new Date(2026, 11, 27)],
+		['7d', new Date(2026, 11, 21)],
+		['30d', new Date(2026, 10, 28)]
+	] as const)('%s starts at a midnight of the device', (last, since) => {
+		expect(toQuery(filters({ period: { last } }), noon).since).toBe(since.toISOString());
+	});
+
+	it('includes the last day of a period', () => {
+		const period = { from: '2026-12-01', to: '2026-12-31' };
+		expect(toQuery(filters({ period }), noon)).toMatchObject({
+			since: new Date(2026, 11, 1).toISOString(),
+			until: new Date(2027, 0, 1).toISOString()
+		});
+		expect(toQuery(filters({ period: { from: null, to: '2026-12-31' } }), noon).since).toBe(
+			undefined
+		);
+	});
+
+	it('has no day that does not exist', () => {
+		expect(startOfDay('2026-02-29')).toBeNull();
+		expect(startOfDay('2028-02-29')).toEqual(new Date(2028, 1, 29));
+	});
+});
+
+describe('the chips', () => {
+	it('are Inbox and Spam hidden at first', () => {
+		expect(kinds(START)).toEqual(['place', 'spam_hidden']);
+	});
+
+	it('turn into Everywhere, which has no cross, once Inbox is removed', () => {
+		const everywhere = chip(START, 'place').without!;
+		expect(kinds(everywhere)).toEqual(['everywhere', 'spam_hidden']);
+		expect(chip(everywhere, 'everywhere').without).toBeNull();
+	});
+
+	it('keep a folder as the scope once Inbox is removed', () => {
+		const both = filters({ folders: [{ account: 3, path: 'Clients' }] });
+		expect(kinds(both)).toEqual(['place', 'folder', 'spam_hidden']);
+		expect(kinds(chip(both, 'place').without!)).toEqual(['folder', 'spam_hidden']);
+	});
+
+	it.each<Partial<Filters>>([{ places: ['inbox', 'junk'] }, { tags: ['spam'] }])(
+		'show spam while %j asks for it, and hide it again after',
+		(change) => {
+			const asked = filters(change);
+			expect(hidesSpam(asked)).toBe(false);
+			expect(kinds(asked)).not.toContain('spam_hidden');
+			const last = chipsOf(asked).at(-1)!.without!;
+			expect(hidesSpam(last)).toBe(true);
+		}
+	);
+
+	it('leave Spam hidden out for good once removed', () => {
+		const shown = chip(START, 'spam_hidden').without!;
+		expect(kinds(shown)).toEqual(['place']);
+		expect(hidesSpam({ ...shown, tags: [] })).toBe(false);
+	});
+
+	it('each remove what they say, and nothing else', () => {
+		const all = filters({
+			places: ['inbox', 'sent'],
+			folders: [{ account: 3, path: 'A' }],
+			states: ['unread', 'locked'],
+			tags: ['work', 'personal'],
+			untagged: true,
+			accounts: [2, 5],
+			period: { last: '7d' }
+		});
+		const chips = chipsOf(all);
+		expect(chips).toHaveLength(12);
+		for (const one of chips) {
+			const left = chipsOf(one.without!);
+			expect(left).toHaveLength(11);
+			const same = (other: Chip) =>
+				JSON.stringify({ ...other, without: 0 }) === JSON.stringify({ ...one, without: 0 });
+			expect(left.some(same)).toBe(false);
+		}
+	});
+});
+
+describe('the folder tree', () => {
+	it('puts a parent before its subfolders, even one that holds no mail', () => {
+		expect(
+			folderTree(['Work/Beta', 'Archive 10', 'Work/Acme/2026', 'Archive 2', 'Work-old'])
+		).toEqual([
+			{ path: 'Archive 2', name: 'Archive 2', depth: 0 },
+			{ path: 'Archive 10', name: 'Archive 10', depth: 0 },
+			{ path: 'Work', name: 'Work', depth: 0 },
+			{ path: 'Work/Acme', name: 'Acme', depth: 1 },
+			{ path: 'Work/Acme/2026', name: '2026', depth: 2 },
+			{ path: 'Work/Beta', name: 'Beta', depth: 1 },
+			{ path: 'Work-old', name: 'Work-old', depth: 0 }
+		]);
+	});
+});

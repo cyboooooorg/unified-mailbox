@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import Inbox from '@lucide/svelte/icons/inbox';
 	import Settings from '@lucide/svelte/icons/settings';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
@@ -9,6 +10,7 @@
 	import '../lib/ui/base.css';
 	import { locale } from '../lib/i18n/locale.svelte';
 	import { session } from '../lib/auth/session.svelte';
+	import { events } from '../lib/events/hub.svelte';
 	import Nav from '../lib/nav/Nav.svelte';
 	import { Messages } from '../lib/ui';
 	import { narrow } from '../lib/ui/width.svelte';
@@ -26,7 +28,16 @@
 	const onConsentPage = $derived(page.url.pathname === '/accounts/oauth');
 
 	// Only the screens that exist.
-	const items = $derived([{ href: '/settings', label: m.settings_title(), icon: Settings }]);
+	const items = $derived([
+		{ href: '/inbox', label: m.inbox_title(), icon: Inbox },
+		{ href: '/settings', label: m.settings_title(), icon: Settings }
+	]);
+
+	// One stream while the browser is paired, whatever the screen.
+	$effect(() => {
+		if (!session.signedIn) return;
+		return events.start({ tokens: session.tokens, onUnauthorized: () => session.signOut() });
+	});
 
 	// The routes are fixed app paths, so there is nothing to resolve against a base.
 	$effect(() => {
