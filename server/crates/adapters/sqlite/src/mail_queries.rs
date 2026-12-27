@@ -535,8 +535,15 @@ mod tests {
             hide_spam: true,
             ..all()
         };
-        assert_eq!(found(&store, query).await, [work, unsorted]);
+        assert_eq!(found(&store, query.clone()).await, [work, unsorted]);
         assert_eq!(found(&store, all()).await.len(), 4);
+        // Unlike Mailbot, asking for the tag does not lift it: the client
+        // decides when to send it.
+        let asked = MailListQuery {
+            tags: vec![tag("spam")],
+            ..query
+        };
+        assert!(found(&store, asked).await.is_empty());
     }
 
     #[tokio::test]
@@ -718,6 +725,82 @@ mod tests {
                 (a, "Trips".to_owned()),
                 (b, "Clients".to_owned())
             ]
+        );
+    }
+
+    /// Each group that widens stays narrowed by the other filters, whichever
+    /// of its values a mail matches.
+    #[tokio::test]
+    async fn a_group_that_widens_is_narrowed_by_the_others() {
+        let (store, _dir, a) = one_account().await;
+        let read = ("is_read", "1");
+        let unread = ("is_read", "0");
+        let work = ("category", "'work'");
+        let filed = [("location", "'folder'"), ("folder_path", "'Clients'")];
+        let trash = ("location", "'trash'");
+        let [inbox, _, trashed, _, in_folder, _] = mails(
+            &store,
+            a,
+            [
+                &[unread, work],
+                &[read, work],
+                &[unread, trash],
+                &[read, trash],
+                &[unread, filed[0], filed[1]],
+                &[read, filed[0], filed[1]],
+            ],
+        )
+        .await;
+        let places = MailListQuery {
+            locations: vec![Location::Inbox, Location::Trash],
+            folders: vec![folder(a, "Clients")],
+            unread: true,
+            ..all()
+        };
+        assert_eq!(found(&store, places).await, [inbox, trashed, in_folder]);
+        let tags = MailListQuery {
+            tags: vec![tag("work"), TagFilter::Untagged],
+            unread: true,
+            ..all()
+        };
+        assert_eq!(found(&store, tags).await, [inbox, in_folder]);
+    }
+
+    #[tokio::test]
+    async fn a_folder_whose_mails_are_all_gone_still_finds_them() {
+        let (store, _dir, a) = one_account().await;
+        let [gone] = mails(
+            &store,
+            a,
+            [&[
+                ("location", "'folder'"),
+                ("folder_path", "'Clients'"),
+                ("gone_since", "'2026-12-08T09:00:00.000Z'"),
+            ]],
+        )
+        .await;
+        let query = in_folders(vec![folder(a, "Clients")]);
+        assert_eq!(found(&store, query).await, [gone]);
+    }
+
+    /// Rows stored before an address rule changed must not hide the list.
+    #[tokio::test]
+    async fn a_stored_address_that_does_not_parse_is_left_out() {
+        let (store, _dir, a) = one_account().await;
+        mails(
+            &store,
+            a,
+            [&[
+                ("sender", "'not an address'"),
+                ("recipients", "'[\"nobody\", \"alice@example.test\"]'"),
+            ]],
+        )
+        .await;
+        let mail = &page(&store, all()).await.items[0];
+        assert_eq!(mail.sender, None);
+        assert_eq!(
+            mail.recipients,
+            [EmailAddress::parse("alice@example.test").unwrap()]
         );
     }
 

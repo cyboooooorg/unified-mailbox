@@ -142,6 +142,38 @@ async fn every_location_is_known() {
 }
 
 #[tokio::test]
+async fn the_smallest_page_is_one_mail() {
+    assert_eq!(received("?limit=1").await.limit, 1);
+}
+
+#[tokio::test]
+async fn a_mail_says_where_it_sits() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let places = [
+        (Location::Inbox, "inbox"),
+        (Location::Archive, "archive"),
+        (Location::Junk, "junk"),
+        (Location::Sent, "sent"),
+        (Location::Trash, "trash"),
+    ];
+    let items = places.iter().map(|(location, _)| MailSummary {
+        location: location.clone(),
+        ..summary()
+    });
+    h.mail_queries.set_page(MailListPage {
+        items: items.collect(),
+        total: 5,
+        next: None,
+    });
+    let body = json(send_auth(&h.router, "GET", MAILS, &token).await).await;
+    for (i, (_, code)) in places.iter().enumerate() {
+        assert_eq!(body["items"][i]["location"], *code);
+        assert_eq!(body["items"][i]["folder_path"], json!(null), "{code}");
+    }
+}
+
+#[tokio::test]
 async fn next_before_gives_the_next_page() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;
@@ -183,6 +215,8 @@ async fn invalid_parameters_answer_422() {
         "folder=2:Clients//Acme",
         "account_id=two",
         "tag=Not%20a%20key",
+        // What is stored for a mail no tag fits: ask with `untagged`.
+        "tag=unknown",
         "unread=maybe",
         "since=yesterday",
         "until=2026-13-01",
