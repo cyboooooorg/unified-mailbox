@@ -80,9 +80,10 @@ starting view.
 
 - Published after the write, only when a row changed: a mail stored,
   classified, moved, locked, reconciled, gone, pruned or marked read.
-- Once per mail processed by the classifier, which takes seconds each; once
-  per batch or page for the rest (reconciliation, history, sent mails, prune,
-  label check), so that the bus (256 events) never overflows because of it.
+- Sent from one place, a wrapper around the mail repository, rather than from
+  each of the twenty writes: none can be forgotten.
+- At most once a second, the last change always announced, so that a long pass
+  never overflows the bus (256 events).
 - Deleting a tag or an account already has its own event; the list also
   reloads on `tags_changed` and `accounts_changed`.
 
