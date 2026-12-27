@@ -226,6 +226,12 @@ async fn invalid_parameters_answer_422() {
         "limit=0",
         "limit=201",
         "limit=-1",
+        "since=",
+        "until=",
+        "before=",
+        "limit=",
+        "unread",
+        "location=inbox&tag=",
     ] {
         let res = send_auth(&h.router, "GET", &format!("{MAILS}?{query}"), &token).await;
         assert_eq!(res.status(), 422, "{query}");

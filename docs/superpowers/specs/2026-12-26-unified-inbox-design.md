@@ -47,14 +47,14 @@ or shown twice between pages, a read state that flips back by itself.
 | `limit` | 1 to 200, 50 when absent |
 
 - `location` and `folder` widen together. Without either: everything except
-  trash, sent and junk. Tags widen among themselves, `untagged` included, and accounts too.
-  Everything else narrows.
+  trash, sent and junk. Tags widen among themselves, `untagged` included, and
+  accounts too. Everything else narrows.
 - `hide_spam` hides exactly what it says; the client decides when to send it.
 - Newest first, then the highest id.
 - An unread state the server does not know counts as read.
 - An account being removed is absent. An unknown tag, account or folder
-  matches nothing. A malformed value is `invalid_request`, unlike Mailbot,
-  which ignored it.
+  matches nothing. A malformed or empty value is `invalid_request`, unlike
+  Mailbot, which ignored it.
 - Path comparison ignores case for every alphabet, not only ASCII as in
   Mailbot. `Clients` does not match `Clients2`.
 
@@ -72,8 +72,9 @@ indexed mail, gone mails left out. The client builds the tree. No count: it
 would ignore the filters, and would contradict the number of mails listed.
 
 Both are query services that read SQLite directly, behind a port of their
-own. Indexes are added where `EXPLAIN QUERY PLAN` shows a full scan for the
-starting view.
+own. The table's rows hold the bodies, so one index carries the list's order
+and every column it filters on: a mail left out is never read, whatever the
+filters.
 
 ## The event
 

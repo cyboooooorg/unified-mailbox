@@ -244,7 +244,9 @@ impl MailQueryDto {
             .iter()
             .map(|key| TagKey::from_stored(key).map(TagFilter::Key))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| invalid("tag is not a tag key"))?;
+            .map_err(|_| {
+                invalid("tag must be the key of a tag; untagged finds the mails without one")
+            })?;
         if self.untagged {
             tags.push(TagFilter::Untagged);
         }

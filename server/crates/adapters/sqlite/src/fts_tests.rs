@@ -273,9 +273,11 @@ async fn rebuild_keeps_rows_and_full_text_search() {
             .await
             .unwrap();
     assert!(dangling.is_empty(), "{dangling:?}");
-    // The indexes and triggers of before, plus the partial index of 0021.
+    // The indexes and triggers of before, plus the partial index of 0021 and
+    // the list's index of 0025.
     let mut expected = names_before;
     expected.push(("index".to_owned(), "mails_sent".to_owned()));
+    expected.push(("index".to_owned(), "mails_list".to_owned()));
     expected.sort();
     assert_eq!(mails_schema_names(&mut conn).await, expected);
     // The rebuilt constraint accepts the new source.

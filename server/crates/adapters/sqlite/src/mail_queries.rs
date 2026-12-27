@@ -7,6 +7,7 @@ use ports::{
     MailFolder, MailListPage, MailListQuery, MailPosition, MailQueries, MailSummary,
     PREVIEW_MAX_CHARS, RepositoryError, TagFilter,
 };
+use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
 use crate::Store;
@@ -63,36 +64,34 @@ fn resolve(
         .collect()
 }
 
+/// The list's table, read through the index that holds every column it
+/// filters on: whatever the filters, only the mails of the page are read
+/// from the table, whose rows carry the bodies.
+const LISTED: &str = " FROM mails INDEXED BY mails_list";
+
 /// Appends the `WHERE` of `query`, without its position.
 fn push_filters(
     sql: &mut QueryBuilder<'_, Sqlite>,
     query: &MailListQuery,
     folders: &BTreeSet<(i64, String)>,
 ) {
-    // `NOT IN`: with `IN`, SQLite looks the accounts up in an index and then
-    // sorts every mail, instead of reading them in the list's order.
     sql.push(" WHERE account_id NOT IN (SELECT id FROM accounts WHERE removing_at IS NOT NULL)");
     if query.locations.is_empty() && query.folders.is_empty() {
         sql.push(" AND location NOT IN ('trash', 'sent', 'junk')");
     } else {
-        // `0` keeps the group valid when no folder of that name is stored.
-        sql.push(" AND (0");
-        if !query.locations.is_empty() {
-            sql.push(" OR location IN (");
-            let mut codes = sql.separated(", ");
-            for location in &query.locations {
-                codes.push_bind(location.code());
-            }
-            sql.push(")");
+        sql.push(" AND (location IN (");
+        let mut codes = sql.separated(", ");
+        for location in &query.locations {
+            codes.push_bind(location.code());
         }
-        for (account, path) in folders {
-            sql.push(" OR (location = 'folder' AND account_id = ")
-                .push_bind(*account)
-                .push(" AND folder_path = ")
-                .push_bind(path.clone())
-                .push(")");
-        }
-        sql.push(")");
+        // The folders as one JSON value: one condition each would pass
+        // SQLite's depth limit on a mailbox with a thousand subfolders.
+        sql.push(
+            ") OR (location = 'folder' AND (account_id, folder_path) IN \
+             (SELECT value ->> 0, value ->> 1 FROM json_each(",
+        )
+        .push_bind(json!(folders).to_string())
+        .push("))))");
     }
     if !query.accounts.is_empty() {
         sql.push(" AND account_id IN (");
@@ -103,18 +102,17 @@ fn push_filters(
         sql.push(")");
     }
     if !query.tags.is_empty() {
-        sql.push(" AND (0");
+        sql.push(" AND (category IN (");
+        let mut keys = sql.separated(", ");
         for tag in &query.tags {
-            match tag {
-                TagFilter::Key(key) => {
-                    sql.push(" OR category = ")
-                        .push_bind(key.as_str().to_owned());
-                }
-                TagFilter::Untagged => {
-                    sql.push(" OR category IS NULL OR category = ")
-                        .push_bind(TagKey::RESERVED);
-                }
+            if let TagFilter::Key(key) = tag {
+                keys.push_bind(key.as_str().to_owned());
             }
+        }
+        sql.push(")");
+        if query.tags.contains(&TagFilter::Untagged) {
+            sql.push(" OR category IS NULL OR category = ")
+                .push_bind(TagKey::RESERVED);
         }
         sql.push(")");
     }
@@ -138,6 +136,7 @@ fn push_filters(
     }
 }
 
+/// The columns of a [`Row`], for the ids of the page.
 const COLUMNS: &str = "SELECT id, account_id, received_at, sender, sender_name, recipients, \
      subject, location, folder_path, source = 'sent' AS sent, category, is_phishing, is_read, \
      locked, gone_since IS NOT NULL AS gone, summary, substr(coalesce(body, ''), 1, ";
@@ -148,7 +147,8 @@ fn page_query<'a>(
 ) -> QueryBuilder<'a, Sqlite> {
     let mut sql = QueryBuilder::new(COLUMNS);
     sql.push_bind(PREVIEW_MAX_CHARS as i64)
-        .push(") AS preview FROM mails");
+        .push(") AS preview FROM mails WHERE id IN (SELECT id")
+        .push(LISTED);
     push_filters(&mut sql, query, folders);
     if let Some(before) = query.before {
         let at = to_db(before.received_at);
@@ -161,7 +161,18 @@ fn page_query<'a>(
             .push(")");
     }
     sql.push(" ORDER BY received_at DESC, id DESC LIMIT ")
-        .push_bind(i64::from(query.limit) + 1);
+        .push_bind(i64::from(query.limit) + 1)
+        .push(") ORDER BY received_at DESC, id DESC");
+    sql
+}
+
+fn count_query<'a>(
+    query: &MailListQuery,
+    folders: &BTreeSet<(i64, String)>,
+) -> QueryBuilder<'a, Sqlite> {
+    let mut sql = QueryBuilder::new("SELECT count(*)");
+    sql.push(LISTED);
+    push_filters(&mut sql, query, folders);
     sql
 }
 
@@ -229,9 +240,7 @@ impl MailQueries for Store {
                 stored_folders(&mut tx, true).await.map_err(fail)?,
             )
         };
-        let mut count = QueryBuilder::<Sqlite>::new("SELECT count(*) FROM mails");
-        push_filters(&mut count, query, &folders);
-        let total: i64 = count
+        let total: i64 = count_query(query, &folders)
             .build_query_scalar()
             .fetch_one(&mut *tx)
             .await
@@ -804,32 +813,73 @@ mod tests {
         );
     }
 
-    /// The view the app opens on, read at every change of a mail: an index
-    /// gives its order, without reading nor sorting the whole table.
+    /// The list is read again at each change of a mail. A mail left out
+    /// must not be read: its row holds its body.
     #[tokio::test]
-    async fn the_starting_view_uses_an_index_for_its_order() {
-        let (store, _dir, _) = one_account().await;
-        for locations in [vec![Location::Inbox], vec![]] {
-            let query = MailListQuery {
-                locations,
-                hide_spam: true,
-                ..all()
-            };
-            let mut sql = QueryBuilder::<Sqlite>::new("EXPLAIN QUERY PLAN ");
-            sql.push(page_query(&query, &BTreeSet::new()).sql());
-            let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sql.sql())
-                .fetch_all(store.read())
-                .await
-                .unwrap();
-            let steps: Vec<&str> = plan.iter().map(|step| step.3.as_str()).collect();
-            assert!(
-                steps.iter().any(|s| s.contains("mails USING INDEX")),
-                "{steps:?}"
-            );
-            assert!(
-                !steps.iter().any(|s| s.contains("TEMP B-TREE")),
-                "{steps:?}"
-            );
+    async fn whatever_the_filters_only_the_page_is_read_from_the_table() {
+        let (store, _dir, a) = one_account().await;
+        let folders = BTreeSet::from([(a, "Clients".to_owned())]);
+        let everything = MailListQuery {
+            locations: vec![Location::Inbox, Location::Trash],
+            folders: vec![folder(a, "Clients")],
+            accounts: vec![AccountId::new(a)],
+            tags: vec![tag("work"), TagFilter::Untagged],
+            unread: true,
+            locked: true,
+            gone: true,
+            hide_spam: true,
+            since: Some(at(9)),
+            until: Some(at(10)),
+            before: Some(MailPosition {
+                received_at: at(9),
+                id: MailId::new(1),
+            }),
+            ..all()
+        };
+        let inbox = MailListQuery {
+            locations: vec![Location::Inbox],
+            hide_spam: true,
+            ..all()
+        };
+        for query in [inbox, all(), everything] {
+            for (sql, is_page) in [
+                (count_query(&query, &folders), false),
+                (page_query(&query, &folders), true),
+            ] {
+                let plan: Vec<(i64, i64, i64, String)> =
+                    sqlx::query_as(&format!("EXPLAIN QUERY PLAN {}", sql.sql()))
+                        .fetch_all(store.read())
+                        .await
+                        .unwrap();
+                // How the plan reaches `mails`, each time it does.
+                let reads: Vec<&str> = plan
+                    .iter()
+                    .map(|step| step.3.as_str())
+                    .filter(|step| step.contains(" mails"))
+                    .collect();
+                let (filtered, rows): (Vec<&str>, Vec<&str>) = reads
+                    .iter()
+                    .partition(|step| step.contains("USING COVERING INDEX mails_list"));
+                assert_eq!(filtered.len(), 1, "{plan:?}");
+                let by_id = ["SEARCH mails USING INTEGER PRIMARY KEY (rowid=?)"];
+                assert_eq!(rows, if is_page { &by_id[..] } else { &[] }, "{plan:?}");
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn a_folder_with_thousands_of_subfolders_is_listed() {
+        let (store, _dir, a) = one_account().await;
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) \
+             INSERT INTO mails (account_id, provider_id, received_at, location, folder_path, source) \
+             SELECT ?, 'p' || i, '2026-12-08T09:00:00.000Z', 'folder', 'Clients/' || i, 'inbox' FROM n",
+        )
+        .bind(a)
+        .execute(store.write())
+        .await
+        .unwrap();
+        let query = in_folders(vec![folder(a, "Clients")]);
+        assert_eq!(page(&store, query).await.total, 3000);
     }
 }
