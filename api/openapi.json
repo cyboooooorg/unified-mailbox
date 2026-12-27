@@ -3744,7 +3744,7 @@
               "string",
               "null"
             ],
-            "description": "The classifier's reason; null when not sorted."
+            "description": "The classifier's reason; null when the classifier gave none."
           },
           "received_at": {
             "type": "string",

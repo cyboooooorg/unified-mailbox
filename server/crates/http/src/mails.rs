@@ -180,7 +180,7 @@ pub struct MailDetailDto {
     pub summary: Option<String>,
     /// The mail passed DMARC.
     pub authenticated: bool,
-    /// The classifier's reason; null when not sorted.
+    /// The classifier's reason; null when the classifier gave none.
     #[schema(required = true)]
     pub reason: Option<String>,
     /// When it went missing from its mailbox.

@@ -109,8 +109,8 @@ list rather than copying them.
 `MailDetailDto` has the fields of `MailDto` except `preview`, then
 `authenticated`, `reason`, `gone_since`, `text`, `text_truncated`, `formatted`,
 with `#[schema(required = true)]` on the nullable ones. The route takes
-`CurrentDevice` first; 200, 401, 404 `not_found`, 422 for an id that is not a
-number, 500, declared as on the routes beside it.
+`CurrentDevice` first; 200, 401, 404 `not_found` (an id that is not a number
+included), 500, declared as on the routes beside it.
 
 - [ ] SQLite tests: every field of a full mail; `text` null without a body; a
   gone mail gives its date; seen in junk and rescued; an unknown id and an
@@ -118,7 +118,7 @@ number, 500, declared as on the routes beside it.
 - [ ] Use case tests: `formatted` follows the rule (one mail each way);
   `text_truncated` false at 49,999 characters `é`, true at 50,000.
 - [ ] Route tests: the exact JSON of a mail, without `preview`; 401 without a
-  token; 404; 422.
+  token; 404 `not_found`, also for an id that is not a number.
 - [ ] See them fail, implement, see them pass.
 - [ ] Regenerate the contract and the schema with the repository's tasks
   (`mise.toml`).

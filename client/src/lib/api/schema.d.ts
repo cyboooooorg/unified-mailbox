@@ -1147,7 +1147,7 @@ export interface components {
             is_read: boolean | null;
             location: components["schemas"]["MailLocationDto"];
             locked: boolean;
-            /** @description The classifier's reason; null when not sorted. */
+            /** @description The classifier's reason; null when the classifier gave none. */
             reason: string | null;
             /** Format: date-time */
             received_at: string;

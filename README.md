@@ -960,7 +960,7 @@ the bearer token:
 | Field of `/mails/{id}` | Meaning |
 | --- | --- |
 | `authenticated` | The mail passed DMARC |
-| `reason` | The classifier's reason, `null` when not sorted |
+| `reason` | The classifier's reason, `null` when the classifier gave none |
 | `gone_since` | When the mail went missing from the mailbox, or `null` |
 | `text` | The stored text, `null` when the mail has no text stored |
 | `text_truncated` | The text reached the 50,000 characters kept |
