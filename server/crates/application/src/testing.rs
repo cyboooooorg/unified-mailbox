@@ -3784,6 +3784,7 @@ impl MailRepository for InMemoryMails {
                     message_key: now.message_key.clone(),
                     subject: mail.meta.subject.clone(),
                     is_read: now.is_read,
+                    read_set_at: now.read_set_at,
                 }
             })
             .collect())

@@ -106,8 +106,11 @@ This settles #118: a reconciliation that changed nothing publishes nothing.
 - The time of the change is kept (`read_set_at`), so that a listing taken
   before it does not undo it. Not `touched_at`: the label check would take the
   mail for a labelled one. No account lock: a pass can hold it for minutes.
-- In a job, once a mailbox is out of reach, its remaining mails fail without a
-  call. A mail moved under another id is found by its key.
+- In a job, once a mailbox must be reconnected, asks to wait, or was out of
+  reach three times in a row, its remaining mails fail without a call. Each
+  mail is read again right before its write: one the user marked since the job
+  started keeps that choice. A mail moved under another id is found by its key.
+- A provider that asked the sync to wait is still called: the user is waiting.
 - New origin `ActionOrigin::MarkRead`, which applies in dry-run: the user
   asked for it. Audited with the device, one entry per mail changed.
 

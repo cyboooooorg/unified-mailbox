@@ -420,6 +420,9 @@ async fn marking_a_mail_reaches_the_mailbox_and_names_the_device() {
     assert_eq!(provider.calls(), ["set_read m1 true"]);
     assert_eq!(h.mails.now(id).unwrap().is_read, Some(true));
     assert_eq!(h.mails.audit()[0].actor.label.as_deref(), Some("Phone"));
+    let res = send_body(&h, "PUT", &uri, &token, json!({"read": false})).await;
+    assert_eq!(res.status(), 204);
+    assert_eq!(provider.calls()[1], "set_read m1 false");
 }
 
 #[tokio::test]
@@ -450,8 +453,9 @@ async fn marking_a_mail_tells_an_unknown_one_from_a_mailbox_out_of_reach() {
 
 #[tokio::test]
 async fn marking_several_mails_answers_with_a_job_that_runs() {
-    let (h, _, id, token) = one_mail().await;
-    let body = json!({"ids": [id.get(), 999], "read": true});
+    let (h, provider, id, token) = one_mail().await;
+    h.mails.edit(id, |_, now| now.is_read = Some(true));
+    let body = json!({"ids": [id.get(), 999], "read": false});
     let res = send_body(&h, "POST", &format!("{MAILS}/read"), &token, body).await;
     assert_eq!(res.status(), 202);
     let job = json(res).await["job_id"].as_i64().unwrap();
@@ -466,7 +470,9 @@ async fn marking_several_mails_answers_with_a_job_that_runs() {
     }
     assert_eq!(answer["kind"], "mails_read");
     assert_eq!([&answer["done"], &answer["failed"]], [2, 1]);
-    assert_eq!(h.mails.now(id).unwrap().is_read, Some(true));
+    assert_eq!(provider.calls(), ["set_read m1 false"]);
+    assert_eq!(h.mails.now(id).unwrap().is_read, Some(false));
+    assert_eq!(h.mails.audit()[0].actor.label.as_deref(), Some("Phone"));
 }
 
 #[tokio::test]

@@ -234,7 +234,7 @@ impl From<application::MarkReadError> for ApiError {
         use application::MarkReadError as E;
         match err {
             E::NotFound => ApiError::new(ErrorCode::NotFound, "mail not found"),
-            E::Unavailable => ApiError::new(
+            E::Unavailable { .. } => ApiError::new(
                 ErrorCode::ProviderUnavailable,
                 "the mailbox cannot be reached or must be reconnected",
             ),

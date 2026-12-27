@@ -171,6 +171,8 @@ pub struct ReadTarget {
     pub subject: String,
     /// `None`: unknown.
     pub is_read: Option<bool>,
+    /// When the user last marked it from here (`set_read`).
+    pub read_set_at: Option<DateTime<Utc>>,
 }
 
 /// The answer of a late classification, to store on a mail that has none.

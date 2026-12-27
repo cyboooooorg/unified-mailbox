@@ -3,16 +3,16 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use domain::{
     AccountId, Actor, AuditAction, AuditEntry, AuditValue, Changes, JobId, JobKind, JobStatus,
     MailId, Resource,
 };
 use futures_util::future::{BoxFuture, try_join_all};
-use ports::{
-    CredentialsError, MailProvider, MailProviderError, ReadTarget, Refused, RepositoryError,
-};
+use ports::{CredentialsError, MailProvider, MailProviderError, Refused, RepositoryError};
 use tracing::Instrument;
 
+use super::apply::ends_pass;
 use crate::Deps;
 use crate::accounts::{AccountCredentialsSink, MarkForReconnect};
 use crate::jobs::{JobError, Progress, StartJob};
@@ -21,6 +21,11 @@ use crate::sync::locate::locate_row;
 /// The job kind of [`MarkManyRead`].
 pub const MARK_READ_JOB: &str = "mails_read";
 
+/// Mails of one account that may find the mailbox out of reach, in a row,
+/// before a job leaves its other mails: one failure may be the mail's own,
+/// and each costs a timeout when the server is down.
+const UNREACHABLE_IN_A_ROW: u32 = 3;
+
 #[derive(Debug, thiserror::Error)]
 pub enum MarkReadError {
     /// Unknown mail, one of an account being removed, or one the mailbox
@@ -28,8 +33,9 @@ pub enum MarkReadError {
     #[error("not_found")]
     NotFound,
     /// The mailbox cannot be reached, or its account must be reconnected.
+    /// `over`: for its other mails too, as [`ends_pass`] tells.
     #[error("provider_unavailable")]
-    Unavailable,
+    Unavailable { over: bool },
     /// The mailbox answered, and did not take the change.
     #[error("provider_refused")]
     Refused,
@@ -60,7 +66,7 @@ impl MarkRead {
         let target = deps.mails.read_targets(&[id]).await?.pop();
         let target = target.ok_or(MarkReadError::NotFound)?;
         let provider = open(deps, target.account).await?;
-        mark(deps, provider.as_ref(), &target, read, actor).await
+        mark(deps, provider.as_ref(), id, read, actor, None).await
     }
 }
 
@@ -81,8 +87,10 @@ impl MarkManyRead {
 
     /// Each mail as [`MarkRead`] does, an id given twice once. A mail that
     /// fails, or that no longer exists, counts as failed and the others go
-    /// on; once a mailbox is out of reach, its remaining mails fail
-    /// without a call. A storage error fails the job.
+    /// on; once a mailbox must be reconnected, asks to wait or was out of
+    /// reach [`UNREACHABLE_IN_A_ROW`] times, its remaining mails fail
+    /// without a call. A mail the user marks again while the job runs is
+    /// left as they last wanted it. A storage error fails the job.
     pub async fn execute(
         &self,
         ids: &[MailId],
@@ -126,30 +134,37 @@ async fn mark_many(
     actor: &Actor,
     progress: &Arc<Progress>,
 ) -> Result<(), RepositoryError> {
+    let started = deps.clock.now();
     let targets = deps.mails.read_targets(ids).await?;
     for _ in targets.len()..ids.len() {
         progress.step(false).await;
     }
-    let mut accounts: BTreeMap<i64, Vec<ReadTarget>> = BTreeMap::new();
+    let mut accounts: BTreeMap<i64, Vec<MailId>> = BTreeMap::new();
     for target in targets {
         accounts
             .entry(target.account.get())
             .or_default()
-            .push(target);
+            .push(target.id);
     }
-    try_join_all(accounts.into_iter().map(|(account, targets)| async move {
+    try_join_all(accounts.into_iter().map(|(account, ids)| async move {
         let mut provider = reachable(open(deps, AccountId::new(account)).await)?;
-        for target in &targets {
+        let mut unreachable = 0;
+        for id in ids {
             let Some(opened) = &provider else {
                 progress.step(false).await;
                 continue;
             };
-            let marked = mark(deps, opened.as_ref(), target, read, actor).await;
+            let marked = mark(deps, opened.as_ref(), id, read, actor, Some(started)).await;
             progress.step(marked.is_ok()).await;
             match marked {
-                Err(MarkReadError::Unavailable) => provider = None,
+                Err(MarkReadError::Unavailable { over }) => {
+                    unreachable += 1;
+                    if over || unreachable == UNREACHABLE_IN_A_ROW {
+                        provider = None;
+                    }
+                }
                 Err(MarkReadError::Repository(error)) => return Err(error),
-                Ok(()) | Err(MarkReadError::NotFound | MarkReadError::Refused) => {}
+                Ok(()) | Err(MarkReadError::NotFound | MarkReadError::Refused) => unreachable = 0,
             }
         }
         Ok(())
@@ -174,17 +189,17 @@ async fn open(deps: &Deps, id: AccountId) -> Result<Arc<dyn MailProvider>, MarkR
     let account = account.ok_or(MarkReadError::NotFound)?;
     let credentials = match deps.accounts.credentials(id).await {
         Ok(Some(credentials)) => credentials,
-        Ok(None) => return Err(MarkReadError::Unavailable),
+        Ok(None) => return Err(MarkReadError::Unavailable { over: true }),
         Err(CredentialsError::Undecryptable) => {
             MarkForReconnect::new(deps.clone())
                 .execute(id, &Refused::Undecryptable, "secret_undecryptable")
                 .await?;
-            return Err(MarkReadError::Unavailable);
+            return Err(MarkReadError::Unavailable { over: true });
         }
         Err(CredentialsError::Repository(error)) => return Err(error.into()),
     };
     let entry = deps.mail.get(account.provider);
-    let entry = entry.ok_or(MarkReadError::Unavailable)?;
+    let entry = entry.ok_or(MarkReadError::Unavailable { over: true })?;
     let sink = Arc::new(AccountCredentialsSink(deps.accounts.clone()));
     match entry.connector.open(id, credentials, sink).await {
         Ok(provider) => Ok(provider),
@@ -192,13 +207,26 @@ async fn open(deps: &Deps, id: AccountId) -> Result<Arc<dyn MailProvider>, MarkR
     }
 }
 
+/// `asked_at`: when the job that marks the mail started. A choice the user
+/// made since then wins over it.
 async fn mark(
     deps: &Deps,
     provider: &dyn MailProvider,
-    target: &ReadTarget,
+    id: MailId,
     read: bool,
     actor: &Actor,
+    asked_at: Option<DateTime<Utc>>,
 ) -> Result<(), MarkReadError> {
+    // Read right before the write: during a long job a pass may give the
+    // mail another id, and the user may remove the account.
+    let target = deps.mails.read_targets(&[id]).await?.pop();
+    let target = target.ok_or(MarkReadError::NotFound)?;
+    if deps.accounts.get(target.account).await?.is_none() {
+        return Err(MarkReadError::NotFound);
+    }
+    if asked_at.is_some_and(|asked| target.read_set_at.is_some_and(|set| set > asked)) {
+        return Ok(());
+    }
     let mut sent = provider.set_read(&target.provider_id, read).await;
     if matches!(sent, Err(MailProviderError::NotFound)) {
         // Moved since the last pass, under another id: the next pass
@@ -232,16 +260,17 @@ async fn refusal(
     error: MailProviderError,
 ) -> Result<MarkReadError, RepositoryError> {
     tracing::warn!(account = account.get(), %error, "mail not marked read or unread");
+    let over = ends_pass(&error);
     Ok(match error {
         MailProviderError::NotFound => MarkReadError::NotFound,
-        MailProviderError::Unavailable { .. } => MarkReadError::Unavailable,
+        MailProviderError::Unavailable { .. } => MarkReadError::Unavailable { over },
         MailProviderError::Reconnect { detail, refused } => {
             if let Some(refused) = refused {
                 MarkForReconnect::new(deps.clone())
                     .execute(account, &Refused::Credentials(refused), &detail)
                     .await?;
             }
-            MarkReadError::Unavailable
+            MarkReadError::Unavailable { over }
         }
         MailProviderError::Rejected { .. } | MailProviderError::Failed { .. } => {
             MarkReadError::Refused
@@ -252,7 +281,7 @@ async fn refusal(
 #[cfg(test)]
 mod tests {
     use domain::{DeviceId, DeviceName, Location, MessageKey};
-    use ports::{AccountRepository, JobRepository, MailRepository};
+    use ports::{AccountRepository, JobRepository};
 
     use super::*;
     use crate::sync::account::tests::{
@@ -292,6 +321,8 @@ mod tests {
         assert_eq!(audit[0].action, AuditAction::Updated);
         assert_eq!(audit[0].resource, Resource::Mail);
         assert_eq!(audit[0].resource_id, Some(id.to_string()));
+        assert_eq!(audit[0].resource_label.as_deref(), Some("Invented subject"));
+        assert_eq!(audit[0].account_id, Some(f.id()));
         assert_eq!(audit[0].actor, actor());
         assert_eq!(
             audit[0].changes,
@@ -334,11 +365,17 @@ mod tests {
     #[tokio::test]
     async fn an_error_of_the_mailbox_leaves_the_index_as_it_was() {
         type Expected = fn(&MarkReadError) -> bool;
-        let cases: [(MailProviderError, Expected); 3] = [
+        let failed = MailProviderError::Failed {
+            detail: "invented".to_owned(),
+        };
+        let cases: [(MailProviderError, Expected); 4] = [
+            (failed, |e| matches!(e, MarkReadError::Refused)),
             (unavailable(None), |e| {
-                matches!(e, MarkReadError::Unavailable)
+                matches!(e, MarkReadError::Unavailable { .. })
             }),
-            (reconnect(), |e| matches!(e, MarkReadError::Unavailable)),
+            (reconnect(), |e| {
+                matches!(e, MarkReadError::Unavailable { .. })
+            }),
             (refused(), |e| matches!(e, MarkReadError::Refused)),
         ];
         for (error, expected) in cases {
@@ -367,7 +404,7 @@ mod tests {
             // Already waiting for the user: nothing is called.
             let calls = f.calls().len();
             let again = one(&f, id, true).await;
-            assert!(matches!(again, Err(MarkReadError::Unavailable)));
+            assert!(matches!(again, Err(MarkReadError::Unavailable { .. })));
             assert_eq!(f.calls().len(), calls);
         }
     }
@@ -378,7 +415,7 @@ mod tests {
         let id = inbox(&f, "m1").await;
         f.accounts.set_undecryptable(f.id());
         let answer = one(&f, id, true).await;
-        assert!(matches!(answer, Err(MarkReadError::Unavailable)));
+        assert!(matches!(answer, Err(MarkReadError::Unavailable { .. })));
         let account = f.accounts.get(f.id()).await.unwrap().unwrap();
         assert_eq!(account.last_error.as_deref(), Some("secret_undecryptable"));
     }
@@ -404,6 +441,11 @@ mod tests {
             f.calls(),
             ["set_read m1 true", "locate m1", "set_read m1-new true"]
         );
+        assert_eq!(row(&f, id).is_read, Some(true));
+
+        f.provider.fail_on("set_read m1-new", refused());
+        let answer = one(&f, id, false).await;
+        assert!(matches!(answer, Err(MarkReadError::Refused)));
         assert_eq!(row(&f, id).is_read, Some(true));
     }
 
@@ -442,22 +484,121 @@ mod tests {
         assert_eq!(status, JobStatus::Succeeded);
         assert_eq!(counts, (4, 2, Some(4)));
         assert_eq!(f.calls().len(), 3);
+        // One entry per mail changed, by the device.
+        let audit = f.mails.audit();
+        assert_eq!(audit.len(), 2);
+        assert!(audit.iter().all(|entry| entry.actor == actor()));
         assert_eq!(
             [a, b, c].map(|id| row(&f, id).is_read),
             [Some(false), Some(true), Some(true)]
         );
     }
 
+    async fn inboxes(f: &Fixture, ids: &[&str]) -> Vec<MailId> {
+        let mut stored = Vec::new();
+        for id in ids {
+            stored.push(inbox(f, id).await);
+        }
+        stored
+    }
+
     #[tokio::test]
-    async fn a_mailbox_out_of_reach_fails_its_mails_without_more_calls() {
+    async fn a_mailbox_that_ends_a_pass_fails_its_mails_without_more_calls() {
+        for error in [unavailable(Some(t0() + hours(1))), reconnect()] {
+            let f = fixture();
+            let ids = inboxes(&f, &["a", "b"]).await;
+            f.provider.fail_next(error);
+            let (status, counts) = many(&f, &ids).await;
+            assert_eq!(status, JobStatus::Succeeded);
+            assert_eq!(counts, (2, 2, Some(2)));
+            assert_eq!(f.calls().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mailbox_out_of_reach_three_times_in_a_row_is_left() {
         let f = fixture();
-        let a = inbox(&f, "a").await;
-        let b = inbox(&f, "b").await;
-        f.provider.fail_next(unavailable(None));
-        let (status, counts) = many(&f, &[a, b]).await;
+        let ids = inboxes(&f, &["a", "b", "c", "d", "e", "g", "h"]).await;
+        // `c` works in between: two in a row are not enough.
+        for id in ["a", "b", "d", "e", "g"] {
+            f.provider
+                .fail_on(&format!("set_read {id}"), unavailable(None));
+        }
+        let (_, counts) = many(&f, &ids).await;
+        assert_eq!(counts, (7, 6, Some(7)));
+        assert_eq!(f.calls().len(), 6);
+        assert_eq!(row(&f, ids[2]).is_read, Some(true));
+    }
+
+    /// Runs a job over `a` then `b`, and `meanwhile` right after `a` is
+    /// marked in the mailbox. The failures, and `b`.
+    async fn with_meanwhile(
+        f: &Fixture,
+        meanwhile: impl FnOnce(&Fixture, MailId) -> Box<dyn FnOnce() + Send>,
+    ) -> (u64, MailId) {
+        let ids = inboxes(f, &["a", "b"]).await;
+        *f.hooked.after_set_read.lock().unwrap() = Some(meanwhile(f, ids[1]));
+        let (status, (_, failed, _)) = many(f, &ids).await;
         assert_eq!(status, JobStatus::Succeeded);
-        assert_eq!(counts, (2, 2, Some(2)));
-        assert_eq!(f.calls().len(), 1);
+        (failed, ids[1])
+    }
+
+    #[tokio::test]
+    async fn a_mail_a_pass_gave_another_id_during_the_job_is_marked() {
+        let f = fixture();
+        let (failed, b) = with_meanwhile(&f, |f, b| {
+            let (provider, mails) = (f.provider.clone(), f.mails.clone());
+            Box::new(move || {
+                provider.change_id("b", "b-new");
+                mails.edit(b, |_, now| {
+                    now.provider_id = domain::ProviderMailId::new("b-new").unwrap();
+                });
+            })
+        })
+        .await;
+        assert_eq!(failed, 0);
+        assert_eq!(f.calls(), ["set_read a true", "set_read b-new true"]);
+        assert_eq!(row(&f, b).is_read, Some(true));
+    }
+
+    #[tokio::test]
+    async fn a_mail_the_user_marks_again_during_the_job_keeps_that_choice() {
+        let f = fixture();
+        let (failed, b) = with_meanwhile(&f, |f, b| {
+            let mails = f.mails.clone();
+            Box::new(move || {
+                mails.edit(b, |_, now| {
+                    now.is_read = Some(false);
+                    now.read_set_at = Some(t0() + hours(1));
+                });
+            })
+        })
+        .await;
+        assert_eq!(failed, 0);
+        assert_eq!(f.calls(), ["set_read a true"]);
+        assert_eq!(row(&f, b).is_read, Some(false));
+    }
+
+    #[tokio::test]
+    async fn a_mail_marked_before_the_job_follows_the_job() {
+        let f = fixture();
+        let id = inbox(&f, "a").await;
+        one(&f, id, false).await.unwrap();
+        f.clock.advance(hours(1));
+        assert_eq!(many(&f, &[id]).await.1, (1, 0, Some(1)));
+        assert_eq!(row(&f, id).is_read, Some(true));
+    }
+
+    #[tokio::test]
+    async fn an_account_removed_during_the_job_is_not_written_any_more() {
+        let f = fixture();
+        let (failed, _) = with_meanwhile(&f, |f, _| {
+            let (accounts, id) = (f.accounts.clone(), f.id());
+            Box::new(move || accounts.begin_removal_now(id))
+        })
+        .await;
+        assert_eq!(failed, 1);
+        assert_eq!(f.calls(), ["set_read a true"]);
     }
 
     #[tokio::test]
@@ -482,28 +623,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_listing_older_than_the_change_does_not_undo_it() {
+    async fn a_storage_error_after_the_first_mail_fails_the_job() {
+        let f = fixture();
+        let ids = inboxes(&f, &["a", "b"]).await;
+        let mails = f.mails.clone();
+        *f.hooked.after_set_read.lock().unwrap() = Some(Box::new(move || {
+            mails.fail_next(RepositoryError("invented".into()));
+        }));
+        assert_eq!(many(&f, &ids).await.0, JobStatus::Failed);
+
+        let f = fixture();
+        let ids = inboxes(&f, &["a"]).await;
+        f.accounts.fail_next(RepositoryError("invented".into()));
+        assert_eq!(many(&f, &ids).await.0, JobStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn the_change_is_dated_after_the_mailbox_took_it() {
+        // A listing asked for while the mailbox was being written is older.
         let f = fixture();
         let id = inbox(&f, "m1").await;
+        let clock = f.clock.clone();
+        *f.hooked.after_set_read.lock().unwrap() = Some(Box::new(move || clock.advance(hours(1))));
         one(&f, id, true).await.unwrap();
-        let expected = f.mails.read_targets(&[id]).await.unwrap().remove(0);
-        let stored = domain::Stored {
-            provider_id: expected.provider_id,
-            message_key: None,
-            location: Location::Inbox,
-            is_read: Some(true),
-            received_at: t0() - hours(1),
-            gone_since: None,
-        };
-        let unread = domain::MailUpdate {
-            is_read: Some(false),
-            ..Default::default()
-        };
-        let mut seen = Vec::new();
-        for from in [t0() - hours(1), t0() + hours(1)] {
-            let written = f.mails.reconcile(id, &stored, &unread, from, t0(), None);
-            seen.push(written.await.unwrap());
-        }
-        assert_eq!(seen, [false, true]);
+        assert_eq!(row(&f, id).read_set_at, Some(t0() + hours(1)));
+    }
+
+    #[tokio::test]
+    async fn a_state_never_known_is_audited_as_such() {
+        let f = fixture();
+        let id = inbox(&f, "m1").await;
+        f.mails.edit(id, |_, now| now.is_read = None);
+        one(&f, id, true).await.unwrap();
+        assert_eq!(
+            f.mails.audit()[0].changes,
+            Some(Changes::diff([("is_read", AuditValue::Null, true.into())]))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reconnection_that_names_no_credentials_marks_no_account() {
+        let f = fixture();
+        let id = inbox(&f, "m1").await;
+        f.provider.fail_next(MailProviderError::Reconnect {
+            detail: "token_expired".to_owned(),
+            refused: None,
+        });
+        let answer = one(&f, id, true).await;
+        assert!(matches!(answer, Err(MarkReadError::Unavailable { .. })));
+        assert!(f.accounts.credentials(f.id()).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn an_account_whose_provider_is_not_configured_is_out_of_reach() {
+        let mut f = fixture();
+        f.deps.mail = Default::default();
+        let id = inbox(&f, "m1").await;
+        let answer = one(&f, id, true).await;
+        assert!(matches!(answer, Err(MarkReadError::Unavailable { .. })));
     }
 }

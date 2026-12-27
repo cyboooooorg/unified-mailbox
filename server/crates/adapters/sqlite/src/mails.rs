@@ -599,10 +599,18 @@ impl MailRepository for Store {
     }
 
     async fn read_targets(&self, ids: &[MailId]) -> Result<Vec<ReadTarget>, RepositoryError> {
-        type Row = (i64, i64, String, Option<String>, String, Option<bool>);
+        type Row = (
+            i64,
+            i64,
+            String,
+            Option<String>,
+            String,
+            Option<bool>,
+            Option<String>,
+        );
         let sql = format!(
-            "SELECT id, account_id, provider_id, message_key, subject, is_read FROM mails \
-             WHERE id IN ({}) ORDER BY id",
+            "SELECT id, account_id, provider_id, message_key, subject, is_read, read_set_at \
+             FROM mails WHERE id IN ({}) ORDER BY id",
             vec!["?"; ids.len()].join(", ")
         );
         let mut query = sqlx::query_as::<_, Row>(&sql);
@@ -611,16 +619,25 @@ impl MailRepository for Store {
         }
         let rows = query.fetch_all(self.read()).await.map_err(fail)?;
         rows.into_iter()
-            .map(|(id, account, provider_id, key, subject, is_read)| {
-                Ok(ReadTarget {
-                    id: MailId::new(id),
-                    account: AccountId::new(account),
-                    provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
-                    message_key: key.map(MessageKey::new).transpose().map_err(fail)?,
-                    subject,
-                    is_read,
-                })
-            })
+            .map(
+                |(id, account, provider_id, key, subject, is_read, set_at)| {
+                    Ok(ReadTarget {
+                        id: MailId::new(id),
+                        account: AccountId::new(account),
+                        provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
+                        message_key: key.map(MessageKey::new).transpose().map_err(fail)?,
+                        subject,
+                        is_read,
+                        read_set_at: set_at
+                            .as_deref()
+                            .map(|raw| {
+                                from_db(raw)
+                                    .ok_or_else(|| RepositoryError("stored time is invalid".into()))
+                            })
+                            .transpose()?,
+                    })
+                },
+            )
             .collect()
     }
 
@@ -3119,9 +3136,15 @@ mod tests {
         assert_eq!(audit_count(&store).await, 1);
         // The label check takes `touched_at` for a label written.
         assert_eq!(column(&store, id, "touched_at").await, None);
+        sqlx::query("UPDATE mails SET is_read = NULL")
+            .execute(store.write())
+            .await
+            .unwrap();
+        assert!(store.set_read(id, true, at(4), entry()).await.unwrap());
+        assert_eq!(audit_count(&store).await, 2);
         let unknown = MailId::new(999);
         assert!(!store.set_read(unknown, true, at(4), entry()).await.unwrap());
-        assert_eq!(audit_count(&store).await, 1);
+        assert_eq!(audit_count(&store).await, 2);
         store.close().await;
     }
 
@@ -3138,6 +3161,14 @@ mod tests {
         assert_eq!(targets[1].provider_id, pid("m2"));
         let key = MessageKey::new("<k1@example.test>").unwrap();
         assert_eq!(targets[1].message_key, Some(key));
+        assert_eq!(targets[1].read_set_at, None);
+        let entry = moved_audit(second);
+        store.set_read(second, true, at(3), entry).await.unwrap();
+        let marked = store.read_targets(&[second]).await.unwrap().remove(0);
+        assert_eq!(
+            (marked.is_read, marked.read_set_at),
+            (Some(true), Some(at(3)))
+        );
         assert!(store.read_targets(&[]).await.unwrap().is_empty());
         store.close().await;
     }

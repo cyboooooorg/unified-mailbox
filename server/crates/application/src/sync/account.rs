@@ -1396,6 +1396,8 @@ pub(crate) mod tests {
         pub(crate) after_tagged: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// Run once, right after the next `locked_ids` listing is taken.
         pub(crate) after_locked: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// Run once, right after the next `set_read`.
+        pub(crate) after_set_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// Makes `fetch` of a mail wait, yielding, until it answers true
         /// for that mail (at most 1,000 yields).
         pub(crate) fetch_gate: Mutex<Option<FetchGate>>,
@@ -1417,6 +1419,7 @@ pub(crate) mod tests {
                 inventory_released: AtomicBool::new(false),
                 after_tagged: Mutex::new(None),
                 after_locked: Mutex::new(None),
+                after_set_read: Mutex::new(None),
                 fetch_gate: Mutex::new(None),
             })
         }
@@ -1504,7 +1507,12 @@ pub(crate) mod tests {
         }
 
         async fn set_read(&self, id: &ProviderMailId, read: bool) -> Result<(), MailProviderError> {
-            self.inner.set_read(id, read).await
+            let set = self.inner.set_read(id, read).await;
+            let hook = self.after_set_read.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            set
         }
 
         async fn tagged(&self, keys: &[TagKey]) -> Result<ports::Tagged, MailProviderError> {
