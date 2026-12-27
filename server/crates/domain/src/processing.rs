@@ -52,6 +52,8 @@ coded_enum! {
         /// A manual category change; Mailbot skips it in dry-run, this
         /// rewrite applies it (`W:926`).
         CategoryChange => "category_change",
+        /// The user marked mails read or unread.
+        MarkRead => "mark_read",
     }
 }
 
@@ -73,7 +75,8 @@ impl ActionOrigin {
             | ActionOrigin::ClearPhishing
             | ActionOrigin::LabelSync
             | ActionOrigin::LockPush
-            | ActionOrigin::CategoryChange => true,
+            | ActionOrigin::CategoryChange
+            | ActionOrigin::MarkRead => true,
         }
     }
 }
@@ -292,7 +295,7 @@ mod tests {
     fn dry_run_applies_only_the_user_and_rule_origins() {
         use ActionOrigin::*;
         // (origin, applies in dry-run)
-        let table: [(ActionOrigin, bool); 14] = [
+        let table: [(ActionOrigin, bool); 15] = [
             (ClaudeDecision, false),
             (LockMirror, false),
             (LabelCheck, false),
@@ -307,6 +310,7 @@ mod tests {
             (LabelSync, true),
             (LockPush, true),
             (CategoryChange, true),
+            (MarkRead, true),
         ];
         for (origin, in_dry_run) in table {
             assert_eq!(origin.applies_in_dry_run(), in_dry_run, "{origin:?}");

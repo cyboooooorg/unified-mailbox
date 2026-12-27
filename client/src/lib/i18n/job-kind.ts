@@ -2,7 +2,8 @@ import { m } from '#lib/paraglide/messages.js';
 
 /** Labels of the job kinds the server runs. */
 export const JOB_KIND_LABELS: Record<string, () => string> = {
-	account_removal: () => m.job_kind_account_removal()
+	account_removal: () => m.job_kind_account_removal(),
+	mails_read: () => m.job_kind_mails_read()
 };
 
 /** The translated label of a job kind, or the raw kind when it has none. */

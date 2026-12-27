@@ -94,16 +94,20 @@ This settles #118: a reconciliation that changed nothing publishes nothing.
 ## Read or unread
 
 - `PUT /api/v1/mails/{id}/read` with `{read}`: one mail, answered once the
-  mailbox has taken it (204). Unknown mail: `not_found`. Mailbox out of reach
-  or to reconnect: `provider_unavailable`, and nothing changes in the index.
+  mailbox has taken it (204). Unknown mail: `not_found`. Mailbox out of
+  reach, to reconnect, or that refuses: `provider_unavailable`, and nothing
+  changes in the index.
 - `POST /api/v1/mails/read` with `{ids, read}`, 1 to 1,000 ids: a job
   (`mails_read`), answered 202 with its id. A failure counts in `failed` and
   the others go on. An id that no longer exists counts as failed; Mailbot
   dropped it without a word.
 - The mailbox is written first, then the index. A mail already in the wanted
   state in the index is still sent: the index may be late.
-- `touched_at` is set, so that a listing taken before the change does not
-  undo it. No account lock: a pass can hold it for minutes.
+- The time of the change is kept (`read_set_at`), so that a listing taken
+  before it does not undo it. Not `touched_at`: the label check would take the
+  mail for a labelled one. No account lock: a pass can hold it for minutes.
+- In a job, once a mailbox is out of reach, its remaining mails fail without a
+  call. A mail moved under another id is found by its key.
 - New origin `ActionOrigin::MarkRead`, which applies in dry-run: the user
   asked for it. Audited with the device, one entry per mail changed.
 

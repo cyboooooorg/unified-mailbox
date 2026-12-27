@@ -1,9 +1,19 @@
 mod common;
 
 use chrono::{DateTime, TimeZone, Utc};
-use common::{harness, json, pair, send, send_auth};
-use domain::{AccountId, Category, EmailAddress, FolderPath, Location, MailId, TagKey};
-use ports::{MailFolder, MailListPage, MailListQuery, MailPosition, MailSummary, TagFilter};
+use std::sync::Arc;
+
+use application::testing::FakeMailProvider;
+use common::{Harness, harness, harness_with_mailbox, json, pair, send, send_auth, send_with};
+use domain::{
+    AccountId, Actor, AiOutcome, AuditAction, AuditEntry, Category, EmailAddress, FolderPath,
+    Location, MailId, MailMeta, ProviderKind, ProviderMailId, Resource, SystemTask, TagKey,
+};
+use ports::{
+    AccountRepository, FetchedMail, Inserted, MailFolder, MailListPage, MailListQuery,
+    MailPosition, MailProviderError, MailRepository, MailSummary, NewMail, ProviderCredentials,
+    Secret, TagFilter, Upserted,
+};
 use serde_json::json;
 
 const MAILS: &str = "/api/v1/mails";
@@ -317,4 +327,166 @@ async fn folders_carry_their_account_and_path() {
         json(res).await,
         json!({"folders": [{"account_id": 2, "path": "Clients/Acme"}]})
     );
+}
+
+/// A mailbox that holds one unread mail, `m1`, and the harness that
+/// indexed it: its id, and the token of a paired device.
+async fn one_mail() -> (Harness, Arc<FakeMailProvider>, MailId, String) {
+    let provider = FakeMailProvider::new();
+    let h = harness_with_mailbox(provider.clone());
+    let (_, token) = pair(&h, "Phone").await;
+    let audit = AuditEntry::new(
+        at(0),
+        &Actor::system(SystemTask::Sync),
+        Resource::Account,
+        AuditAction::Added,
+    );
+    let added = h
+        .accounts
+        .upsert_connected(
+            ProviderKind::Gmail,
+            &EmailAddress::parse("alice@example.test").unwrap(),
+            &ProviderCredentials::new(Secret::new("invented".to_owned())),
+            at(0),
+            audit,
+        )
+        .await
+        .unwrap();
+    let Upserted::Added(account) = added else {
+        panic!("not added");
+    };
+    let meta = MailMeta {
+        account,
+        provider_id: ProviderMailId::new("m1").unwrap(),
+        thread: None,
+        received_at: at(0),
+        sender: None,
+        sender_name: None,
+        recipients: vec![],
+        subject: "Invented subject".to_owned(),
+        dmarc_passed: true,
+        is_read: Some(false),
+        locked: false,
+        location: Location::Inbox,
+    };
+    provider.insert(FetchedMail {
+        meta: meta.clone(),
+        message_key: None,
+        body: String::new(),
+        tag: None,
+        has_unsubscribe: false,
+    });
+    let new = NewMail {
+        meta,
+        message_key: None,
+        body: String::new(),
+        source: Location::Inbox,
+        category: None,
+        classification: None,
+        classified_at: None,
+        usage: None,
+        ai_outcome: AiOutcome::NotAsked,
+        ai_tried_at: None,
+        action: None,
+        action_status: None,
+    };
+    let Inserted::Stored(id) = h.mails.insert(new, None).await.unwrap() else {
+        panic!("not stored");
+    };
+    (h, provider, id, token)
+}
+
+async fn send_body(
+    h: &Harness,
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: serde_json::Value,
+) -> axum::response::Response {
+    let bearer = format!("Bearer {token}");
+    let headers = [
+        ("authorization", bearer.as_str()),
+        ("content-type", "application/json"),
+    ];
+    send_with(&h.router, method, uri, &headers, body.to_string()).await
+}
+
+#[tokio::test]
+async fn marking_a_mail_reaches_the_mailbox_and_names_the_device() {
+    let (h, provider, id, token) = one_mail().await;
+    let uri = format!("{MAILS}/{}/read", id.get());
+    let res = send_body(&h, "PUT", &uri, &token, json!({"read": true})).await;
+    assert_eq!(res.status(), 204);
+    assert_eq!(provider.calls(), ["set_read m1 true"]);
+    assert_eq!(h.mails.now(id).unwrap().is_read, Some(true));
+    assert_eq!(h.mails.audit()[0].actor.label.as_deref(), Some("Phone"));
+}
+
+#[tokio::test]
+async fn marking_a_mail_tells_an_unknown_one_from_a_mailbox_out_of_reach() {
+    let (h, provider, id, token) = one_mail().await;
+    let body = || json!({"read": true});
+    let uri = format!("{MAILS}/999/read");
+    let res = send_body(&h, "PUT", &uri, &token, body()).await;
+    assert_eq!(res.status(), 404);
+    assert_eq!(json(res).await["error"]["code"], "not_found");
+    let uri = format!("{MAILS}/{}/read", id.get());
+    for error in [
+        MailProviderError::Unavailable {
+            detail: "invented".to_owned(),
+            retry_at: None,
+        },
+        MailProviderError::Rejected {
+            detail: "invented".to_owned(),
+        },
+    ] {
+        provider.fail_next(error);
+        let res = send_body(&h, "PUT", &uri, &token, body()).await;
+        assert_eq!(res.status(), 503);
+        assert_eq!(json(res).await["error"]["code"], "provider_unavailable");
+    }
+    assert_eq!(h.mails.now(id).unwrap().is_read, Some(false));
+}
+
+#[tokio::test]
+async fn marking_several_mails_answers_with_a_job_that_runs() {
+    let (h, _, id, token) = one_mail().await;
+    let body = json!({"ids": [id.get(), 999], "read": true});
+    let res = send_body(&h, "POST", &format!("{MAILS}/read"), &token, body).await;
+    assert_eq!(res.status(), 202);
+    let job = json(res).await["job_id"].as_i64().unwrap();
+    let mut answer = json!(null);
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+        let res = send_auth(&h.router, "GET", &format!("/api/v1/jobs/{job}"), &token).await;
+        answer = json(res).await;
+        if answer["status"] != "running" {
+            break;
+        }
+    }
+    assert_eq!(answer["kind"], "mails_read");
+    assert_eq!([&answer["done"], &answer["failed"]], [2, 1]);
+    assert_eq!(h.mails.now(id).unwrap().is_read, Some(true));
+}
+
+#[tokio::test]
+async fn marking_several_mails_takes_one_to_a_thousand() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let uri = format!("{MAILS}/read");
+    for (count, status) in [(0, 422), (1, 202), (1000, 202), (1001, 422)] {
+        let ids: Vec<i64> = (1..=count).collect();
+        let body = json!({"ids": ids, "read": false});
+        let res = send_body(&h, "POST", &uri, &token, body).await;
+        assert_eq!(res.status(), status, "{count}");
+    }
+}
+
+#[tokio::test]
+async fn marking_requires_a_token() {
+    let h = harness();
+    for (method, uri) in [("PUT", "/7/read"), ("POST", "/read")] {
+        let res = send(&h.router, method, &format!("{MAILS}{uri}")).await;
+        assert_eq!(res.status(), 401, "{uri}");
+    }
 }

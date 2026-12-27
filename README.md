@@ -973,6 +973,17 @@ curl -s "$BASE_URL/api/v1/mails?location=inbox&unread=true&hide_spam=true" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
+Two routes mark mails read or unread. The mailbox is written first, then the
+index, in dry-run mode too, and each change is in the audit log:
+
+- `PUT /mails/{id}/read` with `{"read": true}` answers `204` once the mailbox
+  has taken it, `404` for a mail that no longer exists, and `503`
+  (`provider_unavailable`) when the mailbox is out of reach, must be
+  reconnected or refuses; nothing changed then.
+- `POST /mails/read` with `{"ids": [7, 8], "read": false}`, 1 to 1,000 ids,
+  answers `202` with the id of a `mails_read` job. A mail that fails, or that
+  no longer exists, counts in `failed` and the others go on.
+
 ### Tags
 
 Tags are the categories mail is sorted into. The server creates eight

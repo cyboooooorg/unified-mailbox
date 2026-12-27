@@ -305,8 +305,8 @@ mod tests {
         .unwrap();
         // Forget the last migration so the next open runs it again: the
         // check only follows a start that applied a migration. Undo what
-        // 0025 adds first: an index cannot be created twice.
-        sqlx::query("DROP INDEX mails_list")
+        // 0026 adds first: `ADD COLUMN` cannot run twice.
+        sqlx::query("ALTER TABLE mails DROP COLUMN read_set_at")
             .execute(&mut *conn)
             .await
             .unwrap();

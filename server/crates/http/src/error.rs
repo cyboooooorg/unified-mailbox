@@ -229,6 +229,24 @@ impl From<application::PasswordConnectError> for ApiError {
     }
 }
 
+impl From<application::MarkReadError> for ApiError {
+    fn from(err: application::MarkReadError) -> ApiError {
+        use application::MarkReadError as E;
+        match err {
+            E::NotFound => ApiError::new(ErrorCode::NotFound, "mail not found"),
+            E::Unavailable => ApiError::new(
+                ErrorCode::ProviderUnavailable,
+                "the mailbox cannot be reached or must be reconnected",
+            ),
+            E::Refused => ApiError::new(
+                ErrorCode::ProviderUnavailable,
+                "the mailbox did not take the change",
+            ),
+            E::Repository(e) => e.into(),
+        }
+    }
+}
+
 impl From<application::RemoveError> for ApiError {
     fn from(err: application::RemoveError) -> ApiError {
         use application::RemoveError as E;

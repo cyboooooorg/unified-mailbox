@@ -5,6 +5,7 @@
 
 use axum::Json;
 use axum::extract::State;
+use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use domain::{AccountId, Category, FolderPath, Location, MailId, TagKey};
 use ports::{
@@ -16,9 +17,10 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+use crate::accounts::JobStartedDto;
 use crate::auth::CurrentDevice;
 use crate::error::{ApiError, ErrorBody, ErrorCode};
-use crate::extract::ApiQueryMany;
+use crate::extract::{ApiJson, ApiPath, ApiQueryMany};
 use crate::state::AppState;
 
 /// A place every account has, to filter on.
@@ -336,8 +338,95 @@ async fn list_mail_folders(
     }))
 }
 
+/// Most mails `POST /mails/read` takes at once.
+const MARK_READ_MAX: usize = 1_000;
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct MarkReadRequest {
+    /// `false` marks the mail unread.
+    pub read: bool,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct MarkManyReadRequest {
+    /// 1 to 1,000 mails.
+    #[schema(min_items = 1, max_items = 1000)]
+    pub ids: Vec<i64>,
+    /// `false` marks the mails unread.
+    pub read: bool,
+}
+
+/// Marks a mail read or unread, in its mailbox then here.
+///
+/// Answers once the mailbox has taken it; after an error nothing changed.
+/// Applies in dry-run mode too.
+#[utoipa::path(put, path = "/mails/{id}/read", operation_id = "mark_mail_read",
+    params(("id" = i64, Path, description = "Mail id")),
+    request_body = MarkReadRequest,
+    responses(
+        (status = 204, description = "Marked"),
+        (status = 401, description = "Missing or invalid token", body = ErrorBody),
+        (status = 404, description = "Unknown mail, or one its mailbox no longer has", body = ErrorBody),
+        (status = 413, description = "Body too large", body = ErrorBody),
+        (status = 415, description = "Body is not JSON", body = ErrorBody),
+        (status = 422, description = "Malformed body", body = ErrorBody),
+        (status = 500, description = "Internal error", body = ErrorBody),
+        (status = 503, description = "The mailbox cannot be reached, must be reconnected, or did not take the change (`provider_unavailable`)", body = ErrorBody),
+    ))]
+async fn mark_mail_read(
+    device: CurrentDevice,
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<MarkReadRequest>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .mark_read
+        .execute(MailId::new(id), body.read, &device.actor())
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Marks mails read or unread, in a `mails_read` job.
+///
+/// A mail that fails, or that no longer exists, counts in the job's
+/// `failed` and the others go on. Applies in dry-run mode too.
+#[utoipa::path(post, path = "/mails/read", operation_id = "mark_mails_read",
+    request_body = MarkManyReadRequest,
+    responses(
+        (status = 202, description = "Job started", body = JobStartedDto),
+        (status = 401, description = "Missing or invalid token", body = ErrorBody),
+        (status = 413, description = "Body too large", body = ErrorBody),
+        (status = 415, description = "Body is not JSON", body = ErrorBody),
+        (status = 422, description = "Malformed body, no mail, or more than 1,000", body = ErrorBody),
+        (status = 500, description = "Internal error", body = ErrorBody),
+    ))]
+async fn mark_mails_read(
+    device: CurrentDevice,
+    State(state): State<AppState>,
+    ApiJson(body): ApiJson<MarkManyReadRequest>,
+) -> Result<(StatusCode, Json<JobStartedDto>), ApiError> {
+    if body.ids.is_empty() || body.ids.len() > MARK_READ_MAX {
+        let message = format!("ids must hold 1 to {MARK_READ_MAX} mails");
+        return Err(ApiError::new(ErrorCode::InvalidRequest, message));
+    }
+    let ids: Vec<MailId> = body.ids.into_iter().map(MailId::new).collect();
+    let started = state
+        .mark_many_read
+        .execute(&ids, body.read, &device.actor())
+        .await?;
+    tokio::spawn(started.work);
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(JobStartedDto {
+            job_id: started.job_id.get(),
+        }),
+    ))
+}
+
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_mails))
         .routes(routes!(list_mail_folders))
+        .routes(routes!(mark_mail_read))
+        .routes(routes!(mark_mails_read))
 }
