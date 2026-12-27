@@ -25,6 +25,7 @@ vi.mock('$app/state', () => ({ page: mocks.page }));
 vi.mock('../../lib/api/app', () => ({
 	api: { GET: mocks.get, PUT: mocks.put, POST: mocks.post }
 }));
+vi.mock('../../lib/auth/session.svelte', () => ({ session: { signedIn: true } }));
 vi.mock('../../lib/events/hub.svelte', () => ({
 	events: {
 		subscribe(listener: { onConnect(): void; onEvent(event: unknown): void }) {
@@ -280,12 +281,12 @@ describe('read and unread', () => {
 	});
 
 	it('says how many mails of a selection failed', async () => {
-		job = { ...markJob, failed: 1 };
+		job = { ...markJob, failed: 2 };
 		const screen = await open();
 		await screen.getByRole('button', { name: 'Select' }).click();
 		await screen.getByRole('checkbox', { name: 'Select all' }).click();
 		await screen.getByRole('button', { name: 'Mark as read' }).click();
-		await vi.waitFor(() => expect(messages.current?.text).toBe('1 mails could not be changed.'));
+		await vi.waitFor(() => expect(messages.current?.text).toBe('2 mails could not be changed.'));
 	});
 
 	it('selects with a press on a row on a phone, where no row has a button', async () => {
@@ -342,4 +343,78 @@ describe('the keyboard', () => {
 		await vi.waitFor(() => expect(gone.isConnected).toBe(false));
 		await vi.waitFor(() => expect(focused()).toBe(1));
 	});
+
+	it('acts on the mail that has the focus when another arrives above', async () => {
+		const screen = await open();
+		await vi.waitFor(() => expect(focused()).toBe(0));
+		mails = [{ ...mails[1], id: 2000, subject: 'Just arrived' }, ...mails];
+		say('mails_changed');
+		await expect.element(screen.getByText('Just arrived')).toBeVisible();
+		expect(focused()).toBe(1);
+		await userEvent.keyboard('u');
+		expect(mocks.put.mock.lastCall?.[1]).toMatchObject({ params: { path: { id: 1000 } } });
+	});
+
+	it('acts on the mail that has the focus when one above leaves', async () => {
+		let settle = () => {};
+		mocks.put.mockImplementationOnce(
+			() =>
+				new Promise((done) => {
+					settle = () => done({ response: { status: 204, ok: true } });
+				})
+		);
+		await open('?is=unread');
+		await vi.waitFor(() => expect(focused()).toBe(0));
+		await userEvent.keyboard('uj');
+		const [first, second] = rows();
+		settle();
+		await vi.waitFor(() => expect(first.isConnected).toBe(false));
+		expect(document.activeElement).toBe(second);
+		await userEvent.keyboard('u');
+		expect(mocks.put.mock.lastCall?.[1]).toMatchObject({ params: { path: { id: 999 } } });
+	});
+
+	it('keeps the focus when the control that had it goes', async () => {
+		const screen = await open();
+		await vi.waitFor(() => expect(focused()).toBe(0));
+		// The checkbox of a row, then Escape.
+		await userEvent.keyboard('jx');
+		await screen.getByRole('article').nth(1).getByRole('checkbox').click();
+		await userEvent.keyboard('{Escape}');
+		await vi.waitFor(() => expect(focused()).toBe(1));
+		// The button that starts the selection, from the keyboard.
+		(screen.getByRole('button', { name: 'Select', exact: true }).element() as HTMLElement).focus();
+		await userEvent.keyboard('{Enter}');
+		await vi.waitFor(() => expect(focused()).toBe(1));
+	});
+});
+
+it('names a row by its subject too', async () => {
+	const screen = await open();
+	await expect
+		.element(screen.getByRole('article', { name: /Agence Lumière.*Visite de mardi/s }).first())
+		.toBeVisible();
+});
+
+it('takes a typed date once it makes sense', async () => {
+	const screen = await open('?from=2026-12-01');
+	await screen.getByRole('button', { name: 'Filters' }).click();
+	const to = screen.getByLabelText('To', { exact: true });
+	const field = to.element() as HTMLInputElement;
+	field.focus();
+	// What Chromium says while 2026 is typed.
+	for (const day of ['0002-12-31', '0020-12-31', '0202-12-31']) {
+		field.value = day;
+		field.dispatchEvent(new Event('change', { bubbles: true }));
+	}
+	expect(mocks.goto).not.toHaveBeenCalled();
+	field.value = '2026-12-31';
+	field.dispatchEvent(new Event('change', { bubbles: true }));
+	expect(mocks.goto).toHaveBeenCalledExactlyOnceWith('/inbox?from=2026-12-01&to=2026-12-31', {
+		reset: false
+	});
+	field.value = '0202-12-31';
+	field.blur();
+	expect(mocks.goto).toHaveBeenCalledTimes(1);
+	expect(field.value).toBe('');
 });

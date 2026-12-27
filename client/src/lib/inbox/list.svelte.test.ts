@@ -182,6 +182,47 @@ describe('staying fresh', () => {
 		expect(list.outdated).toBe(false);
 	});
 
+	it('looks again after a change announced while it was loading', async () => {
+		const { deps, list, ids } = setup();
+		const slow = deferred<ReturnType<typeof page>>();
+		deps.fetchPage.mockReturnValueOnce(slow.promise).mockResolvedValue(page([2, 1]));
+		const first = list.open(() => ({}));
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		slow.resolve(page([1]));
+		await first;
+		expect(ids()).toEqual([1]);
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(ids()).toEqual([2, 1]);
+	});
+
+	it('loads by itself after a failure, when the stream comes back', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValueOnce(null).mockResolvedValue(page([1]));
+		await list.open(() => ({}));
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(ids()).toEqual([1]);
+	});
+
+	it('believes the latest look, not the last to answer', async () => {
+		const { deps, list } = setup();
+		const slow = deferred<ReturnType<typeof page>>();
+		deps.mayRefresh.mockReturnValue(false);
+		deps.fetchPage
+			.mockResolvedValueOnce(page([1]))
+			.mockReturnValueOnce(slow.promise)
+			.mockResolvedValueOnce(page([2, 1]));
+		await list.open(() => ({}));
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		slow.resolve(page([1]));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(list.outdated).toBe(true);
+	});
+
 	it('is silent once the screen is left', async () => {
 		const { deps, list } = setup();
 		deps.fetchPage.mockResolvedValue(page([1]));
@@ -207,7 +248,7 @@ describe('marking', () => {
 		await list.refresh();
 		expect(states(list)).toEqual([true, false]);
 		answer.resolve(true);
-		expect(await marking).toBe(0);
+		expect(await marking).toEqual({ failed: 0, unsure: false });
 		expect(deps.markOne.mock.calls).toEqual([[2, true]]);
 		expect(states(list)).toEqual([true, false]);
 	});
@@ -217,7 +258,7 @@ describe('marking', () => {
 		deps.fetchPage.mockResolvedValue(page([2, 1]));
 		deps.markOne.mockRejectedValueOnce(new TypeError());
 		await list.open(() => ({}));
-		expect(await list.mark([2], true)).toBe(1);
+		expect(await list.mark([2], true)).toEqual({ failed: 1, unsure: false });
 		expect(states(list)).toEqual([false, false]);
 	});
 
@@ -263,7 +304,7 @@ describe('marking', () => {
 			.mockResolvedValueOnce({ ...page([2, 1]), items: [mail(2, { is_read: true }), mail(1)] });
 		deps.markMany.mockResolvedValueOnce(1);
 		await list.open(() => ({}));
-		expect(await list.mark([2, 1], true)).toBe(1);
+		expect(await list.mark([2, 1], true)).toEqual({ failed: 1, unsure: false });
 		expect(states(list)).toEqual([true, false]);
 	});
 
@@ -272,7 +313,106 @@ describe('marking', () => {
 		deps.fetchPage.mockResolvedValue(page([2, 1]));
 		deps.markMany.mockResolvedValueOnce(null);
 		await list.open(() => ({}));
-		expect(await list.mark([2, 1], true)).toBe(2);
+		expect(await list.mark([2, 1], true)).toEqual({ failed: 2, unsure: false });
 		expect(states(list)).toEqual([false, false]);
+	});
+
+	it('goes back to what the server has when two choices fail', async () => {
+		const { deps, list } = setup();
+		const first = deferred<boolean>();
+		const second = deferred<boolean>();
+		deps.fetchPage.mockResolvedValue(page([1]));
+		deps.markOne.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+		await list.open(() => ({}));
+		const both = [list.mark([1], true), list.mark([1], false)];
+		first.resolve(false);
+		second.resolve(false);
+		await Promise.all(both);
+		expect(states(list)).toEqual([false]);
+		// The other way round, from a mail that is read.
+		deps.fetchPage.mockResolvedValue({ ...page([1]), items: [mail(1, { is_read: true })] });
+		await list.refresh();
+		deps.markOne.mockResolvedValue(false);
+		await Promise.all([list.mark([1], false), list.mark([1], true)]);
+		expect(states(list)).toEqual([true]);
+	});
+
+	it('holds over a page that was asked for before it', async () => {
+		const { deps, list } = setup();
+		const slow = deferred<ReturnType<typeof page>>();
+		deps.fetchPage.mockResolvedValueOnce(page([2, 1])).mockReturnValueOnce(slow.promise);
+		await list.open(() => ({}));
+		const refresh = list.refresh();
+		await list.mark([2], true);
+		slow.resolve(page([2, 1]));
+		await refresh;
+		expect(states(list)).toEqual([true, false]);
+		// A page asked for after it is the truth again.
+		deps.fetchPage.mockResolvedValueOnce(page([2, 1]));
+		await list.refresh();
+		expect(states(list)).toEqual([false, false]);
+	});
+
+	it('does not bring a read mail back among the unread ones', async () => {
+		const { deps, list, ids } = setup();
+		const slow = deferred<ReturnType<typeof page>>();
+		deps.fetchPage.mockResolvedValueOnce(page([2, 1])).mockReturnValueOnce(slow.promise);
+		await list.open(() => ({ unread: true }));
+		const refresh = list.refresh();
+		await list.mark([2], true);
+		slow.resolve(page([2, 1]));
+		await refresh;
+		expect(ids()).toEqual([1]);
+		expect(list.total).toBe(1);
+	});
+
+	it('does not move the list under the reader after a partial failure', async () => {
+		const { deps, list } = setup();
+		deps.mayRefresh.mockReturnValue(false);
+		deps.fetchPage.mockResolvedValue(page([2, 1]));
+		deps.markMany.mockResolvedValueOnce(1);
+		await list.open(() => ({}));
+		await list.mark([2, 1], true);
+		expect(deps.fetchPage).toHaveBeenCalledTimes(1);
+		expect(list.outdated).toBe(true);
+	});
+
+	it('invents no number when the end of a job is not known', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValue(page([2, 1]));
+		deps.markMany.mockResolvedValueOnce('unknown');
+		await list.open(() => ({}));
+		expect(await list.mark([2, 1], true)).toEqual({ failed: 0, unsure: true });
+		expect(deps.fetchPage).toHaveBeenCalledTimes(2);
+	});
+
+	it('puts back only the part the server did not take', async () => {
+		const { deps, list } = setup();
+		const all = Array.from({ length: MARK_MAX + 2 }, (_, at) => at + 1);
+		deps.fetchPage.mockResolvedValue(page(all));
+		deps.markMany.mockResolvedValueOnce(0).mockResolvedValueOnce(null);
+		await list.open(() => ({}));
+		expect(await list.mark(all, true)).toEqual({ failed: 2, unsure: false });
+		expect(states(list).filter((read) => !read)).toHaveLength(2);
+		expect(states(list).at(-1)).toBe(false);
+	});
+
+	it('sends no more parts once undone', async () => {
+		const { deps, list } = setup();
+		const all = Array.from({ length: MARK_MAX + 2 }, (_, at) => at + 1);
+		const first = deferred<number>();
+		deps.fetchPage.mockResolvedValue(page(all));
+		deps.markMany.mockReturnValueOnce(first.promise);
+		await list.open(() => ({}));
+		const marking = list.mark(all, true);
+		await list.mark(all, false);
+		first.resolve(0);
+		await marking;
+		expect(deps.markMany.mock.calls.map(([, read]) => read as boolean)).toEqual([
+			true,
+			false,
+			false
+		]);
+		expect(states(list).every((read) => read === false)).toBe(true);
 	});
 });

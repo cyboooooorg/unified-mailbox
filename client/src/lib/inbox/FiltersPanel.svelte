@@ -78,8 +78,20 @@
 		if (choice === 'any' || choice === 'custom') set({ period: null });
 		else set({ period: { last: choice } });
 	}
-	function setDay(end: 'from' | 'to', day: string) {
+	/**
+	 * A browser says `change` at each digit of a year being typed (0002, 0020…): a date that
+	 * makes no sense yet waits for the field to be left, and is dropped if it still does not.
+	 */
+	function setDay(end: 'from' | 'to', input: HTMLInputElement, left: boolean) {
+		const day = input.value;
+		if (day === (chosen[end] ?? '')) return;
 		const period = { ...chosen, [end]: day || null };
+		const plausible = day === '' ? left : day >= '1970';
+		const ordered = !period.from || !period.to || period.from <= period.to;
+		if (!plausible || (!ordered && !left)) {
+			if (left) input.value = chosen[end] ?? '';
+			return;
+		}
 		choosing = true;
 		set({ period: period.from || period.to ? period : null });
 	}
@@ -181,7 +193,9 @@
 						value={chosen.from ?? ''}
 						max={chosen.to ?? undefined}
 						onchange={(event: Event & { currentTarget: HTMLInputElement }) =>
-							setDay('from', event.currentTarget.value)}
+							setDay('from', event.currentTarget, false)}
+						onblur={(event: Event & { currentTarget: HTMLInputElement }) =>
+							setDay('from', event.currentTarget, true)}
 					/>
 					<TextField
 						label={m.period_to()}
@@ -189,7 +203,9 @@
 						value={chosen.to ?? ''}
 						min={chosen.from ?? undefined}
 						onchange={(event: Event & { currentTarget: HTMLInputElement }) =>
-							setDay('to', event.currentTarget.value)}
+							setDay('to', event.currentTarget, false)}
+						onblur={(event: Event & { currentTarget: HTMLInputElement }) =>
+							setDay('to', event.currentTarget, true)}
 					/>
 				</div>
 			{/if}

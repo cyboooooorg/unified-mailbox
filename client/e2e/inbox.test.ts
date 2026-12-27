@@ -134,3 +134,15 @@ it('no tooltip stays after a tap on a phone', async () => {
 		await browser.close();
 	}
 });
+
+it('a row hides no button from a finger on a wide screen', async () => {
+	const browser = await chromium.launch();
+	try {
+		const tablet = { viewport: { width: 844, height: 740 }, hasTouch: true, isMobile: true };
+		const page = await browser.newPage({ locale: 'en-US', ...tablet });
+		await open(page, '/inbox', 844);
+		expect(await page.locator('article button').count()).toBe(0);
+	} finally {
+		await browser.close();
+	}
+});

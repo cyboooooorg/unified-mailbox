@@ -15,10 +15,16 @@ export interface MailListDeps {
 	fetchPage(query: MailQuery): Promise<MailPage | null>;
 	/** `false` when the mailbox did not take it. */
 	markOne(id: number, read: boolean): Promise<boolean>;
-	/** How many mails failed, once the job has ended; `null` when all of them may have. */
-	markMany(ids: number[], read: boolean): Promise<number | null>;
+	/** How many mails failed once the job has ended; `null` when it never started. */
+	markMany(ids: number[], read: boolean): Promise<number | 'unknown' | null>;
 	/** Whether the list may change under the user: at its top, with nothing selected. */
 	mayRefresh(): boolean;
+}
+
+/** What became of a choice; `unsure`: some mails may have failed, nobody can say how many. */
+export interface Marked {
+	failed: number;
+	unsure: boolean;
 }
 
 /** A mail whose state the server does not know is shown as read. */
@@ -42,24 +48,47 @@ export function createMailList(deps: MailListDeps) {
 	let pages = 0;
 	/** An answer to anything older than the latest request is dropped. */
 	let latest = 0;
+	/** The latest look at whether the list is outdated. */
+	let checks = 0;
+	/** A change was announced while a page was on its way. */
+	let missed = false;
 	let timer: ReturnType<typeof setTimeout> | undefined;
-	/** The read states sent and not yet confirmed: they hold over what the server answers. */
+	/** What the server said, without the choices it has not confirmed. */
+	let base: Mail[] = [];
+	/** The last choice for each mail that waits for its answer: shown over `base`. */
 	const sent = new Map<number, { read: boolean; order: number }>();
+	/** The last choice the server took for each mail, and when. */
+	const taken = new Map<number, { read: boolean; order: number; at: number }>();
 	let order = 0;
+	/** Counts the choices taken: a page asked for before one may not know it. */
+	let clock = 0;
 
-	const attempt = (asked: MailQuery): Promise<MailPage | null> =>
-		deps.fetchPage(asked).catch(() => null);
-
-	const withSent = (mails: Mail[]): Mail[] =>
-		mails.map((mail) => {
-			const change = sent.get(mail.id);
-			return change ? { ...mail, is_read: change.read } : mail;
+	const render = () => {
+		items = base.map((mail) => {
+			const choice = sent.get(mail.id);
+			return choice ? { ...mail, is_read: choice.read } : mail;
 		});
+	};
+
+	/** A page, corrected by the choices the server took while it was on its way. */
+	async function attempt(asked: MailQuery): Promise<MailPage | null> {
+		const from = clock;
+		const page = await deps.fetchPage(asked).catch(() => null);
+		if (!page) return null;
+		const mails = page.items
+			.map((mail) => {
+				const choice = taken.get(mail.id);
+				return choice && choice.at > from ? { ...mail, is_read: choice.read } : mail;
+			})
+			.filter((mail) => !asked.unread || mail.is_read === false);
+		return { ...page, items: mails, total: page.total - (page.items.length - mails.length) };
+	}
 
 	async function load(): Promise<void> {
 		const id = ++latest;
 		clearTimeout(timer);
 		timer = undefined;
+		missed = false;
 		loading = true;
 		loadingMore = false;
 		const asked = makeQuery();
@@ -67,37 +96,61 @@ export function createMailList(deps: MailListDeps) {
 		if (id !== latest) return;
 		loading = false;
 		failed = page === null;
-		if (!page) return;
-		query = asked;
-		pages = 1;
-		items = withSent(page.items);
-		total = page.total;
-		next = page.next_before;
-		loaded = true;
-		moreFailed = false;
-		outdated = false;
+		if (page) {
+			query = asked;
+			pages = 1;
+			base = page.items;
+			render();
+			total = page.total;
+			next = page.next_before;
+			loaded = true;
+			moreFailed = false;
+			outdated = false;
+		}
+		if (missed) changed();
+	}
+
+	/** `mails_changed`, or a stream that comes back and may have missed one. */
+	function changed(): void {
+		timer ??= setTimeout(() => void check(), CHANGES_MS);
 	}
 
 	/** Something changed: whether what is on screen did is not known yet. */
 	async function check(): Promise<void> {
 		timer = undefined;
-		if (outdated || !loaded) return;
-		if (pages === 1 && deps.mayRefresh()) return load();
+		if (loading) {
+			// The answer on its way may be older than the change.
+			missed = true;
+			return;
+		}
+		if (outdated) return;
+		if (!loaded || (pages === 1 && deps.mayRefresh())) return load();
 		const id = latest;
-		const asked = query;
-		const page = await attempt(asked);
-		if (id !== latest || !page) return;
-		const shown = Math.min(items.length, page.items.length);
-		const same = (mails: Mail[]) => JSON.stringify(mails.slice(0, shown));
-		outdated = page.total !== total || same(withSent(page.items)) !== same(items);
+		const mine = ++checks;
+		const page = await attempt(query);
+		if (id !== latest || mine !== checks || !page) return;
+		const shown = Math.min(base.length, page.items.length);
+		const start = (mails: Mail[]) => JSON.stringify(mails.slice(0, shown));
+		outdated = page.total !== total || start(page.items) !== start(base);
 	}
 
-	const setStates = (states: Map<number, boolean | null>) => {
-		items = items.map((mail) => {
-			const read = states.get(mail.id);
-			return read === undefined ? mail : { ...mail, is_read: read };
-		});
-	};
+	/** Settles a choice: `true` taken, `false` refused, `null` nobody can say. */
+	function settle(ids: number[], read: boolean, mine: number, outcome: boolean | null): void {
+		for (const id of ids) if (sent.get(id)?.order === mine) sent.delete(id);
+		if (outcome !== false) {
+			if (outcome) clock++;
+			// An older choice may be answered after a newer one, which holds.
+			const won = new Set(ids.filter((id) => (taken.get(id)?.order ?? 0) < mine));
+			if (outcome) for (const id of won) taken.set(id, { read, order: mine, at: clock });
+			base = base.map((mail) => (won.has(mail.id) ? { ...mail, is_read: read } : mail));
+			if (outcome && read && query.unread) {
+				const left = base.filter((mail) => !won.has(mail.id) || sent.has(mail.id));
+				total = Math.max(0, total - (base.length - left.length));
+				base = left;
+			}
+		}
+		render();
+	}
 
 	return {
 		get items() {
@@ -134,7 +187,8 @@ export function createMailList(deps: MailListDeps) {
 		/** Shows the mails of other filters; the old ones never stay under the new chips. */
 		open(from: () => MailQuery): Promise<void> {
 			makeQuery = from;
-			items = [];
+			base = [];
+			render();
 			total = 0;
 			next = null;
 			loaded = false;
@@ -152,58 +206,56 @@ export function createMailList(deps: MailListDeps) {
 			loadingMore = false;
 			moreFailed = page === null;
 			if (!page) return;
-			const known = new Set(items.map((mail) => mail.id));
-			items = [...items, ...withSent(page.items).filter((mail) => !known.has(mail.id))];
+			const known = new Set(base.map((mail) => mail.id));
+			base = [...base, ...page.items.filter((mail) => !known.has(mail.id))];
+			render();
 			total = page.total;
 			next = page.next_before;
 			pages++;
 		},
-		/** `mails_changed`, or a stream that comes back and may have missed one. */
-		changed(): void {
-			timer ??= setTimeout(() => void check(), CHANGES_MS);
-		},
+		changed,
 		stop(): void {
 			clearTimeout(timer);
 			latest++;
 		},
 		/**
-		 * Marks mails, at once on screen. Returns how many failed: their state is put back,
-		 * or read again when the server does not say which ones they are.
+		 * Marks mails, at once on screen. A mail refused is put back; when the server does
+		 * not say which ones were, the list is read again, or offered to be.
 		 */
-		async mark(ids: number[], read: boolean): Promise<number> {
+		async mark(ids: number[], read: boolean): Promise<Marked> {
 			const mine = ++order;
-			const before = new Map<number, boolean | null>();
-			for (const mail of items) if (ids.includes(mail.id)) before.set(mail.id, mail.is_read);
 			for (const id of ids) sent.set(id, { read, order: mine });
-			setStates(new Map(ids.map((id) => [id, read])));
-
-			let failures = 0;
-			let unknown = false;
+			render();
 			if (ids.length === 1) {
-				failures = (await deps.markOne(ids[0], read).catch(() => false)) ? 0 : 1;
-			} else {
-				for (let at = 0; at < ids.length; at += MARK_MAX) {
-					const part = ids.slice(at, at + MARK_MAX);
-					const lost = await deps.markMany(part, read).catch(() => null);
-					failures += lost ?? part.length;
-					if (lost !== null && lost > 0) unknown = true;
+				const ok = await deps.markOne(ids[0], read).catch(() => false);
+				settle(ids, read, mine, ok);
+				return { failed: ok ? 0 : 1, unsure: false };
+			}
+			const result: Marked = { failed: 0, unsure: false };
+			let reread = false;
+			for (let at = 0; at < ids.length; at += MARK_MAX) {
+				// Undo came first: what was not sent yet has nothing left to say.
+				const part = ids.slice(at, at + MARK_MAX).filter((id) => sent.get(id)?.order === mine);
+				if (part.length === 0) continue;
+				const lost = await deps.markMany(part, read).catch(() => null);
+				if (lost === null) {
+					result.failed += part.length;
+					settle(part, read, mine, false);
+				} else if (lost === 'unknown') {
+					result.unsure = reread = true;
+					settle(part, read, mine, null);
+				} else {
+					result.failed += lost;
+					const all = lost >= part.length;
+					if (lost > 0 && !all) reread = true;
+					settle(part, read, mine, lost === 0 ? true : all ? false : null);
 				}
 			}
-			// A later choice on the same mail is not ours to settle.
-			const settled = ids.filter((id) => sent.get(id)?.order === mine);
-			for (const id of settled) sent.delete(id);
-			if (failures === ids.length) {
-				setStates(new Map([...before].filter(([id]) => settled.includes(id))));
-			} else if (unknown) {
-				if (pages === 1) await load();
+			if (reread) {
+				if (pages === 1 && deps.mayRefresh()) await load();
 				else outdated = true;
-			} else if (read && query.unread) {
-				const gone = new Set(settled);
-				const left = items.filter((mail) => !gone.has(mail.id));
-				total = Math.max(0, total - (items.length - left.length));
-				items = left;
 			}
-			return failures;
+			return result;
 		}
 	};
 }

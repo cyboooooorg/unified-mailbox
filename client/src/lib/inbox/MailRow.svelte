@@ -16,7 +16,7 @@
 		mail: Mail;
 		tags: components['schemas']['TagDto'][];
 		now: Date;
-		/** The id of the element that names the mail. */
+		/** The id of the first line, which names the mail with `<nameId>-subject`. */
 		nameId: string;
 	}
 
@@ -24,7 +24,7 @@
 
 	const who = $derived(
 		mail.sent
-			? m.mail_to({ names: mail.recipients.join(', ') || m.mail_no_sender() })
+			? m.mail_to({ names: mail.recipients.join(', ') || m.mail_no_recipient() })
 			: mail.sender_name || mail.sender || m.mail_no_sender()
 	);
 	const tag = $derived(tags.find((one) => one.key === mail.tag));
@@ -44,7 +44,7 @@
 		</time>
 	</div>
 	<div class="line wraps">
-		<span class="subject">{mail.subject || m.mail_no_subject()}</span>
+		<span class="subject" id="{nameId}-subject">{mail.subject || m.mail_no_subject()}</span>
 		<span class="marks">
 			{#if mail.gone}
 				<span class="mark" title={m.mail_gone()}>

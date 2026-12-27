@@ -185,11 +185,11 @@
 	"inbox_select_all": "Tout sélectionner",
 	"inbox_unselect_all": "Tout désélectionner",
 	"inbox_select_done": "Quitter la sélection",
-	"inbox_selected": "{count} sélectionnés",
+	"inbox_selected": "Sélection : {count}",
 	"inbox_mark_read": "Marquer comme lu",
 	"inbox_mark_unread": "Marquer comme non lu",
-	"inbox_marked_read": "Marqués comme lus : {count}.",
-	"inbox_marked_unread": "Marqués comme non lus : {count}.",
+	"inbox_marked_read": "Mails marqués comme lus : {count}.",
+	"inbox_marked_unread": "Mails marqués comme non lus : {count}.",
 	"inbox_mark_failed": "La boîte mail n'a pas pris le changement : le mail est resté tel quel.",
 	"inbox_mark_failed_many": "Mails qui n'ont pas pu être modifiés : {count}.",
 	"mail_unread": "Non lu",
@@ -245,5 +245,7 @@
 	"shortcuts_leave": "Quitter la sélection",
 	"shortcuts_help": "Cette liste",
 	"shortcuts_scope": "Ils marchent tant que le focus est dans la liste.",
-	"shortcuts_close": "Fermer"
+	"shortcuts_close": "Fermer",
+	"inbox_mark_unsure": "Certains mails n'ont peut-être pas été modifiés.",
+	"mail_no_recipient": "(aucun destinataire visible)"
 }

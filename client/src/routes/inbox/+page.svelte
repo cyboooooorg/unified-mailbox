@@ -10,6 +10,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { api } from '../../lib/api/app';
 	import type { components } from '../../lib/api/schema';
+	import { session } from '../../lib/auth/session.svelte';
 	import { events } from '../../lib/events/hub.svelte';
 	import { formatNumber } from '../../lib/i18n/format';
 	import { locale } from '../../lib/i18n/locale.svelte';
@@ -30,7 +31,7 @@
 	import { followJob } from '../../lib/status/follow-job';
 	import { createReloadSync, type Loaded } from '../../lib/status/sync';
 	import { Button, Checkbox, Chip, ErrorMessage, IconButton, messages } from '../../lib/ui';
-	import { narrow } from '../../lib/ui/width.svelte';
+	import { hovers, narrow } from '../../lib/ui/width.svelte';
 
 	type Schemas = components['schemas'];
 
@@ -51,8 +52,10 @@
 	);
 
 	async function fetchJob(id: number) {
+		// Nobody left to tell, and a request without a token would undo a new pairing.
+		if (!session.signedIn) return 'gone';
 		const { data, response } = await api.GET('/api/v1/jobs/{id}', { params: { path: { id } } });
-		return data ?? (response.status === 404 ? 'gone' : null);
+		return data ?? ([401, 404].includes(response.status) ? 'gone' : null);
 	}
 
 	let selecting = $state(false);
@@ -68,8 +71,7 @@
 			const { data } = await api.POST('/api/v1/mails/read', { body: { ids, read } });
 			if (!data) return null;
 			const job = await followJob(data.job_id, events, fetchJob);
-			// Without its end, nobody can say: the list is read again.
-			return job?.status === 'succeeded' ? job.failed : 1;
+			return job?.status === 'succeeded' ? job.failed : 'unknown';
 		},
 		mayRefresh: () => !selecting && window.scrollY < 8
 	});
@@ -93,6 +95,8 @@
 		const from = parseFilters(new URLSearchParams(search));
 		untrack(() => {
 			leaveSelection();
+			current = null;
+			place = 0;
 			now = new Date();
 			void list.open(() => toQuery(from, new Date())).then(focusOnArrival);
 		});
@@ -140,11 +144,18 @@
 
 	// The list: one stop for Tab, then the arrows go from mail to mail.
 	let feed = $state<HTMLElement>();
-	let current = $state(0);
+	/** By its id: mails come and go above it. */
+	let current = $state<number | null>(null);
+	/** Where it was last, for the one that takes over when it leaves. */
+	let place = $state(0);
 	let shortcuts = $state(false);
 	let arrived = false;
 	const rowOf = (index: number) => feed?.children[index] as HTMLElement | undefined;
-	const active = $derived(Math.min(current, Math.max(0, list.items.length - 1)));
+	const found = $derived(list.items.findIndex((mail) => mail.id === current));
+	const active = $derived(found >= 0 ? found : Math.min(place, Math.max(0, list.items.length - 1)));
+	$effect(() => {
+		if (found >= 0) place = found;
+	});
 
 	/** On a computer the shortcuts work at once; a phone has none. */
 	function focusOnArrival() {
@@ -157,14 +168,14 @@
 
 	function move(index: number) {
 		if (index < 0 || index >= list.items.length) return;
-		current = index;
+		current = list.items[index].id;
 		rowOf(index)?.focus();
 	}
 
-	// The focus stays in the list when its mail leaves it.
+	// The focus never falls out of the screen with the mail or the button that had it.
 	let inside = false;
 	$effect(() => {
-		void list.items;
+		void [list.items, list.outdated, selecting];
 		if (inside && document.activeElement === document.body) {
 			rowOf(untrack(() => active))?.focus({ preventScroll: true });
 		}
@@ -173,13 +184,14 @@
 		inside = true;
 		const row = (event.target as HTMLElement).closest('article');
 		const index = row ? [...feed!.children].indexOf(row) : -1;
-		if (index >= 0) current = index;
+		if (index >= 0) current = list.items[index].id;
 	}
-	function onfocusout(event: FocusEvent) {
+	function onfocusout(event: FocusEvent & { currentTarget: HTMLElement }) {
 		const from = event.target as HTMLElement;
-		// A mail that is removed loses the focus too, and that is not leaving.
+		const screen = event.currentTarget;
+		// What is removed loses the focus too, and that is not leaving.
 		setTimeout(() => {
-			if (from.isConnected && !feed?.contains(document.activeElement)) inside = false;
+			if (from.isConnected && !screen.contains(document.activeElement)) inside = false;
 		});
 	}
 
@@ -218,15 +230,14 @@
 	const makesRead = $derived(selection.length === 0 || selection.some(isUnread));
 
 	async function markOne(mail: Mail) {
-		if ((await list.mark([mail.id], isUnread(mail))) > 0) messages.show(m.inbox_mark_failed());
+		const { failed } = await list.mark([mail.id], isUnread(mail));
+		if (failed > 0) messages.show(m.inbox_mark_failed());
 	}
 
 	async function markSelection() {
 		const read = makesRead;
 		const ids = selection.filter((mail) => isUnread(mail) === read).map((mail) => mail.id);
 		leaveSelection();
-		// The toolbar that had the focus is gone.
-		if (!narrow.current) void tick().then(() => rowOf(active)?.focus({ preventScroll: true }));
 		if (ids.length === 0) return;
 		const count = formatNumber(ids.length, locale.current);
 		messages.show(read ? m.inbox_marked_read({ count }) : m.inbox_marked_unread({ count }), {
@@ -235,10 +246,11 @@
 		await mark(ids, read);
 	}
 	async function mark(ids: number[], read: boolean) {
-		const failures = await list.mark(ids, read);
-		if (failures > 0) {
-			const count = formatNumber(failures, locale.current);
-			messages.show(m.inbox_mark_failed_many({ count }));
+		const { failed, unsure } = await list.mark(ids, read);
+		if (unsure) messages.show(m.inbox_mark_unsure());
+		else if (failed === 1) messages.show(m.inbox_mark_failed());
+		else if (failed > 1) {
+			messages.show(m.inbox_mark_failed_many({ count: formatNumber(failed, locale.current) }));
 		}
 	}
 
@@ -260,7 +272,7 @@
 	<title>{m.inbox_title()} – {m.app_title()}</title>
 </svelte:head>
 
-<main>
+<main {onfocusin} {onfocusout}>
 	<div class="top">
 		{#if selecting}
 			<div class="bar" role="toolbar" aria-label={m.inbox_select()}>
@@ -340,8 +352,6 @@
 			aria-busy={list.loading || list.loadingMore}
 			bind:this={feed}
 			{onkeydown}
-			{onfocusin}
-			{onfocusout}
 		>
 			{#each list.items as mail, index (mail.id)}
 				{@const picked = selected.has(mail.id)}
@@ -349,7 +359,7 @@
 				<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
 				<article
 					tabindex={index === active ? 0 : -1}
-					aria-labelledby="mail-{mail.id}"
+					aria-labelledby="mail-{mail.id} mail-{mail.id}-subject"
 					aria-posinset={index + 1}
 					aria-setsize={list.total}
 					class:selecting
@@ -368,7 +378,8 @@
 						/>
 					{/if}
 					<MailRow {mail} tags={known.tags} {now} nameId="mail-{mail.id}" />
-					{#if !selecting && !narrow.current}
+					<!-- A finger cannot see it before pressing it: it goes through the selection. -->
+					{#if !selecting && !narrow.current && hovers.current}
 						<span class="actions">
 							<IconButton
 								label={isUnread(mail) ? m.inbox_mark_read() : m.inbox_mark_unread()}
