@@ -111,6 +111,18 @@ describe('loading', () => {
 		expect(list.moreFailed).toBe(false);
 	});
 
+	it('asks for no next page while the first one is read again', async () => {
+		const { deps, list } = setup();
+		const slow = deferred<ReturnType<typeof page>>();
+		deps.fetchPage.mockResolvedValueOnce(page([2], 'after-2', 2)).mockReturnValueOnce(slow.promise);
+		await list.open(() => ({}));
+		const refresh = list.refresh();
+		await list.more();
+		expect(deps.fetchPage).toHaveBeenCalledTimes(2);
+		slow.resolve(page([2], 'after-2', 2));
+		await refresh;
+	});
+
 	it('drops the next page of filters that were left', async () => {
 		const { deps, list, ids } = setup();
 		const slow = deferred<ReturnType<typeof page>>();
@@ -221,6 +233,54 @@ describe('staying fresh', () => {
 		slow.resolve(page([1]));
 		await vi.advanceTimersByTimeAsync(0);
 		expect(list.outdated).toBe(true);
+	});
+
+	it.each([
+		[
+			'a mail on screen that changed',
+			{ ...page([2, 1]), items: [mail(2, { tag: 'spam' }), mail(1)] }
+		],
+		['a number of mails that changed', page([2, 1], 'after-1', 3)]
+	])('sees %s', async (_, changed) => {
+		const { deps, list } = setup();
+		deps.mayRefresh.mockReturnValue(false);
+		deps.fetchPage.mockResolvedValueOnce(page([2, 1])).mockResolvedValue(changed);
+		await list.open(() => ({}));
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(list.outdated).toBe(true);
+		// Said once: another change asks nothing more.
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(deps.fetchPage).toHaveBeenCalledTimes(2);
+	});
+
+	it('does not call new filters outdated for a look at the old ones', async () => {
+		const { deps, list } = setup();
+		const slow = deferred<ReturnType<typeof page>>();
+		deps.mayRefresh.mockReturnValue(false);
+		deps.fetchPage
+			.mockResolvedValueOnce(page([1]))
+			.mockReturnValueOnce(slow.promise)
+			.mockResolvedValueOnce(page([9]));
+		await list.open(() => ({}));
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		await list.open(() => ({ unread: true }));
+		slow.resolve(page([2, 1]));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(list.outdated).toBe(false);
+	});
+
+	it('drops what is answered once the screen is left', async () => {
+		const { deps, list, ids } = setup();
+		const slow = deferred<ReturnType<typeof page>>();
+		deps.fetchPage.mockReturnValueOnce(slow.promise);
+		const loading = list.open(() => ({}));
+		list.stop();
+		slow.resolve(page([1]));
+		await loading;
+		expect(ids()).toEqual([]);
 	});
 
 	it('is silent once the screen is left', async () => {
@@ -375,6 +435,30 @@ describe('marking', () => {
 		await list.mark([2, 1], true);
 		expect(deps.fetchPage).toHaveBeenCalledTimes(1);
 		expect(list.outdated).toBe(true);
+		// Most of them changed: they stay as asked until the list is read again.
+		expect(states(list)).toEqual([true, true]);
+	});
+
+	it('does not drop the pages loaded after a partial failure', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage
+			.mockResolvedValueOnce(page([2], 'after-2', 2))
+			.mockResolvedValueOnce(page([1], null, 2));
+		deps.markMany.mockResolvedValueOnce(1);
+		await list.open(() => ({}));
+		await list.more();
+		await list.mark([2, 1], true);
+		expect(ids()).toEqual([2, 1]);
+		expect(list.outdated).toBe(true);
+	});
+
+	it('keeps a mail marked unread among the unread ones', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValue(page([2, 1]));
+		await list.open(() => ({ unread: true }));
+		await list.mark([2], false);
+		expect(ids()).toEqual([2, 1]);
+		expect(list.total).toBe(2);
 	});
 
 	it('invents no number when the end of a job is not known', async () => {

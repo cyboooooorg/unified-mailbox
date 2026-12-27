@@ -120,7 +120,7 @@ function json(response: ServerResponse, status: number, body: unknown): void {
 /** Serves a built directory as the Rust server does, with a fake API. */
 export async function serve(
 	directory: string,
-	options: { csp?: string; accounts?: Schemas['AccountsDto'] } = {}
+	options: { csp?: string } = {}
 ): Promise<{
 	url: string;
 	fail(now: boolean): void;
@@ -177,10 +177,7 @@ export async function serve(
 				});
 				return;
 			}
-			const answer =
-				route === 'GET /api/v1/accounts' && options.accounts
-					? options.accounts
-					: (inbox[route] ?? API[route]);
+			const answer = inbox[route] ?? API[route];
 			if (answer === undefined) json(response, 404, { error: { code: 'not_found' } });
 			else if (typeof answer === 'function') {
 				void text(request).then((body) => {

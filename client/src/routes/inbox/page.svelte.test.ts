@@ -14,6 +14,7 @@ type Query = Record<string, string | number | boolean | (string | number)[]>;
 
 const mocks = vi.hoisted(() => ({
 	page: { url: new URL('http://localhost/inbox') },
+	session: { signedIn: true },
 	goto: vi.fn(),
 	get: vi.fn(),
 	put: vi.fn(),
@@ -25,7 +26,7 @@ vi.mock('$app/state', () => ({ page: mocks.page }));
 vi.mock('../../lib/api/app', () => ({
 	api: { GET: mocks.get, PUT: mocks.put, POST: mocks.post }
 }));
-vi.mock('../../lib/auth/session.svelte', () => ({ session: { signedIn: true } }));
+vi.mock('../../lib/auth/session.svelte', () => ({ session: mocks.session }));
 vi.mock('../../lib/events/hub.svelte', () => ({
 	events: {
 		subscribe(listener: { onConnect(): void; onEvent(event: unknown): void }) {
@@ -49,6 +50,7 @@ let mails: Schemas['MailDto'][];
 let accounts: unknown[];
 let failing: boolean;
 let job: Record<string, unknown>;
+let jobStatus: number;
 
 const answer = (data: unknown, status = 200) =>
 	Promise.resolve({ data, response: { status, ok: status < 400 } });
@@ -58,6 +60,9 @@ beforeEach(async () => {
 	accounts = [account(1, 'ann@example.com'), account(2, 'ann@example.org')];
 	failing = false;
 	job = markJob;
+	jobStatus = 200;
+	mocks.session.signedIn = true;
+	document.documentElement.removeAttribute('data-density');
 	mocks.page.url = new URL('http://localhost/inbox');
 	mocks.goto.mockReset();
 	mocks.put.mockReset().mockImplementation(() => answer(undefined, 204));
@@ -68,7 +73,8 @@ beforeEach(async () => {
 			if (path === '/api/v1/accounts') return answer({ accounts, connectable: [] });
 			if (path === '/api/v1/tags') return answer(tags);
 			if (path === '/api/v1/folders') return answer(folders);
-			if (path === '/api/v1/jobs/{id}') return answer(job);
+			if (path === '/api/v1/jobs/{id}')
+				return answer(jobStatus === 200 ? job : undefined, jobStatus);
 			if (failing) return Promise.reject(new TypeError('Failed to fetch'));
 			const query = new URLSearchParams();
 			for (const [key, value] of Object.entries(options?.params.query ?? {}))
@@ -107,12 +113,59 @@ describe('the list', () => {
 	});
 
 	it('says phishing in place of the tag, and who a sent mail went to', async () => {
-		mails[0] = { ...mails[0], sent: true, recipients: ['bob@example.net'], tag: null };
+		mails[0] = {
+			...mails[0],
+			sent: true,
+			recipients: ['bob@example.net'],
+			tag: null,
+			sorted: false
+		};
+		mails[1] = { ...mails[1], sent: true, recipients: [] };
 		const screen = await open('?spam=shown');
 		await expect.element(screen.getByText('To: bob@example.net')).toBeVisible();
+		await expect.element(screen.getByRole('article').first()).not.toMatchTextContent(/Not sorted/);
+		await expect.element(screen.getByText('To: (no visible recipient)')).toBeVisible();
 		const phishing = screen.getByRole('article').nth(3);
 		await expect.element(phishing).toMatchTextContent(/Phishing/);
 		await expect.element(phishing).not.toMatchTextContent(/Spam/);
+	});
+
+	it('falls back on the address, then says that there is none', async () => {
+		mails[0] = { ...mails[0], sender_name: null, sender: 'bob@example.net' };
+		mails[1] = { ...mails[1], sender_name: null, sender: '' };
+		const screen = await open();
+		await expect.element(screen.getByText('bob@example.net')).toBeVisible();
+		await expect.element(screen.getByText('(unknown sender)')).toBeVisible();
+	});
+
+	it('shows the start of a mail without a summary, and neither in compact mode', async () => {
+		mails[0] = { ...mails[0], summary: null, preview: 'Start of the mail' };
+		const screen = await open();
+		const text = screen.getByText('Start of the mail');
+		await expect.element(text).toBeVisible();
+		document.documentElement.dataset.density = 'compact';
+		await expect.element(text).not.toBeVisible();
+	});
+
+	it('counts a single mail', async () => {
+		mails = mails.slice(0, 1);
+		const screen = await open();
+		await expect.element(screen.getByText('1 mail', { exact: true })).toBeVisible();
+	});
+
+	it('says that the inbox is empty when no filter is to blame', async () => {
+		mails = [];
+		const screen = await render(Page);
+		await expect.element(screen.getByText('Nothing in your inbox.')).toBeVisible();
+		await expect.element(screen.getByText('Clear the filters')).not.toBeInTheDocument();
+	});
+
+	it('says when more mails could not be loaded, and keeps the others', async () => {
+		const screen = await open();
+		failing = true;
+		await screen.getByRole('button', { name: 'Show more' }).click();
+		await expect.element(screen.getByText('The mails could not be loaded.')).toBeVisible();
+		expect(rows()).toHaveLength(50);
 	});
 
 	it('never renders the text of a mail as HTML', async () => {
@@ -175,6 +228,25 @@ describe('following the server', () => {
 		await expect.element(screen.getByText('Just arrived')).not.toBeInTheDocument();
 		await refresh.click();
 		await expect.element(screen.getByText('Just arrived')).toBeVisible();
+		await expect.element(screen.getByText('0 selected')).not.toBeInTheDocument();
+	});
+
+	const requests = (path: string) => mocks.get.mock.calls.filter(([one]) => one === path).length;
+
+	it.each([
+		['mails_changed', ['/api/v1/mails', '/api/v1/folders']],
+		['tags_changed', ['/api/v1/mails', '/api/v1/tags']],
+		['accounts_changed', ['/api/v1/mails', '/api/v1/accounts', '/api/v1/folders']],
+		['a reconnection', ['/api/v1/mails', '/api/v1/accounts', '/api/v1/folders', '/api/v1/tags']]
+	])('reads again what %s may have changed', async (type, paths) => {
+		await open();
+		await vi.waitFor(() => expect(requests('/api/v1/folders')).toBe(1));
+		const before = paths.map(requests);
+		if (type === 'a reconnection') mocks.listeners.forEach((one) => one.onConnect());
+		else say(type);
+		await vi.waitFor(() => expect(paths.map(requests)).toEqual(before.map((count) => count + 1)), {
+			timeout: 5000
+		});
 	});
 
 	it('hears nothing once left', async () => {
@@ -240,7 +312,127 @@ describe('filters', () => {
 	});
 });
 
+describe('the panel', () => {
+	async function panelOf(search: string, ready = 'article') {
+		mocks.page.url = new URL(`http://localhost/inbox${search}`);
+		const screen = await render(Page);
+		await vi.waitFor(() => expect(document.querySelector(ready)).not.toBeNull());
+		await screen.getByRole('button', { name: 'Filters' }).click();
+		return screen.getByRole('dialog');
+	}
+
+	it.each([
+		['Unread', '?is=unread'],
+		['Work', '?tag=work'],
+		['ann@example.org', '?account=2'],
+		['Travaux', '?folder=1:Maison/Travaux'],
+		['Archive', '?in=inbox&in=archive']
+	])('unticks %s', async (name, search) => {
+		const panel = await panelOf(search);
+		await panel.getByRole('checkbox', { name, exact: true }).click();
+		expect(mocks.goto).toHaveBeenCalledExactlyOnceWith('/inbox', { reset: false });
+	});
+
+	it.each(['?in=junk', '?tag=spam'])('cannot hide spam while %s asks for it', async (search) => {
+		const panel = await panelOf(search, '.count');
+		const hide = panel.getByRole('checkbox', { name: 'Hide spam' });
+		await expect.element(hide).toBeDisabled();
+		await expect.element(hide).not.toBeChecked();
+	});
+
+	it('clears everything, and says when nothing matches', async () => {
+		const panel = await panelOf('?tag=promotion&spam=shown', '.empty button');
+		await expect.element(panel.getByRole('button', { name: 'No mail' })).toBeVisible();
+		await panel.getByRole('button', { name: 'Clear all' }).click();
+		expect(mocks.goto).toHaveBeenCalledExactlyOnceWith('/inbox', { reset: false });
+	});
+
+	const change = (field: HTMLInputElement, day: string) => {
+		field.value = day;
+		field.dispatchEvent(new Event('change', { bubbles: true }));
+	};
+
+	it('drops a date once its empty field is left', async () => {
+		const panel = await panelOf('?from=2026-12-01&to=2026-12-20');
+		const from = panel.getByLabelText('From').element() as HTMLInputElement;
+		from.focus();
+		change(from, '');
+		expect(mocks.goto).not.toHaveBeenCalled();
+		from.blur();
+		expect(mocks.goto).toHaveBeenCalledExactlyOnceWith('/inbox?to=2026-12-20', { reset: false });
+	});
+
+	it('waits for the field to be left before it swaps two dates', async () => {
+		const panel = await panelOf('?from=2026-12-01&to=2026-12-20');
+		const from = panel.getByLabelText('From').element() as HTMLInputElement;
+		from.focus();
+		change(from, '2026-12-25');
+		expect(mocks.goto).not.toHaveBeenCalled();
+		from.blur();
+		expect(mocks.goto).toHaveBeenCalledTimes(1);
+	});
+});
+
 describe('read and unread', () => {
+	const markTwo = async () => {
+		const screen = await open();
+		await screen.getByRole('button', { name: 'Select' }).click();
+		for (const at of [0, 1]) await screen.getByRole('article').nth(at).click();
+		await screen.getByRole('button', { name: 'Mark as read' }).click();
+		return screen;
+	};
+	const unread = () => document.querySelectorAll('article .unread').length;
+
+	it.each(['failed', 'interrupted'])('says that it cannot tell after a job %s', async (status) => {
+		job = { ...markJob, status };
+		await markTwo();
+		await vi.waitFor(() =>
+			expect(messages.current?.text).toBe('Some mails may not have been changed.')
+		);
+	});
+
+	it.each([401, 404])('stops waiting for a job answered %d', async (status) => {
+		jobStatus = status;
+		await markTwo();
+		await vi.waitFor(() =>
+			expect(messages.current?.text).toBe('Some mails may not have been changed.')
+		);
+	});
+
+	it('asks nothing about a job once signed out', async () => {
+		mocks.post.mockImplementation(() => {
+			mocks.session.signedIn = false;
+			return answer({ job_id: 20 }, 202);
+		});
+		await markTwo();
+		await vi.waitFor(() => expect(messages.current?.text).toMatch(/may not/));
+		expect(mocks.get.mock.calls.map(([path]) => path as string)).not.toContain('/api/v1/jobs/{id}');
+	});
+
+	it('speaks of one mail when one failed', async () => {
+		job = { ...markJob, failed: 1 };
+		await markTwo();
+		await vi.waitFor(() => expect(messages.current?.text).toMatch(/did not take the change/));
+	});
+
+	it('puts a selection back when the server refuses it', async () => {
+		mocks.post.mockImplementation(() => answer(undefined, 503));
+		const screen = await open();
+		const before = unread();
+		await screen.unmount();
+		await markTwo();
+		await vi.waitFor(() => expect(messages.current?.text).toBe('2 mails could not be changed.'));
+		expect(unread()).toBe(before);
+	});
+
+	it('makes unread a selection where everything is read', async () => {
+		const screen = await open();
+		await screen.getByRole('button', { name: 'Select' }).click();
+		for (const at of [3, 4]) await screen.getByRole('article').nth(at).click();
+		await screen.getByRole('button', { name: 'Mark as unread' }).click();
+		expect(mocks.post.mock.lastCall?.[1]).toMatchObject({ body: { read: false } });
+	});
+
 	it('marks a mail from its row', async () => {
 		const screen = await open();
 		const first = screen.getByRole('article').first();
@@ -311,6 +503,35 @@ describe('the keyboard', () => {
 		expect(rows().filter((row) => row.tabIndex === 0)).toEqual([rows()[2]]);
 		await userEvent.keyboard('{Control>}j{/Control}');
 		expect(focused()).toBe(2);
+	});
+
+	it('marks the selection when there is one', async () => {
+		await open();
+		await vi.waitFor(() => expect(focused()).toBe(0));
+		await userEvent.keyboard('xjxju');
+		expect(mocks.put).not.toHaveBeenCalled();
+		expect(mocks.post.mock.lastCall?.[1]).toEqual({ body: { ids: [1000, 999], read: true } });
+	});
+
+	it('takes the focus from nothing, on arrival or after leaving the list', async () => {
+		const other = document.createElement('button');
+		document.body.append(other);
+		try {
+			other.focus();
+			const screen = await open();
+			await new Promise((done) => setTimeout(done, 100));
+			expect(document.activeElement).toBe(other);
+			rows()[0].focus();
+			other.focus();
+			await new Promise((done) => setTimeout(done, 50));
+			other.blur();
+			mails = [{ ...mails[1], id: 2000, subject: 'Just arrived' }, ...mails];
+			say('mails_changed');
+			await expect.element(screen.getByText('Just arrived')).toBeVisible();
+			expect(document.activeElement).toBe(document.body);
+		} finally {
+			other.remove();
+		}
 	});
 
 	it('does not take the focus on a phone', async () => {

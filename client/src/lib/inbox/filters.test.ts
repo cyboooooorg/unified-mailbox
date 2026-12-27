@@ -75,6 +75,15 @@ describe('the URL', () => {
 		expect(parse('folder=3:A&folder=3:A&folder=4:A').folders).toHaveLength(2);
 	});
 
+	it('knows how long the key of a tag may be', () => {
+		const longest = 'a'.repeat(30);
+		expect(parse(`?tag=${longest}&tag=${longest}a`).tags).toEqual([longest]);
+	});
+
+	it('prefers a relative date to chosen ones', () => {
+		expect(parse('?date=7d&from=2026-12-01').period).toEqual({ last: '7d' });
+	});
+
 	it('puts a reversed period in order', () => {
 		expect(parse('from=2026-12-24&to=2026-12-01').period).toEqual({
 			from: '2026-12-01',
@@ -134,6 +143,7 @@ describe('the query', () => {
 	});
 
 	it('has no day that does not exist', () => {
+		expect(startOfDay('0026-01-01')).toBeNull();
 		expect(startOfDay('2026-02-29')).toBeNull();
 		expect(startOfDay('2028-02-29')).toEqual(new Date(2028, 1, 29));
 	});
@@ -208,5 +218,11 @@ describe('the folder tree', () => {
 			{ path: 'Work/Beta', name: 'Beta', depth: 1 },
 			{ path: 'Work-old', name: 'Work-old', depth: 0 }
 		]);
+	});
+
+	it('has one order for names that differ only by their case or accents', () => {
+		const paths = ['Énergie', 'energie', 'Energie'];
+		const order = folderTree(paths).map((node) => node.path);
+		expect(folderTree([...paths].reverse()).map((node) => node.path)).toEqual(order);
 	});
 });

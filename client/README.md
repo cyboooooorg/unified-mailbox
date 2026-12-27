@@ -131,7 +131,8 @@ of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
 - **Filters.** The address holds them, so a link or Back restores them:
   `src/lib/inbox/filters.ts` reads it (`parseFilters`), writes it (`toSearch`)
   and makes the query of `GET /api/v1/mails` (`toQuery`). `/inbox` alone is the
-  inbox with spam hidden. A part that cannot be read is ignored.
+  inbox with spam hidden. A part that cannot be read is ignored, and
+  `date` wins over `from` and `to`.
 
   | Parameter                  | Values                                                                          |
   | -------------------------- | ------------------------------------------------------------------------------- |

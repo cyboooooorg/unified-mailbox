@@ -12,13 +12,19 @@ beforeAll(async () => {
 });
 afterAll(() => app.close());
 
-async function open(page: Page, path: string, width: number, url = app.url) {
+async function open(
+	page: Page,
+	path: string,
+	width: number,
+	url = app.url,
+	ready: 'feed' | 'alert' = 'feed'
+) {
 	await page.addInitScript(() => {
 		localStorage.setItem('unified-mailbox.token', 'invented-token');
 	});
 	await page.setViewportSize({ width, height: 740 });
 	await page.goto(`${url}${path}`);
-	await page.getByRole('feed').waitFor();
+	await page.getByRole(ready).waitFor();
 }
 
 /** A server of its own, for a test that changes its mails. */
@@ -95,6 +101,28 @@ eachBrowser('marking a selection read, then undoing it', ({ page, expect, violat
 		expect(await violations()).toEqual([]);
 	})
 );
+
+eachBrowser('a failure can be tried again', ({ page, expect }) =>
+	withServer(async (own) => {
+		own.fail(true);
+		await open(page, '/inbox', 360, own.url, 'alert');
+		own.fail(false);
+		await page.getByRole('button', { name: 'Try again' }).click();
+		await page.getByRole('feed').waitFor();
+		expect(await page.getByRole('alert').count()).toBe(0);
+	})
+);
+
+eachBrowser('other filters start again from the first mail', async ({ page, expect }) => {
+	await open(page, '/inbox?is=unread', 1100);
+	await page.locator('article:focus').waitFor();
+	await page.keyboard.press('j');
+	await page.keyboard.press('j');
+	await page.getByRole('button', { name: 'Remove the filter Unread' }).click();
+	await page.getByText('52 mails').waitFor();
+	const stop = page.locator('article[tabindex="0"]');
+	expect(await stop.getAttribute('aria-posinset')).toBe('1');
+});
 
 eachBrowser('a mail that arrives shows, or asks when the list is scrolled', ({ page, expect }) =>
 	withServer(async (own) => {

@@ -6,7 +6,7 @@ type Mail = Schemas['MailDto'];
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
 
-/** Every mail here is invented, as the addresses (`example` domains). */
+/** Every mail here is invented, as the addresses (domains reserved for examples). */
 const SAMPLES: Partial<Mail>[] = [
 	{
 		sender_name: 'Agence Lumière',
@@ -33,7 +33,7 @@ const SAMPLES: Partial<Mail>[] = [
 	},
 	{
 		sender_name: 'Service Colis',
-		sender: 'colis@parcel.example',
+		sender: 'colis@example.net',
 		subject: 'Votre colis est bloqué, réglez 1,99 €',
 		tag: 'spam',
 		is_phishing: true,
@@ -48,7 +48,7 @@ const SAMPLES: Partial<Mail>[] = [
 	},
 	{
 		sender_name: null,
-		sender: 'no-reply@forge.example',
+		sender: 'no-reply@example.org',
 		subject: 'Nouvelle connexion à votre compte',
 		tag: 'notification',
 		summary: 'Connexion depuis un nouvel appareil.'
