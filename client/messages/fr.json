@@ -81,6 +81,7 @@
 	"error_confirmation_required": "Confirme le passage en mode actif.",
 	"action_cancel": "Annuler",
 	"job_kind_account_removal": "Retrait d'un compte",
+	"job_kind_mails_read": "Mails marqués lus ou non lus",
 	"accounts_title": "Comptes",
 	"accounts_none": "Aucun compte n'est connecté.",
 	"accounts_connect": "Connecter un compte",

@@ -81,6 +81,7 @@
 	"error_confirmation_required": "Confirm to switch to active mode.",
 	"action_cancel": "Cancel",
 	"job_kind_account_removal": "Account removal",
+	"job_kind_mails_read": "Marking mails read or unread",
 	"accounts_title": "Accounts",
 	"accounts_none": "No account is connected yet.",
 	"accounts_connect": "Connect an account",

@@ -39,6 +39,7 @@ pub struct Harness {
     /// jobs, for one.
     pub sync: Arc<application::sync::SyncRuntime>,
     pub mail_queries: Arc<application::testing::InMemoryMailQueries>,
+    pub mails: Arc<application::testing::InMemoryMails>,
     pub shutdown: tokio::sync::watch::Sender<bool>,
 }
 
@@ -75,6 +76,18 @@ pub fn harness_with_accounts() -> (Harness, Arc<InMemoryAccounts>, Arc<FakeOAuth
     let h = harness_mail(mail);
     let accounts = h.accounts.clone();
     (h, accounts, oauth)
+}
+
+/// A harness where Gmail opens on this mailbox.
+pub fn harness_with_mailbox(provider: Arc<FakeMailProvider>) -> Harness {
+    harness_mail(MailConnectors::default().with(
+        ProviderKind::Gmail,
+        MailConnectorEntry {
+            connector: Arc::new(FakeMailConnector::new(provider)),
+            oauth: None,
+            password: None,
+        },
+    ))
 }
 
 /// A harness where IMAP takes a password, and its connector double.
@@ -162,6 +175,7 @@ fn harness_full(
     budget: Budget,
     mail: MailConnectors,
 ) -> (Harness, Arc<InMemoryDevices>) {
+    let mails = application::testing::InMemoryMails::new();
     let accounts = InMemoryAccounts::new();
     let repo = Arc::new(InMemoryDevices::new());
     let clock = Arc::new(FixedClock::new(
@@ -210,7 +224,7 @@ fn harness_full(
             accounts: accounts.clone(),
             pending: std::sync::Arc::new(application::PendingAuthorizations::new()),
             sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
-            mails: application::testing::InMemoryMails::new(),
+            mails: mails.clone(),
             mail_queries: mail_queries.clone(),
             default_mode: domain::Mode::DryRun,
             spam_policy: application::testing::spam_policy(),
@@ -242,6 +256,7 @@ fn harness_full(
         resync,
         sync,
         mail_queries,
+        mails,
         shutdown,
     };
     (harness, repo)

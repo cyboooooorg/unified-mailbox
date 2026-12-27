@@ -10,7 +10,8 @@ use domain::{
 };
 use ports::{
     ActionResult, Inserted, LabelRow, LabelTarget, LockState, MailRepository, NewMail, PendingMail,
-    ReconcileRow, RecordError, RepositoryError, StoredClassification, StoredUsage, SyncWaker,
+    ReadTarget, ReconcileRow, RecordError, RepositoryError, StoredClassification, StoredUsage,
+    SyncWaker,
 };
 
 /// Passes every call on to a repository, and wakes `waker` after each write
@@ -172,6 +173,25 @@ impl MailRepository for AnnouncedMails {
 
     async fn last_id(&self, account: AccountId) -> Result<Option<MailId>, RepositoryError> {
         self.inner.last_id(account).await
+    }
+
+    async fn read_targets(&self, ids: &[MailId]) -> Result<Vec<ReadTarget>, RepositoryError> {
+        self.inner.read_targets(ids).await
+    }
+
+    async fn set_read(
+        &self,
+        id: MailId,
+        read: bool,
+        asked_at: DateTime<Utc>,
+        at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
+        let result = self.inner.set_read(id, read, asked_at, at, audit).await;
+        if matches!(result, Ok(true)) {
+            self.waker.wake();
+        }
+        result
     }
 
     async fn label_target(&self, id: MailId) -> Result<Option<LabelTarget>, RepositoryError> {
@@ -394,6 +414,18 @@ mod tests {
                 .is_err()
         );
         assert_eq!(s.waker.wakes(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_read_state_is_announced_when_it_changes() {
+        let s = setup().await;
+        for read in [true, true] {
+            s.mails
+                .set_read(s.id, read, at(9), at(9), entry())
+                .await
+                .unwrap();
+            assert_eq!(s.waker.wakes(), 1);
+        }
     }
 
     #[tokio::test]

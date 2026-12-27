@@ -10,6 +10,10 @@ describe('jobKindLabel', () => {
 		expect(jobKindLabel('account_removal')).toBe('Account removal');
 	});
 
+	it('labels_the_marking_of_mails_read_or_unread', () => {
+		expect(jobKindLabel('mails_read')).toBe('Marking mails read or unread');
+	});
+
 	it('unknown_kind_is_shown_raw', () => {
 		expect(jobKindLabel('labels_sync')).toBe('labels_sync');
 	});

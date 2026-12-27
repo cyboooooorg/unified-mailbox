@@ -161,6 +161,21 @@ pub struct LabelTarget {
     pub touched_at: Option<DateTime<Utc>>,
 }
 
+/// A stored mail as marking it read or unread needs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadTarget {
+    pub id: MailId,
+    pub account: AccountId,
+    pub provider_id: ProviderMailId,
+    pub message_key: Option<MessageKey>,
+    pub subject: String,
+    /// `None`: unknown.
+    pub is_read: Option<bool>,
+    /// When the user asked for the last state written from here
+    /// (`set_read`).
+    pub read_asked_at: Option<DateTime<Utc>>,
+}
+
 /// The answer of a late classification, to store on a mail that has none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredClassification {
@@ -286,6 +301,8 @@ pub trait MailRepository: Send + Sync {
     /// is not pending, and was not touched by the server at or after
     /// `reconcile_from`. A review sets `review_at` to `at`; `gone` sets
     /// `gone_since` to `at` or clears it. It never sets `touched_at`.
+    /// An update of the read state is not written either when the user set
+    /// it (`set_read`) at or after `reconcile_from`.
     /// `audit` goes in the same transaction, only when a row changed.
     /// Returns whether it did.
     async fn reconcile(
@@ -320,6 +337,23 @@ pub trait MailRepository: Send + Sync {
     /// last pass, that run does not check them: `ProcessMail` labelled
     /// them).
     async fn last_id(&self, account: AccountId) -> Result<Option<MailId>, RepositoryError>;
+
+    /// The rows of `ids`, by id; an unknown id has none. At most 1,000 ids.
+    async fn read_targets(&self, ids: &[MailId]) -> Result<Vec<ReadTarget>, RepositoryError>;
+
+    /// Stores the read state the user asked for at `asked_at` and the
+    /// mailbox took at `at`: `reconcile` leaves
+    /// it to a listing asked for later. Returns whether the state differs
+    /// from the one stored; `audit` is written, in the same transaction,
+    /// only then. False too when the row no longer exists.
+    async fn set_read(
+        &self,
+        id: MailId,
+        read: bool,
+        asked_at: DateTime<Utc>,
+        at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError>;
 
     /// The current state of one row, for the label check to re-read
     /// before it fetches a mail to classify or writes a label: the check

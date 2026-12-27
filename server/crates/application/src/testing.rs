@@ -3108,6 +3108,9 @@ pub struct MailNow {
     pub gone_since: Option<DateTime<Utc>>,
     /// Set by `record_action`, never by `reconcile`.
     pub touched_at: Option<DateTime<Utc>>,
+    /// Set by `set_read`.
+    pub read_set_at: Option<DateTime<Utc>>,
+    pub read_asked_at: Option<DateTime<Utc>>,
 }
 
 impl MailsState {
@@ -3497,6 +3500,8 @@ impl MailRepository for InMemoryMails {
                 review: None,
                 gone_since: None,
                 touched_at: None,
+                read_set_at: None,
+                read_asked_at: None,
             },
         );
         state.rows.push((id, mail, None));
@@ -3762,6 +3767,56 @@ impl MailRepository for InMemoryMails {
             .max_by_key(|id| id.get()))
     }
 
+    async fn read_targets(
+        &self,
+        ids: &[MailId],
+    ) -> Result<Vec<ports::ReadTarget>, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let rows = state.rows.iter().filter(|(id, _, _)| ids.contains(id));
+        Ok(rows
+            .map(|(id, mail, _)| {
+                let now = &state.current[id];
+                ports::ReadTarget {
+                    id: *id,
+                    account: mail.meta.account,
+                    provider_id: now.provider_id.clone(),
+                    message_key: now.message_key.clone(),
+                    subject: mail.meta.subject.clone(),
+                    is_read: now.is_read,
+                    read_asked_at: now.read_asked_at,
+                }
+            })
+            .collect())
+    }
+
+    async fn set_read(
+        &self,
+        id: MailId,
+        read: bool,
+        asked_at: DateTime<Utc>,
+        at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let Some(now) = state.current.get_mut(&id) else {
+            return Ok(false);
+        };
+        let changed = now.is_read != Some(read);
+        now.is_read = Some(read);
+        now.read_set_at = Some(at);
+        now.read_asked_at = Some(asked_at);
+        if changed {
+            state.audit.push(audit);
+        }
+        Ok(changed)
+    }
+
     async fn label_target(
         &self,
         id: MailId,
@@ -3921,6 +3976,7 @@ impl MailRepository for InMemoryMails {
             || now.provider_id != expected.provider_id
             || now.is_read != expected.is_read
             || now.touched_at.is_some_and(|t| t >= reconcile_from)
+            || (update.is_read.is_some() && now.read_set_at.is_some_and(|t| t >= reconcile_from))
         {
             return Ok(false);
         }
