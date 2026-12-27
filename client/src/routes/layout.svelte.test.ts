@@ -10,11 +10,14 @@ import Layout from './+layout.svelte';
 const mocks = vi.hoisted(() => ({
 	goto: vi.fn(),
 	page: { url: new URL('http://localhost/') },
-	session: { signedIn: false }
+	session: { signedIn: false, tokens: {}, signOut: vi.fn() },
+	closeStream: vi.fn(),
+	startStream: vi.fn()
 }));
 vi.mock('$app/navigation', () => ({ goto: mocks.goto }));
 vi.mock('$app/state', () => ({ page: mocks.page }));
 vi.mock('../lib/auth/session.svelte', () => ({ session: mocks.session }));
+vi.mock('../lib/events/hub.svelte', () => ({ events: { start: mocks.startStream } }));
 
 const children = createRawSnippet(() => ({ render: () => '<p>The page</p>' }));
 
@@ -26,6 +29,8 @@ function open(path: string, signedIn: boolean) {
 
 beforeEach(async () => {
 	mocks.goto.mockClear();
+	mocks.closeStream.mockClear();
+	mocks.startStream.mockReset().mockReturnValue(mocks.closeStream);
 	locale.set('en');
 	await runThemeScript();
 });
@@ -82,6 +87,22 @@ it('marks Settings from a page under it', async () => {
 	await expect
 		.element(screen.getByRole('navigation').getByRole('link', { name: 'Settings' }))
 		.toHaveAttribute('aria-current', 'true');
+});
+
+it('keeps one event stream open while the browser is paired', async () => {
+	const screen = await open('/inbox', true);
+	expect(mocks.startStream).toHaveBeenCalledTimes(1);
+	expect(mocks.closeStream).not.toHaveBeenCalled();
+	const [{ onUnauthorized }] = mocks.startStream.mock.calls[0] as [{ onUnauthorized: () => void }];
+	onUnauthorized();
+	expect(mocks.session.signOut).toHaveBeenCalled();
+	await screen.unmount();
+	expect(mocks.closeStream).toHaveBeenCalledTimes(1);
+});
+
+it('opens no event stream without a pairing', async () => {
+	await open('/pair', false);
+	expect(mocks.startStream).not.toHaveBeenCalled();
 });
 
 it('shows no navigation on the pairing page', async () => {

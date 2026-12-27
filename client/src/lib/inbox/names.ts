@@ -1,0 +1,84 @@
+import type { components } from '../api/schema';
+import { formatDate } from '../i18n/format';
+import type { Language } from '../i18n/locale.svelte';
+import { m } from '#lib/paraglide/messages.js';
+import { startOfDay, type Chip, type MailState, type Period, type Place } from './filters';
+
+type Tag = components['schemas']['TagDto'];
+type Account = components['schemas']['AccountDto'];
+
+/** The names of the default tags, until the user gives them theirs. */
+const DEFAULT_TAGS: Record<string, () => string> = {
+	important: () => m.tag_default_important(),
+	personal: () => m.tag_default_personal(),
+	work: () => m.tag_default_work(),
+	transaction: () => m.tag_default_transaction(),
+	notification: () => m.tag_default_notification(),
+	newsletter: () => m.tag_default_newsletter(),
+	promotion: () => m.tag_default_promotion(),
+	spam: () => m.tag_default_spam()
+};
+
+/** The name of a tag; its key while the tags are not loaded, or once it was deleted. */
+export function tagName(key: string, tags: Tag[]): string {
+	const own = tags.find((tag) => tag.key === key)?.name;
+	return own ?? (Object.hasOwn(DEFAULT_TAGS, key) ? DEFAULT_TAGS[key]() : key);
+}
+
+export const PLACE_NAMES: Record<Place, () => string> = {
+	inbox: () => m.place_inbox(),
+	archive: () => m.place_archive(),
+	junk: () => m.place_junk(),
+	sent: () => m.place_sent(),
+	trash: () => m.place_trash()
+};
+
+export const STATE_NAMES: Record<MailState, () => string> = {
+	unread: () => m.filters_unread(),
+	locked: () => m.filters_locked(),
+	gone: () => m.filters_gone()
+};
+
+export function periodName(period: Period, language: Language): string {
+	if ('last' in period) {
+		const names = { today: m.period_today, '7d': m.period_7d, '30d': m.period_30d };
+		return names[period.last]();
+	}
+	const date = (day: string | null) => (day ? formatDate(startOfDay(day)!, language) : null);
+	const from = date(period.from);
+	const to = date(period.to);
+	if (from && to) return from === to ? from : m.period_between({ from, to });
+	return from ? m.period_since({ from }) : m.period_until({ to: to! });
+}
+
+/** What a chip says. */
+export function chipName(
+	chip: Chip,
+	known: { tags: Tag[]; accounts: Account[]; language: Language }
+): string {
+	const email = (id: number) =>
+		known.accounts.find((account) => account.id === id)?.email ?? `${m.filters_account()} ${id}`;
+	switch (chip.kind) {
+		case 'everywhere':
+			return m.filters_everywhere();
+		case 'place':
+			return PLACE_NAMES[chip.place]();
+		case 'folder':
+			// Two accounts may have a folder of the same name.
+			return known.accounts.length > 1
+				? `${chip.folder.path} (${email(chip.folder.account)})`
+				: chip.folder.path;
+		case 'spam_hidden':
+			return m.filters_spam_hidden();
+		case 'state':
+			return STATE_NAMES[chip.state]();
+		case 'tag':
+			return tagName(chip.key, known.tags);
+		case 'untagged':
+			return m.filters_untagged();
+		case 'account':
+			return email(chip.id);
+		case 'period':
+			return periodName(chip.period, known.language);
+	}
+}

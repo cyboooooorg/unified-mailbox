@@ -3,14 +3,35 @@
 		label: string;
 		checked: boolean;
 		disabled?: boolean;
+		/** For a box whose row already says what it is: the label is only read. */
+		hideLabel?: boolean;
+		/** The colour of a dot before the label, as `Tag` has. */
+		color?: string;
+		tabindex?: number;
+		onchange?: (checked: boolean) => void;
 	}
 
-	let { label, checked = $bindable(), disabled = false }: Props = $props();
+	let {
+		label,
+		checked = $bindable(),
+		disabled = false,
+		hideLabel = false,
+		color,
+		tabindex,
+		onchange
+	}: Props = $props();
 </script>
 
 <label class:disabled>
-	<input type="checkbox" bind:checked {disabled} />
-	{label}
+	<input
+		type="checkbox"
+		bind:checked
+		{disabled}
+		{tabindex}
+		onchange={(event) => onchange?.(event.currentTarget.checked)}
+	/>
+	{#if color}<span class="dot" style:--tag={color}></span>{/if}
+	<span class:hidden={hideLabel}>{label}</span>
 </label>
 
 <style>
@@ -20,6 +41,24 @@
 		gap: 0.625rem;
 		min-height: var(--control);
 		cursor: pointer;
+	}
+	span {
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
+	.dot {
+		flex: none;
+		width: 0.5rem;
+		height: 0.5rem;
+		border-radius: 50%;
+		background: var(--tag);
+	}
+	.hidden {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
 	}
 	.disabled {
 		opacity: 0.5;

@@ -1,6 +1,6 @@
 import { redirect } from '@sveltejs/kit';
 
-// Until Home exists (#34), the app opens on its settings.
+// Until Home exists (#34), the app opens on the inbox.
 export function load() {
-	redirect(307, '/settings');
+	redirect(307, '/inbox');
 }

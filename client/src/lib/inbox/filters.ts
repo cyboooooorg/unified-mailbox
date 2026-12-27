@@ -1,0 +1,269 @@
+import type { operations } from '../api/schema';
+
+/** What `GET /mails` takes. */
+export type MailQuery = NonNullable<operations['list_mails']['parameters']['query']>;
+
+/** The places every account has, in the order of the panel. */
+export const PLACES = ['inbox', 'archive', 'junk', 'sent', 'trash'] as const;
+export type Place = (typeof PLACES)[number];
+
+export const STATES = ['unread', 'locked', 'gone'] as const;
+export type MailState = (typeof STATES)[number];
+
+/** Whole days of the device, today included. */
+export const RELATIVE_DAYS = { today: 1, '7d': 7, '30d': 30 } as const;
+export type RelativePeriod = keyof typeof RELATIVE_DAYS;
+
+/** `from` and `to` are days, `YYYY-MM-DD`, both included. */
+export type Period = { last: RelativePeriod } | { from: string | null; to: string | null };
+
+export interface Folder {
+	account: number;
+	path: string;
+}
+
+export interface Filters {
+	/** No place and no folder: everywhere but the trash, the sent mails and the junk. */
+	places: Place[];
+	/** Add to the places; subfolders are included. */
+	folders: Folder[];
+	states: MailState[];
+	/** Keys of tags. */
+	tags: string[];
+	/** The mails without a tag, which add to those of the tags. */
+	untagged: boolean;
+	accounts: number[];
+	period: Period | null;
+	/** What the user wants; see `hidesSpam`. */
+	spamHidden: boolean;
+}
+
+/** The two starting chips. */
+export const START: Filters = {
+	places: ['inbox'],
+	folders: [],
+	states: [],
+	tags: [],
+	untagged: false,
+	accounts: [],
+	period: null,
+	spamHidden: true
+};
+
+/** Spam is shown while it is asked for, and hidden again after. */
+export const hidesSpam = (filters: Filters): boolean =>
+	filters.spamHidden && !filters.places.includes('junk') && !filters.tags.includes('spam');
+
+export const isEverywhere = (filters: Filters): boolean =>
+	filters.places.length === 0 && filters.folders.length === 0;
+
+export const isStart = (filters: Filters): boolean => toSearch(filters) === '';
+
+const includes = <T extends string>(list: readonly T[], value: string): value is T =>
+	(list as readonly string[]).includes(value);
+
+const unique = <T>(values: T[]): T[] => [...new Set(values)];
+
+/** What a key of a tag looks like: anything else is a mistake in the URL. */
+const TAG_KEY = /^(?!unknown$)(?=.{1,30}$)[a-z0-9]+(-[a-z0-9]+)*$/;
+
+const positive = (value: string): number | null => {
+	const id = /^[1-9]\d{0,14}$/.test(value) ? Number(value) : null;
+	return id;
+};
+
+function parseFolder(value: string): Folder | null {
+	const at = value.indexOf(':');
+	const account = positive(value.slice(0, Math.max(at, 0)));
+	const path = value.slice(at + 1);
+	if (account === null || !path.split('/').every((level) => level.trim() !== '')) return null;
+	return { account, path };
+}
+
+/** The local midnight a day starts at; `null` for a day that does not exist. */
+export function startOfDay(day: string): Date | null {
+	const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
+	if (!parts) return null;
+	const [year, month, date] = parts.slice(1).map(Number);
+	const start = new Date(year, month - 1, date);
+	// 31 February becomes a day of March, and the year 0026 the year 1926.
+	return start.getFullYear() === year && start.getMonth() === month - 1 && start.getDate() === date
+		? start
+		: null;
+}
+
+function parsePeriod(search: URLSearchParams): Period | null {
+	const last = search.get('date');
+	if (last !== null && Object.hasOwn(RELATIVE_DAYS, last)) return { last: last as RelativePeriod };
+	const day = (name: string) => {
+		const value = search.get(name);
+		return value !== null && startOfDay(value) ? value : null;
+	};
+	const from = day('from');
+	const to = day('to');
+	if (from === null && to === null) return null;
+	return from !== null && to !== null && from > to ? { from: to, to: from } : { from, to };
+}
+
+/** Reads the filters of a URL. What is not valid is ignored: it gives no chip. */
+export function parseFilters(search: URLSearchParams): Filters {
+	const scope = search.getAll('in');
+	const places = PLACES.filter((place) => scope.includes(place));
+	const folders = search.getAll('folder').map(parseFolder);
+	const asksForNoPlace = scope.includes('everywhere') || scope.includes('folders');
+	return {
+		places: places.length > 0 || asksForNoPlace ? places : [...START.places],
+		folders: folders.filter(
+			(folder, index): folder is Folder =>
+				folder !== null && folders.findIndex((other) => sameFolder(other, folder)) === index
+		),
+		states: STATES.filter((state) => search.getAll('is').includes(state)),
+		tags: unique(search.getAll('tag').filter((key) => TAG_KEY.test(key))),
+		untagged: search.get('untagged') === '1',
+		accounts: unique(
+			search
+				.getAll('account')
+				.map(positive)
+				.filter((id) => id !== null)
+		),
+		period: parsePeriod(search),
+		spamHidden: search.get('spam') !== 'shown'
+	};
+}
+
+export const sameFolder = (a: Folder | null, b: Folder | null): boolean =>
+	a?.account === b?.account && a?.path === b?.path;
+
+/** The query string, `?` included; empty for the two starting chips. */
+export function toSearch(filters: Filters): string {
+	const search = new URLSearchParams();
+	const { places, folders, period } = filters;
+	if (places.length === 0) search.set('in', folders.length > 0 ? 'folders' : 'everywhere');
+	else if (places.length > 1 || places[0] !== 'inbox') {
+		for (const place of PLACES) if (includes(places, place)) search.append('in', place);
+	}
+	for (const { account, path } of folders) search.append('folder', `${account}:${path}`);
+	for (const state of STATES) if (filters.states.includes(state)) search.append('is', state);
+	for (const tag of filters.tags) search.append('tag', tag);
+	if (filters.untagged) search.set('untagged', '1');
+	for (const account of filters.accounts) search.append('account', String(account));
+	if (period && 'last' in period) search.set('date', period.last);
+	else if (period) {
+		if (period.from) search.set('from', period.from);
+		if (period.to) search.set('to', period.to);
+	}
+	if (!filters.spamHidden) search.set('spam', 'shown');
+	const query = search.toString();
+	return query === '' ? '' : `?${query}`;
+}
+
+/** The parameters of the API; the days are those of the device at `now`. */
+export function toQuery(filters: Filters, now: Date): MailQuery {
+	const query: MailQuery = {};
+	if (filters.places.length > 0) query.location = filters.places;
+	if (filters.folders.length > 0) {
+		query.folder = filters.folders.map(({ account, path }) => `${account}:${path}`);
+	}
+	for (const state of filters.states) query[state] = true;
+	if (filters.tags.length > 0) query.tag = filters.tags;
+	if (filters.untagged) query.untagged = true;
+	if (filters.accounts.length > 0) query.account_id = filters.accounts;
+	if (hidesSpam(filters)) query.hide_spam = true;
+	const { period } = filters;
+	if (period && 'last' in period) {
+		const days = RELATIVE_DAYS[period.last];
+		query.since = new Date(
+			now.getFullYear(),
+			now.getMonth(),
+			now.getDate() - days + 1
+		).toISOString();
+	} else if (period) {
+		const from = period.from && startOfDay(period.from);
+		const to = period.to && startOfDay(period.to);
+		if (from) query.since = from.toISOString();
+		// The last day is included: a day may last 23 or 25 hours.
+		if (to) {
+			query.until = new Date(to.getFullYear(), to.getMonth(), to.getDate() + 1).toISOString();
+		}
+	}
+	return query;
+}
+
+/** One chip, and the filters once it is removed (`null`: it has no cross). */
+export type Chip = { without: Filters | null } & (
+	| { kind: 'everywhere' }
+	| { kind: 'place'; place: Place }
+	| { kind: 'folder'; folder: Folder }
+	| { kind: 'spam_hidden' }
+	| { kind: 'state'; state: MailState }
+	| { kind: 'tag'; key: string }
+	| { kind: 'untagged' }
+	| { kind: 'account'; id: number }
+	| { kind: 'period'; period: Period }
+);
+
+const drop = <T>(list: T[], item: T): T[] => list.filter((other) => other !== item);
+
+/** Everything that decides the list, always in the same order. */
+export function chipsOf(filters: Filters): Chip[] {
+	const chips: Chip[] = [];
+	const without = (change: Partial<Filters>): Filters => ({ ...filters, ...change });
+	if (isEverywhere(filters)) chips.push({ kind: 'everywhere', without: null });
+	for (const place of filters.places) {
+		chips.push({ kind: 'place', place, without: without({ places: drop(filters.places, place) }) });
+	}
+	for (const folder of filters.folders) {
+		const folders = drop(filters.folders, folder);
+		chips.push({ kind: 'folder', folder, without: without({ folders }) });
+	}
+	if (hidesSpam(filters)) {
+		chips.push({ kind: 'spam_hidden', without: without({ spamHidden: false }) });
+	}
+	for (const state of filters.states) {
+		chips.push({ kind: 'state', state, without: without({ states: drop(filters.states, state) }) });
+	}
+	for (const key of filters.tags) {
+		chips.push({ kind: 'tag', key, without: without({ tags: drop(filters.tags, key) }) });
+	}
+	if (filters.untagged) chips.push({ kind: 'untagged', without: without({ untagged: false }) });
+	for (const id of filters.accounts) {
+		const accounts = drop(filters.accounts, id);
+		chips.push({ kind: 'account', id, without: without({ accounts }) });
+	}
+	if (filters.period) {
+		chips.push({ kind: 'period', period: filters.period, without: without({ period: null }) });
+	}
+	return chips;
+}
+
+/** A folder of the panel. */
+export interface FolderNode {
+	path: string;
+	name: string;
+	depth: number;
+}
+
+/** The tree of one account, flat, each parent before its subfolders. */
+export function folderTree(paths: string[]): FolderNode[] {
+	const all = new Set<string>();
+	for (const path of paths) {
+		const levels = path.split('/');
+		for (let depth = 1; depth <= levels.length; depth++) all.add(levels.slice(0, depth).join('/'));
+	}
+	const compare = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true }).compare;
+	const byLevel = (a: string[], b: string[]): number => {
+		for (let at = 0; at < Math.min(a.length, b.length); at++) {
+			const order = compare(a[at], b[at]) || (a[at] < b[at] ? -1 : a[at] > b[at] ? 1 : 0);
+			if (order !== 0) return order;
+		}
+		return a.length - b.length;
+	};
+	return [...all]
+		.map((path) => path.split('/'))
+		.sort(byLevel)
+		.map((levels) => ({
+			path: levels.join('/'),
+			name: levels[levels.length - 1],
+			depth: levels.length - 1
+		}));
+}

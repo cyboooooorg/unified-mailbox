@@ -1,6 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
 import type { components } from '../../lib/api/schema';
+import { events } from '../../lib/events/hub.svelte';
 import type { EventStreamOptions, StreamState } from '../../lib/events/stream';
 import { locale } from '../../lib/i18n/locale.svelte';
 import { messages } from '../../lib/ui';
@@ -48,6 +49,8 @@ const removal: Schemas['JobDto'] = {
 	finished_at: null
 };
 
+let closeStream: () => void;
+
 /** Invented answers; a path that is missing cannot be reached. */
 let answers: Record<string, unknown>;
 
@@ -71,7 +74,10 @@ beforeEach(async () => {
 	localStorage.clear();
 	await runThemeScript();
 	locale.set('en');
+	// As the layout does.
+	closeStream = events.start({ tokens: {} as never, onUnauthorized: () => {} });
 });
+afterEach(() => closeStream());
 
 /** Opens the page and connects its stream, which loads every part. */
 async function connected() {
@@ -86,12 +92,15 @@ it('shows that it is connecting before the stream says anything', async () => {
 	await expect.element(screen.getByText('Connecting…')).toBeVisible();
 });
 
-it('closes the stream when the page goes away', async () => {
-	const screen = await render(Page);
+it('loads its parts at once when the stream is already open', async () => {
 	const [options] = mocks.connectEvents.mock.calls[0] as [EventStreamOptions];
-	expect(options.signal.aborted).toBe(false);
+	options.onState?.('connected');
+	const screen = await render(Page);
+	await expect.element(screen.getByText('Tablet')).toBeVisible();
 	await screen.unmount();
-	expect(options.signal.aborted).toBe(true);
+	mocks.get.mockClear();
+	options.onConnect();
+	expect(mocks.get).not.toHaveBeenCalled();
 });
 
 it.each<[StreamState, string]>([

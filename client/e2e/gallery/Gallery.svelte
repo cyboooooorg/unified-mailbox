@@ -9,6 +9,7 @@
 	import {
 		Button,
 		Checkbox,
+		Chip,
 		Dialog,
 		ErrorMessage,
 		IconButton,
@@ -106,6 +107,10 @@
 			}}
 		/>
 		<Checkbox label="Unread" bind:checked={unread} />
+		<Checkbox label="Work" color="#2f6fd0" checked={false} />
+		<Checkbox label="Select a mail" hideLabel checked={false} />
+		<Chip label="Unread" removeLabel="Remove the filter Unread" onremove={() => {}} />
+		<Chip label="Everywhere" />
 	</section>
 
 	<section>

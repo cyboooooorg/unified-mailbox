@@ -24,7 +24,7 @@ eachBrowser('the appearance is applied without the app', async ({ page, violatio
 	await store(page, { mode: 'dark', palette: 'ledger', density: 'airy' });
 	// Neither the app nor its stylesheet: only what comes before the first paint.
 	await page.route('**/_app/**', (route) => route.abort());
-	await page.goto(app.url);
+	await page.goto(`${app.url}/settings`);
 	const root = await page.evaluate(() => ({
 		...document.documentElement.dataset,
 		background: getComputedStyle(document.documentElement).backgroundColor
@@ -35,7 +35,7 @@ eachBrowser('the appearance is applied without the app', async ({ page, violatio
 
 eachBrowser('the same as the device follows the device', async ({ page, violations, expect }) => {
 	await page.emulateMedia({ colorScheme: 'light' });
-	await page.goto(app.url);
+	await page.goto(`${app.url}/settings`);
 	expect(await mode(page)).toBe('light');
 	await page.emulateMedia({ colorScheme: 'dark' });
 	await page.waitForFunction(() => document.documentElement.dataset.mode === 'dark');
@@ -45,7 +45,7 @@ eachBrowser('the same as the device follows the device', async ({ page, violatio
 eachBrowser('a chosen mode ignores the device', async ({ page, expect }) => {
 	await store(page, { mode: 'light', palette: 'highlighter', density: 'airy' });
 	await page.emulateMedia({ colorScheme: 'light' });
-	await page.goto(app.url);
+	await page.goto(`${app.url}/settings`);
 	await page.emulateMedia({ colorScheme: 'dark' });
 	// The page has seen the change once its own media query says so.
 	await page.waitForFunction(() => matchMedia('(prefers-color-scheme: dark)').matches);
@@ -60,7 +60,7 @@ eachBrowser(
 			localStorage.setItem('PARAGLIDE_LOCALE', 'fr');
 		});
 		await page.setViewportSize({ width: 360, height: 740 });
-		await page.goto(app.url);
+		await page.goto(`${app.url}/settings`);
 		await page.getByRole('heading', { level: 1, name: 'Réglages' }).waitFor();
 		await page.getByText('Office computer').waitFor();
 		await page.evaluate(() => {
@@ -83,7 +83,7 @@ eachBrowser(
 eachBrowser('pairing fits it too', async ({ page, expect }) => {
 	await page.addInitScript(() => localStorage.setItem('PARAGLIDE_LOCALE', 'fr'));
 	await page.setViewportSize({ width: 360, height: 740 });
-	await page.goto(app.url);
+	await page.goto(`${app.url}/settings`);
 	await page.getByRole('heading', { name: 'Associer cet appareil' }).waitFor();
 	await page.evaluate(() => {
 		document.documentElement.style.fontSize = '200%';
@@ -100,7 +100,7 @@ for (const width of [360, 390, 1280]) {
 				localStorage.setItem('PARAGLIDE_LOCALE', 'fr');
 			});
 			await page.setViewportSize({ width, height: 800 });
-			await page.goto(app.url);
+			await page.goto(`${app.url}/settings`);
 			for (const name of ['Mode', 'Couleurs', 'Densité']) {
 				const group = page.getByRole('group', { name });
 				await group.waitFor();

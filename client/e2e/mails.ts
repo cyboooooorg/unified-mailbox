@@ -1,0 +1,142 @@
+import type { components } from '../src/lib/api/schema';
+
+type Schemas = components['schemas'];
+type Mail = Schemas['MailDto'];
+
+const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
+
+/** Every mail here is invented, as the addresses (domains reserved for examples). */
+const SAMPLES: Partial<Mail>[] = [
+	{
+		sender_name: 'Agence Lumière',
+		subject: 'Visite de mardi : confirmez avant ce soir',
+		tag: 'important',
+		locked: true,
+		is_read: false,
+		summary:
+			"L'agence demande de confirmer la visite de mardi à 18 h avant ce soir, sinon le créneau sera proposé à quelqu'un d'autre."
+	},
+	{
+		sender_name: 'Zoé Martin',
+		subject: 'Photos du week-end',
+		tag: 'personal',
+		is_read: false,
+		summary: 'Zoé envoie les photos et demande si dimanche prochain convient pour le repas.'
+	},
+	{
+		sender_name: 'Librairie du Canal',
+		subject: 'Votre commande est prête à être retirée au magasin de la rue des Tanneurs',
+		tag: 'transaction',
+		is_read: false,
+		summary: 'La commande peut être retirée jusqu’au 3 janvier.'
+	},
+	{
+		sender_name: 'Service Colis',
+		sender: 'colis@example.net',
+		subject: 'Votre colis est bloqué, réglez 1,99 €',
+		tag: 'spam',
+		is_phishing: true,
+		is_read: false,
+		summary: 'Se fait passer pour un transporteur et demande un paiement.'
+	},
+	{
+		sender_name: 'Nadia Benali',
+		subject: 'Compte rendu de la réunion',
+		tag: 'work',
+		summary: 'Trois décisions, et une question sur le calendrier de janvier.'
+	},
+	{
+		sender_name: null,
+		sender: 'no-reply@example.org',
+		subject: 'Nouvelle connexion à votre compte',
+		tag: 'notification',
+		summary: 'Connexion depuis un nouvel appareil.'
+	},
+	{
+		sender_name: 'Paul Roussel',
+		subject: '',
+		tag: null,
+		sorted: false,
+		is_read: false,
+		summary: null,
+		preview: 'Salut, je te laisse les clés chez la voisine, elle est là jusqu’à 19 h.'
+	},
+	{
+		sender_name: 'Club de lecture',
+		subject: 'La lettre de décembre',
+		tag: 'newsletter',
+		gone: true,
+		summary: 'Le programme de l’hiver et le livre du mois.'
+	}
+];
+
+/** 60 mails, newest first, for `now`. */
+export function inventedMails(now: number): Mail[] {
+	return Array.from({ length: 60 }, (_, at) => ({
+		id: 1000 - at,
+		account_id: at % 3 === 2 ? 2 : 1,
+		received_at: new Date(now - (at < 3 ? at * 37 * MINUTE : at * 0.4 * DAY)).toISOString(),
+		sender: 'sender@example.com',
+		sender_name: null,
+		recipients: ['ann@example.com'],
+		subject: '',
+		location: 'inbox',
+		folder_path: null,
+		sent: false,
+		tag: null,
+		sorted: true,
+		is_phishing: false,
+		is_read: true,
+		locked: false,
+		gone: false,
+		summary: null,
+		preview: '',
+		...SAMPLES[at % SAMPLES.length]
+	}));
+}
+
+export const tags: Schemas['TagDto'][] = (
+	[
+		['important', '#d64545'],
+		['personal', '#7a5cc9'],
+		['work', '#2f6fd0'],
+		['transaction', '#2c8a5b'],
+		['notification', '#8a8a94'],
+		['newsletter', '#c98a1b'],
+		['promotion', '#c2559d'],
+		['spam', '#5b5b63']
+	] as const
+).map(([key, color]) => ({
+	key,
+	name: null,
+	description: null,
+	color,
+	is_default: true,
+	deletable: key !== 'spam',
+	mail_count: 0
+}));
+
+export const folders: Schemas['MailFoldersDto'] = {
+	folders: [
+		{ account_id: 1, path: 'Maison/Travaux' },
+		{ account_id: 1, path: 'Maison/Énergie' },
+		{ account_id: 2, path: 'Clients/Acme' }
+	]
+};
+
+/** The part of `GET /mails` the tests need: spam, unread, tags, and the pages. */
+export function mailPage(mails: Mail[], query: URLSearchParams): Schemas['MailPageDto'] {
+	const tag = query.getAll('tag');
+	const kept = mails.filter(
+		(mail) =>
+			(query.get('hide_spam') !== 'true' || (mail.tag !== 'spam' && !mail.is_phishing)) &&
+			(query.get('unread') !== 'true' || mail.is_read === false) &&
+			(tag.length === 0 || (mail.tag !== null && tag.includes(mail.tag)))
+	);
+	const before = query.get('before');
+	const start = before === null ? 0 : kept.findIndex((mail) => String(mail.id) === before) + 1;
+	const items = kept.slice(start, start + 50);
+	const more = start + items.length < kept.length;
+	return { items, total: kept.length, next_before: more ? String(items.at(-1)!.id) : null };
+}

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
 	import { Tooltip } from 'bits-ui';
+	import { hovers } from './width.svelte';
 
 	interface Props {
 		text: string;
@@ -11,9 +12,12 @@
 	let { text, trigger }: Props = $props();
 </script>
 
-<!-- Bits UI opens it for a mouse and for the keyboard, not for a finger. -->
+<!--
+	Bits UI opens it for a mouse and for the keyboard, not for a finger; but a button that
+	appears under the finger that just pressed gets a mouse event, and would open it for good.
+-->
 <Tooltip.Provider delayDuration={400} ignoreNonKeyboardFocus>
-	<Tooltip.Root>
+	<Tooltip.Root disabled={!hovers.current}>
 		<Tooltip.Trigger>
 			{#snippet child({ props })}
 				{@render trigger(props)}

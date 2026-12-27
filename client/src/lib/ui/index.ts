@@ -1,6 +1,7 @@
 // The only entry to the components: a screen never imports Bits UI itself.
 export { default as Button } from './Button.svelte';
 export { default as Checkbox } from './Checkbox.svelte';
+export { default as Chip } from './Chip.svelte';
 export { default as Dialog } from './Dialog.svelte';
 export { default as ErrorMessage } from './ErrorMessage.svelte';
 export { default as IconButton } from './IconButton.svelte';
