@@ -155,6 +155,16 @@ async fn accounts_changed_arrives_as_its_type() {
 }
 
 #[tokio::test]
+async fn mails_changed_arrives_as_its_type() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let mut body = open(&h.router, &token).await;
+    h.bus.publish(Event::MailsChanged);
+    let chunk = next_chunk(&mut body, WITHIN).await.unwrap();
+    assert_eq!(data(&chunk), json!({"type": "mails_changed"}));
+}
+
+#[tokio::test]
 async fn trusted_senders_changed_arrives_as_its_type() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;

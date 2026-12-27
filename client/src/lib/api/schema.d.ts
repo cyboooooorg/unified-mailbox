@@ -831,6 +831,9 @@ export interface components {
             type: "sync_changed";
         } | {
             /** @enum {string} */
+            type: "mails_changed";
+        } | {
+            /** @enum {string} */
             type: "resync";
         };
         HealthDto: {

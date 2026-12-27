@@ -6,6 +6,7 @@ mod config;
 mod env;
 mod history;
 mod logs;
+mod mail_events;
 mod resync;
 mod sync;
 mod system;
@@ -182,6 +183,7 @@ async fn main() -> ExitCode {
     let sync_wake = Arc::new(tokio::sync::Notify::new());
     let resync_wake = Arc::new(tokio::sync::Notify::new());
     let history_wake = Arc::new(tokio::sync::Notify::new());
+    let mails_changed = Arc::new(tokio::sync::Notify::new());
     let deps = Deps {
         repo: store.clone(),
         clock,
@@ -203,7 +205,10 @@ async fn main() -> ExitCode {
         accounts: store.clone(),
         pending: Arc::new(application::PendingAuthorizations::new()),
         sleeper: Arc::new(system::TokioSleeper),
-        mails: store.clone(),
+        mails: Arc::new(application::AnnouncedMails::new(
+            store.clone(),
+            Arc::new(system::NotifyWaker(mails_changed.clone())),
+        )),
         default_mode,
         spam_policy: config.spam.clone(),
         classifier_identity: classifier_identity(&config.classifier),
@@ -218,7 +223,17 @@ async fn main() -> ExitCode {
     };
 
     let code = match command {
-        Command::Serve => serve(&config, deps, sync_wake, resync_wake, history_wake).await,
+        Command::Serve => {
+            serve(
+                &config,
+                deps,
+                sync_wake,
+                resync_wake,
+                history_wake,
+                mails_changed,
+            )
+            .await
+        }
         Command::PairCode => pair_code(deps).await,
     };
     store.close().await;
@@ -273,6 +288,7 @@ async fn serve(
     sync_wake: Arc<tokio::sync::Notify>,
     resync_wake: Arc<tokio::sync::Notify>,
     history_wake: Arc<tokio::sync::Notify>,
+    mails_changed: Arc<tokio::sync::Notify>,
 ) -> ExitCode {
     let listener = match tokio::net::TcpListener::bind(config.listen_addr).await {
         Ok(listener) => listener,
@@ -352,6 +368,7 @@ async fn serve(
     let history = history::spawn_history(deps.clone(), history_wake, shutdown_rx.clone());
     let retry = tokio::spawn(retry_job_ends(deps.clone(), JOB_ENDS_RETRY));
     let purge = tokio::spawn(purge_audit_daily(deps.clone(), AUDIT_PURGE_PERIOD));
+    let announce = tokio::spawn(mail_events::announce(mails_changed, deps.events.clone()));
     let app = http_api::router_with_client(
         http_api::AppState::new(deps.clone(), shutdown_rx),
         config.client_dir.clone().map(http_api::ClientDir::new),
@@ -363,6 +380,8 @@ async fn serve(
         })
         .await;
     purge.abort();
+    // The streams are closed: nobody is left to hear of a change.
+    announce.abort();
     // Not aborted: each loop ends its wait, or gives the cycle or round
     // under way its grace (`sync::STOP_GRACE`) to finish the mails in
     // flight; both graces run at once. Before the last flush of the job

@@ -159,6 +159,7 @@ fn event_schema_is_a_tagged_one_of() {
             "classifier_budget",
             "device_revoked",
             "job",
+            "mails_changed",
             "resync",
             "settings_changed",
             "sync_changed",

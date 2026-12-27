@@ -2780,6 +2780,21 @@
           },
           {
             "type": "object",
+            "description": "Mails arrived, changed or left the index: reload the lists of mails\nand the folders. At most one a second.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "mails_changed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "The subscriber missed events: reload what is shown. The stream ends\nright after it; reconnect.",
             "required": [
               "type"
