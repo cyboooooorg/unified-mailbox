@@ -38,6 +38,7 @@ pub struct Harness {
     /// The runtime state shared with the use cases: the running history
     /// jobs, for one.
     pub sync: Arc<application::sync::SyncRuntime>,
+    pub mail_queries: Arc<application::testing::InMemoryMailQueries>,
     pub shutdown: tokio::sync::watch::Sender<bool>,
 }
 
@@ -182,6 +183,7 @@ fn harness_full(
     ));
     let resync = application::testing::InMemoryResync::new();
     let sync: Arc<application::sync::SyncRuntime> = Default::default();
+    let mail_queries = application::testing::InMemoryMailQueries::new();
     let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
     let state = AppState::new(
         Deps {
@@ -209,6 +211,7 @@ fn harness_full(
             pending: std::sync::Arc::new(application::PendingAuthorizations::new()),
             sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
             mails: application::testing::InMemoryMails::new(),
+            mail_queries: mail_queries.clone(),
             default_mode: domain::Mode::DryRun,
             spam_policy: application::testing::spam_policy(),
             classifier_identity: application::testing::classifier_identity(),
@@ -238,6 +241,7 @@ fn harness_full(
         accounts,
         resync,
         sync,
+        mail_queries,
         shutdown,
     };
     (harness, repo)

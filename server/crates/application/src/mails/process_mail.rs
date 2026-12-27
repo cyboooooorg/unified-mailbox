@@ -485,6 +485,7 @@ mod tests {
             pending: Arc::new(crate::PendingAuthorizations::new()),
             sleeper: FakeSleeper::new(SleepMode::Never),
             mails: mails.clone(),
+            mail_queries: crate::testing::InMemoryMailQueries::new(),
             default_mode: mode,
             spam_policy: SpamPolicy {
                 threshold: SpamConfidence::new(90).unwrap(),

@@ -98,6 +98,7 @@ mod tests {
             pending: Arc::new(PendingAuthorizations::new()),
             sleeper: FakeSleeper::new(sleep),
             mails: crate::testing::InMemoryMails::new(),
+            mail_queries: crate::testing::InMemoryMailQueries::new(),
             default_mode: domain::Mode::DryRun,
             spam_policy: crate::testing::spam_policy(),
             classifier_identity: crate::testing::classifier_identity(),

@@ -24,4 +24,7 @@ pub enum Event {
     /// The sync state changed (a cycle ended, pause toggled): clients
     /// reload what the sync shows.
     SyncChanged,
+    /// Mails arrived, changed or left the index: clients reload the lists
+    /// of mails they show.
+    MailsChanged,
 }

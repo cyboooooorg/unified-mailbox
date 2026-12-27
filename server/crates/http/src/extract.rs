@@ -76,6 +76,38 @@ where
     }
 }
 
+/// [`ApiQuery`] for parameters that repeat (`tag=a&tag=b`), read as a `Vec`.
+/// A parameter without a value is refused: it would otherwise pass for an
+/// absent one, and an empty cursor for the first page.
+pub struct ApiQueryMany<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for ApiQueryMany<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        let invalid = || ApiError::new(ErrorCode::InvalidRequest, "invalid query string");
+        let empty = |pair: &str| {
+            pair.split_once('=')
+                .is_none_or(|(_, value)| value.is_empty())
+        };
+        if parts
+            .uri
+            .query()
+            .is_some_and(|q| q.split('&').filter(|pair| !pair.is_empty()).any(empty))
+        {
+            return Err(invalid());
+        }
+        axum_extra::extract::Query::<T>::from_request_parts(parts, state)
+            .await
+            .map(|axum_extra::extract::Query(value)| ApiQueryMany(value))
+            .map_err(|_| invalid())
+    }
+}
+
 /// `axum::extract::Query` whose rejection is a 422 `invalid_request`.
 pub struct ApiQuery<T>(pub T);
 

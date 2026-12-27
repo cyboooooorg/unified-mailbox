@@ -16,6 +16,7 @@ application.workspace = true
 domain.workspace = true
 ports.workspace = true
 axum.workspace = true
+axum-extra.workspace = true
 chrono = { workspace = true, features = ["serde"] }
 futures-util.workspace = true
 percent-encoding.workspace = true

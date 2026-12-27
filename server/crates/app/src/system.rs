@@ -34,7 +34,7 @@ impl ports::Sleeper for TokioSleeper {
     }
 }
 
-/// Wakes the sync loop through the `Notify` it waits on. A wake while
+/// Wakes a loop through the `Notify` it waits on. A wake while
 /// the loop is not waiting (during a cycle) stores a permit, so the loop
 /// runs one more cycle right after the current one.
 pub struct NotifyWaker(pub Arc<Notify>);

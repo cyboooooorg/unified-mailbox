@@ -37,6 +37,7 @@ const KNOWN_TYPES: Record<EventDto['type'], true> = {
 	tags_changed: true,
 	sync_changed: true,
 	accounts_changed: true,
+	mails_changed: true,
 	trusted_senders_changed: true,
 	classifier_budget: true
 };

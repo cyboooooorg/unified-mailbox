@@ -1,0 +1,885 @@
+//! `MailQueries` over SQLite: what the mail screens read.
+
+use std::collections::BTreeSet;
+
+use domain::{AccountId, EmailAddress, FolderPath, Location, MailId, TagKey};
+use ports::{
+    MailFolder, MailListPage, MailListQuery, MailPosition, MailQueries, MailSummary,
+    PREVIEW_MAX_CHARS, RepositoryError, TagFilter,
+};
+use serde_json::json;
+use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
+
+use crate::Store;
+use crate::mails::category_from_code;
+use crate::time::{from_db, to_db};
+
+fn fail(err: impl std::error::Error + Send + Sync + 'static) -> RepositoryError {
+    RepositoryError(Box::new(err))
+}
+
+/// The user folders stored, by account then path, as (account, path).
+async fn stored_folders(
+    conn: &mut SqliteConnection,
+    gone_too: bool,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT account_id, folder_path FROM mails \
+         WHERE location = 'folder' AND folder_path IS NOT NULL \
+         AND (? OR gone_since IS NULL) \
+         AND account_id IN (SELECT id FROM accounts WHERE removing_at IS NULL) \
+         ORDER BY account_id, folder_path",
+    )
+    .bind(gone_too)
+    .fetch_all(conn)
+    .await
+}
+
+/// Whether `path` is `parent` or under it. The case is compared here:
+/// SQLite only folds ASCII.
+fn is_within(path: &FolderPath, parent: &FolderPath) -> bool {
+    let (path, parent) = (path.levels(), parent.levels());
+    path.len() >= parent.len()
+        && parent
+            .iter()
+            .zip(path)
+            .all(|(a, b)| a.to_lowercase() == b.to_lowercase())
+}
+
+/// The stored spellings of the folders asked for, their subfolders
+/// included.
+fn resolve(
+    asked: &[(AccountId, FolderPath)],
+    stored: Vec<(i64, String)>,
+) -> BTreeSet<(i64, String)> {
+    stored
+        .into_iter()
+        .filter(|(account, raw)| {
+            FolderPath::parse(raw).is_ok_and(|path| {
+                asked
+                    .iter()
+                    .any(|(a, parent)| a.get() == *account && is_within(&path, parent))
+            })
+        })
+        .collect()
+}
+
+/// The list's table, read through the index that holds every column it
+/// filters on: whatever the filters, only the mails of the page are read
+/// from the table, whose rows carry the bodies.
+const LISTED: &str = " FROM mails INDEXED BY mails_list";
+
+/// Appends the `WHERE` of `query`, without its position.
+fn push_filters(
+    sql: &mut QueryBuilder<'_, Sqlite>,
+    query: &MailListQuery,
+    folders: &BTreeSet<(i64, String)>,
+) {
+    sql.push(" WHERE account_id NOT IN (SELECT id FROM accounts WHERE removing_at IS NOT NULL)");
+    if query.locations.is_empty() && query.folders.is_empty() {
+        sql.push(" AND location NOT IN ('trash', 'sent', 'junk')");
+    } else {
+        sql.push(" AND (location IN (");
+        let mut codes = sql.separated(", ");
+        for location in &query.locations {
+            codes.push_bind(location.code());
+        }
+        // The folders as one JSON value: one condition each would pass
+        // SQLite's depth limit on a mailbox with a thousand subfolders.
+        sql.push(
+            ") OR (location = 'folder' AND (account_id, folder_path) IN \
+             (SELECT value ->> 0, value ->> 1 FROM json_each(",
+        )
+        .push_bind(json!(folders).to_string())
+        .push("))))");
+    }
+    if !query.accounts.is_empty() {
+        sql.push(" AND account_id IN (");
+        let mut ids = sql.separated(", ");
+        for account in &query.accounts {
+            ids.push_bind(account.get());
+        }
+        sql.push(")");
+    }
+    if !query.tags.is_empty() {
+        sql.push(" AND (category IN (");
+        let mut keys = sql.separated(", ");
+        for tag in &query.tags {
+            if let TagFilter::Key(key) = tag {
+                keys.push_bind(key.as_str().to_owned());
+            }
+        }
+        sql.push(")");
+        if query.tags.contains(&TagFilter::Untagged) {
+            sql.push(" OR category IS NULL OR category = ")
+                .push_bind(TagKey::RESERVED);
+        }
+        sql.push(")");
+    }
+    if query.unread {
+        sql.push(" AND is_read = 0");
+    }
+    if query.locked {
+        sql.push(" AND locked = 1");
+    }
+    if query.gone {
+        sql.push(" AND gone_since IS NOT NULL");
+    }
+    if query.hide_spam {
+        sql.push(" AND category IS NOT 'spam' AND is_phishing = 0");
+    }
+    if let Some(since) = query.since {
+        sql.push(" AND received_at >= ").push_bind(to_db(since));
+    }
+    if let Some(until) = query.until {
+        sql.push(" AND received_at < ").push_bind(to_db(until));
+    }
+}
+
+/// The columns of a [`Row`], for the ids of the page.
+const COLUMNS: &str = "SELECT id, account_id, received_at, sender, sender_name, recipients, \
+     subject, location, folder_path, source = 'sent' AS sent, category, is_phishing, is_read, \
+     locked, gone_since IS NOT NULL AS gone, summary, substr(coalesce(body, ''), 1, ";
+
+fn page_query<'a>(
+    query: &MailListQuery,
+    folders: &BTreeSet<(i64, String)>,
+) -> QueryBuilder<'a, Sqlite> {
+    let mut sql = QueryBuilder::new(COLUMNS);
+    sql.push_bind(PREVIEW_MAX_CHARS as i64)
+        .push(") AS preview FROM mails WHERE id IN (SELECT id")
+        .push(LISTED);
+    push_filters(&mut sql, query, folders);
+    if let Some(before) = query.before {
+        let at = to_db(before.received_at);
+        sql.push(" AND received_at <= ")
+            .push_bind(at.clone())
+            .push(" AND (received_at < ")
+            .push_bind(at)
+            .push(" OR id < ")
+            .push_bind(before.id.get())
+            .push(")");
+    }
+    sql.push(" ORDER BY received_at DESC, id DESC LIMIT ")
+        .push_bind(i64::from(query.limit) + 1)
+        .push(") ORDER BY received_at DESC, id DESC");
+    sql
+}
+
+fn count_query<'a>(
+    query: &MailListQuery,
+    folders: &BTreeSet<(i64, String)>,
+) -> QueryBuilder<'a, Sqlite> {
+    let mut sql = QueryBuilder::new("SELECT count(*)");
+    sql.push(LISTED);
+    push_filters(&mut sql, query, folders);
+    sql
+}
+
+#[derive(sqlx::FromRow)]
+struct Row {
+    id: i64,
+    account_id: i64,
+    received_at: String,
+    sender: Option<String>,
+    sender_name: Option<String>,
+    recipients: String,
+    subject: String,
+    location: String,
+    folder_path: Option<String>,
+    sent: bool,
+    category: Option<String>,
+    is_phishing: bool,
+    is_read: Option<bool>,
+    locked: bool,
+    gone: bool,
+    summary: Option<String>,
+    preview: String,
+}
+
+fn summary(row: Row) -> Result<MailSummary, RepositoryError> {
+    let recipients: Vec<String> = serde_json::from_str(&row.recipients).map_err(fail)?;
+    Ok(MailSummary {
+        id: MailId::new(row.id),
+        account: AccountId::new(row.account_id),
+        received_at: from_db(&row.received_at)
+            .ok_or_else(|| RepositoryError("stored time is invalid".into()))?,
+        sender: row.sender.and_then(|s| EmailAddress::parse(&s).ok()),
+        sender_name: row.sender_name,
+        recipients: recipients
+            .iter()
+            .filter_map(|r| EmailAddress::parse(r).ok())
+            .collect(),
+        subject: row.subject,
+        location: Location::from_stored(&row.location, row.folder_path.as_deref()).map_err(fail)?,
+        sent: row.sent,
+        category: row
+            .category
+            .as_deref()
+            .map(category_from_code)
+            .transpose()?,
+        is_phishing: row.is_phishing,
+        is_read: row.is_read,
+        locked: row.locked,
+        gone: row.gone,
+        summary: row.summary,
+        preview: row.preview,
+    })
+}
+
+#[async_trait::async_trait]
+impl MailQueries for Store {
+    async fn list(&self, query: &MailListQuery) -> Result<MailListPage, RepositoryError> {
+        // One transaction: the total and the page tell the same moment.
+        let mut tx = self.read().begin().await.map_err(fail)?;
+        let folders = if query.folders.is_empty() {
+            BTreeSet::new()
+        } else {
+            resolve(
+                &query.folders,
+                stored_folders(&mut tx, true).await.map_err(fail)?,
+            )
+        };
+        let total: i64 = count_query(query, &folders)
+            .build_query_scalar()
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(fail)?;
+        let rows: Vec<Row> = page_query(query, &folders)
+            .build_query_as()
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(fail)?;
+        tx.commit().await.map_err(fail)?;
+        let mut items = rows
+            .into_iter()
+            .map(summary)
+            .collect::<Result<Vec<_>, _>>()?;
+        let limit = usize::from(query.limit);
+        let next = if items.len() > limit {
+            items.truncate(limit);
+            items.last().map(|mail| MailPosition {
+                received_at: mail.received_at,
+                id: mail.id,
+            })
+        } else {
+            None
+        };
+        Ok(MailListPage {
+            items,
+            total: total as u64,
+            next,
+        })
+    }
+
+    async fn folders(&self) -> Result<Vec<MailFolder>, RepositoryError> {
+        let mut conn = self.read().acquire().await.map_err(fail)?;
+        stored_folders(&mut conn, false)
+            .await
+            .map_err(fail)?
+            .into_iter()
+            .map(|(account, path)| {
+                Ok(MailFolder {
+                    account: AccountId::new(account),
+                    path: FolderPath::parse(&path).map_err(fail)?,
+                })
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{DateTime, TimeZone, Utc};
+    use domain::Category;
+
+    use super::*;
+    use crate::schema_tests::{account, mail};
+    use crate::store::test_store;
+
+    /// A store with one account, and its id.
+    async fn one_account() -> (Store, tempfile::TempDir, i64) {
+        let (store, dir) = test_store().await;
+        let id = account(store.write(), "gmail", "alice@example.test")
+            .await
+            .unwrap();
+        (store, dir, id)
+    }
+
+    /// Stores a mail with each set of columns, and returns the ids.
+    async fn mails<const N: usize>(
+        store: &Store,
+        account: i64,
+        rows: [&[(&str, &str)]; N],
+    ) -> [i64; N] {
+        let mut ids = [0; N];
+        for (id, row) in ids.iter_mut().zip(rows) {
+            *id = mail(store.write(), account, row).await.unwrap();
+        }
+        ids
+    }
+
+    async fn page(store: &Store, query: MailListQuery) -> MailListPage {
+        store.list(&query).await.unwrap()
+    }
+
+    /// The ids listed, sorted: these tests look at what matches.
+    async fn found(store: &Store, query: MailListQuery) -> Vec<i64> {
+        let page = page(store, query).await;
+        assert_eq!(page.total, page.items.len() as u64);
+        let mut ids: Vec<i64> = page.items.iter().map(|m| m.id.get()).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn all() -> MailListQuery {
+        MailListQuery::default()
+    }
+
+    fn folder(account: i64, path: &str) -> (AccountId, FolderPath) {
+        (AccountId::new(account), FolderPath::parse(path).unwrap())
+    }
+
+    fn in_folders(folders: Vec<(AccountId, FolderPath)>) -> MailListQuery {
+        MailListQuery { folders, ..all() }
+    }
+
+    fn at(hour: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 8, hour, 0, 0).unwrap()
+    }
+
+    fn tag(key: &str) -> TagFilter {
+        TagFilter::Key(TagKey::from_stored(key).unwrap())
+    }
+
+    #[tokio::test]
+    async fn without_a_scope_leaves_out_trash_sent_and_junk() {
+        let (store, _dir, a) = one_account().await;
+        let [inbox, archive, filed, _, _, _] = mails(
+            &store,
+            a,
+            [
+                &[("location", "'inbox'")],
+                &[("location", "'archive'")],
+                &[("location", "'folder'"), ("folder_path", "'Clients'")],
+                &[("location", "'trash'")],
+                &[("location", "'sent'")],
+                &[("location", "'junk'")],
+            ],
+        )
+        .await;
+        assert_eq!(found(&store, all()).await, [inbox, archive, filed]);
+    }
+
+    #[tokio::test]
+    async fn locations_and_folders_widen_together() {
+        let (store, _dir, a) = one_account().await;
+        let [inbox, _, trash, filed] = mails(
+            &store,
+            a,
+            [
+                &[("location", "'inbox'")],
+                &[("location", "'archive'")],
+                &[("location", "'trash'")],
+                &[("location", "'folder'"), ("folder_path", "'Clients'")],
+            ],
+        )
+        .await;
+        let query = |folders| MailListQuery {
+            locations: vec![Location::Inbox, Location::Trash],
+            folders,
+            ..all()
+        };
+        assert_eq!(found(&store, query(vec![])).await, [inbox, trash]);
+        assert_eq!(
+            found(&store, query(vec![folder(a, "Clients")])).await,
+            [inbox, trash, filed]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_folder_holds_its_subfolders_whatever_the_case() {
+        let (store, _dir, a) = one_account().await;
+        let b = account(store.write(), "imap", "bob@example.test")
+            .await
+            .unwrap();
+        let filed = |path: &'static str| [("location", "'folder'"), ("folder_path", path)];
+        let [clients, acme, _, summer, percent, _] = mails(
+            &store,
+            a,
+            [
+                &filed("'Clients'"),
+                &filed("'clients/Acme'"),
+                &filed("'Clients2'"),
+                &filed("'Été/2026'"),
+                &filed("'100%_done: yes'"),
+                &filed("'100 is done: yes'"),
+            ],
+        )
+        .await;
+        mails(&store, b, [&filed("'Clients'")]).await;
+        for (asked, expected) in [
+            ("CLIENTS", vec![clients, acme]),
+            ("Clients/Acme", vec![acme]),
+            ("été", vec![summer]),
+            ("100%_done: yes", vec![percent]),
+            ("Unknown", vec![]),
+        ] {
+            let query = in_folders(vec![folder(a, asked)]);
+            assert_eq!(found(&store, query).await, expected, "{asked}");
+        }
+    }
+
+    #[tokio::test]
+    async fn accounts_widen_among_themselves() {
+        let (store, _dir, a) = one_account().await;
+        let mut ids = vec![a];
+        for email in ["bob@example.test", "carol@example.test"] {
+            ids.push(account(store.write(), "imap", email).await.unwrap());
+        }
+        let mut stored = Vec::new();
+        for id in &ids {
+            stored.extend(mails(&store, *id, [&[]]).await);
+        }
+        let query = |accounts: &[i64]| MailListQuery {
+            accounts: accounts.iter().copied().map(AccountId::new).collect(),
+            ..all()
+        };
+        assert_eq!(found(&store, query(&[])).await, stored);
+        assert_eq!(found(&store, query(&ids[..2])).await, stored[..2]);
+        assert!(found(&store, query(&[999])).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tags_widen_and_untagged_holds_what_has_no_tag() {
+        let (store, _dir, a) = one_account().await;
+        let [work, news, unknown, unsorted] = mails(
+            &store,
+            a,
+            [
+                &[("category", "'work'")],
+                &[("category", "'newsletters'")],
+                &[("category", "'unknown'")],
+                &[],
+            ],
+        )
+        .await;
+        let query = |tags| MailListQuery { tags, ..all() };
+        assert_eq!(found(&store, query(vec![tag("work")])).await, [work]);
+        assert_eq!(
+            found(&store, query(vec![tag("work"), tag("newsletters")])).await,
+            [work, news]
+        );
+        assert_eq!(
+            found(&store, query(vec![TagFilter::Untagged])).await,
+            [unknown, unsorted]
+        );
+        assert_eq!(
+            found(&store, query(vec![TagFilter::Untagged, tag("work")])).await,
+            [work, unknown, unsorted]
+        );
+        assert!(found(&store, query(vec![tag("other")])).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unread_leaves_out_an_unknown_state() {
+        let (store, _dir, a) = one_account().await;
+        let [unread, _, _] = mails(
+            &store,
+            a,
+            [
+                &[("is_read", "0")],
+                &[("is_read", "1")],
+                &[("is_read", "NULL")],
+            ],
+        )
+        .await;
+        let query = MailListQuery {
+            unread: true,
+            ..all()
+        };
+        assert_eq!(found(&store, query).await, [unread]);
+    }
+
+    #[tokio::test]
+    async fn locked_and_gone_keep_only_those_and_narrow_each_other() {
+        let (store, _dir, a) = one_account().await;
+        let gone_at = "'2026-12-08T09:00:00.000Z'";
+        let [_, locked, gone, both] = mails(
+            &store,
+            a,
+            [
+                &[],
+                &[("locked", "1")],
+                &[("gone_since", gone_at)],
+                &[("locked", "1"), ("gone_since", gone_at)],
+            ],
+        )
+        .await;
+        let query = |locked, gone| MailListQuery {
+            locked,
+            gone,
+            ..all()
+        };
+        assert_eq!(found(&store, query(true, false)).await, [locked, both]);
+        assert_eq!(found(&store, query(false, true)).await, [gone, both]);
+        assert_eq!(found(&store, query(true, true)).await, [both]);
+    }
+
+    #[tokio::test]
+    async fn hide_spam_drops_the_spam_tag_and_phishing_only() {
+        let (store, _dir, a) = one_account().await;
+        let [_, _, work, unsorted] = mails(
+            &store,
+            a,
+            [
+                &[("category", "'spam'")],
+                &[("category", "'work'"), ("is_phishing", "1")],
+                &[("category", "'work'")],
+                &[],
+            ],
+        )
+        .await;
+        let query = MailListQuery {
+            hide_spam: true,
+            ..all()
+        };
+        assert_eq!(found(&store, query.clone()).await, [work, unsorted]);
+        assert_eq!(found(&store, all()).await.len(), 4);
+        // Unlike Mailbot, asking for the tag does not lift it: the client
+        // decides when to send it.
+        let asked = MailListQuery {
+            tags: vec![tag("spam")],
+            ..query
+        };
+        assert!(found(&store, asked).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn since_is_included_and_until_is_not() {
+        let (store, _dir, a) = one_account().await;
+        let [_, nine, _] = mails(
+            &store,
+            a,
+            [
+                &[("received_at", "'2026-12-08T08:59:59.999Z'")],
+                &[("received_at", "'2026-12-08T09:00:00.000Z'")],
+                &[("received_at", "'2026-12-08T10:00:00.000Z'")],
+            ],
+        )
+        .await;
+        let query = MailListQuery {
+            since: Some(at(9)),
+            until: Some(at(10)),
+            ..all()
+        };
+        assert_eq!(found(&store, query).await, [nine]);
+    }
+
+    #[tokio::test]
+    async fn pages_neither_lose_nor_repeat_a_mail() {
+        let (store, _dir, a) = one_account().await;
+        let nine: &[(&str, &str)] = &[("received_at", "'2026-12-08T09:00:00.000Z'")];
+        let ten: &[(&str, &str)] = &[("received_at", "'2026-12-08T10:00:00.000Z'")];
+        // Three at the same millisecond, across two pages; the latest id
+        // is not the latest mail.
+        let [t1, n1, n2, n3, t2] = mails(&store, a, [ten, nine, nine, nine, ten]).await;
+        let ids =
+            |page: &MailListPage| -> Vec<i64> { page.items.iter().map(|m| m.id.get()).collect() };
+        let query = |before| MailListQuery {
+            before,
+            limit: 3,
+            ..all()
+        };
+        let first = page(&store, query(None)).await;
+        assert_eq!((ids(&first), first.total), (vec![t2, t1, n3], 5));
+        // A mail that arrives meanwhile does not shift the next page.
+        mails(
+            &store,
+            a,
+            [&[("received_at", "'2026-12-08T11:00:00.000Z'")]],
+        )
+        .await;
+        let second = page(&store, query(first.next)).await;
+        assert_eq!((ids(&second), second.total), (vec![n2, n1], 6));
+        assert_eq!(second.next, None);
+    }
+
+    #[tokio::test]
+    async fn a_full_last_page_has_no_next() {
+        let (store, _dir, a) = one_account().await;
+        mails(&store, a, [&[], &[]]).await;
+        let query = MailListQuery { limit: 2, ..all() };
+        let page = page(&store, query).await;
+        assert_eq!((page.items.len(), page.next), (2, None));
+    }
+
+    #[tokio::test]
+    async fn an_account_being_removed_does_not_show() {
+        let (store, _dir, a) = one_account().await;
+        mails(
+            &store,
+            a,
+            [&[("location", "'folder'"), ("folder_path", "'Clients'")]],
+        )
+        .await;
+        sqlx::query("UPDATE accounts SET removing_at = '2026-12-08T09:00:00.000Z'")
+            .execute(store.write())
+            .await
+            .unwrap();
+        assert!(found(&store, all()).await.is_empty());
+        let named = in_folders(vec![folder(a, "Clients")]);
+        assert!(found(&store, named).await.is_empty());
+        assert_eq!(store.folders().await.unwrap(), []);
+    }
+
+    #[tokio::test]
+    async fn a_listed_mail_carries_what_a_row_shows() {
+        let (store, _dir, a) = one_account().await;
+        // 201 characters of two bytes: the cut counts characters.
+        let body = format!("'{}'", "é".repeat(201));
+        let [id] = mails(
+            &store,
+            a,
+            [&[
+                ("received_at", "'2026-12-08T09:00:00.000Z'"),
+                ("sender", "'sender@example.test'"),
+                ("sender_name", "'Sender'"),
+                ("recipients", "'[\"alice@example.test\"]'"),
+                ("subject", "'Hello'"),
+                ("body", &body),
+                ("location", "'folder'"),
+                ("folder_path", "'Clients/Acme'"),
+                ("source", "'sent'"),
+                ("is_read", "0"),
+                ("locked", "1"),
+                ("gone_since", "'2026-12-08T10:00:00.000Z'"),
+                ("category", "'work'"),
+                ("is_phishing", "1"),
+                ("summary", "'A summary'"),
+            ]],
+        )
+        .await;
+        assert_eq!(
+            page(&store, all()).await.items,
+            [MailSummary {
+                id: MailId::new(id),
+                account: AccountId::new(a),
+                received_at: at(9),
+                sender: Some(EmailAddress::parse("sender@example.test").unwrap()),
+                sender_name: Some("Sender".into()),
+                recipients: vec![EmailAddress::parse("alice@example.test").unwrap()],
+                subject: "Hello".into(),
+                location: Location::Folder(FolderPath::parse("Clients/Acme").unwrap()),
+                sent: true,
+                category: Some(Category::Tag(TagKey::from_stored("work").unwrap())),
+                is_phishing: true,
+                is_read: Some(false),
+                locked: true,
+                gone: true,
+                summary: Some("A summary".into()),
+                preview: "é".repeat(200),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mail_with_nothing_known_is_listed_too() {
+        let (store, _dir, a) = one_account().await;
+        mails(&store, a, [&[], &[("category", "'unknown'")]]).await;
+        let items = page(&store, all()).await.items;
+        assert_eq!(items[0].category, Some(Category::Unknown));
+        let bare = &items[1];
+        assert_eq!((&bare.sender, &bare.category), (&None, &None));
+        assert_eq!((bare.is_read, bare.preview.as_str()), (None, ""));
+        assert!(!bare.sent && !bare.locked && !bare.gone && !bare.is_phishing);
+    }
+
+    #[tokio::test]
+    async fn folders_are_listed_once_by_account_then_path() {
+        let (store, _dir, a) = one_account().await;
+        let b = account(store.write(), "imap", "bob@example.test")
+            .await
+            .unwrap();
+        let gone = [
+            ("location", "'folder'"),
+            ("folder_path", "'Old'"),
+            ("gone_since", "'2026-12-08T09:00:00.000Z'"),
+        ];
+        let filed = |path: &'static str| [("location", "'folder'"), ("folder_path", path)];
+        mails(&store, b, [&filed("'Clients'")]).await;
+        mails(
+            &store,
+            a,
+            [
+                &filed("'Trips'"),
+                &filed("'Clients/Acme'"),
+                &filed("'Trips'"),
+                &gone,
+                &[("location", "'inbox'")],
+            ],
+        )
+        .await;
+        let listed: Vec<(i64, String)> = store
+            .folders()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.account.get(), f.path.to_path_string()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (a, "Clients/Acme".to_owned()),
+                (a, "Trips".to_owned()),
+                (b, "Clients".to_owned())
+            ]
+        );
+    }
+
+    /// Each group that widens stays narrowed by the other filters, whichever
+    /// of its values a mail matches.
+    #[tokio::test]
+    async fn a_group_that_widens_is_narrowed_by_the_others() {
+        let (store, _dir, a) = one_account().await;
+        let read = ("is_read", "1");
+        let unread = ("is_read", "0");
+        let work = ("category", "'work'");
+        let filed = [("location", "'folder'"), ("folder_path", "'Clients'")];
+        let trash = ("location", "'trash'");
+        let [inbox, _, trashed, _, in_folder, _] = mails(
+            &store,
+            a,
+            [
+                &[unread, work],
+                &[read, work],
+                &[unread, trash],
+                &[read, trash],
+                &[unread, filed[0], filed[1]],
+                &[read, filed[0], filed[1]],
+            ],
+        )
+        .await;
+        let places = MailListQuery {
+            locations: vec![Location::Inbox, Location::Trash],
+            folders: vec![folder(a, "Clients")],
+            unread: true,
+            ..all()
+        };
+        assert_eq!(found(&store, places).await, [inbox, trashed, in_folder]);
+        let tags = MailListQuery {
+            tags: vec![tag("work"), TagFilter::Untagged],
+            unread: true,
+            ..all()
+        };
+        assert_eq!(found(&store, tags).await, [inbox, in_folder]);
+    }
+
+    #[tokio::test]
+    async fn a_folder_whose_mails_are_all_gone_still_finds_them() {
+        let (store, _dir, a) = one_account().await;
+        let [gone] = mails(
+            &store,
+            a,
+            [&[
+                ("location", "'folder'"),
+                ("folder_path", "'Clients'"),
+                ("gone_since", "'2026-12-08T09:00:00.000Z'"),
+            ]],
+        )
+        .await;
+        let query = in_folders(vec![folder(a, "Clients")]);
+        assert_eq!(found(&store, query).await, [gone]);
+    }
+
+    /// Rows stored before an address rule changed must not hide the list.
+    #[tokio::test]
+    async fn a_stored_address_that_does_not_parse_is_left_out() {
+        let (store, _dir, a) = one_account().await;
+        mails(
+            &store,
+            a,
+            [&[
+                ("sender", "'not an address'"),
+                ("recipients", "'[\"nobody\", \"alice@example.test\"]'"),
+            ]],
+        )
+        .await;
+        let mail = &page(&store, all()).await.items[0];
+        assert_eq!(mail.sender, None);
+        assert_eq!(
+            mail.recipients,
+            [EmailAddress::parse("alice@example.test").unwrap()]
+        );
+    }
+
+    /// The list is read again at each change of a mail. A mail left out
+    /// must not be read: its row holds its body.
+    #[tokio::test]
+    async fn whatever_the_filters_only_the_page_is_read_from_the_table() {
+        let (store, _dir, a) = one_account().await;
+        let folders = BTreeSet::from([(a, "Clients".to_owned())]);
+        let everything = MailListQuery {
+            locations: vec![Location::Inbox, Location::Trash],
+            folders: vec![folder(a, "Clients")],
+            accounts: vec![AccountId::new(a)],
+            tags: vec![tag("work"), TagFilter::Untagged],
+            unread: true,
+            locked: true,
+            gone: true,
+            hide_spam: true,
+            since: Some(at(9)),
+            until: Some(at(10)),
+            before: Some(MailPosition {
+                received_at: at(9),
+                id: MailId::new(1),
+            }),
+            ..all()
+        };
+        let inbox = MailListQuery {
+            locations: vec![Location::Inbox],
+            hide_spam: true,
+            ..all()
+        };
+        for query in [inbox, all(), everything] {
+            for (sql, is_page) in [
+                (count_query(&query, &folders), false),
+                (page_query(&query, &folders), true),
+            ] {
+                let plan: Vec<(i64, i64, i64, String)> =
+                    sqlx::query_as(&format!("EXPLAIN QUERY PLAN {}", sql.sql()))
+                        .fetch_all(store.read())
+                        .await
+                        .unwrap();
+                // How the plan reaches `mails`, each time it does.
+                let reads: Vec<&str> = plan
+                    .iter()
+                    .map(|step| step.3.as_str())
+                    .filter(|step| step.contains(" mails"))
+                    .collect();
+                let (filtered, rows): (Vec<&str>, Vec<&str>) = reads
+                    .iter()
+                    .partition(|step| step.contains("USING COVERING INDEX mails_list"));
+                assert_eq!(filtered.len(), 1, "{plan:?}");
+                let by_id = ["SEARCH mails USING INTEGER PRIMARY KEY (rowid=?)"];
+                assert_eq!(rows, if is_page { &by_id[..] } else { &[] }, "{plan:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_with_thousands_of_subfolders_is_listed() {
+        let (store, _dir, a) = one_account().await;
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) \
+             INSERT INTO mails (account_id, provider_id, received_at, location, folder_path, source) \
+             SELECT ?, 'p' || i, '2026-12-08T09:00:00.000Z', 'folder', 'Clients/' || i, 'inbox' FROM n",
+        )
+        .bind(a)
+        .execute(store.write())
+        .await
+        .unwrap();
+        let query = in_folders(vec![folder(a, "Clients")]);
+        assert_eq!(page(&store, query).await.total, 3000);
+    }
+}
