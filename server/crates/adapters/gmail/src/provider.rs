@@ -10,15 +10,17 @@ use domain::{
     ProviderMailId, TagKey,
 };
 use ports::{
-    CredentialsSink, FetchedMail, Inventory, ListScope, Listed, Listing, LockedIds, MailConnector,
-    MailProvider, MailProviderError, ProviderCredentials, Tagged,
+    CredentialsSink, FetchedMail, InlineImages, Inventory, ListScope, Listed, Listing, LockedIds,
+    MailConnector, MailHtml, MailProvider, MailProviderError, ProviderCredentials, Tagged,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::credentials::Grant;
+use crate::error::unreadable;
 use crate::http::{Api, RequestSpec};
 use crate::labels::{LOCK_LABEL, Label, LabelCache, is_own, is_system_id};
+use crate::message::Content;
 use crate::{GmailConnector, message};
 
 /// Gmail's page size limit for `messages.list`.
@@ -114,6 +116,23 @@ impl GmailProvider {
 
     pub(crate) async fn send(&self, request: RequestSpec) -> Result<Value, MailProviderError> {
         self.api.send(self.account, &self.grant, request).await
+    }
+
+    /// The content of a part Gmail gives apart, as base64url.
+    async fn attachment(
+        &self,
+        message: &str,
+        attachment: &str,
+    ) -> Result<String, MailProviderError> {
+        // It goes into the URL path, as a message id does.
+        let id = ProviderMailId::new(attachment).map_err(|_| unreadable())?;
+        let attachment = path_id(&id).map_err(|_| unreadable())?;
+        let path = format!("{MESSAGES_PATH}/{message}/attachments/{attachment}");
+        let mut value = self.send(RequestSpec::get(path)).await?;
+        match value.get_mut("data").map(Value::take) {
+            Some(Value::String(data)) => Ok(data),
+            _ => Err(unreadable()),
+        }
     }
 
     /// The ids matching `query`, newest first, at most `limit`, and
@@ -347,6 +366,60 @@ impl MailProvider for GmailProvider {
             .collect();
         let labels = self.labels.labels_of(&user_ids).await?;
         message::parse(self.account, id, &value, &labels, self.api.now())
+    }
+
+    async fn fetch_html(&self, id: &ProviderMailId) -> Result<Option<MailHtml>, MailProviderError> {
+        let id_text = path_id(id)?;
+        let mut request = RequestSpec::get(format!("{MESSAGES_PATH}/{id_text}"));
+        request.query.push(("format".into(), "full".into()));
+        let value = self.send(request).await?;
+        let parts = message::parts_of(value.get("payload").ok_or_else(unreadable)?);
+
+        let mut texts = Vec::new();
+        for part in parts.iter().filter(|part| message::is_html_body(part)) {
+            let data = match message::content_of(part) {
+                Some(Content::Here(data)) => data.to_owned(),
+                Some(Content::Apart(attachment)) => self.attachment(id_text, attachment).await?,
+                None => continue,
+            };
+            texts.extend(message::text_of(part, &data));
+        }
+        if texts.is_empty() {
+            return Ok(None);
+        }
+        let mut html = texts.join("\n");
+        let complete = ports::cut_html(&mut html);
+
+        let referred = domain::referred_cids(&html);
+        let mut images = InlineImages::new();
+        for part in parts {
+            let Some(cid) = message::content_id_of(part).filter(|cid| referred.contains(cid))
+            else {
+                continue;
+            };
+            if !images.accepts(&cid, message::size_of(part)) {
+                continue;
+            }
+            let data = match message::content_of(part) {
+                Some(Content::Here(data)) => data.to_owned(),
+                Some(Content::Apart(attachment)) => {
+                    match self.attachment(id_text, attachment).await {
+                        Ok(data) => data,
+                        Err(error @ MailProviderError::Reconnect { .. }) => return Err(error),
+                        Err(_) => continue,
+                    }
+                }
+                None => continue,
+            };
+            if let Some(bytes) = message::bytes_of(&data) {
+                images.add(&cid, bytes);
+            }
+        }
+        Ok(Some(MailHtml {
+            html,
+            images: images.into_vec(),
+            complete,
+        }))
     }
 
     // A Gmail id never changes, so the key is not needed.

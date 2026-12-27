@@ -1,6 +1,6 @@
 //! `MailConnector` and `MailProvider` for Outlook.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,8 +10,9 @@ use domain::{
     ProviderMailId, TagKey,
 };
 use ports::{
-    CredentialsSink, FetchedMail, Inventory, ListScope, Listed, Listing, LockedIds, MailConnector,
-    MailProvider, MailProviderError, ProviderCredentials, Tagged,
+    CredentialsSink, FetchedMail, InlineImage, InlineImages, Inventory, ListScope, Listed, Listing,
+    LockedIds, MailConnector, MailHtml, MailProvider, MailProviderError, ProviderCredentials,
+    Tagged,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -56,6 +57,9 @@ pub(crate) struct OutlookProvider {
 /// The most ids one `tagged` (all keys together) or `locked_ids` call
 /// reads, as Gmail's guard.
 const LISTING_LIMIT: usize = 1_000_000;
+
+/// The most attachments of one mail looked at for its inline images.
+const ATTACHMENTS_LIMIT: usize = 1_000;
 
 /// The largest page asked of a message listing.
 const PAGE_SIZE: usize = 1_000;
@@ -157,6 +161,70 @@ impl OutlookProvider {
             Some(error) => Err(error),
             None => Ok((read, complete)),
         }
+    }
+
+    /// The attachments of `mail` named by `referred`, within the limits.
+    /// Graph leaves inline ones out of `hasAttachments`: they are listed
+    /// whatever it says.
+    async fn inline_images(
+        &self,
+        mail: &ProviderMailId,
+        referred: &BTreeSet<String>,
+    ) -> Result<Vec<InlineImage>, MailProviderError> {
+        let mut images = InlineImages::new();
+        if referred.is_empty() {
+            return Ok(images.into_vec());
+        }
+        let path = ["me", "messages", mail.as_str(), "attachments"];
+        let mut request = RequestSpec::get(&path);
+        request.query.push((
+            "$select".into(),
+            // `contentId` is a file attachment's: without the type Graph
+            // answers 400.
+            "id,size,microsoft.graph.fileAttachment/contentId".into(),
+        ));
+        let mut found = Vec::new();
+        let listed = self
+            .api
+            .each_item(self.account, request, ATTACHMENTS_LIMIT, |item| {
+                let cid = item["contentId"].as_str().and_then(domain::content_id);
+                if let (Some(cid), Some(id)) = (cid, item["id"].as_str())
+                    && referred.contains(&cid)
+                {
+                    let size = item["size"].as_u64().unwrap_or(0);
+                    let size = usize::try_from(size).unwrap_or(usize::MAX);
+                    found.push((id.to_owned(), cid, size));
+                }
+            })
+            .await;
+        // On any other failure the mail is shown without what could not be
+        // listed.
+        if let Err(error @ (MailProviderError::Reconnect { .. } | MailProviderError::NotFound)) =
+            listed
+        {
+            return Err(error);
+        }
+        for (id, cid, size) in found {
+            if !images.accepts(&cid, size) {
+                continue;
+            }
+            let mut segments = path.to_vec();
+            segments.push(&id);
+            match self
+                .api
+                .send(self.account, RequestSpec::get(&segments))
+                .await
+            {
+                Ok(attachment) => {
+                    if let Some(bytes) = message::content_of(&attachment) {
+                        images.add(&cid, bytes);
+                    }
+                }
+                Err(error @ MailProviderError::Reconnect { .. }) => return Err(error),
+                Err(_) => {}
+            }
+        }
+        Ok(images.into_vec())
     }
 
     fn log_listing_cut(&self) {
@@ -335,6 +403,23 @@ impl MailProvider for OutlookProvider {
             location,
             self.api.now(),
         ))
+    }
+
+    async fn fetch_html(&self, id: &ProviderMailId) -> Result<Option<MailHtml>, MailProviderError> {
+        let mut request = RequestSpec::get(&["me", "messages", id.as_str()]);
+        request.query.push(("$select".into(), "body".into()));
+        let mut message = self.api.send(self.account, request).await?;
+        let Some(mut html) = message::take_html(&mut message) else {
+            return Ok(None);
+        };
+        let complete = ports::cut_html(&mut html);
+        let referred = domain::referred_cids(&html);
+        let images = self.inline_images(id, &referred).await?;
+        Ok(Some(MailHtml {
+            html,
+            images,
+            complete,
+        }))
     }
 
     /// By id; by `key` when Graph no longer knows the id.

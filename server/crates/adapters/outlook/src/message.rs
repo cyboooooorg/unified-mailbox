@@ -3,6 +3,8 @@
 //! Mail content is untrusted: nothing here fails on a missing or strange
 //! field, it reads what it can. The folder is resolved by the caller.
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Utc};
 use domain::{
     AccountId, EmailAddress, Location, MailMeta, MessageKey, ProviderMailId, ReceivedSource,
@@ -77,6 +79,24 @@ pub(crate) fn parse(
             .map(str::to_owned),
         has_unsubscribe: header(headers, "list-unsubscribe").is_some(),
     }
+}
+
+/// Takes the HTML out of the `$select=body` answer; `None` when Graph says
+/// the body is text, or it is empty.
+pub(crate) fn take_html(message: &mut Value) -> Option<String> {
+    let body = message.get_mut("body")?;
+    if !body["contentType"].as_str()?.eq_ignore_ascii_case("html") {
+        return None;
+    }
+    match body.get_mut("content")?.take() {
+        Value::String(html) if !html.is_empty() => Some(html),
+        _ => None,
+    }
+}
+
+/// The bytes of a file attachment.
+pub(crate) fn content_of(attachment: &Value) -> Option<Vec<u8>> {
+    STANDARD.decode(attachment["contentBytes"].as_str()?).ok()
 }
 
 /// The key of a message, as Graph gives it: a listing and a fetch must

@@ -11,8 +11,8 @@ use domain::{
     ProviderMailId, TagKey,
 };
 use ports::{
-    FetchedMail, Inventory, ListScope, Listed, Listing, LockedIds, MailProvider, MailProviderError,
-    ProviderCredentials, Tagged,
+    FetchedMail, HTML_MAX_BYTES, Inventory, ListScope, Listed, Listing, LockedIds, MailHtml,
+    MailProvider, MailProviderError, ProviderCredentials, Tagged,
 };
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::Instant;
@@ -426,6 +426,26 @@ impl Work<'_> {
             authserv_id,
             now,
         ))
+    }
+
+    async fn fetch_html(
+        &mut self,
+        id: &ProviderMailId,
+    ) -> Result<Option<MailHtml>, MailProviderError> {
+        let uid = Uid::parse(id)?;
+        self.open(&uid).await?;
+        // One byte past the limit tells a message that was cut.
+        let items = format!("(UID FLAGS BODY.PEEK[]<0.{}>)", HTML_MAX_BYTES + 1);
+        let mail = self.one(&uid, &items).await?;
+        let raw = mail
+            .content
+            .as_deref()
+            .ok_or_else(|| failed("imap_response_unreadable"))?;
+        let whole = raw.len() <= HTML_MAX_BYTES;
+        Ok(message::html(raw).map(|mut mail| {
+            mail.complete &= whole;
+            mail
+        }))
     }
 
     /// On Bridge, the tool's labels of every mail that has one.
@@ -1098,6 +1118,10 @@ impl MailProvider for ImapProvider {
 
     async fn fetch(&self, id: &ProviderMailId) -> Result<FetchedMail, MailProviderError> {
         work!(self, work => work.fetch(id))
+    }
+
+    async fn fetch_html(&self, id: &ProviderMailId) -> Result<Option<MailHtml>, MailProviderError> {
+        work!(self, work => work.fetch_html(id))
     }
 
     async fn locate(

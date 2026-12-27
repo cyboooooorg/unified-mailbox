@@ -435,6 +435,14 @@ pub trait MailProvider: Send + Sync {
     /// Reads one mail in full.
     async fn fetch(&self, id: &ProviderMailId) -> Result<FetchedMail, MailProviderError>;
 
+    /// The HTML of a mail, raw, and the images it refers to by `cid:`;
+    /// `None` when it has no HTML part. The mailbox is not changed.
+    ///
+    /// The HTML is cut at [`HTML_MAX_BYTES`] and the images follow the
+    /// limits of [`InlineImages`]; one that cannot be read is left out. A
+    /// refused credential or a mail gone fails the whole call.
+    async fn fetch_html(&self, id: &ProviderMailId) -> Result<Option<MailHtml>, MailProviderError>;
+
     /// Where the mail is now, looked up by `id` and, on a provider where
     /// ids change (Outlook, IMAP: #27, #28), by the message `key`.
     /// `NotFound` when neither finds the mail. [`Located::id`] may differ

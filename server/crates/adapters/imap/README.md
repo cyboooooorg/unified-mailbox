@@ -106,6 +106,21 @@ An id is `<uidvalidity>:<uid>:<folder>`. It changes at every move. The
   `UIDVALIDITY`, `locate` answers `Failed` (`imap_folder_renumbered`): Bridge
   sometimes fills its whole mailbox again, and the mail may be on its way.
 
+## HTML of a mail
+
+`fetch_html` reads the whole message, up to 16 MiB instead of the 2 MiB of
+`fetch`, with `BODY.PEEK`: the mail stays unread. It joins the `text/html`
+parts of the body, each in its charset; attachments, attached mails and the
+text parts are not among them, and a mail without HTML gives `None`.
+A message cut at the limit gives what it has, with `complete` `false`.
+
+The HTML is raw, hostile data, returned as is and never logged. It is cut
+at 16 MiB (`complete` is then `false`). Only the images the HTML refers to
+by `cid:` come with it: PNG, GIF, JPEG, WebP or BMP told by their first
+bytes, 3 MB each, 8 MB in all, 50 at most. One that breaks a limit, or
+cannot be read, is left out; refused credentials or a mail gone fail the
+call.
+
 ## Moves
 
 - One `UID MOVE` per call. The new id comes from `COPYUID`.

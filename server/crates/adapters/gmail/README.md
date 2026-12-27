@@ -3,7 +3,8 @@
 The mail adapter over the Gmail API. It implements `ports::MailConnector`
 (opens a mailbox for an account) and `ports::OAuthConnector` (builds the
 consent URL, exchanges the authorization code, revokes a token), and the
-`MailProvider` it opens: read, list, move, tag, lock and mark mails.
+`MailProvider` it opens: read (text and HTML),
+list, move, tag, lock and mark mails.
 
 ## Prerequisites
 
@@ -147,6 +148,21 @@ The adapter never deletes. It never calls `messages.delete`,
 first. A move out of a folder (`from` is `Location::Folder`) removes that
 folder's label, unless it is the target, so that `fetch` reports the new
 place; the mail's other user labels stay.
+
+## HTML of a mail
+
+`fetch_html` reads the mail with one `messages.get` (`format=full`) and
+joins its `text/html` parts, each in its charset, without the attachments
+(a part with a file name or `Content-Disposition: attachment`) and without
+what an attached mail holds. A part or an image Gmail gives apart is read
+with `messages.attachments.get`. The answer is `None` without an HTML part.
+
+The HTML is raw, hostile data, returned as is and never logged. It is cut
+at 16 MiB (`complete` is then `false`). Only the images the HTML refers to
+by `cid:` come with it: PNG, GIF, JPEG, WebP or BMP told by their first
+bytes, 3 MB each, 8 MB in all, 50 at most. One that breaks a limit, or
+cannot be read, is left out; refused credentials or a mail gone fail the
+call.
 
 ## Reception date
 

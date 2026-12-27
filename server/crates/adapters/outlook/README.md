@@ -4,7 +4,7 @@ The mail adapter over Microsoft Graph, for Outlook.com, Hotmail and
 Microsoft 365 mailboxes. It implements `ports::MailConnector` (opens a
 mailbox for an account) and `ports::OAuthConnector` (builds the consent
 URL, exchanges the authorization code, forgets a grant), and the
-`MailProvider` it opens: `list`, `fetch`, `locate`, `inventory`,
+`MailProvider` it opens: `list`, `fetch`, `fetch_html`, `locate`, `inventory`,
 `tagged`, `locked_ids`, `folders`, `move_to`, `set_tag`, `set_locked` and
 `set_read`.
 
@@ -188,6 +188,20 @@ take the mail for gone.
 
 A next page link is followed only on the origin of `api_base`
 (`outlook_next_link_refused`).
+
+## HTML of a mail
+
+`fetch_html` asks for the body without the text preference, so Graph sends
+HTML; `None` when it says the body is text. Only when the HTML refers to a
+`cid:` are the attachments listed, whatever `hasAttachments` says (it
+leaves inline ones out), and those needed read one by one.
+
+The HTML is raw, hostile data, returned as is and never logged. It is cut
+at 16 MiB (`complete` is then `false`). Only the images the HTML refers to
+by `cid:` come with it: PNG, GIF, JPEG, WebP or BMP told by their first
+bytes, 3 MB each, 8 MB in all, 50 at most. One that breaks a limit, or
+cannot be read, is left out; refused credentials or a mail gone fail the
+call.
 
 ## Reception date
 

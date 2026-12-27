@@ -1284,6 +1284,12 @@ mod tests {
         ) -> Result<ports::FetchedMail, ports::MailProviderError> {
             self.0.fetch(id).await
         }
+        async fn fetch_html(
+            &self,
+            id: &ProviderMailId,
+        ) -> Result<Option<ports::MailHtml>, ports::MailProviderError> {
+            self.0.fetch_html(id).await
+        }
         async fn locate(
             &self,
             id: &ProviderMailId,
@@ -2706,6 +2712,16 @@ impl ports::MailProvider for FakeMailProvider {
         let mut state = self.0.lock().unwrap();
         state.enter(format!("fetch {}", id.as_str()))?;
         state.find(id).cloned()
+    }
+
+    /// The mails of the fake are plain text.
+    async fn fetch_html(
+        &self,
+        id: &ProviderMailId,
+    ) -> Result<Option<ports::MailHtml>, ports::MailProviderError> {
+        let mut state = self.0.lock().unwrap();
+        state.enter(format!("fetch_html {}", id.as_str()))?;
+        state.find(id).map(|_| None)
     }
 
     async fn locate(
