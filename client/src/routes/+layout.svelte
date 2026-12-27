@@ -11,6 +11,7 @@
 	import { session } from '../lib/auth/session.svelte';
 	import Nav from '../lib/nav/Nav.svelte';
 	import { Messages } from '../lib/ui';
+	import { narrow } from '../lib/ui/width.svelte';
 	import type { LayoutProps } from './$types';
 
 	let { children }: LayoutProps = $props();
@@ -43,14 +44,24 @@
 	<link rel="icon" href={favicon} />
 </svelte:head>
 
+{#snippet nav()}
+	{#if session.signedIn}
+		<Nav {items} current={page.url.pathname} />
+	{/if}
+{/snippet}
+
+<!-- In the order it is drawn: the keyboard and screen readers follow the document. -->
 <div class="app">
 	{#if onConsentPage || session.signedIn !== onPairPage}
-		{#if session.signedIn}
-			<Nav {items} current={page.url.pathname} />
+		{#if !narrow.current}
+			{@render nav()}
 		{/if}
 		<div class="page">
 			{@render children()}
 		</div>
+		{#if narrow.current}
+			{@render nav()}
+		{/if}
 	{/if}
 </div>
 <Messages />

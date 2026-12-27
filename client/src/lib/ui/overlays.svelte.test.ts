@@ -107,6 +107,21 @@ describe('Tooltip', () => {
 		await expect.element(button).not.toHaveAttribute('aria-describedby');
 	});
 
+	it('stays hidden when a menu closed with the mouse gives the focus back', async () => {
+		const screen = await render(Menu, {
+			label: 'More actions',
+			icon: Archive,
+			items: [{ label: 'Snooze', onselect: () => {} }]
+		});
+		const button = screen.getByRole('button', { name: 'More actions' });
+		await button.click();
+		await page.getByRole('menuitem', { name: 'Snooze' }).click();
+		await expect.element(button).toHaveFocus();
+		// Longer than the delay before a tooltip.
+		await new Promise((done) => setTimeout(done, 600));
+		await expect.element(tooltip()).not.toBeInTheDocument();
+	});
+
 	it('stays inside the window at its right edge', async () => {
 		const button = await iconButton({ label: 'Archive' }, '0px');
 		await button.hover();
