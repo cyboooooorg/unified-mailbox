@@ -51,6 +51,7 @@ mod tests {
             ("seen in junk, in the trash, spam", &Trash, false, None, true, Some(&spam), false),
             ("seen in junk, in the trash, no category", &Trash, false, None, true, None, false),
             ("inbox and spam", &Inbox, false, None, false, Some(&spam), false),
+            ("seen in the inbox, moved to junk", &Junk, false, None, false, Some(&work), false),
             ("phishing in the inbox", &Inbox, true, None, false, Some(&work), false),
             ("rescued to the inbox", &Inbox, false, rescued, true, None, true),
             ("rescued, in a user folder, spam", &filed, false, rescued, true, Some(&spam), true),

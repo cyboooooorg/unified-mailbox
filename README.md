@@ -962,7 +962,7 @@ the bearer token:
 | `authenticated` | The mail passed DMARC |
 | `reason` | The classifier's reason, `null` when not sorted |
 | `gone_since` | When the mail went missing from the mailbox, or `null` |
-| `text` | The stored text, `null` when none was stored |
+| `text` | The stored text, `null` when the mail has no text stored |
 | `text_truncated` | The text reached the 50,000 characters kept |
 | `formatted` | The mail may be shown as HTML |
 

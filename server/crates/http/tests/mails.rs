@@ -340,6 +340,26 @@ async fn one_mail_is_read_with_its_facts_and_its_text() {
 }
 
 #[tokio::test]
+async fn a_mail_says_it_is_unauthenticated_text_only_and_truncated() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    h.mail_queries.add_detail(MailDetail {
+        authenticated: false,
+        seen_in_junk: true,
+        text: Some("a".repeat(50_000)),
+        ..mail_detail()
+    });
+    let body = json(send_auth(&h.router, "GET", &format!("{MAILS}/7"), &token).await).await;
+    for (field, value) in [
+        ("authenticated", false),
+        ("formatted", false),
+        ("text_truncated", true),
+    ] {
+        assert_eq!(body[field], json!(value), "{field}");
+    }
+}
+
+#[tokio::test]
 async fn a_mail_without_a_reason_nor_a_text_says_null() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;

@@ -29,7 +29,9 @@ impl GetMail {
     }
 }
 
-fn opened(detail: MailDetail) -> OpenedMail {
+fn opened(mut detail: MailDetail) -> OpenedMail {
+    // Ingestion stores "" for a mail without a text part.
+    detail.text.take_if(|text| text.trim().is_empty());
     let formatted = may_show_formatted(&FormattedFacts {
         location: &detail.mail.location,
         is_phishing: detail.mail.is_phishing,
@@ -51,7 +53,7 @@ fn opened(detail: MailDetail) -> OpenedMail {
 #[cfg(test)]
 mod tests {
     use chrono::{TimeZone, Utc};
-    use domain::{AccountId, Location, Review};
+    use domain::{AccountId, Category, Location, Review, TagKey};
     use ports::MailSummary;
 
     use super::*;
@@ -107,6 +109,33 @@ mod tests {
             ..seen_in_junk
         };
         assert!(opened_mail(rescued).await.formatted);
+    }
+
+    #[tokio::test]
+    async fn junk_phishing_and_the_spam_tag_each_keep_the_mail_as_text() {
+        assert!(opened_mail(detail(1)).await.formatted);
+        let spam = Category::Tag(TagKey::from_stored("spam").unwrap());
+        let mut junk = detail(1);
+        junk.mail.location = Location::Junk;
+        let mut phishing = detail(1);
+        phishing.mail.is_phishing = true;
+        let mut tagged = detail(1);
+        tagged.mail.category = Some(spam);
+        for (name, mail) in [("junk", junk), ("phishing", phishing), ("spam", tagged)] {
+            assert!(!opened_mail(mail).await.formatted, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blank_text_is_no_text() {
+        for (text, kept) in [("", None), (" \n", None), (" a\n", Some(" a\n"))] {
+            let mail = MailDetail {
+                text: Some(text.into()),
+                ..detail(1)
+            };
+            let opened = opened_mail(mail).await;
+            assert_eq!(opened.detail.text.as_deref(), kept, "{text:?}");
+        }
     }
 
     #[tokio::test]

@@ -3800,7 +3800,7 @@
               "string",
               "null"
             ],
-            "description": "The stored text, 50,000 characters at most; null when none was\nstored."
+            "description": "The stored text, 50,000 characters at most; null when the mail has no\ntext stored."
           },
           "text_truncated": {
             "type": "boolean",

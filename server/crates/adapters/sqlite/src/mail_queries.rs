@@ -1032,6 +1032,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_detail_with_an_invalid_gone_time_is_an_error() {
+        let (store, _dir, a) = one_account().await;
+        let [id] = mails(&store, a, [&[("gone_since", "'not a date'")]]).await;
+        assert!(store.detail(MailId::new(id)).await.is_err());
+    }
+
+    #[tokio::test]
     async fn no_detail_for_an_unknown_mail_or_a_removed_account() {
         let (store, _dir, a) = one_account().await;
         let [id] = mails(&store, a, [&[]]).await;

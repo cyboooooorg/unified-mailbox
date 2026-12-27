@@ -1166,8 +1166,8 @@ export interface components {
             /** @description The key of its tag; null when it has none. */
             tag: string | null;
             /**
-             * @description The stored text, 50,000 characters at most; null when none was
-             *     stored.
+             * @description The stored text, 50,000 characters at most; null when the mail has no
+             *     text stored.
              */
             text: string | null;
             /** @description The text reached that limit. */

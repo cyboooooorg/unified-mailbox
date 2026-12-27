@@ -186,8 +186,8 @@ pub struct MailDetailDto {
     /// When it went missing from its mailbox.
     #[schema(required = true)]
     pub gone_since: Option<DateTime<Utc>>,
-    /// The stored text, 50,000 characters at most; null when none was
-    /// stored.
+    /// The stored text, 50,000 characters at most; null when the mail has no
+    /// text stored.
     #[schema(required = true)]
     pub text: Option<String>,
     /// The text reached that limit.

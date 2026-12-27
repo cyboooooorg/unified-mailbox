@@ -67,7 +67,7 @@ The fields of a list item without `preview`, and:
 | `authenticated` | The mail passed DMARC |
 | `reason` | The classifier's reason, null when not sorted |
 | `gone_since` | When the mail went missing from the mailbox, or null |
-| `text` | The text stored (50,000 characters at most), null when none was stored |
+| `text` | The text stored (50,000 characters at most), null when the mail has no text stored |
 | `text_truncated` | The text reached that limit |
 | `formatted` | The mail may be shown as HTML |
 
