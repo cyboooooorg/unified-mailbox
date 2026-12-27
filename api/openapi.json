@@ -1359,6 +1359,67 @@
         }
       }
     },
+    "/api/v1/mails/{id}": {
+      "get": {
+        "summary": "Reads one mail: its facts and its stored text.",
+        "description": "Read from the index: it answers with the mailbox out of reach.",
+        "operationId": "get_mail",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Mail id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The mail",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailDetailDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown mail, or one whose account is being removed; an id that is not a number",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/mails/{id}/read": {
       "put": {
         "summary": "Marks a mail read or unread, in its mailbox then here.",
@@ -3595,6 +3656,155 @@
         "properties": {
           "language": {
             "$ref": "#/components/schemas/LanguageDto"
+          }
+        }
+      },
+      "MailDetailDto": {
+        "type": "object",
+        "description": "One mail, as its reader shows it.",
+        "required": [
+          "id",
+          "account_id",
+          "received_at",
+          "sender",
+          "sender_name",
+          "recipients",
+          "subject",
+          "location",
+          "folder_path",
+          "sent",
+          "tag",
+          "sorted",
+          "is_phishing",
+          "is_read",
+          "locked",
+          "gone",
+          "summary",
+          "authenticated",
+          "reason",
+          "gone_since",
+          "text",
+          "text_truncated",
+          "formatted"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "authenticated": {
+            "type": "boolean",
+            "description": "The mail passed DMARC."
+          },
+          "folder_path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The path of a user folder, levels separated by `/`."
+          },
+          "formatted": {
+            "type": "boolean",
+            "description": "The mail may be shown as HTML."
+          },
+          "gone": {
+            "type": "boolean",
+            "description": "No longer found in its mailbox."
+          },
+          "gone_since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it went missing from its mailbox."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "is_phishing": {
+            "type": "boolean"
+          },
+          "is_read": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Null when the server does not know: shown as read."
+          },
+          "location": {
+            "$ref": "#/components/schemas/MailLocationDto"
+          },
+          "locked": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The classifier's reason; null when not sorted."
+          },
+          "received_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "recipients": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sender": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Null when the mail names no valid address."
+          },
+          "sender_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sent": {
+            "type": "boolean",
+            "description": "Sent by the user: it is never sorted."
+          },
+          "sorted": {
+            "type": "boolean",
+            "description": "Whether it was sorted, even when no tag came out of it."
+          },
+          "subject": {
+            "type": "string",
+            "description": "May be empty."
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The classifier's summary."
+          },
+          "tag": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The key of its tag; null when it has none."
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The stored text, 50,000 characters at most; null when none was\nstored."
+          },
+          "text_truncated": {
+            "type": "boolean",
+            "description": "The text reached that limit."
           }
         }
       },

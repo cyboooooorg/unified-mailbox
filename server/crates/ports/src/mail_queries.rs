@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use domain::{AccountId, Category, EmailAddress, FolderPath, Location, MailId, TagKey};
+use domain::{AccountId, Category, EmailAddress, FolderPath, Location, MailId, Review, TagKey};
 
 use crate::RepositoryError;
 
@@ -101,6 +101,23 @@ pub struct MailSummary {
     pub preview: String,
 }
 
+/// One mail as its reader shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailDetail {
+    pub mail: MailSummary,
+    /// The mail passed DMARC.
+    pub authenticated: bool,
+    /// The classifier's reason.
+    pub reason: Option<String>,
+    /// When it went missing from its mailbox.
+    pub gone_since: Option<DateTime<Utc>>,
+    /// The stored text; `None` when none was stored.
+    pub text: Option<String>,
+    /// First seen in the junk folder.
+    pub seen_in_junk: bool,
+    pub review: Option<Review>,
+}
+
 /// A page of the list: newest first, then the highest id.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MailListPage {
@@ -126,4 +143,7 @@ pub trait MailQueries: Send + Sync {
     /// By account, then by path; the mails missing from their mailbox do
     /// not count.
     async fn folders(&self) -> Result<Vec<MailFolder>, RepositoryError>;
+
+    /// `None` for an unknown mail, or one whose account is being removed.
+    async fn detail(&self, id: MailId) -> Result<Option<MailDetail>, RepositoryError>;
 }

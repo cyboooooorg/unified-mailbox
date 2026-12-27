@@ -2,6 +2,7 @@
 
 mod announced;
 pub(crate) mod apply;
+mod get_mail;
 mod index_history;
 mod index_sent;
 pub(crate) mod judge;
@@ -11,6 +12,7 @@ mod mark_read;
 mod process_mail;
 
 pub use announced::*;
+pub use get_mail::*;
 pub use index_history::*;
 pub use index_sent::*;
 pub use list_mail_folders::*;

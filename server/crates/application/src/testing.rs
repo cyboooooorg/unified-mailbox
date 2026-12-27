@@ -441,6 +441,7 @@ pub struct InMemoryMailQueries {
     page: Mutex<ports::MailListPage>,
     folders: Mutex<Vec<ports::MailFolder>>,
     queries: Mutex<Vec<ports::MailListQuery>>,
+    details: Mutex<Vec<ports::MailDetail>>,
 }
 
 impl InMemoryMailQueries {
@@ -456,6 +457,11 @@ impl InMemoryMailQueries {
     /// The folders every later `folders` returns.
     pub fn set_folders(&self, folders: Vec<ports::MailFolder>) {
         *self.folders.lock().unwrap() = folders;
+    }
+
+    /// A mail that `detail` answers for its id.
+    pub fn add_detail(&self, detail: ports::MailDetail) {
+        self.details.lock().unwrap().push(detail);
     }
 
     /// The queries received, in order.
@@ -476,6 +482,14 @@ impl ports::MailQueries for InMemoryMailQueries {
 
     async fn folders(&self) -> Result<Vec<ports::MailFolder>, RepositoryError> {
         Ok(self.folders.lock().unwrap().clone())
+    }
+
+    async fn detail(
+        &self,
+        id: domain::MailId,
+    ) -> Result<Option<ports::MailDetail>, RepositoryError> {
+        let details = self.details.lock().unwrap();
+        Ok(details.iter().find(|d| d.mail.id == id).cloned())
     }
 }
 

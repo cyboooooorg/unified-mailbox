@@ -94,6 +94,7 @@ fn contract_is_user_facing() {
             r#"get /api/v1/jobs "list_jobs""#,
             r#"get /api/v1/jobs/{id} "get_job""#,
             r#"get /api/v1/mails "list_mails""#,
+            r#"get /api/v1/mails/{id} "get_mail""#,
             r#"get /api/v1/settings/language "get_language""#,
             r#"get /api/v1/settings/mode "get_mode""#,
             r#"get /api/v1/sync "get_sync""#,

@@ -370,6 +370,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mails/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Reads one mail: its facts and its stored text.
+         * @description Read from the index: it answers with the mailbox out of reach.
+         */
+        get: operations["get_mail"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mails/{id}/read": {
         parameters: {
             query?: never;
@@ -1102,6 +1122,56 @@ export interface components {
         /** @description The language to choose. */
         LanguageUpdateDto: {
             language: components["schemas"]["LanguageDto"];
+        };
+        /** @description One mail, as its reader shows it. */
+        MailDetailDto: {
+            /** Format: int64 */
+            account_id: number;
+            /** @description The mail passed DMARC. */
+            authenticated: boolean;
+            /** @description The path of a user folder, levels separated by `/`. */
+            folder_path: string | null;
+            /** @description The mail may be shown as HTML. */
+            formatted: boolean;
+            /** @description No longer found in its mailbox. */
+            gone: boolean;
+            /**
+             * Format: date-time
+             * @description When it went missing from its mailbox.
+             */
+            gone_since: string | null;
+            /** Format: int64 */
+            id: number;
+            is_phishing: boolean;
+            /** @description Null when the server does not know: shown as read. */
+            is_read: boolean | null;
+            location: components["schemas"]["MailLocationDto"];
+            locked: boolean;
+            /** @description The classifier's reason; null when not sorted. */
+            reason: string | null;
+            /** Format: date-time */
+            received_at: string;
+            recipients: string[];
+            /** @description Null when the mail names no valid address. */
+            sender: string | null;
+            sender_name: string | null;
+            /** @description Sent by the user: it is never sorted. */
+            sent: boolean;
+            /** @description Whether it was sorted, even when no tag came out of it. */
+            sorted: boolean;
+            /** @description May be empty. */
+            subject: string;
+            /** @description The classifier's summary. */
+            summary: string | null;
+            /** @description The key of its tag; null when it has none. */
+            tag: string | null;
+            /**
+             * @description The stored text, 50,000 characters at most; null when none was
+             *     stored.
+             */
+            text: string | null;
+            /** @description The text reached that limit. */
+            text_truncated: boolean;
         };
         /** @description A mail of the list. */
         MailDto: {
@@ -2425,6 +2495,56 @@ export interface operations {
             };
             /** @description Malformed body, no mail, or more than 1,000 */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_mail: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mail id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The mail */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailDetailDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unknown mail, or one whose account is being removed; an id that is not a number */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -2,9 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use domain::{AccountId, EmailAddress, FolderPath, Location, MailId, TagKey};
+use domain::{AccountId, EmailAddress, FolderPath, Location, MailId, Review, TagKey};
 use ports::{
-    MailFolder, MailListPage, MailListQuery, MailPosition, MailQueries, MailSummary,
+    MailDetail, MailFolder, MailListPage, MailListQuery, MailPosition, MailQueries, MailSummary,
     PREVIEW_MAX_CHARS, RepositoryError, TagFilter,
 };
 use serde_json::json;
@@ -136,7 +136,7 @@ fn push_filters(
     }
 }
 
-/// The columns of a [`Row`], for the ids of the page.
+/// The columns of a [`Row`]; the preview's length is bound after them.
 const COLUMNS: &str = "SELECT id, account_id, received_at, sender, sender_name, recipients, \
      subject, location, folder_path, source = 'sent' AS sent, category, is_phishing, is_read, \
      locked, gone_since IS NOT NULL AS gone, summary, substr(coalesce(body, ''), 1, ";
@@ -227,6 +227,54 @@ fn summary(row: Row) -> Result<MailSummary, RepositoryError> {
     })
 }
 
+#[derive(sqlx::FromRow)]
+struct DetailRow {
+    #[sqlx(flatten)]
+    row: Row,
+    authenticated: bool,
+    reason: Option<String>,
+    gone_since: Option<String>,
+    text: Option<String>,
+    seen_in_junk: bool,
+    review: Option<String>,
+}
+
+fn detail_query<'a>(id: MailId) -> QueryBuilder<'a, Sqlite> {
+    let mut sql = QueryBuilder::new(COLUMNS);
+    sql.push_bind(PREVIEW_MAX_CHARS as i64)
+        .push(
+            ") AS preview, dmarc_passed AS authenticated, reason, gone_since, \
+             body AS text, source = 'junk' AS seen_in_junk, review FROM mails \
+             WHERE account_id IN (SELECT id FROM accounts WHERE removing_at IS NULL) \
+             AND id = ",
+        )
+        .push_bind(id.get());
+    sql
+}
+
+fn detail(row: DetailRow) -> Result<MailDetail, RepositoryError> {
+    let gone_since = row
+        .gone_since
+        .map(|at| from_db(&at).ok_or_else(|| RepositoryError("stored time is invalid".into())))
+        .transpose()?;
+    let review = row
+        .review
+        .map(|code| {
+            Review::from_code(&code)
+                .ok_or_else(|| RepositoryError("stored review is invalid".into()))
+        })
+        .transpose()?;
+    Ok(MailDetail {
+        mail: summary(row.row)?,
+        authenticated: row.authenticated,
+        reason: row.reason,
+        gone_since,
+        text: row.text,
+        seen_in_junk: row.seen_in_junk,
+        review,
+    })
+}
+
 #[async_trait::async_trait]
 impl MailQueries for Store {
     async fn list(&self, query: &MailListQuery) -> Result<MailListPage, RepositoryError> {
@@ -285,6 +333,15 @@ impl MailQueries for Store {
                 })
             })
             .collect()
+    }
+
+    async fn detail(&self, id: MailId) -> Result<Option<MailDetail>, RepositoryError> {
+        let row: Option<DetailRow> = detail_query(id)
+            .build_query_as()
+            .fetch_optional(self.read())
+            .await
+            .map_err(fail)?;
+        row.map(detail).transpose()
     }
 }
 
@@ -881,5 +938,109 @@ mod tests {
         .unwrap();
         let query = in_folders(vec![folder(a, "Clients")]);
         assert_eq!(page(&store, query).await.total, 3000);
+    }
+
+    #[tokio::test]
+    async fn a_detail_carries_every_field() {
+        let (store, _dir, a) = one_account().await;
+        let [_, id] = mails(
+            &store,
+            a,
+            [
+                &[],
+                &[
+                    ("received_at", "'2026-12-08T09:00:00.000Z'"),
+                    ("sender", "'sender@example.test'"),
+                    ("sender_name", "'Sender'"),
+                    ("recipients", "'[\"alice@example.test\"]'"),
+                    ("subject", "'Hello'"),
+                    ("location", "'folder'"),
+                    ("folder_path", "'Clients/Acme'"),
+                    ("category", "'work'"),
+                    ("is_phishing", "1"),
+                    ("is_read", "0"),
+                    ("locked", "1"),
+                    ("summary", "'A summary'"),
+                    ("body", "'Hello Alice'"),
+                    ("dmarc_passed", "1"),
+                    ("reason", "'A reason'"),
+                ],
+            ],
+        )
+        .await;
+        let found = store.detail(MailId::new(id)).await.unwrap().unwrap();
+        assert_eq!(
+            found,
+            MailDetail {
+                mail: MailSummary {
+                    id: MailId::new(id),
+                    account: AccountId::new(a),
+                    received_at: at(9),
+                    sender: Some(EmailAddress::parse("sender@example.test").unwrap()),
+                    sender_name: Some("Sender".into()),
+                    recipients: vec![EmailAddress::parse("alice@example.test").unwrap()],
+                    subject: "Hello".into(),
+                    location: Location::Folder(FolderPath::parse("Clients/Acme").unwrap()),
+                    sent: false,
+                    category: Some(Category::Tag(TagKey::from_stored("work").unwrap())),
+                    is_phishing: true,
+                    is_read: Some(false),
+                    locked: true,
+                    gone: false,
+                    summary: Some("A summary".into()),
+                    preview: "Hello Alice".into(),
+                },
+                authenticated: true,
+                reason: Some("A reason".into()),
+                gone_since: None,
+                text: Some("Hello Alice".into()),
+                seen_in_junk: false,
+                review: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_detail_tells_a_missing_text_a_gone_mail_and_a_rescue() {
+        let (store, _dir, a) = one_account().await;
+        let [bare, gone, rescued] = mails(
+            &store,
+            a,
+            [
+                &[],
+                &[("gone_since", "'2026-12-08T10:00:00.000Z'")],
+                &[
+                    ("source", "'junk'"),
+                    ("review", "'rescued'"),
+                    ("review_at", "'2026-12-08T10:00:00.000Z'"),
+                ],
+            ],
+        )
+        .await;
+        let detail = async |id| store.detail(MailId::new(id)).await.unwrap().unwrap();
+
+        let bare = detail(bare).await;
+        assert_eq!((bare.text, bare.authenticated), (None, false));
+        assert_eq!((bare.seen_in_junk, bare.review), (false, None));
+        let gone = detail(gone).await;
+        assert_eq!((gone.gone_since, gone.mail.gone), (Some(at(10)), true));
+        let rescued = detail(rescued).await;
+        assert_eq!(
+            (rescued.seen_in_junk, rescued.review),
+            (true, Some(Review::Rescued))
+        );
+    }
+
+    #[tokio::test]
+    async fn no_detail_for_an_unknown_mail_or_a_removed_account() {
+        let (store, _dir, a) = one_account().await;
+        let [id] = mails(&store, a, [&[]]).await;
+        assert_eq!(store.detail(MailId::new(id + 1)).await.unwrap(), None);
+        assert!(store.detail(MailId::new(id)).await.unwrap().is_some());
+        sqlx::query("UPDATE accounts SET removing_at = '2026-12-08T09:00:00.000Z'")
+            .execute(store.write())
+            .await
+            .unwrap();
+        assert_eq!(store.detail(MailId::new(id)).await.unwrap(), None);
     }
 }

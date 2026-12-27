@@ -5,10 +5,10 @@ use application::sync::{GetSyncStatus, RequestResync, RequestSync, SetSyncPaused
 use application::{
     AddTrustedSender, AuthenticateDevice, ClassifierStatus, ConnectWithPassword, CreatePairingCode,
     CreateTag, DeleteTag, Deps, DeviceIsActive, EffectiveMode, FinishConnect, GetJob, GetLanguage,
-    ListAccounts, ListActiveJobs, ListAudit, ListDevices, ListMailFolders, ListMails, ListTags,
-    ListTrustedSenders, MarkManyRead, MarkRead, PairDevice, ReconnectWithPassword, RemoveAccount,
-    RemoveTrustedSender, RevokeDevice, SetHistory, SetLanguage, SetMode, StartConnect,
-    StartReconnect, SubscribeEvents, UpdateTag,
+    GetMail, ListAccounts, ListActiveJobs, ListAudit, ListDevices, ListMailFolders, ListMails,
+    ListTags, ListTrustedSenders, MarkManyRead, MarkRead, PairDevice, ReconnectWithPassword,
+    RemoveAccount, RemoveTrustedSender, RevokeDevice, SetHistory, SetLanguage, SetMode,
+    StartConnect, StartReconnect, SubscribeEvents, UpdateTag,
 };
 
 /// The use cases the routes call, built once in `app`.
@@ -33,6 +33,7 @@ pub struct AppState {
     pub delete_tag: Arc<DeleteTag>,
     pub list_audit: Arc<ListAudit>,
     pub list_mails: Arc<ListMails>,
+    pub get_mail: Arc<GetMail>,
     pub mark_read: Arc<MarkRead>,
     pub mark_many_read: Arc<MarkManyRead>,
     pub list_mail_folders: Arc<ListMailFolders>,
@@ -80,6 +81,7 @@ impl AppState {
             delete_tag: Arc::new(DeleteTag::new(deps.clone())),
             list_audit: Arc::new(ListAudit::new(deps.clone())),
             list_mails: Arc::new(ListMails::new(deps.clone())),
+            get_mail: Arc::new(GetMail::new(deps.clone())),
             mark_read: Arc::new(MarkRead::new(deps.clone())),
             mark_many_read: Arc::new(MarkManyRead::new(deps.clone())),
             list_mail_folders: Arc::new(ListMailFolders::new(deps.clone())),
