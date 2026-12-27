@@ -90,6 +90,28 @@ it('shows no navigation on the pairing page', async () => {
 	await expect.element(screen.getByRole('navigation')).not.toBeInTheDocument();
 });
 
+/** Whether `first` comes before `second` for the keyboard and a screen reader. */
+const comesBefore = (first: Element, second: Element) =>
+	Boolean(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+it('reads the navigation where it is drawn: first, or after the page on a phone', async () => {
+	await browserPage.viewport(1000, 700);
+	const screen = await open('/settings', true);
+	const content = screen.getByText('The page').element();
+	const bar = () => screen.getByRole('navigation').element();
+	const top = (element: Element) => element.getBoundingClientRect().top;
+	expect(comesBefore(bar(), content)).toBe(true);
+	expect(top(bar())).toBeLessThan(top(content));
+	await browserPage.viewport(390, 700);
+	await vi.waitFor(() => expect(comesBefore(content, bar())).toBe(true));
+	expect(top(content)).toBeLessThan(top(bar()));
+	expect(screen.getByRole('navigation').elements()).toHaveLength(1);
+	// Turning a phone keeps the page as it was.
+	expect(screen.getByText('The page').element()).toBe(content);
+	await browserPage.viewport(1000, 700);
+	await vi.waitFor(() => expect(comesBefore(bar(), content)).toBe(true));
+});
+
 it('shows the messages, above the navigation of a phone', async () => {
 	await browserPage.viewport(390, 700);
 	const screen = await open('/settings', true);

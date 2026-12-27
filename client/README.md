@@ -86,8 +86,9 @@ Run from `client/`:
   seconds. The time stops while the pointer or the focus is on it.
 - **Icons.** Lucide, imported one by one:
   `import Archive from '@lucide/svelte/icons/archive'`.
-- **Widths.** Under 600 px the navigation is at the bottom, a panel or a menu is
-  a sheet, and controls are 44 px tall instead of 38 px.
+- **Widths.** Under 600 px the navigation is at the bottom, after the page in
+  the document too, a panel or a menu is a sheet, and controls are 44 px tall
+  instead of 38 px.
 - **Navigation.** The layout gives `Nav` the screens that exist: add a new one
   to its `items`.
 - **Style attributes.** The Content-Security-Policy has no `style-src`, so there

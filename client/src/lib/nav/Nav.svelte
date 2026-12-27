@@ -1,4 +1,4 @@
-<!-- One bar: on top from 600 px, at the bottom of the window below. -->
+<!-- One bar: on top from 600 px, at the bottom of the window below, where the layout puts it after the page. -->
 <script lang="ts">
 	import type { Component } from 'svelte';
 	import Moon from '@lucide/svelte/icons/moon';
@@ -89,12 +89,10 @@
 	}
 
 	@media (max-width: 599.98px) {
-		/* Last in the layout's column, so that it never covers the end of the page. */
 		header {
 			position: sticky;
 			z-index: 5;
 			bottom: 0;
-			order: 1;
 			padding: 0.25rem 0.5rem calc(0.25rem + env(safe-area-inset-bottom));
 			border-top: 1px solid var(--line);
 		}
