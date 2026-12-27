@@ -1,0 +1,129 @@
+//! What the clients read of the stored mails: a filtered list across every
+//! account, and the folders it can be filtered on.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use domain::{AccountId, Category, EmailAddress, FolderPath, Location, MailId, TagKey};
+
+use crate::RepositoryError;
+
+/// The page size of the mail list when the client names none.
+pub const MAIL_PAGE_DEFAULT: u16 = 50;
+/// The largest page of the mail list.
+pub const MAIL_PAGE_MAX: u16 = 200;
+/// The characters of the text a listed mail carries.
+pub const PREVIEW_MAX_CHARS: usize = 200;
+
+/// A tag to keep, or the mails that have none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TagFilter {
+    Key(TagKey),
+    /// Without a category, or with one the classifier could not name.
+    Untagged,
+}
+
+/// Where a page starts: strictly after this mail, in the list's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MailPosition {
+    pub received_at: DateTime<Utc>,
+    pub id: MailId,
+}
+
+/// Which mails to list. `locations` and `folders` widen together, the
+/// values of `accounts` and of `tags` widen among themselves, and
+/// everything else narrows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailListQuery {
+    /// Without a location nor a folder: everything but trash, sent and
+    /// junk. A `Location::Folder` belongs in `folders`.
+    pub locations: Vec<Location>,
+    /// User folders, their subfolders included, whatever the case.
+    pub folders: Vec<(AccountId, FolderPath)>,
+    pub accounts: Vec<AccountId>,
+    pub tags: Vec<TagFilter>,
+    /// Only the mails known to be unread.
+    pub unread: bool,
+    pub locked: bool,
+    /// Only the mails missing from their mailbox.
+    pub gone: bool,
+    /// Leaves out the `spam` tag and what is flagged as phishing.
+    pub hide_spam: bool,
+    /// Received at or after.
+    pub since: Option<DateTime<Utc>>,
+    /// Received strictly before.
+    pub until: Option<DateTime<Utc>>,
+    pub before: Option<MailPosition>,
+    /// 1 to [`MAIL_PAGE_MAX`].
+    pub limit: u16,
+}
+
+impl Default for MailListQuery {
+    fn default() -> Self {
+        MailListQuery {
+            locations: Vec::new(),
+            folders: Vec::new(),
+            accounts: Vec::new(),
+            tags: Vec::new(),
+            unread: false,
+            locked: false,
+            gone: false,
+            hide_spam: false,
+            since: None,
+            until: None,
+            before: None,
+            limit: MAIL_PAGE_DEFAULT,
+        }
+    }
+}
+
+/// A mail as a list shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailSummary {
+    pub id: MailId,
+    pub account: AccountId,
+    pub received_at: DateTime<Utc>,
+    pub sender: Option<EmailAddress>,
+    pub sender_name: Option<String>,
+    pub recipients: Vec<EmailAddress>,
+    pub subject: String,
+    pub location: Location,
+    /// Sent by the user, wherever it sits.
+    pub sent: bool,
+    /// `None` when it was never classified.
+    pub category: Option<Category>,
+    pub is_phishing: bool,
+    /// `None` when the server does not know.
+    pub is_read: Option<bool>,
+    pub locked: bool,
+    pub gone: bool,
+    pub summary: Option<String>,
+    /// The start of the text, at most [`PREVIEW_MAX_CHARS`] characters.
+    pub preview: String,
+}
+
+/// A page of the list: newest first, then the highest id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MailListPage {
+    pub items: Vec<MailSummary>,
+    /// The mails that match, on every page.
+    pub total: u64,
+    /// `None` on the last page.
+    pub next: Option<MailPosition>,
+}
+
+/// A user folder that holds at least one mail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailFolder {
+    pub account: AccountId,
+    pub path: FolderPath,
+}
+
+/// The reads of the mail screens. An account being removed never shows.
+#[async_trait]
+pub trait MailQueries: Send + Sync {
+    async fn list(&self, query: &MailListQuery) -> Result<MailListPage, RepositoryError>;
+
+    /// By account, then by path; the mails missing from their mailbox do
+    /// not count.
+    async fn folders(&self) -> Result<Vec<MailFolder>, RepositoryError>;
+}

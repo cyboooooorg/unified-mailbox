@@ -36,7 +36,7 @@ fn category_code(category: &Category) -> &str {
 }
 
 /// The category read back from its stored code.
-fn category_from_code(code: &str) -> Result<Category, RepositoryError> {
+pub(crate) fn category_from_code(code: &str) -> Result<Category, RepositoryError> {
     if code == TagKey::RESERVED {
         return Ok(Category::Unknown);
     }

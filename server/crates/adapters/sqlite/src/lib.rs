@@ -8,6 +8,7 @@ mod devices;
 #[cfg(test)]
 mod fts_tests;
 mod jobs;
+mod mail_queries;
 mod mails;
 mod resync;
 #[cfg(test)]

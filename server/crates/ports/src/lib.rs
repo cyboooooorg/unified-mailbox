@@ -9,6 +9,8 @@
 //! - [`classifier_spend`]: [`ClassifierSpendRepository`], the classifier's
 //!   monthly spend.
 //! - [`clock`]: [`Clock`], the current time.
+//! - [`mail_queries`]: [`MailQueries`], the mails and folders as the clients
+//!   list them.
 //! - [`mails`]: [`MailRepository`], the mail processed and its decision.
 //! - [`mail_provider`]: [`MailProvider`], one mailbox, with its connectors
 //!   and errors.
@@ -35,6 +37,7 @@ pub mod devices;
 pub mod events;
 pub mod jobs;
 pub mod mail_provider;
+pub mod mail_queries;
 pub mod mails;
 pub mod resync;
 pub mod secret;
@@ -54,6 +57,7 @@ pub use devices::*;
 pub use events::*;
 pub use jobs::*;
 pub use mail_provider::*;
+pub use mail_queries::*;
 pub use mails::*;
 pub use resync::*;
 pub use secret::*;
