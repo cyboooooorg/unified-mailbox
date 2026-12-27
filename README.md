@@ -184,11 +184,12 @@ holding JSON tagged by `type`: `job` (a job changed), `device_revoked`
 (reload the device list), `settings_changed` (reload the settings),
 `tags_changed` (reload the tags), `sync_changed` (reload
 `GET /api/v1/sync`), `accounts_changed` (reload the
-accounts), `mails_changed` (reload the lists of mails, at most once a second), `trusted_senders_changed` (reload the
-trusted senders), `classifier_budget` (the monthly classifier budget
-crossed a threshold, `level` is `warning` or `reached`: reload
-`GET /api/v1/classifier/status`) or `resync` (events were missed). A `: ping` comment
-goes out every 15 seconds. The stream ends after a `resync` (the
+accounts), `mails_changed` (reload the lists of mails, at most once a second),
+`trusted_senders_changed` (reload the trusted senders), `classifier_budget`
+(the monthly classifier budget crossed a threshold, `level` is `warning` or
+`reached`: reload `GET /api/v1/classifier/status`) or `resync` (events were
+missed). A `: ping` comment goes out every 15 seconds. The stream ends after a
+`resync` (the
 client reconnects), when its own device is revoked, and when the server
 stops.
 
@@ -938,6 +939,39 @@ goes active (see [#109](https://github.com/cyboooooorg/unified-mailbox/issues/10
 In dry-run, rules, the confirmed-spam purge, muted threads and the user's
 own actions still apply as their features land: they are actions the user
 asked for.
+
+### Mails and folders
+
+The mails of every account, in one list. Both routes, under `/api/v1`, need
+the bearer token:
+
+- `GET /mails` returns `{"items": […], "total": 12, "next_before": "…"}`,
+  newest first, 50 mails at a time (`limit`, up to 200). Pass `next_before`
+  as `before` to get the next page: a mail that arrives meanwhile shifts
+  nothing.
+- `GET /folders` returns the user folders that hold a mail the server knows,
+  as `{"folders": [{"account_id": 1, "path": "Clients/Acme"}]}`. Folders fill
+  up with history indexing, which is off by default.
+
+| Parameter of `/mails` | Keeps |
+| --- | --- |
+| `location` | `inbox`, `archive`, `junk`, `sent` or `trash` |
+| `folder` | `<account id>:<path>`, its subfolders included |
+| `account_id` | The mails of the account |
+| `tag`, `untagged=true` | The mails with the tag, or with none |
+| `unread`, `locked`, `gone` (`=true`) | Only those mails |
+| `hide_spam=true` | All but the `spam` tag and suspected phishing |
+| `since`, `until` | Received from `since`, and before `until` (RFC 3339) |
+
+`location`, `folder`, `account_id` and `tag` may repeat. Values of one group
+widen the list (`location` and `folder` are one group), and groups narrow each
+other. Without a `location` nor a `folder`, the trash, the sent mails and the
+junk are left out.
+
+```bash
+curl -s "$BASE_URL/api/v1/mails?location=inbox&unread=true&hide_spam=true" \
+  -H "Authorization: Bearer $TOKEN"
+```
 
 ### Tags
 

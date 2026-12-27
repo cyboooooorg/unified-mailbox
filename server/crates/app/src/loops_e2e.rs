@@ -226,6 +226,7 @@ async fn env(accounts: usize) -> Env {
         pending: Arc::new(PendingAuthorizations::new()),
         sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
         mails: store.clone(),
+        mail_queries: store.clone(),
         default_mode: Mode::DryRun,
         spam_policy: application::testing::spam_policy(),
         classifier_identity: application::testing::classifier_identity(),

@@ -1624,6 +1624,7 @@ pub(crate) mod tests {
             pending: Arc::new(crate::PendingAuthorizations::new()),
             sleeper: FakeSleeper::new(SleepMode::Never),
             mails: mails.clone(),
+            mail_queries: crate::testing::InMemoryMailQueries::new(),
             default_mode: Mode::Active,
             spam_policy: crate::testing::spam_policy(),
             classifier_identity: crate::testing::classifier_identity(),

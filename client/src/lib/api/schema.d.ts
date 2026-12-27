@@ -260,6 +260,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/folders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lists the user folders of every account that hold at least one mail the
+         *     server knows. The inbox, archive, junk, sent and trash are not listed:
+         *     every account has them.
+         */
+        get: operations["list_mail_folders"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/health": {
         parameters: {
             query?: never;
@@ -303,6 +324,23 @@ export interface paths {
         };
         /** Returns one job, running or finished. */
         get: operations["get_job"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mails": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists the mails of every account, newest first, a page at a time. */
+        get: operations["list_mails"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1023,6 +1061,75 @@ export interface components {
         LanguageUpdateDto: {
             language: components["schemas"]["LanguageDto"];
         };
+        /** @description A mail of the list. */
+        MailDto: {
+            /** Format: int64 */
+            account_id: number;
+            /** @description The path of a user folder, levels separated by `/`. */
+            folder_path: string | null;
+            /** @description No longer found in its mailbox. */
+            gone: boolean;
+            /** Format: int64 */
+            id: number;
+            is_phishing: boolean;
+            /** @description Null when the server does not know: shown as read. */
+            is_read: boolean | null;
+            location: components["schemas"]["MailLocationDto"];
+            locked: boolean;
+            /** @description The start of the text, at most 200 characters. */
+            preview: string;
+            /** Format: date-time */
+            received_at: string;
+            recipients: string[];
+            /** @description Null when the mail names no valid address. */
+            sender: string | null;
+            sender_name: string | null;
+            /** @description Sent by the user: it is never sorted. */
+            sent: boolean;
+            /** @description Whether it was sorted, even when no tag came out of it. */
+            sorted: boolean;
+            /** @description May be empty. */
+            subject: string;
+            /** @description The classifier's summary. */
+            summary: string | null;
+            /** @description The key of its tag; null when it has none. */
+            tag: string | null;
+        };
+        /** @description A user folder that holds at least one mail. */
+        MailFolderDto: {
+            /** Format: int64 */
+            account_id: number;
+            /**
+             * @description Levels separated by `/`; a parent without a mail of its own is only
+             *     named by its subfolders.
+             */
+            path: string;
+        };
+        /** @description The user folders, by account then by path. */
+        MailFoldersDto: {
+            folders: components["schemas"]["MailFolderDto"][];
+        };
+        /**
+         * @description Where a mail sits; `folder` is a user folder, named by `folder_path`.
+         * @enum {string}
+         */
+        MailLocationDto: "inbox" | "archive" | "junk" | "sent" | "trash" | "folder";
+        /** @description A page of the list, newest first. */
+        MailPageDto: {
+            items: components["schemas"]["MailDto"][];
+            /** @description Pass it as `before` to get the next page; null on the last page. */
+            next_before: string | null;
+            /**
+             * Format: int64
+             * @description How many mails match, on every page.
+             */
+            total: number;
+        };
+        /**
+         * @description A place every account has, to filter on.
+         * @enum {string}
+         */
+        MailScopeDto: "inbox" | "archive" | "junk" | "sent" | "trash";
         /**
          * @description How the server treats mail: `dry_run` changes nothing in the mailboxes
          *     except actions the user asked for, `active` applies the decided actions.
@@ -1990,6 +2097,44 @@ export interface operations {
             };
         };
     };
+    list_mail_folders: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The folders */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailFoldersDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     get_health: {
         parameters: {
             query?: never;
@@ -2080,6 +2225,85 @@ export interface operations {
             };
             /** @description Unknown job */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_mails: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Without a `location` nor a `folder`: every place but the trash, the
+                 *     sent mails and the junk.
+                 */
+                location?: components["schemas"]["MailScopeDto"][];
+                /**
+                 * @description `<account id>:<path>`, as `GET /folders` gives them; subfolders are
+                 *     included, and the case is ignored.
+                 */
+                folder?: string[];
+                account_id?: number[];
+                /** @description Keys of tags. */
+                tag?: string[];
+                /** @description The mails that have no tag. */
+                untagged?: boolean;
+                /** @description Only the unread mails. */
+                unread?: boolean;
+                /** @description Only the locked mails. */
+                locked?: boolean;
+                /** @description Only the mails no longer found in their mailbox. */
+                gone?: boolean;
+                /** @description Leaves out the mails tagged `spam` or flagged as phishing. */
+                hide_spam?: boolean;
+                /** @description Received at or after this time (RFC 3339). */
+                since?: string;
+                /** @description Received before this time (RFC 3339), excluded. */
+                until?: string;
+                /** @description The `next_before` of the previous page. */
+                before?: string;
+                /** @description Page size, 1 to 200; 50 when absent. */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of the mails that match */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailPageDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unknown location, malformed folder, tag, date or cursor, or `limit` outside 1..200 */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

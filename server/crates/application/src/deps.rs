@@ -13,7 +13,7 @@ use crate::mail::MailConnectors;
 use crate::sync::SyncRuntime;
 use ports::{
     AccountRepository, AuditLog, ClassifierSpendRepository, Clock, DeviceRepository, EventBus,
-    JobRepository, KnownSenders, MailRepository, ResyncRepository, SecretGenerator,
+    JobRepository, KnownSenders, MailQueries, MailRepository, ResyncRepository, SecretGenerator,
     SettingsRepository, Sleeper, SyncStateRepository, SyncWaker, TagRepository,
     TrustedSenderRepository,
 };
@@ -53,6 +53,8 @@ pub struct Deps {
     pub sleeper: Arc<dyn Sleeper>,
     /// The mails processed, with the decision taken for each.
     pub mails: Arc<dyn MailRepository>,
+    /// The mails and folders as the clients list them.
+    pub mail_queries: Arc<dyn MailQueries>,
     /// The mode when none is stored, from `DRY_RUN`. Use cases read the
     /// current mode per call through `EffectiveMode`, not this field.
     pub default_mode: Mode,

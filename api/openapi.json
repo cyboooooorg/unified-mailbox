@@ -936,6 +936,44 @@
         }
       }
     },
+    "/api/v1/folders": {
+      "get": {
+        "summary": "Lists the user folders of every account that hold at least one mail the\nserver knows. The inbox, archive, junk, sent and trash are not listed:\nevery account has them.",
+        "operationId": "list_mail_folders",
+        "responses": {
+          "200": {
+            "description": "The folders",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailFoldersDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/health": {
       "get": {
         "summary": "Liveness probe; needs no token.",
@@ -1037,6 +1075,190 @@
           },
           "404": {
             "description": "Unknown job",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mails": {
+      "get": {
+        "summary": "Lists the mails of every account, newest first, a page at a time.",
+        "operationId": "list_mails",
+        "parameters": [
+          {
+            "name": "location",
+            "in": "query",
+            "description": "Without a `location` nor a `folder`: every place but the trash, the\nsent mails and the junk.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/MailScopeDto"
+              }
+            }
+          },
+          {
+            "name": "folder",
+            "in": "query",
+            "description": "`<account id>:<path>`, as `GET /folders` gives them; subfolders are\nincluded, and the case is ignored.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "name": "account_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "format": "int64"
+              }
+            }
+          },
+          {
+            "name": "tag",
+            "in": "query",
+            "description": "Keys of tags.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "name": "untagged",
+            "in": "query",
+            "description": "The mails that have no tag.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "unread",
+            "in": "query",
+            "description": "Only the unread mails.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "locked",
+            "in": "query",
+            "description": "Only the locked mails.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "gone",
+            "in": "query",
+            "description": "Only the mails no longer found in their mailbox.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "hide_spam",
+            "in": "query",
+            "description": "Leaves out the mails tagged `spam` or flagged as phishing.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "description": "Received at or after this time (RFC 3339).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "description": "Received before this time (RFC 3339), excluded.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "The `next_before` of the previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 200; 50 when absent.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 200,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of the mails that match",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailPageDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unknown location, malformed folder, tag, date or cursor, or `limit` outside 1..200",
             "content": {
               "application/json": {
                 "schema": {
@@ -3192,6 +3414,206 @@
             "$ref": "#/components/schemas/LanguageDto"
           }
         }
+      },
+      "MailDto": {
+        "type": "object",
+        "description": "A mail of the list.",
+        "required": [
+          "id",
+          "account_id",
+          "received_at",
+          "sender",
+          "sender_name",
+          "recipients",
+          "subject",
+          "location",
+          "folder_path",
+          "sent",
+          "tag",
+          "sorted",
+          "is_phishing",
+          "is_read",
+          "locked",
+          "gone",
+          "summary",
+          "preview"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "folder_path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The path of a user folder, levels separated by `/`."
+          },
+          "gone": {
+            "type": "boolean",
+            "description": "No longer found in its mailbox."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "is_phishing": {
+            "type": "boolean"
+          },
+          "is_read": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Null when the server does not know: shown as read."
+          },
+          "location": {
+            "$ref": "#/components/schemas/MailLocationDto"
+          },
+          "locked": {
+            "type": "boolean"
+          },
+          "preview": {
+            "type": "string",
+            "description": "The start of the text, at most 200 characters."
+          },
+          "received_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "recipients": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sender": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Null when the mail names no valid address."
+          },
+          "sender_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sent": {
+            "type": "boolean",
+            "description": "Sent by the user: it is never sorted."
+          },
+          "sorted": {
+            "type": "boolean",
+            "description": "Whether it was sorted, even when no tag came out of it."
+          },
+          "subject": {
+            "type": "string",
+            "description": "May be empty."
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The classifier's summary."
+          },
+          "tag": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The key of its tag; null when it has none."
+          }
+        }
+      },
+      "MailFolderDto": {
+        "type": "object",
+        "description": "A user folder that holds at least one mail.",
+        "required": [
+          "account_id",
+          "path"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "path": {
+            "type": "string",
+            "description": "Levels separated by `/`; a parent without a mail of its own is only\nnamed by its subfolders."
+          }
+        }
+      },
+      "MailFoldersDto": {
+        "type": "object",
+        "description": "The user folders, by account then by path.",
+        "required": [
+          "folders"
+        ],
+        "properties": {
+          "folders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MailFolderDto"
+            }
+          }
+        }
+      },
+      "MailLocationDto": {
+        "type": "string",
+        "description": "Where a mail sits; `folder` is a user folder, named by `folder_path`.",
+        "enum": [
+          "inbox",
+          "archive",
+          "junk",
+          "sent",
+          "trash",
+          "folder"
+        ]
+      },
+      "MailPageDto": {
+        "type": "object",
+        "description": "A page of the list, newest first.",
+        "required": [
+          "items",
+          "total",
+          "next_before"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MailDto"
+            }
+          },
+          "next_before": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass it as `before` to get the next page; null on the last page."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many mails match, on every page.",
+            "minimum": 0
+          }
+        }
+      },
+      "MailScopeDto": {
+        "type": "string",
+        "description": "A place every account has, to filter on.",
+        "enum": [
+          "inbox",
+          "archive",
+          "junk",
+          "sent",
+          "trash"
+        ]
       },
       "ModeDto": {
         "type": "string",

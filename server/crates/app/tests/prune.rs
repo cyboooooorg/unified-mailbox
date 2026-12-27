@@ -144,6 +144,7 @@ async fn env() -> Env {
         pending: Arc::new(PendingAuthorizations::new()),
         sleeper: FakeSleeper::new(SleepMode::Never),
         mails: store.clone(),
+        mail_queries: application::testing::InMemoryMailQueries::new(),
         default_mode: Mode::Active,
         spam_policy: application::testing::spam_policy(),
         classifier_identity: application::testing::classifier_identity(),

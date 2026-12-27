@@ -434,6 +434,51 @@ impl EventBus for RecordingBus {
     }
 }
 
+/// A [`MailQueries`](ports::MailQueries) that answers what it is given and
+/// records the queries.
+#[derive(Debug, Default)]
+pub struct InMemoryMailQueries {
+    page: Mutex<ports::MailListPage>,
+    folders: Mutex<Vec<ports::MailFolder>>,
+    queries: Mutex<Vec<ports::MailListQuery>>,
+}
+
+impl InMemoryMailQueries {
+    pub fn new() -> std::sync::Arc<InMemoryMailQueries> {
+        std::sync::Arc::default()
+    }
+
+    /// The page every later `list` returns.
+    pub fn set_page(&self, page: ports::MailListPage) {
+        *self.page.lock().unwrap() = page;
+    }
+
+    /// The folders every later `folders` returns.
+    pub fn set_folders(&self, folders: Vec<ports::MailFolder>) {
+        *self.folders.lock().unwrap() = folders;
+    }
+
+    /// The queries received, in order.
+    pub fn queries(&self) -> Vec<ports::MailListQuery> {
+        self.queries.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ports::MailQueries for InMemoryMailQueries {
+    async fn list(
+        &self,
+        query: &ports::MailListQuery,
+    ) -> Result<ports::MailListPage, RepositoryError> {
+        self.queries.lock().unwrap().push(query.clone());
+        Ok(self.page.lock().unwrap().clone())
+    }
+
+    async fn folders(&self) -> Result<Vec<ports::MailFolder>, RepositoryError> {
+        Ok(self.folders.lock().unwrap().clone())
+    }
+}
+
 /// A [`SyncWaker`](ports::SyncWaker) that counts its wakes.
 #[derive(Debug, Default)]
 pub struct RecordingWaker(std::sync::atomic::AtomicUsize);

@@ -38,7 +38,8 @@ or shown twice between pages, a read state that flips back by itself.
 | `location` (repeatable) | `inbox`, `archive`, `junk`, `sent`, `trash` |
 | `folder` (repeatable) | `<account id>:<path>`, its subfolders included |
 | `account_id` (repeatable) | Those accounts |
-| `tag` (repeatable) | Tag keys; `none` is a mail without a tag, or with an unknown one |
+| `tag` (repeatable) | Tag keys |
+| `untagged` | When true, the mails without a tag, or with an unknown one |
 | `unread`, `locked`, `gone` | When true, only those mails |
 | `hide_spam` | When true, leaves out the spam tag and what is flagged as phishing |
 | `since`, `until` | `since` <= received < `until`, RFC 3339 |
@@ -46,7 +47,7 @@ or shown twice between pages, a read state that flips back by itself.
 | `limit` | 1 to 200, 50 when absent |
 
 - `location` and `folder` widen together. Without either: everything except
-  trash, sent and junk. Tags widen among themselves, and accounts too.
+  trash, sent and junk. Tags widen among themselves, `untagged` included, and accounts too.
   Everything else narrows.
 - `hide_spam` hides exactly what it says; the client decides when to send it.
 - Newest first, then the highest id.

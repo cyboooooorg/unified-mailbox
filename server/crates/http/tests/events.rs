@@ -250,6 +250,7 @@ fn deps_over(h: &Harness, devices: Arc<InMemoryDevices>) -> Deps {
         pending: std::sync::Arc::new(application::PendingAuthorizations::new()),
         sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
         mails: application::testing::InMemoryMails::new(),
+        mail_queries: application::testing::InMemoryMailQueries::new(),
         default_mode: domain::Mode::DryRun,
         spam_policy: application::testing::spam_policy(),
         classifier_identity: application::testing::classifier_identity(),

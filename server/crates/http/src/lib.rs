@@ -14,6 +14,7 @@ mod events;
 mod extract;
 mod health;
 mod jobs;
+mod mails;
 mod oauth;
 mod senders;
 mod settings;
@@ -68,6 +69,12 @@ pub use state::AppState;
         audit::ActorKindDto,
         audit::ResourceDto,
         audit::AuditActionDto,
+        mails::MailPageDto,
+        mails::MailDto,
+        mails::MailLocationDto,
+        mails::MailScopeDto,
+        mails::MailFoldersDto,
+        mails::MailFolderDto,
         tags::TagDto,
         tags::TagCreateDto,
         tags::TagUpdateDto,
@@ -126,6 +133,7 @@ fn api() -> OpenApiRouter<AppState> {
             .merge(tags::routes())
             .merge(senders::routes())
             .merge(audit::routes())
+            .merge(mails::routes())
             .merge(accounts::routes())
             .merge(sync::routes())
             .merge(events::routes()),

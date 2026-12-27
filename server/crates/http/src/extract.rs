@@ -76,6 +76,24 @@ where
     }
 }
 
+/// [`ApiQuery`] for parameters that repeat (`tag=a&tag=b`), read as a `Vec`.
+pub struct ApiQueryMany<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for ApiQueryMany<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        axum_extra::extract::Query::<T>::from_request_parts(parts, state)
+            .await
+            .map(|axum_extra::extract::Query(value)| ApiQueryMany(value))
+            .map_err(|_| ApiError::new(ErrorCode::InvalidRequest, "invalid query string"))
+    }
+}
+
 /// `axum::extract::Query` whose rejection is a 422 `invalid_request`.
 pub struct ApiQuery<T>(pub T);
 
