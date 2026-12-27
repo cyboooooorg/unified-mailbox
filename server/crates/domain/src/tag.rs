@@ -72,7 +72,7 @@ pub fn default_tags() -> Vec<Tag> {
 }
 
 /// Key of the spam tag, which can be renamed but never deleted.
-const SPAM_KEY: &str = "spam";
+pub(crate) const SPAM_KEY: &str = "spam";
 
 /// The stable identifier of a tag: lowercase ASCII words joined by `-`.
 ///
