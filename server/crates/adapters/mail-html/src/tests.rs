@@ -622,6 +622,30 @@ mod rest {
         );
     }
 
+    /// `light-dark()` and `CanvasText` follow the `color-scheme` property.
+    #[test]
+    fn the_mail_cannot_choose_a_dark_color_scheme() {
+        for name in [
+            "color-scheme",
+            "COLOR-Scheme",
+            r"\63 olor-scheme",
+            r"color\-sch\000065me",
+        ] {
+            assert_eq!(
+                shown(&format!(
+                    "<style>:root{{{name}:dark}}p{{a:b;{name} : light dark}}</style>\
+                     <p style='{name}:dark;color:CanvasText'>x</p>"
+                )),
+                "<style>:root{no-scheme:dark}p{a:b;no-scheme : light dark}</style>\
+                 <p style=\"no-scheme:dark;color:CanvasText\">x</p>",
+                "{name}"
+            );
+        }
+        // A longer name is not the property.
+        let other = "<style>.my-color-scheme,.color-scheme-a,.é-color-scheme{a:b}</style>x";
+        assert_eq!(shown(other), other);
+    }
+
     #[test]
     fn a_style_sheet_cannot_let_markup_out() {
         for html in [

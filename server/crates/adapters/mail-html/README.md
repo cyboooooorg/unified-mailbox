@@ -53,8 +53,9 @@ nothing in between, the pieces load nothing.
    - an `https:` image gets a number, for 100 addresses at most;
    - a link is never clickable: its real address goes in its `title` and in
      the list of links, 200 at most;
-   - in CSS, `prefers-color-scheme` conditions no longer match and `data:`
-     addresses other than images are disarmed.
+   - in CSS, `prefers-color-scheme` conditions no longer match, the
+     `color-scheme` property is disarmed, and so are the `data:` addresses
+     other than images.
 
 `html5ever` must be the version `ammonia` depends on: update them together.
 

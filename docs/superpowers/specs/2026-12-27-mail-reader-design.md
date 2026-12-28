@@ -198,8 +198,10 @@ barrier; sanitizing is the first of the two.
   `https:` one is numbered, with a source only in the version with images;
   anything else, `http:` first, never loads and leaves its `alt`. SVG is
   refused everywhere.
-- **CSS** is kept, except that its `prefers-color-scheme` rules no longer
-  apply: the mail stays on white, and they could write in white on it. Its
+- **CSS** is kept, except what would follow a dark device, escaped or not: its
+  `prefers-color-scheme` rules no longer apply, and its `color-scheme`
+  properties, which `light-dark()` and `CanvasText` follow, are disarmed. The
+  mail stays on white, and they could write in white on it. Its
   `data:` addresses are the images above or do not load. What else it would
   load is stopped by the policy.
 - **Limits:** 16 MiB read from the mailbox; then 2,000,000 characters, the

@@ -356,27 +356,43 @@ fn link_url(href: &str) -> Option<String> {
     matches!(url.scheme(), "http" | "https" | "mailto").then(|| url.into())
 }
 
-/// Makes the `prefers-color-scheme` conditions of `css` unknown, so that no
-/// rule under them applies: the mail stays on white, and they could write in
-/// white on it.
+/// Keeps the mail on white, where it could write in white for a dark device.
+/// No rule under a `prefers-color-scheme` condition applies any more, and
+/// the `color-scheme` property, which `light-dark()` and `CanvasText`
+/// follow, is unknown.
 fn without_dark_mode(css: &str) -> String {
-    const FEATURE: &str = "prefers-color-scheme";
     let mut out = String::with_capacity(css.len());
-    let mut rest = css;
-    // Every way to write the name starts with one of these.
-    while let Some(at) = rest.find(['p', 'P', '\\']) {
-        let (before, after) = rest.split_at(at);
-        out.push_str(before);
-        if let Some(length) = css_name(after, FEATURE) {
-            out.push_str("no-color-scheme");
-            rest = &after[length..];
-        } else {
-            out.push_str(&after[..1]);
-            rest = &after[1..];
-        }
+    let mut done = 0;
+    // Every way to write the names starts with one of these.
+    while let Some(next) = css[done..].find(['p', 'P', 'c', 'C', '\\']) {
+        let at = done + next;
+        out.push_str(&css[done..at]);
+        let rest = &css[at..];
+        done = at
+            + if let Some(length) = css_name(rest, "prefers-color-scheme") {
+                out.push_str("no-color-scheme");
+                length
+            } else if let Some(length) =
+                css_name(rest, "color-scheme").filter(|length| is_whole_name(css, at, at + length))
+            {
+                out.push_str("no-scheme");
+                length
+            } else {
+                out.push_str(&rest[..1]);
+                1
+            };
     }
-    out.push_str(rest);
+    out.push_str(&css[done..]);
     out
+}
+
+/// Whether what sits in `css` from `start` to `end` is not part of a longer
+/// name, as in `.my-color-scheme`.
+fn is_whole_name(css: &str, start: usize, end: usize) -> bool {
+    let in_name = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | 0x80..);
+    let bytes = css.as_bytes();
+    !bytes[..start].last().is_some_and(in_name)
+        && !bytes.get(end).is_some_and(|b| in_name(b) || *b == b'\\')
 }
 
 /// The length of `name` at the start of `css`, in any case, each letter
