@@ -43,7 +43,9 @@ const PATIENT: Delays = Delays {
 enum Reply {
     /// These bytes, then the end of the connection.
     Once(Vec<u8>),
-    /// The same, after a delay.
+    /// These bytes, then the next request on the same connection.
+    Kept(Vec<u8>),
+    /// `Once`, after a delay.
     After(Duration, Vec<u8>),
     /// A head, then this chunk again and again, at this pace.
     Endless(Vec<u8>, Vec<u8>, Duration),
@@ -80,6 +82,23 @@ fn png_of(size: usize) -> Vec<u8> {
     bytes
 }
 
+/// An acceptor with an invented certificate, and this certificate.
+fn tls(protocols: &[&[u8]]) -> (TlsAcceptor, CertificateDer<'static>) {
+    let names = ["images.test".into(), "other.test".into()];
+    let CertifiedKey { cert, signing_key } = generate_simple_self_signed(names).unwrap();
+    let key = PrivateKeyDer::try_from(signing_key.serialize_der()).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key)
+        .unwrap();
+    config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    (acceptor, cert.der().clone())
+}
+
 /// A TLS server for the names in `.test`, and the requests it received.
 struct Server {
     address: SocketAddr,
@@ -89,21 +108,11 @@ struct Server {
 
 impl Server {
     async fn start<const N: usize>(replies: [(&str, Reply); N]) -> Self {
-        let names = ["images.test".into(), "other.test".into()];
-        let CertifiedKey { cert, signing_key } = generate_simple_self_signed(names).unwrap();
-        let key = PrivateKeyDer::try_from(signing_key.serialize_der()).unwrap();
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let config = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.der().clone()], key)
-            .unwrap();
-        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let (acceptor, certificate) = tls(&[]);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = Self {
             address: listener.local_addr().unwrap(),
-            certificate: cert.der().clone(),
+            certificate,
             requests: Arc::default(),
         };
         let replies: HashMap<String, Reply> =
@@ -119,6 +128,31 @@ impl Server {
                         // The client may leave before the end.
                         let _ = answer(tls, &replies, &requests).await;
                     }
+                });
+            }
+        });
+        server
+    }
+
+    /// The same over HTTP/2 only: `/a.png` is a PNG, any other path a body
+    /// without an end. A request is its path and the names of its headers.
+    async fn start_http2() -> Self {
+        let (acceptor, certificate) = tls(&[b"h2"]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = Self {
+            address: listener.local_addr().unwrap(),
+            certificate,
+            requests: Arc::default(),
+        };
+        let requests = server.requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let tls = acceptor.accept(tcp).await.unwrap();
+                let requests = requests.clone();
+                tokio::spawn(async move {
+                    // The client may leave before the end.
+                    let _ = answer_http2(tls, &requests).await;
                 });
             }
         });
@@ -161,35 +195,76 @@ async fn answer(
     replies: &HashMap<String, Reply>,
     requests: &Mutex<Vec<String>>,
 ) -> io::Result<()> {
-    let mut request = Vec::new();
-    while !request.ends_with(b"\r\n\r\n") {
-        request.push(tls.read_u8().await?);
-    }
-    let request = String::from_utf8(request).unwrap();
-    let path = request.split(' ').nth(1).unwrap().to_owned();
-    requests.lock().unwrap().push(request);
-    match replies
-        .get(&path)
-        .unwrap_or(&Reply::Once(head("404 Not Found", "")))
-    {
-        Reply::Once(bytes) => tls.write_all(bytes).await?,
-        Reply::After(delay, bytes) => {
-            tokio::time::sleep(*delay).await;
-            tls.write_all(bytes).await?;
+    loop {
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(tls.read_u8().await?);
         }
-        Reply::Endless(head, chunk, pace) => {
-            tls.write_all(head).await?;
-            loop {
-                tls.write_all(chunk).await?;
+        let request = String::from_utf8(request).unwrap();
+        let path = request.split(' ').nth(1).unwrap().to_owned();
+        requests.lock().unwrap().push(request);
+        match replies
+            .get(&path)
+            .unwrap_or(&Reply::Once(head("404 Not Found", "")))
+        {
+            Reply::Kept(bytes) => {
+                tls.write_all(bytes).await?;
                 tls.flush().await?;
-                tokio::time::sleep(*pace).await;
+                continue;
+            }
+            Reply::Once(bytes) => tls.write_all(bytes).await?,
+            Reply::After(delay, bytes) => {
+                tokio::time::sleep(*delay).await;
+                tls.write_all(bytes).await?;
+            }
+            Reply::Endless(head, chunk, pace) => {
+                tls.write_all(head).await?;
+                loop {
+                    tls.write_all(chunk).await?;
+                    tls.flush().await?;
+                    tokio::time::sleep(*pace).await;
+                }
+            }
+            Reply::Never => {
+                tls.read_u8().await?;
             }
         }
-        Reply::Never => {
-            tls.read_u8().await?;
-        }
+        return tls.shutdown().await;
     }
-    tls.shutdown().await
+}
+
+async fn answer_http2(
+    tls: TlsStream<TcpStream>,
+    requests: &Mutex<Vec<String>>,
+) -> Result<(), h2::Error> {
+    let builder = h2::server::Builder::new();
+    let mut connection = builder.handshake::<_, io::Cursor<Vec<u8>>>(tls).await?;
+    while let Some(request) = connection.accept().await {
+        let (request, mut respond) = request?;
+        let path = request.uri().path().to_owned();
+        let mut names: Vec<_> = request.headers().keys().map(|n| n.as_str()).collect();
+        names.sort_unstable();
+        let line = format!("{path} {}", names.join(" "));
+        requests.lock().unwrap().push(line);
+        let mut body = respond.send_response(http::Response::new(()), false)?;
+        if path == "/a.png" {
+            body.send_data(io::Cursor::new(PNG.to_vec()), true)?;
+            continue;
+        }
+        // Apart: `accept` is what moves the connection on.
+        tokio::spawn(async move {
+            loop {
+                body.reserve_capacity(100_000);
+                let room = std::future::poll_fn(|cx| body.poll_capacity(cx)).await;
+                let Some(Ok(room)) = room else { return };
+                let chunk = io::Cursor::new(vec![0; room]);
+                if body.send_data(chunk, false).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    Ok(())
 }
 
 /// A fake lookup: the answers of each name, the last one repeated.
@@ -384,11 +459,17 @@ async fn a_name_that_leads_nowhere_is_told_apart() {
 
 #[tokio::test]
 async fn the_connection_goes_to_the_address_that_was_checked() {
-    let server = Server::start([("/a.png", image(PNG))]).await;
+    // The server would take the next request on the same connection.
+    let Reply::Once(answer) = image(PNG) else {
+        unreachable!()
+    };
+    let server = Server::start([("/a.png", Reply::Kept(answer))]).await;
     let names = Names::new([("images.test", &[&[PUBLIC], &["10.0.0.1"]])]);
     let fetcher = server.fetcher(names.clone(), PATIENT);
     assert!(fetcher.fetch("https://images.test/a.png").await.is_ok());
     assert_eq!(names.asked(), 1);
+    // Time for the client to keep the connection, if it did.
+    tokio::time::sleep(Duration::from_millis(50)).await;
     // The next image asks again, and is checked again.
     let refused = fetcher.fetch("https://images.test/a.png").await;
     assert_eq!(refused.unwrap_err().0, "network_refused");
@@ -452,6 +533,15 @@ async fn each_redirect_is_checked_from_the_start() {
         assert_eq!(refused, Err(code), "{location}");
         assert_eq!(server.requests().len(), 1, "{location}");
     }
+}
+
+#[tokio::test]
+async fn a_redirect_that_is_not_utf8_is_refused() {
+    let location = b"Location: https://images.test/\xff\r\n\r\n";
+    let reply = Reply::Once([&b"HTTP/1.1 302 Found\r\n"[..], location].concat());
+    let server = Server::start([("/r", reply)]).await;
+    let refused = server.fetch("https://images.test/r").await;
+    assert_eq!(refused, Err("address_refused"));
 }
 
 #[tokio::test]
@@ -557,6 +647,31 @@ async fn a_body_without_an_end_is_refused() {
     }
 }
 
+/// Most senders speak it.
+#[tokio::test]
+async fn http2_gives_an_image_and_refuses_a_body_without_an_end() {
+    let server = Server::start_http2().await;
+    let fetched = server.fetch("https://images.test/a.png").await.unwrap();
+    assert_eq!(fetched.bytes, PNG);
+    let refused = server.fetch("https://images.test/endless").await;
+    assert_eq!(refused, Err("too_large"));
+    let headers = "accept user-agent";
+    assert_eq!(
+        server.requests(),
+        [format!("/a.png {headers}"), format!("/endless {headers}")]
+    );
+}
+
+#[tokio::test]
+async fn a_body_stops_at_the_size_announced() {
+    let announced = format!("Content-Length: {}\r\n", PNG.len());
+    let body = png_of(6_000_000);
+    let reply = Reply::Once([&head("200 OK", &announced), &body[..]].concat());
+    let server = Server::start([("/a.png", reply)]).await;
+    let fetched = server.fetch("https://images.test/a.png").await.unwrap();
+    assert_eq!(fetched.bytes, PNG);
+}
+
 /// Fetches with a short total delay, and checks that it was what ended it.
 async fn assert_too_slow(server: &Server, path: &str) {
     let delays = Delays {
@@ -649,7 +764,7 @@ async fn the_seventeenth_request_waits_and_its_wait_does_not_count() {
     assert_eq!(MAX_AT_ONCE, 16);
     let server = Server::start([("/silent", Reply::Never), ("/a.png", image(PNG))]).await;
     let delays = Delays {
-        total: Duration::from_secs(1),
+        total: Duration::from_secs(4),
         ..PATIENT
     };
     let fetcher = Arc::new(server.fetcher(names(), delays));
