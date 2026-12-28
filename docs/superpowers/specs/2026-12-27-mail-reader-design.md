@@ -185,26 +185,35 @@ barrier; sanitizing is the first of the two.
 - **Attributes:** presentation (`style`, `class`, `id`, `align`, `valign`,
   `bgcolor`, `color`, `width`, `height`, `border`, `cellpadding`,
   `cellspacing`, `colspan`, `rowspan`, `face`, `size`, `dir`, `lang`), and
-  `alt` and `src` on images. No `on*`, `srcset`, `target`, `ping` nor
+  `alt` and `src` on images. `media` on `style`: without it, rules meant for
+  a phone or a dark screen would apply everywhere. No `on*`, `srcset`, `target`, `ping` nor
   `loading`.
 - **Links:** `href` is removed. An `http:`, `https:` or `mailto:` one goes in
   `links`, and in the `title` of the element. The mail's own `title` is
   removed: in Mailbot it wins, so a sender can show a false address. A host is
   written in its ASCII form (`xn--…`), so that look-alike letters show.
 - **Images:** a `cid:` becomes a `data:` URI; a `data:` one stays if of an
-  allowed type and size (3 MB each, 8 MB in all for both kinds, decoded); an
+  allowed type and size (3 MB each, 8 MB in all for both kinds, decoded, each
+  use counted: a mail may name one image a thousand times); an
   `https:` one is numbered, with a source only in the version with images;
   anything else, `http:` first, never loads and leaves its `alt`. SVG is
   refused everywhere.
 - **CSS** is kept, except that its `prefers-color-scheme` rules no longer
-  apply: the mail stays on white, and they could write in white on it. What it
-  would load is stopped by the policy.
+  apply: the mail stays on white, and they could write in white on it. Its
+  `data:` addresses are the images above or do not load. What else it would
+  load is stopped by the policy.
 - **Limits:** 16 MiB read from the mailbox; then 2,000,000 characters, the
   `data:` images not counted, then cut, with `truncated`. It runs off the
   async threads, two mails at once at most.
 - **Nesting:** more than 1,000 levels counts as no HTML, and the stored text
   shows. The parser's time grows with the square of the depth: 100,000 nested
   `<div>` took it 39 seconds. Browsers stop nesting far below 1,000.
+- **Other costly mails** count as no HTML too: more than 16 MiB of elements
+  once parsed (formatting tags left open are created again in each block, 900
+  of them for every `<div>x</div>`), a long text full of `&` (a million took
+  the serializer 43 seconds), and one second of parsing for the rest.
+- **Logs:** the HTML parser writes the mail in its `debug` and `trace`
+  records, so none of its records is ever written, as for the IMAP library.
 - **Unclosed tags:** an unclosed `<title>` or `<style>` swallows what follows,
   as in a browser. Nothing is recovered: when nothing is left to see, the
   stored text shows instead.

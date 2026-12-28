@@ -130,7 +130,7 @@ from (`server/.env` with the command above) to start.
 | `MS_CLIENT_ID` | unset | Application (client) ID of your Microsoft Entra app registration. Unset or blank: Outlook is disabled and `MS_CLIENT_SECRET` is ignored. See [Connect Outlook](#connect-outlook). |
 | `MS_CLIENT_SECRET` | unset | Client secret value of that registration. Required when `MS_CLIENT_ID` is set. Visible ASCII only (else the server refuses to start). A secret, never logged or quoted in an error. |
 | `BASE_URL` | unset | Public URL of the server, such as `https://box.example-tailnet.ts.net`. Required when `GOOGLE_CLIENT_ID` or `MS_CLIENT_ID` is set, and checked whenever set: `https://`, or `http://` on `localhost` or `127.0.0.1`; no path, query or fragment. Google redirects to `BASE_URL/oauth/google/callback`, Microsoft to `BASE_URL/oauth/microsoft/callback`. |
-| `RUST_LOG` | `info` | Log filter, in [`tracing-subscriber` `EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) syntax, such as `info,sqlite=debug`. Logs go to stderr. The records of the IMAP library are never written, whatever the filter: they hold passwords and mails. |
+| `RUST_LOG` | `info` | Log filter, in [`tracing-subscriber` `EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) syntax, such as `info,sqlite=debug`. Logs go to stderr. The records of the IMAP library and of the HTML parser are never written, whatever the filter: they hold passwords and mails. |
 
 Each later feature adds its variables to this table and to
 `.env.example`.
