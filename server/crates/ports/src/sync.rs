@@ -1,7 +1,7 @@
 //! `SyncStateRepository`: how far each folder of an account is indexed.
 
 use chrono::{DateTime, Utc};
-use domain::{AccountId, SyncFolder};
+use domain::{AccountId, ProviderMailId, SyncFolder};
 
 use crate::devices::RepositoryError;
 
@@ -14,6 +14,22 @@ pub struct SyncState {
     /// The earliest `since` of a pass that deferred mails: the next
     /// listings start no later, so that they reach back to them.
     pub retry_from: Option<DateTime<Utc>>,
+}
+
+/// What a pass left of an inbox it listed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InboxPass {
+    /// Where the listing started.
+    pub since: DateTime<Utc>,
+    /// The listing was not cut.
+    pub complete: bool,
+    /// The listing covers every inbox mail the server indexes, not only
+    /// the recent ones.
+    pub whole: bool,
+    /// Listed, and stored or gone from the mailbox when the pass ended.
+    pub settled: Vec<ProviderMailId>,
+    /// Listed, and not stored when the pass ended.
+    pub left: Vec<ProviderMailId>,
 }
 
 /// The sync state of the synced folders, one row per account and folder.
@@ -43,6 +59,23 @@ pub trait SyncStateRepository: Send + Sync {
         folder: SyncFolder,
         retry_from: Option<DateTime<Utc>>,
     ) -> Result<(), RepositoryError>;
+
+    /// Records which mails of an inbox wait to be stored, after a pass.
+    /// A mail recorded before that this listing should hold and does not
+    /// (it is complete, and is whole or starts no later than the one that
+    /// held the mail) left the inbox, or is too old by now: it no longer
+    /// waits. One the listing does not
+    /// reach still does. True when the number of mails waiting changed; a
+    /// no-op for an account that no longer exists.
+    async fn record_waiting(
+        &self,
+        account: AccountId,
+        pass: &InboxPass,
+    ) -> Result<bool, RepositoryError>;
+
+    /// The inbox mails waiting in every account, except the accounts being
+    /// removed.
+    async fn waiting(&self) -> Result<u64, RepositoryError>;
 }
 
 /// Tells a long run that the server is stopping: it takes no new work

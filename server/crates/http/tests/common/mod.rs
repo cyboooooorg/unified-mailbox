@@ -47,6 +47,7 @@ pub struct Harness {
     pub sync: Arc<application::sync::SyncRuntime>,
     pub mail_queries: Arc<application::testing::InMemoryMailQueries>,
     pub mails: Arc<application::testing::InMemoryMails>,
+    pub sync_state: Arc<application::testing::InMemorySyncState>,
     pub remote: Arc<FakeRemoteImages>,
     pub shutdown: tokio::sync::watch::Sender<bool>,
 }
@@ -216,6 +217,7 @@ fn harness_full(
     let resync = application::testing::InMemoryResync::new();
     let sync: Arc<application::sync::SyncRuntime> = Default::default();
     let mail_queries = application::testing::InMemoryMailQueries::new();
+    let sync_state = application::testing::InMemorySyncState::new();
     let remote = FakeRemoteImages::new();
     let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
     let state = AppState::new(
@@ -252,7 +254,7 @@ fn harness_full(
             spam_policy: application::testing::spam_policy(),
             classifier_identity: application::testing::classifier_identity(),
             mail_failures: Default::default(),
-            sync_state: application::testing::InMemorySyncState::new(),
+            sync_state: sync_state.clone(),
             resync: resync.clone(),
             sync_policy: application::testing::sync_policy(),
             sync: sync.clone(),
@@ -279,6 +281,7 @@ fn harness_full(
         sync,
         mail_queries,
         mails,
+        sync_state,
         remote,
         shutdown,
     };

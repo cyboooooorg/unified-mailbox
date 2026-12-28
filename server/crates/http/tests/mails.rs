@@ -3,12 +3,13 @@ mod common;
 use common::{Harness, at, harness, json, one_mail, pair, send, send_auth, send_with};
 use domain::{AccountId, Category, EmailAddress, FolderPath, Location, MailId, TagKey};
 use ports::{
-    MailDetail, MailFolder, MailListPage, MailListQuery, MailPosition, MailProviderError,
-    MailSummary, TagFilter,
+    MailCounts, MailDetail, MailFolder, MailListPage, MailListQuery, MailPosition,
+    MailProviderError, MailSummary, TagCount, TagFilter,
 };
 use serde_json::json;
 
 const MAILS: &str = "/api/v1/mails";
+const COUNTS: &str = "/api/v1/mails/counts";
 const FOLDERS: &str = "/api/v1/folders";
 
 fn summary() -> MailSummary {
@@ -42,9 +43,9 @@ async fn received(query: &str) -> MailListQuery {
 }
 
 #[tokio::test]
-async fn both_routes_require_a_token() {
+async fn the_routes_require_a_token() {
     let h = harness();
-    for uri in [MAILS, FOLDERS] {
+    for uri in [MAILS, COUNTS, FOLDERS] {
         assert_eq!(send(&h.router, "GET", uri).await.status(), 401, "{uri}");
     }
     assert!(h.mail_queries.queries().is_empty());
@@ -62,7 +63,7 @@ async fn every_parameter_reaches_the_query() {
     let query = received(
         "?location=inbox&location=trash&folder=2:Clients/Acme&folder=3:%C3%89t%C3%A9%3A%20100%25\
          &account_id=2&account_id=3&tag=work&tag=important&untagged=true&unread=true&locked=true\
-         &gone=true&hide_spam=true&since=2026-12-08T09:00:00Z&until=2026-12-08T10:00:00%2B01:00\
+         &gone=true&hide_spam=true&phishing=true&tagged=true&sort_failed=true&since=2026-12-08T09:00:00Z&until=2026-12-08T10:00:00%2B01:00\
          &limit=200",
     )
     .await;
@@ -79,6 +80,9 @@ async fn every_parameter_reaches_the_query() {
             locked: true,
             gone: true,
             hide_spam: true,
+            phishing: true,
+            tagged: true,
+            sort_failed: true,
             since: Some(at(0)),
             until: Some(at(0)),
             before: None,
@@ -119,10 +123,80 @@ async fn each_flag_sets_its_own_filter() {
                 ..none()
             },
         ),
+        (
+            "?phishing=true",
+            MailListQuery {
+                phishing: true,
+                ..none()
+            },
+        ),
+        (
+            "?tagged=true",
+            MailListQuery {
+                tagged: true,
+                ..none()
+            },
+        ),
+        (
+            "?sort_failed=true",
+            MailListQuery {
+                sort_failed: true,
+                ..none()
+            },
+        ),
         ("?unread=false&untagged=false", none()),
     ] {
         assert_eq!(received(query).await, expected, "{query}");
     }
+}
+
+#[tokio::test]
+async fn counts_take_the_filters_of_the_list() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let filters = "location=inbox&unread=true&tag=work&tagged=true&since=2026-12-08T09:00:00Z";
+    for uri in [MAILS, COUNTS] {
+        let res = send_auth(&h.router, "GET", &format!("{uri}?{filters}"), &token).await;
+        assert_eq!(res.status(), 200, "{uri}");
+    }
+    let queries = h.mail_queries.queries();
+    assert!(queries[0].tagged);
+    assert_eq!(queries[0], queries[1]);
+}
+
+#[tokio::test]
+async fn counts_name_each_tag_and_null_for_none() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let res = send_auth(&h.router, "GET", COUNTS, &token).await;
+    assert_eq!(json(res).await, json!({"total": 0, "tags": []}));
+    h.mail_queries.set_counts(MailCounts {
+        total: 5,
+        tags: vec![
+            TagCount {
+                tag: Some(TagKey::from_stored("work").unwrap()),
+                count: 3,
+            },
+            TagCount {
+                tag: None,
+                count: 2,
+            },
+        ],
+    });
+    let res = send_auth(&h.router, "GET", COUNTS, &token).await;
+    assert_eq!(
+        json(res).await,
+        json!({"total": 5, "tags": [{"tag": "work", "count": 3}, {"tag": null, "count": 2}]})
+    );
+}
+
+#[tokio::test]
+async fn counts_refuse_what_the_list_refuses() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let res = send_auth(&h.router, "GET", &format!("{COUNTS}?tag=unknown"), &token).await;
+    assert_eq!(res.status(), 422);
+    assert!(h.mail_queries.queries().is_empty());
 }
 
 #[tokio::test]

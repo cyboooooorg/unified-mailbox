@@ -1289,6 +1289,33 @@
             }
           },
           {
+            "name": "phishing",
+            "in": "query",
+            "description": "Only the mails flagged as phishing.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "tagged",
+            "in": "query",
+            "description": "Only the mails that have a tag.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "sort_failed",
+            "in": "query",
+            "description": "Only the mails without a tag that could not be sorted: the\nclassifier refused or failed, or its budget was spent. A mail too\nold to be sorted is not one of them.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "since",
             "in": "query",
             "description": "Received at or after this time (RFC 3339).",
@@ -1353,6 +1380,217 @@
           },
           "422": {
             "description": "Unknown location, malformed folder, tag, date or cursor, or `limit` outside 1..200",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mails/counts": {
+      "get": {
+        "summary": "Counts the mails that `GET /mails` lists for the same filters, on every\npage (`before` and `limit` change nothing), and by tag.",
+        "operationId": "count_mails",
+        "parameters": [
+          {
+            "name": "location",
+            "in": "query",
+            "description": "Without a `location` nor a `folder`: every place but the trash, the\nsent mails and the junk.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/MailScopeDto"
+              }
+            }
+          },
+          {
+            "name": "folder",
+            "in": "query",
+            "description": "`<account id>:<path>`, as `GET /folders` gives them; subfolders are\nincluded, and the case is ignored.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "name": "account_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "format": "int64"
+              }
+            }
+          },
+          {
+            "name": "tag",
+            "in": "query",
+            "description": "Keys of tags.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "name": "untagged",
+            "in": "query",
+            "description": "The mails that have no tag.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "unread",
+            "in": "query",
+            "description": "Only the unread mails.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "locked",
+            "in": "query",
+            "description": "Only the locked mails.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "gone",
+            "in": "query",
+            "description": "Only the mails no longer found in their mailbox.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "hide_spam",
+            "in": "query",
+            "description": "Leaves out the mails tagged `spam` or flagged as phishing.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "phishing",
+            "in": "query",
+            "description": "Only the mails flagged as phishing.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "tagged",
+            "in": "query",
+            "description": "Only the mails that have a tag.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "sort_failed",
+            "in": "query",
+            "description": "Only the mails without a tag that could not be sorted: the\nclassifier refused or failed, or its budget was spent. A mail too\nold to be sorted is not one of them.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "description": "Received at or after this time (RFC 3339).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "description": "Received before this time (RFC 3339), excluded.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "The `next_before` of the previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 200; 50 when absent.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 200,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "How many mails match",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailCountsDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "As for `GET /mails`",
             "content": {
               "application/json": {
                 "schema": {
@@ -3846,6 +4084,28 @@
           }
         }
       },
+      "MailCountsDto": {
+        "type": "object",
+        "description": "How many mails match.",
+        "required": [
+          "total",
+          "tags"
+        ],
+        "properties": {
+          "tags": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagCountDto"
+            },
+            "description": "The tags that have a mail, most mails first; they add up to `total`."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "MailDetailDto": {
         "type": "object",
         "description": "One mail, as its reader shows it.",
@@ -4533,7 +4793,8 @@
         "required": [
           "paused",
           "running",
-          "next_sync_at"
+          "next_sync_at",
+          "waiting"
         ],
         "properties": {
           "next_sync_at": {
@@ -4551,6 +4812,34 @@
           "running": {
             "type": "boolean",
             "description": "A sync cycle (the incremental passes) is running. A resync round\nrunning on its own does not count."
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The inbox mails found in the mailboxes that are not in the index\nyet, because the classifier is paused or the sync is catching up.\nNo list shows them. `sync_changed` says when it changes.",
+            "minimum": 0
+          }
+        }
+      },
+      "TagCountDto": {
+        "type": "object",
+        "description": "The mails of one tag.",
+        "required": [
+          "tag",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "tag": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The key of the tag; null for the mails without one."
           }
         }
       },

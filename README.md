@@ -330,6 +330,9 @@ sync.
   limit) is not stored: it is read again, however old it gets, until it
   is. While the classifier is paused, nothing new is read, except in
   the inbox when `BACKFILL_DAYS=0` (no inbox mail is asked about).
+- A mail that could not be downloaded is read again while the listings
+  hold it, two days for a mailbox already indexed; then by the next full
+  resync.
 - A provider that is unavailable, or asks to wait, is left alone until
   its time; an account whose credentials no longer work is marked
   `needs_reconnect`, unless it was reconnected during the pass: the new
@@ -520,8 +523,11 @@ sync.
 Four routes, under `/api/v1`, all need the bearer token:
 
 - `GET /sync` returns `paused`, `running` (a sync cycle is under way; a
-  resync round does not count) and `next_sync_at` (`null` while paused
-  or running).
+  resync round does not count), `next_sync_at` (`null` while paused
+  or running) and `waiting`: the inbox mails the server found and
+  could not store yet, because the classifier is paused or the sync is
+  catching up. No list shows them; `sync_changed` says when the number
+  changes.
 - `PUT /sync/paused` with `{"paused": true}` pauses the automatic sync
   for every device, the sync and the resync alike; `false` resumes it
   and runs a sync cycle and a resync round at once. The
@@ -950,6 +956,9 @@ need the bearer token, except the two under `/mail-views`:
   newest first, 50 mails at a time (`limit`, up to 200). Pass `next_before`
   as `before` to get the next page: a mail that arrives meanwhile shifts
   nothing.
+- `GET /mails/counts` takes the same filters and returns how many mails match,
+  in all and by tag: `{"total": 5, "tags": [{"tag": "work", "count": 3},
+  {"tag": null, "count": 2}]}`. `null` is the mails without a tag.
 - `GET /folders` returns the user folders that hold a mail the server knows,
   as `{"folders": [{"account_id": 1, "path": "Clients/Acme"}]}`. Folders fill
   up with history indexing, which is off by default.
@@ -1034,6 +1043,9 @@ hover. How the HTML is sanitized is described in the [README of
 | `tag`, `untagged=true` | The mails with the tag, or with none |
 | `unread`, `locked`, `gone` (`=true`) | Only those mails |
 | `hide_spam=true` | All but the `spam` tag and suspected phishing |
+| `phishing=true` | Only suspected phishing |
+| `tagged=true` | Only the mails with a tag |
+| `sort_failed=true` | Only the mails that could not be sorted: Claude refused or failed, or the budget was spent |
 | `since`, `until` | Received from `since`, and before `until` (RFC 3339) |
 
 `location`, `folder`, `account_id` and `tag` may repeat. Values of one group

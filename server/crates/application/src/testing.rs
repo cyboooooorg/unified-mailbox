@@ -439,6 +439,7 @@ impl EventBus for RecordingBus {
 #[derive(Debug, Default)]
 pub struct InMemoryMailQueries {
     page: Mutex<ports::MailListPage>,
+    counts: Mutex<ports::MailCounts>,
     folders: Mutex<Vec<ports::MailFolder>>,
     queries: Mutex<Vec<ports::MailListQuery>>,
     details: Mutex<Vec<ports::MailDetail>>,
@@ -453,6 +454,11 @@ impl InMemoryMailQueries {
     /// The page every later `list` returns.
     pub fn set_page(&self, page: ports::MailListPage) {
         *self.page.lock().unwrap() = page;
+    }
+
+    /// What every later `counts` returns.
+    pub fn set_counts(&self, counts: ports::MailCounts) {
+        *self.counts.lock().unwrap() = counts;
     }
 
     /// The folders every later `folders` returns.
@@ -497,6 +503,14 @@ impl ports::MailQueries for InMemoryMailQueries {
     ) -> Result<ports::MailListPage, RepositoryError> {
         self.queries.lock().unwrap().push(query.clone());
         Ok(self.page.lock().unwrap().clone())
+    }
+
+    async fn counts(
+        &self,
+        query: &ports::MailListQuery,
+    ) -> Result<ports::MailCounts, RepositoryError> {
+        self.queries.lock().unwrap().push(query.clone());
+        Ok(self.counts.lock().unwrap().clone())
     }
 
     async fn folders(&self) -> Result<Vec<ports::MailFolder>, RepositoryError> {
@@ -5066,9 +5080,12 @@ mod account_fakes_tests {
 }
 
 /// A [`ports::SyncStateRepository`] in memory: the default state until
-/// written, one entry per account and folder.
+/// written, one entry per account and folder. Then the mails waiting.
 #[derive(Debug, Default)]
-pub struct InMemorySyncState(Mutex<HashMap<(AccountId, domain::SyncFolder), ports::SyncState>>);
+pub struct InMemorySyncState(
+    Mutex<HashMap<(AccountId, domain::SyncFolder), ports::SyncState>>,
+    Mutex<HashMap<(AccountId, ProviderMailId), DateTime<Utc>>>,
+);
 
 impl InMemorySyncState {
     pub fn new() -> std::sync::Arc<InMemorySyncState> {
@@ -5124,6 +5141,30 @@ impl ports::SyncStateRepository for InMemorySyncState {
             .or_default()
             .retry_from = retry_from;
         Ok(())
+    }
+
+    async fn record_waiting(
+        &self,
+        account: AccountId,
+        pass: &ports::InboxPass,
+    ) -> Result<bool, RepositoryError> {
+        let mut waiting = self.1.lock().unwrap();
+        let before = waiting.len();
+        waiting.retain(|(owner, id), listed_since| {
+            *owner != account
+                || pass.left.contains(id)
+                || !(pass.settled.contains(id)
+                    || pass.complete && (pass.whole || *listed_since >= pass.since))
+        });
+        for id in &pass.left {
+            let since = waiting.entry((account, id.clone())).or_insert(pass.since);
+            *since = pass.since.max(*since);
+        }
+        Ok(waiting.len() != before)
+    }
+
+    async fn waiting(&self) -> Result<u64, RepositoryError> {
+        Ok(self.1.lock().unwrap().len() as u64)
     }
 }
 

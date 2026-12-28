@@ -10,8 +10,8 @@ use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use domain::{AccountId, Category, FolderPath, Location, MailId, TagKey};
 use ports::{
-    MAIL_PAGE_DEFAULT, MAIL_PAGE_MAX, MailFolder, MailListPage, MailListQuery, MailPosition,
-    MailSummary, TagFilter,
+    MAIL_PAGE_DEFAULT, MAIL_PAGE_MAX, MailCounts, MailFolder, MailListPage, MailListQuery,
+    MailPosition, MailSummary, TagCount, TagFilter,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -249,6 +249,39 @@ impl From<MailListPage> for MailPageDto {
     }
 }
 
+/// The mails of one tag.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TagCountDto {
+    /// The key of the tag; null for the mails without one.
+    #[schema(required = true)]
+    pub tag: Option<String>,
+    pub count: u64,
+}
+
+/// How many mails match.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MailCountsDto {
+    pub total: u64,
+    /// The tags that have a mail, most mails first; they add up to `total`.
+    pub tags: Vec<TagCountDto>,
+}
+
+impl From<MailCounts> for MailCountsDto {
+    fn from(counts: MailCounts) -> Self {
+        MailCountsDto {
+            total: counts.total,
+            tags: counts
+                .tags
+                .into_iter()
+                .map(|TagCount { tag, count }| TagCountDto {
+                    tag: tag.map(|key| key.as_str().to_owned()),
+                    count,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// A position as the opaque `before`: milliseconds, then the id.
 fn cursor(position: MailPosition) -> String {
     format!(
@@ -309,6 +342,17 @@ pub struct MailQueryDto {
     /// Leaves out the mails tagged `spam` or flagged as phishing.
     #[serde(default)]
     pub hide_spam: bool,
+    /// Only the mails flagged as phishing.
+    #[serde(default)]
+    pub phishing: bool,
+    /// Only the mails that have a tag.
+    #[serde(default)]
+    pub tagged: bool,
+    /// Only the mails without a tag that could not be sorted: the
+    /// classifier refused or failed, or its budget was spent. A mail too
+    /// old to be sorted is not one of them.
+    #[serde(default)]
+    pub sort_failed: bool,
     /// Received at or after this time (RFC 3339).
     pub since: Option<DateTime<Utc>>,
     /// Received before this time (RFC 3339), excluded.
@@ -352,6 +396,9 @@ impl MailQueryDto {
             locked: self.locked,
             gone: self.gone,
             hide_spam: self.hide_spam,
+            phishing: self.phishing,
+            tagged: self.tagged,
+            sort_failed: self.sort_failed,
             since: self.since,
             until: self.until,
             before: self
@@ -379,6 +426,25 @@ async fn list_mails(
 ) -> Result<Json<MailPageDto>, ApiError> {
     let page = state.list_mails.execute(query.into_query()?).await?;
     Ok(Json(page.into()))
+}
+
+/// Counts the mails that `GET /mails` lists for the same filters, on every
+/// page (`before` and `limit` change nothing), and by tag.
+#[utoipa::path(get, path = "/mails/counts", operation_id = "count_mails",
+    params(MailQueryDto),
+    responses(
+        (status = 200, description = "How many mails match", body = MailCountsDto),
+        (status = 401, description = "Missing or invalid token", body = ErrorBody),
+        (status = 422, description = "As for `GET /mails`", body = ErrorBody),
+        (status = 500, description = "Internal error", body = ErrorBody),
+    ))]
+async fn count_mails(
+    _: CurrentDevice,
+    State(state): State<AppState>,
+    ApiQueryMany(query): ApiQueryMany<MailQueryDto>,
+) -> Result<Json<MailCountsDto>, ApiError> {
+    let counts = state.count_mails.execute(query.into_query()?).await?;
+    Ok(Json(counts.into()))
 }
 
 /// Reads one mail: its facts and its stored text.
@@ -536,6 +602,7 @@ async fn mark_mails_read(
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_mails))
+        .routes(routes!(count_mails))
         .routes(routes!(get_mail))
         .routes(routes!(list_mail_folders))
         .routes(routes!(mark_mail_read))
