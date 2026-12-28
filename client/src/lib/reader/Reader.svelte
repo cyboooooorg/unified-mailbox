@@ -237,6 +237,8 @@
 	}
 	h1 {
 		overflow-wrap: anywhere;
+		/* It takes the focus so that a screen reader starts here, and is not a control. */
+		outline: none;
 	}
 	.warning,
 	.note {
