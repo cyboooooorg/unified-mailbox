@@ -7,7 +7,10 @@ declare global {
 		// interface Error {}
 		// interface Locals {}
 		// interface PageData {}
-		// interface PageState {}
+		interface PageState {
+			/** The entry before this open mail is the list: closing goes back to it. */
+			fromList?: boolean;
+		}
 		// interface Platform {}
 	}
 

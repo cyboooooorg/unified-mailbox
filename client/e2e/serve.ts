@@ -113,6 +113,20 @@ const API: Record<string, unknown> = {
 	'POST /api/v1/pairing': pairing
 };
 
+/** One mail as `GET /mails/{id}` gives it. */
+function factsOf(mail: Schemas['MailDto']): Schemas['MailDetailDto'] {
+	const { preview, ...rest } = mail;
+	return {
+		...rest,
+		authenticated: true,
+		reason: null,
+		gone_since: null,
+		text: preview,
+		text_truncated: false,
+		formatted: false
+	};
+}
+
 function json(response: ServerResponse, status: number, body: unknown): void {
 	response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
 }
@@ -175,6 +189,12 @@ export async function serve(
 					mark([Number(one[1])], (JSON.parse(body) as Schemas['MarkReadRequest']).read);
 					response.writeHead(204).end();
 				});
+				return;
+			}
+			const mail = /^GET \/api\/v1\/mails\/(\d+)$/.exec(route);
+			const found = mail && mails.find((one) => one.id === Number(mail[1]));
+			if (found) {
+				json(response, 200, factsOf(found));
 				return;
 			}
 			const answer = inbox[route] ?? API[route];

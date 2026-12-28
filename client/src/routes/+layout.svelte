@@ -12,6 +12,7 @@
 	import { session } from '../lib/auth/session.svelte';
 	import { events } from '../lib/events/hub.svelte';
 	import Nav from '../lib/nav/Nav.svelte';
+	import { openMail } from '../lib/reader/address';
 	import { Messages } from '../lib/ui';
 	import { narrow } from '../lib/ui/width.svelte';
 	import type { LayoutProps } from './$types';
@@ -26,6 +27,11 @@
 	const onPairPage = $derived(page.url.pathname === '/pair');
 	// A provider's consent page may come back to a browser that is not paired.
 	const onConsentPage = $derived(page.url.pathname === '/accounts/oauth');
+
+	// On a phone, the actions of an open mail take the place of the navigation.
+	const reading = $derived(
+		page.url.pathname === '/inbox' && openMail(new URLSearchParams(page.url.search)) !== null
+	);
 
 	// Only the screens that exist.
 	const items = $derived([
@@ -70,7 +76,7 @@
 		<div class="page">
 			{@render children()}
 		</div>
-		{#if narrow.current}
+		{#if narrow.current && !reading}
 			{@render nav()}
 		{/if}
 	{/if}

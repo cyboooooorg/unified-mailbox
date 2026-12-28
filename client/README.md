@@ -63,6 +63,7 @@ Run from `client/`:
 - `src/lib/inbox/`: the filters and their address, the list and how it follows
   the server, the row of a mail, the Filters panel, the separator of the two
   panes and the width it keeps.
+- `src/lib/reader/`: the open mail: its address, what loads it, its screen.
 - `src/lib/settings/`: one component per section of Settings.
 - `src/lib/api/`: the typed client, the error messages, the generated types.
 - `src/lib/auth/`: the token store, the session, the device name rules.
@@ -152,14 +153,22 @@ of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
   | `date`, or `from` and `to` | `today`, `7d`, `30d`; days such as `2026-12-24`, both included                  |
   | `spam`                     | `shown`                                                                         |
 
+- **Opening a mail.** The address holds it (`/inbox?mail=<id>`, next to the
+  filters; `src/lib/reader/address.ts`). A click, `Enter` or `o` open a row. The
+  first opening adds an entry to the history, the next mails replace it, so one
+  Back closes. Beside the list, `j` and `k` open the next and previous mails; in
+  one pane the mail takes the place of the list, which stays in the document,
+  and on a phone the navigation leaves its place. The open row stays in the list
+  while it is open, even once read under the "unread" filter.
 - **Following the server.** `mails_changed` is grouped for 800 ms. The list then
   refreshes by itself at its top, with one page loaded and no selection; anywhere
   else it only offers to, and only when what is on screen changed.
 - **Read and unread.** Shown at once, and put back when the mailbox refuses. One
   mail uses `PUT /mails/{id}/read`; a selection is a job, and can be undone for 8
   seconds.
-- **Keyboard.** `j`, `k` and the arrows, `x`, `u`, `Escape` and `?` work while the
-  focus is in the list, which has one stop for Tab.
+- **Keyboard.** `j`, `k`, the arrows, `Enter`, `o`, `x`, `u`, `Escape` and `?`
+  work while the focus is in the list, which has one stop for Tab. From the open
+  mail, `j`, `k`, `u`, `Escape` and `?` work too; the arrows scroll it.
 
 ## API client and session
 

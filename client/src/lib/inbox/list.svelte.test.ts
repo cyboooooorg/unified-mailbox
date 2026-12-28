@@ -500,3 +500,66 @@ describe('marking', () => {
 		expect(states(list).every((read) => read === false)).toBe(true);
 	});
 });
+
+describe('the open mail', () => {
+	const unread = () => ({ unread: true });
+
+	it('stays in its place once read under the unread filter, until it is left', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([3, 2, 1]));
+		await list.open(unread);
+		list.hold(2);
+		await list.mark([2], true);
+		expect(ids()).toEqual([3, 2, 1]);
+		expect(list.items[1].is_read).toBe(true);
+		// The count is the server's.
+		expect(list.total).toBe(2);
+		list.hold(null);
+		expect(ids()).toEqual([3, 1]);
+	});
+
+	it('stays through a refresh that no longer lists it, among the others by date', async () => {
+		const { deps, list, ids } = setup();
+		const at = (id: number) => mail(id, { received_at: `2026-12-0${id}T09:00:00Z` });
+		const listOf = (...some: number[]) => ({ ...page(some), items: some.map(at) });
+		deps.fetchPage.mockResolvedValueOnce(listOf(3, 2, 1)).mockResolvedValue(listOf(5, 3, 1));
+		await list.open(() => ({}));
+		list.hold(2);
+		await list.refresh();
+		expect(ids()).toEqual([5, 3, 2, 1]);
+		await list.refresh();
+		expect(ids()).toEqual([5, 3, 2, 1]);
+		list.hold(3);
+		expect(ids()).toEqual([5, 3, 1]);
+	});
+
+	it('does not offer a refresh because of the mail it holds', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([2, 1])).mockResolvedValue(page([1]));
+		await list.open(unread);
+		list.hold(2);
+		await list.mark([2], true);
+		deps.mayRefresh.mockReturnValue(false);
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(list.outdated).toBe(false);
+	});
+
+	it('does not follow to other filters that do not list it', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([2, 1])).mockResolvedValue(page([1]));
+		await list.open(() => ({}));
+		list.hold(2);
+		await list.open(unread);
+		expect(ids()).toEqual([1]);
+	});
+
+	it('keeps a mail that is held before it shows', async () => {
+		const { deps, list, ids } = setup();
+		list.hold(2);
+		deps.fetchPage.mockResolvedValueOnce(page([2, 1])).mockResolvedValue(page([1]));
+		await list.open(() => ({}));
+		await list.refresh();
+		expect(ids()).toEqual([2, 1]);
+	});
+});

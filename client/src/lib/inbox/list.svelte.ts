@@ -63,11 +63,27 @@ export function createMailList(deps: MailListDeps) {
 	/** Counts the choices taken: a page asked for before one may not know it. */
 	let clock = 0;
 
+	/** The open mail, and its last version seen here: it stays while it is open. */
+	let held: number | null = null;
+	let kept: Mail | null = null;
+
 	const render = () => {
-		items = base.map((mail) => {
+		const chosen = (mail: Mail) => {
 			const choice = sent.get(mail.id);
 			return choice ? { ...mail, is_read: choice.read } : mail;
-		});
+		};
+		const shown = base.map(chosen);
+		const found = base.find((mail) => mail.id === held);
+		if (found) kept = found;
+		else if (kept) {
+			const { id, received_at: at } = kept;
+			// Newest first, as the server lists them.
+			const after = shown.findIndex(
+				(mail) => mail.received_at < at || (mail.received_at === at && mail.id < id)
+			);
+			shown.splice(after < 0 ? shown.length : after, 0, chosen(kept));
+		}
+		items = shown;
 	};
 
 	/** A page, corrected by the choices the server took while it was on its way. */
@@ -143,6 +159,7 @@ export function createMailList(deps: MailListDeps) {
 			const won = new Set(ids.filter((id) => (taken.get(id)?.order ?? 0) < mine));
 			if (outcome) for (const id of won) taken.set(id, { read, order: mine, at: clock });
 			base = base.map((mail) => (won.has(mail.id) ? { ...mail, is_read: read } : mail));
+			if (outcome && kept && won.has(kept.id)) kept = { ...kept, is_read: read };
 			if (outcome && read && query.unread) {
 				const left = base.filter((mail) => !won.has(mail.id) || sent.has(mail.id));
 				total = Math.max(0, total - (base.length - left.length));
@@ -188,6 +205,7 @@ export function createMailList(deps: MailListDeps) {
 		open(from: () => MailQuery): Promise<void> {
 			makeQuery = from;
 			base = [];
+			kept = null;
 			render();
 			total = 0;
 			next = null;
@@ -197,6 +215,13 @@ export function createMailList(deps: MailListDeps) {
 			return load();
 		},
 		refresh: load,
+		/** Keeps the open mail on screen, whatever the server lists; `null` lets it go. */
+		hold(id: number | null): void {
+			if (id === held) return;
+			held = id;
+			kept = null;
+			render();
+		},
 		async more(): Promise<void> {
 			if (next === null || loadingMore || loading) return;
 			const id = latest;
