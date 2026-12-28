@@ -205,7 +205,7 @@ impl OutlookProvider {
             return Err(error);
         }
         for (id, cid, size) in found {
-            if !images.accepts(&cid, size) {
+            if !images.may_request(&cid, size) {
                 continue;
             }
             let mut segments = path.to_vec();
@@ -221,6 +221,7 @@ impl OutlookProvider {
                     }
                 }
                 Err(error @ MailProviderError::Reconnect { .. }) => return Err(error),
+                Err(MailProviderError::Unavailable { .. }) => images.stop_requests(),
                 Err(_) => {}
             }
         }

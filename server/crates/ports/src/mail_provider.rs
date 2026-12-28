@@ -216,6 +216,7 @@ impl fmt::Debug for MailHtml {
 pub struct InlineImages {
     images: Vec<InlineImage>,
     bytes: usize,
+    requests: usize,
 }
 
 impl InlineImages {
@@ -248,6 +249,21 @@ impl InlineImages {
             bytes,
         });
         true
+    }
+
+    /// [`Self::accepts`] for an image that takes a request to read: each
+    /// yes counts, whatever comes of it, and at most
+    /// [`INLINE_IMAGES_MAX`] are given, so that a mail cannot cause
+    /// requests without end.
+    pub fn may_request(&mut self, content_id: &str, size: usize) -> bool {
+        let may = self.requests < INLINE_IMAGES_MAX && self.accepts(content_id, size);
+        self.requests += usize::from(may);
+        may
+    }
+
+    /// No more requests: the service is rate limiting or out.
+    pub fn stop_requests(&mut self) {
+        self.requests = INLINE_IMAGES_MAX;
     }
 
     pub fn into_vec(self) -> Vec<InlineImage> {
@@ -439,7 +455,8 @@ pub trait MailProvider: Send + Sync {
     /// `None` when it has no HTML part. The mailbox is not changed.
     ///
     /// The HTML is cut at [`HTML_MAX_BYTES`] and the images follow the
-    /// limits of [`InlineImages`]; one that cannot be read is left out. A
+    /// limits of [`InlineImages`]; one that cannot be read is left out, and
+    /// after a rate limit or an outage no other is asked for. A
     /// refused credential or a mail gone fails the whole call.
     async fn fetch_html(&self, id: &ProviderMailId) -> Result<Option<MailHtml>, MailProviderError>;
 
@@ -647,6 +664,27 @@ mod tests {
         assert!(!images.accepts("more", 8));
         assert!(!images.add("more", png(8)));
         assert_eq!(images.into_vec().len(), 50);
+    }
+
+    #[test]
+    fn a_mail_has_a_limit_of_image_requests() {
+        let mut images = InlineImages::new();
+        // Refused without a request: they do not count.
+        assert!(!images.may_request("big", INLINE_IMAGE_MAX_BYTES + 1));
+        for i in 0..INLINE_IMAGES_MAX {
+            assert!(images.may_request(&i.to_string(), 8), "{i}");
+        }
+        assert!(!images.may_request("more", 8));
+        // An image that needs no request is still kept.
+        assert!(images.add("here", png(8)));
+    }
+
+    #[test]
+    fn no_image_is_requested_once_stopped() {
+        let mut images = InlineImages::new();
+        images.stop_requests();
+        assert!(!images.may_request("a", 8));
+        assert!(images.add("here", png(8)));
     }
 
     #[test]

@@ -23,6 +23,9 @@ use crate::labels::{LOCK_LABEL, Label, LabelCache, is_own, is_system_id};
 use crate::message::Content;
 use crate::{GmailConnector, message};
 
+/// The most HTML parts of one mail asked for apart; past it the mail is
+/// cut.
+const HTML_REQUESTS_MAX: usize = 50;
 /// Gmail's page size limit for `messages.list`.
 const PAGE_SIZE: usize = 500;
 /// How many ids `tagged` (all its labels together) and `locked_ids`
@@ -376,10 +379,18 @@ impl MailProvider for GmailProvider {
         let parts = message::parts_of(value.get("payload").ok_or_else(unreadable)?);
 
         let mut texts = Vec::new();
+        let (mut requests, mut all_read) = (0, true);
         for part in parts.iter().filter(|part| message::is_html_body(part)) {
             let data = match message::content_of(part) {
                 Some(Content::Here(data)) => data.to_owned(),
-                Some(Content::Apart(attachment)) => self.attachment(id_text, attachment).await?,
+                Some(Content::Apart(_)) if requests == HTML_REQUESTS_MAX => {
+                    all_read = false;
+                    continue;
+                }
+                Some(Content::Apart(attachment)) => {
+                    requests += 1;
+                    self.attachment(id_text, attachment).await?
+                }
                 None => continue,
             };
             texts.extend(message::text_of(part, &data));
@@ -388,7 +399,7 @@ impl MailProvider for GmailProvider {
             return Ok(None);
         }
         let mut html = texts.join("\n");
-        let complete = ports::cut_html(&mut html);
+        let complete = ports::cut_html(&mut html) && all_read;
 
         let referred = domain::referred_cids(&html);
         let mut images = InlineImages::new();
@@ -397,19 +408,22 @@ impl MailProvider for GmailProvider {
             else {
                 continue;
             };
-            if !images.accepts(&cid, message::size_of(part)) {
-                continue;
-            }
+            let size = message::size_of(part);
             let data = match message::content_of(part) {
-                Some(Content::Here(data)) => data.to_owned(),
-                Some(Content::Apart(attachment)) => {
+                Some(Content::Here(data)) if images.accepts(&cid, size) => data.to_owned(),
+                Some(Content::Apart(attachment)) if images.may_request(&cid, size) => {
                     match self.attachment(id_text, attachment).await {
                         Ok(data) => data,
                         Err(error @ MailProviderError::Reconnect { .. }) => return Err(error),
-                        Err(_) => continue,
+                        Err(error) => {
+                            if matches!(error, MailProviderError::Unavailable { .. }) {
+                                images.stop_requests();
+                            }
+                            continue;
+                        }
                     }
                 }
-                None => continue,
+                _ => continue,
             };
             if let Some(bytes) = message::bytes_of(&data) {
                 images.add(&cid, bytes);

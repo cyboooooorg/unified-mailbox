@@ -201,7 +201,8 @@ at 16 MiB (`complete` is then `false`). Only the images the HTML refers to
 by `cid:` come with it: PNG, GIF, JPEG, WebP or BMP told by their first
 bytes, 3 MB each, 8 MB in all, 50 at most. One that breaks a limit, or
 cannot be read, is left out; refused credentials or a mail gone fail the
-call.
+call. At most 50 images are asked for, whatever comes of it, and none
+after a rate limit or an outage.
 
 ## Reception date
 

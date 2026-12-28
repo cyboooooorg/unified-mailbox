@@ -9,7 +9,7 @@ use common::*;
 use domain::{AccountId, ImageKind, Located, Location, MessageKey, ProviderMailId};
 use ports::{FetchedMail, InlineImage, MailConnector, MailHtml, MailProvider, MailProviderError};
 use serde_json::{Value, json as value};
-use wiremock::matchers::{headers, method, path, query_param};
+use wiremock::matchers::{headers, method, path, path_regex, query_param};
 use wiremock::{Mock, ResponseTemplate};
 
 const MESSAGE: &str = include_str!("fixtures/message.json");
@@ -691,4 +691,63 @@ async fn fetch_html_cuts_a_huge_body() {
 
     assert_eq!(mail.html.len(), ports::HTML_MAX_BYTES);
     assert!(!mail.complete);
+}
+
+// --- the requests one mail may cause ---------------------------------------
+
+/// A mail `m1` of 60 images, `a0` to `a59`, all referred to.
+async fn many_images() -> (Env, Arc<dyn MailProvider>) {
+    let html: String = (0..60).map(|i| format!("<img src=cid:{i}@x>")).collect();
+    let (env, provider) = html_mailbox("html", &html).await;
+    let value: Vec<Value> = (0..60)
+        .map(|i| value!({"id": format!("a{i}"), "contentId": format!("{i}@x"), "size": 13}))
+        .collect();
+    mount_attachments(&env, json(200, &value!({ "value": value }).to_string()), 1).await;
+    (env, provider)
+}
+
+async fn mount_any_attachment(env: &Env, response: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path_regex("/attachments/"))
+        .respond_with(response)
+        .mount(&env.server)
+        .await;
+}
+
+async fn attachment_requests(env: &Env) -> usize {
+    let requests = env.server.received_requests().await.unwrap();
+    requests
+        .iter()
+        .filter(|r| r.url.path().contains("/attachments/"))
+        .count()
+}
+
+#[tokio::test]
+async fn fetch_html_requests_at_most_fifty_images() {
+    let svg = value!({"contentBytes": "PHN2Zy8+"}).to_string();
+    // Gone, then not images.
+    for response in [ResponseTemplate::new(404), json(200, &svg)] {
+        let (env, provider) = many_images().await;
+        mount_any_attachment(&env, response).await;
+
+        let mail = html_of(&provider).await.unwrap().unwrap();
+
+        assert_eq!(attachment_requests(&env).await, 50);
+        assert!(mail.images.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn fetch_html_stops_asking_for_images_on_a_rate_limit_or_an_outage() {
+    for status in [429, 503] {
+        let (env, provider) = many_images().await;
+        mount_attachment(&env, "a0", content(), 1).await;
+        mount_any_attachment(&env, ResponseTemplate::new(status)).await;
+
+        let mail = html_of(&provider).await.unwrap().unwrap();
+
+        // The first image, then the three attempts of the second.
+        assert_eq!(attachment_requests(&env).await, 4, "{status}");
+        assert_eq!(mail.images, [image("0@x")]);
+    }
 }

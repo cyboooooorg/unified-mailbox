@@ -13,7 +13,7 @@ use common::*;
 use domain::{AccountId, FolderPath, ImageKind, Located, Location, MessageKey, ProviderMailId};
 use ports::{InlineImage, ListScope, MailConnector, MailHtml, MailProvider, MailProviderError};
 use serde_json::{Value, json};
-use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+use wiremock::matchers::{method, path, path_regex, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const LABELS: &str = include_str!("fixtures/labels.json");
@@ -1955,4 +1955,84 @@ async fn fetch_html_of_a_missing_mail_is_not_found() {
         Err(MailProviderError::NotFound)
     );
     assert_eq!(calls(&env.server, LABELS_PATH).await, 0);
+}
+
+// --- the requests one mail may cause ---------------------------------------
+
+/// A mail of 60 images Gmail gives apart, all referred to, then one in the
+/// message itself.
+fn many_images() -> Value {
+    let html: String = (0..60).map(|i| format!("<img src=cid:{i}@x>")).collect();
+    let html = format!("{html}<img src=cid:here@x>");
+    let mut parts = vec![part("text/html", html.as_bytes())];
+    parts.extend((0..60).map(|i| {
+        let id = format!("a{i}");
+        with_cid(apart("image/png", &id, 8), &format!("{i}@x"))
+    }));
+    parts.push(with_cid(part("image/png", PNG), "here@x"));
+    multipart("multipart/related", parts)
+}
+
+async fn mount_any_attachment(server: &MockServer, response: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path_regex("/attachments/"))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+async fn attachment_requests(server: &MockServer) -> usize {
+    let requests = server.received_requests().await.unwrap();
+    requests
+        .iter()
+        .filter(|r| r.url.path().contains("/attachments/"))
+        .count()
+}
+
+#[tokio::test]
+async fn fetch_html_requests_at_most_fifty_images() {
+    // Gone, then not images.
+    for response in [ResponseTemplate::new(404), attachment(b"<svg/>")] {
+        let (env, provider) = html_mailbox(many_images()).await;
+        mount_any_attachment(&env.server, response).await;
+
+        let mail = html_of(&provider).await.unwrap().unwrap();
+
+        assert_eq!(attachment_requests(&env.server).await, 50);
+        assert_eq!(mail.images, [image("here@x", PNG)]);
+    }
+}
+
+#[tokio::test]
+async fn fetch_html_stops_asking_for_images_on_a_rate_limit_or_an_outage() {
+    for status in [429, 503] {
+        let (env, provider) = html_mailbox(many_images()).await;
+        mount_attachment(&env.server, "a0", attachment(PNG), 1).await;
+        mount_any_attachment(&env.server, ResponseTemplate::new(status)).await;
+
+        let mail = html_of(&provider).await.unwrap().unwrap();
+
+        // The first image, then the three attempts of the second.
+        assert_eq!(attachment_requests(&env.server).await, 4, "{status}");
+        assert_eq!(mail.images, [image("0@x", PNG), image("here@x", PNG)]);
+        assert!(mail.complete);
+    }
+}
+
+#[tokio::test]
+async fn fetch_html_requests_at_most_fifty_html_parts() {
+    for (count, complete) in [(50, true), (60, false)] {
+        let parts = (0..count)
+            .map(|i| apart("text/html", &format!("h{i}"), 4))
+            .chain([part("text/html", b"end")])
+            .collect();
+        let (env, provider) = html_mailbox(multipart("multipart/mixed", parts)).await;
+        mount_any_attachment(&env.server, attachment(b"<br>")).await;
+
+        let mail = html_of(&provider).await.unwrap().unwrap();
+
+        assert_eq!(attachment_requests(&env.server).await, 50, "{count}");
+        assert_eq!(mail.html, format!("{}end", "<br>\n".repeat(50)));
+        assert_eq!(mail.complete, complete, "{count}");
+    }
 }
