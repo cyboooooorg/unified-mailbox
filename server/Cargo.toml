@@ -29,6 +29,7 @@ claude-api = { path = "crates/adapters/claude-api" }
 claude-code = { path = "crates/adapters/claude-code" }
 gmail = { path = "crates/adapters/gmail" }
 outlook = { path = "crates/adapters/outlook" }
+remote-images = { path = "crates/adapters/remote-images" }
 imap-mail = { path = "crates/adapters/imap" }
 http-api = { path = "crates/http" }
 axum = { version = "0.8", features = ["macros"] }
@@ -61,6 +62,7 @@ sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 tempfile = "3"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2"] }
+url = "2"
 wiremock = "0.6"
 dhat = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
