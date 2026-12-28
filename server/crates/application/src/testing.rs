@@ -533,6 +533,66 @@ impl ports::MailSanitizer for PlainSanitizer {
     }
 }
 
+/// A [`RemoteImages`](ports::RemoteImages) that reaches nothing: an address
+/// it was not given is `unreachable`.
+#[derive(Debug, Default)]
+pub struct FakeRemoteImages {
+    /// `None` never answers.
+    images: Mutex<HashMap<String, Option<ports::RemoteImage>>>,
+    asked: Mutex<Vec<String>>,
+    running: std::sync::atomic::AtomicUsize,
+}
+
+impl FakeRemoteImages {
+    pub fn new() -> std::sync::Arc<FakeRemoteImages> {
+        std::sync::Arc::default()
+    }
+
+    pub fn serve(&self, url: &str, image: ports::RemoteImage) {
+        self.images.lock().unwrap().insert(url.into(), Some(image));
+    }
+
+    /// Never answers for `url`.
+    pub fn hang(&self, url: &str) {
+        self.images.lock().unwrap().insert(url.into(), None);
+    }
+
+    /// The addresses asked for, in order.
+    pub fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    /// How many requests are neither answered nor given up.
+    pub fn running(&self) -> usize {
+        self.running.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Counts a request until it is dropped.
+struct Running<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl ports::RemoteImages for FakeRemoteImages {
+    async fn fetch(&self, url: &str) -> Result<ports::RemoteImage, ports::RemoteImageError> {
+        self.asked.lock().unwrap().push(url.to_owned());
+        self.running
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _running = Running(&self.running);
+        let image = self.images.lock().unwrap().get(url).cloned();
+        match image {
+            Some(Some(image)) => Ok(image),
+            Some(None) => futures_util::future::pending().await,
+            None => Err(ports::RemoteImageError("unreachable")),
+        }
+    }
+}
+
 /// A [`SyncWaker`](ports::SyncWaker) that counts its wakes.
 #[derive(Debug, Default)]
 pub struct RecordingWaker(std::sync::atomic::AtomicUsize);

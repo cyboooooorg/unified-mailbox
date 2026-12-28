@@ -978,8 +978,11 @@ neither first seen in junk nor tagged `spam`.
   {
     "document": {
       "url": "/api/v1/mail-views/document?t=…",
+      "url_with_images": "/api/v1/mail-views/document?t=…&images=1",
       "expires_at": "2026-12-28T10:10:00Z"
     },
+    "load_images": false,
+    "remote_images": 12,
     "links": [{ "text": "Our shop", "url": "https://shop.example/" }],
     "truncated": false
   }
@@ -988,14 +991,25 @@ neither first seen in junk nor tagged `spam`.
   `document` is `null` when the mail has no HTML to show: show its text.
   `truncated` tells that the mail was too long and was cut. Asking again
   returns the same document while it has 5 minutes left.
+
+  `remote_images` counts the images the mail points to on the internet, 100 at
+  most. `url` leaves them out; `url_with_images` shows them, and is `null`
+  without any. Loading them tells the sender that the mail was opened: do it
+  when the user asks, or at once when `load_images` is `true`, which means that
+  the sender is trusted and the mail passed DMARC.
 - `GET /mail-views/document?t=…` is that document. It needs no bearer token,
   since an iframe sends none: load it in one with
   `sandbox="allow-same-origin"`, and never with `allow-scripts`. The address
   works for 10 minutes, until the device is revoked, the mail may no longer
   be shown as HTML, or the server restarts; then it answers an empty `404`.
-- `GET /mail-views/image?t=…&n=…` is an image that the mail holds, which the
-  document names itself: 100 of them at most, 3 MB each and 8 MB in all. It
-  works as long as the document. Remote images do not load yet.
+- `GET /mail-views/image?t=…&n=…` is an image of the mail, which the document
+  names itself. It works as long as the document. The mail holds 100 of them at
+  most, 3 MB each and 8 MB in all. The server fetches the remote ones: 5 MB
+  each, over HTTPS and from the public internet only, 4 at once for a mail.
+  Those not received 20 seconds after the first one was asked for answer an
+  empty `404`, until `POST /mails/{id}/view` is called again. The log tells why
+  an image failed, without its address. What is refused is in the
+  [README of `remote-images`](server/crates/adapters/remote-images/README.md).
 
 | Error of `/mails/{id}/view` | When |
 | --- | --- |
@@ -1004,11 +1018,11 @@ neither first seen in junk nor tagged `spam`.
 | `409 mail_missing` | The mailbox no longer has the mail |
 | `503 provider_unavailable` | The mailbox is out of reach, refuses, must be reconnected, or took more than 30 seconds |
 
-In the document no script runs, no link can be clicked and nothing loads from
-the internet: remote images are left out, and only their `alt` text shows. The
-real address of each link is in `links` and shows on hover. How the HTML is
-sanitized is described in the
-[README of `mail-html`](server/crates/adapters/mail-html/README.md).
+In the document no script runs, no link can be clicked and the browser loads
+nothing from the internet: remote images come through the server, or show only
+their `alt` text. The real address of each link is in `links` and shows on
+hover. How the HTML is sanitized is described in the [README of
+`mail-html`](server/crates/adapters/mail-html/README.md).
 
 | Parameter of `/mails` | Keeps |
 | --- | --- |

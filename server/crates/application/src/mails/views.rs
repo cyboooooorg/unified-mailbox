@@ -11,6 +11,8 @@ use domain::{DeviceId, MailId};
 use ports::{CleanMail, SecretGenerator};
 use sha2::{Digest, Sha256};
 
+use super::remote_loads::RemoteLoads;
+
 /// How long a view is served, whether it is used or not.
 const VIEW_TTL: TimeDelta = TimeDelta::minutes(10);
 /// A view with less left is not given again: a new one is made.
@@ -58,6 +60,16 @@ struct View {
     device: DeviceId,
     bytes: usize,
     open: OpenView,
+    remote: Arc<RemoteLoads>,
+}
+
+/// What a token opens.
+pub(crate) struct Found {
+    pub(crate) id: MailId,
+    /// The one the view was given to.
+    pub(crate) device: DeviceId,
+    pub(crate) mail: Arc<CleanMail>,
+    pub(crate) remote: Arc<RemoteLoads>,
 }
 
 /// The views of the process, the oldest first: 32 and 64 MiB at most. A
@@ -77,7 +89,7 @@ impl MailViews {
         device: DeviceId,
         now: DateTime<Utc>,
     ) -> Option<OpenView> {
-        reusable(&self.at(now), id, device, now)
+        reusable(&mut self.at(now), id, device, now)
     }
 
     /// Keeps a view, or gives the one another request of the device kept
@@ -96,7 +108,7 @@ impl MailViews {
             return None;
         }
         let mut views = self.at(now);
-        if let Some(open) = reusable(&views, id, device, now) {
+        if let Some(open) = reusable(&mut views, id, device, now) {
             return Some(open);
         }
         let open = OpenView {
@@ -110,6 +122,7 @@ impl MailViews {
             device,
             bytes,
             open: open.clone(),
+            remote: Arc::new(RemoteLoads::new()),
         });
         while views.len() > VIEWS_MAX
             || views.iter().map(|view| view.bytes).sum::<usize>() > VIEWS_MAX_BYTES
@@ -119,16 +132,16 @@ impl MailViews {
         Some(open)
     }
 
-    /// The view of `token`, with its mail and the device it was given to.
-    pub(crate) fn find(
-        &self,
-        token: &str,
-        now: DateTime<Utc>,
-    ) -> Option<(MailId, DeviceId, Arc<CleanMail>)> {
+    pub(crate) fn find(&self, token: &str, now: DateTime<Utc>) -> Option<Found> {
         let hash = hash(token);
         let views = self.at(now);
         let view = views.iter().find(|view| view.hash == hash)?;
-        Some((view.id, view.device, view.open.mail.clone()))
+        Some(Found {
+            id: view.id,
+            device: view.device,
+            mail: view.open.mail.clone(),
+            remote: view.remote.clone(),
+        })
     }
 
     /// The views still valid; the others are dropped.
@@ -139,18 +152,19 @@ impl MailViews {
     }
 }
 
+/// Given again, a view loads its remote images anew: the reader came back, and
+/// the browser kept none.
 fn reusable(
-    views: &VecDeque<View>,
+    views: &mut VecDeque<View>,
     id: MailId,
     device: DeviceId,
     now: DateTime<Utc>,
 ) -> Option<OpenView> {
-    views
-        .iter()
-        .find(|view| {
-            view.id == id && view.device == device && view.open.expires_at - now >= REUSE_LEFT
-        })
-        .map(|view| view.open.clone())
+    let view = views.iter_mut().find(|view| {
+        view.id == id && view.device == device && view.open.expires_at - now >= REUSE_LEFT
+    })?;
+    view.remote = Arc::new(RemoteLoads::new());
+    Some(view.open.clone())
 }
 
 fn hash(token: &str) -> [u8; 32] {
@@ -223,9 +237,9 @@ mod tests {
         let store = Store::new();
         let view = store.keep(7, 100, t0()).unwrap();
         assert_eq!(view.expires_at, after(10, 0));
-        let (id, device, found) = store.views.find(view.token.as_str(), after(9, 59)).unwrap();
-        assert_eq!((id, device), (MailId::new(7), phone()));
-        assert!(Arc::ptr_eq(&found, &view.mail));
+        let found = store.views.find(view.token.as_str(), after(9, 59)).unwrap();
+        assert_eq!((found.id, found.device), (MailId::new(7), phone()));
+        assert!(Arc::ptr_eq(&found.mail, &view.mail));
         assert!(!store.holds(&view, after(10, 0)));
         // Dropped, not only hidden.
         assert!(!store.holds(&view, t0()));
@@ -243,6 +257,18 @@ mod tests {
     }
 
     #[test]
+    fn the_time_of_the_remote_images_starts_again_when_a_view_is_given_again() {
+        let store = Store::new();
+        let view = store.keep(7, 100, t0()).unwrap();
+        let remote = || store.views.find(view.token.as_str(), t0()).unwrap().remote;
+        let first = remote();
+        assert!(Arc::ptr_eq(&first, &remote()));
+        let again = store.views.reusable(MailId::new(7), phone(), t0());
+        assert_eq!(again.unwrap().token, view.token);
+        assert!(!Arc::ptr_eq(&first, &remote()));
+    }
+
+    #[test]
     fn two_requests_at_once_share_one_view_and_two_devices_do_not() {
         let store = Store::new();
         let first = store.keep(7, 100, t0()).unwrap();
@@ -255,7 +281,7 @@ mod tests {
             .keep(id, laptop(), mail(100), &store.secrets, t0())
             .unwrap();
         assert_ne!(other.token, first.token);
-        let (_, device, _) = store.views.find(other.token.as_str(), t0()).unwrap();
+        let device = store.views.find(other.token.as_str(), t0()).unwrap().device;
         assert_eq!(device, laptop());
         // Near its end a view is made anew, and the old one still served.
         let third = store.keep(7, 100, after(5, 1)).unwrap();

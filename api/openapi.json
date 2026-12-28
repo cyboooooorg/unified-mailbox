@@ -1110,6 +1110,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "images",
+            "in": "query",
+            "description": "`1` for the document with its remote images",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -1134,8 +1143,8 @@
     },
     "/api/v1/mail-views/image": {
       "get": {
-        "summary": "Gives an image that a mail holds, for the document of its view.",
-        "description": "Needs no bearer token but the `t` of the view. Any refusal is the same\nempty 404 as for the document.",
+        "summary": "Gives an image of a mail, for the document of its view.",
+        "description": "One the mail points to on the internet is fetched by this server, 4 at once\nfor a view; those not received 20 seconds after the first one was asked for\nfail, until the view is asked for again.\n\nNeeds no bearer token but the `t` of the view. Any refusal is the same\nempty 404 as for the document.",
         "operationId": "get_mail_image",
         "parameters": [
           {
@@ -1173,7 +1182,7 @@
             }
           },
           "404": {
-            "description": "The document would not show either, or it has no such image; the body is empty"
+            "description": "The document would not show either, it has no such image, or a remote one could not be had; the body is empty"
           }
         },
         "security": [
@@ -4209,6 +4218,8 @@
         "description": "A mail ready to be shown as HTML.",
         "required": [
           "document",
+          "load_images",
+          "remote_images",
           "links",
           "truncated"
         ],
@@ -4223,17 +4234,25 @@
                 "description": "Where the document of a view is.",
                 "required": [
                   "url",
+                  "url_with_images",
                   "expires_at"
                 ],
                 "properties": {
                   "expires_at": {
                     "type": "string",
                     "format": "date-time",
-                    "description": "The address answers 404 from then on: ask for a new view."
+                    "description": "The addresses answer 404 from then on: ask for a new view."
                   },
                   "url": {
                     "type": "string",
                     "description": "Relative to the server. It needs no bearer token: whoever has it can\nread the mail until it expires."
+                  },
+                  "url_with_images": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "The same document with its remote images, which this server fetches:\ntheir senders learn that the mail was opened. Null without any."
                   }
                 }
               }
@@ -4246,6 +4265,15 @@
               "$ref": "#/components/schemas/MailLinkDto"
             },
             "description": "The distinct links, in the order of the mail, 200 at most."
+          },
+          "load_images": {
+            "type": "boolean",
+            "description": "Show `url_with_images` at once, if there is one: the sender is\ntrusted, and the mail passed DMARC."
+          },
+          "remote_images": {
+            "type": "integer",
+            "description": "How many remote images the mail has, 100 at most.",
+            "minimum": 0
           },
           "truncated": {
             "type": "boolean",

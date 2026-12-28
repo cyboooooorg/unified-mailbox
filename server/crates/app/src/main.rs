@@ -179,6 +179,13 @@ async fn main() -> ExitCode {
             password: Some(imap as Arc<dyn PasswordConnector>),
         },
     );
+    let remote_images = match remote_images::HttpRemoteImages::new() {
+        Ok(images) => Arc::new(images),
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
     // Shared by each loop and the waker the use cases call.
     let sync_wake = Arc::new(tokio::sync::Notify::new());
     let resync_wake = Arc::new(tokio::sync::Notify::new());
@@ -211,6 +218,7 @@ async fn main() -> ExitCode {
         )),
         mail_queries: store.clone(),
         sanitizer: Arc::new(mail_html::HtmlSanitizer::new()),
+        remote_images,
         views: Default::default(),
         default_mode,
         spam_policy: config.spam.clone(),
@@ -715,6 +723,7 @@ mod tests {
             mails: application::testing::InMemoryMails::new(),
             mail_queries: application::testing::InMemoryMailQueries::new(),
             sanitizer: std::sync::Arc::new(application::testing::PlainSanitizer),
+            remote_images: application::testing::FakeRemoteImages::new(),
             views: Default::default(),
             default_mode: domain::Mode::DryRun,
             spam_policy: application::testing::spam_policy(),

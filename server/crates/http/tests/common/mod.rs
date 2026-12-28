@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use application::mail::MailConnectors;
 use application::testing::{
-    FakeMailConnector, FakeMailProvider, FakeOAuthConnector, FakePasswordConnector, FixedClock,
-    InMemoryAccounts, InMemoryAudit, InMemoryClassifierSpend, InMemoryDevices, InMemoryJobs,
-    InMemoryKnownSenders, InMemorySettings, InMemoryTags, InMemoryTrustedSenders,
-    ScriptedClassifier, SeqSecrets,
+    FakeMailConnector, FakeMailProvider, FakeOAuthConnector, FakePasswordConnector,
+    FakeRemoteImages, FixedClock, InMemoryAccounts, InMemoryAudit, InMemoryClassifierSpend,
+    InMemoryDevices, InMemoryJobs, InMemoryKnownSenders, InMemorySettings, InMemoryTags,
+    InMemoryTrustedSenders, ScriptedClassifier, SeqSecrets,
 };
 use application::{ClassifierGate, Deps, MailConnectorEntry, UnsavedJobEnds};
 use axum::Router;
@@ -47,7 +47,18 @@ pub struct Harness {
     pub sync: Arc<application::sync::SyncRuntime>,
     pub mail_queries: Arc<application::testing::InMemoryMailQueries>,
     pub mails: Arc<application::testing::InMemoryMails>,
+    pub remote: Arc<FakeRemoteImages>,
     pub shutdown: tokio::sync::watch::Sender<bool>,
+}
+
+/// The timer of `app`: a test pauses the time to wait for nothing.
+struct TokioSleeper;
+
+#[async_trait::async_trait]
+impl ports::Sleeper for TokioSleeper {
+    async fn sleep(&self, duration: Duration) {
+        tokio::time::sleep(duration).await;
+    }
 }
 
 pub fn harness() -> Harness {
@@ -205,6 +216,7 @@ fn harness_full(
     let resync = application::testing::InMemoryResync::new();
     let sync: Arc<application::sync::SyncRuntime> = Default::default();
     let mail_queries = application::testing::InMemoryMailQueries::new();
+    let remote = FakeRemoteImages::new();
     let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
     let state = AppState::new(
         Deps {
@@ -230,10 +242,11 @@ fn harness_full(
             mail,
             accounts: accounts.clone(),
             pending: std::sync::Arc::new(application::PendingAuthorizations::new()),
-            sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
+            sleeper: Arc::new(TokioSleeper),
             mails: mails.clone(),
             mail_queries: mail_queries.clone(),
             sanitizer: Arc::new(mail_html::HtmlSanitizer::new()),
+            remote_images: remote.clone(),
             views: Default::default(),
             default_mode: domain::Mode::DryRun,
             spam_policy: application::testing::spam_policy(),
@@ -266,6 +279,7 @@ fn harness_full(
         sync,
         mail_queries,
         mails,
+        remote,
         shutdown,
     };
     (harness, repo)

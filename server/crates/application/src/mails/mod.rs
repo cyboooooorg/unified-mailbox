@@ -13,6 +13,7 @@ mod mailbox;
 mod mark_read;
 mod open_view;
 mod process_mail;
+mod remote_loads;
 mod views;
 
 pub use announced::*;

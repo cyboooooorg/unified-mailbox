@@ -7,22 +7,22 @@
 //! `default-src 'self'` of the app's own page keeps the iframe on our origin.
 //!
 //! `data:` is not a source either: an SVG hidden in the CSS could freeze the
-//! app. The images a mail holds have an address of their own.
+//! app. The images have an address of their own here, those of the internet
+//! too: this server fetches them.
 //!
 //! An iframe sends no bearer token, so the addresses hold a short-lived one,
 //! for this view only.
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use application::OpenView;
+use application::ShownMail;
 use axum::Json;
 use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use domain::MailId;
-use ports::{CleanMail, MailLink, ViewImage};
+use ports::{CleanMail, MailLink, RepositoryError, ViewImage};
 use serde::Serialize;
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
@@ -60,7 +60,11 @@ pub struct MailDocumentDto {
     /// Relative to the server. It needs no bearer token: whoever has it can
     /// read the mail until it expires.
     pub url: String,
-    /// The address answers 404 from then on: ask for a new view.
+    /// The same document with its remote images, which this server fetches:
+    /// their senders learn that the mail was opened. Null without any.
+    #[schema(required = true)]
+    pub url_with_images: Option<String>,
+    /// The addresses answer 404 from then on: ask for a new view.
     pub expires_at: DateTime<Utc>,
 }
 
@@ -89,26 +93,41 @@ pub struct MailViewDto {
     /// Null when the mail has no HTML to show: show its text.
     #[schema(required = true, inline)]
     pub document: Option<MailDocumentDto>,
+    /// Show `url_with_images` at once, if there is one: the sender is
+    /// trusted, and the mail passed DMARC.
+    pub load_images: bool,
+    /// How many remote images the mail has, 100 at most.
+    pub remote_images: usize,
     /// The distinct links, in the order of the mail, 200 at most.
     pub links: Vec<MailLinkDto>,
     /// The mail was too long, and cut.
     pub truncated: bool,
 }
 
-impl From<Option<OpenView>> for MailViewDto {
-    fn from(view: Option<OpenView>) -> Self {
-        let Some(view) = view else {
+impl From<Option<ShownMail>> for MailViewDto {
+    fn from(shown: Option<ShownMail>) -> Self {
+        let Some(ShownMail { view, load_images }) = shown else {
             return MailViewDto {
                 document: None,
+                load_images: false,
+                remote_images: 0,
                 links: vec![],
                 truncated: false,
             };
         };
+        let images = view.mail.images.iter();
+        let remote_images = images
+            .filter(|image| matches!(image, ViewImage::Remote { .. }))
+            .count();
+        let url = format!("{DOCUMENT_PATH}?t={}", view.token.as_str());
         MailViewDto {
             document: Some(MailDocumentDto {
-                url: format!("{DOCUMENT_PATH}?t={}", view.token.as_str()),
+                url_with_images: (remote_images > 0).then(|| format!("{url}&images=1")),
+                url,
                 expires_at: view.expires_at,
             }),
+            load_images,
+            remote_images,
             links: view.mail.links.iter().map(MailLinkDto::from).collect(),
             truncated: view.mail.truncated,
         }
@@ -155,17 +174,24 @@ async fn open_mail_view(
 /// gave. Any refusal is the same empty 404.
 #[utoipa::path(get, path = "/mail-views/document", operation_id = "get_mail_document",
     security(()),
-    params(("t" = String, Query, description = "The token of the view")),
+    params(
+        ("t" = String, Query, description = "The token of the view"),
+        ("images" = Option<String>, Query, description = "`1` for the document with its remote images"),
+    ),
     responses(
         (status = 200, description = "The document", body = String, content_type = "text/html"),
         (status = 404, description = "Unknown or expired token, revoked device, or a mail that may no longer be shown as HTML; the body is empty"),
     ))]
 async fn get_mail_document(State(state): State<AppState>, RawQuery(query): RawQuery) -> Response {
     let query = query.unwrap_or_default();
-    match view(&state, &query).await {
-        Some((token, mail)) => (
+    let Some(token) = only(&query, "t") else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let remote = only(&query, "images") == Some("1");
+    match or_logged(state.read_mail_view.execute(token).await) {
+        Some(mail) => (
             headers("text/html; charset=utf-8", DOCUMENT_CSP),
-            document(&mail, token),
+            document(&mail, token, remote),
         )
             .into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -178,7 +204,11 @@ async fn get_mail_document(State(state): State<AppState>, RawQuery(query): RawQu
 #[expect(dead_code, reason = "only its schema is used")]
 struct ImageBytes(Vec<u8>);
 
-/// Gives an image that a mail holds, for the document of its view.
+/// Gives an image of a mail, for the document of its view.
+///
+/// One the mail points to on the internet is fetched by this server, 4 at once
+/// for a view; those not received 20 seconds after the first one was asked for
+/// fail, until the view is asked for again.
 ///
 /// Needs no bearer token but the `t` of the view. Any refusal is the same
 /// empty 404 as for the document.
@@ -190,35 +220,26 @@ struct ImageBytes(Vec<u8>);
     ),
     responses(
         (status = 200, description = "The image: PNG, GIF, JPEG, WebP or BMP", body = inline(ImageBytes), content_type = "image/*"),
-        (status = 404, description = "The document would not show either, or it has no such image; the body is empty"),
+        (status = 404, description = "The document would not show either, it has no such image, or a remote one could not be had; the body is empty"),
     ))]
 async fn get_mail_image(State(state): State<AppState>, RawQuery(query): RawQuery) -> Response {
     let query = query.unwrap_or_default();
     let number = only(&query, "n").and_then(image_number);
-    let image = match (number, view(&state, &query).await) {
-        (Some(number), Some((_, mail))) => mail.images.get(number).cloned(),
-        _ => None,
+    let (Some(token), Some(number)) = (only(&query, "t"), number) else {
+        return StatusCode::NOT_FOUND.into_response();
     };
-    match image {
-        Some(ViewImage::Inline { kind, bytes }) => {
-            (headers(kind.mime(), IMAGE_CSP), bytes).into_response()
-        }
-        // The server does not fetch the remote ones yet.
-        Some(ViewImage::Remote { .. }) | None => StatusCode::NOT_FOUND.into_response(),
+    match or_logged(state.read_mail_image.execute(token, number).await) {
+        Some((kind, bytes)) => (headers(kind.mime(), IMAGE_CSP), bytes).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
-/// The view that the `t` of `query` opens, and this token. `None` whatever
-/// the reason.
-async fn view<'q>(state: &AppState, query: &'q str) -> Option<(&'q str, Arc<CleanMail>)> {
-    let token = only(query, "t")?;
-    match state.read_mail_view.execute(token).await {
-        Ok(mail) => Some((token, mail?)),
-        Err(error) => {
-            tracing::error!(%error, "storage error while showing a mail");
-            None
-        }
-    }
+/// `None` whatever the reason: a failure is only told in the logs.
+fn or_logged<T>(read: Result<Option<T>, RepositoryError>) -> Option<T> {
+    read.unwrap_or_else(|error| {
+        tracing::error!(%error, "storage error while showing a mail");
+        None
+    })
 }
 
 /// The value of `key`, given once. Ours hold nothing to decode.
@@ -255,14 +276,15 @@ fn headers(content_type: &'static str, policy: &'static str) -> HeaderMap {
     )
 }
 
-/// The mail between our own tags. Only the images it holds have a source: a
-/// remote one does not load. `token` is the one its view was found by.
-fn document(mail: &CleanMail, token: &str) -> String {
+/// The mail between our own tags. A remote image has a source only when
+/// `remote` asks for it. `token` is the one its view was found by.
+fn document(mail: &CleanMail, token: &str, remote: bool) -> String {
     let mut body = String::new();
     for (at, piece) in mail.pieces.iter().enumerate() {
         body += piece;
         if let Some(&n) = mail.slots.get(at)
-            && let Some(ViewImage::Inline { .. }) = mail.images.get(n)
+            && let Some(image) = mail.images.get(n)
+            && (remote || matches!(image, ViewImage::Inline { .. }))
         {
             body += &format!(" src=\"{IMAGE_PATH}?t={token}&amp;n={n}\"");
         }
@@ -294,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_images_the_mail_holds_have_a_source() {
+    fn a_remote_image_has_a_source_only_when_asked_and_never_its_own() {
         let mail = CleanMail {
             pieces: vec!["<img alt=\"a\"".into(), "><img".into(), ">".into()],
             slots: vec![0, 1],
@@ -310,10 +332,12 @@ mod tests {
             links: vec![],
             truncated: false,
         };
-        let html = document(&mail, "abc");
-        let body =
-            "<body><img alt=\"a\"><img src=\"/api/v1/mail-views/image?t=abc&amp;n=1\"></body>";
-        assert!(html.contains(body), "{html}");
-        assert!(!html.contains("host.test"), "{html}");
+        let source = |n| format!(" src=\"/api/v1/mail-views/image?t=abc&amp;n={n}\"");
+        for (remote, first) in [(false, String::new()), (true, source(0))] {
+            let html = document(&mail, "abc", remote);
+            let body = format!("<body><img alt=\"a\"{first}><img{}></body>", source(1));
+            assert!(html.contains(&body), "{html}");
+            assert!(!html.contains("host.test"), "{html}");
+        }
     }
 }

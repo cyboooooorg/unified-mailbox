@@ -29,6 +29,7 @@ imap-mail.workspace = true
 mail-html.workspace = true
 outlook.workspace = true
 ports.workspace = true
+remote-images.workspace = true
 sqlite.workspace = true
 async-trait.workspace = true
 tokio.workspace = true

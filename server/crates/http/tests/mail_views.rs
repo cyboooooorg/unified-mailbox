@@ -1,12 +1,17 @@
 mod common;
 
+use std::time::Duration;
+
 use axum::body::Body;
 use axum::http::Response;
 use chrono::TimeDelta;
-use common::{HtmlMailbox, harness, html_mailbox, json, pair, send, send_auth, text};
+use common::{HtmlMailbox, harness, html_mailbox, json, pair, send, send_auth, send_with, text};
+use domain::{EmailAddress, ImageKind};
 use http_body_util::BodyExt;
-use ports::MailProviderError;
+use ports::{MailProviderError, RemoteImage};
 use serde_json::json;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
 
 #[tokio::test]
 async fn a_view_gives_its_document_and_the_links() {
@@ -20,7 +25,13 @@ async fn a_view_gives_its_document_and_the_links() {
     assert_eq!(
         body,
         json!({
-            "document": {"url": url, "expires_at": "2026-01-01T00:10:00Z"},
+            "document": {
+                "url": url,
+                "url_with_images": format!("{url}&images=1"),
+                "expires_at": "2026-01-01T00:10:00Z",
+            },
+            "load_images": false,
+            "remote_images": 1,
             "links": [{"text": "you", "url": "https://real.test/a"}],
             "truncated": false,
         })
@@ -35,8 +46,44 @@ async fn a_mail_without_html_has_no_document() {
     assert_eq!(res.status(), 200);
     assert_eq!(
         json(res).await,
-        json!({"document": null, "links": [], "truncated": false})
+        json!({
+            "document": null,
+            "load_images": false,
+            "remote_images": 0,
+            "links": [],
+            "truncated": false,
+        })
     );
+}
+
+#[tokio::test]
+async fn a_mail_without_remote_images_has_no_document_with_them() {
+    let m = html_mailbox().await;
+    m.provider.set_html("m1", &format!("<img src='{PNG_URI}'>"));
+    let body = json(m.open().await).await;
+    assert_eq!(body["document"]["url_with_images"], json!(null));
+    assert_eq!(body["remote_images"], 0);
+}
+
+#[tokio::test]
+async fn images_load_at_once_when_the_sender_is_trusted_and_authenticated() {
+    let m = html_mailbox().await;
+    let bearer = format!("Bearer {}", m.token);
+    let headers = [
+        ("authorization", bearer.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let body = json!({"pattern": "shop.example"}).to_string();
+    let uri = "/api/v1/trusted-senders";
+    let res = send_with(&m.h.router, "POST", uri, &headers, body).await;
+    assert!(res.status().is_success(), "{}", res.status());
+    for authenticated in [false, true] {
+        m.h.mail_queries.edit_detail(m.id, |detail| {
+            detail.mail.sender = Some(EmailAddress::parse("a@shop.example").unwrap());
+            detail.authenticated = authenticated;
+        });
+        assert_eq!(json(m.open().await).await["load_images"], authenticated);
+    }
 }
 
 fn headers(res: &Response<Body>) -> Vec<(&str, &str)> {
@@ -81,7 +128,8 @@ async fn the_document_has_the_headers_of_the_design() {
 #[tokio::test]
 async fn the_policy_never_allows_a_script_nor_a_remote_source() {
     let m = html_mailbox().await;
-    let res = m.get(&m.url().await).await;
+    let url = m.url().await;
+    let res = m.get(&url).await;
     let policy = res.headers()["content-security-policy"].to_str().unwrap();
     for banned in [
         "allow-scripts",
@@ -93,6 +141,9 @@ async fn the_policy_never_allows_a_script_nor_a_remote_source() {
     ] {
         assert!(!policy.contains(banned), "{banned} in {policy}");
     }
+    // The same headers with the remote images.
+    let with_images = m.get(&format!("{url}&images=1")).await;
+    assert_eq!(headers(&with_images), headers(&res));
 }
 
 #[tokio::test]
@@ -258,6 +309,136 @@ async fn every_refusal_of_an_image_is_the_one_of_the_document() {
     assert_eq!(m.get(&good).await.status(), 200);
     m.h.clock.advance(TimeDelta::minutes(10));
     assert_refused(m.get(&good).await, "expired").await;
+}
+
+const REMOTE: &str = "https://host.test/x.png";
+
+/// `with_images`, whose remote image can be had.
+async fn with_remote_image() -> HtmlMailbox {
+    let m = with_images().await;
+    let bytes = b"GIF89a invented".to_vec();
+    let kind = ImageKind::Gif;
+    m.h.remote.serve(REMOTE, RemoteImage { kind, bytes });
+    m
+}
+
+#[tokio::test]
+async fn the_document_names_its_remote_images_only_when_asked() {
+    let m = with_remote_image().await;
+    let url = m.url().await;
+    let source = |n| format!("<img src=\"{}\">", image(&url, n).replace('&', "&amp;"));
+    for query in [
+        "",
+        "&images=0",
+        "&images=",
+        "&images=1&images=1",
+        "&images=true",
+    ] {
+        let html = text(m.get(&format!("{url}{query}")).await).await;
+        let expected = format!("<body><img>{}</body>", source("1"));
+        assert!(html.contains(&expected), "{query}: {html}");
+    }
+    let html = text(m.get(&format!("{url}&images=1")).await).await;
+    let expected = format!("<body>{}{}</body>", source("0"), source("1"));
+    assert!(html.contains(&expected), "{html}");
+    assert!(!html.contains("host.test"), "{html}");
+    // Naming them fetches nothing.
+    assert!(m.h.remote.asked().is_empty());
+}
+
+#[tokio::test]
+async fn a_remote_image_is_fetched_by_the_server_and_sent_like_the_others() {
+    let m = with_remote_image().await;
+    let res = m.get(&image(&m.url().await, "0")).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        headers(&res),
+        [
+            ("cache-control", "no-store"),
+            ("content-security-policy", "default-src 'none'; sandbox"),
+            ("content-type", "image/gif"),
+            ("cross-origin-resource-policy", "same-origin"),
+            ("referrer-policy", "no-referrer"),
+            ("x-content-type-options", "nosniff"),
+        ]
+    );
+    assert_eq!(text(res).await, "GIF89a invented");
+    assert_eq!(m.h.remote.asked(), [REMOTE]);
+}
+
+#[tokio::test]
+async fn nothing_is_fetched_for_a_view_that_is_refused() {
+    let m = with_remote_image().await;
+    let (laptop, token) = pair(&m.h, "Laptop").await;
+    let uri = format!("/api/v1/mails/{}/view", m.id.get());
+    let body = json(send_auth(&m.h.router, "POST", &uri, &token).await).await;
+    let revoked = image(body["document"]["url"].as_str().unwrap(), "0");
+    let uri = format!("/api/v1/devices/{laptop}");
+    send_auth(&m.h.router, "DELETE", &uri, &m.token).await;
+    assert_refused(m.get(&revoked).await, "revoked").await;
+
+    let address = image(&m.url().await, "0");
+    m.h.mail_queries
+        .edit_detail(m.id, |detail| detail.mail.is_phishing = true);
+    assert_refused(m.get(&address).await, "phishing").await;
+    m.h.mail_queries
+        .edit_detail(m.id, |detail| detail.mail.is_phishing = false);
+    m.h.clock.advance(TimeDelta::minutes(10));
+    assert_refused(m.get(&address).await, "expired").await;
+    assert!(m.h.remote.asked().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_images_have_twenty_seconds_and_the_others_do_not_count() {
+    let m = with_remote_image().await;
+    m.h.remote.hang(REMOTE);
+    let url = m.url().await;
+    let (remote, held) = (image(&url, "0"), image(&url, "1"));
+    // One the mail holds does not start the time.
+    assert_eq!(m.get(&held).await.status(), 200);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let started = tokio::time::Instant::now();
+    assert_refused(m.get(&remote).await, "too slow").await;
+    // Tokio's clock counts in milliseconds.
+    let waited = started.elapsed().as_millis();
+    assert!((20_000..=20_001).contains(&waited), "{waited}");
+
+    let bytes = PNG.to_vec();
+    let kind = ImageKind::Png;
+    m.h.remote.serve(REMOTE, RemoteImage { kind, bytes });
+    assert_refused(m.get(&remote).await, "too late").await;
+    assert_eq!(m.h.remote.asked().len(), 1);
+    assert_eq!(m.get(&held).await.status(), 200);
+    // The reader opens the mail again: the same view, and time again.
+    assert_eq!(m.url().await, url);
+    assert_eq!(m.get(&remote).await.status(), 200);
+}
+
+/// Over a real connection: the browser drops the images of a mail it leaves.
+#[tokio::test]
+async fn a_client_that_leaves_ends_the_request_to_the_sender() {
+    let m = with_remote_image().await;
+    m.h.remote.hang(REMOTE);
+    let address = image(&m.url().await, "0");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap();
+    let router = m.h.router.clone();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let mut client = TcpStream::connect(server).await.unwrap();
+    let request = format!("GET {address} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    client.write_all(request.as_bytes()).await.unwrap();
+    let running = async |expected| {
+        let reached = async {
+            while m.h.remote.running() != expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let limit = Duration::from_secs(10);
+        tokio::time::timeout(limit, reached).await.unwrap();
+    };
+    running(1).await;
+    drop(client);
+    running(0).await;
 }
 
 #[tokio::test]

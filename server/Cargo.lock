@@ -87,6 +87,7 @@ dependencies = [
  "mail-html",
  "outlook",
  "ports",
+ "remote-images",
  "sqlite",
  "sqlx",
  "tempfile",
@@ -1415,6 +1416,7 @@ name = "http-api"
 version = "0.1.0"
 dependencies = [
  "application",
+ "async-trait",
  "axum",
  "axum-extra",
  "chrono",

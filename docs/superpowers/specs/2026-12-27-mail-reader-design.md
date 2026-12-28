@@ -118,7 +118,7 @@ result in memory and answers:
 
 - `url_with_images` is null without a remote image.
 - `load_images` is true only when the sender is trusted (`SenderStanding`)
-  **and** this mail passed DMARC.
+  **and** this mail passed DMARC, with or without images to load.
 - Errors: `not_found`; `formatted_view_refused` (403) when `formatted` is
   false, checked before the mailbox is read; `mail_missing` (409) when the
   index has the mail but the mailbox does not; `provider_unavailable` when the
@@ -286,7 +286,11 @@ mail is written by a stranger, so each address is hostile:
 - **Bounds:** 100 remote images per view, 16 requests at once for the server; the
   others wait. A browser on HTTP/1.1 has six connections for the whole app, so
   slow images could hold up everything else: 20 seconds after the first image
-  of a view is asked for, those not received yet fail.
+  of a view is asked for, those not received yet fail, and later ones fail at
+  once. A mail loads 4 at once, so that it does not take the 16 places. The
+  images the mail holds do not count. A request whose client has left ends and
+  gives its place back. Asking for the view again starts the 20 seconds again,
+  even when it is the same view: the browser kept none of the images.
 - **Sent** with the type found and the headers above.
 - **Failure:** an empty 404, whatever the reason, so the route does not tell
   what exists on the network. The reason is logged without the address: it
@@ -295,7 +299,8 @@ mail is written by a stranger, so each address is hostile:
 What remains: loading images tells the sender that the mail was opened, which
 is why it is asked for; tracking pixels are not told apart. A public address
 that leads back to the owner's own network cannot be recognized, and only an
-image served there over HTTPS would come back.
+image served there over HTTPS would come back. The machines of a home network
+often have public IPv6 addresses, which pass the check: #221.
 
 ## The screen
 
