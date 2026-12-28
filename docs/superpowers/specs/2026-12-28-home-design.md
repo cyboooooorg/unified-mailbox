@@ -74,9 +74,9 @@ A mail is stored only once sorted, or once sorting it is given up. While
 Claude is paused or the server catches up, the mails waiting are known only by
 their number: no list can show them, so this number is not a link.
 
-It is, for the inbox of each account, the mails the last listing found that
-were not stored at the end of the pass: put off, over the batch, failed to
-download, or skipped because the pass stopped. A mail that left the
+It is, for the inbox of each account, the mails found that are still not
+stored: put off, over the batch, failed to download, or skipped because the
+pass stopped. A mail that left the
 mailbox meanwhile is not waiting. The junk and sent folders do
 not count. While Claude is paused the server does not read these mails, so
 some may turn out too old to be sorted.
@@ -101,7 +101,8 @@ Three parameters join `GET /api/v1/mails`. Each narrows the list.
 
 ### `GET /api/v1/mails/counts`
 
-Takes the parameters of `GET /api/v1/mails`, without `before` and `limit`.
+Takes the parameters of `GET /api/v1/mails`; `before` and `limit` change
+nothing.
 
 ```json
 { "total": 22, "tags": [{ "tag": "newsletter", "count": 14 }, { "tag": null, "count": 8 }] }
@@ -116,21 +117,22 @@ Takes the parameters of `GET /api/v1/mails`, without `before` and `limit`.
 
 ### Waiting mails
 
-- `sync_state` gets a column `waiting`, 0 by default, written at the end of a
-  pass for the inbox. A pass that ends before the listing leaves it alone.
-- `GET /api/v1/sync` gets `waiting`: the sum over the accounts, except those
-  being removed.
-- A mail that could not be downloaded sets the retry point (`retry_from`), as
-  one put off already does. Without it, the next listings stop at two days,
-  the mail leaves them, and `waiting` would go back to 0 with the mail still
-  missing.
-  For such a mail the listings never reach further back than the window of
-  the folder: one that always fails is then given up, with a log line.
-- One limit stays: a mail older than the retry point, found by a full resync
-  that could not store it, is counted until the next pass only. The next
-  resync finds it again.
-- A change of the value publishes `sync_changed`.
-- It is stored, so a restart does not make the sentence reassuring by mistake.
+- After each pass that listed the inbox of an account, whatever ended it, the
+  server records the ids of the listed mails that are not stored. They are
+  stored in a table, so a restart does not make the sentence reassuring by
+  mistake. A pass that could not list the inbox changes nothing.
+- An id is forgotten once its mail is stored or found gone, or once a complete
+  listing that reaches as far back no longer holds it: the user moved the mail.
+  So does a complete listing of the whole window (first indexing, full
+  resync), which starts a little later each time: what it lacks is gone, or
+  too old to be indexed.
+- A listing that reaches less far proves nothing. The usual listing covers two
+  days: a mail that could not be downloaded leaves it, and still waits until
+  the next full resync, which tries again. A plain number, taken from the last
+  listing, would go back to 0 with the mail still missing.
+- `GET /api/v1/sync` gets `waiting`: how many there are over the accounts,
+  except those being removed.
+- A change of the number publishes `sync_changed`.
 
 ## Client
 
@@ -247,4 +249,4 @@ Each updates the API contract, `client/README.md` and the README it touches.
 Not discussed one by one, and open to change: the wording and the order of
 the sentence and the warnings, storing `waiting`, publishing it with
 `sync_changed`, the refresh at midnight, and what happens without the tag
-`important`, and the retry of a mail that could not be downloaded.
+`important`, and keeping the ids of the mails waiting rather than a number.
