@@ -144,6 +144,27 @@ mod mailbot {
         );
     }
 
+    /// `frame` has no end tag: what follows it stays.
+    #[test]
+    fn an_applet_and_a_frameset_go_with_their_content() {
+        loses("<applet code=x>hidden</applet>", &["applet", "hidden"]);
+        loses(
+            "<frameset cols=50%><frame src='https://evil.example'>\
+             <noframes><p>hidden</p></noframes></frameset><frame src=x>",
+            &["<frame", "noframes", "hidden", "evil.example"],
+        );
+    }
+
+    #[test]
+    fn a_template_a_sound_and_a_film_go_with_their_content() {
+        for tag in ["template", "audio", "video"] {
+            loses(
+                &format!("<{tag} src='https://evil.example'><p>hidden</p></{tag}>"),
+                &[tag, "hidden", "evil.example"],
+            );
+        }
+    }
+
     #[test]
     fn a_form_goes() {
         loses(

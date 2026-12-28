@@ -86,7 +86,8 @@ const TAGS: &[&str] = &[
 
 /// Removed with their content.
 const REMOVED: &[&str] = &[
-    "script", "noscript", "template", "title", "iframe", "object", "svg", "math", "audio", "video",
+    "script", "noscript", "template", "title", "iframe", "frame", "frameset", "noframes", "object",
+    "applet", "noembed", "svg", "math", "audio", "video",
 ];
 
 const ATTRIBUTES: &[&str] = &[

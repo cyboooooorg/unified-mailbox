@@ -180,8 +180,9 @@ barrier; sanitizing is the first of the two.
 
 - **Tags:** those of text, tables and images, with the older presentation tags
   of mails (`center`, `font`), and `style`. Removed with their content:
-  `script`, `noscript`, `template`, `title`, `iframe`, `object`, `svg`,
-  `math`, `audio`, `video`. Any other tag is removed and its content kept.
+  `script`, `noscript`, `template`, `title`, `iframe`, `frame`, `frameset`,
+  `noframes`, `object`, `applet`, `noembed`, `svg`, `math`, `audio`, `video`.
+  A `frame` has no content: what follows it stays. Any other tag is removed and its content kept.
 - **Attributes:** presentation (`style`, `class`, `id`, `align`, `valign`,
   `bgcolor`, `color`, `width`, `height`, `border`, `cellpadding`,
   `cellspacing`, `colspan`, `rowspan`, `face`, `size`, `dir`, `lang`), and
