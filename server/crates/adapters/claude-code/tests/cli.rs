@@ -349,7 +349,7 @@ fn stream(dir: &TempDir, stream: &str) {
 }
 
 #[tokio::test]
-async fn usage_is_that_of_the_last_runs() {
+async fn usage_is_what_the_last_run_that_told_it_said() {
     let dir = home(Some(CLASSIFICATION), &[]);
     let classifier = classifier(config(dir.path()));
     // This stream tells nothing.
@@ -361,28 +361,24 @@ async fn usage_is_that_of_the_last_runs() {
         include_str!("fixtures/cli_2_1_334_classification.jsonl"),
     );
     classifier.classify(&request()).await.unwrap();
-    let seven_day = window(UsageWindowKind::SevenDay, 0.71, 1_796_936_400);
     assert_eq!(
         classifier.subscription_usage(),
         Some(SubscriptionUsage {
             observed_at: now(),
             windows: vec![
                 window(UsageWindowKind::FiveHour, 0.13, 1_796_730_600),
-                seven_day,
+                window(UsageWindowKind::SevenDay, 0.71, 1_796_936_400),
             ],
         })
     );
 
-    // Only names the five hours: what is known of the week stays.
+    // Only names the five hours: the week is no longer known at that time.
     stream(
         &dir,
         include_str!("fixtures/warning_then_classification.jsonl"),
     );
     classifier.classify(&request()).await.unwrap();
-    let expected = [
-        window(UsageWindowKind::FiveHour, 0.9, 1_796_482_800),
-        seven_day,
-    ];
+    let expected = [window(UsageWindowKind::FiveHour, 0.9, 1_796_482_800)];
     assert_eq!(classifier.subscription_usage().unwrap().windows, expected);
 
     // A run that tells nothing forgets nothing.

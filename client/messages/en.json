@@ -331,6 +331,7 @@
 	"statistics_week": "Received, last 7 days",
 	"statistics_none": "No mail received in the last 7 days.",
 	"statistics_days": "Mails received each day. Choose a day to see its tags.",
+	"statistics_today": "Today",
 	"statistics_day": "{day}, {mails}",
 	"statistics_whole_week": "The 7 days",
 	"statistics_not_sorted": "Not sorted",

@@ -9,7 +9,8 @@
 
 	const screen = createLiveScreen(
 		(at) => loadStatistics(api, at),
-		['mails_changed', 'tags_changed', 'accounts_changed']
+		// The last two for Claude: a pause, and the budget.
+		['mails_changed', 'tags_changed', 'accounts_changed', 'sync_changed', 'classifier_budget']
 	);
 </script>
 

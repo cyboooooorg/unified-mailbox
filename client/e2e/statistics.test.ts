@@ -95,7 +95,7 @@ eachBrowser('everything takes 44 px to a finger', async ({ page, expect }) => {
 		all
 			.map((one) => {
 				const { width, height } = one.getBoundingClientRect();
-				return height >= 44 && width >= 44 ? '' : `${one.textContent!.trim()} ${width}×${height}`;
+				return height >= 44 && width >= 44 ? '' : `${one.textContent.trim()} ${width}×${height}`;
 			})
 			.filter(Boolean)
 	);

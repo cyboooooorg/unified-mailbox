@@ -31,20 +31,14 @@ impl ClaudeCodeClassifier {
         }
     }
 
-    /// Keeps what a run told. A period it did not name stays as last told.
-    fn observe(&self, told: &[UsageWindow]) {
-        if told.is_empty() {
+    /// Keeps what a run told, in place of what was known: a period it did
+    /// not name would carry its date without being of it.
+    fn observe(&self, mut windows: Vec<UsageWindow>) {
+        if windows.is_empty() {
             return;
         }
-        let mut usage = self.usage.lock().unwrap();
-        let mut windows = told.to_vec();
-        for old in usage.iter().flat_map(|usage| &usage.windows) {
-            if !told.iter().any(|window| window.kind == old.kind) {
-                windows.push(*old);
-            }
-        }
         windows.sort_by_key(|window| window.kind);
-        *usage = Some(SubscriptionUsage {
+        *self.usage.lock().unwrap() = Some(SubscriptionUsage {
             observed_at: self.clock.now(),
             windows,
         });
@@ -81,7 +75,7 @@ impl Classifier for ClaudeCodeClassifier {
         let command = command(&self.config, token, &request.tags, request.language);
         let input = render(&request.mail, self.config.max_body_chars);
         let run = run(command, input, self.config.timeout).await?;
-        self.observe(&run.windows);
+        self.observe(run.windows.clone());
         outcome(run, &request.tags)
     }
 

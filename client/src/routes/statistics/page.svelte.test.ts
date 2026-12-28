@@ -107,7 +107,7 @@ const rows = (screen: Screen, title: string) =>
 		.getByRole('listitem')
 		.elements()
 		.map((row) => [
-			row.textContent!.replace(/\s+/g, ' ').trim(),
+			row.textContent.replace(/\s+/g, ' ').trim(),
 			row.querySelector('a')?.getAttribute('href') ?? null
 		]);
 const WEEK = 'Received, last 7 days';
@@ -232,8 +232,10 @@ it('names the senders, their address always there, and asks for ten', async () =
 		['Bank a@example.com 2', '/inbox?in=everywhere&sender=a%40example.com&date=30d'],
 		['b@example.com 1', '/inbox?in=everywhere&sender=b%40example.com&date=30d']
 	]);
-	const asked = mocks.get.mock.calls.find(([path]) => path === '/api/v1/mails/senders');
-	expect(asked![1].params.query).toMatchObject({ limit: 10, hide_spam: true });
+	expect(mocks.get).toHaveBeenCalledWith('/api/v1/mails/senders', {
+		// eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- the matcher is untyped
+		params: { query: expect.objectContaining({ limit: 10, hide_spam: true }) }
+	});
 });
 
 describe('Claude', () => {

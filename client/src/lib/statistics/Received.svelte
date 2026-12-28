@@ -30,6 +30,12 @@
 	const name = (key: string | null) =>
 		key === null ? m.statistics_not_sorted() : tagName(key, tags);
 
+	const isToday = (one: string) => one === days.at(-1)?.day;
+	const fullDay = (one: string) =>
+		isToday(one)
+			? `${m.statistics_today()}, ${longDay(one, locale.current)}`
+			: longDay(one, locale.current);
+
 	/** From the bottom of a column: the order of the tags, then the deleted ones, then none. */
 	function stacked(counts: (typeof days)[number]['counts']) {
 		const place = (key: string | null) => {
@@ -52,7 +58,7 @@
 					type="button"
 					aria-pressed={one === day}
 					aria-label={m.statistics_day({
-						day: longDay(one, locale.current),
+						day: fullDay(one),
 						mails: mails(counts.total)
 					})}
 					onclick={() => (picked = one === day ? null : one)}
@@ -67,7 +73,9 @@
 							</span>
 						{/if}
 					</span>
-					<span class="day">{shortDay(one, locale.current)}</span>
+					<span class="day">
+						{isToday(one) ? m.statistics_today() : shortDay(one, locale.current)}
+					</span>
 				</button>
 			{/each}
 		</div>
@@ -76,7 +84,7 @@
 		<!-- eslint-disable svelte/no-navigation-without-resolve -->
 		<div>
 			<p class="shown" role="status">
-				<b>{day ? longDay(day, locale.current) : m.statistics_whole_week()}</b>
+				<b>{day ? fullDay(day) : m.statistics_whole_week()}</b>
 				{#if shown.total > 0}
 					<a href="/inbox{toSearch(numbers.received(day))}">{mails(shown.total)}</a>
 				{:else}

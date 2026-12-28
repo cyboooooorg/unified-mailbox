@@ -59,7 +59,8 @@ whole days of the device, by date of reception, today included.
 - The unread mails of the accounts add up to the number in the title of the
   tab.
 - A mail can be both spam and phishing: the two numbers are not added.
-- The 7-day total is the sum of the seven days, from the same answers.
+- The 7-day total is the sum of the seven days, from the same answers. A mail
+  dated after today is in the list and not in the sum: accepted.
 - The mails of a removed account leave the statistics with it.
 
 ### Mails left out of the statistics
@@ -128,6 +129,8 @@ Three fields are added:
   fails the sorting of the mail.
 - A window whose reset has passed is left out; without any window left,
   `usage` is `null`.
+- `usage` is what the last run that told it said: periods from different runs
+  are never mixed under one date.
 - Windows other than `five_hour` and `seven_day` are ignored.
 
 ## Client
@@ -190,7 +193,8 @@ Claude
 
 ### Freshness
 
-As on Home: again on `mails_changed`, `tags_changed`, `accounts_changed`, on
+As on Home: again on `mails_changed`, `tags_changed`, `accounts_changed`,
+`sync_changed` and `classifier_budget` (a pause of Claude stores no mail), on
 reconnection, when the page is shown again and at midnight, grouped for
 800 ms. A failure keeps the numbers, with the error. Before a first load, no
 zero is shown.

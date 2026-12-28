@@ -331,6 +331,7 @@
 	"statistics_week": "Reçus, 7 derniers jours",
 	"statistics_none": "Aucun mail reçu ces 7 derniers jours.",
 	"statistics_days": "Mails reçus chaque jour. Choisissez un jour pour voir ses étiquettes.",
+	"statistics_today": "Auj.",
 	"statistics_day": "{day}, {mails}",
 	"statistics_whole_week": "Les 7 jours",
 	"statistics_not_sorted": "Non triés",
