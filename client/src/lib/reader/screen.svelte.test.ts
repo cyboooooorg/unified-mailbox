@@ -466,6 +466,9 @@ describe('the panel of the links', () => {
 
 	it('forgets the clicked link once closed, and closes with the mail', async () => {
 		const { reader } = await read();
+		// The pointer stays where the test before left it, perhaps on an icon button: its
+		// tooltip would then open over the panel, and take the Escape.
+		await userEvent.hover(heading());
 		await expect.poll(frame).not.toBeNull();
 		await clickInMail();
 		await expect.element(panel()).toMatchTextContent(/The link you clicked/);
