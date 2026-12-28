@@ -133,22 +133,27 @@ applied **after** the check, and the local server's root certificate.
 `http/tests/`, the repository `README.md`. Regenerate the contract and the
 schema.
 
+`feat/mail-view` already has the image route, its headers and its checks, for the
+inline images, and `ViewImage::Remote` without a source. The policy does not
+change: `img-src 'self'`, with or without remote images.
+
 - The answer of `POST /api/v1/mails/{id}/view` gains `document.url_with_images`
   (null without a remote image), `load_images` and `remote_images`.
   `load_images` is `SenderStanding.trusted` **and** `authenticated`.
-- `GET /api/v1/mail-views/document?t=…&images=1`: the slots get
-  `src="/api/v1/mail-views/image?t=…&n=…"`, and `img-src` becomes
-  `'self' data:`. Without `images=1` nothing changes.
-- `GET /api/v1/mail-views/image?t=…&n=…`: no bearer; the same checks as the
-  document; the headers of the spec; an empty 404 for any failure, its code
-  logged without the address.
-- 20 seconds after the first image of a view is asked for, those not received
-  yet fail, and later ones fail at once; a new view starts again.
+- `GET /api/v1/mail-views/document?t=…&images=1` fills the slots of the remote
+  images too. Without `images=1` nothing changes.
+- The image route fetches a `Remote` image through `RemoteImages`; any failure is
+  its empty 404, the code logged without the address.
+- One mail asks for 4 remote images at once, the others wait, so that it does not
+  take the 16 places. 20 seconds after the first one of a view is asked for,
+  those not received yet fail, and later ones fail at once; a new view starts
+  again. A request that waits and whose client has left takes no place.
 
 - [ ] Tests: trusted and authenticated, each alone, neither; the exact headers;
   numbers past the end, negative, not a number; an expired token, a revoked
   device, a mail flagged meanwhile; the 20 seconds (paused time); the document
-  without images holds no image address; neither token nor address in the logs.
+  without images holds no source for a remote image; an inline image does not
+  count in the 20 seconds; neither token nor address in the logs.
 - [ ] See them fail, implement, see them pass.
 - [ ] Regenerate; `mise run ci`.
 - [ ] Commit: `feat(server): show the remote images of a mail on demand`.
