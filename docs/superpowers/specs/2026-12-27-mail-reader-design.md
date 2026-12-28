@@ -232,6 +232,16 @@ barrier; sanitizing is the first of the two.
   `background: #eee url(…) no-repeat`, and `@import` is made unknown. The CSS
   is read token by token, as a browser does: what follows an address keeps its
   meaning.
+- **Heights in CSS:** the frame is as tall as the document, and the window of
+  the document is the frame: a length in `vh` would grow with it without end.
+  Every unit that can follow a height (`vh`, `vb`, `vi`, `vmin`, `vmax`, their
+  `s`, `l` and `d` forms, and `cqh`, `cqb`, `cqi`, `cqmin`, `cqmax`, which
+  fall back on the window) becomes `vw`, with the same number. `vi` and `cqi`
+  only follow a height in a vertical writing mode.
+- **Animations:** `@keyframes`, and its `-webkit-` and `-moz-` forms, is made
+  unknown, as `@import`: an animation could move the layout at every frame,
+  and the app measures the document each time it changes size. The app also
+  measures it four times a second at most after its first seconds.
 - **Limits:** 16 MiB read from the mailbox; then 2,000,000 characters, the
   `data:` images not counted, then cut, with `truncated`. It runs off the
   async threads, two mails at once at most. Those images are taken out before

@@ -755,6 +755,86 @@ mod rest {
         assert_eq!(shown(other), other);
     }
 
+    /// The frame is as tall as its content: a height made of the frame's
+    /// would grow without end.
+    #[test]
+    fn a_length_never_follows_the_height_of_the_frame() {
+        // Inline units too: they follow the height in a vertical writing mode.
+        for unit in [
+            "vh", "svh", "lvh", "dvh", "vb", "svb", "lvb", "dvb", "vmin", "svmin", "lvmin",
+            "dvmin", "vmax", "svmax", "lvmax", "dvmax", "cqh", "cqb", "cqmin", "cqmax", "vi",
+            "svi", "lvi", "dvi", "cqi",
+        ] {
+            let css = format!("a:100{unit};b:calc(1px + 2{unit})");
+            assert_eq!(
+                shown(&format!("<p style=\"{css}\">x</p>")),
+                "<p style=\"a:100vw;b:calc(1px + 2vw)\">x</p>",
+                "{unit}"
+            );
+        }
+        for (css, left) in [
+            ("a:100VH", "a:100vw"),
+            (r"a:100\76h", "a:100vw"),
+            (r"a:100v\000048 ;b:c", "a:100vw;b:c"),
+            ("a:.5vh 1.5vh", "a:.5vw 1.5vw"),
+            ("a:-50vh;b:+5vh;c:-.5vh", "a:-50vw;b:+5vw;c:-.5vw"),
+            ("a:1e2vh;b:1E-2vh;c:1e+2vh", "a:1e2vw;b:1e-2vw;c:1e+2vw"),
+            ("margin:0 0 10vh", "margin:0 0 10vw"),
+        ] {
+            assert_eq!(
+                shown(&format!("<p style=\"{css}\">x</p>")),
+                format!("<p style=\"{left}\">x</p>"),
+                "{css}"
+            );
+        }
+        assert_eq!(
+            shown("<style>@media (min-height:50vh){p{min-height:100vh}}</style>x"),
+            "<style>@media (min-height:50vw){p{min-height:100vw}}</style>x"
+        );
+        // Not a number with such a unit, though they end the same way.
+        for same in [
+            "a:vh;b:dvh",
+            "a:col-100vh;b:a1vh",
+            "--x-2vh:a",
+            "a:#1vh",
+            "a:#a0vmin",
+            "a:@5vh",
+            r"a:\31 00vh",
+            "a:100vhs;b:100vw;c:100cqw;d:100px;e:1em",
+            "a:100e vh",
+            "content:'100vh'",
+            "/* 100vh */a:b",
+            "a:100 vh",
+        ] {
+            let html = format!("<p style=\"{same}\">x</p>");
+            assert_eq!(shown(&html), html);
+        }
+    }
+
+    /// An animation could move the layout at every frame, for as long as the
+    /// mail is open.
+    #[test]
+    fn the_mail_animates_nothing() {
+        for name in [
+            "keyframes",
+            "KeyFrames",
+            r"\6b eyframes",
+            "-webkit-keyframes",
+            "-moz-keyframes",
+        ] {
+            assert_eq!(
+                shown(&format!(
+                    "<style>@{name} grow{{to{{width:9px}}}}p{{animation:grow 1s}}</style>x"
+                )),
+                "<style>@no-keyframes grow{to{width:9px}}p{animation:grow 1s}</style>x",
+                "{name}"
+            );
+        }
+        // Only as an at-rule.
+        let other = "<style>.keyframes,keyframes{a:b}@keyframesx{}</style>x";
+        assert_eq!(shown(other), other);
+    }
+
     /// One request to our own server for each would starve the app.
     #[test]
     fn no_address_of_the_css_is_left() {
