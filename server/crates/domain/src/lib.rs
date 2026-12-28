@@ -40,7 +40,7 @@
 //!   inline images.
 //! - [`html_body`](mod@html_body): [`html_body()`], the HTML parts that make
 //!   a mail's body.
-//! - [`image`]: [`ImageKind`], an image told by its first bytes.
+//! - [`image`]: [`ImageKind`], an image told by its first bytes, and [`ImageSize`].
 //!
 //! Types are validated when built, so an invalid value cannot travel
 //! further. Values are stable English codes and errors are codes with

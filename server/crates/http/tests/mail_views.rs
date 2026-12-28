@@ -170,9 +170,9 @@ async fn a_revoked_device_loses_its_views() {
     assert_refused(m.get(&image(url, "0")).await, "image, revoked").await;
 }
 
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\ninvented";
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01invented";
 /// A `data:` address of `PNG`.
-const PNG_URI: &str = "data:image/png;base64,iVBORw0KGgppbnZlbnRlZA==";
+const PNG_URI: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABaW52ZW50ZWQ=";
 
 /// The address of image `n` of the view whose document is at `url`.
 fn image(url: &str, n: &str) -> String {

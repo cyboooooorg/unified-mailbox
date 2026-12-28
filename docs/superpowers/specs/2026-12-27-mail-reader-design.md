@@ -212,7 +212,10 @@ barrier; sanitizing is the first of the two.
 - **Images:** a `cid:` or `data:` one, in an `<img src>`, is kept as bytes in
   the view, apart from the text, and served by the image route below. Its type
   is told by its bytes; 3 MB each, 8 MB and 100 images in all for both kinds,
-  one used several times counted once. An
+  one used several times counted once. A browser decodes them whole, and
+  8 KB can hold 64 million pixels, so their size is read from their headers:
+  50 million pixels each, 100 million in all. One whose size cannot be read,
+  or is zero, does not show. An
   `https:` one is numbered too, with a source only in the version with images;
   anything else, `http:` first, never loads and leaves its `alt`. SVG is
   refused everywhere.
