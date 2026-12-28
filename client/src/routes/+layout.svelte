@@ -89,4 +89,16 @@
 		flex: 1;
 		min-width: 0;
 	}
+	/* A page of panes that scroll apart fills the window under the navigation, no more. */
+	@media (min-width: 900px) {
+		.app:has(:global([data-panes])) {
+			height: 100vh;
+			height: 100dvh;
+		}
+		.app:has(:global([data-panes])) .page {
+			display: flex;
+			flex-direction: column;
+			min-height: 0;
+		}
+	}
 </style>

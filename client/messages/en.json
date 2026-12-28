@@ -181,6 +181,8 @@
 	"inbox_outdated": "The list changed. Refresh",
 	"inbox_more": "Show more",
 	"inbox_loading_more": "Loading…",
+	"inbox_list_width": "Width of the list",
+	"inbox_choose": "Choose a mail to read it.",
 	"inbox_select": "Select",
 	"inbox_select_all": "Select all",
 	"inbox_unselect_all": "Unselect all",

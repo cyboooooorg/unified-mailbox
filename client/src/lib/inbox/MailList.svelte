@@ -59,6 +59,11 @@
 		return data ?? ([401, 404].includes(response.status) ? 'gone' : null);
 	}
 
+	/** What scrolls the list from 900 px; below, the window does. */
+	let pane = $state<HTMLElement>();
+	/** Whichever of the two does not scroll stays at 0. */
+	const atTop = () => (pane?.scrollTop ?? 0) < 8 && window.scrollY < 8;
+
 	let selecting = $state(false);
 	const selected = new SvelteSet<number>();
 
@@ -74,7 +79,7 @@
 			const job = await followJob(data.job_id, events, fetchJob);
 			return job?.status === 'succeeded' ? job.failed : 'unknown';
 		},
-		mayRefresh: () => !selecting && window.scrollY < 8
+		mayRefresh: () => !selecting && atTop()
 	});
 
 	/** The minutes pass: "today" becomes yesterday while the app stays open. */
@@ -257,6 +262,7 @@
 
 	async function refresh() {
 		leaveSelection();
+		pane?.scrollTo(0, 0);
 		window.scrollTo(0, 0);
 		await list.refresh();
 	}
@@ -269,7 +275,7 @@
 	const noAccount = $derived(accounts.data !== null && accounts.data.accounts.length === 0);
 </script>
 
-<main {onfocusin} {onfocusout}>
+<div class="list" id="mail-list" bind:this={pane} {onfocusin} {onfocusout}>
 	<div class="top">
 		{#if selecting}
 			<div class="bar" role="toolbar" aria-label={m.inbox_select()}>
@@ -415,15 +421,25 @@
 			{/if}
 		</div>
 	{/if}
-</main>
+</div>
 <Shortcuts bind:open={shortcuts} />
 
 <style>
-	main {
+	.list {
 		width: 100%;
 		max-width: 48rem;
 		margin: 0 auto;
 		padding: 0 1.125rem 1.75rem;
+	}
+	/* Its own pane, as wide as the page says. */
+	@media (min-width: 900px) {
+		.list {
+			width: auto;
+			max-width: none;
+			min-width: 0;
+			margin: 0;
+			overflow-y: auto;
+		}
 	}
 	/* Stays in sight: the selection acts on mails far down the list. */
 	.top {
@@ -544,7 +560,7 @@
 		padding: 1.25rem 0;
 	}
 	@media (max-width: 599.98px) {
-		main {
+		.list {
 			padding-inline: 0.875rem;
 		}
 	}

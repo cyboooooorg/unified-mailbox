@@ -61,7 +61,8 @@ Run from `client/`:
 - `src/lib/accounts/`: starts a consent, follows the removals to their end,
   the rules of the IMAP form.
 - `src/lib/inbox/`: the filters and their address, the list and how it follows
-  the server, the row of a mail, the Filters panel.
+  the server, the row of a mail, the Filters panel, the separator of the two
+  panes and the width it keeps.
 - `src/lib/settings/`: one component per section of Settings.
 - `src/lib/api/`: the typed client, the error messages, the generated types.
 - `src/lib/auth/`: the token store, the session, the device name rules.
@@ -128,6 +129,13 @@ of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
 
 ## Inbox
 
+- **Panes.** From 900 px, the list and the open mail are side by side and scroll
+  apart; below, one pane, and the window scrolls. The list is 410 px wide, from
+  320 px to half of the window: the separator moves with the pointer or with
+  Left, Right, Home and End, and a double click brings back 410 px. The width is
+  kept per device (`localStorage`, key `unified-mailbox.list-width`). A page of
+  panes marks its `<main>` with `data-panes`, and the layout gives it the height
+  of the window.
 - **Filters.** The address holds them, so a link or Back restores them:
   `src/lib/inbox/filters.ts` reads it (`parseFilters`), writes it (`toSearch`)
   and makes the query of `GET /api/v1/mails` (`toQuery`). `/inbox` alone is the

@@ -82,6 +82,7 @@ beforeEach(async () => {
 			return answer(mailPage(mails, query));
 		});
 	messages.hide();
+	localStorage.removeItem('unified-mailbox.list-width');
 	locale.set('en');
 	await browser.viewport(1100, 800);
 	window.scrollTo(0, 0);
@@ -638,4 +639,79 @@ it('takes a typed date once it makes sense', async () => {
 	field.blur();
 	expect(mocks.goto).toHaveBeenCalledTimes(1);
 	expect(field.value).toBe('');
+});
+
+describe('two panes', () => {
+	const separator = () => browser.getByRole('separator', { name: 'Width of the list' });
+	const listWidth = () => document.getElementById('mail-list')!.getBoundingClientRect().width;
+	/** What the separator says, and what the list measures. */
+	async function expectWidth(width: number) {
+		await expect.element(separator()).toHaveAttribute('aria-valuenow', String(width));
+		expect(listWidth()).toBe(width);
+	}
+
+	it('says to choose a mail beside the list', async () => {
+		await browser.viewport(900, 800);
+		const screen = await open();
+		await expect.element(screen.getByText('Choose a mail to read it.')).toBeVisible();
+		await expect.element(separator()).toHaveAttribute('aria-controls', 'mail-list');
+		await expect.element(separator()).toHaveAttribute('aria-orientation', 'vertical');
+		await expect.element(separator()).toHaveAttribute('tabindex', '0');
+		await expect.element(separator()).toHaveAttribute('aria-valuemin', '320');
+		await expect.element(separator()).toHaveAttribute('aria-valuemax', '450');
+		await expectWidth(410);
+	});
+
+	it('has one pane below 900 px, and keeps its list when the window changes', async () => {
+		await browser.viewport(899, 800);
+		const screen = await open();
+		await expect.element(separator()).not.toBeInTheDocument();
+		await expect.element(screen.getByText('Choose a mail to read it.')).not.toBeInTheDocument();
+		await browser.viewport(1100, 800);
+		await expect.element(separator()).toBeVisible();
+		expect(mailRequests()).toBe(1);
+	});
+
+	it('moves the separator with the keys, between its limits', async () => {
+		await open();
+		(separator().element() as HTMLElement).focus();
+		await userEvent.keyboard('{ArrowRight}');
+		await expectWidth(426);
+		await userEvent.keyboard('{ArrowLeft}{ArrowLeft}');
+		await expectWidth(394);
+		await userEvent.keyboard('{Home}');
+		await expectWidth(320);
+		await userEvent.keyboard('{ArrowLeft}');
+		await expectWidth(320);
+		await userEvent.keyboard('{End}');
+		await expectWidth(550);
+		await userEvent.keyboard('{ArrowRight}');
+		await expectWidth(550);
+		// Those of the browser, such as going back.
+		await userEvent.keyboard('{Alt>}{ArrowLeft}{/Alt}');
+		await expectWidth(550);
+	});
+
+	it('returns to 410 px on a double click', async () => {
+		await open();
+		(separator().element() as HTMLElement).focus();
+		await userEvent.keyboard('{End}');
+		await separator().dblClick();
+		await expectWidth(410);
+		expect(localStorage.getItem('unified-mailbox.list-width')).toBe('410');
+	});
+
+	it('keeps the chosen width, whatever the window allows for a while', async () => {
+		await browser.viewport(1600, 800);
+		const first = await open();
+		(separator().element() as HTMLElement).focus();
+		await userEvent.keyboard('{End}');
+		await expectWidth(800);
+		await browser.viewport(1000, 800);
+		await expectWidth(500);
+		await first.unmount();
+		await browser.viewport(1600, 800);
+		await open();
+		await expectWidth(800);
+	});
 });

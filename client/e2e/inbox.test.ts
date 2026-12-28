@@ -126,25 +126,94 @@ eachBrowser('other filters start again from the first mail', async ({ page, expe
 	expect(await stop.getAttribute('aria-posinset')).toBe('1');
 });
 
-eachBrowser('a mail that arrives shows, or asks when the list is scrolled', ({ page, expect }) =>
-	withServer(async (own) => {
-		await open(page, '/inbox', 1100, own.url);
-		own.arrive('Invented arrival one');
-		own.publish({ type: 'mails_changed' });
-		await page.getByText('Invented arrival one').waitFor();
-		await page.evaluate(() => window.scrollTo(0, 900));
-		own.arrive('Invented arrival two');
-		own.publish({ type: 'mails_changed' });
-		const refresh = page.getByRole('button', { name: 'The list changed. Refresh' });
-		await refresh.waitFor();
-		// Seen from far down the list.
-		expect((await refresh.boundingBox())!.y).toBeLessThan(200);
-		expect(await page.getByText('Invented arrival two').count()).toBe(0);
-		await refresh.click();
-		await page.getByText('Invented arrival two').waitFor();
-		expect(await page.evaluate(() => window.scrollY)).toBe(0);
-	})
-);
+// From 900 px the list scrolls in its own pane; below, the window does.
+for (const [width, pane] of [
+	[1100, '#mail-list'],
+	[800, null]
+] as const) {
+	const name = `a mail that arrives shows, or asks when the list is scrolled, at ${width} px`;
+	eachBrowser(name, ({ page, expect }) =>
+		withServer(async (own) => {
+			await open(page, '/inbox', width, own.url);
+			const scrolled = () =>
+				page.evaluate(
+					(selector) => (selector ? document.querySelector(selector)!.scrollTop : window.scrollY),
+					pane
+				);
+			own.arrive('Invented arrival one');
+			own.publish({ type: 'mails_changed' });
+			await page.getByText('Invented arrival one').waitFor();
+			await page.evaluate((selector) => {
+				(selector ? document.querySelector(selector)! : window).scrollTo(0, 900);
+			}, pane);
+			expect(await scrolled()).toBe(900);
+			own.arrive('Invented arrival two');
+			own.publish({ type: 'mails_changed' });
+			const refresh = page.getByRole('button', { name: 'The list changed. Refresh' });
+			await refresh.waitFor();
+			// Seen from far down the list.
+			expect((await refresh.boundingBox())!.y).toBeLessThan(200);
+			expect(await page.getByText('Invented arrival two').count()).toBe(0);
+			await refresh.click();
+			await page.getByText('Invented arrival two').waitFor();
+			expect(await scrolled()).toBe(0);
+		})
+	);
+}
+
+eachBrowser('the two panes fill the window and scroll apart', async (tools) => {
+	const { page, expect, violations } = tools;
+	await open(page, '/inbox', 900);
+	for (const width of [900, 1100, 1600]) {
+		await page.setViewportSize({ width, height: 740 });
+		await page.getByRole('separator').waitFor();
+		await expectNothingWider(tools);
+		// The navigation stays: the window has nothing to scroll.
+		const [scroll, client] = await page.evaluate(() => [
+			document.documentElement.scrollHeight,
+			document.documentElement.clientHeight
+		]);
+		expect(scroll).toBe(client);
+		const [inside, shown] = await page
+			.locator('#mail-list')
+			.evaluate((list) => [list.scrollHeight, list.clientHeight]);
+		expect(inside).toBeGreaterThan(shown);
+	}
+	await page.setViewportSize({ width: 899, height: 740 });
+	await page.getByRole('separator').waitFor({ state: 'detached' });
+	await expectNothingWider(tools);
+	expect(await violations()).toEqual([]);
+});
+
+eachBrowser('the separator follows the pointer, and its width is kept', async (tools) => {
+	const { page, expect, violations } = tools;
+	await open(page, '/inbox', 1100);
+	const separator = page.getByRole('separator', { name: 'Width of the list' });
+	const listWidth = async () => (await page.locator('#mail-list').boundingBox())!.width;
+	const drag = async (to: number) => {
+		const box = (await separator.boundingBox())!;
+		await page.mouse.move(box.x + box.width / 2, 400);
+		await page.mouse.down();
+		await page.mouse.move(to, 400, { steps: 5 });
+		await page.mouse.up();
+	};
+	const start = (await separator.boundingBox())!;
+	await drag(start.x + start.width / 2 + 80);
+	expect(await listWidth()).toBe(490);
+	// Released: the pointer moves nothing any more.
+	await page.mouse.move(700, 400);
+	expect(await listWidth()).toBe(490);
+	await drag(1000);
+	expect(await listWidth()).toBe(550);
+	await drag(50);
+	expect(await listWidth()).toBe(320);
+	await page.reload();
+	await page.getByRole('feed').waitFor();
+	expect(await listWidth()).toBe(320);
+	await separator.dblclick();
+	expect(await listWidth()).toBe(410);
+	expect(await violations()).toEqual([]);
+});
 
 /** Firefox has no such mode in Playwright; the case is that of a phone, all the same. */
 it('no tooltip stays after a tap on a phone', async () => {
