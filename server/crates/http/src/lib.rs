@@ -71,6 +71,8 @@ pub use state::AppState;
         audit::ResourceDto,
         audit::AuditActionDto,
         mails::MailPageDto,
+        mails::MailCountsDto,
+        mails::TagCountDto,
         mails::MailDto,
         mails::MailLocationDto,
         mails::MailScopeDto,

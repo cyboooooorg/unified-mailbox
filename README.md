@@ -950,6 +950,9 @@ need the bearer token, except the two under `/mail-views`:
   newest first, 50 mails at a time (`limit`, up to 200). Pass `next_before`
   as `before` to get the next page: a mail that arrives meanwhile shifts
   nothing.
+- `GET /mails/counts` takes the same filters and returns how many mails match,
+  in all and by tag: `{"total": 5, "tags": [{"tag": "work", "count": 3},
+  {"tag": null, "count": 2}]}`. `null` is the mails without a tag.
 - `GET /folders` returns the user folders that hold a mail the server knows,
   as `{"folders": [{"account_id": 1, "path": "Clients/Acme"}]}`. Folders fill
   up with history indexing, which is off by default.
@@ -1034,6 +1037,9 @@ hover. How the HTML is sanitized is described in the [README of
 | `tag`, `untagged=true` | The mails with the tag, or with none |
 | `unread`, `locked`, `gone` (`=true`) | Only those mails |
 | `hide_spam=true` | All but the `spam` tag and suspected phishing |
+| `phishing=true` | Only suspected phishing |
+| `tagged=true` | Only the mails with a tag |
+| `sort_failed=true` | Only the mails that could not be sorted: Claude refused or failed, or the budget was spent |
 | `since`, `until` | Received from `since`, and before `until` (RFC 3339) |
 
 `location`, `folder`, `account_id` and `tag` may repeat. Values of one group

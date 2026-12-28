@@ -3,6 +3,7 @@
 
 mod announced;
 pub(crate) mod apply;
+mod count_mails;
 mod get_mail;
 mod index_history;
 mod index_sent;
@@ -17,6 +18,7 @@ mod remote_loads;
 mod views;
 
 pub use announced::*;
+pub use count_mails::*;
 pub use get_mail::*;
 pub use index_history::*;
 pub use index_sent::*;

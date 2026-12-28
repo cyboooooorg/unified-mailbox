@@ -396,6 +396,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mails/counts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Counts the mails that `GET /mails` lists for the same filters, on every
+         *     page (`before` and `limit` change nothing), and by tag.
+         */
+        get: operations["count_mails"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mails/read": {
         parameters: {
             query?: never;
@@ -1191,6 +1211,13 @@ export interface components {
         /** @description The language to choose. */
         LanguageUpdateDto: {
             language: components["schemas"]["LanguageDto"];
+        };
+        /** @description How many mails match. */
+        MailCountsDto: {
+            /** @description The tags that have a mail, most mails first; they add up to `total`. */
+            tags: components["schemas"]["TagCountDto"][];
+            /** Format: int64 */
+            total: number;
         };
         /** @description One mail, as its reader shows it. */
         MailDetailDto: {
@@ -2566,6 +2593,16 @@ export interface operations {
                 gone?: boolean;
                 /** @description Leaves out the mails tagged `spam` or flagged as phishing. */
                 hide_spam?: boolean;
+                /** @description Only the mails flagged as phishing. */
+                phishing?: boolean;
+                /** @description Only the mails that have a tag. */
+                tagged?: boolean;
+                /**
+                 * @description Only the mails without a tag that could not be sorted: the
+                 *     classifier refused or failed, or its budget was spent. A mail too
+                 *     old to be sorted is not one of them.
+                 */
+                sort_failed?: boolean;
                 /** @description Received at or after this time (RFC 3339). */
                 since?: string;
                 /** @description Received before this time (RFC 3339), excluded. */
@@ -2600,6 +2637,95 @@ export interface operations {
                 };
             };
             /** @description Unknown location, malformed folder, tag, date or cursor, or `limit` outside 1..200 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    count_mails: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Without a `location` nor a `folder`: every place but the trash, the
+                 *     sent mails and the junk.
+                 */
+                location?: components["schemas"]["MailScopeDto"][];
+                /**
+                 * @description `<account id>:<path>`, as `GET /folders` gives them; subfolders are
+                 *     included, and the case is ignored.
+                 */
+                folder?: string[];
+                account_id?: number[];
+                /** @description Keys of tags. */
+                tag?: string[];
+                /** @description The mails that have no tag. */
+                untagged?: boolean;
+                /** @description Only the unread mails. */
+                unread?: boolean;
+                /** @description Only the locked mails. */
+                locked?: boolean;
+                /** @description Only the mails no longer found in their mailbox. */
+                gone?: boolean;
+                /** @description Leaves out the mails tagged `spam` or flagged as phishing. */
+                hide_spam?: boolean;
+                /** @description Only the mails flagged as phishing. */
+                phishing?: boolean;
+                /** @description Only the mails that have a tag. */
+                tagged?: boolean;
+                /**
+                 * @description Only the mails without a tag that could not be sorted: the
+                 *     classifier refused or failed, or its budget was spent. A mail too
+                 *     old to be sorted is not one of them.
+                 */
+                sort_failed?: boolean;
+                /** @description Received at or after this time (RFC 3339). */
+                since?: string;
+                /** @description Received before this time (RFC 3339), excluded. */
+                until?: string;
+                /** @description The `next_before` of the previous page. */
+                before?: string;
+                /** @description Page size, 1 to 200; 50 when absent. */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description How many mails match */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailCountsDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description As for `GET /mails` */
             422: {
                 headers: {
                     [name: string]: unknown;

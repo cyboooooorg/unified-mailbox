@@ -48,6 +48,13 @@ pub struct MailListQuery {
     pub gone: bool,
     /// Leaves out the `spam` tag and what is flagged as phishing.
     pub hide_spam: bool,
+    /// Only what is flagged as phishing.
+    pub phishing: bool,
+    /// Only the mails with a tag: the opposite of [`TagFilter::Untagged`].
+    pub tagged: bool,
+    /// Only the mails without a tag that the classifier was asked about,
+    /// or would have been within its budget.
+    pub sort_failed: bool,
     /// Received at or after.
     pub since: Option<DateTime<Utc>>,
     /// Received strictly before.
@@ -68,6 +75,9 @@ impl Default for MailListQuery {
             locked: false,
             gone: false,
             hide_spam: false,
+            phishing: false,
+            tagged: false,
+            sort_failed: false,
             since: None,
             until: None,
             before: None,
@@ -128,6 +138,22 @@ pub struct MailListPage {
     pub next: Option<MailPosition>,
 }
 
+/// The mails that carry one tag, or none (`None`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TagCount {
+    pub tag: Option<TagKey>,
+    pub count: u64,
+}
+
+/// How many mails match a list's filters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MailCounts {
+    pub total: u64,
+    /// The tags with a mail, most mails first, then by key. Adds up to
+    /// `total`.
+    pub tags: Vec<TagCount>,
+}
+
 /// A user folder that holds at least one mail.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MailFolder {
@@ -139,6 +165,10 @@ pub struct MailFolder {
 #[async_trait]
 pub trait MailQueries: Send + Sync {
     async fn list(&self, query: &MailListQuery) -> Result<MailListPage, RepositoryError>;
+
+    /// Counts what [`list`](Self::list) gives for the same query, over all
+    /// its pages: `before` and `limit` change nothing.
+    async fn counts(&self, query: &MailListQuery) -> Result<MailCounts, RepositoryError>;
 
     /// By account, then by path; the mails missing from their mailbox do
     /// not count.

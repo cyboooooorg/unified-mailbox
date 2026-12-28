@@ -439,6 +439,7 @@ impl EventBus for RecordingBus {
 #[derive(Debug, Default)]
 pub struct InMemoryMailQueries {
     page: Mutex<ports::MailListPage>,
+    counts: Mutex<ports::MailCounts>,
     folders: Mutex<Vec<ports::MailFolder>>,
     queries: Mutex<Vec<ports::MailListQuery>>,
     details: Mutex<Vec<ports::MailDetail>>,
@@ -453,6 +454,11 @@ impl InMemoryMailQueries {
     /// The page every later `list` returns.
     pub fn set_page(&self, page: ports::MailListPage) {
         *self.page.lock().unwrap() = page;
+    }
+
+    /// What every later `counts` returns.
+    pub fn set_counts(&self, counts: ports::MailCounts) {
+        *self.counts.lock().unwrap() = counts;
     }
 
     /// The folders every later `folders` returns.
@@ -497,6 +503,14 @@ impl ports::MailQueries for InMemoryMailQueries {
     ) -> Result<ports::MailListPage, RepositoryError> {
         self.queries.lock().unwrap().push(query.clone());
         Ok(self.page.lock().unwrap().clone())
+    }
+
+    async fn counts(
+        &self,
+        query: &ports::MailListQuery,
+    ) -> Result<ports::MailCounts, RepositoryError> {
+        self.queries.lock().unwrap().push(query.clone());
+        Ok(self.counts.lock().unwrap().clone())
     }
 
     async fn folders(&self) -> Result<Vec<ports::MailFolder>, RepositoryError> {

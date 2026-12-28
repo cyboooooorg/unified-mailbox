@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use domain::{AccountId, EmailAddress, FolderPath, Location, MailId, Review, TagKey};
 use ports::{
-    MailDetail, MailFolder, MailListPage, MailListQuery, MailPosition, MailQueries, MailSummary,
-    PREVIEW_MAX_CHARS, RepositoryError, TagFilter,
+    MailCounts, MailDetail, MailFolder, MailListPage, MailListQuery, MailPosition, MailQueries,
+    MailSummary, PREVIEW_MAX_CHARS, RepositoryError, TagCount, TagFilter,
 };
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
@@ -128,6 +128,21 @@ fn push_filters(
     if query.hide_spam {
         sql.push(" AND category IS NOT 'spam' AND is_phishing = 0");
     }
+    if query.phishing {
+        sql.push(" AND is_phishing = 1");
+    }
+    if query.tagged {
+        sql.push(" AND category IS NOT NULL AND category <> ")
+            .push_bind(TagKey::RESERVED);
+    }
+    if query.sort_failed {
+        sql.push(" AND (category IS NULL OR category = ")
+            .push_bind(TagKey::RESERVED)
+            .push(
+                ") AND ai_outcome IN \
+                 ('refused', 'truncated', 'over_budget', 'rejected', 'failed')",
+            );
+    }
     if let Some(since) = query.since {
         sql.push(" AND received_at >= ").push_bind(to_db(since));
     }
@@ -174,6 +189,33 @@ fn count_query<'a>(
     sql.push(LISTED);
     push_filters(&mut sql, query, folders);
     sql
+}
+
+/// As [`count_query`], one row for each tag. What has no tag for the user
+/// is one row, whose key is NULL.
+fn tag_counts_query<'a>(
+    query: &MailListQuery,
+    folders: &BTreeSet<(i64, String)>,
+) -> QueryBuilder<'a, Sqlite> {
+    let mut sql = QueryBuilder::new("SELECT nullif(category, ");
+    sql.push_bind(TagKey::RESERVED)
+        .push(") AS tag, count(*) AS mails")
+        .push(LISTED);
+    push_filters(&mut sql, query, folders);
+    sql.push(" GROUP BY tag ORDER BY mails DESC, tag");
+    sql
+}
+
+/// The user folders `query` names, as they are stored.
+async fn named_folders(
+    conn: &mut SqliteConnection,
+    query: &MailListQuery,
+) -> Result<BTreeSet<(i64, String)>, RepositoryError> {
+    if query.folders.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let stored = stored_folders(conn, true).await.map_err(fail)?;
+    Ok(resolve(&query.folders, stored))
 }
 
 #[derive(sqlx::FromRow)]
@@ -280,14 +322,7 @@ impl MailQueries for Store {
     async fn list(&self, query: &MailListQuery) -> Result<MailListPage, RepositoryError> {
         // One transaction: the total and the page tell the same moment.
         let mut tx = self.read().begin().await.map_err(fail)?;
-        let folders = if query.folders.is_empty() {
-            BTreeSet::new()
-        } else {
-            resolve(
-                &query.folders,
-                stored_folders(&mut tx, true).await.map_err(fail)?,
-            )
-        };
+        let folders = named_folders(&mut tx, query).await?;
         let total: i64 = count_query(query, &folders)
             .build_query_scalar()
             .fetch_one(&mut *tx)
@@ -317,6 +352,34 @@ impl MailQueries for Store {
             items,
             total: total as u64,
             next,
+        })
+    }
+
+    async fn counts(&self, query: &MailListQuery) -> Result<MailCounts, RepositoryError> {
+        // One transaction: the folders and the mails tell the same moment.
+        let mut tx = self.read().begin().await.map_err(fail)?;
+        let folders = named_folders(&mut tx, query).await?;
+        let rows: Vec<(Option<String>, i64)> = tag_counts_query(query, &folders)
+            .build_query_as()
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(fail)?;
+        tx.commit().await.map_err(fail)?;
+        let tags = rows
+            .into_iter()
+            .map(|(tag, count)| {
+                Ok(TagCount {
+                    tag: tag
+                        .map(|key| TagKey::from_stored(&key))
+                        .transpose()
+                        .map_err(fail)?,
+                    count: count as u64,
+                })
+            })
+            .collect::<Result<Vec<_>, RepositoryError>>()?;
+        Ok(MailCounts {
+            total: tags.iter().map(|tag| tag.count).sum(),
+            tags,
         })
     }
 
@@ -613,6 +676,279 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn phishing_keeps_only_what_is_flagged_whatever_its_tag() {
+        let (store, _dir, a) = one_account().await;
+        let [work, bare, _, _] = mails(
+            &store,
+            a,
+            [
+                &[("category", "'work'"), ("is_phishing", "1")],
+                &[("is_phishing", "1")],
+                &[("category", "'spam'")],
+                &[],
+            ],
+        )
+        .await;
+        let query = MailListQuery {
+            phishing: true,
+            ..all()
+        };
+        assert_eq!(found(&store, query).await, [work, bare]);
+    }
+
+    #[tokio::test]
+    async fn tagged_is_the_opposite_of_untagged() {
+        let (store, _dir, a) = one_account().await;
+        let [work, deleted, _, _] = mails(
+            &store,
+            a,
+            [
+                &[("category", "'work'")],
+                // The key of a tag deleted since.
+                &[("category", "'old-clients'")],
+                &[("category", "'unknown'")],
+                &[],
+            ],
+        )
+        .await;
+        let query = MailListQuery {
+            tagged: true,
+            ..all()
+        };
+        assert_eq!(found(&store, query.clone()).await, [work, deleted]);
+        let both = MailListQuery {
+            tags: vec![TagFilter::Untagged],
+            ..query
+        };
+        assert!(found(&store, both).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sort_failed_keeps_the_mails_claude_was_asked_about_in_vain() {
+        let (store, _dir, a) = one_account().await;
+        let [refused, truncated, over_budget, rejected, failed] = mails(
+            &store,
+            a,
+            [
+                &[("ai_outcome", "'refused'"), ("category", "'unknown'")],
+                &[("ai_outcome", "'truncated'"), ("category", "'unknown'")],
+                &[("ai_outcome", "'over_budget'")],
+                &[("ai_outcome", "'rejected'")],
+                &[("ai_outcome", "'failed'")],
+            ],
+        )
+        .await;
+        mails(
+            &store,
+            a,
+            [
+                &[("ai_outcome", "'classified'"), ("category", "'work'")],
+                &[("ai_outcome", "'adopted'"), ("category", "'work'")],
+                // Too old to be asked about.
+                &[("ai_outcome", "'not_asked'")],
+                // Failed, then tagged from the mailbox.
+                &[("ai_outcome", "'failed'"), ("category", "'work'")],
+                &[],
+            ],
+        )
+        .await;
+        let query = MailListQuery {
+            sort_failed: true,
+            ..all()
+        };
+        assert_eq!(
+            found(&store, query).await,
+            [refused, truncated, over_budget, rejected, failed]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_filters_of_home_narrow_each_other() {
+        let (store, _dir, a) = one_account().await;
+        let [phishing, _, failed, _, _] = mails(
+            &store,
+            a,
+            [
+                &[("is_phishing", "1"), ("is_read", "0")],
+                &[("is_phishing", "1"), ("is_read", "1")],
+                &[("ai_outcome", "'failed'"), ("is_read", "0")],
+                &[("ai_outcome", "'failed'"), ("is_read", "1")],
+                &[
+                    ("ai_outcome", "'failed'"),
+                    ("is_read", "0"),
+                    ("location", "'archive'"),
+                ],
+            ],
+        )
+        .await;
+        let unread = MailListQuery {
+            locations: vec![Location::Inbox],
+            unread: true,
+            ..all()
+        };
+        let query = MailListQuery {
+            phishing: true,
+            ..unread.clone()
+        };
+        assert_eq!(found(&store, query).await, [phishing]);
+        let query = MailListQuery {
+            sort_failed: true,
+            hide_spam: true,
+            ..unread
+        };
+        assert_eq!(found(&store, query).await, [failed]);
+    }
+
+    async fn counts(store: &Store, query: &MailListQuery) -> MailCounts {
+        store.counts(query).await.unwrap()
+    }
+
+    fn count(key: Option<&str>, count: u64) -> TagCount {
+        TagCount {
+            tag: key.map(|key| TagKey::from_stored(key).unwrap()),
+            count,
+        }
+    }
+
+    #[tokio::test]
+    async fn counts_go_by_tag_most_mails_first_then_by_key() {
+        let (store, _dir, a) = one_account().await;
+        mails(
+            &store,
+            a,
+            [
+                &[("category", "'work'")],
+                &[("category", "'newsletter'")],
+                &[("category", "'newsletter'")],
+                &[("category", "'important'")],
+                // The key of a tag deleted since.
+                &[("category", "'old-clients'")],
+                // Both have no tag for the user.
+                &[],
+                &[("category", "'unknown'")],
+            ],
+        )
+        .await;
+        assert_eq!(
+            counts(&store, &all()).await,
+            MailCounts {
+                total: 7,
+                tags: vec![
+                    count(None, 2),
+                    count(Some("newsletter"), 2),
+                    count(Some("important"), 1),
+                    count(Some("old-clients"), 1),
+                    count(Some("work"), 1),
+                ],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn counting_no_mail_gives_nothing() {
+        let (store, _dir, _) = one_account().await;
+        assert_eq!(counts(&store, &all()).await, MailCounts::default());
+    }
+
+    /// The number shown is the number the list then holds, for every filter
+    /// and whatever the size of the page.
+    #[tokio::test]
+    async fn counts_agree_with_the_list_for_every_filter() {
+        let (store, _dir, a) = one_account().await;
+        let gone_at = "'2026-12-08T09:00:00.000Z'";
+        mails(
+            &store,
+            a,
+            [
+                &[("category", "'work'"), ("is_read", "0")],
+                &[("category", "'spam'"), ("location", "'junk'")],
+                &[("category", "'work'"), ("is_phishing", "1")],
+                &[("ai_outcome", "'failed'"), ("locked", "1")],
+                &[("gone_since", gone_at)],
+                &[("location", "'folder'"), ("folder_path", "'Clients/Acme'")],
+                &[("received_at", "'2026-12-08T10:00:00.000Z'")],
+                &[("location", "'archive'"), ("category", "'personal'")],
+            ],
+        )
+        .await;
+        // Before every mail: a page from there is empty, the count is not.
+        let before = Some(MailPosition {
+            received_at: at(0),
+            id: MailId::new(1),
+        });
+        let queries = [
+            all(),
+            MailListQuery { before, ..all() },
+            MailListQuery {
+                locations: vec![Location::Inbox, Location::Junk],
+                ..all()
+            },
+            in_folders(vec![folder(a, "clients")]),
+            MailListQuery {
+                accounts: vec![AccountId::new(a)],
+                ..all()
+            },
+            MailListQuery {
+                tags: vec![tag("work"), TagFilter::Untagged],
+                ..all()
+            },
+            MailListQuery {
+                unread: true,
+                ..all()
+            },
+            MailListQuery {
+                locked: true,
+                ..all()
+            },
+            MailListQuery {
+                gone: true,
+                ..all()
+            },
+            MailListQuery {
+                hide_spam: true,
+                ..all()
+            },
+            MailListQuery {
+                phishing: true,
+                ..all()
+            },
+            MailListQuery {
+                tagged: true,
+                ..all()
+            },
+            MailListQuery {
+                sort_failed: true,
+                ..all()
+            },
+            MailListQuery {
+                since: Some(at(10)),
+                ..all()
+            },
+            MailListQuery {
+                until: Some(at(10)),
+                ..all()
+            },
+        ];
+        for query in queries {
+            let counted = counts(&store, &query).await;
+            assert!(counted.total > 0, "{query:?}");
+            assert_eq!(
+                counted.tags.iter().map(|tag| tag.count).sum::<u64>(),
+                counted.total
+            );
+            let listed = page(
+                &store,
+                MailListQuery {
+                    limit: 1,
+                    ..query.clone()
+                },
+            )
+            .await;
+            assert_eq!(counted.total, listed.total, "{query:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn since_is_included_and_until_is_not() {
         let (store, _dir, a) = one_account().await;
         let [_, nine, _] = mails(
@@ -885,6 +1221,9 @@ mod tests {
             locked: true,
             gone: true,
             hide_spam: true,
+            phishing: true,
+            tagged: true,
+            sort_failed: true,
             since: Some(at(9)),
             until: Some(at(10)),
             before: Some(MailPosition {
@@ -901,6 +1240,7 @@ mod tests {
         for query in [inbox, all(), everything] {
             for (sql, is_page) in [
                 (count_query(&query, &folders), false),
+                (tag_counts_query(&query, &folders), false),
                 (page_query(&query, &folders), true),
             ] {
                 let plan: Vec<(i64, i64, i64, String)> =
