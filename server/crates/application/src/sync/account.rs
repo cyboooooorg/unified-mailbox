@@ -1266,7 +1266,7 @@ pub(crate) mod tests {
     };
     use ports::{
         AccountRepository, Billing, ClassifierError, ClassifierOutcome, ClassifyRequest,
-        FetchedMail, JobRepository, Listing, MailRepository, MailToClassify, PendingMail,
+        FetchedMail, JobRepository, Listing, MailHtml, MailRepository, MailToClassify, PendingMail,
         ProviderCredentials, Secret, SyncStateRepository, Usage,
     };
 
@@ -1471,6 +1471,13 @@ pub(crate) mod tests {
             }
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             self.inner.fetch(id).await
+        }
+
+        async fn fetch_html(
+            &self,
+            id: &ProviderMailId,
+        ) -> Result<Option<MailHtml>, MailProviderError> {
+            self.inner.fetch_html(id).await
         }
 
         async fn move_to(

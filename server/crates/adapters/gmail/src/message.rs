@@ -1,4 +1,5 @@
-//! A Gmail message as a [`FetchedMail`]: headers, addresses, labels, body.
+//! A Gmail message as a [`FetchedMail`]: headers, addresses, labels, body;
+//! and the parts that make its HTML.
 //!
 //! Gmail returns header values already decoded, as Mailbot used them.
 //! Mail content is untrusted: nothing here fails on a strange header or
@@ -8,7 +9,7 @@ use base64::Engine;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, EmailAddress, FolderPath, Location, MailMeta, MessageKey, ProviderMailId,
+    AccountId, EmailAddress, FolderPath, HtmlPart, Location, MailMeta, MessageKey, ProviderMailId,
     ReceivedSource, ThreadId, dmarc,
 };
 use ports::{FetchedMail, MailProviderError};
@@ -211,6 +212,95 @@ fn display_name(raw: &str) -> Option<String> {
         None => raw.to_owned(),
     };
     Some(unquoted.trim().to_owned()).filter(|name| !name.is_empty())
+}
+
+// --- the HTML and its images -----------------------------------------------
+
+/// Where the content of a part is.
+pub(crate) enum Content<'a> {
+    /// In the message, as base64url.
+    Here(&'a str),
+    /// Given apart, under this attachment id.
+    Apart(&'a str),
+}
+
+pub(crate) fn content_of(part: &Value) -> Option<Content<'_>> {
+    let text = |pointer| {
+        part.pointer(pointer)
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+    };
+    text("/body/data")
+        .map(Content::Here)
+        .or_else(|| text("/body/attachmentId").map(Content::Apart))
+}
+
+/// The parts of the mail itself, in order: what an attached mail holds is
+/// not part of it.
+pub(crate) fn parts_of(payload: &Value) -> Vec<&Value> {
+    fn walk<'a>(part: &'a Value, parts: &mut Vec<&'a Value>) {
+        if mime_of(part).eq_ignore_ascii_case("message/rfc822") {
+            return;
+        }
+        parts.push(part);
+        for sub in part
+            .get("parts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            walk(sub, parts);
+        }
+    }
+    let mut parts = Vec::new();
+    walk(payload, &mut parts);
+    parts
+}
+
+/// The `text/html` parts that make the body, of the [`parts_of`] a mail.
+pub(crate) fn html_parts<'a>(parts: &[&'a Value]) -> Vec<&'a Value> {
+    domain::html_body(
+        parts
+            .iter()
+            .filter(|part| mime_of(part).eq_ignore_ascii_case("text/html"))
+            .map(|&part| HtmlPart {
+                part,
+                attachment: header(&headers_of(part), "content-disposition").is_some_and(|d| {
+                    let kind = d.split(';').next().unwrap_or("");
+                    kind.trim().eq_ignore_ascii_case("attachment")
+                }),
+                named: part
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| !name.is_empty()),
+            }),
+    )
+}
+
+/// The text of a part whose content is `data`; `None` when not base64.
+pub(crate) fn text_of(part: &Value, data: &str) -> Option<String> {
+    decode(data, &charset(&headers_of(part)))
+}
+
+/// The bytes of base64url `data`.
+pub(crate) fn bytes_of(data: &str) -> Option<Vec<u8>> {
+    BASE64.decode(data).ok()
+}
+
+/// The `Content-ID` of a part, without its angle brackets.
+pub(crate) fn content_id_of(part: &Value) -> Option<String> {
+    header(&headers_of(part), "content-id").and_then(domain::content_id)
+}
+
+/// The size Gmail declares for the content of a part.
+pub(crate) fn size_of(part: &Value) -> usize {
+    part.pointer("/body/size")
+        .and_then(Value::as_u64)
+        .map_or(0, |size| usize::try_from(size).unwrap_or(usize::MAX))
+}
+
+fn mime_of(part: &Value) -> &str {
+    part.get("mimeType").and_then(Value::as_str).unwrap_or("")
 }
 
 // --- body ------------------------------------------------------------------

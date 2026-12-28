@@ -4,14 +4,18 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use application::testing::RecordingSink;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{TimeZone, Utc};
 use common::*;
-use domain::{AccountId, FolderPath, Located, Location, MessageKey, ProviderMailId};
-use ports::{ListScope, MailConnector, MailProvider, MailProviderError};
+use domain::{AccountId, FolderPath, ImageKind, Located, Location, MessageKey, ProviderMailId};
+use gmail::GmailConnector;
+use ports::{InlineImage, ListScope, MailConnector, MailHtml, MailProvider, MailProviderError};
 use serde_json::{Value, json};
-use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+use wiremock::matchers::{method, path, path_regex, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const LABELS: &str = include_str!("fixtures/labels.json");
@@ -1666,4 +1670,491 @@ async fn valid_internal_date_wins_over_date_header() {
     })
     .await;
     assert_eq!(mail.meta.received_at, at(2026, 1, 1, 12));
+}
+
+// --- the HTML of a mail ---------------------------------------------------
+
+/// PNG bytes, told by their signature.
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\nimage";
+
+fn base64(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// A part of `mime` holding `bytes` in the message itself.
+fn part(mime: &str, bytes: &[u8]) -> Value {
+    json!({"mimeType": mime, "filename": "",
+        "headers": [{"name": "Content-Type", "value": format!("{mime}; charset=utf-8")}],
+        "body": {"size": bytes.len(), "data": base64(bytes)}})
+}
+
+/// A part whose `size` bytes Gmail gives apart, under `attachment`.
+fn apart(mime: &str, attachment: &str, size: usize) -> Value {
+    json!({"mimeType": mime, "filename": "",
+        "headers": [{"name": "Content-Type", "value": mime}],
+        "body": {"size": size, "attachmentId": attachment}})
+}
+
+fn with_header(mut part: Value, name: &str, value: &str) -> Value {
+    part["headers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": name, "value": value}));
+    part
+}
+
+fn with_cid(part: Value, cid: &str) -> Value {
+    with_header(part, "Content-ID", &format!("<{cid}>"))
+}
+
+fn named(mut part: Value, filename: &str) -> Value {
+    part["filename"] = json!(filename);
+    part
+}
+
+fn multipart(mime: &str, parts: Vec<Value>) -> Value {
+    json!({"mimeType": mime, "filename": "", "headers": [], "body": {"size": 0}, "parts": parts})
+}
+
+async fn mount_attachment(server: &MockServer, id: &str, response: ResponseTemplate, times: u64) {
+    Mock::given(method("GET"))
+        .and(path(format!("{LIST_PATH}/m1/attachments/{id}")))
+        .respond_with(response)
+        .expect(times)
+        .mount(server)
+        .await;
+}
+
+fn attachment(bytes: &[u8]) -> ResponseTemplate {
+    json(
+        200,
+        &json!({"size": bytes.len(), "data": base64(bytes)}).to_string(),
+    )
+}
+
+/// A mailbox whose mail `m1` has `payload`.
+async fn html_mailbox(payload: Value) -> (Env, Arc<dyn MailProvider>) {
+    let env = env().await;
+    let provider = open(&env).await;
+    let message = json!({"id": "m1", "labelIds": ["INBOX", "UNREAD"], "payload": payload});
+    mount_message(&env.server, "m1", &message).await;
+    (env, provider)
+}
+
+async fn html_of(provider: &Arc<dyn MailProvider>) -> Result<Option<MailHtml>, MailProviderError> {
+    provider
+        .fetch_html(&ProviderMailId::new("m1").unwrap())
+        .await
+}
+
+async fn fetched_html(payload: Value) -> Option<MailHtml> {
+    let (_env, provider) = html_mailbox(payload).await;
+    html_of(&provider).await.unwrap()
+}
+
+fn image(cid: &str, bytes: &[u8]) -> InlineImage {
+    InlineImage {
+        content_id: cid.into(),
+        kind: ImageKind::Png,
+        bytes: bytes.to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn fetch_html_gives_the_html_and_not_the_text() {
+    let mail = fetched_html(multipart(
+        "multipart/alternative",
+        vec![
+            part("text/plain", b"Plain"),
+            part("text/html", b"<p>Rich</p>"),
+        ],
+    ))
+    .await
+    .unwrap();
+
+    assert_eq!(mail.html, "<p>Rich</p>");
+    assert!(mail.images.is_empty());
+    assert!(mail.complete);
+}
+
+#[tokio::test]
+async fn fetch_html_joins_the_html_parts_in_order() {
+    let mail = fetched_html(multipart(
+        "multipart/mixed",
+        vec![
+            part("text/html", b"<p>one</p>"),
+            multipart("multipart/related", vec![part("TEXT/HTML", b"<p>two</p>")]),
+        ],
+    ))
+    .await
+    .unwrap();
+
+    assert_eq!(mail.html, "<p>one</p>\n<p>two</p>");
+}
+
+#[tokio::test]
+async fn fetch_html_reads_the_charset_of_the_part() {
+    let mut latin1 = part("text/html", b"<p>caf\xe9</p>");
+    latin1["headers"] =
+        json!([{"name": "Content-Type", "value": "text/html; charset=\"ISO-8859-1\""}]);
+
+    let mail = fetched_html(latin1).await.unwrap();
+
+    assert_eq!(mail.html, "<p>café</p>");
+}
+
+#[tokio::test]
+async fn fetch_html_reads_the_html_gmail_gives_apart() {
+    let (env, provider) = html_mailbox(apart("text/html", "big", 11)).await;
+    mount_attachment(&env.server, "big", attachment(b"<p>Big</p>"), 1).await;
+
+    let mail = html_of(&provider).await.unwrap().unwrap();
+
+    assert_eq!(mail.html, "<p>Big</p>");
+}
+
+#[tokio::test]
+async fn fetch_html_of_a_text_mail_is_none() {
+    assert_eq!(fetched_html(part("text/plain", b"Hi")).await, None);
+}
+
+#[tokio::test]
+async fn fetch_html_leaves_the_attachments_out() {
+    let file = || part("text/html", b"<p>file</p>");
+    let attached = [
+        with_header(file(), "Content-Disposition", " Attachment"),
+        with_header(
+            file(),
+            "content-disposition",
+            "attachment; filename=x.html; size=11",
+        ),
+        multipart("message/rfc822", vec![file()]),
+        multipart("message/RFC822", vec![file()]),
+    ];
+    for attachment in attached {
+        let payload = |first: Value| multipart("multipart/mixed", vec![first, attachment.clone()]);
+        let mail = fetched_html(payload(part("text/html", b"<p>mine</p>")))
+            .await
+            .unwrap();
+        assert_eq!(mail.html, "<p>mine</p>", "{attachment}");
+        let mail = fetched_html(payload(part("text/plain", b"mine"))).await;
+        assert_eq!(mail, None, "{attachment}");
+    }
+}
+
+#[tokio::test]
+async fn fetch_html_takes_a_named_part_only_without_an_unnamed_one() {
+    let file = named(part("text/html", b"<p>file</p>"), "page.html");
+    let payload = |first: Value| multipart("multipart/mixed", vec![first, file.clone()]);
+
+    let mail = fetched_html(payload(part("text/html", b"<p>mine</p>"))).await;
+    assert_eq!(mail.unwrap().html, "<p>mine</p>");
+
+    let mail = fetched_html(payload(part("text/plain", b"mine"))).await;
+    assert_eq!(mail.unwrap().html, "<p>file</p>");
+}
+
+#[tokio::test]
+async fn fetch_html_reads_the_images_the_html_refers_to() {
+    let html = br#"<img src="cid:here@x"><img src="CID:apart%40x"><img src="cid:svg@x">"#;
+    let (env, provider) = html_mailbox(multipart(
+        "multipart/related",
+        vec![
+            part("text/html", html),
+            with_cid(part("image/png", PNG), "here@x"),
+            // Named and declared anything: the bytes tell.
+            named(
+                with_cid(
+                    apart("application/octet-stream", "a1", PNG.len()),
+                    "apart@x",
+                ),
+                "logo.png",
+            ),
+            with_cid(part("image/png", b"<svg/>"), "svg@x"),
+            with_cid(apart("image/png", "a2", PNG.len()), "unused@x"),
+        ],
+    ))
+    .await;
+    mount_attachment(&env.server, "a1", attachment(PNG), 1).await;
+    mount_attachment(&env.server, "a2", attachment(PNG), 0).await;
+
+    let mail = html_of(&provider).await.unwrap().unwrap();
+
+    assert_eq!(mail.images, [image("here@x", PNG), image("apart@x", PNG)]);
+}
+
+#[tokio::test]
+async fn fetch_html_does_not_request_an_image_it_will_not_keep() {
+    let (env, provider) = html_mailbox(multipart(
+        "multipart/related",
+        vec![
+            part("text/html", b"<img src=cid:big@x><img src=cid:path@x>"),
+            with_cid(apart("image/png", "big", 3_000_001), "big@x"),
+            with_cid(apart("image/png", "../../labels", 8), "path@x"),
+        ],
+    ))
+    .await;
+    mount_attachment(&env.server, "big", attachment(PNG), 0).await;
+
+    let mail = html_of(&provider).await.unwrap().unwrap();
+
+    assert!(mail.images.is_empty());
+    // The token and the mail only.
+    assert_eq!(env.server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn fetch_html_leaves_out_an_image_that_cannot_be_read() {
+    let (env, provider) = html_mailbox(multipart(
+        "multipart/related",
+        vec![
+            part("text/html", b"<img src=cid:gone@x><img src=cid:here@x>"),
+            with_cid(apart("image/png", "gone", 8), "gone@x"),
+            with_cid(part("image/png", PNG), "here@x"),
+        ],
+    ))
+    .await;
+    mount_attachment(&env.server, "gone", ResponseTemplate::new(404), 1).await;
+
+    let mail = html_of(&provider).await.unwrap().unwrap();
+
+    assert_eq!(mail.html, "<img src=cid:gone@x><img src=cid:here@x>");
+    assert_eq!(mail.images, [image("here@x", PNG)]);
+}
+
+#[tokio::test]
+async fn fetch_html_fails_when_an_image_needs_a_reconnection() {
+    let (env, provider) = html_mailbox(multipart(
+        "multipart/related",
+        vec![
+            part("text/html", b"<img src=cid:a@x>"),
+            with_cid(apart("image/png", "a1", 8), "a@x"),
+        ],
+    ))
+    .await;
+    mount_attachment(&env.server, "a1", ResponseTemplate::new(401), 2).await;
+
+    let err = html_of(&provider).await.unwrap_err();
+
+    assert!(
+        matches!(err, MailProviderError::Reconnect { .. }),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn fetch_html_cuts_a_huge_body() {
+    let html = vec![b'a'; ports::HTML_MAX_BYTES + 1];
+
+    let mail = fetched_html(part("text/html", &html)).await.unwrap();
+
+    assert_eq!(mail.html.len(), ports::HTML_MAX_BYTES);
+    assert!(!mail.complete);
+}
+
+#[tokio::test]
+async fn fetch_html_of_a_missing_mail_is_not_found() {
+    let env = env().await;
+    let provider = open(&env).await;
+    Mock::given(method("GET"))
+        .and(path(format!("{LIST_PATH}/m1")))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&env.server)
+        .await;
+
+    assert_eq!(html_of(&provider).await, Err(MailProviderError::NotFound));
+    let other = ProviderMailId::new("../labels").unwrap();
+    assert_eq!(
+        provider.fetch_html(&other).await,
+        Err(MailProviderError::NotFound)
+    );
+    assert_eq!(calls(&env.server, LABELS_PATH).await, 0);
+}
+
+// --- the requests one mail may cause ---------------------------------------
+
+/// A mail of 60 images Gmail gives apart, all referred to, then one in the
+/// message itself.
+fn many_images() -> Value {
+    let html: String = (0..60).map(|i| format!("<img src=cid:{i}@x>")).collect();
+    let html = format!("{html}<img src=cid:here@x>");
+    let mut parts = vec![part("text/html", html.as_bytes())];
+    parts.extend((0..60).map(|i| {
+        let id = format!("a{i}");
+        with_cid(apart("image/png", &id, 8), &format!("{i}@x"))
+    }));
+    parts.push(with_cid(part("image/png", PNG), "here@x"));
+    multipart("multipart/related", parts)
+}
+
+async fn mount_any_attachment(server: &MockServer, response: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path_regex("/attachments/"))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+async fn attachment_requests(server: &MockServer) -> usize {
+    let requests = server.received_requests().await.unwrap();
+    requests
+        .iter()
+        .filter(|r| r.url.path().contains("/attachments/"))
+        .count()
+}
+
+#[tokio::test]
+async fn fetch_html_requests_at_most_fifty_images() {
+    // Gone, then not images.
+    for response in [ResponseTemplate::new(404), attachment(b"<svg/>")] {
+        let (env, provider) = html_mailbox(many_images()).await;
+        mount_any_attachment(&env.server, response).await;
+
+        let mail = html_of(&provider).await.unwrap().unwrap();
+
+        assert_eq!(attachment_requests(&env.server).await, 50);
+        assert_eq!(mail.images, [image("here@x", PNG)]);
+    }
+}
+
+#[tokio::test]
+async fn fetch_html_stops_asking_for_images_on_a_rate_limit_or_an_outage() {
+    for status in [429, 503] {
+        let (env, provider) = html_mailbox(many_images()).await;
+        mount_attachment(&env.server, "a0", attachment(PNG), 1).await;
+        mount_any_attachment(&env.server, ResponseTemplate::new(status)).await;
+
+        let mail = html_of(&provider).await.unwrap().unwrap();
+
+        // The first image, then one attempt for the second.
+        assert_eq!(attachment_requests(&env.server).await, 2, "{status}");
+        assert_eq!(mail.images, [image("here@x", PNG), image("0@x", PNG)]);
+        assert!(mail.complete);
+    }
+}
+
+#[tokio::test]
+async fn fetch_html_requests_at_most_fifty_html_parts() {
+    for (count, complete) in [(50, true), (60, false)] {
+        let parts = (0..count)
+            .map(|i| apart("text/html", &format!("h{i}"), 4))
+            .chain([part("text/html", b"end")])
+            .collect();
+        let (env, provider) = html_mailbox(multipart("multipart/mixed", parts)).await;
+        mount_any_attachment(&env.server, attachment(b"<br>")).await;
+
+        let mail = html_of(&provider).await.unwrap().unwrap();
+
+        assert_eq!(attachment_requests(&env.server).await, 50, "{count}");
+        assert_eq!(mail.html, format!("{}end", "<br>\n".repeat(50)));
+        assert_eq!(mail.complete, complete, "{count}");
+    }
+}
+
+#[tokio::test]
+async fn fetch_html_does_not_wait_to_ask_for_an_image_again() {
+    let (env, provider) = html_mailbox(many_images()).await;
+    let limited = ResponseTemplate::new(429).insert_header("Retry-After", "20");
+    mount_any_attachment(&env.server, limited).await;
+
+    let mail = html_of(&provider).await.unwrap().unwrap();
+
+    assert_eq!(attachment_requests(&env.server).await, 1);
+    assert_eq!(mail.images, [image("here@x", PNG)]);
+}
+
+#[tokio::test]
+async fn fetch_html_returns_what_it_has_when_the_images_take_too_long() {
+    let mut env = env().await;
+    let mut short = config(&env.server);
+    short.images_timeout = Duration::from_millis(500);
+    env.connector = GmailConnector::new(short, env.clock.clone()).unwrap();
+    let provider = open(&env).await;
+    let payload = multipart(
+        "multipart/related",
+        vec![
+            part(
+                "text/html",
+                b"<img src=cid:a@x><img src=cid:slow@x><img src=cid:here@x>",
+            ),
+            with_cid(apart("image/png", "a1", PNG.len()), "a@x"),
+            with_cid(apart("image/png", "a2", PNG.len()), "slow@x"),
+            // In the message itself: it takes no time.
+            with_cid(part("image/png", PNG), "here@x"),
+        ],
+    );
+    let message = json!({"id": "m1", "labelIds": ["INBOX"], "payload": payload});
+    mount_message(&env.server, "m1", &message).await;
+    mount_attachment(&env.server, "a1", attachment(PNG), 1).await;
+    let slow = attachment(PNG).set_delay(Duration::from_secs(4));
+    mount_attachment(&env.server, "a2", slow, 1).await;
+
+    let mail = html_of(&provider).await.unwrap().unwrap();
+
+    assert_eq!(mail.images, [image("here@x", PNG), image("a@x", PNG)]);
+}
+
+#[tokio::test]
+async fn fetch_html_reads_apart_a_part_whose_data_is_empty() {
+    let mut empty = apart("text/html", "big", 10);
+    empty["body"]["data"] = json!("");
+    let (env, provider) = html_mailbox(empty).await;
+    mount_attachment(&env.server, "big", attachment(b"<p>Big</p>"), 1).await;
+
+    let mail = html_of(&provider).await.unwrap().unwrap();
+
+    assert_eq!(mail.html, "<p>Big</p>");
+}
+
+#[tokio::test]
+async fn fetch_html_skips_an_html_part_gmail_cannot_give() {
+    let answers = [
+        ResponseTemplate::new(404),
+        json(200, "{}"),
+        json(200, "not json"),
+        json(200, r#"{"data": "not base64 !"}"#),
+    ];
+    for response in answers {
+        let (env, provider) = html_mailbox(multipart(
+            "multipart/mixed",
+            vec![
+                apart("text/html", "gone", 8),
+                part("text/html", b"<p>here</p>"),
+            ],
+        ))
+        .await;
+        mount_any_attachment(&env.server, response).await;
+
+        let mail = html_of(&provider).await.unwrap().unwrap();
+
+        assert_eq!(mail.html, "<p>here</p>");
+        assert!(!mail.complete);
+    }
+    // The only one: the mail is there, without HTML.
+    let (env, provider) = html_mailbox(apart("text/html", "gone", 8)).await;
+    mount_any_attachment(&env.server, ResponseTemplate::new(404)).await;
+    assert_eq!(html_of(&provider).await, Ok(None));
+}
+
+#[tokio::test]
+async fn fetch_html_fails_when_an_html_part_meets_an_outage_or_a_refusal() {
+    for status in [503, 401] {
+        let (env, provider) = html_mailbox(multipart(
+            "multipart/mixed",
+            vec![
+                apart("text/html", "a1", 8),
+                part("text/html", b"<p>here</p>"),
+            ],
+        ))
+        .await;
+        mount_any_attachment(&env.server, ResponseTemplate::new(status)).await;
+
+        let err = html_of(&provider).await.unwrap_err();
+
+        let expected = match status {
+            401 => matches!(err, MailProviderError::Reconnect { .. }),
+            _ => matches!(err, MailProviderError::Unavailable { .. }),
+        };
+        assert!(expected, "{status}: {err:?}");
+    }
 }

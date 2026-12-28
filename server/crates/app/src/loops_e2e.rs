@@ -37,7 +37,7 @@ use domain::{
     TagKey,
 };
 use ports::{
-    AccountRepository, CredentialsSink, FetchedMail, ListScope, Listing, MailConnector,
+    AccountRepository, CredentialsSink, FetchedMail, ListScope, Listing, MailConnector, MailHtml,
     MailProvider, MailProviderError, ProviderCredentials, Secret, Upserted,
 };
 use sqlx::SqlitePool;
@@ -88,6 +88,9 @@ impl MailProvider for Gated {
     }
     async fn fetch(&self, id: &ProviderMailId) -> Result<FetchedMail, MailProviderError> {
         self.inner.fetch(id).await
+    }
+    async fn fetch_html(&self, id: &ProviderMailId) -> Result<Option<MailHtml>, MailProviderError> {
+        self.inner.fetch_html(id).await
     }
     async fn move_to(
         &self,

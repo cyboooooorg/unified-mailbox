@@ -36,6 +36,11 @@
 //! - [`label_check`]: [`label_check_step`], what the label check does
 //!   about the tag a mail carries in the mailbox.
 //! - [`sync`]: [`SyncPolicy`], what the sync loop reads and how far back.
+//! - [`content_id`](mod@content_id): the ids that tie a mail's HTML to its
+//!   inline images.
+//! - [`html_body`](mod@html_body): [`html_body()`], the HTML parts that make
+//!   a mail's body.
+//! - [`image`]: [`ImageKind`], an image told by its first bytes.
 //!
 //! Types are validated when built, so an invalid value cannot travel
 //! further. Values are stable English codes and errors are codes with
@@ -48,12 +53,15 @@ pub mod backoff;
 pub mod budget;
 pub mod classification;
 pub mod connect;
+pub mod content_id;
 pub mod decision;
 pub mod device;
 pub mod dmarc;
 pub mod event;
 pub mod formatted;
 pub mod history;
+pub mod html_body;
+pub mod image;
 pub mod job;
 pub mod label_check;
 pub mod lock;
@@ -74,11 +82,14 @@ pub use audit::*;
 pub use budget::*;
 pub use classification::*;
 pub use connect::*;
+pub use content_id::*;
 pub use decision::*;
 pub use device::*;
 pub use event::*;
 pub use formatted::*;
 pub use history::*;
+pub use html_body::*;
+pub use image::*;
 pub use job::*;
 pub use label_check::*;
 pub use lock::*;
