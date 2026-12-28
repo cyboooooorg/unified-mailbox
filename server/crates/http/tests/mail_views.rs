@@ -6,7 +6,7 @@ use axum::body::Body;
 use axum::http::Response;
 use chrono::TimeDelta;
 use common::{HtmlMailbox, harness, html_mailbox, json, pair, send, send_auth, send_with, text};
-use domain::{EmailAddress, ImageKind};
+use domain::{EmailAddress, ImageKind, ImageSize};
 use http_body_util::BodyExt;
 use ports::{MailProviderError, RemoteImage};
 use serde_json::json;
@@ -221,9 +221,9 @@ async fn a_revoked_device_loses_its_views() {
     assert_refused(m.get(&image(url, "0")).await, "image, revoked").await;
 }
 
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\ninvented";
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01invented";
 /// A `data:` address of `PNG`.
-const PNG_URI: &str = "data:image/png;base64,iVBORw0KGgppbnZlbnRlZA==";
+const PNG_URI: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABaW52ZW50ZWQ=";
 
 /// The address of image `n` of the view whose document is at `url`.
 fn image(url: &str, n: &str) -> String {
@@ -313,12 +313,17 @@ async fn every_refusal_of_an_image_is_the_one_of_the_document() {
 
 const REMOTE: &str = "https://host.test/x.png";
 
+fn remote_image(kind: ImageKind, bytes: Vec<u8>, width: u32) -> RemoteImage {
+    let size = ImageSize { width, height: 1 };
+    RemoteImage { kind, size, bytes }
+}
+
 /// `with_images`, whose remote image can be had.
 async fn with_remote_image() -> HtmlMailbox {
     let m = with_images().await;
     let bytes = b"GIF89a invented".to_vec();
     let kind = ImageKind::Gif;
-    m.h.remote.serve(REMOTE, RemoteImage { kind, bytes });
+    m.h.remote.serve(REMOTE, remote_image(kind, bytes, 1));
     m
 }
 
@@ -405,13 +410,125 @@ async fn remote_images_have_twenty_seconds_and_the_others_do_not_count() {
 
     let bytes = PNG.to_vec();
     let kind = ImageKind::Png;
-    m.h.remote.serve(REMOTE, RemoteImage { kind, bytes });
+    m.h.remote.serve(REMOTE, remote_image(kind, bytes, 1));
     assert_refused(m.get(&remote).await, "too late").await;
     assert_eq!(m.h.remote.asked().len(), 1);
     assert_eq!(m.get(&held).await.status(), 200);
     // The reader opens the mail again: the same view, and time again.
     assert_eq!(m.url().await, url);
     assert_eq!(m.get(&remote).await.status(), 200);
+}
+
+/// Waits until `count` requests are at their senders.
+async fn at_the_senders(m: &HtmlMailbox, count: usize) {
+    let reached = async {
+        while m.h.remote.running() != count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let limit = Duration::from_secs(10);
+    tokio::time::timeout(limit, reached).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_image_that_comes_once_its_mail_may_not_show_is_not_given() {
+    for revoked in [false, true] {
+        let m = with_remote_image().await;
+        m.h.remote.hang(REMOTE);
+        let (laptop, token) = pair(&m.h, "Laptop").await;
+        let uri = format!("/api/v1/mails/{}/view", m.id.get());
+        let body = json(send_auth(&m.h.router, "POST", &uri, &token).await).await;
+        let address = image(body["document"]["url"].as_str().unwrap(), "0");
+        let meanwhile = async {
+            at_the_senders(&m, 1).await;
+            if revoked {
+                let uri = format!("/api/v1/devices/{laptop}");
+                send_auth(&m.h.router, "DELETE", &uri, &m.token).await;
+            } else {
+                m.h.mail_queries
+                    .edit_detail(m.id, |detail| detail.mail.is_phishing = true);
+            }
+            let bytes = PNG.to_vec();
+            m.h.remote
+                .serve(REMOTE, remote_image(ImageKind::Png, bytes, 1));
+            m.h.remote.release(1);
+        };
+        let (res, ()) = tokio::join!(m.get(&address), meanwhile);
+        assert_refused(res, &format!("revoked: {revoked}")).await;
+    }
+}
+
+/// Three images like `half` come together: two pass, whichever they are, and
+/// no more when the reader comes back.
+async fn assert_two_pass(half: RemoteImage) {
+    let m = html_mailbox().await;
+    let addresses = ["a", "b", "c"].map(|n| format!("https://host.test/{n}.png"));
+    let html: String = addresses
+        .iter()
+        .map(|address| format!("<img src='{address}'>"))
+        .collect();
+    m.provider.set_html("m1", &html);
+    let url = m.url().await;
+    for address in &addresses {
+        m.h.remote.hang(address);
+    }
+    let meanwhile = async {
+        at_the_senders(&m, 3).await;
+        for address in &addresses {
+            m.h.remote.serve(address, half.clone());
+        }
+        m.h.remote.release(3);
+    };
+    let urls = ["0", "1", "2"].map(|n| image(&url, n));
+    let (a, b, c, ()) = tokio::join!(m.get(&urls[0]), m.get(&urls[1]), m.get(&urls[2]), meanwhile);
+    let first = [a.status(), b.status(), c.status()].map(|status| status.as_u16());
+    assert_eq!(first.iter().filter(|status| **status == 200).count(), 2);
+    assert_eq!(first.iter().filter(|status| **status == 404).count(), 1);
+
+    // The reader comes back: the time starts again, not the count.
+    assert_eq!(m.url().await, url);
+    for (address, status) in urls.iter().zip(first) {
+        assert_eq!(m.get(address).await.status(), status);
+    }
+}
+
+#[tokio::test]
+async fn the_remote_images_of_a_view_have_a_limit_of_pixels_together() {
+    assert_two_pass(remote_image(ImageKind::Png, PNG.to_vec(), 50_000_000)).await;
+}
+
+#[tokio::test]
+async fn the_remote_images_of_a_view_have_a_limit_of_bytes_together() {
+    assert_two_pass(remote_image(ImageKind::Png, vec![0; 15_000_000], 1)).await;
+}
+
+#[tokio::test]
+async fn an_image_that_comes_once_its_mail_is_flagged_takes_nothing_from_the_totals() {
+    let m = html_mailbox().await;
+    let addresses = ["https://host.test/a.png", "https://host.test/b.png"];
+    let html = addresses.map(|address| format!("<img src='{address}'>"));
+    m.provider.set_html("m1", &html.concat());
+    m.h.remote.hang(addresses[0]);
+    let url = m.url().await;
+    let flag = |on| {
+        m.h.mail_queries
+            .edit_detail(m.id, |detail| detail.mail.is_phishing = on);
+    };
+    // Each takes all the pixels and all the bytes of a view.
+    let whole = remote_image(ImageKind::Png, vec![0; 30_000_000], 100_000_000);
+    let meanwhile = async {
+        at_the_senders(&m, 1).await;
+        flag(true);
+        m.h.remote.serve(addresses[0], whole.clone());
+        m.h.remote.release(1);
+    };
+    let (first, second) = (image(&url, "0"), image(&url, "1"));
+    let (res, ()) = tokio::join!(m.get(&first), meanwhile);
+    assert_refused(res, "flagged").await;
+    flag(false);
+    m.h.remote.serve(addresses[1], whole.clone());
+    assert_eq!(m.get(&second).await.status(), 200);
+    assert_refused(m.get(&first).await, "nothing left").await;
 }
 
 /// Over a real connection: the browser drops the images of a mail it leaves.
@@ -427,18 +544,9 @@ async fn a_client_that_leaves_ends_the_request_to_the_sender() {
     let mut client = TcpStream::connect(server).await.unwrap();
     let request = format!("GET {address} HTTP/1.1\r\nHost: localhost\r\n\r\n");
     client.write_all(request.as_bytes()).await.unwrap();
-    let running = async |expected| {
-        let reached = async {
-            while m.h.remote.running() != expected {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        };
-        let limit = Duration::from_secs(10);
-        tokio::time::timeout(limit, reached).await.unwrap();
-    };
-    running(1).await;
+    at_the_senders(&m, 1).await;
     drop(client);
-    running(0).await;
+    at_the_senders(&m, 0).await;
 }
 
 #[tokio::test]
@@ -491,12 +599,14 @@ async fn nothing_can_draw_an_svg_hidden_in_a_mail() {
     );
     let res = m.get(&m.url().await).await;
     let policy = res.headers()["content-security-policy"].to_str().unwrap();
-    // The CSS stays: only the policy keeps it from loading.
     let images = policy.split("; ").find(|rule| rule.starts_with("img-src"));
     assert_eq!(images, Some("img-src 'self'"));
     let html = text(res).await;
-    assert!(html.ends_with("<img></body></html>"), "{html}");
-    assert!(!html.contains("<svg") && !html.contains("<use"), "{html}");
+    let body = html.split_once("<body>").unwrap().1;
+    assert_eq!(
+        body,
+        "<style>p{background:none}</style><p style=\"background:none\">x</p><img></body></html>"
+    );
 }
 
 #[tokio::test]

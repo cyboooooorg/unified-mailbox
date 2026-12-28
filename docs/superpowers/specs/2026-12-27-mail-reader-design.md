@@ -181,10 +181,13 @@ origin, wherever a link would lead.
 `sandbox` is in the header as well as on the iframe, so that the address
 opened in a tab is confined too. `allow-same-origin` lets the app measure the
 document; it is only safe without `allow-scripts`, so **the two never go
-together**, and a test says so. The mail's CSS may name a path of our own
-server (`url(/api/…)`): such a request carries no bearer token, and no `GET`
-route changes anything without one, or without the secret `state` of a
-consent.
+together**, and a test says so.
+
+`'self'` lets the mail's CSS name a path of our own server (`url(/api/…)`).
+Such a request changes nothing: it carries no bearer token, and no `GET` route
+acts without one, or without the secret `state` of a consent. But thousands of
+them starved the app, so here too the sanitizer is the barrier: no address is
+left in the CSS.
 
 The web app and the API share an origin. The iOS and Android apps may not, and
 could then not measure the document: noted on #58.
@@ -212,15 +215,23 @@ barrier; sanitizing is the first of the two.
 - **Images:** a `cid:` or `data:` one, in an `<img src>`, is kept as bytes in
   the view, apart from the text, and served by the image route below. Its type
   is told by its bytes; 3 MB each, 8 MB and 100 images in all for both kinds,
-  one used several times counted once. An
+  one used several times counted once. A browser decodes them whole, and
+  8 KB can hold 64 million pixels, so their size is read from their headers:
+  50 million pixels each, 100 million in all. One whose size cannot be read,
+  or is zero, does not show. An
   `https:` one is numbered too, with a source only in the version with images;
   anything else, `http:` first, never loads and leaves its `alt`. SVG is
   refused everywhere.
 - **CSS** is kept, except what would follow a dark device, escaped or not: its
   `prefers-color-scheme` rules no longer apply, and its `color-scheme`
   properties, which `light-dark()` and `CanvasText` follow, are disarmed. The
-  mail stays on white, and they could write in white on it. What it would
-  load is stopped by the policy, `data:` backgrounds included.
+  mail stays on white, and they could write in white on it.
+- **Addresses in CSS** show nothing any more, so none is left, escaped or not:
+  `url()`, `src()`, `image()`, `image-set()` and `-webkit-image-set()` become
+  `none`, which keeps the rest of a declaration such as
+  `background: #eee url(…) no-repeat`, and `@import` is made unknown. The CSS
+  is read token by token, as a browser does: what follows an address keeps its
+  meaning.
 - **Limits:** 16 MiB read from the mailbox; then 2,000,000 characters, the
   `data:` images not counted, then cut, with `truncated`. It runs off the
   async threads, two mails at once at most. Those images are taken out before
@@ -270,8 +281,8 @@ mail is written by a stranger, so each address is hostile:
   its addresses is not public. Refused: loopback, private, link-local (cloud
   metadata included), shared `100.64.0.0/10` (**Tailscale**), unique local IPv6
   `fc00::/7` (Tailscale and Docker), multicast, reserved, documentation and
-  unspecified ranges, and IPv6 forms that hold an IPv4 address (mapped,
-  NAT64, 6to4, Teredo).
+  unspecified ranges, and IPv6 forms that hold an IPv4 address (mapped, the
+  well-known NAT64 prefixes, 6to4, Teredo).
 - **No second resolution:** the connection goes to the address that was
   checked, so a name that changes its answer in between (DNS rebinding) gains
   nothing. An address written as an IP goes through the same check: HTTP
@@ -283,24 +294,40 @@ mail is written by a stranger, so each address is hostile:
 - **Answer:** the type is read from the first bytes, never from the header:
   PNG, GIF, JPEG, WebP or BMP. Anything else is refused, SVG and HTML included.
   5 MB, counted while reading; 5 seconds to connect, 15 in all.
-- **Bounds:** 100 remote images per view, 16 requests at once for the server; the
-  others wait. A browser on HTTP/1.1 has six connections for the whole app, so
-  slow images could hold up everything else: 20 seconds after the first image
-  of a view is asked for, those not received yet fail, and later ones fail at
-  once. A mail loads 4 at once, so that it does not take the 16 places. The
-  images the mail holds do not count. A request whose client has left ends and
-  gives its place back. Asking for the view again starts the 20 seconds again,
-  even when it is the same view: the browser kept none of the images.
+- **Pixels:** 50 million at most, read from the headers as for the images the
+  mail holds; one whose size cannot be read is refused. The remote images of a
+  view have 100 million in all, apart from those the mail holds.
+- **Bytes:** the remote images of a view have 30 MB in all. One leaves its
+  place when its download ends, but its bytes stay in memory until the client
+  has read them, and over HTTP/2 a slow one can ask for 100 at once.
+- **Both totals** last as long as the view. An image asked for again counts
+  once, for the largest its server has sent.
+- **Checked again** once the bytes are there: the image of a mail flagged
+  meanwhile, or of a device revoked meanwhile, is not given.
+- **Bounds:** 100 remote images per view, 16 requests at once for the server;
+  the others wait. A mail loads 4 at once, so that it does not take the 16
+  places. 20 seconds after the first image of a view is asked for, those not
+  received yet fail, and later ones fail at once: slow senders keep neither
+  the places nor, on HTTP/1.1, the few connections of a browser. None of this
+  relies on how many requests a client sends at once: HTTP/2 does not stop at
+  six. The images the mail holds do not count. A request whose client has left
+  ends and gives its place back. Asking for the view again starts the 20
+  seconds again, even when it is the same view: the browser kept none of the
+  images.
 - **Sent** with the type found and the headers above.
 - **Failure:** an empty 404, whatever the reason, so the route does not tell
   what exists on the network. The reason is logged without the address: it
   often identifies the recipient.
 
-What remains: loading images tells the sender that the mail was opened, which
-is why it is asked for; tracking pixels are not told apart. A public address
-that leads back to the owner's own network cannot be recognized, and only an
-image served there over HTTPS would come back. The machines of a home network
-often have public IPv6 addresses, which pass the check: #221.
+What remains: very heavy CSS can still slow the page (#223). Remote
+backgrounds in the CSS do not load, not even on demand (#217). Loading images
+tells the sender that the mail was opened, which is why it is asked for;
+tracking pixels are not told apart. A public address that leads back to the
+owner's own network cannot be recognized, and only an image served there over
+HTTPS would come back. The machines of a home network often have public IPv6
+addresses, which pass the check: #221. The limits are those of one view:
+several opened together add up, by 30 MB of remote images each. The owner has
+to ask for the images of each, except for trusted senders.
 
 ## The screen
 

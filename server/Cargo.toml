@@ -30,6 +30,8 @@ claude-code = { path = "crates/adapters/claude-code" }
 gmail = { path = "crates/adapters/gmail" }
 outlook = { path = "crates/adapters/outlook" }
 remote-images = { path = "crates/adapters/remote-images" }
+h2 = "0.4"
+http = "1"
 imap-mail = { path = "crates/adapters/imap" }
 mail-html = { path = "crates/adapters/mail-html" }
 http-api = { path = "crates/http" }

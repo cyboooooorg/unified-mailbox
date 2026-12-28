@@ -39,6 +39,7 @@ Build one and share it: the limit on requests at once is its own.
 | a 2xx status | `http_status` |
 | 5,000,000 bytes at most, counted while reading | `too_large` |
 | PNG, GIF, JPEG, WebP or BMP, told by the first bytes | `not_an_image` |
+| 50 million pixels at most, read from the headers | `pixels_refused` |
 
 16 images are fetched at once; the others wait, and their wait does not count
 in the 15 seconds.
@@ -54,12 +55,14 @@ in the 15 seconds.
 - Redirects are followed by hand: each address goes through the same checks.
 - The proxy of the environment is ignored, since it would resolve the names
   itself.
+- The lookup of a name cannot be cancelled: its thread may outlive the delays
+  of the request.
 
 None of this can be turned off: what the tests need to reach a local server
 exists under `cfg(test)` only.
 
 A public address that leads back to the owner's own network cannot be told
-apart.
+apart (issue #221).
 
 ## Privacy
 

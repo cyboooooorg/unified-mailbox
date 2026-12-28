@@ -541,6 +541,17 @@ pub struct FakeRemoteImages {
     images: Mutex<HashMap<String, Option<ports::RemoteImage>>>,
     asked: Mutex<Vec<String>>,
     running: std::sync::atomic::AtomicUsize,
+    released: Released,
+}
+
+/// One permit for each request that [`FakeRemoteImages::release`] ends.
+#[derive(Debug)]
+struct Released(async_lock::Semaphore);
+
+impl Default for Released {
+    fn default() -> Released {
+        Released(async_lock::Semaphore::new(0))
+    }
 }
 
 impl FakeRemoteImages {
@@ -552,9 +563,14 @@ impl FakeRemoteImages {
         self.images.lock().unwrap().insert(url.into(), Some(image));
     }
 
-    /// Never answers for `url`.
+    /// Never answers for `url`, unless released.
     pub fn hang(&self, url: &str) {
         self.images.lock().unwrap().insert(url.into(), None);
+    }
+
+    /// Answers `count` of the requests that hang, with what is served by now.
+    pub fn release(&self, count: usize) {
+        self.released.0.add_permits(count);
     }
 
     /// The addresses asked for, in order.
@@ -584,11 +600,13 @@ impl ports::RemoteImages for FakeRemoteImages {
         self.running
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _running = Running(&self.running);
-        let image = self.images.lock().unwrap().get(url).cloned();
-        match image {
-            Some(Some(image)) => Ok(image),
-            Some(None) => futures_util::future::pending().await,
-            None => Err(ports::RemoteImageError("unreachable")),
+        loop {
+            let image = self.images.lock().unwrap().get(url).cloned();
+            match image {
+                Some(Some(image)) => return Ok(image),
+                Some(None) => self.released.0.acquire().await.forget(),
+                None => return Err(ports::RemoteImageError("unreachable")),
+            }
         }
     }
 }
