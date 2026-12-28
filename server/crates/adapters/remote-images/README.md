@@ -39,6 +39,7 @@ Build one and share it: the limit on requests at once is its own.
 | a 2xx status | `http_status` |
 | 5,000,000 bytes at most, counted while reading | `too_large` |
 | PNG, GIF, JPEG, WebP or BMP, told by the first bytes | `not_an_image` |
+| 50 million pixels at most, read from the headers | `pixels_refused` |
 
 16 images are fetched at once; the others wait, and their wait does not count
 in the 15 seconds.

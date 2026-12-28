@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use domain::ImageKind;
+use domain::{ImageKind, ImageSize};
 use ports::{RemoteImage, RemoteImages};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use reqwest::dns::Resolve;
@@ -26,7 +26,9 @@ use tokio_rustls::server::TlsStream;
 use crate::fetch::{Delays, HttpRemoteImages, MAX_AT_ONCE, MAX_BYTES};
 use crate::resolver::{Lookup, PublicResolver};
 
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\n...";
+/// Of one pixel, as far as its header tells.
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01";
+const GIF: &[u8] = b"GIF89a\x01\0\x01\0\0\0\0";
 const PUBLIC: &str = "8.8.8.8";
 const PUBLIC_V6: &str = "2606:4700::1111";
 
@@ -239,16 +241,26 @@ fn names() -> Arc<Names> {
 async fn each_kind_of_image_is_fetched() {
     let images: [(&[u8], ImageKind); 5] = [
         (PNG, ImageKind::Png),
-        (b"GIF89a...", ImageKind::Gif),
-        (b"\xff\xd8\xff\xe0...", ImageKind::Jpeg),
-        (b"RIFF\x04\0\0\0WEBPVP8 ", ImageKind::Webp),
-        (b"BM\x3a\0\0\0", ImageKind::Bmp),
+        (GIF, ImageKind::Gif),
+        (b"\xff\xd8\xff\xc0\0\x0b\x08\0\x01\0\x01", ImageKind::Jpeg),
+        (b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f\0\0\0\0", ImageKind::Webp),
+        (
+            b"BM\0\0\0\0\0\0\0\0\0\0\0\0\x0c\0\0\0\x01\0\x01\0",
+            ImageKind::Bmp,
+        ),
     ];
     for (bytes, kind) in images {
         let server = Server::start([("/a", image(bytes))]).await;
         for url in ["https://images.test/a", "https://other.test:443/a"] {
             let bytes = bytes.to_vec();
-            assert_eq!(server.fetch(url).await, Ok(RemoteImage { kind, bytes }));
+            let size = ImageSize {
+                width: 1,
+                height: 1,
+            };
+            assert_eq!(
+                server.fetch(url).await,
+                Ok(RemoteImage { kind, size, bytes })
+            );
         }
     }
 }
@@ -260,7 +272,7 @@ async fn the_bytes_tell_the_type_not_the_header() {
         Reply::Once([&head("200 OK", &headers), body].concat())
     };
     let server = Server::start([
-        ("/gif", typed("image/png", b"GIF89a...")),
+        ("/gif", typed("image/png", GIF)),
         ("/as-html", typed("text/html", PNG)),
         (
             "/svg",
@@ -478,6 +490,30 @@ async fn an_image_holds_five_megabytes_at_most() {
     for path in ["/more", "/more-unannounced"] {
         let refused = server.fetch(&format!("https://images.test{path}")).await;
         assert_eq!(refused, Err("too_large"), "{path}");
+    }
+}
+
+/// A PNG of these dimensions, as far as its header tells.
+fn png_sized(width: u32, height: u32) -> Vec<u8> {
+    [&PNG[..16], &width.to_be_bytes(), &height.to_be_bytes()].concat()
+}
+
+/// A few kilobytes can hold more pixels than a page can draw.
+#[tokio::test]
+async fn an_image_holds_fifty_million_pixels_at_most() {
+    let server = Server::start([
+        ("/most", image(&png_sized(10_000, 5_000))),
+        ("/more", image(&png_sized(50_000_001, 1))),
+        ("/largest", image(&png_sized(u32::MAX, u32::MAX))),
+        ("/empty", image(&png_sized(0, 5))),
+        ("/unreadable", image(&PNG[..20])),
+    ])
+    .await;
+    let most = server.fetch("https://images.test/most").await.unwrap();
+    assert_eq!(most.size.pixels(), 50_000_000);
+    for path in ["/more", "/largest", "/empty", "/unreadable"] {
+        let refused = server.fetch(&format!("https://images.test{path}")).await;
+        assert_eq!(refused, Err("pixels_refused"), "{path}");
     }
 }
 

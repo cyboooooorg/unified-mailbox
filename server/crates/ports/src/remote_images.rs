@@ -3,7 +3,7 @@
 use std::fmt;
 
 use async_trait::async_trait;
-use domain::ImageKind;
+use domain::{ImageKind, ImageSize};
 use thiserror::Error;
 
 /// An image of the internet. Untrusted data.
@@ -11,6 +11,8 @@ use thiserror::Error;
 pub struct RemoteImage {
     /// Told by the bytes.
     pub kind: ImageKind,
+    /// Told by its headers: at most `domain::IMAGE_PIXELS_MAX` pixels.
+    pub size: ImageSize,
     pub bytes: Vec<u8>,
 }
 
@@ -45,6 +47,10 @@ mod tests {
     fn debug_never_shows_the_content() {
         let image = RemoteImage {
             kind: ImageKind::Gif,
+            size: ImageSize {
+                width: 1,
+                height: 1,
+            },
             bytes: b"GIF89a".to_vec(),
         };
         assert_eq!(format!("{image:?}"), "RemoteImage { kind: Gif, bytes: 6 }");

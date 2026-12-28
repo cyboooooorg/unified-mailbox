@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use domain::{ImageKind, is_public_address};
+use domain::{IMAGE_PIXELS_MAX, ImageKind, ImageSize, is_public_address};
 use ports::{RemoteImage, RemoteImageError, RemoteImages};
 use reqwest::header::LOCATION;
 use reqwest::{Client, ClientBuilder, Response, StatusCode, redirect, retry};
@@ -26,6 +26,8 @@ const TOO_MANY_REDIRECTS: RemoteImageError = RemoteImageError("too_many_redirect
 const HTTP_STATUS: RemoteImageError = RemoteImageError("http_status");
 const TOO_LARGE: RemoteImageError = RemoteImageError("too_large");
 const NOT_AN_IMAGE: RemoteImageError = RemoteImageError("not_an_image");
+/// Too many pixels, or nobody can tell how many.
+const PIXELS_REFUSED: RemoteImageError = RemoteImageError("pixels_refused");
 
 pub(crate) const HTTPS_PORT: u16 = 443;
 pub(crate) const MAX_BYTES: usize = 5_000_000;
@@ -173,7 +175,10 @@ async fn read(mut response: Response) -> Result<RemoteImage, RemoteImageError> {
         bytes.extend_from_slice(&chunk);
     }
     let kind = ImageKind::of(&bytes).ok_or(NOT_AN_IMAGE)?;
-    Ok(RemoteImage { kind, bytes })
+    let size = ImageSize::of(&bytes)
+        .filter(|size| size.pixels() <= IMAGE_PIXELS_MAX)
+        .ok_or(PIXELS_REFUSED)?;
+    Ok(RemoteImage { kind, size, bytes })
 }
 
 /// The code of a failed request. The error itself holds the address: it is

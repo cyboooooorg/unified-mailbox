@@ -294,6 +294,13 @@ mail is written by a stranger, so each address is hostile:
 - **Answer:** the type is read from the first bytes, never from the header:
   PNG, GIF, JPEG, WebP or BMP. Anything else is refused, SVG and HTML included.
   5 MB, counted while reading; 5 seconds to connect, 15 in all.
+- **Pixels:** 50 million at most, read from the headers as for the images the
+  mail holds; one whose size cannot be read is refused. The remote images of a
+  view have 100 million in all, apart from those the mail holds. That count
+  lasts as long as the view. An image asked for again counts once, for the
+  largest its server has sent.
+- **Checked again** once the bytes are there: the image of a mail flagged
+  meanwhile, or of a device revoked meanwhile, is not given.
 - **Bounds:** 100 remote images per view, 16 requests at once for the server; the
   others wait. A browser on HTTP/1.1 has six connections for the whole app, so
   slow images could hold up everything else: 20 seconds after the first image
@@ -308,11 +315,12 @@ mail is written by a stranger, so each address is hostile:
   often identifies the recipient.
 
 What remains: very heavy CSS can still slow the page (#223). Remote
-backgrounds in the CSS do not load, not even on demand (#217). Loading images tells the sender that the mail was opened, which
-is why it is asked for; tracking pixels are not told apart. A public address
-that leads back to the owner's own network cannot be recognized, and only an
-image served there over HTTPS would come back. The machines of a home network
-often have public IPv6 addresses, which pass the check: #221.
+backgrounds in the CSS do not load, not even on demand (#217). Loading images
+tells the sender that the mail was opened, which is why it is asked for;
+tracking pixels are not told apart. A public address that leads back to the
+owner's own network cannot be recognized, and only an image served there over
+HTTPS would come back. The machines of a home network often have public IPv6
+addresses, which pass the check: #221.
 
 ## The screen
 

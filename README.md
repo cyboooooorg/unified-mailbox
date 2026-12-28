@@ -1003,13 +1003,14 @@ neither first seen in junk nor tagged `spam`.
   works for 10 minutes, until the device is revoked, the mail may no longer
   be shown as HTML, or the server restarts; then it answers an empty `404`.
 - `GET /mail-views/image?t=…&n=…` is an image of the mail, which the document
-  names itself. It works as long as the document. The mail holds 100 of them at
-  most, 3 MB each and 8 MB in all. The server fetches the remote ones: 5 MB
+  names itself. It works as long as the document. The mail holds 100 of them
+  at most, 3 MB each and 8 MB in all. The server fetches the remote ones: 5 MB
   each, over HTTPS and from the public internet only, 4 at once for a mail.
-  Those not received 20 seconds after the first one was asked for answer an
-  empty `404`, until `POST /mails/{id}/view` is called again. The log tells why
-  an image failed, without its address. What is refused is in the
-  [README of `remote-images`](server/crates/adapters/remote-images/README.md).
+  Both kinds are limited to 50 million pixels each and 100 million in all.
+  Remote ones not received 20 seconds after the first one was asked for answer
+  an empty `404`, until `POST /mails/{id}/view` is called again. The log tells
+  why an image failed, without its address. What is refused is in
+  the [README of `remote-images`](server/crates/adapters/remote-images/README.md).
 
 | Error of `/mails/{id}/view` | When |
 | --- | --- |

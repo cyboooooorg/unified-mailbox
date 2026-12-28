@@ -1,13 +1,16 @@
 //! The remote images of one view, being loaded. A browser on HTTP/1.1 has six
 //! connections for the whole app, so slow images could hold up everything
-//! else: they get a few places, and a fixed time.
+//! else: they get a few places, and a fixed time. It also decodes them whole:
+//! their pixels are counted.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use async_lock::Semaphore;
+use domain::{IMAGES_PIXELS_MAX, ImageSize};
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Either, Shared, select};
 use ports::{RemoteImage, RemoteImageError, Sleeper};
@@ -20,6 +23,7 @@ const AT_ONCE: usize = 4;
 const TIME: Duration = Duration::from_secs(20);
 
 const VIEW_TOO_SLOW: RemoteImageError = RemoteImageError("view_too_slow");
+const VIEW_PIXELS_REFUSED: RemoteImageError = RemoteImageError("view_pixels_refused");
 
 pub(crate) struct RemoteLoads {
     places: Semaphore,
@@ -55,6 +59,27 @@ impl RemoteLoads {
             Either::Left(_) => Err(VIEW_TOO_SLOW),
             Either::Right((loaded, _)) => loaded,
         }
+    }
+}
+
+/// The pixels of the remote images a view has given, by number. Kept as long
+/// as the view: the time starts again, not this.
+#[derive(Default)]
+pub(crate) struct RemotePixels(Mutex<HashMap<usize, u64>>);
+
+impl RemotePixels {
+    /// Counts an image before it is given, or refuses it. Asked for again, it
+    /// counts once, for the largest its server has sent.
+    pub(crate) fn reserve(&self, number: usize, size: ImageSize) -> Result<(), RemoteImageError> {
+        let mut given = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = given.get(&number).copied().unwrap_or(0);
+        let pixels = size.pixels().max(before);
+        let others = given.values().sum::<u64>() - before;
+        if pixels > IMAGES_PIXELS_MAX.saturating_sub(others) {
+            return Err(VIEW_PIXELS_REFUSED);
+        }
+        given.insert(number, pixels);
+        Ok(())
     }
 }
 
@@ -121,8 +146,44 @@ mod tests {
     fn image() -> RemoteImage {
         RemoteImage {
             kind: ImageKind::Png,
+            size: size(1),
             bytes: b"invented".to_vec(),
         }
+    }
+
+    fn size(pixels: u32) -> ImageSize {
+        ImageSize {
+            width: pixels,
+            height: 1,
+        }
+    }
+
+    const REFUSED: Result<(), RemoteImageError> = Err(VIEW_PIXELS_REFUSED);
+
+    #[test]
+    fn the_images_of_a_view_hold_a_hundred_million_pixels_together() {
+        let pixels = RemotePixels::default();
+        assert_eq!(pixels.reserve(0, size(50_000_000)), Ok(()));
+        assert_eq!(pixels.reserve(1, size(49_999_999)), Ok(()));
+        assert_eq!(pixels.reserve(2, size(2)), REFUSED);
+        // The refused one took nothing.
+        assert_eq!(pixels.reserve(3, size(1)), Ok(()));
+        assert_eq!(pixels.reserve(4, size(1)), REFUSED);
+    }
+
+    #[test]
+    fn an_image_asked_for_again_counts_once_for_the_largest_it_was() {
+        let pixels = RemotePixels::default();
+        for _ in 0..3 {
+            assert_eq!(pixels.reserve(0, size(50_000_000)), Ok(()));
+        }
+        assert_eq!(pixels.reserve(1, size(1)), Ok(()));
+        // Its server answers with another image: larger, too large, smaller.
+        assert_eq!(pixels.reserve(1, size(40_000_000)), Ok(()));
+        assert_eq!(pixels.reserve(1, size(50_000_001)), REFUSED);
+        assert_eq!(pixels.reserve(1, size(1)), Ok(()));
+        assert_eq!(pixels.reserve(2, size(10_000_001)), REFUSED);
+        assert_eq!(pixels.reserve(2, size(10_000_000)), Ok(()));
     }
 
     #[tokio::test(start_paused = true)]

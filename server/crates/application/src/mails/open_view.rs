@@ -195,14 +195,20 @@ impl ReadMailImage {
             None => return Ok(None),
         };
         let fetch = deps.remote_images.fetch(url);
-        match found.remote.load(&deps.sleeper, fetch).await {
-            Ok(image) => Ok(Some((image.kind, image.bytes))),
-            Err(error) => {
-                // Never the address: it often identifies the recipient.
-                tracing::info!(mail = %found.id, code = %error, "a remote image did not load");
-                Ok(None)
-            }
+        let loaded = found.remote.load(&deps.sleeper, fetch).await;
+        // The mail may have been flagged while the image came.
+        if readable(deps, token).await?.is_none() {
+            return Ok(None);
         }
+        let counted = loaded.and_then(|image| {
+            found.pixels.reserve(number, image.size)?;
+            Ok((image.kind, image.bytes))
+        });
+        if let Err(error) = &counted {
+            // Never the address: it often identifies the recipient.
+            tracing::info!(mail = %found.id, code = %error, "a remote image did not load");
+        }
+        Ok(counted.ok())
     }
 }
 
