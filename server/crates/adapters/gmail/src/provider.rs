@@ -10,17 +10,22 @@ use domain::{
     ProviderMailId, TagKey,
 };
 use ports::{
-    CredentialsSink, FetchedMail, Inventory, ListScope, Listed, Listing, LockedIds, MailConnector,
-    MailProvider, MailProviderError, ProviderCredentials, Tagged,
+    CredentialsSink, FetchedMail, InlineImages, Inventory, ListScope, Listed, Listing, LockedIds,
+    MailConnector, MailHtml, MailProvider, MailProviderError, ProviderCredentials, Tagged,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::credentials::Grant;
+use crate::error::unreadable;
 use crate::http::{Api, RequestSpec};
 use crate::labels::{LOCK_LABEL, Label, LabelCache, is_own, is_system_id};
+use crate::message::Content;
 use crate::{GmailConnector, message};
 
+/// The most HTML parts of one mail asked for apart; past it the mail is
+/// cut.
+const HTML_REQUESTS_MAX: usize = 50;
 /// Gmail's page size limit for `messages.list`.
 const PAGE_SIZE: usize = 500;
 /// How many ids `tagged` (all its labels together) and `locked_ids`
@@ -114,6 +119,53 @@ impl GmailProvider {
 
     pub(crate) async fn send(&self, request: RequestSpec) -> Result<Value, MailProviderError> {
         self.api.send(self.account, &self.grant, request).await
+    }
+
+    /// The content of a part Gmail gives apart, as base64url. With `retry`
+    /// false, a single attempt that waits for nothing: an image's.
+    async fn attachment(
+        &self,
+        message: &str,
+        attachment: &str,
+        retry: bool,
+    ) -> Result<String, MailProviderError> {
+        // It goes into the URL path, as a message id does.
+        let id = ProviderMailId::new(attachment).map_err(|_| unreadable())?;
+        let attachment = path_id(&id).map_err(|_| unreadable())?;
+        let path = format!("{MESSAGES_PATH}/{message}/attachments/{attachment}");
+        let mut request = RequestSpec::get(path);
+        request.idempotent = retry;
+        let mut value = self.send(request).await?;
+        match value.get_mut("data").map(Value::take) {
+            Some(Value::String(data)) => Ok(data),
+            _ => Err(unreadable()),
+        }
+    }
+
+    /// Reads into `images` those Gmail gives apart, each a `(Content-ID,
+    /// size, attachment id)`. Only a refused credential fails.
+    async fn read_images(
+        &self,
+        message: &str,
+        apart: Vec<(String, usize, &str)>,
+        images: &mut InlineImages,
+    ) -> Result<(), MailProviderError> {
+        for (cid, size, attachment) in apart {
+            if !images.may_request(&cid, size) {
+                continue;
+            }
+            match self.attachment(message, attachment, false).await {
+                Ok(data) => {
+                    if let Some(bytes) = message::bytes_of(&data) {
+                        images.add(&cid, bytes);
+                    }
+                }
+                Err(error @ MailProviderError::Reconnect { .. }) => return Err(error),
+                Err(MailProviderError::Unavailable { .. }) => images.stop_requests(),
+                Err(_) => {}
+            }
+        }
+        Ok(())
     }
 
     /// The ids matching `query`, newest first, at most `limit`, and
@@ -347,6 +399,79 @@ impl MailProvider for GmailProvider {
             .collect();
         let labels = self.labels.labels_of(&user_ids).await?;
         message::parse(self.account, id, &value, &labels, self.api.now())
+    }
+
+    async fn fetch_html(&self, id: &ProviderMailId) -> Result<Option<MailHtml>, MailProviderError> {
+        let id_text = path_id(id)?;
+        let mut request = RequestSpec::get(format!("{MESSAGES_PATH}/{id_text}"));
+        request.query.push(("format".into(), "full".into()));
+        let value = self.send(request).await?;
+        let parts = message::parts_of(value.get("payload").ok_or_else(unreadable)?);
+
+        let mut texts = Vec::new();
+        let (mut requests, mut all_read) = (0, true);
+        for part in message::html_parts(&parts) {
+            // Gmail gives a large HTML part apart, with no `data`: seen on
+            // the real service at 1.5 MB.
+            let text = match message::content_of(part) {
+                Some(Content::Here(data)) => message::text_of(part, data),
+                Some(Content::Apart(attachment)) if requests < HTML_REQUESTS_MAX => {
+                    requests += 1;
+                    match self.attachment(id_text, attachment, true).await {
+                        Ok(data) => message::text_of(part, &data),
+                        // The part is gone or unreadable, not the mail.
+                        Err(MailProviderError::NotFound) => None,
+                        Err(error) if error == unreadable() => None,
+                        Err(error) => return Err(error),
+                    }
+                }
+                Some(Content::Apart(_)) => None,
+                None => continue,
+            };
+            all_read &= text.is_some();
+            texts.extend(text);
+        }
+        if texts.is_empty() {
+            return Ok(None);
+        }
+        let mut html = texts.join("\n");
+        let complete = ports::cut_html(&mut html) && all_read;
+
+        let cids: Vec<String> = parts
+            .iter()
+            .filter_map(|part| message::content_id_of(part))
+            .collect();
+        let referred = domain::referred_cids(&html, &cids);
+        let mut images = InlineImages::new();
+        // Those in the message first: they cost nothing.
+        let mut apart = Vec::new();
+        for part in parts {
+            let Some(cid) = message::content_id_of(part).filter(|cid| referred.contains(cid))
+            else {
+                continue;
+            };
+            let size = message::size_of(part);
+            match message::content_of(part) {
+                Some(Content::Here(data)) if images.accepts(&cid, size) => {
+                    if let Some(bytes) = message::bytes_of(data) {
+                        images.add(&cid, bytes);
+                    }
+                }
+                Some(Content::Apart(attachment)) => apart.push((cid, size, attachment)),
+                _ => {}
+            }
+        }
+        // Past the time given, the mail keeps the images already read.
+        let timeout = self.api.config().images_timeout;
+        let read = self.read_images(id_text, apart, &mut images);
+        if let Ok(read) = tokio::time::timeout(timeout, read).await {
+            read?;
+        }
+        Ok(Some(MailHtml {
+            html,
+            images: images.into_vec(),
+            complete,
+        }))
     }
 
     // A Gmail id never changes, so the key is not needed.

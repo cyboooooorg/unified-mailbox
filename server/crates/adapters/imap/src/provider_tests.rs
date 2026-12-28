@@ -6,11 +6,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
-use domain::{AccountId, FolderPath, Location, MessageKey, Move, ProviderMailId, TagKey};
+use domain::{
+    AccountId, FolderPath, ImageKind, Location, MessageKey, Move, ProviderMailId, TagKey,
+};
 use ports::{
-    Clock, ConnectFailure, CredentialsSink, ListScope, MailConnector, MailProvider,
-    MailProviderError, PasswordConnector, PasswordLogin, ProviderCredentials, RepositoryError,
-    Secret, ServerTls,
+    Clock, ConnectFailure, CredentialsSink, InlineImage, ListScope, MailConnector, MailHtml,
+    MailProvider, MailProviderError, PasswordConnector, PasswordLogin, ProviderCredentials,
+    RepositoryError, Secret, ServerTls,
 };
 
 use crate::fake::{FakeFolder, FakeServer, Fault, State};
@@ -2335,4 +2337,215 @@ async fn the_fields_are_stored_as_given_but_for_the_spaces() {
         assert_eq!(stored.certificate, Some(Fingerprint([0xab; 32])));
         assert_eq!(stored.authserv_id.as_deref(), kept);
     }
+}
+
+// --- the HTML of a mail ---------------------------------------------------
+
+/// PNG bytes, told by their signature.
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\nimage";
+const PNG_BASE64: &str = "iVBORw0KGgppbWFnZQ==";
+
+/// The HTML `fetch_html` reads of the only mail of the inbox, `raw`.
+async fn html_of(raw: &str) -> Option<MailHtml> {
+    let env = generic();
+    env.server.add("INBOX", &[], TODAY, raw);
+    env.open()
+        .await
+        .fetch_html(&id("100:1:INBOX"))
+        .await
+        .unwrap()
+}
+
+/// A `multipart` of `subtype` made of `parts`, each its headers, a blank
+/// line and its content.
+fn multipart(subtype: &str, parts: &[&str]) -> String {
+    let parts: String = parts
+        .iter()
+        .map(|part| format!("--{subtype}\n{part}\n"))
+        .collect();
+    format!("Content-Type: multipart/{subtype}; boundary={subtype}\n\n{parts}--{subtype}--\n")
+}
+
+const TEXT_PART: &str = "Content-Type: text/plain\n\nPlain";
+const HTML_PART: &str = "Content-Type: text/html\n\n<p>Rich</p>";
+
+#[tokio::test]
+async fn the_html_of_a_mail_is_read_without_the_text() {
+    let mail = html_of(&multipart("alternative", &[TEXT_PART, HTML_PART]))
+        .await
+        .unwrap();
+
+    assert_eq!(mail.html, "<p>Rich</p>");
+    assert!(mail.images.is_empty());
+    assert!(mail.complete);
+}
+
+#[tokio::test]
+async fn a_text_mail_has_no_html() {
+    assert_eq!(html_of(&mail(1)).await, None);
+    assert_eq!(html_of(&multipart("mixed", &[TEXT_PART])).await, None);
+}
+
+#[tokio::test]
+async fn the_html_is_read_in_its_charset() {
+    let raw = "Content-Type: text/html; charset=iso-8859-1\n\
+               Content-Transfer-Encoding: quoted-printable\n\n<p>caf=E9</p>";
+
+    assert_eq!(html_of(raw).await.unwrap().html, "<p>café</p>");
+}
+
+#[tokio::test]
+async fn attachments_are_not_part_of_the_html() {
+    let forwarded = format!("Content-Type: message/rfc822\n\nSubject: other\n{HTML_PART}");
+    let attached = [
+        "Content-Type: text/html\nContent-Disposition: attachment; filename=a.html\n\n<p>file</p>",
+        "Content-Type: text/html\nContent-Disposition: Attachment\n\n<p>file</p>",
+        &forwarded,
+    ];
+    for attachment in attached {
+        let mail = html_of(&multipart("mixed", &[HTML_PART, attachment])).await;
+        assert_eq!(mail.unwrap().html, "<p>Rich</p>", "{attachment}");
+        let mail = html_of(&multipart("mixed", &[TEXT_PART, attachment])).await;
+        assert_eq!(mail, None, "{attachment}");
+    }
+    // The mail itself declared an attachment.
+    let raw = "Content-Type: text/html\nContent-Disposition: attachment\n\n<p>file</p>";
+    assert_eq!(html_of(raw).await, None);
+}
+
+#[tokio::test]
+async fn a_named_html_part_counts_only_without_an_unnamed_one() {
+    let file = "Content-Type: text/html; name=a.html\n\n<p>file</p>";
+
+    let mail = html_of(&multipart("mixed", &[HTML_PART, file])).await;
+    assert_eq!(mail.unwrap().html, "<p>Rich</p>");
+
+    let mail = html_of(&multipart("mixed", &[TEXT_PART, file])).await;
+    assert_eq!(mail.unwrap().html, "<p>file</p>");
+}
+
+#[tokio::test]
+async fn the_html_parts_of_a_mail_are_joined_in_order() {
+    let second = "Content-Type: text/html\n\n<p>two</p>";
+
+    let mail = html_of(&multipart("mixed", &[HTML_PART, second])).await;
+
+    assert_eq!(mail.unwrap().html, "<p>Rich</p>\n<p>two</p>");
+}
+
+#[tokio::test]
+async fn the_html_beside_a_text_inside_an_alternative_is_read() {
+    // Apple Mail sends this shape.
+    let inner = multipart("mixed", &[TEXT_PART, HTML_PART]);
+
+    let mail = html_of(&multipart("alternative", &[TEXT_PART, &inner])).await;
+
+    assert_eq!(mail.unwrap().html, "<p>Rich</p>");
+}
+
+#[tokio::test]
+async fn the_images_the_html_refers_to_come_with_it() {
+    let image = |cid: &str, mime: &str, content: &str| {
+        format!(
+            "Content-Type: {mime}\nContent-ID: <{cid}>\n\
+             Content-Transfer-Encoding: base64\n\n{content}"
+        )
+    };
+    let raw = multipart(
+        "related",
+        &[
+            "Content-Type: text/html\n\n<img src=cid:one@x><img src=CID:two%40x><img src=cid:svg@x>",
+            &image("one@x", "image/png", PNG_BASE64),
+            // The bytes tell the kind, not the declared type.
+            &image("two@x", "application/octet-stream", PNG_BASE64),
+            // `<svg/>` declared as an image.
+            &image("svg@x", "image/png", "PHN2Zy8+"),
+            &image("unused@x", "image/png", PNG_BASE64),
+        ],
+    );
+
+    let mail = html_of(&raw).await.unwrap();
+
+    let expected = ["one@x", "two@x"].map(|cid| InlineImage {
+        content_id: cid.into(),
+        kind: ImageKind::Png,
+        bytes: PNG.to_vec(),
+    });
+    assert_eq!(mail.images, expected);
+}
+
+#[tokio::test]
+async fn the_html_of_a_long_message_is_whole_and_the_mail_stays_unread() {
+    let env = generic();
+    let long = "a".repeat(3 * 1024 * 1024);
+    let raw = format!("Content-Type: text/html\n\n{long}<p>end</p>");
+    env.server.add("INBOX", &[], TODAY, &raw);
+    let provider = env.open().await;
+
+    let mail = provider
+        .fetch_html(&id("100:1:INBOX"))
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(mail.html, format!("{long}<p>end</p>"));
+    assert!(mail.complete);
+    let asked = env.server.with(|s| s.commands.last().unwrap().clone());
+    assert!(asked.contains("BODY.PEEK[]<0.16777217>"), "{asked}");
+    let marks = env.server.with(|s| {
+        s.commands
+            .iter()
+            .any(|c| c.contains("BODY[") || c.contains("STORE"))
+    });
+    assert!(!marks && env.server.commands("SELECT") == 0);
+}
+
+#[tokio::test]
+async fn a_cut_message_gives_the_html_it_has() {
+    let head = "Content-Type: text/html\n\n<p>start</p>";
+    // The message is past the limit, its decoded HTML is not: what follows
+    // the HTML part is what was cut.
+    let raw = multipart(
+        "mixed",
+        &[
+            head,
+            &format!(
+                "Content-Type: application/pdf\n\n{}",
+                "a".repeat(ports::HTML_MAX_BYTES)
+            ),
+        ],
+    );
+
+    let mail = html_of(&raw).await.unwrap();
+
+    assert_eq!(mail.html, "<p>start</p>");
+    assert!(!mail.complete);
+}
+
+#[tokio::test]
+async fn html_past_the_limit_once_decoded_is_cut() {
+    // One byte of Latin-1 is two of UTF-8: the message is under the limit,
+    // its HTML is not.
+    let latin1 = format!(
+        "Content-Type: text/html; charset=iso-8859-1\n\
+         Content-Transfer-Encoding: base64\n\n{}",
+        // Three `0xE9` bytes a group.
+        "6enp".repeat(3 * 1024 * 1024)
+    );
+
+    let mail = html_of(&latin1).await.unwrap();
+
+    assert_eq!(mail.html.len(), ports::HTML_MAX_BYTES);
+    assert!(!mail.complete);
+}
+
+#[tokio::test]
+async fn the_html_of_an_unknown_mail_is_not_found() {
+    let env = generic();
+    env.server.add("INBOX", &[], TODAY, &mail(1));
+
+    assert_eq!(
+        env.open().await.fetch_html(&id("100:7:INBOX")).await,
+        Err(MailProviderError::NotFound)
+    );
 }

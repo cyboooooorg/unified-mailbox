@@ -10,8 +10,8 @@ use domain::{
     ProviderMailId, TagKey,
 };
 use ports::{
-    CredentialsSink, FetchedMail, Inventory, ListScope, Listed, Listing, LockedIds, MailConnector,
-    MailProvider, MailProviderError, ProviderCredentials, Tagged,
+    CredentialsSink, FetchedMail, InlineImages, Inventory, ListScope, Listed, Listing, LockedIds,
+    MailConnector, MailHtml, MailProvider, MailProviderError, ProviderCredentials, Tagged,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -20,7 +20,7 @@ use crate::OutlookConnector;
 use crate::categories::{LOCK_CATEGORY, category_of, with_lock, with_tag};
 use crate::error::{Failure, is_missing_destination, unreadable};
 use crate::folders::{FolderCache, Place, path_key};
-use crate::http::{Api, RequestSpec};
+use crate::http::{Api, Replay, RequestSpec};
 use crate::message;
 
 #[async_trait]
@@ -56,6 +56,9 @@ pub(crate) struct OutlookProvider {
 /// The most ids one `tagged` (all keys together) or `locked_ids` call
 /// reads, as Gmail's guard.
 const LISTING_LIMIT: usize = 1_000_000;
+
+/// The most attachments of one mail looked at for its inline images.
+const ATTACHMENTS_LIMIT: usize = 1_000;
 
 /// The largest page asked of a message listing.
 const PAGE_SIZE: usize = 1_000;
@@ -157,6 +160,79 @@ impl OutlookProvider {
             Some(error) => Err(error),
             None => Ok((read, complete)),
         }
+    }
+
+    /// Reads into `images` the attachments of `mail` that `html` names,
+    /// within the limits. Graph leaves inline ones out of `hasAttachments`:
+    /// they are listed whatever it says. Each request is a single attempt
+    /// that waits for nothing. Only a refused credential or a mail gone
+    /// fails.
+    async fn read_images(
+        &self,
+        mail: &ProviderMailId,
+        html: &str,
+        images: &mut InlineImages,
+    ) -> Result<(), MailProviderError> {
+        if !domain::holds_cid(html) {
+            return Ok(());
+        }
+        let path = ["me", "messages", mail.as_str(), "attachments"];
+        let mut request = RequestSpec::get(&path);
+        request.replay = Replay::Never;
+        request.query.push((
+            "$select".into(),
+            // `contentId` is a file attachment's: without the type Graph
+            // answers 400.
+            "id,size,microsoft.graph.fileAttachment/contentId".into(),
+        ));
+        let mut found = Vec::new();
+        let listed = self
+            .api
+            .each_item(self.account, request, ATTACHMENTS_LIMIT, |item| {
+                let cid = item["contentId"].as_str().and_then(domain::content_id);
+                if let (Some(cid), Some(id)) = (cid, item["id"].as_str()) {
+                    // About 200 bytes above the content (seen on the real
+                    // service): an image just under the limit is left out.
+                    let size = item["size"].as_u64().unwrap_or(0);
+                    let size = usize::try_from(size).unwrap_or(usize::MAX);
+                    found.push((id.to_owned(), cid, size));
+                }
+            })
+            .await;
+        // On any other failure the mail is shown without what could not be
+        // listed.
+        match listed {
+            Err(error @ (MailProviderError::Reconnect { .. } | MailProviderError::NotFound)) => {
+                return Err(error);
+            }
+            Err(MailProviderError::Unavailable { .. }) => images.stop_requests(),
+            Ok(_) | Err(_) => {}
+        }
+        let cids: Vec<String> = found.iter().map(|(_, cid, _)| cid.clone()).collect();
+        let referred = domain::referred_cids(html, &cids);
+        for (id, cid, size) in found {
+            if !referred.contains(&cid) {
+                continue;
+            }
+            if !images.may_request(&cid, size) {
+                continue;
+            }
+            let mut segments = path.to_vec();
+            segments.push(&id);
+            let mut request = RequestSpec::get(&segments);
+            request.replay = Replay::Never;
+            match self.api.send(self.account, request).await {
+                Ok(attachment) => {
+                    if let Some(bytes) = message::content_of(&attachment) {
+                        images.add(&cid, bytes);
+                    }
+                }
+                Err(error @ MailProviderError::Reconnect { .. }) => return Err(error),
+                Err(MailProviderError::Unavailable { .. }) => images.stop_requests(),
+                Err(_) => {}
+            }
+        }
+        Ok(())
     }
 
     fn log_listing_cut(&self) {
@@ -335,6 +411,29 @@ impl MailProvider for OutlookProvider {
             location,
             self.api.now(),
         ))
+    }
+
+    async fn fetch_html(&self, id: &ProviderMailId) -> Result<Option<MailHtml>, MailProviderError> {
+        let mut request = RequestSpec::get(&["me", "messages", id.as_str()]);
+        request.query.push(("$select".into(), "body".into()));
+        let mut message = self.api.send(self.account, request).await?;
+        let Some(mut html) = message::take_html(&mut message) else {
+            return Ok(None);
+        };
+        let complete = ports::cut_html(&mut html);
+        // An image never costs the mail: past the time given, the mail keeps
+        // the images already read.
+        let mut images = InlineImages::new();
+        let timeout = self.api.config().images_timeout;
+        let read = self.read_images(id, &html, &mut images);
+        if let Ok(read) = tokio::time::timeout(timeout, read).await {
+            read?;
+        }
+        Ok(Some(MailHtml {
+            html,
+            images: images.into_vec(),
+            complete,
+        }))
     }
 
     /// By id; by `key` when Graph no longer knows the id.

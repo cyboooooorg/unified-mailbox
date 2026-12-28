@@ -4,7 +4,7 @@ The mail adapter over Microsoft Graph, for Outlook.com, Hotmail and
 Microsoft 365 mailboxes. It implements `ports::MailConnector` (opens a
 mailbox for an account) and `ports::OAuthConnector` (builds the consent
 URL, exchanges the authorization code, forgets a grant), and the
-`MailProvider` it opens: `list`, `fetch`, `locate`, `inventory`,
+`MailProvider` it opens: `list`, `fetch`, `fetch_html`, `locate`, `inventory`,
 `tagged`, `locked_ids`, `folders`, `move_to`, `set_tag`, `set_locked` and
 `set_read`.
 
@@ -44,6 +44,7 @@ serves. `open` makes no network call.
 | `authorize_url` | consent screen, `common` authority | Microsoft's |
 | `token_url` | code exchange and refresh, `common` authority | Microsoft's |
 | `timeout` | per request | 30 s |
+| `images_timeout` | for the inline images of one mail (`ports::INLINE_IMAGES_TIMEOUT`) | 10 s |
 | `retry_delay` | first wait before a retry | 1 s |
 
 `OutlookConfig::new` fills every field but the first three. The client
@@ -188,6 +189,25 @@ take the mail for gone.
 
 A next page link is followed only on the origin of `api_base`
 (`outlook_next_link_refused`).
+
+## HTML of a mail
+
+`fetch_html` asks for the body without the text preference, so Graph sends
+HTML; `None` when it says the body is text. Only when the HTML holds
+`cid:` are the attachments listed, whatever `hasAttachments` says (it
+leaves inline ones out), and those the HTML names read one by one. Graph's
+`size` is about 200 bytes above the content.
+
+The HTML is raw, hostile data, returned as is and never logged. It is cut
+at 16 MiB (`complete` is then `false`). Only the images the HTML refers to
+by `cid:` come with it: PNG, GIF, JPEG, WebP or BMP told by their first
+bytes, 3 MB each, 8 MB in all, 50 at most. The first 200 `Content-ID`s
+of the mail are searched for in its first 10,000 `cid:`. One that breaks a limit, or
+cannot be read, is left out; refused credentials or a mail gone fail the
+call. At most 50 images are asked for, whatever comes of it, and none
+after a rate limit or an outage. An image never costs the mail: each is
+asked for once, without waiting, and after 10 seconds of images the HTML
+comes back with those already read.
 
 ## Reception date
 

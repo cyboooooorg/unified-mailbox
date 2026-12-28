@@ -1,15 +1,16 @@
-//! A message as IMAP gives it, as a [`FetchedMail`].
+//! A message as IMAP gives it, as a [`FetchedMail`] or as the HTML it
+//! holds.
 //!
 //! Mail content is untrusted: nothing here fails on a missing or strange
 //! field, it reads what it can.
 
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, EmailAddress, Location, MailMeta, MessageKey, ProviderMailId, ReceivedSource,
-    ThreadId,
+    AccountId, EmailAddress, HtmlPart, Location, MailMeta, MessageKey, ProviderMailId,
+    ReceivedSource, ThreadId,
 };
-use mail_parser::MessageParser;
-use ports::FetchedMail;
+use mail_parser::{MessageParser, PartKind};
+use ports::{FetchedMail, InlineImages, MailHtml};
 
 use crate::headers::{self, Header};
 use crate::{auth_results, tags::ToolTag};
@@ -98,6 +99,55 @@ pub(crate) fn parse(
         }),
         has_unsubscribe: headers::first(&headers, "list-unsubscribe").is_some(),
     }
+}
+
+/// The HTML of a message, maybe cut, and the images it refers to; `None`
+/// without an HTML part. An attached mail's parts are not the message's.
+pub(crate) fn html(raw: &[u8]) -> Option<MailHtml> {
+    let message = MessageParser::default().parse(raw)?;
+    let root = message.root();
+    // Walked here: `html_body` misses the HTML beside a text inside a
+    // `multipart/alternative`, as Apple Mail sends it.
+    let parts = root
+        .parts()
+        .filter(|part| matches!(part.kind(), PartKind::Html))
+        .map(|part| HtmlPart {
+            part,
+            attachment: part
+                .content_disposition()
+                .is_some_and(|d| d.is_attachment()),
+            named: part.attachment_name().is_some_and(|name| !name.is_empty()),
+        });
+    let texts: Vec<_> = domain::html_body(parts)
+        .into_iter()
+        .filter_map(|part| part.text())
+        .collect();
+    let mut html = texts.join("\n");
+    if html.is_empty() {
+        return None;
+    }
+    let complete = ports::cut_html(&mut html);
+
+    let cids: Vec<String> = root
+        .parts()
+        .filter_map(|part| part.content_id().and_then(domain::content_id))
+        .collect();
+    let referred = domain::referred_cids(&html, &cids);
+    let mut images = InlineImages::new();
+    for part in root.parts() {
+        let cid = part.content_id().and_then(domain::content_id);
+        let Some(cid) = cid.filter(|cid| referred.contains(cid)) else {
+            continue;
+        };
+        if images.accepts(&cid, part.decoded_len()) {
+            images.add(&cid, part.decoded().into_owned());
+        }
+    }
+    Some(MailHtml {
+        html,
+        images: images.into_vec(),
+        complete,
+    })
 }
 
 /// The key of a mail. A listing and a fetch both read it here, so that

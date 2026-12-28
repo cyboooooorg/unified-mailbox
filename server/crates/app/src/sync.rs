@@ -251,7 +251,7 @@ pub(crate) mod tests {
         Location, Move, ProviderKind, ProviderMailId, Resource, SystemTask, TagKey,
     };
     use ports::{
-        AccountRepository, FetchedMail, ListScope, Listed, Listing, MailProvider,
+        AccountRepository, FetchedMail, ListScope, Listed, Listing, MailHtml, MailProvider,
         MailProviderError, ProviderCredentials, Secret, SettingsRepository,
     };
 
@@ -306,6 +306,13 @@ pub(crate) mod tests {
                 tokio::time::sleep(delay).await;
             }
             self.fetched.fetch_add(1, Ordering::SeqCst);
+            Err(MailProviderError::NotFound)
+        }
+
+        async fn fetch_html(
+            &self,
+            _id: &ProviderMailId,
+        ) -> Result<Option<MailHtml>, MailProviderError> {
             Err(MailProviderError::NotFound)
         }
 

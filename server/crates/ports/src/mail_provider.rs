@@ -8,16 +8,20 @@
 //! to the provider's spam folder and confirmed spam to its trash.
 //!
 //! Errors carry codes in `detail`, never mail content or a secret.
+//!
+//! [`MailHtml`] is the raw HTML of a mail, hostile data: it is sanitized
+//! before it is shown, and never logged.
 
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, EmailAddress, FolderPath, Inventoried, InventoryComplete, Located, Location,
-    MailMeta, MessageKey, Move, ProviderMailId, TagKey,
+    AccountId, EmailAddress, FolderPath, ImageKind, Inventoried, InventoryComplete, Located,
+    Location, MailMeta, MessageKey, Move, ProviderMailId, TagKey,
 };
 use thiserror::Error;
 
@@ -144,6 +148,132 @@ pub struct FetchedMail {
     /// Whether the mail carries a `List-Unsubscribe` header: a hint that
     /// it is a newsletter, shown to the classifier.
     pub has_unsubscribe: bool,
+}
+
+/// The most bytes of HTML kept of a mail.
+pub const HTML_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// The largest inline image kept.
+pub const INLINE_IMAGE_MAX_BYTES: usize = 3_000_000;
+/// The most bytes of inline images kept of a mail.
+pub const INLINE_IMAGES_MAX_BYTES: usize = 8_000_000;
+/// The most inline images kept of a mail.
+pub const INLINE_IMAGES_MAX: usize = 50;
+
+/// The longest the inline images of one mail are read for; past it the mail
+/// is returned with those already read. An image never costs the mail.
+pub const INLINE_IMAGES_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Cuts `html` to [`HTML_MAX_BYTES`], on a character boundary. Returns
+/// whether it was whole.
+pub fn cut_html(html: &mut String) -> bool {
+    let whole = html.len() <= HTML_MAX_BYTES;
+    if !whole {
+        html.truncate(html.floor_char_boundary(HTML_MAX_BYTES));
+    }
+    whole
+}
+
+/// An image the HTML of a mail shows by `cid:`. Untrusted data.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InlineImage {
+    /// Without angle brackets.
+    pub content_id: String,
+    /// Told by the bytes.
+    pub kind: ImageKind,
+    pub bytes: Vec<u8>,
+}
+
+/// Sizes only: the content is the mail's.
+impl fmt::Debug for InlineImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InlineImage")
+            .field("kind", &self.kind)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// The HTML of a mail, raw and hostile: never shown before it is sanitized,
+/// never logged.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MailHtml {
+    pub html: String,
+    /// The images the HTML refers to, within the limits.
+    pub images: Vec<InlineImage>,
+    /// `false` when the mail was cut.
+    pub complete: bool,
+}
+
+/// Sizes only: the content is the mail's.
+impl fmt::Debug for MailHtml {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailHtml")
+            .field("html_bytes", &self.html.len())
+            .field("images", &self.images)
+            .field("complete", &self.complete)
+            .finish()
+    }
+}
+
+/// The inline images of one mail, within the limits, the same for every
+/// adapter. One that breaks a limit is left out, not the mail.
+#[derive(Debug, Default)]
+pub struct InlineImages {
+    images: Vec<InlineImage>,
+    bytes: usize,
+    requests: usize,
+}
+
+impl InlineImages {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether an image of `size` bytes under `content_id` would be kept,
+    /// if its bytes are an image: asked before it is read.
+    pub fn accepts(&self, content_id: &str, size: usize) -> bool {
+        self.images.len() < INLINE_IMAGES_MAX
+            && size <= INLINE_IMAGE_MAX_BYTES
+            && size <= INLINE_IMAGES_MAX_BYTES.saturating_sub(self.bytes)
+            && self.images.iter().all(|i| i.content_id != content_id)
+    }
+
+    /// Keeps the image if the limits allow and its bytes are an
+    /// [`ImageKind`]. Returns whether it was kept.
+    pub fn add(&mut self, content_id: &str, bytes: Vec<u8>) -> bool {
+        let Some(kind) = ImageKind::of(&bytes) else {
+            return false;
+        };
+        if !self.accepts(content_id, bytes.len()) {
+            return false;
+        }
+        self.bytes += bytes.len();
+        self.images.push(InlineImage {
+            content_id: content_id.to_owned(),
+            kind,
+            bytes,
+        });
+        true
+    }
+
+    /// [`Self::accepts`] for an image that takes a request to read: each
+    /// yes counts, whatever comes of it, and at most
+    /// [`INLINE_IMAGES_MAX`] are given, so that a mail cannot cause
+    /// requests without end.
+    pub fn may_request(&mut self, content_id: &str, size: usize) -> bool {
+        let may = self.requests < INLINE_IMAGES_MAX && self.accepts(content_id, size);
+        self.requests += usize::from(may);
+        may
+    }
+
+    /// No more requests: the service is rate limiting or out.
+    pub fn stop_requests(&mut self) {
+        self.requests = INLINE_IMAGES_MAX;
+    }
+
+    pub fn into_vec(self) -> Vec<InlineImage> {
+        self.images
+    }
 }
 
 /// An account just connected through OAuth.
@@ -326,6 +456,15 @@ pub trait MailProvider: Send + Sync {
     /// Reads one mail in full.
     async fn fetch(&self, id: &ProviderMailId) -> Result<FetchedMail, MailProviderError>;
 
+    /// The HTML of a mail, raw, and the images it refers to by `cid:`;
+    /// `None` when it has no HTML part. The mailbox is not changed.
+    ///
+    /// The HTML is cut at [`HTML_MAX_BYTES`] and the images follow the
+    /// limits of [`InlineImages`]; one that cannot be read is left out, and
+    /// after a rate limit or an outage no other is asked for. A
+    /// refused credential or a mail gone fails the whole call.
+    async fn fetch_html(&self, id: &ProviderMailId) -> Result<Option<MailHtml>, MailProviderError>;
+
     /// Where the mail is now, looked up by `id` and, on a provider where
     /// ids change (Outlook, IMAP: #27, #28), by the message `key`.
     /// `NotFound` when neither finds the mail. [`Located::id`] may differ
@@ -471,6 +610,115 @@ mod tests {
         assert_eq!(
             MailProviderError::NotFound.refusing(&c),
             MailProviderError::NotFound
+        );
+    }
+
+    /// PNG bytes of `size` in all.
+    fn png(size: usize) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.resize(size, 0);
+        bytes
+    }
+
+    #[test]
+    fn an_image_is_kept_with_its_id_and_the_kind_of_its_bytes() {
+        let mut images = InlineImages::new();
+        assert!(images.add("a@b", png(20)));
+        assert!(!images.add("svg@b", b"<svg/>".to_vec()));
+        assert!(!images.add("a@b", png(20)), "one image per id");
+        assert!(!images.accepts("a@b", 20));
+        assert_eq!(
+            images.into_vec(),
+            [InlineImage {
+                content_id: "a@b".into(),
+                kind: ImageKind::Png,
+                bytes: png(20),
+            }]
+        );
+    }
+
+    #[test]
+    fn an_image_past_its_limit_is_left_out() {
+        let mut images = InlineImages::new();
+        assert!(images.accepts("a", INLINE_IMAGE_MAX_BYTES));
+        assert!(!images.accepts("a", INLINE_IMAGE_MAX_BYTES + 1));
+        assert!(!images.add("a", png(INLINE_IMAGE_MAX_BYTES + 1)));
+        assert!(images.add("b", png(INLINE_IMAGE_MAX_BYTES)));
+    }
+
+    #[test]
+    fn the_images_of_a_mail_have_a_limit_in_all() {
+        let mut images = InlineImages::new();
+        assert!(images.add("a", png(3_000_000)));
+        assert!(images.add("b", png(3_000_000)));
+        assert!(!images.accepts("c", 2_000_001));
+        assert!(!images.add("c", png(2_000_001)));
+        // A smaller one still fits, up to the limit.
+        assert!(images.accepts("d", 2_000_000));
+        assert!(images.add("d", png(2_000_000)));
+        assert!(!images.add("e", png(8)));
+        assert_eq!(images.into_vec().len(), 3);
+    }
+
+    #[test]
+    fn a_mail_has_a_limit_of_images() {
+        let mut images = InlineImages::new();
+        for i in 0..INLINE_IMAGES_MAX {
+            assert!(images.add(&i.to_string(), png(8)), "{i}");
+        }
+        assert!(!images.accepts("more", 8));
+        assert!(!images.add("more", png(8)));
+        assert_eq!(images.into_vec().len(), 50);
+    }
+
+    #[test]
+    fn a_mail_has_a_limit_of_image_requests() {
+        let mut images = InlineImages::new();
+        // Refused without a request: they do not count.
+        assert!(!images.may_request("big", INLINE_IMAGE_MAX_BYTES + 1));
+        for i in 0..INLINE_IMAGES_MAX {
+            assert!(images.may_request(&i.to_string(), 8), "{i}");
+        }
+        assert!(!images.may_request("more", 8));
+        // An image that needs no request is still kept.
+        assert!(images.add("here", png(8)));
+    }
+
+    #[test]
+    fn no_image_is_requested_once_stopped() {
+        let mut images = InlineImages::new();
+        images.stop_requests();
+        assert!(!images.may_request("a", 8));
+        assert!(images.add("here", png(8)));
+    }
+
+    #[test]
+    fn html_is_cut_on_a_character_boundary() {
+        let mut whole = "a".repeat(HTML_MAX_BYTES);
+        assert!(cut_html(&mut whole));
+        assert_eq!(whole.len(), HTML_MAX_BYTES);
+
+        // The last character straddles the limit.
+        let mut long = "a".repeat(HTML_MAX_BYTES - 1) + "é";
+        assert!(!cut_html(&mut long));
+        assert_eq!(long.len(), HTML_MAX_BYTES - 1);
+    }
+
+    #[test]
+    fn the_html_of_a_mail_never_shows_in_debug() {
+        let mail = MailHtml {
+            html: "<p>secret words</p>".into(),
+            images: vec![InlineImage {
+                content_id: "secret-id@example.com".into(),
+                kind: ImageKind::Png,
+                bytes: png(11),
+            }],
+            complete: true,
+        };
+        assert_eq!(
+            format!("{mail:?}"),
+            "MailHtml { html_bytes: 19, images: [InlineImage { kind: Png, bytes: 11 }], \
+             complete: true }"
         );
     }
 
