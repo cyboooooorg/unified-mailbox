@@ -260,27 +260,33 @@ for (const [how, fail] of [
 	['is cut off', (route: Route) => route.abort()],
 	['is an empty 404', (route: Route) => route.fulfill({ status: 404, body: '' })]
 ] as const) {
-	eachBrowser(`a document that ${how} gives the text, then a new view`, async (tools) => {
-		const { page, expect } = tools;
-		const views: string[] = [];
-		page.on('request', (request) => {
-			if (request.method() === 'POST') views.push(request.url());
-		});
-		await page.route(DOCUMENT, fail);
-		await open(page, '/inbox?mail=1000', 1280, 'heading');
-		await page.getByText('The formatted mail could not be loaded.').waitFor({ timeout: 25_000 });
-		await page.getByText('Merci de confirmer votre visite').last().waitFor();
-		expect(await page.locator('iframe').count()).toBe(0);
-		await page.unroute(DOCUMENT);
-		await page.getByRole('button', { name: 'Try again' }).click();
-		await page.locator('.space.shown iframe').waitFor();
-		expect(views).toHaveLength(2);
-		// The same after plain text, with a view the server has forgotten.
-		await page.route(DOCUMENT, fail);
-		await page.getByRole('button', { name: 'Plain text' }).click();
-		await page.getByRole('button', { name: 'Formatted' }).click();
-		await page.getByText('The formatted mail could not be loaded.').waitFor({ timeout: 25_000 });
-	});
+	// Firefox does not say that a document is cut off: it waits for the 10 s, twice.
+	eachBrowser(
+		`a document that ${how} gives the text, then a new view`,
+		async (tools) => {
+			const { page, expect } = tools;
+			const views: string[] = [];
+			page.on('request', (request) => {
+				if (request.method() === 'POST') views.push(request.url());
+			});
+			await page.route(DOCUMENT, fail);
+			await open(page, '/inbox?mail=1000', 1280, 'heading');
+			await page.getByText('The formatted mail could not be loaded.').waitFor({ timeout: 25_000 });
+			await page.getByText('Merci de confirmer votre visite').last().waitFor();
+			expect(await page.locator('iframe').count()).toBe(0);
+			await page.unroute(DOCUMENT);
+			await page.getByRole('button', { name: 'Try again' }).click();
+			await page.locator('.space.shown iframe').waitFor();
+			expect(views).toHaveLength(2);
+			// The same after plain text, with a view the server has forgotten.
+			await page.route(DOCUMENT, fail);
+			await page.getByRole('button', { name: 'Plain text' }).click();
+			await page.getByRole('button', { name: 'Formatted' }).click();
+			await page.getByText('The formatted mail could not be loaded.').waitFor({ timeout: 25_000 });
+		},
+		{},
+		60_000
+	);
 }
 
 /** The row of that place shows on the screen, with the focus. */

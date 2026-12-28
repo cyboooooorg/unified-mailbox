@@ -30,7 +30,9 @@ export interface Tools {
 export function eachBrowser(
 	name: string,
 	run: (tools: Tools) => Promise<void>,
-	options: BrowserContextOptions = {}
+	options: BrowserContextOptions = {},
+	/** In ms; without it, the usual one. */
+	timeout?: number
 ): void {
 	describe.concurrent.each(Object.entries(ENGINES))(`${name} (%s)`, (_, engine) => {
 		let browser: Browser;
@@ -39,7 +41,7 @@ export function eachBrowser(
 		});
 		afterAll(() => browser.close());
 
-		it('passes', async ({ expect }) => {
+		it('passes', { timeout }, async ({ expect }) => {
 			const page = await browser.newPage({ locale: 'en-US', ...options });
 			page.setDefaultTimeout(10_000);
 			const seen: string[] = [];
