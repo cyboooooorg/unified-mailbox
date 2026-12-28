@@ -79,6 +79,8 @@
 	"error_account_exists": "Cette adresse est déjà connectée.",
 	"error_account_removing": "Ce compte est en cours de suppression. Réessayez dans un instant.",
 	"error_confirmation_required": "Confirme le passage en mode actif.",
+	"error_formatted_view_refused": "Ce mail ne s'affiche qu'en texte, pour votre sécurité.",
+	"error_mail_missing": "Ce mail n'est plus dans sa boîte.",
 	"action_cancel": "Annuler",
 	"job_kind_account_removal": "Retrait d'un compte",
 	"job_kind_mails_read": "Mails marqués lus ou non lus",

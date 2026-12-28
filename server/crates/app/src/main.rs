@@ -179,6 +179,13 @@ async fn main() -> ExitCode {
             password: Some(imap as Arc<dyn PasswordConnector>),
         },
     );
+    let remote_images = match remote_images::HttpRemoteImages::new() {
+        Ok(images) => Arc::new(images),
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
     // Shared by each loop and the waker the use cases call.
     let sync_wake = Arc::new(tokio::sync::Notify::new());
     let resync_wake = Arc::new(tokio::sync::Notify::new());
@@ -210,6 +217,9 @@ async fn main() -> ExitCode {
             Arc::new(system::NotifyWaker(mails_changed.clone())),
         )),
         mail_queries: store.clone(),
+        sanitizer: Arc::new(mail_html::HtmlSanitizer::new()),
+        remote_images,
+        views: Default::default(),
         default_mode,
         spam_policy: config.spam.clone(),
         classifier_identity: classifier_identity(&config.classifier),
@@ -712,6 +722,9 @@ mod tests {
             sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
             mails: application::testing::InMemoryMails::new(),
             mail_queries: application::testing::InMemoryMailQueries::new(),
+            sanitizer: std::sync::Arc::new(application::testing::PlainSanitizer),
+            remote_images: application::testing::FakeRemoteImages::new(),
+            views: Default::default(),
             default_mode: domain::Mode::DryRun,
             spam_policy: application::testing::spam_policy(),
             classifier_identity: application::testing::classifier_identity(),

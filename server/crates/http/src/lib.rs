@@ -14,6 +14,7 @@ mod events;
 mod extract;
 mod health;
 mod jobs;
+mod mail_views;
 mod mails;
 mod oauth;
 mod senders;
@@ -45,7 +46,7 @@ pub use state::AppState;
 #[openapi(
     info(
         title = "Unified Mailbox API",
-        description = "API of the Unified Mailbox server. Every route but /health and /pairing requires a per-device bearer token."
+        description = "API of the Unified Mailbox server. Every route but /health, /pairing and /mail-views requires a per-device bearer token."
     ),
     modifiers(&Bearer, &EventDiscriminator),
     components(schemas(
@@ -134,6 +135,7 @@ fn api() -> OpenApiRouter<AppState> {
             .merge(senders::routes())
             .merge(audit::routes())
             .merge(mails::routes())
+            .merge(mail_views::routes())
             .merge(accounts::routes())
             .merge(sync::routes())
             .merge(events::routes()),

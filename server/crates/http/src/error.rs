@@ -41,6 +41,10 @@ pub enum ErrorCode {
     AccountRemoving,
     /// Going active needs `confirm: true`.
     ConfirmationRequired,
+    /// The mail may only be shown as text.
+    FormattedViewRefused,
+    /// The mailbox no longer has the mail; its text is still here.
+    MailMissing,
     Internal,
 }
 
@@ -49,6 +53,7 @@ impl ErrorCode {
         match self {
             ErrorCode::InvalidPairingCode => StatusCode::BAD_REQUEST,
             ErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
+            ErrorCode::FormattedViewRefused => StatusCode::FORBIDDEN,
             ErrorCode::NotFound => StatusCode::NOT_FOUND,
             ErrorCode::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             ErrorCode::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -66,7 +71,8 @@ impl ErrorCode {
             | ErrorCode::TrustedSenderFromConfig
             | ErrorCode::AccountExists
             | ErrorCode::AccountRemoving
-            | ErrorCode::ConfirmationRequired => StatusCode::CONFLICT,
+            | ErrorCode::ConfirmationRequired
+            | ErrorCode::MailMissing => StatusCode::CONFLICT,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -241,6 +247,28 @@ impl From<application::MarkReadError> for ApiError {
             E::Refused => ApiError::new(
                 ErrorCode::ProviderUnavailable,
                 "the mailbox did not take the change",
+            ),
+            E::Repository(e) => e.into(),
+        }
+    }
+}
+
+impl From<application::OpenViewError> for ApiError {
+    fn from(err: application::OpenViewError) -> ApiError {
+        use application::OpenViewError as E;
+        match err {
+            E::NotFound => ApiError::new(ErrorCode::NotFound, "mail not found"),
+            E::Refused => ApiError::new(
+                ErrorCode::FormattedViewRefused,
+                "this mail may only be shown as text",
+            ),
+            E::Missing => ApiError::new(
+                ErrorCode::MailMissing,
+                "the mailbox no longer has this mail",
+            ),
+            E::Unavailable => ApiError::new(
+                ErrorCode::ProviderUnavailable,
+                "the mailbox cannot be reached, refuses or must be reconnected",
             ),
             E::Repository(e) => e.into(),
         }

@@ -6,19 +6,26 @@ use std::time::Duration;
 
 use application::mail::MailConnectors;
 use application::testing::{
-    FakeMailConnector, FakeMailProvider, FakeOAuthConnector, FakePasswordConnector, FixedClock,
-    InMemoryAccounts, InMemoryAudit, InMemoryClassifierSpend, InMemoryDevices, InMemoryJobs,
-    InMemoryKnownSenders, InMemorySettings, InMemoryTags, InMemoryTrustedSenders,
-    ScriptedClassifier, SeqSecrets,
+    FakeMailConnector, FakeMailProvider, FakeOAuthConnector, FakePasswordConnector,
+    FakeRemoteImages, FixedClock, InMemoryAccounts, InMemoryAudit, InMemoryClassifierSpend,
+    InMemoryDevices, InMemoryJobs, InMemoryKnownSenders, InMemorySettings, InMemoryTags,
+    InMemoryTrustedSenders, ScriptedClassifier, SeqSecrets,
 };
 use application::{ClassifierGate, Deps, MailConnectorEntry, UnsavedJobEnds};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, Response};
-use chrono::{TimeZone, Utc};
-use domain::{Budget, ProviderKind, TagKey, TrustedPattern};
+use chrono::{DateTime, TimeZone, Utc};
+use domain::{
+    AccountId, Actor, AiOutcome, AuditAction, AuditEntry, Budget, EmailAddress, Location, MailId,
+    MailMeta, ProviderKind, ProviderMailId, Resource, SystemTask, TagKey, TrustedPattern,
+};
 use events_memory::MemoryBus;
 use http_api::AppState;
+use ports::{
+    AccountRepository, FetchedMail, Inserted, MailDetail, MailRepository, MailSummary, NewMail,
+    ProviderCredentials, Secret, Upserted,
+};
 use tower::ServiceExt;
 
 pub struct Harness {
@@ -40,7 +47,18 @@ pub struct Harness {
     pub sync: Arc<application::sync::SyncRuntime>,
     pub mail_queries: Arc<application::testing::InMemoryMailQueries>,
     pub mails: Arc<application::testing::InMemoryMails>,
+    pub remote: Arc<FakeRemoteImages>,
     pub shutdown: tokio::sync::watch::Sender<bool>,
+}
+
+/// The timer of `app`: a test pauses the time to wait for nothing.
+struct TokioSleeper;
+
+#[async_trait::async_trait]
+impl ports::Sleeper for TokioSleeper {
+    async fn sleep(&self, duration: Duration) {
+        tokio::time::sleep(duration).await;
+    }
 }
 
 pub fn harness() -> Harness {
@@ -198,6 +216,7 @@ fn harness_full(
     let resync = application::testing::InMemoryResync::new();
     let sync: Arc<application::sync::SyncRuntime> = Default::default();
     let mail_queries = application::testing::InMemoryMailQueries::new();
+    let remote = FakeRemoteImages::new();
     let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
     let state = AppState::new(
         Deps {
@@ -223,9 +242,12 @@ fn harness_full(
             mail,
             accounts: accounts.clone(),
             pending: std::sync::Arc::new(application::PendingAuthorizations::new()),
-            sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
+            sleeper: Arc::new(TokioSleeper),
             mails: mails.clone(),
             mail_queries: mail_queries.clone(),
+            sanitizer: Arc::new(mail_html::HtmlSanitizer::new()),
+            remote_images: remote.clone(),
+            views: Default::default(),
             default_mode: domain::Mode::DryRun,
             spam_policy: application::testing::spam_policy(),
             classifier_identity: application::testing::classifier_identity(),
@@ -257,6 +279,7 @@ fn harness_full(
         sync,
         mail_queries,
         mails,
+        remote,
         shutdown,
     };
     (harness, repo)
@@ -370,4 +393,151 @@ pub async fn next_chunk(body: &mut Body, within: Duration) -> Option<String> {
         .expect("body error");
     let data = frame.into_data().expect("a data frame");
     Some(String::from_utf8(data.to_vec()).unwrap())
+}
+
+pub fn at(milli: i64) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 8, 9, 0, 0).unwrap() + chrono::TimeDelta::milliseconds(milli)
+}
+
+/// A mailbox that holds one unread mail, `m1`, and the harness that
+/// indexed it: its id, and the token of a paired device.
+pub async fn one_mail() -> (Harness, Arc<FakeMailProvider>, MailId, String) {
+    let provider = FakeMailProvider::new();
+    let h = harness_with_mailbox(provider.clone());
+    let (_, token) = pair(&h, "Phone").await;
+    let audit = AuditEntry::new(
+        at(0),
+        &Actor::system(SystemTask::Sync),
+        Resource::Account,
+        AuditAction::Added,
+    );
+    let added = h
+        .accounts
+        .upsert_connected(
+            ProviderKind::Gmail,
+            &EmailAddress::parse("alice@example.test").unwrap(),
+            &ProviderCredentials::new(Secret::new("invented".to_owned())),
+            at(0),
+            audit,
+        )
+        .await
+        .unwrap();
+    let Upserted::Added(account) = added else {
+        panic!("not added");
+    };
+    let meta = MailMeta {
+        account,
+        provider_id: ProviderMailId::new("m1").unwrap(),
+        thread: None,
+        received_at: at(0),
+        sender: None,
+        sender_name: None,
+        recipients: vec![],
+        subject: "Invented subject".to_owned(),
+        dmarc_passed: true,
+        is_read: Some(false),
+        locked: false,
+        location: Location::Inbox,
+    };
+    provider.insert(FetchedMail {
+        meta: meta.clone(),
+        message_key: None,
+        body: String::new(),
+        tag: None,
+        has_unsubscribe: false,
+    });
+    let new = NewMail {
+        meta,
+        message_key: None,
+        body: String::new(),
+        source: Location::Inbox,
+        category: None,
+        classification: None,
+        classified_at: None,
+        usage: None,
+        ai_outcome: AiOutcome::NotAsked,
+        ai_tried_at: None,
+        action: None,
+        action_status: None,
+    };
+    let Inserted::Stored(id) = h.mails.insert(new, None).await.unwrap() else {
+        panic!("not stored");
+    };
+    (h, provider, id, token)
+}
+
+/// A link that lies about its address, a script and a remote image.
+const HTML: &str = "<p>Hello <a href='https://real.test/a' title='https://bank.test/'>you</a></p>\
+                    <script>alert(1)</script><img src='https://host.test/x.png' alt='Sale'>";
+
+/// A mailbox with one mail in HTML, and the token of a paired device.
+pub struct HtmlMailbox {
+    pub h: Harness,
+    pub provider: Arc<FakeMailProvider>,
+    pub id: MailId,
+    pub token: String,
+}
+
+pub async fn html_mailbox() -> HtmlMailbox {
+    let (h, provider, id, token) = one_mail().await;
+    provider.set_html("m1", HTML);
+    h.mail_queries.add_detail(MailDetail {
+        mail: MailSummary {
+            id,
+            account: AccountId::new(1),
+            received_at: at(0),
+            sender: None,
+            sender_name: None,
+            recipients: vec![],
+            subject: "Invented subject".into(),
+            location: Location::Inbox,
+            sent: false,
+            category: None,
+            is_phishing: false,
+            is_read: None,
+            locked: false,
+            gone: false,
+            summary: None,
+            preview: String::new(),
+        },
+        authenticated: false,
+        reason: None,
+        gone_since: None,
+        text: None,
+        seen_in_junk: false,
+        review: None,
+    });
+    HtmlMailbox {
+        h,
+        provider,
+        id,
+        token,
+    }
+}
+
+impl HtmlMailbox {
+    pub async fn open(&self) -> Response<Body> {
+        let uri = format!("/api/v1/mails/{}/view", self.id.get());
+        send_auth(&self.h.router, "POST", &uri, &self.token).await
+    }
+
+    /// The address of the document.
+    pub async fn url(&self) -> String {
+        let res = self.open().await;
+        assert_eq!(res.status(), 200);
+        json(res).await["document"]["url"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    pub async fn get(&self, url: &str) -> Response<Body> {
+        send(&self.h.router, "GET", url).await
+    }
+
+    pub async fn code(&self, status: u16) -> serde_json::Value {
+        let res = self.open().await;
+        assert_eq!(res.status(), status);
+        json(res).await["error"]["code"].clone()
+    }
 }

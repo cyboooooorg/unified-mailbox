@@ -442,6 +442,7 @@ pub struct InMemoryMailQueries {
     folders: Mutex<Vec<ports::MailFolder>>,
     queries: Mutex<Vec<ports::MailListQuery>>,
     details: Mutex<Vec<ports::MailDetail>>,
+    details_fail: std::sync::atomic::AtomicBool,
 }
 
 impl InMemoryMailQueries {
@@ -462,6 +463,24 @@ impl InMemoryMailQueries {
     /// A mail that `detail` answers for its id.
     pub fn add_detail(&self, detail: ports::MailDetail) {
         self.details.lock().unwrap().push(detail);
+    }
+
+    /// Changes a mail that `detail` answers.
+    pub fn edit_detail(&self, id: MailId, edit: impl FnOnce(&mut ports::MailDetail)) {
+        let mut details = self.details.lock().unwrap();
+        let detail = details.iter_mut().find(|d| d.mail.id == id);
+        edit(detail.expect("edit_detail: unknown mail"));
+    }
+
+    /// Forgets the mails, as when their account is being removed.
+    pub fn clear_details(&self) {
+        self.details.lock().unwrap().clear();
+    }
+
+    /// Every later `detail` is a storage error.
+    pub fn fail_details(&self) {
+        self.details_fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The queries received, in order.
@@ -488,8 +507,89 @@ impl ports::MailQueries for InMemoryMailQueries {
         &self,
         id: domain::MailId,
     ) -> Result<Option<ports::MailDetail>, RepositoryError> {
+        if self.details_fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(RepositoryError("invented failure".into()));
+        }
         let details = self.details.lock().unwrap();
         Ok(details.iter().find(|d| d.mail.id == id).cloned())
+    }
+}
+
+/// A [`MailSanitizer`](ports::MailSanitizer) that cleans nothing: the HTML
+/// as it is, in one piece, without a link; `None` when it is empty.
+#[derive(Debug, Default)]
+pub struct PlainSanitizer;
+
+#[async_trait]
+impl ports::MailSanitizer for PlainSanitizer {
+    async fn clean(&self, mail: ports::MailHtml) -> Option<ports::CleanMail> {
+        (!mail.html.is_empty()).then(|| ports::CleanMail {
+            pieces: vec![mail.html],
+            slots: vec![],
+            images: vec![],
+            links: vec![],
+            truncated: !mail.complete,
+        })
+    }
+}
+
+/// A [`RemoteImages`](ports::RemoteImages) that reaches nothing: an address
+/// it was not given is `unreachable`.
+#[derive(Debug, Default)]
+pub struct FakeRemoteImages {
+    /// `None` never answers.
+    images: Mutex<HashMap<String, Option<ports::RemoteImage>>>,
+    asked: Mutex<Vec<String>>,
+    running: std::sync::atomic::AtomicUsize,
+}
+
+impl FakeRemoteImages {
+    pub fn new() -> std::sync::Arc<FakeRemoteImages> {
+        std::sync::Arc::default()
+    }
+
+    pub fn serve(&self, url: &str, image: ports::RemoteImage) {
+        self.images.lock().unwrap().insert(url.into(), Some(image));
+    }
+
+    /// Never answers for `url`.
+    pub fn hang(&self, url: &str) {
+        self.images.lock().unwrap().insert(url.into(), None);
+    }
+
+    /// The addresses asked for, in order.
+    pub fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    /// How many requests are neither answered nor given up.
+    pub fn running(&self) -> usize {
+        self.running.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Counts a request until it is dropped.
+struct Running<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl ports::RemoteImages for FakeRemoteImages {
+    async fn fetch(&self, url: &str) -> Result<ports::RemoteImage, ports::RemoteImageError> {
+        self.asked.lock().unwrap().push(url.to_owned());
+        self.running
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _running = Running(&self.running);
+        let image = self.images.lock().unwrap().get(url).cloned();
+        match image {
+            Some(Some(image)) => Ok(image),
+            Some(None) => futures_util::future::pending().await,
+            None => Err(ports::RemoteImageError("unreachable")),
+        }
     }
 }
 
@@ -2393,6 +2493,10 @@ struct MailState {
     fetch_hooks: FetchHooks,
     /// Provider ids whose location `inventory` reports as unknown.
     no_location: std::collections::HashSet<String>,
+    /// The HTML of a mail, by provider id.
+    html: std::collections::HashMap<String, ports::MailHtml>,
+    /// `fetch_html` never answers.
+    html_hangs: bool,
 }
 
 type FetchHook = Box<dyn Fn() + Send + Sync>;
@@ -2533,6 +2637,29 @@ impl FakeMailProvider {
         if let Some(tags) = state.extra_tags.remove(old) {
             state.extra_tags.insert(new.to_owned(), tags);
         }
+        if let Some(html) = state.html.remove(old) {
+            state.html.insert(new.to_owned(), html);
+        }
+    }
+
+    /// The HTML of a mail, without an image.
+    pub fn set_html(&self, id: &str, html: &str) {
+        let html = ports::MailHtml {
+            html: html.to_owned(),
+            images: vec![],
+            complete: true,
+        };
+        self.0.lock().unwrap().html.insert(id.to_owned(), html);
+    }
+
+    /// The mail is plain text again.
+    pub fn clear_html(&self, id: &str) {
+        self.0.lock().unwrap().html.remove(id);
+    }
+
+    /// Makes `fetch_html` wait for ever.
+    pub fn html_hangs(&self) {
+        self.0.lock().unwrap().html_hangs = true;
     }
 
     /// Every tag a stored mail carries, main and extra, sorted.
@@ -2728,14 +2855,22 @@ impl ports::MailProvider for FakeMailProvider {
         state.find(id).cloned()
     }
 
-    /// The mails of the fake are plain text.
+    /// The mails of the fake are plain text, but those of `set_html`.
     async fn fetch_html(
         &self,
         id: &ProviderMailId,
     ) -> Result<Option<ports::MailHtml>, ports::MailProviderError> {
+        let hangs = {
+            let mut state = self.0.lock().unwrap();
+            state.enter(format!("fetch_html {}", id.as_str()))?;
+            state.html_hangs
+        };
+        if hangs {
+            std::future::pending::<()>().await;
+        }
         let mut state = self.0.lock().unwrap();
-        state.enter(format!("fetch_html {}", id.as_str()))?;
-        state.find(id).map(|_| None)
+        state.find(id)?;
+        Ok(state.html.get(id.as_str()).cloned())
     }
 
     async fn locate(

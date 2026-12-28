@@ -332,6 +332,53 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mail-views/document": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Shows a mail as an HTML document, for an iframe with
+         *     `sandbox="allow-same-origin"`.
+         * @description Needs no bearer token but the `t` of the address `POST /mails/{id}/view`
+         *     gave. Any refusal is the same empty 404.
+         */
+        get: operations["get_mail_document"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mail-views/image": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Gives an image of a mail, for the document of its view.
+         * @description One the mail points to on the internet is fetched by this server, 4 at once
+         *     for a view; those not received 20 seconds after the first one was asked for
+         *     fail, until the view is asked for again.
+         *
+         *     Needs no bearer token but the `t` of the view. Any refusal is the same
+         *     empty 404 as for the document.
+         */
+        get: operations["get_mail_image"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mails": {
         parameters: {
             query?: never;
@@ -405,6 +452,28 @@ export interface paths {
          */
         put: operations["mark_mail_read"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mails/{id}/view": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reads the HTML of a mail from its mailbox and makes it safe to show.
+         * @description The document lives 10 minutes; asking again returns the same one while it
+         *     has 5 minutes left. It stops answering as soon as the mail may no longer
+         *     be shown as HTML.
+         */
+        post: operations["open_mail_view"];
         delete?: never;
         options?: never;
         head?: never;
@@ -894,7 +963,7 @@ export interface components {
          * @description Machine-readable error code, stable across versions.
          * @enum {string}
          */
-        ErrorCode: "invalid_pairing_code" | "unauthorized" | "not_found" | "method_not_allowed" | "payload_too_large" | "unsupported_media_type" | "invalid_request" | "tag_name_taken" | "tag_protected" | "tag_in_use" | "trusted_sender_exists" | "trusted_sender_from_config" | "provider_not_configured" | "provider_uses_password" | "login_refused" | "server_unsupported" | "provider_unavailable" | "account_exists" | "account_removing" | "confirmation_required" | "internal";
+        ErrorCode: "invalid_pairing_code" | "unauthorized" | "not_found" | "method_not_allowed" | "payload_too_large" | "unsupported_media_type" | "invalid_request" | "tag_name_taken" | "tag_protected" | "tag_in_use" | "trusted_sender_exists" | "trusted_sender_from_config" | "provider_not_configured" | "provider_uses_password" | "login_refused" | "server_unsupported" | "provider_unavailable" | "account_exists" | "account_removing" | "confirmation_required" | "formatted_view_refused" | "mail_missing" | "internal";
         ErrorDetail: {
             code: components["schemas"]["ErrorCode"];
             /** @description Human-readable, English; not meant to be parsed. */
@@ -1221,6 +1290,16 @@ export interface components {
         MailFoldersDto: {
             folders: components["schemas"]["MailFolderDto"][];
         };
+        /** @description A link of the mail. The document shows none that can be clicked. */
+        MailLinkDto: {
+            /** @description What the mail shows for it; may be empty. */
+            text: string;
+            /**
+             * @description Where it really leads: `http:`, `https:` or `mailto:`, the host in its
+             *     ASCII form.
+             */
+            url: string;
+        };
         /**
          * @description Where a mail sits; `folder` is a user folder, named by `folder_path`.
          * @enum {string}
@@ -1242,6 +1321,38 @@ export interface components {
          * @enum {string}
          */
         MailScopeDto: "inbox" | "archive" | "junk" | "sent" | "trash";
+        /** @description A mail ready to be shown as HTML. */
+        MailViewDto: {
+            /** @description Null when the mail has no HTML to show: show its text. */
+            document: null | {
+                /**
+                 * Format: date-time
+                 * @description The addresses answer 404 from then on: ask for a new view.
+                 */
+                expires_at: string;
+                /**
+                 * @description Relative to the server. It needs no bearer token: whoever has it can
+                 *     read the mail until it expires.
+                 */
+                url: string;
+                /**
+                 * @description The same document with its remote images, which this server fetches:
+                 *     their senders learn that the mail was opened. Null without any.
+                 */
+                url_with_images: string | null;
+            };
+            /** @description The distinct links, in the order of the mail, 200 at most. */
+            links: components["schemas"]["MailLinkDto"][];
+            /**
+             * @description Show `url_with_images` at once, if there is one: the sender is
+             *     trusted, and the mail passed DMARC.
+             */
+            load_images: boolean;
+            /** @description How many remote images the mail has, 100 at most. */
+            remote_images: number;
+            /** @description The mail was too long, and cut. */
+            truncated: boolean;
+        };
         MarkManyReadRequest: {
             /** @description 1 to 1,000 mails. */
             ids: number[];
@@ -2365,6 +2476,70 @@ export interface operations {
             };
         };
     };
+    get_mail_document: {
+        parameters: {
+            query: {
+                /** @description The token of the view */
+                t: string;
+                /** @description `1` for the document with its remote images */
+                images?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The document */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": string;
+                };
+            };
+            /** @description Unknown or expired token, revoked device, or a mail that may no longer be shown as HTML; the body is empty */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_mail_image: {
+        parameters: {
+            query: {
+                /** @description The token of the view */
+                t: string;
+                /** @description The number of the image in the document */
+                n: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The image: PNG, GIF, JPEG, WebP or BMP */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/*": string;
+                };
+            };
+            /** @description The document would not show either, it has no such image, or a remote one could not be had; the body is empty */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     list_mails: {
         parameters: {
             query?: {
@@ -2641,6 +2816,83 @@ export interface operations {
                 };
             };
             /** @description The mailbox cannot be reached, must be reconnected, or did not take the change (`provider_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    open_mail_view: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mail id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The view */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailViewDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The mail may only be shown as text: `formatted` is false (`formatted_view_refused`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unknown mail, or one whose account is being removed; an id that is not a number */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Its mailbox no longer has the mail (`mail_missing`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The mailbox cannot be reached, refuses, must be reconnected, or took more than 30 seconds (`provider_unavailable`) */
             503: {
                 headers: {
                     [name: string]: unknown;

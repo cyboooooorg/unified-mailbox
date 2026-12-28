@@ -51,7 +51,7 @@ fn opened(mut detail: MailDetail) -> OpenedMail {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use chrono::{TimeZone, Utc};
     use domain::{AccountId, Category, Location, Review, TagKey};
     use ports::MailSummary;
@@ -59,7 +59,7 @@ mod tests {
     use super::*;
     use crate::testing::InMemoryMailQueries;
 
-    fn detail(id: i64) -> MailDetail {
+    pub(crate) fn detail(id: i64) -> MailDetail {
         MailDetail {
             mail: MailSummary {
                 id: MailId::new(id),

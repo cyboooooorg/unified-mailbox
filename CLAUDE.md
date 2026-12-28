@@ -34,6 +34,8 @@ server/                  # Cargo workspace
       ntfy/              # impl Notifier
       events/            # package events-memory: in-memory EventBus
       classifier-prompt/  # prompt, fencing, schema shared by the classifier adapters
+      mail-html/         # impl MailSanitizer (ammonia, lol_html)
+      remote-images/     # impl RemoteImages: public internet only (reqwest)
     http/                # inbound adapter: axum routes, DTOs, SSE, OpenAPI
     app/                 # binary: config, wiring, background tasks
 api/openapi.json         # the contract, generated from server/crates/http
