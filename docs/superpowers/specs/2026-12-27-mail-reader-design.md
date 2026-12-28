@@ -201,7 +201,10 @@ barrier; sanitizing is the first of the two.
   would load is stopped by the policy.
 - **Limits:** 16 MiB read from the mailbox; then 2,000,000 characters, the
   `data:` images not counted, then cut, with `truncated`. It runs off the
-  async threads, and deep nesting does not crash the server.
+  async threads, two mails at once at most.
+- **Nesting:** more than 1,000 levels counts as no HTML, and the stored text
+  shows. The parser's time grows with the square of the depth: 100,000 nested
+  `<div>` took it 39 seconds. Browsers stop nesting far below 1,000.
 - **Unclosed tags:** an unclosed `<title>` or `<style>` swallows what follows,
   as in a browser. Nothing is recovered: when nothing is left to see, the
   stored text shows instead.
