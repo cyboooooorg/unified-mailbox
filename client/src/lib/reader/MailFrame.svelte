@@ -4,6 +4,7 @@
 -->
 <script lang="ts">
 	import { m } from '#lib/paraglide/messages.js';
+	import { createPacer } from './pace';
 
 	interface Props {
 		source: string;
@@ -12,18 +13,25 @@
 		onkey: (event: KeyboardEvent) => void;
 		/** A click on a link of the mail, with its real address. */
 		onlink: (url: string) => void;
+		/** The address gave no document. */
+		onfail: () => void;
 	}
 
-	let { source, title, onkey, onlink }: Props = $props();
+	let { source, title, onkey, onlink, onfail }: Props = $props();
 
 	/** A wide mail is scaled down to this at the least, then scrolls sideways. */
 	const MIN_SCALE = 0.6;
+	/** By then a document has started to arrive, or none will. */
+	const LOAD_MS = 10_000;
+
+	/** The head the server writes, which an error page of the browser does not have. */
+	const isDocument = (document: Document | null) =>
+		document?.querySelector('head > meta[charset] + style') != null;
 	let shown = $state(false);
 
 	function follow(frame: HTMLIFrameElement) {
 		const sizer = frame.parentElement!;
 		const space = sizer.parentElement!;
-		let next = 0;
 		/** The document it was sized for: images and widths change it. */
 		let inside: Document | null = null;
 		let observer: ResizeObserver | null = null;
@@ -49,14 +57,26 @@
 			sizer.style.width = `${Math.floor(width * scale)}px`;
 			sizer.style.height = `${Math.ceil(height * scale)}px`;
 		}
-		const later = () => {
-			cancelAnimationFrame(next);
-			next = requestAnimationFrame(measure);
-		};
+		const pacer = createPacer(measure);
+		const later = () => pacer.ask();
+		const late = setTimeout(() => {
+			if (isDocument(frame.contentDocument)) onload();
+			else onfail();
+		}, LOAD_MS);
 
 		function onload() {
 			const document = frame.contentDocument;
-			if (!document?.body) return;
+			// Before the address answers.
+			if (document?.URL === 'about:blank') return;
+			clearTimeout(late);
+			if (!isDocument(document) || !document?.body) {
+				onfail();
+				return;
+			}
+			if (inside === document) {
+				later();
+				return;
+			}
 			inside = document;
 			for (const element of [document.documentElement, document.body]) {
 				element.style.setProperty('height', 'auto', 'important');
@@ -82,7 +102,8 @@
 		frame.addEventListener('load', onload);
 		return () => {
 			frame.removeEventListener('load', onload);
-			cancelAnimationFrame(next);
+			clearTimeout(late);
+			pacer.stop();
 			observer?.disconnect();
 			shown = false;
 		};

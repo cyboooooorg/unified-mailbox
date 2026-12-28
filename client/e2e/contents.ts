@@ -64,6 +64,8 @@ const NEWSLETTER: Content = {
 		'sera proposé à quelqu’un d’autre.</p>' +
 		`${image(1, 'remote', 'Photo de l’appartement')}` +
 		`<p>${link('Confirmer la visite', OFFERS)} · ${link('Écrire à l’agence', WRITE)}</p>` +
+		// One the list of links does not hold, as a mail with more than 200.
+		`<p>${link('Mentions', 'https://example.org/agence/mentions')}</p>` +
 		'<p style="color:#666">À bientôt,<br>l’équipe</p></div>'
 };
 
@@ -80,6 +82,14 @@ const CONTENTS: Record<number, Content | null> = {
 			'<table width="1200" height="100%" style="background:#eef"><tr>' +
 			'<td width="600">Colonne de gauche</td><td width="600">Colonne de droite</td>' +
 			'</tr></table>'
+	},
+	// Dark rules of its own, as the server's cleaning leaves them.
+	992: {
+		remote: 1,
+		links: [],
+		html: (image) =>
+			'<style>@media (no-color-scheme: dark){body,p{background:#000;color:#fff}}</style>' +
+			`<p>Lettre inventée aux couleurs sombres.</p>${image(9, 'remote', 'Plan du quartier')}`
 	},
 	996: null,
 	995: { remote: 0, links: [], html: () => paragraphs(80) },
@@ -121,7 +131,7 @@ export function factsOf(mail: Mail): Schemas['MailDetailDto'] {
 	};
 }
 
-export function viewOf(mail: Mail, token: string): Schemas['MailViewDto'] {
+export function viewOf(mail: Mail, token: string, until: number): Schemas['MailViewDto'] {
 	const content = contentOf(mail);
 	if (!content) {
 		return { document: null, load_images: false, remote_images: 0, links: [], truncated: false };
@@ -131,7 +141,7 @@ export function viewOf(mail: Mail, token: string): Schemas['MailViewDto'] {
 		document: {
 			url,
 			url_with_images: content.remote > 0 ? `${url}&images=1` : null,
-			expires_at: new Date(Date.now() + 10 * 60_000).toISOString()
+			expires_at: new Date(until).toISOString()
 		},
 		load_images: content.trusted ?? false,
 		remote_images: content.remote,

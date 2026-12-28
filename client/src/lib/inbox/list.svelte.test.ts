@@ -563,3 +563,30 @@ describe('the open mail', () => {
 		expect(ids()).toEqual([2, 1]);
 	});
 });
+
+describe('the choices made here', () => {
+	it('tell what a request answered in the meantime cannot know', async () => {
+		const { deps, list } = setup();
+		const put = deferred<boolean>();
+		deps.markOne.mockReturnValueOnce(put.promise);
+		const since = list.stamp();
+		expect(list.choice(7, since)).toBeUndefined();
+		// A mail the list does not show counts too.
+		const marked = list.mark([7], true);
+		expect(list.choice(7, since)).toBe(true);
+		expect(list.choice(7, list.stamp())).toBe(true);
+		put.resolve(true);
+		await marked;
+		expect(list.choice(7, since)).toBe(true);
+		// Asked after the mailbox took it: the server knows.
+		expect(list.choice(7, list.stamp())).toBeUndefined();
+	});
+
+	it('forget what the mailbox refused', async () => {
+		const { deps, list } = setup();
+		deps.markOne.mockResolvedValueOnce(false);
+		const since = list.stamp();
+		await list.mark([7], true);
+		expect(list.choice(7, since)).toBeUndefined();
+	});
+});

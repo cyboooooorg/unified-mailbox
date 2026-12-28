@@ -31,8 +31,12 @@
 
 	const reader = createReader({
 		fetchFacts: async (id) => {
+			const since = list?.stamp() ?? 0;
 			const { data, response } = await api.GET('/api/v1/mails/{id}', { params: { path: { id } } });
-			return data ?? (response.status === 404 ? 'missing' : null);
+			if (!data) return response.status === 404 ? 'missing' : null;
+			// The list knows the choices the server does not have yet.
+			const read = list?.choice(id, since);
+			return read === undefined ? data : { ...data, is_read: read };
 		},
 		openView: async (id) => {
 			const { data, response } = await api.POST('/api/v1/mails/{id}/view', {
@@ -48,6 +52,8 @@
 	let list = $state<{
 		readerKey(event: KeyboardEvent): void;
 		setRead(id: number, read: boolean): Promise<void>;
+		stamp(): number;
+		choice(id: number, since: number): boolean | undefined;
 		names(): { accounts: Schemas['AccountDto'][]; tags: Schemas['TagDto'][] };
 	}>();
 
@@ -56,8 +62,8 @@
 		names?.accounts.find((one) => one.id === reader.facts?.account_id)?.email ?? null
 	);
 	let pane = $state<HTMLElement>();
-	/** Each new value moves the focus to the subject of the open mail. */
-	let focus = $state(0);
+	/** The subject of the open mail is to take the focus. */
+	let focus = $state(false);
 	/** The keyboard opened it: the focus follows. */
 	let byKey = false;
 	/** The list is on its way back: a second press would leave the app. */
@@ -70,15 +76,31 @@
 			reader.open(id);
 			pane?.scrollTo(0, 0);
 			// In one pane the list is out of sight: whatever had the focus is gone.
-			if (id !== null && (byKey || !twoPanes.current)) focus++;
+			focus = id !== null && (byKey || !twoPanes.current);
 			byKey = false;
 		});
 	});
 
+	// The list leaves the screen, and the focus with it.
+	let wide = twoPanes.current;
+	$effect(() => {
+		const now = twoPanes.current;
+		untrack(() => {
+			if (wide && !now && openId !== null) focus = true;
+			wide = now;
+		});
+	});
+
+	/** After a press on the facts or the text of a mail, the focus is on nothing. */
+	function windowKey(event: KeyboardEvent) {
+		const nowhere = event.target === document.body || event.target === document.documentElement;
+		if (openId !== null && nowhere && !event.defaultPrevented) readerKey(event);
+	}
+
 	/** By the address, so that a link and Back restore it. */
 	function open(mail: Mail, how: 'click' | 'key' | 'move') {
 		if (mail.id === openId) {
-			if (how === 'key') focus++;
+			if (how === 'key') focus = true;
 			return;
 		}
 		byKey = how === 'key';
@@ -126,7 +148,7 @@
 <svelte:head>
 	<title>{m.inbox_title()} – {m.app_title()}</title>
 </svelte:head>
-<svelte:window bind:innerWidth={windowWidth} />
+<svelte:window bind:innerWidth={windowWidth} onkeydown={windowKey} />
 
 <!-- The list stays the same component in one pane and in two, open mail or not. -->
 <main data-panes style:--list-width="{width}px">
@@ -157,6 +179,7 @@
 				<Reader
 					{reader}
 					{focus}
+					onfocused={() => (focus = false)}
 					{account}
 					tags={names?.tags ?? []}
 					onclose={close}

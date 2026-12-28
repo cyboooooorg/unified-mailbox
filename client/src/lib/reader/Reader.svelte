@@ -20,8 +20,9 @@
 
 	interface Props {
 		reader: Reader;
-		/** Each new value moves the focus to the subject. */
-		focus: number;
+		/** The opening asks for the focus on the subject. */
+		focus: boolean;
+		onfocused: () => void;
 		/** The address of the mail's account. */
 		account: string | null;
 		tags: components['schemas']['TagDto'][];
@@ -32,7 +33,7 @@
 		onkey: (event: KeyboardEvent) => void;
 	}
 
-	let { reader, focus, account, tags, onclose, onmark, onkey }: Props = $props();
+	let { reader, focus, onfocused, account, tags, onclose, onmark, onkey }: Props = $props();
 
 	const facts = $derived(reader.facts);
 	const title = $derived.by(() => {
@@ -44,12 +45,14 @@
 		reader.state === 'loading' || (reader.state === 'ready' && reader.body === 'loading')
 	);
 	const unread = $derived(facts?.is_read === false);
-	const links = $derived(reader.notice === 'refused' ? [] : (reader.view?.links ?? []));
+	const links = $derived(reader.view?.links ?? []);
 	const cut = $derived(reader.body === 'document' ? reader.view?.truncated : facts?.text_truncated);
 
 	let heading = $state<HTMLElement>();
 	$effect(() => {
-		if (focus > 0) heading?.focus({ preventScroll: true });
+		if (!focus || !heading) return;
+		heading.focus({ preventScroll: true });
+		onfocused();
 	});
 
 	let linksOpen = $state(false);
@@ -124,7 +127,7 @@
 	{/if}
 
 	<p class="hidden" role="status">{loading ? m.reader_loading() : ''}</p>
-	<h1 id="open-subject" tabindex="-1" bind:this={heading}>{title}</h1>
+	<h1 id="open-subject" tabindex="-1" bind:this={heading}><bdi>{title}</bdi></h1>
 
 	{#if reader.state === 'missing'}
 		<div><Button onclick={onclose}>{m.reader_to_list()}</Button></div>
@@ -150,7 +153,7 @@
 		{/if}
 		<Facts {facts} {account} {tags} />
 
-		{#if reader.images === 'blocked' || links.length > 0 || (reader.view?.document && !reader.notice)}
+		{#if reader.images === 'blocked' || links.length > 0 || linkAt !== null || (reader.view?.document && !reader.notice)}
 			<div class="tools">
 				{#if reader.images === 'blocked'}
 					<Button disabled={reader.loadingImages} onclick={loadImages}>
@@ -159,7 +162,7 @@
 						})}
 					</Button>
 				{/if}
-				{#if links.length > 0}
+				{#if links.length > 0 || linkAt !== null}
 					<LinksPanel {links} bind:open={linksOpen} at={linkAt} />
 				{/if}
 				{#if reader.view?.document && !reader.notice}
@@ -186,6 +189,7 @@
 					source={reader.source}
 					title={m.reader_frame_title()}
 					{onkey}
+					onfail={() => reader.documentFailed()}
 					onlink={(url: string) => {
 						linkAt = url;
 						linksOpen = true;

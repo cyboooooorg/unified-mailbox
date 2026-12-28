@@ -80,6 +80,8 @@ export function createReader(deps: ReaderDeps) {
 	function schedule(): void {
 		if (!facts?.formatted || facts.gone || viewStatus !== 'none') return;
 		viewStatus = 'waiting';
+		// An answer that `loadImages` waits for is dropped from here.
+		loadingImages = false;
 		const wait = delayed ? openedAt + VIEW_DELAY_MS - deps.now() : 0;
 		if (wait > 0) timer = setTimeout(() => void ask(), wait);
 		else void ask();
@@ -138,6 +140,10 @@ export function createReader(deps: ReaderDeps) {
 		/** `mails_changed`: the facts only. */
 		reload(): void {
 			if (id !== null) void fetchFacts();
+		},
+		/** The address of the view gave no document: the server may have forgotten it. */
+		documentFailed(): void {
+			if (body() === 'document') viewStatus = 'failed';
 		},
 		/** What failed: the facts, or the view. */
 		retry(): void {

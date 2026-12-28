@@ -146,8 +146,9 @@ export async function serve(
 		status: 'succeeded',
 		finished_at: '2026-01-05T09:00:01Z'
 	};
-	/** The mail of each view, by its token. */
+	/** The mail of each view, by its token; and the view of each mail, with its end. */
 	const views = new Map<string, number>();
+	const given = new Map<number, { token: string; until: number }>();
 	const byId = (id: number) => mails.find((one) => one.id === id);
 	const pictures = [png(120, 40, [59, 76, 200]), png(528, 220, [190, 205, 225])];
 	const inbox: Record<string, (body: unknown, query: URLSearchParams) => [number, unknown]> = {
@@ -172,7 +173,8 @@ export async function serve(
 		if (path.startsWith('/api/v1/mail-views/')) {
 			const token = searchParams.get('t') ?? '';
 			const mail = byId(views.get(token) ?? 0);
-			const picture = pictures[Number(searchParams.get('n'))];
+			const number = searchParams.get('n');
+			const picture = /^\d+$/.test(number ?? '') ? pictures[Number(number)] : undefined;
 			if (mail && path.endsWith('/document')) {
 				const remote = searchParams.get('images') === '1';
 				response.writeHead(200, DOCUMENT_HEADERS).end(documentOf(mail, token, remote));
@@ -204,9 +206,22 @@ export async function serve(
 			const view = /^POST \/api\/v1\/mails\/(\d+)\/view$/.exec(route);
 			const shown = view && byId(Number(view[1]));
 			if (shown) {
-				const token = `invented-${views.size}`;
-				views.set(token, shown.id);
-				json(response, 200, viewOf(shown, token));
+				if (!factsOf(shown).formatted) {
+					json(response, 403, { error: { code: 'formatted_view_refused' } });
+					return;
+				}
+				if (shown.gone) {
+					json(response, 409, { error: { code: 'mail_missing' } });
+					return;
+				}
+				// The same view while more than 5 minutes are left, as the server.
+				let one = given.get(shown.id);
+				if (!one || one.until - Date.now() <= 5 * 60_000) {
+					one = { token: `invented-${views.size}`, until: Date.now() + 10 * 60_000 };
+					given.set(shown.id, one);
+					views.set(one.token, shown.id);
+				}
+				json(response, 200, viewOf(shown, one.token, one.until));
 				return;
 			}
 			const answer = inbox[route] ?? API[route];

@@ -441,3 +441,59 @@ describe('following the server', () => {
 		expect(asked.facts).toHaveLength(0);
 	});
 });
+
+describe('a document that does not load', () => {
+	it('gives the text, and asks for a new view to try again', async () => {
+		const reader = await opened();
+		reader.documentFailed();
+		expect([reader.body, reader.notice, reader.source]).toEqual(['text', 'failed', null]);
+		reader.retry();
+		expect(reader.body).toBe('loading');
+		await pass();
+		expect(asked.view).toHaveLength(2);
+		await answerView(view({}, 'new'));
+		expect(reader.source).toContain('t=new');
+	});
+
+	it('says nothing once the document has left the screen', async () => {
+		const reader = await opened();
+		reader.togglePlain();
+		reader.documentFailed();
+		expect(reader.notice).toBeNull();
+	});
+});
+
+describe('the images button', () => {
+	it('is free again when the answer it waited for is dropped', async () => {
+		const reader = await opened();
+		const done = reader.loadImages();
+		reader.togglePlain();
+		await pass(5 * 60_000);
+		// The view is old by then: it is asked for anew, and the first request forgotten.
+		reader.togglePlain();
+		await answerView(view({}, 'late'), 1);
+		await done;
+		await answerView(view({}, 'b'));
+		expect(reader.loadingImages).toBe(false);
+		expect(reader.images).toBe('blocked');
+	});
+});
+
+describe('requests that cross', () => {
+	it('waits for the newer facts when an older request fails', async () => {
+		const reader = createReader(deps);
+		reader.open(1);
+		reader.reload();
+		await answerFacts(null, 0);
+		expect(reader.state).toBe('loading');
+		await answerFacts(facts(), 1);
+		expect(reader.state).toBe('ready');
+	});
+
+	it('asks once for the images, however many presses', async () => {
+		const reader = await opened();
+		void reader.loadImages();
+		await expect(reader.loadImages()).resolves.toBe(true);
+		expect(asked.view).toHaveLength(2);
+	});
+});

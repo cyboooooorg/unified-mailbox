@@ -199,18 +199,39 @@
 			if (gone) window.scrollTo(0, 0);
 			else if (out) window.scrollTo(0, left);
 			// Closed: the row has the focus again.
-			if (id === null && was !== null) {
-				const closed = was;
-				// Once the rows are those the list now holds.
-				void tick().then(() => {
-					const at = indexOf(closed);
-					rowOf(at >= 0 ? at : active)?.focus({ preventScroll: true });
-				});
-			} else if (id !== null) current = id;
+			if (id === null && was !== null) returnTo = was;
+			else if (id !== null) current = id;
 			was = id;
 			out = gone;
 		});
 	});
+
+	/** The mail just closed, whose row takes the focus once the list shows it. */
+	let returnTo = $state<number | null>(null);
+	$effect(() => {
+		const closed = returnTo;
+		// After a reload, the list may still be on its way.
+		if (closed === null || hidden || !list.loaded) return;
+		untrack(() => {
+			returnTo = null;
+			// Once the rows are those the list now holds.
+			void tick().then(() => showRow(closed));
+		});
+	});
+
+	/** The height of the navigation at the bottom of a phone. */
+	const BOTTOM_BAR = 57;
+	function showRow(id: number) {
+		const at = indexOf(id);
+		const row = rowOf(at >= 0 ? at : active);
+		if (!row) return;
+		row.focus({ preventScroll: true });
+		const { top, bottom } = row.getBoundingClientRect();
+		// Where the list was is the rule; after a reload, it was never there.
+		if (top < 0 || bottom > window.innerHeight - (narrow.current ? BOTTOM_BAR : 0)) {
+			row.scrollIntoView({ block: 'center' });
+		}
+	}
 
 	/** On a computer the shortcuts work at once; a phone has none. */
 	function focusOnArrival() {
@@ -268,7 +289,7 @@
 		/** Enter on a button of the row is for the button. */
 		const onRow = (event.target as HTMLElement).localName === 'article';
 		const moves = arrows || twoPanes.current;
-		const next = moves && mail ? () => move(from + 1) : undefined;
+		const next = moves && list.items.length > 0 ? () => move(from + 1) : undefined;
 		const previous = moves && mail ? () => move(from - 1) : undefined;
 		const keys: Record<string, (() => void) | undefined> = {
 			j: next,
@@ -301,10 +322,14 @@
 		return { accounts: accounts.data?.accounts ?? [], tags: tags.data ?? [] };
 	}
 
+	export const stamp = () => list.stamp();
+	export const choice = (id: number, since: number) => list.choice(id, since);
+
 	/** A key pressed in the open mail. */
 	export function readerKey(event: KeyboardEvent): void {
 		const at = indexOf(openId);
-		press(event, at >= 0 ? at : active, false);
+		// From a mail the list does not show, the next one is the first.
+		press(event, at >= 0 || openId !== null ? at : active, false);
 	}
 
 	function toggle(id: number) {

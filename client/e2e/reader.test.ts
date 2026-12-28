@@ -1,6 +1,6 @@
-import type { Page } from 'playwright';
+import type { Page, Route } from 'playwright';
 import { afterAll, beforeAll } from 'vitest';
-import { eachBrowser } from './browsers';
+import { eachBrowser, type Tools } from './browsers';
 import { expectNothingWider } from './layout';
 import { serve } from './serve';
 
@@ -110,9 +110,10 @@ eachBrowser('a mail is read after 1.5 s, then closed', async ({ page, expect, vi
 		await page.setViewportSize({ width: 1280, height: 740 });
 		await page.goto(`${own.url}/inbox`);
 		const row = page.locator('article[aria-posinset="2"]');
-		await row.click();
+		// Both before the click: a timer started late would pass otherwise.
 		const marked = page.waitForRequest((request) => request.method() === 'PUT');
 		const start = Date.now();
+		await row.click();
 		await marked;
 		expect(Date.now() - start).toBeGreaterThan(1200);
 		await expect.poll(() => row.locator('.unread').count()).toBe(0);
@@ -243,3 +244,98 @@ eachBrowser('a mail stays on white in dark mode', async ({ page, expect }) => {
 		await page.locator('iframe').evaluate((one) => getComputedStyle(one).backgroundColor)
 	).toBe('rgb(255, 255, 255)');
 });
+
+eachBrowser('a link the list does not hold shows all the same', async ({ page, expect }) => {
+	await openMail(page, 1000);
+	await page.frameLocator('iframe').getByText('Mentions').click();
+	const panel = page.getByRole('dialog');
+	await panel.getByText('The link you clicked').waitFor();
+	const copy = panel.getByRole('button', { name: 'Copy https://example.org/agence/mentions' });
+	await expect.poll(() => copy.evaluate((one) => one === document.activeElement)).toBe(true);
+});
+
+const DOCUMENT = '**/api/v1/mail-views/document*';
+
+for (const [how, fail] of [
+	['is cut off', (route: Route) => route.abort()],
+	['is an empty 404', (route: Route) => route.fulfill({ status: 404, body: '' })]
+] as const) {
+	eachBrowser(`a document that ${how} gives the text, then a new view`, async (tools) => {
+		const { page, expect } = tools;
+		const views: string[] = [];
+		page.on('request', (request) => {
+			if (request.method() === 'POST') views.push(request.url());
+		});
+		await page.route(DOCUMENT, fail);
+		await open(page, '/inbox?mail=1000', 1280, 'heading');
+		await page.getByText('The formatted mail could not be loaded.').waitFor({ timeout: 25_000 });
+		await page.getByText('Merci de confirmer votre visite').last().waitFor();
+		expect(await page.locator('iframe').count()).toBe(0);
+		await page.unroute(DOCUMENT);
+		await page.getByRole('button', { name: 'Try again' }).click();
+		await page.locator('.space.shown iframe').waitFor();
+		expect(views).toHaveLength(2);
+		// The same after plain text, with a view the server has forgotten.
+		await page.route(DOCUMENT, fail);
+		await page.getByRole('button', { name: 'Plain text' }).click();
+		await page.getByRole('button', { name: 'Formatted' }).click();
+		await page.getByText('The formatted mail could not be loaded.').waitFor({ timeout: 25_000 });
+	});
+}
+
+/** The row of that place shows on the screen, with the focus. */
+async function expectRowBack(page: Page, place: string, expect: Tools['expect']) {
+	await expect.poll(() => focusedRow(page)).toBe(place);
+	await expect
+		.poll(() =>
+			page.locator(`article[aria-posinset="${place}"]`).evaluate((row) => {
+				const { top, bottom } = row.getBoundingClientRect();
+				return top >= 0 && bottom <= window.innerHeight;
+			})
+		)
+		.toBe(true);
+}
+
+eachBrowser('after a reload of a mail on a phone, Back shows its row', async ({ page, expect }) => {
+	await open(page, '/inbox', 360);
+	await page.locator('article[aria-posinset="30"]').click();
+	await page.locator('#open-subject').waitFor();
+	await page.reload();
+	await page.locator('#open-subject').waitFor();
+	await page.getByRole('button', { name: 'Back' }).click();
+	await page.waitForURL('**/inbox');
+	await expectRowBack(page, '30', expect);
+});
+
+eachBrowser('closing a mail opened by its address shows its row', async ({ page, expect }) => {
+	// The thirtieth of the list, which hides spam.
+	await open(page, '/inbox?mail=967', 360, 'heading');
+	await page.getByRole('button', { name: 'Back' }).click();
+	await page.waitForURL('**/inbox');
+	await expect.poll(() => focusedRow(page)).not.toBeNull();
+	const place = await focusedRow(page);
+	const id = await page.evaluate(() => document.activeElement!.getAttribute('data-id'));
+	expect(id).toBe('967');
+	await expectRowBack(page, place!, expect);
+});
+
+eachBrowser(
+	'dark rules of a mail do not apply, and a lost image says what it was',
+	async (tools) => {
+		const { page, expect } = tools;
+		await page.emulateMedia({ colorScheme: 'dark' });
+		await openMail(page, 992);
+		expect(await inMail(page, (mail) => getComputedStyle(mail.body).backgroundColor)).toBe(
+			'rgba(0, 0, 0, 0)'
+		);
+		expect(await page.locator('iframe').evaluate((one) => getComputedStyle(one).colorScheme)).toBe(
+			'light'
+		);
+		const lost = page.waitForResponse((response) => response.url().includes('/mail-views/image'));
+		await page.getByRole('button', { name: 'Load images (1)' }).click();
+		expect((await lost).status()).toBe(404);
+		const image = page.frameLocator('iframe').getByRole('img', { name: 'Plan du quartier' });
+		await image.waitFor();
+		expect(await image.evaluate((one: HTMLImageElement) => one.naturalWidth)).toBe(0);
+	}
+);

@@ -271,6 +271,7 @@
 	"reader_images_failed": "The images could not be loaded.",
 	"reader_links": "Links ({count})",
 	"reader_no_link_text": "(no text)",
+	"reader_link_clicked": "The link you clicked",
 	"reader_copy": "Copy",
 	"reader_copy_address": "Copy {url}",
 	"reader_copied": "Address copied.",

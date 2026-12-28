@@ -239,6 +239,16 @@ export function createMailList(deps: MailListDeps) {
 			pages++;
 		},
 		changed,
+		/** To give `choice` when a request leaves. */
+		stamp: (): number => clock,
+		/**
+		 * Read or unread, as chosen here, when a request that left at `since` cannot know it:
+		 * the mailbox has not answered yet, or took it since.
+		 */
+		choice(id: number, since: number): boolean | undefined {
+			const settled = taken.get(id);
+			return sent.get(id)?.read ?? (settled && settled.at > since ? settled.read : undefined);
+		},
 		stop(): void {
 			clearTimeout(timer);
 			latest++;

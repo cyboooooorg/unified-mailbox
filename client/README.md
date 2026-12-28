@@ -170,7 +170,11 @@ of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
   seconds.
 - **Keyboard.** `j`, `k`, the arrows, `Enter`, `o`, `x`, `u`, `Escape` and `?`
   work while the focus is in the list, which has one stop for Tab. From the open
-  mail, `j`, `k`, `u`, `Escape` and `?` work too; the arrows scroll it.
+  mail, `j`, `k`, `u`, `Escape` and `?` work too; the arrows scroll it. They
+  work as well once a press on the text of the mail has left the focus nowhere,
+  but not from a field, a menu or a panel. `j` from a mail that the list does not
+  show opens its first one. Closing a mail gives the focus to its row, scrolled
+  into view if need be.
 
 ## Reader
 
@@ -186,11 +190,20 @@ of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
   `sandbox="allow-same-origin"` and no script, whose `src` is the address the
   server gave: no `srcdoc`, no `{@html}`. The frame is as tall as its content,
   scaled down to 60 % when wider than its space, and stays white in every mode.
-  Its keys reach the app, and a click on a link opens the Links panel.
+  It is measured at each frame for 3 s, then four times a second at most
+  (`pace.ts`). Its keys reach the app, and a click on a link opens the Links
+  panel. An address that gives no document (aborted, or the empty 404 of a view
+  the server has forgotten) leaves the text, a message and "Try again", which
+  asks for a new view.
+- **Text from a mail** is isolated where it shows (`<bdi>`), so that none turns
+  its neighbours round. Names and addresses also lose their bidirectional
+  controls, through `withoutBidi` (`src/lib/i18n/bidi.ts`).
 - **Remote images** are asked for, unless the sender is trusted. "Load images"
   asks for the view again first, which gives the server new time to fetch them.
 - **Links** are never clickable: the panel gives each address to read and copy,
-  with a hidden field where `navigator.clipboard` does not exist (`http:`).
+  with a hidden field where `navigator.clipboard` does not exist (`http:`). A
+  clicked link that the list does not hold (it stops at 200) shows apart, at the
+  top.
 - **Read** after 1.5 s of visible page, once per opening; not for a mail missing
   from the mailbox or in the trash.
 
