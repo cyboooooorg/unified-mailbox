@@ -30,6 +30,7 @@ claude-code = { path = "crates/adapters/claude-code" }
 gmail = { path = "crates/adapters/gmail" }
 outlook = { path = "crates/adapters/outlook" }
 imap-mail = { path = "crates/adapters/imap" }
+mail-html = { path = "crates/adapters/mail-html" }
 http-api = { path = "crates/http" }
 axum = { version = "0.8", features = ["macros"] }
 tower-http = { version = "0.6", features = ["trace", "set-header", "fs"] }
@@ -39,6 +40,10 @@ utoipa-axum = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 async-trait = "0.1"
+ammonia = "4"
+# The version ammonia uses: `mail-html` must parse as ammonia does.
+html5ever = "0.40"
+lol_html = "2"
 futures-core = "0.3"
 futures-util = "0.3"
 async-lock = "3"

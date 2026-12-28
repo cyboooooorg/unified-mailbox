@@ -1,0 +1,685 @@
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use domain::ImageKind;
+use ports::InlineImage;
+
+use super::*;
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+fn mail(html: impl Into<String>) -> MailHtml {
+    MailHtml {
+        html: html.into(),
+        images: vec![],
+        complete: true,
+    }
+}
+
+fn clean(html: &str) -> CleanMail {
+    sanitize(&mail(html)).unwrap_or_else(|| panic!("nothing left of {html}"))
+}
+
+/// The HTML left, `[n]` where the source of remote image `n` goes.
+fn joined(mail: &CleanMail) -> String {
+    assert_eq!(mail.pieces.len(), mail.slots.len() + 1);
+    let mut html = mail.pieces[0].clone();
+    for (slot, piece) in mail.slots.iter().zip(&mail.pieces[1..]) {
+        html += &format!("[{slot}]{piece}");
+    }
+    html
+}
+
+fn shown(html: &str) -> String {
+    joined(&clean(html))
+}
+
+fn links(html: &str) -> Vec<(String, String)> {
+    let links = clean(html).links.into_iter();
+    links.map(|link| (link.text, link.url)).collect()
+}
+
+fn link(text: &str, url: &str) -> (String, String) {
+    (text.to_owned(), url.to_owned())
+}
+
+/// A PNG of `size` bytes, as far as its first bytes tell.
+fn png(size: usize) -> Vec<u8> {
+    let mut bytes = PNG.to_vec();
+    bytes.resize(size, 0);
+    bytes
+}
+
+fn data_uri(mime: &str, bytes: &[u8]) -> String {
+    format!("data:{mime};base64,{}", STANDARD.encode(bytes))
+}
+
+fn inline(id: &str, bytes: Vec<u8>) -> InlineImage {
+    InlineImage {
+        content_id: id.to_owned(),
+        kind: ImageKind::Png,
+        bytes,
+    }
+}
+
+fn with_images(html: &str, images: Vec<InlineImage>) -> String {
+    let mail = MailHtml {
+        images,
+        ..mail(html)
+    };
+    joined(&sanitize(&mail).unwrap())
+}
+
+/// The cases of Mailbot's `tests/test_html_sanitizer.py`, in its order.
+mod mailbot {
+    use super::*;
+
+    /// `html` followed by a text, without any of `banned`, in any case.
+    fn loses(html: &str, banned: &[&str]) {
+        let left = shown(&format!("{html}<p>Kept text</p>"));
+        assert!(left.contains("<p>Kept text</p>"), "{left}");
+        for word in banned {
+            let found = left.to_lowercase().contains(&word.to_lowercase());
+            assert!(!found, "{word} in {left}");
+        }
+    }
+
+    #[test]
+    fn a_redirection_and_a_base_go() {
+        loses(
+            r#"<html><head><meta http-equiv="refresh" content="0;url=https://evil.example">
+               <base href="https://evil.example/"></head><body>"#,
+            &["<meta", "http-equiv", "<base", "evil.example"],
+        );
+    }
+
+    #[test]
+    fn a_script_goes_with_its_content() {
+        loses("<script>alert(1)</script>", &["<script", "alert"]);
+    }
+
+    #[test]
+    fn the_title_of_the_page_goes_with_its_content() {
+        loses("<head><title>Page title</title></head>", &["page title"]);
+    }
+
+    #[test]
+    fn event_handlers_go() {
+        loses(
+            r#"<body onload="alert(2)"><img src="https://ex.example/p.png" onerror="alert(3)">"#,
+            &["onload", "onerror", "alert"],
+        );
+    }
+
+    #[test]
+    fn a_srcset_goes() {
+        loses(
+            r#"<img src="https://ex.example/p.png" srcset="https://evil.example/a.png 2x">"#,
+            &["srcset", "evil.example"],
+        );
+    }
+
+    #[test]
+    fn a_javascript_link_keeps_its_text_only() {
+        let html = r#"<a href="javascript:alert(4)">click</a>"#;
+        assert_eq!(shown(html), "<a>click</a>");
+        assert_eq!(links(html), []);
+    }
+
+    #[test]
+    fn a_link_cannot_be_clicked_and_shows_its_address() {
+        assert_eq!(
+            shown(r#"<a href="https://site.example/track?id=1">link</a>"#),
+            r#"<a title="https://site.example/track?id=1">link</a>"#
+        );
+    }
+
+    #[test]
+    fn frames_and_embedded_objects_go() {
+        loses(
+            r#"<iframe src="https://evil.example"></iframe><object data="x.swf"></object>
+               <embed src="x">"#,
+            &["<iframe", "<object", "<embed", "evil.example"],
+        );
+    }
+
+    #[test]
+    fn a_form_goes() {
+        loses(
+            r#"<form action="https://evil.example"><input name="pw">
+               <button formaction="https://evil.example">ok</button></form>"#,
+            &["<form", "<input", "<button", "formaction", "evil.example"],
+        );
+    }
+
+    #[test]
+    fn svg_and_math_go_with_their_content() {
+        loses(
+            "<svg><script>alert(5)</script></svg><math><mi>hidden</mi></math>",
+            &["<svg", "<math", "alert", "hidden"],
+        );
+    }
+
+    #[test]
+    fn an_image_that_is_not_one_has_no_source() {
+        loses(
+            r#"<img src="javascript:alert(6)">
+               <img src="data:text/html;base64,PHNjcmlwdD4=">"#,
+            &["src", "javascript", "data:"],
+        );
+    }
+
+    /// Mailbot drops the whole attribute. Here CSS is kept: no browser runs
+    /// it, and the policy stops what it loads.
+    #[test]
+    fn a_block_with_a_script_in_its_css_keeps_its_text() {
+        let left = shown(r#"<div style="background:url(javascript:alert(7))">text</div>"#);
+        assert!(left.ends_with(">text</div>"), "{left}");
+    }
+
+    #[test]
+    fn a_style_sheet_stays() {
+        assert_eq!(
+            shown("<style>p { color: red }</style><style></style><p>a</p>"),
+            "<style>p { color: red }</style><style></style><p>a</p>"
+        );
+    }
+
+    #[test]
+    fn a_remote_image_is_kept_apart() {
+        let mail = clean(r#"<img src="https://ex.example/p.png">"#);
+        assert_eq!(mail.remote_images, ["https://ex.example/p.png"]);
+        assert_eq!(joined(&mail), "<img[0]>");
+    }
+}
+
+mod links {
+    use super::*;
+
+    #[test]
+    fn the_title_of_the_mail_never_survives() {
+        assert_eq!(
+            shown(
+                r#"<a href="https://real.test/" title="https://bank.test/">x</a><p title="y">z</p>"#
+            ),
+            r#"<a title="https://real.test/">x</a><p>z</p>"#
+        );
+    }
+
+    #[test]
+    fn a_host_shows_in_ascii() {
+        let html = "<a href='https://exämple.test/'>x</a>";
+        assert_eq!(links(html), [link("x", "https://xn--exmple-cua.test/")]);
+        assert!(shown(html).contains(r#"title="https://xn--exmple-cua.test/""#));
+    }
+
+    #[test]
+    fn only_web_and_mail_addresses_are_links() {
+        for href in [
+            "javascript:alert(1)",
+            "java\nscript:alert(1)",
+            "data:text/html,x",
+            "/api/v1/mails",
+            "//host.test/x",
+            "x.html",
+            "#top",
+            "ftp://host.test/",
+            "cid:a",
+            "",
+        ] {
+            let html = format!("<a href='{href}'>x</a>");
+            assert_eq!(shown(&html), "<a>x</a>", "{href}");
+            assert_eq!(links(&html), [], "{href}");
+        }
+        for (href, url) in [
+            ("HTTP://host.test", "http://host.test/"),
+            (
+                " https://host.test/a?b=1&amp;c=2 ",
+                "https://host.test/a?b=1&c=2",
+            ),
+            ("MailTo:ann@example.test", "mailto:ann@example.test"),
+        ] {
+            assert_eq!(links(&format!("<a href='{href}'>x</a>")), [link("x", url)]);
+        }
+    }
+
+    #[test]
+    fn an_address_cannot_leave_its_title() {
+        let html = r#"<a href='mailto:a"onclick="b<c>&amp;quot;'>x</a>"#;
+        let left = shown(html);
+        assert_eq!(left.matches('"').count(), 2, "{left}");
+        assert_eq!(left.matches('<').count(), 2, "{left}");
+        assert!(left.contains("&amp;quot;"), "{left}");
+    }
+
+    #[test]
+    fn the_text_of_a_link_is_plain() {
+        for (inside, text) in [
+            ("l<b>i</b>nk", "link"),
+            ("  two \n\t  words&nbsp; ", "two words"),
+            ("<div>one</div><div>two</div>a<br>b", "one two a b"),
+            ("a &amp;lt; b &lt;i&gt;", "a &lt; b <i>"),
+            (
+                "<img src='http://x.test/' alt='Our &quot;shop&quot;'>",
+                "Our \"shop\"",
+            ),
+            ("<style>p{}</style>", ""),
+        ] {
+            let html = format!("<a href='https://a.test/'>{inside}</a>.");
+            assert_eq!(links(&html), [link(text, "https://a.test/")], "{inside}");
+        }
+    }
+
+    #[test]
+    fn a_link_inside_another_keeps_its_own_text() {
+        assert_eq!(
+            links(
+                "<a href='https://a.test/'>a<table><tr><td>\
+                 <a href='https://b.test/'>b</a></table>c</a>d"
+            )[..2],
+            [link("a c", "https://a.test/"), link("b", "https://b.test/")]
+        );
+    }
+
+    #[test]
+    fn the_same_link_is_listed_once() {
+        let one = "<a href='https://a.test/'>x</a>";
+        let other_text = "<a href='https://a.test/'>y</a>";
+        let other_url = "<a href='https://b.test/'>x</a>";
+        assert_eq!(
+            links(&format!("{one}{other_text}{one}{other_url}{one}")),
+            [
+                link("x", "https://a.test/"),
+                link("y", "https://a.test/"),
+                link("x", "https://b.test/")
+            ]
+        );
+    }
+
+    #[test]
+    fn two_hundred_links_are_listed() {
+        let html = |count| -> String {
+            (0..count)
+                .map(|n| format!("<a href='https://a.test/{n}'>x</a>"))
+                .collect()
+        };
+        assert_eq!(links(&html(200)).len(), 200);
+        let listed = links(&html(201));
+        assert_eq!(listed.len(), 200);
+        assert_eq!(listed[199].1, "https://a.test/199");
+    }
+}
+
+mod images {
+    use super::*;
+
+    fn uri(size: usize) -> String {
+        data_uri("image/png", &png(size))
+    }
+
+    #[test]
+    fn a_cid_image_becomes_its_bytes() {
+        let expected = format!(r#"<img alt="a" src="{}">"#, uri(20));
+        for src in ["cid:logo@x", "CID:logo@x", "cid:logo%40x", " cid:logo@x "] {
+            let html = format!("<img src='{src}' alt=a>");
+            assert_eq!(
+                with_images(&html, vec![inline("logo@x", png(20))]),
+                expected,
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_cid_leaves_its_alt() {
+        assert_eq!(
+            with_images("<img src='cid:other' alt=a>", vec![inline("x", png(20))]),
+            r#"<img alt="a">"#
+        );
+    }
+
+    #[test]
+    fn a_data_image_is_told_by_its_bytes() {
+        assert_eq!(
+            shown(&format!("<img src='{}'>", uri(20))),
+            format!(r#"<img src="{}">"#, uri(20))
+        );
+        // The type is the one found, whatever is declared.
+        assert_eq!(
+            shown(&format!(
+                "<img src='{}'>",
+                data_uri("image/x-odd", &png(20))
+            )),
+            format!(r#"<img src="{}">"#, uri(20))
+        );
+        for uri in [
+            data_uri("image/svg+xml", b"<svg onload='x'/>"),
+            data_uri("image/png", b"<svg onload='x'/>"),
+            "data:image/svg+xml,%3Csvg/%3E".to_owned(),
+            "data:image/png;base64,".to_owned(),
+        ] {
+            assert_eq!(
+                shown(&format!("<img src='{uri}' alt=a>")),
+                r#"<img alt="a">"#,
+                "{uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_placeholder_the_mail_writes_gives_nothing_more() {
+        for src in ["data:um,0", "data:um,7", "data:um,"] {
+            let html = format!("<img src='{src}' alt=a>");
+            assert_eq!(shown(&html), r#"<img alt="a">"#, "{src}");
+        }
+        let html = format!("<img src='{}'><img src='data:um,0x' alt=a>", uri(20));
+        assert!(shown(&html).ends_with(r#"<img alt="a">"#));
+    }
+
+    #[test]
+    fn one_image_has_a_limit() {
+        for (size, kept) in [(3_000_000, true), (3_000_001, false)] {
+            let left = shown(&format!("<img src='{}' alt=a>", uri(size)));
+            assert_eq!(left.contains("src="), kept, "data: {size}");
+            let left = with_images("<img src='cid:x' alt=a>", vec![inline("x", png(size))]);
+            assert_eq!(left.contains("src="), kept, "cid: {size}");
+        }
+    }
+
+    /// Both kinds together, each use counted.
+    #[test]
+    fn the_images_of_a_mail_have_a_limit_together() {
+        for (last, kept) in [(2_000_000, 4), (2_000_001, 3)] {
+            let html = format!(
+                "<img src='cid:x'><img src='{}'><img src='cid:x'><img src='{}'>",
+                uri(2_000_000),
+                uri(last)
+            );
+            let left = with_images(&html, vec![inline("x", png(2_000_000))]);
+            assert_eq!(left.matches("src=").count(), kept, "{last}");
+        }
+    }
+
+    #[test]
+    fn what_is_not_https_never_loads_and_leaves_its_alt() {
+        for src in [
+            "http://host.test/x.png",
+            "//host.test/x.png",
+            "/api/v1/x",
+            "x.png",
+            "",
+            "ftp://host.test/x.png",
+            "blob:https://host.test/x",
+        ] {
+            let mail = clean(&format!("<img src='{src}' alt=a>"));
+            assert_eq!(joined(&mail), r#"<img alt="a">"#, "{src}");
+            assert!(mail.remote_images.is_empty(), "{src}");
+        }
+    }
+
+    #[test]
+    fn an_address_used_twice_is_one_image() {
+        let mail = clean(
+            "<img src='https://a.test/1'><img src='https://a.test/2'>\
+             <img src='HTTPS://A.test/1' alt=x>",
+        );
+        assert_eq!(mail.remote_images, ["https://a.test/1", "https://a.test/2"]);
+        assert_eq!(mail.slots, [0, 1, 0]);
+        assert_eq!(mail.pieces, ["<img", "><img", r#"><img alt="x""#, ">"]);
+    }
+
+    #[test]
+    fn a_hundred_remote_images_are_kept() {
+        let html: String = (0..101)
+            .map(|n| format!("<img src='https://a.test/{n}' alt=a>"))
+            .collect();
+        let mail = clean(&format!("{html}<img src='https://a.test/0'>"));
+        assert_eq!(mail.remote_images.len(), 100);
+        assert_eq!(mail.remote_images[99], "https://a.test/99");
+        // The 101st has no slot; one already known still does.
+        assert_eq!(mail.slots.len(), 101);
+        assert_eq!(mail.slots[100], 0);
+    }
+
+    #[test]
+    fn a_mail_cannot_write_the_mark_of_an_image() {
+        for forged in [
+            "<img um-src='\0 0\0' alt=a>",
+            "<p>\0 0\0</p>",
+            "<p>&#0;0&#0;</p>",
+            "<img alt='\0 0\0'>",
+            "<img alt=' um-src=\"&#0;0&#0;\"'>",
+            "<style>\0 0\0</style>x",
+            "<p class='\0 0\0'>x</p>",
+        ] {
+            let mail = clean(&format!("{forged}<img src='https://a.test/'>"));
+            assert_eq!(mail.slots, [0], "{forged:?}");
+            assert_eq!(mail.pieces[1], ">", "{forged:?}");
+            assert!(!joined(&mail).contains('\0'));
+        }
+    }
+}
+
+/// `rewrite` alone, on what ammonia should never give it.
+#[test]
+fn the_last_pass_does_not_rely_on_the_one_before() {
+    let html = "<p title='https://bank.test/' href='/x' src='/api/v1/x'>a\0 0\0</p>\
+                <img title=b src='//h.test/x'><img um-src=\"\0 0\0\">";
+    let mail = rewrite::rewrite(html, &[], &vec![]).unwrap();
+    assert_eq!(mail.slots, []);
+    assert_eq!(mail.pieces, ["<p>a 0</p><img><img um-src=\" 0\">"]);
+}
+
+mod limits {
+    use super::*;
+
+    #[test]
+    fn a_long_mail_is_cut() {
+        for (length, truncated) in [(2_000_000, false), (2_000_001, true)] {
+            // Two bytes each: characters are counted.
+            let mail = clean(&"é".repeat(length));
+            assert_eq!(mail.truncated, truncated, "{length}");
+            assert_eq!(mail.pieces[0].chars().count(), 2_000_000);
+        }
+    }
+
+    #[test]
+    fn a_mail_its_mailbox_cut_is_truncated() {
+        let mail = MailHtml {
+            complete: false,
+            ..mail("<p>x</p>")
+        };
+        assert!(sanitize(&mail).unwrap().truncated);
+    }
+
+    #[test]
+    fn a_cut_in_a_tag_leaves_no_half_of_it() {
+        let text = "x".repeat(CHARS_MAX - 10);
+        let mail = clean(&format!("{text}<img alt='never closed' src='x'>"));
+        assert!(mail.truncated);
+        assert_eq!(mail.pieces, [text]);
+    }
+
+    #[test]
+    fn the_data_images_do_not_count_in_the_length() {
+        let uri = data_uri("image/png", &png(1_875_000));
+        assert_eq!(uri.len(), 2_500_022);
+        let mail = clean(&format!("<img src='{uri}'><p>after</p>"));
+        assert!(!mail.truncated);
+        assert!(joined(&mail).ends_with("<p>after</p>"));
+        assert!(joined(&mail).contains(&uri));
+    }
+
+    #[test]
+    fn a_mail_nested_too_deep_shows_nothing() {
+        let nested = |levels| format!("{}x", "<div>".repeat(levels));
+        assert!(sanitize(&mail(nested(900))).is_some());
+        assert_eq!(depth::probe(&nested(1_001)), Err(depth::TooMuch::Depth));
+        assert!(sanitize(&mail(nested(1_001))).is_none());
+    }
+
+    /// The time is wide: this runs unoptimized, beside other tests. Without
+    /// the probe these take minutes.
+    #[test]
+    fn hostile_shapes_are_answered_quickly() {
+        for html in [
+            "<div>".repeat(400_000),
+            "<ul><li>".repeat(250_000),
+            "<b></p>".repeat(285_000),
+            "<i><div></i>".repeat(166_000),
+            "<span></div>".repeat(166_000),
+        ] {
+            let started = Instant::now();
+            let shape: String = html.chars().take(12).collect();
+            assert_eq!(sanitize(&mail(html)), None, "{shape}");
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(10), "{shape}: {took:?}");
+        }
+    }
+}
+
+mod rest {
+    use super::*;
+
+    #[test]
+    fn nothing_to_see_is_none() {
+        for html in [
+            "",
+            " \n&nbsp;",
+            "<p></p><br>",
+            "<title>never closed <p>lost",
+            "<style>p{} <p>lost",
+            "<style>p{}</style>",
+            "<svg><g>never closed",
+            "<noscript><p>never closed",
+            "<!-- comment -->",
+            "<img src='http://a.test/'>",
+            "<img alt=' '>",
+        ] {
+            assert_eq!(sanitize(&mail(html)), None, "{html}");
+        }
+    }
+
+    #[test]
+    fn an_image_alone_is_something_to_see() {
+        let uri = data_uri("image/png", &png(20));
+        for src in ["https://a.test/", &uri] {
+            assert!(sanitize(&mail(format!("<img src='{src}'>"))).is_some());
+        }
+        assert!(sanitize(&mail("<img src='http://a.test/' alt='Sale'>")).is_some());
+    }
+
+    #[test]
+    fn a_style_sheet_keeps_its_media_queries() {
+        let html = "<style media=\"print\">@media (max-width: 600px) { a > b { color: red } }\
+                    </style>x";
+        assert_eq!(shown(html), html);
+    }
+
+    #[test]
+    fn dark_mode_never_applies() {
+        for name in [
+            "prefers-color-scheme",
+            "Prefers-COLOR-scheme",
+            r"\70 refers-color-scheme",
+            r"prefers\-color-s\000063heme",
+        ] {
+            assert_eq!(
+                shown(&format!(
+                    "<style>@media ({name}: dark) {{ p {{}} }}</style>x"
+                )),
+                "<style>@media (no-color-scheme: dark) { p {} }</style>x",
+                "{name}"
+            );
+            assert_eq!(
+                shown(&format!("<style media='({name}: dark)'>p{{}}</style>x")),
+                r#"<style media="(no-color-scheme: dark)">p{}</style>x"#,
+                "{name}"
+            );
+        }
+        // Nor in a sheet that comes after a text.
+        let after = shown("x<style>@media (prefers-color-scheme: dark) {}</style>");
+        assert_eq!(after, "x<style>@media (no-color-scheme: dark) {}</style>");
+        // Anything else with an escape stays as it is.
+        let other = r#"<style>p::before { content: "\201C\"é"; padding: 0\9 }</style>x"#;
+        assert_eq!(shown(other), other);
+    }
+
+    #[test]
+    fn css_shows_the_images_of_the_mail_and_no_other_data() {
+        let uri = data_uri("image/png", &png(20));
+        let svg = "data:image/svg+xml,x";
+        assert_eq!(
+            shown(&format!(
+                "<style>p{{background:url({uri})}} a{{background:url({svg})}}</style>\
+                 <p style='background:url({uri}),url(DATA:text/html,x)'>x</p>"
+            )),
+            format!(
+                "<style>p{{background:url({uri})}} a{{background:url(data-:image/svg+xml,x)}}\
+                 </style><p style=\"background:url({uri}),url(data-:text/html,x)\">x</p>"
+            )
+        );
+    }
+
+    #[test]
+    fn a_style_sheet_cannot_let_markup_out() {
+        for html in [
+            "<style></sty</style><img src=x onerror=alert(1)></style>x",
+            "<style><!--</style><img src=q onerror=alert(1)>--></style>x",
+            "<style></\0style><img src=q onerror=alert(1)></style>x",
+            "<svg><style><img src=x onerror=alert(1)></style></svg>x",
+            "<math><mtext><style><img src=x onerror=alert(1)></style></mtext></math>x",
+        ] {
+            let left = shown(html);
+            let outside: String = left
+                .split("<style>")
+                .map(|part| part.split_once("</style>").map_or(part, |(_, after)| after))
+                .collect();
+            assert!(!outside.contains("onerror"), "{html:?}: {left:?}");
+        }
+    }
+
+    #[test]
+    fn presentation_stays_and_any_other_attribute_goes() {
+        let html = r##"<table align="center" bgcolor="#fff" border="0" cellpadding="1" cellspacing="2" class="c" height="4" id="i" width="3"><tbody><tr><td colspan="2" dir="rtl" lang="ar" rowspan="1" style="color:red" valign="top"><font color="red" face="x" size="2">x</font></td></tr></tbody></table>"##;
+        let left = shown(html);
+        for attribute in html.split(' ').filter(|word| word.contains('=')) {
+            let attribute = attribute.split('>').next().unwrap();
+            assert!(left.contains(attribute), "{attribute} not in {left}");
+        }
+        assert_eq!(
+            shown("<p data-x=1 target=_blank ping=x background=y aria-label=z>x</p>"),
+            "<p>x</p>"
+        );
+    }
+
+    #[test]
+    fn the_content_of_an_unknown_tag_stays() {
+        assert_eq!(
+            shown("<o:p>a</o:p><details><summary>b</summary>c</details><!--[if mso]>d<![endif]-->"),
+            "abc"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_port_cleans_a_mail() {
+        let sanitizer = HtmlSanitizer::new();
+        let cleaned = sanitizer.clean(mail("<p>x</p><script>y</script>")).await;
+        assert_eq!(joined(&cleaned.unwrap()), "<p>x</p>");
+        assert_eq!(sanitizer.clean(mail("<script>y</script>")).await, None);
+    }
+
+    /// Two at once; the third waits for one of them.
+    #[tokio::test]
+    async fn a_third_mail_waits() {
+        let sanitizer = HtmlSanitizer::new();
+        let first = sanitizer.0.clone().acquire_owned().await.unwrap();
+        let _second = sanitizer.0.clone().acquire_owned().await.unwrap();
+        let mut third = Box::pin(sanitizer.clean(mail("<p>x</p>")));
+        let waited = tokio::time::timeout(Duration::from_millis(50), &mut third).await;
+        assert!(waited.is_err());
+        drop(first);
+        assert!(third.await.is_some());
+    }
+}

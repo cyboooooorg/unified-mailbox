@@ -1,0 +1,25 @@
+[package]
+name = "mail-html"
+description = "Mail HTML sanitizer: ammonia, then a pass over its output"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ammonia.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+domain.workspace = true
+html5ever.workspace = true
+lol_html.workspace = true
+ports.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true
