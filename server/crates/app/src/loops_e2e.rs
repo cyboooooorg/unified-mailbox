@@ -230,6 +230,8 @@ async fn env(accounts: usize) -> Env {
         sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
         mails: store.clone(),
         mail_queries: store.clone(),
+        sanitizer: std::sync::Arc::new(application::testing::PlainSanitizer),
+        views: Default::default(),
         default_mode: Mode::DryRun,
         spam_policy: application::testing::spam_policy(),
         classifier_identity: application::testing::classifier_identity(),

@@ -5,8 +5,13 @@ use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::{EnvFilter, filter::filter_fn};
 
+/// The libraries whose records are never written. At `debug` or `trace`,
+/// those of the IMAP client hold the login and the mails, those of the HTML
+/// parser the mails.
+const NEVER_LOGGED: [&str; 2] = ["async_imap", "html5ever"];
+
 /// Writes what `filter` (`RUST_LOG`) lets through, but never a record of
-/// `async_imap`: at `trace` they hold the login and the mails.
+/// [`NEVER_LOGGED`].
 pub(crate) fn subscriber<W>(filter: &str, writer: W) -> impl Subscriber + Send + Sync
 where
     W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
@@ -18,7 +23,8 @@ where
         // Not a directive of the filter above: a more precise one in
         // `RUST_LOG` would win.
         .with(filter_fn(|record| {
-            record.target().split("::").next() != Some("async_imap")
+            let library = record.target().split("::").next().unwrap_or_default();
+            !NEVER_LOGGED.contains(&library)
         }))
 }
 
@@ -51,14 +57,15 @@ mod tests {
     }
 
     #[test]
-    fn async_imap_is_never_logged_whatever_the_filter() {
+    fn what_holds_mails_is_never_logged_whatever_the_filter() {
         let buffer = Buffer::default();
         let writer = buffer.clone();
-        let filter = "trace,async_imap=trace,async_imap::imap_stream=trace";
+        let filter = "trace,async_imap::imap_stream=trace,html5ever=trace";
         let subscriber = subscriber(filter, move || writer.clone());
         tracing::subscriber::with_default(subscriber, || {
             record("async_imap::imap_stream", "PASSSECRET");
             record("async_imap", "PASSSECRET");
+            record("html5ever::tokenizer", "PASSSECRET");
             record("imap_mail::provider", "kept");
         });
         let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();

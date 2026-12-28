@@ -34,6 +34,9 @@ fn public_routes_declare_no_security() {
         doc["paths"]["/api/v1/pairing"]["post"]["security"],
         json!([{}])
     );
+    for path in ["/api/v1/mail-views/document", "/api/v1/mail-views/image"] {
+        assert_eq!(doc["paths"][path]["get"]["security"], json!([{}]), "{path}");
+    }
 }
 
 #[test]
@@ -62,6 +65,8 @@ fn error_codes_are_an_enum_in_the_contract() {
             "account_exists",
             "account_removing",
             "confirmation_required",
+            "formatted_view_refused",
+            "mail_missing",
             "internal"
         ])
     );
@@ -93,6 +98,8 @@ fn contract_is_user_facing() {
             r#"get /api/v1/health "get_health""#,
             r#"get /api/v1/jobs "list_jobs""#,
             r#"get /api/v1/jobs/{id} "get_job""#,
+            r#"get /api/v1/mail-views/document "get_mail_document""#,
+            r#"get /api/v1/mail-views/image "get_mail_image""#,
             r#"get /api/v1/mails "list_mails""#,
             r#"get /api/v1/mails/{id} "get_mail""#,
             r#"get /api/v1/settings/language "get_language""#,
@@ -106,6 +113,7 @@ fn contract_is_user_facing() {
             r#"post /api/v1/accounts/{id}/reconnect/imap "reconnect_imap_account""#,
             r#"post /api/v1/devices/pairing-codes "create_pairing_code""#,
             r#"post /api/v1/mails/read "mark_mails_read""#,
+            r#"post /api/v1/mails/{id}/view "open_mail_view""#,
             r#"post /api/v1/pairing "pair_device""#,
             r#"post /api/v1/sync "request_sync""#,
             r#"post /api/v1/sync/resync "request_resync""#,

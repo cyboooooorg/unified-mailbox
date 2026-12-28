@@ -14,6 +14,8 @@
 //! - [`mails`]: [`MailRepository`], the mail processed and its decision.
 //! - [`mail_provider`]: [`MailProvider`], one mailbox, with its connectors
 //!   and errors.
+//! - [`mail_sanitizer`]: [`MailSanitizer`], the HTML of a mail made safe to
+//!   show.
 //! - [`secret`]: [`Secret`], a credential that never shows in `Debug`.
 //! - [`secrets`]: [`SecretGenerator`], random bytes for tokens and codes.
 //! - [`devices`]: [`DeviceRepository`], paired devices and pairing codes.
@@ -40,6 +42,7 @@ pub mod events;
 pub mod jobs;
 pub mod mail_provider;
 pub mod mail_queries;
+pub mod mail_sanitizer;
 pub mod mails;
 pub mod remote_images;
 pub mod resync;
@@ -61,6 +64,7 @@ pub use events::*;
 pub use jobs::*;
 pub use mail_provider::*;
 pub use mail_queries::*;
+pub use mail_sanitizer::*;
 pub use mails::*;
 pub use remote_images::*;
 pub use resync::*;

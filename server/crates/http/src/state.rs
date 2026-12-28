@@ -6,9 +6,9 @@ use application::{
     AddTrustedSender, AuthenticateDevice, ClassifierStatus, ConnectWithPassword, CreatePairingCode,
     CreateTag, DeleteTag, Deps, DeviceIsActive, EffectiveMode, FinishConnect, GetJob, GetLanguage,
     GetMail, ListAccounts, ListActiveJobs, ListAudit, ListDevices, ListMailFolders, ListMails,
-    ListTags, ListTrustedSenders, MarkManyRead, MarkRead, PairDevice, ReconnectWithPassword,
-    RemoveAccount, RemoveTrustedSender, RevokeDevice, SetHistory, SetLanguage, SetMode,
-    StartConnect, StartReconnect, SubscribeEvents, UpdateTag,
+    ListTags, ListTrustedSenders, MarkManyRead, MarkRead, OpenMailView, PairDevice, ReadMailView,
+    ReconnectWithPassword, RemoveAccount, RemoveTrustedSender, RevokeDevice, SetHistory,
+    SetLanguage, SetMode, StartConnect, StartReconnect, SubscribeEvents, UpdateTag,
 };
 
 /// The use cases the routes call, built once in `app`.
@@ -34,6 +34,8 @@ pub struct AppState {
     pub list_audit: Arc<ListAudit>,
     pub list_mails: Arc<ListMails>,
     pub get_mail: Arc<GetMail>,
+    pub open_mail_view: Arc<OpenMailView>,
+    pub read_mail_view: Arc<ReadMailView>,
     pub mark_read: Arc<MarkRead>,
     pub mark_many_read: Arc<MarkManyRead>,
     pub list_mail_folders: Arc<ListMailFolders>,
@@ -82,6 +84,8 @@ impl AppState {
             list_audit: Arc::new(ListAudit::new(deps.clone())),
             list_mails: Arc::new(ListMails::new(deps.clone())),
             get_mail: Arc::new(GetMail::new(deps.clone())),
+            open_mail_view: Arc::new(OpenMailView::new(deps.clone())),
+            read_mail_view: Arc::new(ReadMailView::new(deps.clone())),
             mark_read: Arc::new(MarkRead::new(deps.clone())),
             mark_many_read: Arc::new(MarkManyRead::new(deps.clone())),
             list_mail_folders: Arc::new(ListMailFolders::new(deps.clone())),
