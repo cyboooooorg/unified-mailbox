@@ -1910,6 +1910,7 @@ dependencies = [
  "ports",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
