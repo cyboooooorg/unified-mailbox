@@ -1,27 +1,15 @@
 mod common;
 
-use chrono::{DateTime, TimeZone, Utc};
-use std::sync::Arc;
-
-use application::testing::FakeMailProvider;
-use common::{Harness, harness, harness_with_mailbox, json, pair, send, send_auth, send_with};
-use domain::{
-    AccountId, Actor, AiOutcome, AuditAction, AuditEntry, Category, EmailAddress, FolderPath,
-    Location, MailId, MailMeta, ProviderKind, ProviderMailId, Resource, SystemTask, TagKey,
-};
+use common::{Harness, at, harness, json, one_mail, pair, send, send_auth, send_with};
+use domain::{AccountId, Category, EmailAddress, FolderPath, Location, MailId, TagKey};
 use ports::{
-    AccountRepository, FetchedMail, Inserted, MailDetail, MailFolder, MailListPage, MailListQuery,
-    MailPosition, MailProviderError, MailRepository, MailSummary, NewMail, ProviderCredentials,
-    Secret, TagFilter, Upserted,
+    MailDetail, MailFolder, MailListPage, MailListQuery, MailPosition, MailProviderError,
+    MailSummary, TagFilter,
 };
 use serde_json::json;
 
 const MAILS: &str = "/api/v1/mails";
 const FOLDERS: &str = "/api/v1/folders";
-
-fn at(milli: i64) -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 12, 8, 9, 0, 0).unwrap() + chrono::TimeDelta::milliseconds(milli)
-}
 
 fn summary() -> MailSummary {
     MailSummary {
@@ -426,73 +414,6 @@ async fn folders_carry_their_account_and_path() {
         json(res).await,
         json!({"folders": [{"account_id": 2, "path": "Clients/Acme"}]})
     );
-}
-
-/// A mailbox that holds one unread mail, `m1`, and the harness that
-/// indexed it: its id, and the token of a paired device.
-async fn one_mail() -> (Harness, Arc<FakeMailProvider>, MailId, String) {
-    let provider = FakeMailProvider::new();
-    let h = harness_with_mailbox(provider.clone());
-    let (_, token) = pair(&h, "Phone").await;
-    let audit = AuditEntry::new(
-        at(0),
-        &Actor::system(SystemTask::Sync),
-        Resource::Account,
-        AuditAction::Added,
-    );
-    let added = h
-        .accounts
-        .upsert_connected(
-            ProviderKind::Gmail,
-            &EmailAddress::parse("alice@example.test").unwrap(),
-            &ProviderCredentials::new(Secret::new("invented".to_owned())),
-            at(0),
-            audit,
-        )
-        .await
-        .unwrap();
-    let Upserted::Added(account) = added else {
-        panic!("not added");
-    };
-    let meta = MailMeta {
-        account,
-        provider_id: ProviderMailId::new("m1").unwrap(),
-        thread: None,
-        received_at: at(0),
-        sender: None,
-        sender_name: None,
-        recipients: vec![],
-        subject: "Invented subject".to_owned(),
-        dmarc_passed: true,
-        is_read: Some(false),
-        locked: false,
-        location: Location::Inbox,
-    };
-    provider.insert(FetchedMail {
-        meta: meta.clone(),
-        message_key: None,
-        body: String::new(),
-        tag: None,
-        has_unsubscribe: false,
-    });
-    let new = NewMail {
-        meta,
-        message_key: None,
-        body: String::new(),
-        source: Location::Inbox,
-        category: None,
-        classification: None,
-        classified_at: None,
-        usage: None,
-        ai_outcome: AiOutcome::NotAsked,
-        ai_tried_at: None,
-        action: None,
-        action_status: None,
-    };
-    let Inserted::Stored(id) = h.mails.insert(new, None).await.unwrap() else {
-        panic!("not stored");
-    };
-    (h, provider, id, token)
 }
 
 async fn send_body(

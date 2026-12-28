@@ -10,11 +10,12 @@ use crate::accounts::PendingAuthorizations;
 use crate::classifier::{ClassifierGate, MailFailures};
 use crate::jobs::UnsavedJobEnds;
 use crate::mail::MailConnectors;
+use crate::mails::MailViews;
 use crate::sync::SyncRuntime;
 use ports::{
     AccountRepository, AuditLog, ClassifierSpendRepository, Clock, DeviceRepository, EventBus,
-    JobRepository, KnownSenders, MailQueries, MailRepository, ResyncRepository, SecretGenerator,
-    SettingsRepository, Sleeper, SyncStateRepository, SyncWaker, TagRepository,
+    JobRepository, KnownSenders, MailQueries, MailRepository, MailSanitizer, ResyncRepository,
+    SecretGenerator, SettingsRepository, Sleeper, SyncStateRepository, SyncWaker, TagRepository,
     TrustedSenderRepository,
 };
 
@@ -55,6 +56,10 @@ pub struct Deps {
     pub mails: Arc<dyn MailRepository>,
     /// The mails and folders as the clients list them.
     pub mail_queries: Arc<dyn MailQueries>,
+    /// Makes the HTML of a mail safe to show.
+    pub sanitizer: Arc<dyn MailSanitizer>,
+    /// The sanitized mails being read, shared by every use case.
+    pub views: Arc<MailViews>,
     /// The mode when none is stored, from `DRY_RUN`. Use cases read the
     /// current mode per call through `EffectiveMode`, not this field.
     pub default_mode: Mode,

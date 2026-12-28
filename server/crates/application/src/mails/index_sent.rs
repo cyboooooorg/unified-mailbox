@@ -184,6 +184,8 @@ mod tests {
             sleeper: FakeSleeper::new(SleepMode::Never),
             mails: mails.clone(),
             mail_queries: crate::testing::InMemoryMailQueries::new(),
+            sanitizer: std::sync::Arc::new(crate::testing::PlainSanitizer),
+            views: Default::default(),
             default_mode: Mode::Active,
             spam_policy: SpamPolicy {
                 threshold: SpamConfidence::new(90).unwrap(),
