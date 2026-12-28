@@ -401,7 +401,11 @@ impl MailProvider for GmailProvider {
         let mut html = texts.join("\n");
         let complete = ports::cut_html(&mut html) && all_read;
 
-        let referred = domain::referred_cids(&html);
+        let cids: Vec<String> = parts
+            .iter()
+            .filter_map(|part| message::content_id_of(part))
+            .collect();
+        let referred = domain::referred_cids(&html, &cids);
         let mut images = InlineImages::new();
         for part in parts {
             let Some(cid) = message::content_id_of(part).filter(|cid| referred.contains(cid))

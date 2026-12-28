@@ -751,3 +751,20 @@ async fn fetch_html_stops_asking_for_images_on_a_rate_limit_or_an_outage() {
         assert_eq!(mail.images, [image("0@x")]);
     }
 }
+
+#[tokio::test]
+async fn fetch_html_looks_at_a_thousand_attachments() {
+    let (env, provider) = html_mailbox("html", "<img src=cid:in@x><img src=cid:out@x>").await;
+    let mut value: Vec<Value> = (0..999)
+        .map(|i| value!({"id": format!("item{i}"), "size": 13}))
+        .collect();
+    value.push(value!({"id": "a1", "contentId": "in@x", "size": 13}));
+    value.push(value!({"id": "a2", "contentId": "out@x", "size": 13}));
+    mount_attachments(&env, json(200, &value!({ "value": value }).to_string()), 1).await;
+    mount_attachment(&env, "a1", content(), 1).await;
+    mount_attachment(&env, "a2", content(), 0).await;
+
+    let mail = html_of(&provider).await.unwrap().unwrap();
+
+    assert_eq!(mail.images, [image("in@x")]);
+}

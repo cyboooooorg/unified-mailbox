@@ -124,7 +124,11 @@ pub(crate) fn html(raw: &[u8]) -> Option<MailHtml> {
     }
     let complete = ports::cut_html(&mut html);
 
-    let referred = domain::referred_cids(&html);
+    let cids: Vec<String> = root
+        .parts()
+        .filter_map(|part| part.content_id().and_then(domain::content_id))
+        .collect();
+    let referred = domain::referred_cids(&html, &cids);
     let mut images = InlineImages::new();
     for part in root.parts() {
         let cid = part.content_id().and_then(domain::content_id);

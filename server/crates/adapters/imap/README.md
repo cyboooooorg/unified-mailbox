@@ -117,7 +117,8 @@ A message cut at the limit gives what it has, with `complete` `false`.
 The HTML is raw, hostile data, returned as is and never logged. It is cut
 at 16 MiB (`complete` is then `false`). Only the images the HTML refers to
 by `cid:` come with it: PNG, GIF, JPEG, WebP or BMP told by their first
-bytes, 3 MB each, 8 MB in all, 50 at most. One that breaks a limit, or
+bytes, 3 MB each, 8 MB in all, 50 at most. The first 200 `Content-ID`s
+of the mail are searched for in its first 10,000 `cid:`. One that breaks a limit, or
 cannot be read, is left out; refused credentials or a mail gone fail the
 call.
 

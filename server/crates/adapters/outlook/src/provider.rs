@@ -1,6 +1,6 @@
 //! `MailConnector` and `MailProvider` for Outlook.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -163,16 +163,16 @@ impl OutlookProvider {
         }
     }
 
-    /// The attachments of `mail` named by `referred`, within the limits.
+    /// The attachments of `mail` that `html` names, within the limits.
     /// Graph leaves inline ones out of `hasAttachments`: they are listed
     /// whatever it says.
     async fn inline_images(
         &self,
         mail: &ProviderMailId,
-        referred: &BTreeSet<String>,
+        html: &str,
     ) -> Result<Vec<InlineImage>, MailProviderError> {
         let mut images = InlineImages::new();
-        if referred.is_empty() {
+        if !domain::holds_cid(html) {
             return Ok(images.into_vec());
         }
         let path = ["me", "messages", mail.as_str(), "attachments"];
@@ -188,9 +188,7 @@ impl OutlookProvider {
             .api
             .each_item(self.account, request, ATTACHMENTS_LIMIT, |item| {
                 let cid = item["contentId"].as_str().and_then(domain::content_id);
-                if let (Some(cid), Some(id)) = (cid, item["id"].as_str())
-                    && referred.contains(&cid)
-                {
+                if let (Some(cid), Some(id)) = (cid, item["id"].as_str()) {
                     let size = item["size"].as_u64().unwrap_or(0);
                     let size = usize::try_from(size).unwrap_or(usize::MAX);
                     found.push((id.to_owned(), cid, size));
@@ -204,7 +202,12 @@ impl OutlookProvider {
         {
             return Err(error);
         }
+        let cids: Vec<String> = found.iter().map(|(_, cid, _)| cid.clone()).collect();
+        let referred = domain::referred_cids(html, &cids);
         for (id, cid, size) in found {
+            if !referred.contains(&cid) {
+                continue;
+            }
             if !images.may_request(&cid, size) {
                 continue;
             }
@@ -414,8 +417,7 @@ impl MailProvider for OutlookProvider {
             return Ok(None);
         };
         let complete = ports::cut_html(&mut html);
-        let referred = domain::referred_cids(&html);
-        let images = self.inline_images(id, &referred).await?;
+        let images = self.inline_images(id, &html).await?;
         Ok(Some(MailHtml {
             html,
             images,

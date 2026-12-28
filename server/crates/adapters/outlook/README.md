@@ -192,14 +192,15 @@ A next page link is followed only on the origin of `api_base`
 ## HTML of a mail
 
 `fetch_html` asks for the body without the text preference, so Graph sends
-HTML; `None` when it says the body is text. Only when the HTML refers to a
+HTML; `None` when it says the body is text. Only when the HTML holds
 `cid:` are the attachments listed, whatever `hasAttachments` says (it
 leaves inline ones out), and those needed read one by one.
 
 The HTML is raw, hostile data, returned as is and never logged. It is cut
 at 16 MiB (`complete` is then `false`). Only the images the HTML refers to
 by `cid:` come with it: PNG, GIF, JPEG, WebP or BMP told by their first
-bytes, 3 MB each, 8 MB in all, 50 at most. One that breaks a limit, or
+bytes, 3 MB each, 8 MB in all, 50 at most. The first 200 `Content-ID`s
+of the mail are searched for in its first 10,000 `cid:`. One that breaks a limit, or
 cannot be read, is left out; refused credentials or a mail gone fail the
 call. At most 50 images are asked for, whatever comes of it, and none
 after a rate limit or an outage.

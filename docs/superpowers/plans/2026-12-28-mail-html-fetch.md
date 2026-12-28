@@ -65,10 +65,13 @@ impl ImageKind {
 }
 /// A `Content-ID` without its angle brackets and surrounding spaces; None when empty.
 pub fn content_id(header: &str) -> Option<String>;
-/// The id a `cid:` address names, percent-decoded; None for another address.
-pub fn cid_of(address: &str) -> Option<String>;
-/// The ids the HTML refers to, wherever `cid:` is written.
-pub fn referred_cids(html: &str) -> BTreeSet<String>;
+/// Whether the HTML writes `cid:` at all.
+pub fn holds_cid(html: &str) -> bool;
+/// Whether a `cid:` address names `content_id`: scheme in any case, then
+/// equal as written or once percent-decoded. For the sanitizer.
+pub fn cid_names(address: &str, content_id: &str) -> bool;
+/// Those of the mail's Content-IDs (the first 200) that the HTML names.
+pub fn referred_cids(html: &str, content_ids: &[String]) -> BTreeSet<String>;
 
 // ports
 pub const HTML_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -83,17 +86,22 @@ pub struct MailHtml { pub html: String, pub images: Vec<InlineImage>, pub comple
 async fn fetch_html(&self, id: &ProviderMailId) -> Result<Option<MailHtml>, MailProviderError>;
 ```
 
-The scheme ignores case; an id keeps its case. In `referred_cids` an id ends at
-a quote, a space, `<`, `>` or `)`. The rules on limits are the same for the
+The scheme ignores case; an id keeps its case. The mail's ids are searched
+for in the HTML, not the HTML's in the mail: an id may hold anything. At each
+`cid:` (the first 10,000), an id is named when what follows is the id as
+written, with `&` written `&amp;`, or once percent-decoded, and then a quote,
+an escaped quote, a space, `<`, `>`, `)` or the end.
+The rules on limits are the same for the
 three adapters: write them once, in `ports`, as a collector
 (`InlineImages::add(content_id, bytes) -> bool`, `into_vec`). `MailHtml` and
 `InlineImage` have a `Debug` that shows sizes, never content.
 
 - [ ] Tests: each kind by its signature; SVG, HTML, an empty slice and a cut
   `RIFF` without `WEBP` give `None`; `<a@b>`, ` a@b `, `<>`; `cid:a@b`,
-  `CID:a%40b`, `https://…`; two references in `src` and in a CSS `url()`; an id
-  repeated; an invalid `%zz` kept as written; the collector at each limit and
-  one past it; the `Debug` output holds no content.
+  `CID:a%40b`, `https://…`; two references in `src` and in a CSS `url()`;
+  `image(1).png`, `a&b@x`, `a%40x`; an id that starts another; the limits of
+  200 ids and 10,000 `cid:`; the collector at each limit and one past it; the
+  `Debug` output holds no content.
 - [ ] See them fail, implement, see them pass.
 - [ ] Commit, without the trait method:
   `feat(server): describe the HTML a mailbox gives`.
