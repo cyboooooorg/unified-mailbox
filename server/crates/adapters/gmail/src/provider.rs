@@ -411,19 +411,25 @@ impl MailProvider for GmailProvider {
         let mut texts = Vec::new();
         let (mut requests, mut all_read) = (0, true);
         for part in parts.iter().filter(|part| message::is_html_body(part)) {
-            let data = match message::content_of(part) {
-                Some(Content::Here(data)) => data.to_owned(),
-                Some(Content::Apart(_)) if requests == HTML_REQUESTS_MAX => {
-                    all_read = false;
-                    continue;
-                }
-                Some(Content::Apart(attachment)) => {
+            // Gmail gives a large HTML part apart, with no `data`: seen on
+            // the real service at 1.5 MB.
+            let text = match message::content_of(part) {
+                Some(Content::Here(data)) => message::text_of(part, data),
+                Some(Content::Apart(attachment)) if requests < HTML_REQUESTS_MAX => {
                     requests += 1;
-                    self.attachment(id_text, attachment, true).await?
+                    match self.attachment(id_text, attachment, true).await {
+                        Ok(data) => message::text_of(part, &data),
+                        // The part is gone or unreadable, not the mail.
+                        Err(MailProviderError::NotFound) => None,
+                        Err(error) if error == unreadable() => None,
+                        Err(error) => return Err(error),
+                    }
                 }
+                Some(Content::Apart(_)) => None,
                 None => continue,
             };
-            texts.extend(message::text_of(part, &data));
+            all_read &= text.is_some();
+            texts.extend(text);
         }
         if texts.is_empty() {
             return Ok(None);

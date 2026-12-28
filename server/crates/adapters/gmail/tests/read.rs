@@ -2081,3 +2081,68 @@ async fn fetch_html_returns_what_it_has_when_the_images_take_too_long() {
 
     assert_eq!(mail.images, [image("here@x", PNG), image("a@x", PNG)]);
 }
+
+#[tokio::test]
+async fn fetch_html_reads_apart_a_part_whose_data_is_empty() {
+    let mut empty = apart("text/html", "big", 10);
+    empty["body"]["data"] = json!("");
+    let (env, provider) = html_mailbox(empty).await;
+    mount_attachment(&env.server, "big", attachment(b"<p>Big</p>"), 1).await;
+
+    let mail = html_of(&provider).await.unwrap().unwrap();
+
+    assert_eq!(mail.html, "<p>Big</p>");
+}
+
+#[tokio::test]
+async fn fetch_html_skips_an_html_part_gmail_cannot_give() {
+    let answers = [
+        ResponseTemplate::new(404),
+        json(200, "{}"),
+        json(200, "not json"),
+        json(200, r#"{"data": "not base64 !"}"#),
+    ];
+    for response in answers {
+        let (env, provider) = html_mailbox(multipart(
+            "multipart/mixed",
+            vec![
+                apart("text/html", "gone", 8),
+                part("text/html", b"<p>here</p>"),
+            ],
+        ))
+        .await;
+        mount_any_attachment(&env.server, response).await;
+
+        let mail = html_of(&provider).await.unwrap().unwrap();
+
+        assert_eq!(mail.html, "<p>here</p>");
+        assert!(!mail.complete);
+    }
+    // The only one: the mail is there, without HTML.
+    let (env, provider) = html_mailbox(apart("text/html", "gone", 8)).await;
+    mount_any_attachment(&env.server, ResponseTemplate::new(404)).await;
+    assert_eq!(html_of(&provider).await, Ok(None));
+}
+
+#[tokio::test]
+async fn fetch_html_fails_when_an_html_part_meets_an_outage_or_a_refusal() {
+    for status in [503, 401] {
+        let (env, provider) = html_mailbox(multipart(
+            "multipart/mixed",
+            vec![
+                apart("text/html", "a1", 8),
+                part("text/html", b"<p>here</p>"),
+            ],
+        ))
+        .await;
+        mount_any_attachment(&env.server, ResponseTemplate::new(status)).await;
+
+        let err = html_of(&provider).await.unwrap_err();
+
+        let expected = match status {
+            401 => matches!(err, MailProviderError::Reconnect { .. }),
+            _ => matches!(err, MailProviderError::Unavailable { .. }),
+        };
+        assert!(expected, "{status}: {err:?}");
+    }
+}

@@ -157,7 +157,8 @@ joins its `text/html` parts, each in its charset, without the attachments
 (a part with a file name or `Content-Disposition: attachment`) and without
 what an attached mail holds. A part or an image Gmail gives apart is read
 with `messages.attachments.get`, 50 HTML parts at most (past it `complete`
-is `false`). The answer is `None` without an HTML part.
+is `false`). A part that is gone or unreadable is skipped, and `complete`
+is `false`; an outage or a refusal fails the call. The answer is `None` without an HTML part.
 
 The HTML is raw, hostile data, returned as is and never logged. It is cut
 at 16 MiB (`complete` is then `false`). Only the images the HTML refers to
