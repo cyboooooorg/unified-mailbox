@@ -312,6 +312,22 @@ describe('the facts', () => {
 });
 
 describe('above the mail', () => {
+	it('on a phone, its small buttons do not take the presses of each other', async () => {
+		await browser.viewport(320, 700);
+		// Longer than English: they take two lines.
+		locale.set('fr');
+		await read();
+		await expect.poll(() => document.querySelectorAll('.tools button').length).toBe(3);
+		const boxes = [...document.querySelectorAll('.tools button')].map((one) =>
+			one.getBoundingClientRect()
+		);
+		expect(boxes.map(({ height }) => height)).toEqual([32, 32, 32]);
+		const lines = [...new Set(boxes.map(({ top }) => top))];
+		expect(lines).toHaveLength(2);
+		// 44 px each, without an overlap.
+		expect(lines[1] - lines[0]).toBeGreaterThanOrEqual(44);
+	});
+
 	it('loads the images on demand, and says when it cannot', async () => {
 		await read();
 		await expect.element(button('Load images (12)')).toBeVisible();

@@ -116,7 +116,7 @@
 	{#if !twoPanes.current || (!narrow.current && facts)}
 		<div class="bar">
 			{#if !twoPanes.current}
-				<Button onclick={onclose}>
+				<Button compact onclick={onclose}>
 					<span class="icon"><ChevronLeft size={19} aria-hidden="true" />{m.reader_back()}</span>
 				</Button>
 			{/if}
@@ -156,7 +156,7 @@
 		{#if reader.images === 'blocked' || links.length > 0 || linkAt !== null || (reader.view?.document && !reader.notice)}
 			<div class="tools">
 				{#if reader.images === 'blocked'}
-					<Button disabled={reader.loadingImages} onclick={loadImages}>
+					<Button compact disabled={reader.loadingImages} onclick={loadImages}>
 						{m.reader_load_images({
 							count: formatNumber(reader.view!.remote_images, locale.current)
 						})}
@@ -166,7 +166,7 @@
 					<LinksPanel {links} bind:open={linksOpen} at={linkAt} />
 				{/if}
 				{#if reader.view?.document && !reader.notice}
-					<Button onclick={() => reader.togglePlain()}>
+					<Button compact onclick={() => reader.togglePlain()}>
 						{reader.plain ? m.reader_formatted() : m.reader_plain()}
 					</Button>
 				{/if}
@@ -303,6 +303,9 @@
 		}
 		h1 {
 			font-size: 1.625rem;
+		}
+		.tools {
+			gap: 0.75rem 0.375rem;
 		}
 		.bottom {
 			position: sticky;

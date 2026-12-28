@@ -41,6 +41,7 @@
 		<p class="url"><bdi>{url}</bdi></p>
 	</div>
 	<Button
+		compact
 		aria-label={m.reader_copy_address({ url })}
 		onclick={(event: MouseEvent) => void take(url, event.currentTarget as HTMLElement)}
 	>
@@ -48,7 +49,7 @@
 	</Button>
 {/snippet}
 
-<Panel label={m.reader_links({ count: formatNumber(count, locale.current) })} bind:open>
+<Panel label={m.reader_links({ count: formatNumber(count, locale.current) })} compact bind:open>
 	{#if other !== null}
 		<p class="clicked">{m.reader_link_clicked()}</p>
 		<div class="row at" {@attach show(other)}>{@render link(null, other)}</div>

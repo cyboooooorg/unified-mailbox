@@ -226,11 +226,28 @@ eachBrowser('nothing is wider than a phone, and its targets are 44 px', async (t
 	const { page, expect, violations } = tools;
 	await openMail(page, 1000, 360);
 	await expectNothingWider(tools);
-	const heights = await page
-		.locator('main button:visible')
-		.evaluateAll((buttons) => buttons.map((one) => one.getBoundingClientRect().height));
-	expect(heights.length).toBeGreaterThan(3);
-	expect(Math.min(...heights)).toBeGreaterThanOrEqual(44);
+	// What a press reaches, not what shows: a compact button looks smaller than what it catches.
+	const missed = (buttons: Element[]) => ({
+		count: buttons.length,
+		missed: buttons
+			.filter((one) => {
+				one.scrollIntoView({ block: 'center' });
+				const { left, top, width, height } = one.getBoundingClientRect();
+				return [-21.5, 21.5].some((from) => {
+					const y = top + height / 2 + from;
+					return !one.contains(document.elementFromPoint(left + width / 2, y));
+				});
+			})
+			.map((one) => one.textContent || one.getAttribute('aria-label'))
+	});
+	const above = await page.locator('main button:visible').evaluateAll(missed);
+	expect(above.count).toBeGreaterThan(3);
+	expect(above.missed).toEqual([]);
+	await page.getByRole('button', { name: 'Links (2)' }).click();
+	const panel = page.getByRole('dialog');
+	await panel.getByRole('button').first().waitFor();
+	const copies = panel.getByRole('button');
+	await expect.poll(() => copies.evaluateAll(missed)).toEqual({ count: 2, missed: [] });
 	expect(await violations()).toEqual([]);
 });
 
