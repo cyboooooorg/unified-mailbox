@@ -135,7 +135,7 @@ eachBrowser('a hostile document runs nothing and asks for nothing', async ({ pag
 	await mail.getByRole('button', { name: 'Send the form' }).click();
 	await page.waitForTimeout(500);
 	await mail.getByText('Hostile and invented.').waitFor();
-	expect(await page.title()).toBe('Inbox – Unified Mailbox');
+	expect(await page.title()).toMatch(/^\(\d+\) Inbox – Unified Mailbox$/);
 	expect(page.url()).toBe(before);
 	expect(seen).toEqual([]);
 });

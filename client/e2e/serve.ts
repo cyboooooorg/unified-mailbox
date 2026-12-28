@@ -5,7 +5,7 @@ import { text } from 'node:stream/consumers';
 import { extname, join, normalize } from 'node:path';
 import type { components } from '../src/lib/api/schema';
 import { DOCUMENT_HEADERS, documentOf, factsOf, IMAGE_HEADERS, png, viewOf } from './contents';
-import { folders, inventedMails, mailPage, tags } from './mails';
+import { folders, inventedMails, mailCounts, mailPage, tags } from './mails';
 
 type Schemas = components['schemas'];
 
@@ -87,6 +87,20 @@ const removal: Schemas['JobDto'] = {
 	finished_at: null
 };
 const jobs: Schemas['JobDto'][] = [];
+const sync: Schemas['SyncStatusDto'] = {
+	next_sync_at: null,
+	paused: false,
+	running: false,
+	waiting: 3
+};
+const classifier: Schemas['ClassifierStatusDto'] = {
+	budget_nanodollars: null,
+	month: '2026-01',
+	paused_until: null,
+	reached: false,
+	spent_nanodollars: 0,
+	warned: false
+};
 const language: Schemas['LanguageSettingDto'] = { language: null };
 const pairing: Schemas['PairingResponse'] = { device_id: 1, token: 'invented-token' };
 
@@ -105,6 +119,8 @@ const API: Record<string, unknown> = {
 	'DELETE /api/v1/accounts/1': (): [number, unknown] => [202, { job_id: removal.id }],
 	'GET /api/v1/jobs/12': removal,
 	'GET /api/v1/tags': tags,
+	'GET /api/v1/sync': sync,
+	'GET /api/v1/classifier/status': classifier,
 	'GET /api/v1/folders': folders,
 	'GET /api/v1/health': health,
 	'GET /api/v1/devices': devices,
@@ -153,6 +169,7 @@ export async function serve(
 	const pictures = [png(120, 40, [59, 76, 200]), png(528, 220, [190, 205, 225])];
 	const inbox: Record<string, (body: unknown, query: URLSearchParams) => [number, unknown]> = {
 		'GET /api/v1/mails': (_, query) => [200, mailPage(mails, query)],
+		'GET /api/v1/mails/counts': (_, query) => [200, mailCounts(mails, query)],
 		'POST /api/v1/mails/read': (body) => {
 			const { ids, read } = body as Schemas['MarkManyReadRequest'];
 			mark(ids, read);

@@ -8,6 +8,8 @@ generated from `api/openapi.json`, and the Rust server serves its build (see
 Its screens:
 
 - `/pair`: pairing code and device name, the name suggested from the browser.
+- `/`: Home: what needs attention, what is to be read, what was sorted alone;
+  see [Home](#home).
 - `/inbox`: the mails of every account in one list, newest first, with filters,
   read and unread, a selection and keyboard shortcuts; see [Inbox](#inbox).
 - `/settings`: appearance, language, accounts, paired devices with this one
@@ -17,8 +19,7 @@ Its screens:
 - `/accounts/oauth?result=<outcome>`: where the server sends the browser after
   a consent page.
 
-`/` opens the inbox until there is a Home. An unpaired browser is sent to
-`/pair`, except from `/accounts/oauth`, and a paired one away from it.
+An unpaired browser is sent to `/pair`, except from `/accounts/oauth`, and a paired one away from it.
 
 The look follows
 [the visual style](../docs/superpowers/specs/2026-12-24-ui-style-design.md);
@@ -54,10 +55,13 @@ Run from `client/`:
 - `static/theme.js`: the appearance, applied before the first paint.
 - `src/routes/`: the screens (`+layout.svelte` holds the sign-in redirects, the
   navigation, the event stream and the messages, `pair/` the pairing page,
-  `inbox/` the list of mails, `settings/` the settings and the IMAP form, `accounts/oauth/` the end of a consent).
+  `inbox/` the list of mails, `settings/` the settings and the IMAP form,
+  `accounts/oauth/` the end of a consent).
 - `src/lib/ui/`: the tokens, the base styles and the components.
 - `src/lib/theme/`: typed access to `static/theme.js`.
-- `src/lib/nav/`: the navigation.
+- `src/lib/nav/`: the navigation, and the title of the tab with its unread count.
+- `src/lib/home/`: the filters of each number of Home, what loads them, what the
+  sentence and the warnings may say, the screen.
 - `src/lib/accounts/`: starts a consent, follows the removals to their end,
   the rules of the IMAP form.
 - `src/lib/inbox/`: the filters and their address, the list and how it follows
@@ -128,6 +132,26 @@ of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
 
 `npx vitest --project unit` or `--project browser` runs one kind.
 
+## Home
+
+- **A number and its list.** `src/lib/home/numbers.ts` gives the filters of each
+  number. The request that counts (`toQuery`) and the link that opens the inbox
+  (`toSearch`) both come from them, so the list shows as many mails as the number
+  said. A new number starts there.
+- **The sentence.** `src/lib/home/sentence.ts` says that nothing needs attention
+  only when the server knows it: not while mails wait to be sorted or could not
+  be, an account is out of reach, the sync is paused, the last load failed (15
+  seconds without an answer count as a failure), or the event stream has been
+  down for 5 seconds: nobody would say that a mail arrived.
+- **Freshness.** Home loads whole or not at all: half of it could say that nothing
+  is left. It loads again on `mails_changed`, `tags_changed`, `accounts_changed`
+  and `sync_changed` (once for the changes of the same 800 ms), on a new
+  connection, on the return to the page, and when the day changes. After a
+  failure the last numbers stay, with an error.
+- **The title of the tab** starts with the unread mails of the inbox, on every
+  page of a paired browser. A page sets its title with
+  `src/lib/nav/PageTitle.svelte`, never with a `<title>` of its own.
+
 ## Inbox
 
 - **Panes.** From 900 px, the list and the open mail are side by side and scroll
@@ -142,17 +166,17 @@ of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
 - **Filters.** The address holds them, so a link or Back restores them:
   `src/lib/inbox/filters.ts` reads it (`parseFilters`), writes it (`toSearch`)
   and makes the query of `GET /api/v1/mails` (`toQuery`). `/inbox` alone is the
-  inbox with spam hidden. A part that cannot be read is ignored, and
+  inbox with spam hidden; asking for junk, the spam tag or phishing shows it. A part that cannot be read is ignored, and
   `date` wins over `from` and `to`.
 
   | Parameter                  | Values                                                                          |
   | -------------------------- | ------------------------------------------------------------------------------- |
   | `in`                       | `inbox`, `archive`, `junk`, `sent`, `trash`; `everywhere` or `folders` for none |
   | `folder`                   | `<account id>:<path>`, its subfolders included                                  |
-  | `is`                       | `unread`, `locked`, `gone`                                                      |
+  | `is`                       | `unread`, `locked`, `gone`, `phishing`, `tagged`, `sort_failed`                 |
   | `tag`, `untagged`          | the key of a tag; `1` for mails without a tag                                   |
   | `account`                  | an account id                                                                   |
-  | `date`, or `from` and `to` | `today`, `7d`, `30d`; days such as `2026-12-24`, both included                  |
+  | `date`, or `from` and `to` | `today`, `2d`, `7d`, `30d`; days such as `2026-12-24`, both included            |
   | `spam`                     | `shown`                                                                         |
 
 - **Opening a mail.** The address holds it (`/inbox?mail=<id>`, next to the

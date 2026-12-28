@@ -34,8 +34,10 @@ describe('the URL', () => {
 			{ places: [], folders: [{ account: 3, path: 'Été: 100%' }] }
 		],
 		['?is=unread&is=gone', { states: ['unread', 'gone'] }],
+		['?is=phishing&is=tagged&is=sort_failed', { states: ['phishing', 'tagged', 'sort_failed'] }],
 		['?tag=work&tag=none&untagged=1', { tags: ['work', 'none'], untagged: true }],
 		['?account=2&account=5', { accounts: [2, 5] }],
+		['?date=2d', { period: { last: '2d' } }],
 		['?date=7d', { period: { last: '7d' } }],
 		['?from=2026-12-01', { period: { from: '2026-12-01', to: null } }],
 		['?from=2026-12-01&to=2026-12-24', { period: { from: '2026-12-01', to: '2026-12-24' } }],
@@ -105,7 +107,7 @@ describe('the query', () => {
 		const all = filters({
 			places: ['inbox', 'sent'],
 			folders: [{ account: 3, path: 'Clients/Acme' }],
-			states: ['unread', 'locked', 'gone'],
+			states: ['unread', 'locked', 'gone', 'phishing', 'tagged', 'sort_failed'],
 			tags: ['work'],
 			untagged: true,
 			accounts: [2],
@@ -117,6 +119,9 @@ describe('the query', () => {
 			unread: true,
 			locked: true,
 			gone: true,
+			phishing: true,
+			tagged: true,
+			sort_failed: true,
 			tag: ['work'],
 			untagged: true,
 			account_id: [2]
@@ -125,6 +130,7 @@ describe('the query', () => {
 
 	it.each([
 		['today', new Date(2026, 11, 27)],
+		['2d', new Date(2026, 11, 26)],
 		['7d', new Date(2026, 11, 21)],
 		['30d', new Date(2026, 10, 28)]
 	] as const)('%s starts at a midnight of the device', (last, since) => {
@@ -166,16 +172,17 @@ describe('the chips', () => {
 		expect(kinds(chip(both, 'place').without!)).toEqual(['folder', 'spam_hidden']);
 	});
 
-	it.each<Partial<Filters>>([{ places: ['inbox', 'junk'] }, { tags: ['spam'] }])(
-		'show spam while %j asks for it, and hide it again after',
-		(change) => {
-			const asked = filters(change);
-			expect(hidesSpam(asked)).toBe(false);
-			expect(kinds(asked)).not.toContain('spam_hidden');
-			const last = chipsOf(asked).at(-1)!.without!;
-			expect(hidesSpam(last)).toBe(true);
-		}
-	);
+	it.each<Partial<Filters>>([
+		{ places: ['inbox', 'junk'] },
+		{ tags: ['spam'] },
+		{ states: ['phishing'] }
+	])('show spam while %j asks for it, and hide it again after', (change) => {
+		const asked = filters(change);
+		expect(hidesSpam(asked)).toBe(false);
+		expect(kinds(asked)).not.toContain('spam_hidden');
+		const last = chipsOf(asked).at(-1)!.without!;
+		expect(hidesSpam(last)).toBe(true);
+	});
 
 	it('leave Spam hidden out for good once removed', () => {
 		const shown = chip(START, 'spam_hidden').without!;
