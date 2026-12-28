@@ -4,7 +4,8 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use common::{
-    harness, harness_with_accounts, harness_with_imap, json, pair, send, send_auth, send_with,
+    harness, harness_with_accounts, harness_with_imap, html_mailbox, json, pair, send, send_auth,
+    send_with,
 };
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -274,4 +275,33 @@ async fn removing_an_imap_account_warns_of_no_grant() {
     let logs = buffer.text();
     assert!(logs.contains("account removed"), "{logs}");
     assert!(!logs.contains("grant not revoked"), "{logs}");
+}
+
+/// Showing a mail logs neither the token of its view, nor its content, nor
+/// an address, at any level.
+#[tokio::test]
+async fn a_mail_view_is_not_logged() {
+    let buffer = Buffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buffer.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let m = html_mailbox().await;
+    let url = m.url().await;
+    assert_eq!(m.get(&url).await.status(), 200);
+    m.h.clock.advance(chrono::TimeDelta::minutes(10));
+    assert_eq!(m.get(&url).await.status(), 404);
+    m.provider.fail_next(ports::MailProviderError::Failed {
+        detail: "invented".to_owned(),
+    });
+    m.code(503).await;
+
+    let logs = buffer.text();
+    assert!(logs.contains("/api/v1/mail-views/document"), "{logs}");
+    let token = url.split_once("t=").unwrap().1;
+    for secret in [token, "Hello", "real.test", "bank.test", "host.test"] {
+        assert!(!logs.contains(secret), "{secret} in {logs}");
+    }
 }

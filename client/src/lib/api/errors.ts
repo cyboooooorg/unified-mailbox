@@ -25,6 +25,8 @@ const MESSAGES: Record<ErrorCode, () => string> = {
 	account_exists: () => m.error_account_exists(),
 	account_removing: () => m.error_account_removing(),
 	confirmation_required: () => m.error_confirmation_required(),
+	formatted_view_refused: () => m.error_formatted_view_refused(),
+	mail_missing: () => m.error_mail_missing(),
 	internal: () => m.error_internal()
 };
 

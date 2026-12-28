@@ -970,6 +970,42 @@ the bearer token:
 Otherwise it is `true` for a mail rescued from junk, and for any other mail
 neither first seen in junk nor tagged `spam`.
 
+- `POST /mails/{id}/view`, without a body, reads the HTML of a mail from its
+  mailbox, makes it safe to show and answers with the address of a document:
+
+  ```json
+  {
+    "document": {
+      "url": "/api/v1/mail-views/document?t=…",
+      "expires_at": "2026-12-28T10:10:00Z"
+    },
+    "links": [{ "text": "Our shop", "url": "https://shop.example/" }],
+    "truncated": false
+  }
+  ```
+
+  `document` is `null` when the mail has no HTML to show: show its text.
+  `truncated` tells that the mail was too long and was cut. Asking again
+  returns the same document while it has 5 minutes left.
+- `GET /mail-views/document?t=…` is that document. It needs no bearer token,
+  since an iframe sends none: load it in one with
+  `sandbox="allow-same-origin"`, and never with `allow-scripts`. The address
+  works for 10 minutes, until the device is revoked, the mail may no longer
+  be shown as HTML, or the server restarts; then it answers an empty `404`.
+
+| Error of `/mails/{id}/view` | When |
+| --- | --- |
+| `403 formatted_view_refused` | `formatted` is `false` |
+| `404 not_found` | Unknown mail, or its account is being removed |
+| `409 mail_missing` | The mailbox no longer has the mail |
+| `503 provider_unavailable` | The mailbox is out of reach, refuses, must be reconnected, or took more than 30 seconds |
+
+In the document no script runs, no link can be clicked and nothing loads from
+the internet: remote images are left out, and only their `alt` text shows. The
+real address of each link is in `links` and shows on hover. How the HTML is
+sanitized is described in the
+[README of `mail-html`](server/crates/adapters/mail-html/README.md).
+
 | Parameter of `/mails` | Keeps |
 | --- | --- |
 | `location` | `inbox`, `archive`, `junk`, `sent` or `trash` |

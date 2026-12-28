@@ -17,14 +17,14 @@ use axum::body::Body;
 use axum::http::{Request, Response};
 use chrono::{DateTime, TimeZone, Utc};
 use domain::{
-    Actor, AiOutcome, AuditAction, AuditEntry, Budget, EmailAddress, Location, MailId, MailMeta,
-    ProviderKind, ProviderMailId, Resource, SystemTask, TagKey, TrustedPattern,
+    AccountId, Actor, AiOutcome, AuditAction, AuditEntry, Budget, EmailAddress, Location, MailId,
+    MailMeta, ProviderKind, ProviderMailId, Resource, SystemTask, TagKey, TrustedPattern,
 };
 use events_memory::MemoryBus;
 use http_api::AppState;
 use ports::{
-    AccountRepository, FetchedMail, Inserted, MailRepository, NewMail, ProviderCredentials, Secret,
-    Upserted,
+    AccountRepository, FetchedMail, Inserted, MailDetail, MailRepository, MailSummary, NewMail,
+    ProviderCredentials, Secret, Upserted,
 };
 use tower::ServiceExt;
 
@@ -450,4 +450,80 @@ pub async fn one_mail() -> (Harness, Arc<FakeMailProvider>, MailId, String) {
         panic!("not stored");
     };
     (h, provider, id, token)
+}
+
+/// A link that lies about its address, a script and a remote image.
+const HTML: &str = "<p>Hello <a href='https://real.test/a' title='https://bank.test/'>you</a></p>\
+                    <script>alert(1)</script><img src='https://host.test/x.png' alt='Sale'>";
+
+/// A mailbox with one mail in HTML, and the token of a paired device.
+pub struct HtmlMailbox {
+    pub h: Harness,
+    pub provider: Arc<FakeMailProvider>,
+    pub id: MailId,
+    pub token: String,
+}
+
+pub async fn html_mailbox() -> HtmlMailbox {
+    let (h, provider, id, token) = one_mail().await;
+    provider.set_html("m1", HTML);
+    h.mail_queries.add_detail(MailDetail {
+        mail: MailSummary {
+            id,
+            account: AccountId::new(1),
+            received_at: at(0),
+            sender: None,
+            sender_name: None,
+            recipients: vec![],
+            subject: "Invented subject".into(),
+            location: Location::Inbox,
+            sent: false,
+            category: None,
+            is_phishing: false,
+            is_read: None,
+            locked: false,
+            gone: false,
+            summary: None,
+            preview: String::new(),
+        },
+        authenticated: false,
+        reason: None,
+        gone_since: None,
+        text: None,
+        seen_in_junk: false,
+        review: None,
+    });
+    HtmlMailbox {
+        h,
+        provider,
+        id,
+        token,
+    }
+}
+
+impl HtmlMailbox {
+    pub async fn open(&self) -> Response<Body> {
+        let uri = format!("/api/v1/mails/{}/view", self.id.get());
+        send_auth(&self.h.router, "POST", &uri, &self.token).await
+    }
+
+    /// The address of the document.
+    pub async fn url(&self) -> String {
+        let res = self.open().await;
+        assert_eq!(res.status(), 200);
+        json(res).await["document"]["url"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    pub async fn get(&self, url: &str) -> Response<Body> {
+        send(&self.h.router, "GET", url).await
+    }
+
+    pub async fn code(&self, status: u16) -> serde_json::Value {
+        let res = self.open().await;
+        assert_eq!(res.status(), status);
+        json(res).await["error"]["code"].clone()
+    }
 }

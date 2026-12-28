@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Unified Mailbox API",
-    "description": "API of the Unified Mailbox server. Every route but /health and /pairing requires a per-device bearer token.",
+    "description": "API of the Unified Mailbox server. Every route but /health, /pairing and /mail-views requires a per-device bearer token.",
     "license": {
       "name": "MIT OR Apache-2.0",
       "identifier": "MIT OR Apache-2.0"
@@ -1096,6 +1096,42 @@
         }
       }
     },
+    "/api/v1/mail-views/document": {
+      "get": {
+        "summary": "Shows a mail as an HTML document, for an iframe with\n`sandbox=\"allow-same-origin\"`.",
+        "description": "Needs no bearer token but the `t` of the address `POST /mails/{id}/view`\ngave. Any refusal is the same empty 404.",
+        "operationId": "get_mail_document",
+        "parameters": [
+          {
+            "name": "t",
+            "in": "query",
+            "description": "The token of the view",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The document",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or expired token, revoked device, or a mail that may no longer be shown as HTML; the body is empty"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
     "/api/v1/mails": {
       "get": {
         "summary": "Lists the mails of every account, newest first, a page at a time.",
@@ -1513,6 +1549,97 @@
           },
           "503": {
             "description": "The mailbox cannot be reached, must be reconnected, or did not take the change (`provider_unavailable`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mails/{id}/view": {
+      "post": {
+        "summary": "Reads the HTML of a mail from its mailbox and makes it safe to show.",
+        "description": "The document lives 10 minutes; asking again returns the same one while it\nhas 5 minutes left. It stops answering as soon as the mail may no longer\nbe shown as HTML.",
+        "operationId": "open_mail_view",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Mail id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The view",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailViewDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The mail may only be shown as text: `formatted` is false (`formatted_view_refused`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown mail, or one whose account is being removed; an id that is not a number",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Its mailbox no longer has the mail (`mail_missing`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The mailbox cannot be reached, refuses, must be reconnected, or took more than 30 seconds (`provider_unavailable`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -3090,6 +3217,8 @@
           "account_exists",
           "account_removing",
           "confirmation_required",
+          "formatted_view_refused",
+          "mail_missing",
           "internal"
         ]
       },
@@ -3955,6 +4084,24 @@
           }
         }
       },
+      "MailLinkDto": {
+        "type": "object",
+        "description": "A link of the mail. The document shows none that can be clicked.",
+        "required": [
+          "text",
+          "url"
+        ],
+        "properties": {
+          "text": {
+            "type": "string",
+            "description": "What the mail shows for it; may be empty."
+          },
+          "url": {
+            "type": "string",
+            "description": "Where it really leads: `http:`, `https:` or `mailto:`, the host in its\nASCII form."
+          }
+        }
+      },
       "MailLocationDto": {
         "type": "string",
         "description": "Where a mail sits; `folder` is a user folder, named by `folder_path`.",
@@ -4007,6 +4154,55 @@
           "sent",
           "trash"
         ]
+      },
+      "MailViewDto": {
+        "type": "object",
+        "description": "A mail ready to be shown as HTML.",
+        "required": [
+          "document",
+          "links",
+          "truncated"
+        ],
+        "properties": {
+          "document": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "description": "Where the document of a view is.",
+                "required": [
+                  "url",
+                  "expires_at"
+                ],
+                "properties": {
+                  "expires_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "The address answers 404 from then on: ask for a new view."
+                  },
+                  "url": {
+                    "type": "string",
+                    "description": "Relative to the server. It needs no bearer token: whoever has it can\nread the mail until it expires."
+                  }
+                }
+              }
+            ],
+            "description": "Null when the mail has no HTML to show: show its text."
+          },
+          "links": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MailLinkDto"
+            },
+            "description": "The distinct links, in the order of the mail, 200 at most."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "The mail was too long, and cut."
+          }
+        }
       },
       "MarkManyReadRequest": {
         "type": "object",
