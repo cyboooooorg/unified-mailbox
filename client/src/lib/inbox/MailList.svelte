@@ -296,6 +296,11 @@
 
 	const onkeydown = (event: KeyboardEvent) => press(event, active, true);
 
+	/** The accounts and tags the list loaded, which the open mail names too. */
+	export function names() {
+		return { accounts: accounts.data?.accounts ?? [], tags: tags.data ?? [] };
+	}
+
 	/** A key pressed in the open mail. */
 	export function readerKey(event: KeyboardEvent): void {
 		const at = indexOf(openId);
@@ -314,10 +319,12 @@
 	const allSelected = $derived(selection.length > 0 && selection.length === list.items.length);
 	const makesRead = $derived(selection.length === 0 || selection.some(isUnread));
 
-	async function markOne(mail: Mail) {
-		const read = isUnread(mail);
-		onmarked([mail.id], read);
-		const { failed } = await list.mark([mail.id], read);
+	const markOne = (mail: Mail) => setRead(mail.id, isUnread(mail));
+
+	/** Marks one mail, listed or not. */
+	export async function setRead(id: number, read: boolean): Promise<void> {
+		onmarked([id], read);
+		const { failed } = await list.mark([id], read);
 		if (failed > 0) {
 			messages.show(m.inbox_mark_failed());
 			onrefused();

@@ -170,6 +170,32 @@ of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
   work while the focus is in the list, which has one stop for Tab. From the open
   mail, `j`, `k`, `u`, `Escape` and `?` work too; the arrows scroll it.
 
+## Reader
+
+`src/lib/reader/`. The open mail shows its facts first, read from the index
+(`GET /api/v1/mails/{id}`), then its document (`POST /api/v1/mails/{id}/view`).
+
+- **State.** `reader.svelte.ts` holds what is loaded and drops the answers of a
+  mail that was left. After another mail, the view is asked for 300 ms later, so
+  that going fast through the list reads no mailbox. `mails_changed` reads the
+  facts again, not the document, which leaves at once if the mail may no longer
+  be shown as HTML.
+- **The mail** is only ever in an iframe (`MailFrame.svelte`) with
+  `sandbox="allow-same-origin"` and no script, whose `src` is the address the
+  server gave: no `srcdoc`, no `{@html}`. The frame is as tall as its content,
+  scaled down to 60 % when wider than its space, and stays white in every mode.
+  Its keys reach the app, and a click on a link opens the Links panel.
+- **Remote images** are asked for, unless the sender is trusted. "Load images"
+  asks for the view again first, which gives the server new time to fetch them.
+- **Links** are never clickable: the panel gives each address to read and copy,
+  with a hidden field where `navigator.clipboard` does not exist (`http:`).
+- **Read** after 1.5 s of visible page, once per opening; not for a mail missing
+  from the mailbox or in the trash.
+
+The fake server of the end-to-end tests (`e2e/serve.ts`, `e2e/contents.ts`)
+answers these routes with the headers of the real one, copied from
+`server/crates/http/src/mail_views.rs`: change both together.
+
 ## API client and session
 
 - `src/lib/api/client.ts` builds the typed `openapi-fetch` client from the

@@ -4,6 +4,7 @@
 	import { page } from '$app/state';
 	import { m } from '#lib/paraglide/messages.js';
 	import { api } from '../../lib/api/app';
+	import type { components } from '../../lib/api/schema';
 	import { events } from '../../lib/events/hub.svelte';
 	import { clampWidth, loadWidth, saveWidth } from '../../lib/inbox/list-width';
 	import MailList from '../../lib/inbox/MailList.svelte';
@@ -13,6 +14,8 @@
 	import Reader from '../../lib/reader/Reader.svelte';
 	import { createReader } from '../../lib/reader/reader.svelte';
 	import { twoPanes } from '../../lib/ui/width.svelte';
+
+	type Schemas = components['schemas'];
 
 	let windowWidth = $state(window.innerWidth);
 	/** What was chosen, which a narrow window does not overwrite. */
@@ -42,7 +45,16 @@
 		now: () => Date.now()
 	});
 
-	let list = $state<{ readerKey(event: KeyboardEvent): void }>();
+	let list = $state<{
+		readerKey(event: KeyboardEvent): void;
+		setRead(id: number, read: boolean): Promise<void>;
+		names(): { accounts: Schemas['AccountDto'][]; tags: Schemas['TagDto'][] };
+	}>();
+
+	const names = $derived(list?.names());
+	const account = $derived(
+		names?.accounts.find((one) => one.id === reader.facts?.account_id)?.email ?? null
+	);
 	let pane = $state<HTMLElement>();
 	/** Each new value moves the focus to the subject of the open mail. */
 	let focus = $state(0);
@@ -92,6 +104,15 @@
 		}
 	}
 
+	/** A key from the open mail: `u` acts on it, even when the list does not show it. */
+	function readerKey(event: KeyboardEvent) {
+		const plain = !(event.ctrlKey || event.metaKey || event.altKey);
+		if (plain && event.key === 'u' && reader.facts) {
+			event.preventDefault();
+			if (!reader.gone) void list?.setRead(reader.facts.id, reader.facts.is_read === false);
+		} else list?.readerKey(event);
+	}
+
 	onMount(() =>
 		events.subscribe({
 			onConnect: () => reader.reload(),
@@ -131,9 +152,17 @@
 	{#if twoPanes.current || openId !== null}
 		<!-- The keys of the list work from the open mail too. -->
 		<!-- svelte-ignore a11y_no_static_element_interactions -->
-		<div class="reader" bind:this={pane} onkeydown={(event) => list?.readerKey(event)}>
+		<div class="reader" bind:this={pane} onkeydown={readerKey}>
 			{#if openId !== null}
-				<Reader {reader} {focus} onclose={close} />
+				<Reader
+					{reader}
+					{focus}
+					{account}
+					tags={names?.tags ?? []}
+					onclose={close}
+					onmark={(read: boolean) => void list?.setRead(openId, read)}
+					onkey={readerKey}
+				/>
 			{:else}
 				<p class="choose">{m.inbox_choose()}</p>
 			{/if}
@@ -158,7 +187,17 @@
 	}
 	@media (max-width: 599.98px) {
 		.reader {
-			padding-inline: 0.875rem;
+			display: flex;
+			flex: 1;
+			flex-direction: column;
+			padding: 0 0.875rem;
+		}
+	}
+	@media (max-width: 899.98px) {
+		main {
+			display: flex;
+			flex: 1;
+			flex-direction: column;
 		}
 	}
 	@media (min-width: 900px) {

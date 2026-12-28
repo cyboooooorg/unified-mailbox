@@ -19,7 +19,7 @@ async function open(page: Page, path: string, width: number, ready: 'feed' | 'he
 	await page.setViewportSize({ width, height: 740 });
 	await page.goto(`${app.url}${path}`);
 	if (ready === 'feed') await page.getByRole('feed').waitFor();
-	else await page.getByRole('heading', { level: 1 }).waitFor();
+	else await page.locator('#open-subject').waitFor();
 }
 
 const focusedRow = (page: Page) =>
@@ -34,7 +34,7 @@ eachBrowser('on a phone, Back returns to the same place in the list', async (too
 	const before = await top();
 	await row.click();
 	await page.waitForURL('**/inbox?mail=*');
-	await page.getByRole('heading', { level: 1 }).waitFor();
+	await page.locator('#open-subject').waitFor();
 	await expect.poll(() => page.evaluate(() => document.activeElement?.localName)).toBe('h1');
 	expect(await page.evaluate(() => window.scrollY)).toBe(0);
 	expect(await page.getByRole('navigation').count()).toBe(0);
@@ -47,7 +47,7 @@ eachBrowser('on a phone, Back returns to the same place in the list', async (too
 	await page.getByRole('navigation').waitFor();
 	// The browser's own Back and Forward too.
 	await page.goForward();
-	await page.getByRole('heading', { level: 1 }).waitFor();
+	await page.locator('#open-subject').waitFor();
 	await page.goBack();
 	await expect.poll(top).toBe(before);
 	expect(await violations()).toEqual([]);
@@ -56,6 +56,7 @@ eachBrowser('on a phone, Back returns to the same place in the list', async (too
 eachBrowser('beside the list, one Back closes after several mails', async ({ page, expect }) => {
 	await open(page, '/inbox?is=unread', 1280);
 	await page.locator('article[aria-posinset="1"]').click();
+	await page.waitForURL('**mail=1000');
 	await page.keyboard.press('j');
 	await page.keyboard.press('j');
 	await page.waitForURL('**mail=998');
@@ -73,4 +74,172 @@ eachBrowser('an address opens its mail, and closing stays in the app', async ({ 
 	await page.waitForURL('**/inbox');
 	await page.getByRole('feed').waitFor();
 	expect(new URL(page.url()).search).toBe('');
+});
+
+/** The requests that leave our server; none is let through. */
+async function outside(page: Page) {
+	const seen: string[] = [];
+	await page.route(
+		(url) => url.origin !== new URL(app.url).origin,
+		(route) => {
+			seen.push(route.request().url());
+			return route.abort();
+		}
+	);
+	return seen;
+}
+
+/** What the page can read of the mail, which no script of its own can change. */
+const inMail = <T>(page: Page, read: (document: Document) => T) =>
+	page.evaluate<T>(`(${read.toString()})(document.querySelector('iframe').contentDocument)`);
+
+async function openMail(page: Page, id: number, width = 1280) {
+	await open(page, `/inbox?mail=${id}&spam=shown`, width, 'heading');
+	await page.locator('.space.shown iframe').waitFor();
+}
+
+const pictures = (page: Page) =>
+	inMail(page, (mail) => [...mail.images].map((image) => image.naturalWidth));
+
+eachBrowser('a mail is read after 1.5 s, then closed', async ({ page, expect, violations }) => {
+	const own = await serve('build');
+	try {
+		await page.addInitScript(() => {
+			localStorage.setItem('unified-mailbox.token', 'invented-token');
+		});
+		await page.setViewportSize({ width: 1280, height: 740 });
+		await page.goto(`${own.url}/inbox`);
+		const row = page.locator('article[aria-posinset="2"]');
+		await row.click();
+		const marked = page.waitForRequest((request) => request.method() === 'PUT');
+		const start = Date.now();
+		await marked;
+		expect(Date.now() - start).toBeGreaterThan(1200);
+		await expect.poll(() => row.locator('.unread').count()).toBe(0);
+		await page.locator('.reader').getByRole('button', { name: 'Mark as unread' }).waitFor();
+		await page.keyboard.press('Escape');
+		await page.getByText('Choose a mail to read it.').waitFor();
+		expect(await violations()).toEqual([]);
+	} finally {
+		await own.close();
+	}
+});
+
+eachBrowser('a hostile document runs nothing and asks for nothing', async ({ page, expect }) => {
+	const seen = await outside(page);
+	await openMail(page, 994);
+	const mail = page.frameLocator('iframe');
+	await mail.getByText('Hostile and invented.').waitFor();
+	const before = page.url();
+	await mail.getByRole('button', { name: 'Send the form' }).click();
+	await page.waitForTimeout(500);
+	await mail.getByText('Hostile and invented.').waitFor();
+	expect(await page.title()).toBe('Inbox – Unified Mailbox');
+	expect(page.url()).toBe(before);
+	expect(seen).toEqual([]);
+});
+
+eachBrowser('images load on demand, and nothing goes outside', async (tools) => {
+	const { page, expect, violations } = tools;
+	const seen = await outside(page);
+	await openMail(page, 1000);
+	// The one the mail holds shows; the remote one has no source yet.
+	await expect.poll(() => pictures(page)).toEqual([120, 0]);
+	const entries = await page.evaluate(() => history.length);
+	await page.getByRole('button', { name: 'Load images (1)' }).click();
+	await expect.poll(() => pictures(page)).toEqual([120, 528]);
+	expect(await page.evaluate(() => history.length)).toBe(entries);
+	expect(seen).toEqual([]);
+	expect(await violations()).toEqual([]);
+});
+
+eachBrowser('the images of a trusted sender show at once', async ({ page, expect }) => {
+	await openMail(page, 999);
+	await expect.poll(() => pictures(page)).toEqual([120, 528]);
+	expect(await page.getByRole('button', { name: /Load images/ }).count()).toBe(0);
+});
+
+eachBrowser('a link of the mail opens the panel at it', async ({ page, expect, violations }) => {
+	await openMail(page, 1000);
+	const before = page.url();
+	await page.frameLocator('iframe').getByText('Écrire à l’agence').click();
+	const copy = page.getByRole('button', { name: 'Copy mailto:contact@example.org' });
+	await expect.poll(() => copy.evaluate((one) => one === document.activeElement)).toBe(true);
+	await copy.click();
+	await page.getByText(/Address copied|could not be copied/).waitFor();
+	expect(page.url()).toBe(before);
+	expect(await violations()).toEqual([]);
+});
+
+eachBrowser('the keys work from inside the mail', async ({ page, expect }) => {
+	await openMail(page, 1000);
+	await page.frameLocator('iframe').getByRole('heading').click();
+	await page.keyboard.press('j');
+	await page.waitForURL('**mail=999**');
+	await page.locator('.space.shown iframe').waitFor();
+	await page.frameLocator('iframe').getByRole('heading').click();
+	await page.keyboard.press('Escape');
+	await page.getByText('Choose a mail to read it.').waitFor();
+	expect(new URL(page.url()).searchParams.get('mail')).toBeNull();
+});
+
+/** The frame holds its whole document: no scroll bar of its own. */
+const fits = (page: Page) =>
+	inMail(page, (mail) => {
+		const root = mail.documentElement;
+		return root.scrollHeight <= root.clientHeight + 1 && root.scrollWidth <= root.clientWidth + 1;
+	});
+const frameHeight = async (page: Page) => (await page.locator('.sizer').boundingBox())!.height;
+
+eachBrowser('a long mail is as tall as its content, at any width', async ({ page, expect }) => {
+	await openMail(page, 995);
+	await expect.poll(() => fits(page)).toBe(true);
+	const wide = await frameHeight(page);
+	expect(wide).toBeGreaterThan(2000);
+	await page.setViewportSize({ width: 360, height: 740 });
+	await expect.poll(() => frameHeight(page)).toBeGreaterThan(wide);
+	await expect.poll(() => fits(page)).toBe(true);
+});
+
+eachBrowser('a wide mail is scaled to 60 %, then scrolls in its own space', async (tools) => {
+	const { page, expect } = tools;
+	await openMail(page, 998, 360);
+	await expect.poll(() => fits(page)).toBe(true);
+	const frame = page.locator('iframe');
+	expect(await frame.evaluate((one) => getComputedStyle(one).transform)).toMatch(
+		/^matrix\(0\.6, 0, 0, 0\.6,/
+	);
+	const [scroll, client] = await page
+		.locator('.space')
+		.evaluate((space) => [space.scrollWidth, space.clientWidth]);
+	expect(scroll).toBeGreaterThan(client + 300);
+	expect(await frameHeight(page)).toBeLessThan(400);
+	const [whole, shown] = await page.evaluate(() => [
+		document.documentElement.scrollWidth,
+		document.documentElement.clientWidth
+	]);
+	expect(whole).toBe(shown);
+});
+
+eachBrowser('nothing is wider than a phone, and its targets are 44 px', async (tools) => {
+	const { page, expect, violations } = tools;
+	await openMail(page, 1000, 360);
+	await expectNothingWider(tools);
+	const heights = await page
+		.locator('main button:visible')
+		.evaluateAll((buttons) => buttons.map((one) => one.getBoundingClientRect().height));
+	expect(heights.length).toBeGreaterThan(3);
+	expect(Math.min(...heights)).toBeGreaterThanOrEqual(44);
+	expect(await violations()).toEqual([]);
+});
+
+eachBrowser('a mail stays on white in dark mode', async ({ page, expect }) => {
+	await page.emulateMedia({ colorScheme: 'dark' });
+	await openMail(page, 1000);
+	expect(await inMail(page, (mail) => getComputedStyle(mail.documentElement).backgroundColor)).toBe(
+		'rgb(255, 255, 255)'
+	);
+	expect(
+		await page.locator('iframe').evaluate((one) => getComputedStyle(one).backgroundColor)
+	).toBe('rgb(255, 255, 255)');
 });

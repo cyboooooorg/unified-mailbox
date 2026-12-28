@@ -1,46 +1,314 @@
 <!-- The open mail, beside the list or in its place. -->
 <script lang="ts">
+	import { onDestroy, untrack } from 'svelte';
 	import ChevronLeft from '@lucide/svelte/icons/chevron-left';
+	import MailIcon from '@lucide/svelte/icons/mail';
+	import MailOpen from '@lucide/svelte/icons/mail-open';
+	import TriangleAlert from '@lucide/svelte/icons/triangle-alert';
+	import Unlink from '@lucide/svelte/icons/unlink';
 	import { m } from '#lib/paraglide/messages.js';
-	import { Button } from '../ui';
-	import { twoPanes } from '../ui/width.svelte';
+	import type { components } from '../api/schema';
+	import { formatDate, formatNumber } from '../i18n/format';
+	import { locale } from '../i18n/locale.svelte';
+	import { Button, ErrorMessage, IconButton, messages } from '../ui';
+	import { narrow, twoPanes } from '../ui/width.svelte';
+	import Facts from './Facts.svelte';
+	import LinksPanel from './LinksPanel.svelte';
+	import MailFrame from './MailFrame.svelte';
+	import { readTimer } from './read-timer';
 	import type { Reader } from './reader.svelte';
 
 	interface Props {
 		reader: Reader;
 		/** Each new value moves the focus to the subject. */
 		focus: number;
+		/** The address of the mail's account. */
+		account: string | null;
+		tags: components['schemas']['TagDto'][];
 		onclose: () => void;
+		/** Read or unread: by the button, or after 1.5 s. */
+		onmark: (read: boolean) => void;
+		/** A key pressed inside the mail. */
+		onkey: (event: KeyboardEvent) => void;
 	}
 
-	let { reader, focus, onclose }: Props = $props();
+	let { reader, focus, account, tags, onclose, onmark, onkey }: Props = $props();
+
+	const facts = $derived(reader.facts);
+	const title = $derived.by(() => {
+		if (facts) return facts.subject || m.mail_no_subject();
+		if (reader.state === 'missing') return m.reader_unknown();
+		return reader.state === 'failed' ? m.reader_not_loaded() : m.reader_loading();
+	});
+	const loading = $derived(
+		reader.state === 'loading' || (reader.state === 'ready' && reader.body === 'loading')
+	);
+	const unread = $derived(facts?.is_read === false);
+	const links = $derived(reader.notice === 'refused' ? [] : (reader.view?.links ?? []));
+	const cut = $derived(reader.body === 'document' ? reader.view?.truncated : facts?.text_truncated);
 
 	let heading = $state<HTMLElement>();
-	const title = $derived(
-		reader.facts ? reader.facts.subject || m.mail_no_subject() : m.reader_loading()
-	);
-
 	$effect(() => {
 		if (focus > 0) heading?.focus({ preventScroll: true });
 	});
+
+	let linksOpen = $state(false);
+	let linkAt = $state<string | null>(null);
+	$effect(() => {
+		void reader.id;
+		linksOpen = false;
+	});
+	$effect(() => {
+		if (!linksOpen) linkAt = null;
+	});
+
+	// Once per opening, from the moment the facts show: marking it unread then holds.
+	let armed: number | null = null;
+	let cancel: (() => void) | undefined;
+	$effect(() => {
+		const id = reader.id;
+		const shown = reader.facts;
+		const gone = reader.gone;
+		untrack(() => {
+			if (id !== armed) {
+				cancel?.();
+				cancel = undefined;
+				armed = null;
+			}
+			if (!shown || shown.id !== id) return;
+			if (armed === null) {
+				armed = id;
+				if (shown.is_read === false && !gone && shown.location !== 'trash') {
+					cancel = readTimer(() => {
+						cancel = undefined;
+						if (reader.facts?.is_read === false && !reader.gone) onmark(true);
+					});
+				}
+			} else if (shown.is_read !== false) {
+				// Marked by hand, or elsewhere.
+				cancel?.();
+				cancel = undefined;
+			}
+		});
+	});
+	onDestroy(() => cancel?.());
+
+	async function loadImages() {
+		if (!(await reader.loadImages())) messages.show(m.reader_images_failed());
+	}
 </script>
 
-<section aria-labelledby="open-subject">
-	{#if !twoPanes.current}
-		<Button onclick={onclose}>
-			<span class="back"><ChevronLeft size={19} aria-hidden="true" />{m.reader_back()}</span>
-		</Button>
+{#snippet actions()}
+	{#if facts}
+		<IconButton
+			label={unread ? m.inbox_mark_read() : m.inbox_mark_unread()}
+			icon={unread ? MailOpen : MailIcon}
+			disabled={reader.gone}
+			onclick={() => onmark(unread)}
+		/>
 	{/if}
+{/snippet}
+
+<section aria-labelledby="open-subject">
+	{#if !twoPanes.current || (!narrow.current && facts)}
+		<div class="bar">
+			{#if !twoPanes.current}
+				<Button onclick={onclose}>
+					<span class="icon"><ChevronLeft size={19} aria-hidden="true" />{m.reader_back()}</span>
+				</Button>
+			{/if}
+			{#if !narrow.current}
+				<div class="actions">{@render actions()}</div>
+			{/if}
+		</div>
+	{/if}
+
+	<p class="hidden" role="status">{loading ? m.reader_loading() : ''}</p>
 	<h1 id="open-subject" tabindex="-1" bind:this={heading}>{title}</h1>
+
+	{#if reader.state === 'missing'}
+		<div><Button onclick={onclose}>{m.reader_to_list()}</Button></div>
+	{:else if reader.state === 'failed'}
+		<ErrorMessage>{m.reader_facts_failed()}</ErrorMessage>
+		<div><Button onclick={() => reader.retry()}>{m.inbox_retry()}</Button></div>
+	{:else if facts}
+		{#if facts.is_phishing}
+			<div class="warning" role="note">
+				<TriangleAlert size={22} aria-hidden="true" />
+				<p><strong>{m.reader_phishing_title()}</strong> {m.reader_phishing_text()}</p>
+			</div>
+		{/if}
+		{#if reader.gone}
+			<p class="note" role="note">
+				<Unlink size={19} aria-hidden="true" />
+				<span>
+					{facts.gone_since
+						? m.reader_gone_since({ date: formatDate(facts.gone_since, locale.current) })
+						: m.reader_gone()}
+				</span>
+			</p>
+		{/if}
+		<Facts {facts} {account} {tags} />
+
+		{#if reader.images === 'blocked' || links.length > 0 || (reader.view?.document && !reader.notice)}
+			<div class="tools">
+				{#if reader.images === 'blocked'}
+					<Button disabled={reader.loadingImages} onclick={loadImages}>
+						{m.reader_load_images({
+							count: formatNumber(reader.view!.remote_images, locale.current)
+						})}
+					</Button>
+				{/if}
+				{#if links.length > 0}
+					<LinksPanel {links} bind:open={linksOpen} at={linkAt} />
+				{/if}
+				{#if reader.view?.document && !reader.notice}
+					<Button onclick={() => reader.togglePlain()}>
+						{reader.plain ? m.reader_formatted() : m.reader_plain()}
+					</Button>
+				{/if}
+			</div>
+		{/if}
+
+		{#if reader.notice === 'refused'}
+			<p class="note">{m.error_formatted_view_refused()}</p>
+		{:else if reader.notice === 'failed'}
+			<ErrorMessage>{m.reader_html_failed()}</ErrorMessage>
+			<div><Button onclick={() => reader.retry()}>{m.inbox_retry()}</Button></div>
+		{/if}
+		{#if cut && reader.body !== 'loading'}
+			<p class="note">{m.reader_cut()}</p>
+		{/if}
+
+		{#if reader.source !== null}
+			<div>
+				<MailFrame
+					source={reader.source}
+					title={m.reader_frame_title()}
+					{onkey}
+					onlink={(url: string) => {
+						linkAt = url;
+						linksOpen = true;
+					}}
+				/>
+			</div>
+		{:else if reader.body === 'loading'}
+			<p class="quiet">{m.reader_loading()}</p>
+		{:else if reader.body === 'text'}
+			<p class="text">{facts.text}</p>
+		{:else}
+			<p class="quiet">{m.reader_no_text()}</p>
+		{/if}
+	{/if}
+
+	{#if narrow.current && facts}
+		<div class="bottom">{@render actions()}</div>
+	{/if}
 </section>
 
 <style>
-	.back {
+	section {
+		display: flex;
+		flex-direction: column;
+		gap: 0.875rem;
+		width: 100%;
+		max-width: 48rem;
+		margin-inline: auto;
+	}
+	.bar {
+		position: sticky;
+		z-index: 4;
+		top: 0;
+		display: flex;
+		align-items: center;
+		gap: 0.375rem;
+		padding-block: 0.5rem;
+		border-bottom: 1px solid var(--line);
+		background: var(--bg);
+	}
+	.actions {
+		display: flex;
+		margin-left: auto;
+	}
+	.icon {
 		display: flex;
 		align-items: center;
 		gap: 0.25rem;
 	}
 	h1 {
 		overflow-wrap: anywhere;
+	}
+	.warning,
+	.note {
+		display: flex;
+		gap: 0.625rem;
+	}
+	.warning {
+		padding: 0.75rem;
+		border: 2px solid var(--ink);
+		border-radius: var(--radius);
+	}
+	.warning > :global(svg),
+	.note > :global(svg) {
+		flex: none;
+	}
+	.note,
+	.quiet {
+		color: var(--mute);
+	}
+	/* Stays in sight: a link clicked far down the mail opens its panel from here. */
+	.tools {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.5rem;
+		background: var(--bg);
+	}
+	.text {
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+	}
+	.hidden {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
+	}
+	@media (min-width: 600px) {
+		.tools {
+			position: sticky;
+			z-index: 3;
+			top: calc(var(--control) + 1rem + 1px);
+			padding-block: 0.25rem;
+		}
+	}
+	@media (min-width: 900px) {
+		section {
+			margin-inline: 0;
+		}
+	}
+	@media (max-width: 599.98px) {
+		/* The window's height, so that the actions stay at its bottom under a short mail. */
+		section {
+			flex: 1;
+			min-height: calc(100vh - env(safe-area-inset-top));
+			min-height: calc(100dvh - env(safe-area-inset-top));
+		}
+		h1 {
+			font-size: 1.625rem;
+		}
+		.bottom {
+			position: sticky;
+			z-index: 5;
+			bottom: 0;
+			display: flex;
+			justify-content: center;
+			gap: 0.5rem;
+			margin-top: auto;
+			padding: 0.25rem 0.5rem calc(0.25rem + env(safe-area-inset-bottom));
+			border-top: 1px solid var(--line);
+			background: var(--bg);
+		}
 	}
 </style>

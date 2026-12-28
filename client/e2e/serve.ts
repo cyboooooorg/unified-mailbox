@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { text } from 'node:stream/consumers';
 import { extname, join, normalize } from 'node:path';
 import type { components } from '../src/lib/api/schema';
+import { DOCUMENT_HEADERS, documentOf, factsOf, IMAGE_HEADERS, png, viewOf } from './contents';
 import { folders, inventedMails, mailPage, tags } from './mails';
 
 type Schemas = components['schemas'];
@@ -113,20 +114,6 @@ const API: Record<string, unknown> = {
 	'POST /api/v1/pairing': pairing
 };
 
-/** One mail as `GET /mails/{id}` gives it. */
-function factsOf(mail: Schemas['MailDto']): Schemas['MailDetailDto'] {
-	const { preview, ...rest } = mail;
-	return {
-		...rest,
-		authenticated: true,
-		reason: null,
-		gone_since: null,
-		text: preview,
-		text_truncated: false,
-		formatted: false
-	};
-}
-
 function json(response: ServerResponse, status: number, body: unknown): void {
 	response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
 }
@@ -159,6 +146,10 @@ export async function serve(
 		status: 'succeeded',
 		finished_at: '2026-01-05T09:00:01Z'
 	};
+	/** The mail of each view, by its token. */
+	const views = new Map<string, number>();
+	const byId = (id: number) => mails.find((one) => one.id === id);
+	const pictures = [png(120, 40, [59, 76, 200]), png(528, 220, [190, 205, 225])];
 	const inbox: Record<string, (body: unknown, query: URLSearchParams) => [number, unknown]> = {
 		'GET /api/v1/mails': (_, query) => [200, mailPage(mails, query)],
 		'POST /api/v1/mails/read': (body) => {
@@ -177,6 +168,19 @@ export async function serve(
 			response.on('close', () => streams.delete(response));
 			return;
 		}
+		// Without a bearer token, as the iframe asks for them.
+		if (path.startsWith('/api/v1/mail-views/')) {
+			const token = searchParams.get('t') ?? '';
+			const mail = byId(views.get(token) ?? 0);
+			const picture = pictures[Number(searchParams.get('n'))];
+			if (mail && path.endsWith('/document')) {
+				const remote = searchParams.get('images') === '1';
+				response.writeHead(200, DOCUMENT_HEADERS).end(documentOf(mail, token, remote));
+			} else if (mail && path.endsWith('/image') && picture) {
+				response.writeHead(200, IMAGE_HEADERS).end(picture);
+			} else response.writeHead(404).end();
+			return;
+		}
 		if (path.startsWith('/api/')) {
 			const route = `${request.method} ${path}`;
 			if (failing && path.startsWith('/api/v1/mails')) {
@@ -192,9 +196,17 @@ export async function serve(
 				return;
 			}
 			const mail = /^GET \/api\/v1\/mails\/(\d+)$/.exec(route);
-			const found = mail && mails.find((one) => one.id === Number(mail[1]));
+			const found = mail && byId(Number(mail[1]));
 			if (found) {
 				json(response, 200, factsOf(found));
+				return;
+			}
+			const view = /^POST \/api\/v1\/mails\/(\d+)\/view$/.exec(route);
+			const shown = view && byId(Number(view[1]));
+			if (shown) {
+				const token = `invented-${views.size}`;
+				views.set(token, shown.id);
+				json(response, 200, viewOf(shown, token));
 				return;
 			}
 			const answer = inbox[route] ?? API[route];
