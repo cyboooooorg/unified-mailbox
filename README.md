@@ -1006,7 +1006,8 @@ neither first seen in junk nor tagged `spam`.
   names itself. It works as long as the document. The mail holds 100 of them
   at most, 3 MB each and 8 MB in all. The server fetches the remote ones: 5 MB
   each, over HTTPS and from the public internet only, 4 at once for a mail.
-  Both kinds are limited to 50 million pixels each and 100 million in all.
+  Both kinds are limited to 50 million pixels each and 100 million in all, and
+  the remote ones to 30 MB in all.
   Remote ones not received 20 seconds after the first one was asked for answer
   an empty `404`, until `POST /mails/{id}/view` is called again. The log tells
   why an image failed, without its address. What is refused is in

@@ -174,6 +174,8 @@ async fn read(mut response: Response) -> Result<RemoteImage, RemoteImageError> {
         }
         bytes.extend_from_slice(&chunk);
     }
+    // It may be kept for a while, and grew by doubling.
+    bytes.shrink_to_fit();
     let kind = ImageKind::of(&bytes).ok_or(NOT_AN_IMAGE)?;
     let size = ImageSize::of(&bytes)
         .filter(|size| size.pixels() <= IMAGE_PIXELS_MAX)

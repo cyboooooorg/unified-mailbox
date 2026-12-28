@@ -201,7 +201,7 @@ impl ReadMailImage {
             return Ok(None);
         }
         let counted = loaded.and_then(|image| {
-            found.pixels.reserve(number, image.size)?;
+            found.totals.reserve(number, &image)?;
             Ok((image.kind, image.bytes))
         });
         if let Err(error) = &counted {

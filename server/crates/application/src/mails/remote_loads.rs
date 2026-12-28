@@ -1,7 +1,7 @@
-//! The remote images of one view, being loaded. A browser on HTTP/1.1 has six
-//! connections for the whole app, so slow images could hold up everything
-//! else: they get a few places, and a fixed time. It also decodes them whole:
-//! their pixels are counted.
+//! The remote images of one view, being loaded. Slow senders could hold up the
+//! server and, on HTTP/1.1, the six connections of a browser: they get a few
+//! places, and a fixed time. An image stays in memory until the browser has
+//! read it, and the browser decodes it whole: bytes and pixels are counted.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use async_lock::Semaphore;
-use domain::{IMAGES_PIXELS_MAX, ImageSize};
+use domain::IMAGES_PIXELS_MAX;
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Either, Shared, select};
 use ports::{RemoteImage, RemoteImageError, Sleeper};
@@ -22,8 +22,13 @@ const AT_ONCE: usize = 4;
 /// later ones fail at once.
 const TIME: Duration = Duration::from_secs(20);
 
+/// The bytes of the remote images of a view: what a client that reads slowly
+/// can keep in memory.
+const BYTES_MAX: u64 = 30_000_000;
+
 const VIEW_TOO_SLOW: RemoteImageError = RemoteImageError("view_too_slow");
 const VIEW_PIXELS_REFUSED: RemoteImageError = RemoteImageError("view_pixels_refused");
+const VIEW_TOO_LARGE: RemoteImageError = RemoteImageError("view_too_large");
 
 pub(crate) struct RemoteLoads {
     places: Semaphore,
@@ -62,30 +67,47 @@ impl RemoteLoads {
     }
 }
 
-/// The pixels of the remote images a view has given, by number. Kept as long
-/// as the view: the time starts again, not this.
-#[derive(Default)]
-pub(crate) struct RemotePixels(Mutex<HashMap<usize, u64>>);
+/// The most an image has weighed.
+#[derive(Clone, Copy, Default)]
+struct Weight {
+    pixels: u64,
+    bytes: u64,
+}
 
-impl RemotePixels {
+/// What the remote images a view has given weigh, by number. Kept as long as
+/// the view: the time starts again, not this.
+#[derive(Default)]
+pub(crate) struct RemoteTotals(Mutex<HashMap<usize, Weight>>);
+
+impl RemoteTotals {
     /// Counts an image before it is given, or refuses it. Asked for again, it
     /// counts once, for the largest its server has sent.
-    pub(crate) fn reserve(&self, number: usize, size: ImageSize) -> Result<(), RemoteImageError> {
+    pub(crate) fn reserve(
+        &self,
+        number: usize,
+        image: &RemoteImage,
+    ) -> Result<(), RemoteImageError> {
         let mut given = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let before = given.get(&number).copied().unwrap_or(0);
-        let pixels = size.pixels().max(before);
-        let others = given.values().sum::<u64>() - before;
-        if pixels > IMAGES_PIXELS_MAX.saturating_sub(others) {
+        let before = given.get(&number).copied().unwrap_or_default();
+        let weight = Weight {
+            pixels: image.size.pixels().max(before.pixels),
+            bytes: (image.bytes.len() as u64).max(before.bytes),
+        };
+        let others = |of: fn(&Weight) -> u64| given.values().map(of).sum::<u64>() - of(&before);
+        if weight.pixels > IMAGES_PIXELS_MAX.saturating_sub(others(|w| w.pixels)) {
             return Err(VIEW_PIXELS_REFUSED);
         }
-        given.insert(number, pixels);
+        if weight.bytes > BYTES_MAX.saturating_sub(others(|w| w.bytes)) {
+            return Err(VIEW_TOO_LARGE);
+        }
+        given.insert(number, weight);
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use domain::ImageKind;
+    use domain::{ImageKind, ImageSize};
     use ports::RemoteImages;
     use tokio::task::JoinHandle;
     use tokio::time::{Instant, advance, sleep};
@@ -158,32 +180,67 @@ mod tests {
         }
     }
 
+    /// An image of `pixels` and `bytes`.
+    fn of(pixels: u32, bytes: usize) -> RemoteImage {
+        RemoteImage {
+            kind: ImageKind::Png,
+            size: size(pixels),
+            bytes: vec![0; bytes],
+        }
+    }
+
     const REFUSED: Result<(), RemoteImageError> = Err(VIEW_PIXELS_REFUSED);
 
     #[test]
     fn the_images_of_a_view_hold_a_hundred_million_pixels_together() {
-        let pixels = RemotePixels::default();
-        assert_eq!(pixels.reserve(0, size(50_000_000)), Ok(()));
-        assert_eq!(pixels.reserve(1, size(49_999_999)), Ok(()));
-        assert_eq!(pixels.reserve(2, size(2)), REFUSED);
+        let totals = RemoteTotals::default();
+        assert_eq!(totals.reserve(0, &of(50_000_000, 1)), Ok(()));
+        assert_eq!(totals.reserve(1, &of(49_999_999, 1)), Ok(()));
+        assert_eq!(totals.reserve(2, &of(2, 1)), REFUSED);
         // The refused one took nothing.
-        assert_eq!(pixels.reserve(3, size(1)), Ok(()));
-        assert_eq!(pixels.reserve(4, size(1)), REFUSED);
+        assert_eq!(totals.reserve(3, &of(1, 1)), Ok(()));
+        assert_eq!(totals.reserve(4, &of(1, 1)), REFUSED);
     }
 
     #[test]
     fn an_image_asked_for_again_counts_once_for_the_largest_it_was() {
-        let pixels = RemotePixels::default();
+        let totals = RemoteTotals::default();
         for _ in 0..3 {
-            assert_eq!(pixels.reserve(0, size(50_000_000)), Ok(()));
+            assert_eq!(totals.reserve(0, &of(50_000_000, 1)), Ok(()));
         }
-        assert_eq!(pixels.reserve(1, size(1)), Ok(()));
+        assert_eq!(totals.reserve(1, &of(1, 1)), Ok(()));
         // Its server answers with another image: larger, too large, smaller.
-        assert_eq!(pixels.reserve(1, size(40_000_000)), Ok(()));
-        assert_eq!(pixels.reserve(1, size(50_000_001)), REFUSED);
-        assert_eq!(pixels.reserve(1, size(1)), Ok(()));
-        assert_eq!(pixels.reserve(2, size(10_000_001)), REFUSED);
-        assert_eq!(pixels.reserve(2, size(10_000_000)), Ok(()));
+        assert_eq!(totals.reserve(1, &of(40_000_000, 1)), Ok(()));
+        assert_eq!(totals.reserve(1, &of(50_000_001, 1)), REFUSED);
+        assert_eq!(totals.reserve(1, &of(1, 1)), Ok(()));
+        assert_eq!(totals.reserve(2, &of(10_000_001, 1)), REFUSED);
+        assert_eq!(totals.reserve(2, &of(10_000_000, 1)), Ok(()));
+    }
+
+    #[test]
+    fn the_images_of_a_view_hold_thirty_megabytes_together() {
+        let totals = RemoteTotals::default();
+        for number in 0..5 {
+            assert_eq!(totals.reserve(number, &of(1, 5_000_000)), Ok(()));
+        }
+        assert_eq!(totals.reserve(5, &of(1, 4_999_999)), Ok(()));
+        let refused = totals.reserve(6, &of(50_000_000, 2));
+        assert_eq!(refused, Err(VIEW_TOO_LARGE));
+        // The refused one took nothing, neither bytes nor pixels.
+        assert_eq!(totals.reserve(7, &of(99_999_994, 1)), Ok(()));
+        assert_eq!(totals.reserve(0, &of(1, 5_000_001)), Err(VIEW_TOO_LARGE));
+    }
+
+    #[test]
+    fn the_bytes_of_an_image_asked_for_again_count_once_for_the_most_it_was() {
+        let totals = RemoteTotals::default();
+        for _ in 0..10 {
+            assert_eq!(totals.reserve(0, &of(1, 20_000_000)), Ok(()));
+        }
+        assert_eq!(totals.reserve(0, &of(1, 1)), Ok(()));
+        let refused = totals.reserve(1, &of(1, 10_000_001));
+        assert_eq!(refused, Err(VIEW_TOO_LARGE));
+        assert_eq!(totals.reserve(1, &of(1, 10_000_000)), Ok(()));
     }
 
     #[tokio::test(start_paused = true)]

@@ -458,8 +458,9 @@ async fn an_image_that_comes_once_its_mail_may_not_show_is_not_given() {
     }
 }
 
-#[tokio::test]
-async fn the_remote_images_of_a_view_have_a_limit_of_pixels_together() {
+/// Three images like `half` come together: two pass, whichever they are, and
+/// no more when the reader comes back.
+async fn assert_two_pass(half: RemoteImage) {
     let m = html_mailbox().await;
     let addresses = ["a", "b", "c"].map(|n| format!("https://host.test/{n}.png"));
     let html: String = addresses
@@ -471,12 +472,10 @@ async fn the_remote_images_of_a_view_have_a_limit_of_pixels_together() {
     for address in &addresses {
         m.h.remote.hang(address);
     }
-    // They come together: two of them pass, whichever they are.
     let meanwhile = async {
         at_the_senders(&m, 3).await;
         for address in &addresses {
-            let half = remote_image(ImageKind::Png, PNG.to_vec(), 50_000_000);
-            m.h.remote.serve(address, half);
+            m.h.remote.serve(address, half.clone());
         }
         m.h.remote.release(3);
     };
@@ -491,6 +490,45 @@ async fn the_remote_images_of_a_view_have_a_limit_of_pixels_together() {
     for (address, status) in urls.iter().zip(first) {
         assert_eq!(m.get(address).await.status(), status);
     }
+}
+
+#[tokio::test]
+async fn the_remote_images_of_a_view_have_a_limit_of_pixels_together() {
+    assert_two_pass(remote_image(ImageKind::Png, PNG.to_vec(), 50_000_000)).await;
+}
+
+#[tokio::test]
+async fn the_remote_images_of_a_view_have_a_limit_of_bytes_together() {
+    assert_two_pass(remote_image(ImageKind::Png, vec![0; 15_000_000], 1)).await;
+}
+
+#[tokio::test]
+async fn an_image_that_comes_once_its_mail_is_flagged_takes_nothing_from_the_totals() {
+    let m = html_mailbox().await;
+    let addresses = ["https://host.test/a.png", "https://host.test/b.png"];
+    let html = addresses.map(|address| format!("<img src='{address}'>"));
+    m.provider.set_html("m1", &html.concat());
+    m.h.remote.hang(addresses[0]);
+    let url = m.url().await;
+    let flag = |on| {
+        m.h.mail_queries
+            .edit_detail(m.id, |detail| detail.mail.is_phishing = on);
+    };
+    // Each takes all the pixels and all the bytes of a view.
+    let whole = remote_image(ImageKind::Png, vec![0; 30_000_000], 100_000_000);
+    let meanwhile = async {
+        at_the_senders(&m, 1).await;
+        flag(true);
+        m.h.remote.serve(addresses[0], whole.clone());
+        m.h.remote.release(1);
+    };
+    let (first, second) = (image(&url, "0"), image(&url, "1"));
+    let (res, ()) = tokio::join!(m.get(&first), meanwhile);
+    assert_refused(res, "flagged").await;
+    flag(false);
+    m.h.remote.serve(addresses[1], whole.clone());
+    assert_eq!(m.get(&second).await.status(), 200);
+    assert_refused(m.get(&first).await, "nothing left").await;
 }
 
 /// Over a real connection: the browser drops the images of a mail it leaves.

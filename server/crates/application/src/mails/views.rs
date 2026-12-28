@@ -11,7 +11,7 @@ use domain::{DeviceId, MailId};
 use ports::{CleanMail, SecretGenerator};
 use sha2::{Digest, Sha256};
 
-use super::remote_loads::{RemoteLoads, RemotePixels};
+use super::remote_loads::{RemoteLoads, RemoteTotals};
 
 /// How long a view is served, whether it is used or not.
 const VIEW_TTL: TimeDelta = TimeDelta::minutes(10);
@@ -61,7 +61,7 @@ struct View {
     bytes: usize,
     open: OpenView,
     remote: Arc<RemoteLoads>,
-    pixels: Arc<RemotePixels>,
+    totals: Arc<RemoteTotals>,
 }
 
 /// What a token opens.
@@ -71,7 +71,7 @@ pub(crate) struct Found {
     pub(crate) device: DeviceId,
     pub(crate) mail: Arc<CleanMail>,
     pub(crate) remote: Arc<RemoteLoads>,
-    pub(crate) pixels: Arc<RemotePixels>,
+    pub(crate) totals: Arc<RemoteTotals>,
 }
 
 /// The views of the process, the oldest first: 32 and 64 MiB at most. A
@@ -125,7 +125,7 @@ impl MailViews {
             bytes,
             open: open.clone(),
             remote: Arc::new(RemoteLoads::new()),
-            pixels: Arc::default(),
+            totals: Arc::default(),
         });
         while views.len() > VIEWS_MAX
             || views.iter().map(|view| view.bytes).sum::<usize>() > VIEWS_MAX_BYTES
@@ -144,7 +144,7 @@ impl MailViews {
             device: view.device,
             mail: view.open.mail.clone(),
             remote: view.remote.clone(),
-            pixels: view.pixels.clone(),
+            totals: view.totals.clone(),
         })
     }
 
@@ -157,7 +157,7 @@ impl MailViews {
 }
 
 /// Given again, a view loads its remote images anew: the reader came back, and
-/// the browser kept none. Their pixels stay counted.
+/// the browser kept none. What they weigh stays counted.
 fn reusable(
     views: &mut VecDeque<View>,
     id: MailId,
