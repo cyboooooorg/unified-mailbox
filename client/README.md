@@ -55,13 +55,15 @@ Run from `client/`:
 - `static/theme.js`: the appearance, applied before the first paint.
 - `src/routes/`: the screens (`+layout.svelte` holds the sign-in redirects, the
   navigation, the event stream and the messages, `pair/` the pairing page,
-  `inbox/` the list of mails, `settings/` the settings and the IMAP form,
+  `inbox/` the list of mails, `statistics/` the statistics, `settings/` the settings and the IMAP form,
   `accounts/oauth/` the end of a consent).
 - `src/lib/ui/`: the tokens, the base styles and the components.
 - `src/lib/theme/`: typed access to `static/theme.js`.
 - `src/lib/nav/`: the navigation, and the title of the tab with its unread count.
 - `src/lib/home/`: the filters of each number of Home, what loads them, what the
   sentence and the warnings may say, the screen.
+- `src/lib/statistics/`: the filters of each number of Statistics, what loads them,
+  the chart, the section about Claude.
 - `src/lib/accounts/`: starts a consent, follows the removals to their end,
   the rules of the IMAP form.
 - `src/lib/inbox/`: the filters and their address, the list and how it follows
@@ -75,7 +77,8 @@ Run from `client/`:
   the screens.
 - `src/lib/status/`: keeps the job, device and account lists right while a load
   and the event stream race (drops older responses, replays the events a load
-  missed), and follows a job to its end (`follow-job.ts`).
+  missed), follows a job to its end (`follow-job.ts`), and gives a screen loaded
+  whole what keeps it right (`live.svelte.ts`).
 
 ## Components and appearance
 
@@ -152,6 +155,23 @@ of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
   page of a paired browser. A page sets its title with
   `src/lib/nav/PageTitle.svelte`, never with a `<title>` of its own.
 
+## Statistics
+
+`/statistics`, opened from the end of Home, which stays the current entry of the
+navigation.
+
+- **A number and its list**, as on Home: `src/lib/statistics/numbers.ts` gives the
+  filters. The chart is one count for each of the seven days of the device, so its
+  numbers are those of the list, clock changes included.
+- **The chart.** Choosing a day narrows the list below to it. That list is the
+  legend and the text version: the user picks the colours of the tags, which may
+  look alike, and a finger opens no tooltip.
+- **Senders.** Their address is always shown: a name proves nothing.
+- **Claude.** What the month cost in dollars, or how much of the subscription is
+  used, which the server knows only once a mail was sorted since its start.
+- **Freshness.** `createLiveScreen` (`src/lib/status/live.svelte.ts`), shared with
+  Home.
+
 ## Inbox
 
 - **Panes.** From 900 px, the list and the open mail are side by side and scroll
@@ -176,6 +196,7 @@ of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
   | `is`                       | `unread`, `locked`, `gone`, `phishing`, `tagged`, `sort_failed`                 |
   | `tag`, `untagged`          | the key of a tag; `1` for mails without a tag                                   |
   | `account`                  | an account id                                                                   |
+  | `sender`                   | one exact address                                                               |
   | `date`, or `from` and `to` | `today`, `2d`, `7d`, `30d`; days such as `2026-12-24`, both included            |
   | `spam`                     | `shown`                                                                         |
 

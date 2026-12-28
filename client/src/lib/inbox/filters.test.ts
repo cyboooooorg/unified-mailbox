@@ -37,6 +37,7 @@ describe('the URL', () => {
 		['?is=phishing&is=tagged&is=sort_failed', { states: ['phishing', 'tagged', 'sort_failed'] }],
 		['?tag=work&tag=none&untagged=1', { tags: ['work', 'none'], untagged: true }],
 		['?account=2&account=5', { accounts: [2, 5] }],
+		['?sender=news%2Ba%40example.com', { sender: 'news+a@example.com' }],
 		['?date=2d', { period: { last: '2d' } }],
 		['?date=7d', { period: { last: '7d' } }],
 		['?from=2026-12-01', { period: { from: '2026-12-01', to: null } }],
@@ -61,6 +62,10 @@ describe('the URL', () => {
 		'untagged=true',
 		'account=abc',
 		'account=-1',
+		'sender=',
+		'sender=nobody',
+		'sender=a@b@example.com',
+		'sender=a b@example.com',
 		'date=toString',
 		'from=2026-02-31',
 		'to=yesterday',
@@ -232,4 +237,12 @@ describe('the folder tree', () => {
 		const order = folderTree(paths).map((node) => node.path);
 		expect(folderTree([...paths].reverse()).map((node) => node.path)).toEqual(order);
 	});
+});
+
+it('asks for a sender whatever the case, with a chip that can go', () => {
+	const of = parse('sender=News@Example.com');
+	expect(of.sender).toBe('news@example.com');
+	expect(toQuery(of, noon)).toMatchObject({ sender: 'news@example.com' });
+	expect(chip(of, 'sender').without).toEqual(START);
+	expect(toQuery(START, noon)).not.toHaveProperty('sender');
 });

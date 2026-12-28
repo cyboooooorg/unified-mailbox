@@ -1,4 +1,5 @@
 import type { components } from '../api/schema';
+import { withoutBidi } from '../i18n/bidi';
 import { formatDate } from '../i18n/format';
 import type { Language } from '../i18n/locale.svelte';
 import { m } from '#lib/paraglide/messages.js';
@@ -86,6 +87,8 @@ export function chipName(
 			return m.filters_untagged();
 		case 'account':
 			return email(chip.id);
+		case 'sender':
+			return m.filters_sender({ address: withoutBidi(chip.address) });
 		case 'period':
 			return periodName(chip.period, known.language);
 	}

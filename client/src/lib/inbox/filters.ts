@@ -33,6 +33,8 @@ export interface Filters {
 	/** The mails without a tag, which add to those of the tags. */
 	untagged: boolean;
 	accounts: number[];
+	/** One address, in lower case. */
+	sender: string | null;
 	period: Period | null;
 	/** What the user wants; see `hidesSpam`. */
 	spamHidden: boolean;
@@ -46,6 +48,7 @@ export const START: Filters = {
 	tags: [],
 	untagged: false,
 	accounts: [],
+	sender: null,
 	period: null,
 	spamHidden: true
 };
@@ -74,6 +77,12 @@ const positive = (value: string): number | null => {
 	const id = /^[1-9]\d{0,14}$/.test(value) ? Number(value) : null;
 	return id;
 };
+
+/** What the server takes for an address. */
+function parseSender(value: string | null): string | null {
+	const address = value?.trim().toLowerCase() ?? '';
+	return /^[^\s@]+@[^\s@]+$/.test(address) ? address : null;
+}
 
 function parseFolder(value: string): Folder | null {
 	const at = value.indexOf(':');
@@ -129,6 +138,7 @@ export function parseFilters(search: URLSearchParams): Filters {
 				.map(positive)
 				.filter((id) => id !== null)
 		),
+		sender: parseSender(search.get('sender')),
 		period: parsePeriod(search),
 		spamHidden: search.get('spam') !== 'shown'
 	};
@@ -150,6 +160,7 @@ export function toSearch(filters: Filters): string {
 	for (const tag of filters.tags) search.append('tag', tag);
 	if (filters.untagged) search.set('untagged', '1');
 	for (const account of filters.accounts) search.append('account', String(account));
+	if (filters.sender) search.set('sender', filters.sender);
 	if (period && 'last' in period) search.set('date', period.last);
 	else if (period) {
 		if (period.from) search.set('from', period.from);
@@ -171,6 +182,7 @@ export function toQuery(filters: Filters, now: Date): MailQuery {
 	if (filters.tags.length > 0) query.tag = filters.tags;
 	if (filters.untagged) query.untagged = true;
 	if (filters.accounts.length > 0) query.account_id = filters.accounts;
+	if (filters.sender) query.sender = filters.sender;
 	if (hidesSpam(filters)) query.hide_spam = true;
 	const { period } = filters;
 	if (period && 'last' in period) {
@@ -202,6 +214,7 @@ export type Chip = { without: Filters | null } & (
 	| { kind: 'tag'; key: string }
 	| { kind: 'untagged' }
 	| { kind: 'account'; id: number }
+	| { kind: 'sender'; address: string }
 	| { kind: 'period'; period: Period }
 );
 
@@ -232,6 +245,13 @@ export function chipsOf(filters: Filters): Chip[] {
 	for (const id of filters.accounts) {
 		const accounts = drop(filters.accounts, id);
 		chips.push({ kind: 'account', id, without: without({ accounts }) });
+	}
+	if (filters.sender) {
+		chips.push({
+			kind: 'sender',
+			address: filters.sender,
+			without: without({ sender: null })
+		});
 	}
 	if (filters.period) {
 		chips.push({ kind: 'period', period: filters.period, without: without({ period: null }) });

@@ -8,16 +8,20 @@
 	import { IconButton } from '../ui';
 
 	interface Props {
-		items: { href: string; label: string; icon: Component<{ size?: number }> }[];
+		items: { href: string; label: string; icon: Component<{ size?: number }>; owns?: string }[];
 		/** The path of the page on screen. */
 		current: string;
 	}
 
 	let { items, current }: Props = $props();
 
-	/** A page under an item belongs to it, without being its page. */
-	const ariaCurrent = (href: string) =>
-		href === current ? 'page' : current.startsWith(`${href}/`) ? 'true' : undefined;
+	/** A page under an item, or the one it `owns`, belongs to it without being its page. */
+	const ariaCurrent = (href: string, owns?: string) =>
+		href === current
+			? 'page'
+			: current.startsWith(`${href}/`) || current === owns
+				? 'true'
+				: undefined;
 
 	const other = $derived(theme.resolvedMode === 'dark' ? 'light' : 'dark');
 </script>
@@ -26,11 +30,11 @@
 	<span class="name">{m.app_title()}</span>
 	<nav aria-label={m.nav_label()}>
 		<ul>
-			{#each items as { href, label, icon: Icon } (href)}
+			{#each items as { href, label, icon: Icon, owns } (href)}
 				<li>
 					<!-- A fixed app path: there is nothing to resolve against a base. -->
 					<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
-					<a {href} aria-current={ariaCurrent(href)}>
+					<a {href} aria-current={ariaCurrent(href, owns)}>
 						<Icon size={19} />
 						<span>{label}</span>
 					</a>

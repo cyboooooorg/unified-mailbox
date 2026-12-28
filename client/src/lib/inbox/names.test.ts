@@ -47,3 +47,8 @@ it('names the account of a folder only when there are several', () => {
 		'Home (ann@example.com)'
 	);
 });
+
+it('names a sender without what turns the text around', () => {
+	const chip = { kind: 'sender' as const, address: 'news\u202e@example.com', without: null };
+	expect(chipName(chip, { tags: [], accounts: [], language: 'en' })).toBe('From news@example.com');
+});

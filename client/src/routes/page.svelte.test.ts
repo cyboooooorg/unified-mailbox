@@ -3,7 +3,7 @@ import { render } from 'vitest-browser-svelte';
 import { inventedMails, mailCounts, mailPage, tags as defaultTags } from '../../e2e/mails';
 import type { components } from '../lib/api/schema';
 import type { TokenStore } from '../lib/auth/token-store';
-import { GROUP_MS } from '../lib/home/grouped';
+import { GROUP_MS } from '../lib/status/grouped';
 import { locale } from '../lib/i18n/locale.svelte';
 import '../lib/ui/tokens.css';
 import Page from './+page.svelte';

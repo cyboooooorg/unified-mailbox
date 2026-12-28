@@ -5,7 +5,7 @@ import { text } from 'node:stream/consumers';
 import { extname, join, normalize } from 'node:path';
 import type { components } from '../src/lib/api/schema';
 import { DOCUMENT_HEADERS, documentOf, factsOf, IMAGE_HEADERS, png, viewOf } from './contents';
-import { folders, inventedMails, mailCounts, mailPage, tags } from './mails';
+import { folders, inventedMails, mailCounts, mailPage, mailSenders, tags } from './mails';
 
 type Schemas = components['schemas'];
 
@@ -94,12 +94,29 @@ const sync: Schemas['SyncStatusDto'] = {
 	waiting: 3
 };
 const classifier: Schemas['ClassifierStatusDto'] = {
+	engine: 'claude_code',
+	model: 'claude-haiku-5-5',
 	budget_nanodollars: null,
 	month: '2026-01',
 	paused_until: null,
 	reached: false,
 	spent_nanodollars: 0,
-	warned: false
+	warned: false,
+	usage: {
+		observed_at: new Date(Date.now() - 4 * 60_000).toISOString(),
+		windows: [
+			{
+				window: 'five_hour',
+				utilization: 0.13,
+				resets_at: new Date(Date.now() + 2 * 3_600_000).toISOString()
+			},
+			{
+				window: 'seven_day',
+				utilization: 0.71,
+				resets_at: new Date(Date.now() + 3 * 86_400_000).toISOString()
+			}
+		]
+	}
 };
 const language: Schemas['LanguageSettingDto'] = { language: null };
 const pairing: Schemas['PairingResponse'] = { device_id: 1, token: 'invented-token' };
@@ -170,6 +187,7 @@ export async function serve(
 	const inbox: Record<string, (body: unknown, query: URLSearchParams) => [number, unknown]> = {
 		'GET /api/v1/mails': (_, query) => [200, mailPage(mails, query)],
 		'GET /api/v1/mails/counts': (_, query) => [200, mailCounts(mails, query)],
+		'GET /api/v1/mails/senders': (_, query) => [200, mailSenders(mails, query)],
 		'POST /api/v1/mails/read': (body) => {
 			const { ids, read } = body as Schemas['MarkManyReadRequest'];
 			mark(ids, read);

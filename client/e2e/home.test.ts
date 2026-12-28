@@ -24,7 +24,9 @@ eachBrowser(
 	async ({ page, violations, expect }) => {
 		await open(page, 1100);
 		// The links that say a number: not a mail, nor an account to reconnect.
-		const numbers = page.locator('main a:not([href*="mail="]):not([href="/settings"])');
+		const numbers = page.locator(
+			'main a:not([href*="mail="]):not([href="/settings"]):not([href="/statistics"])'
+		);
 		const count = await numbers.count();
 		const links = await numbers.evaluateAll((all) =>
 			all.map((link) => link.getAttribute('href')!.replace('/inbox', ''))

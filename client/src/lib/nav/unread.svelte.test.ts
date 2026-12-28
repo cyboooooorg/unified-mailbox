@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
-import { GROUP_MS } from '../home/grouped';
+import { GROUP_MS } from '../status/grouped';
 import { locale } from '../i18n/locale.svelte';
 import PageTitle from './PageTitle.svelte';
 import { unread } from './unread.svelte';

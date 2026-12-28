@@ -1,0 +1,341 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { render } from 'vitest-browser-svelte';
+import { inventedMails, mailCounts, mailSenders, tags as defaultTags } from '../../../e2e/mails';
+import type { components } from '../../lib/api/schema';
+import type { TokenStore } from '../../lib/auth/token-store';
+import { locale } from '../../lib/i18n/locale.svelte';
+import { GROUP_MS } from '../../lib/status/grouped';
+import '../../lib/ui/tokens.css';
+import '../../lib/ui/base.css';
+import Page from './+page.svelte';
+
+type Schemas = components['schemas'];
+type Query = Record<string, string | number | boolean | string[]>;
+
+const mocks = vi.hoisted(() => ({
+	get: vi.fn(),
+	stream: {} as { onEvent(event: unknown): void; onState(state: string): void }
+}));
+vi.mock('../../lib/api/app', () => ({ api: { GET: mocks.get } }));
+vi.mock('../../lib/nav/unread.svelte', () => ({ unread: { count: null } }));
+// The real hub, on a stream the test drives.
+vi.mock('../../lib/events/hub.svelte', async (original) => {
+	const { createEventHub } = await original<typeof import('../../lib/events/hub.svelte')>();
+	const events = createEventHub((options) => {
+		Object.assign(mocks.stream, options);
+		return new Promise(() => {});
+	});
+	events.start({ tokens: {} as TokenStore, onUnauthorized: () => {} });
+	return { events };
+});
+
+const NOW = new Date(2026, 11, 29, 12, 0);
+const at = (day: number, hour = 9) => new Date(2026, 11, day, hour).toISOString();
+
+const api: Schemas['ClassifierStatusDto'] = {
+	engine: 'api',
+	model: 'claude-haiku-5-5',
+	month: '2026-12',
+	spent_nanodollars: 1_240_000_000,
+	budget_nanodollars: null,
+	warned: false,
+	reached: false,
+	paused_until: null,
+	usage: null
+};
+const window = (window: Schemas['UsageWindowKindDto'], utilization: number, resets_at: string) => ({
+	window,
+	utilization,
+	resets_at
+});
+
+let mails: Schemas['MailDto'][];
+let accounts: unknown[];
+let tags: Schemas['TagDto'][];
+let claude: Schemas['ClassifierStatusDto'];
+let failing: string | null;
+
+const mail = (over: Partial<Schemas['MailDto']>) => ({ ...inventedMails(0)[1], ...over });
+
+beforeEach(() => {
+	vi.useFakeTimers({
+		toFake: ['Date', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'],
+		now: NOW
+	});
+	locale.set('en');
+	// Two days with mails, a tag deleted since, a mail that was not sorted.
+	mails = [
+		mail({ received_at: at(29), tag: 'work', is_read: false }),
+		mail({ received_at: at(29, 8), tag: 'gone-tag', is_read: true }),
+		mail({ received_at: at(27), tag: 'work', account_id: 2, is_read: false }),
+		mail({ received_at: at(27, 8), tag: null, is_read: true, sender: 'shop@example.org' }),
+		mail({ received_at: at(26), tag: 'spam', location: 'junk' }),
+		mail({ received_at: at(10), tag: 'personal', is_read: true })
+	];
+	accounts = [
+		{ id: 1, email: 'ann@example.com' },
+		{ id: 2, email: 'ann@example.org' },
+		{ id: 3, email: 'ann@example.net' }
+	];
+	tags = defaultTags;
+	claude = api;
+	failing = null;
+	mocks.stream.onState('connected');
+	mocks.get.mockReset().mockImplementation((path: string, init?: { params: { query: Query } }) => {
+		const query = new URLSearchParams(
+			Object.entries(init?.params.query ?? {}).flatMap(([key, value]) =>
+				[value].flat().map((one) => [key, String(one)])
+			)
+		);
+		const answers: Record<string, () => unknown> = {
+			'/api/v1/accounts': () => ({ accounts, connectable: [] }),
+			'/api/v1/tags': () => tags,
+			'/api/v1/classifier/status': () => claude,
+			'/api/v1/mails/counts': () => mailCounts(mails, query),
+			'/api/v1/mails/senders': () => mailSenders(mails, query)
+		};
+		return Promise.resolve({ data: path === failing ? undefined : answers[path]() });
+	});
+});
+afterEach(() => vi.useRealTimers());
+
+type Screen = Awaited<ReturnType<typeof render>>;
+/** The rows of a section: what they say, and what they open. */
+const rows = (screen: Screen, title: string) =>
+	screen
+		.getByRole('region', { name: title })
+		.getByRole('listitem')
+		.elements()
+		.map((row) => [
+			row.textContent!.replace(/\s+/g, ' ').trim(),
+			row.querySelector('a')?.getAttribute('href') ?? null
+		]);
+const WEEK = 'Received, last 7 days';
+
+describe('the seven days', () => {
+	it('are columns, then a list that names each tag, the deleted one by its key', async () => {
+		const screen = await render(Page);
+		const day = screen.getByRole('button', { name: /mail/ });
+		await expect.element(day.last()).toHaveAccessibleName('Tuesday, December 29, 2 mails');
+		expect(day.elements().map((one) => one.getAttribute('aria-label'))).toEqual([
+			'Wednesday, December 23, 0 mails',
+			'Thursday, December 24, 0 mails',
+			'Friday, December 25, 0 mails',
+			'Saturday, December 26, 0 mails',
+			'Sunday, December 27, 2 mails',
+			'Monday, December 28, 0 mails',
+			'Tuesday, December 29, 2 mails'
+		]);
+		expect(rows(screen, WEEK)).toEqual([
+			['Work 2', '/inbox?in=everywhere&tag=work&date=7d'],
+			['gone-tag 1', '/inbox?in=everywhere&tag=gone-tag&date=7d'],
+			['Not sorted 1', '/inbox?in=everywhere&untagged=1&date=7d']
+		]);
+		await expect
+			.element(screen.getByRole('link', { name: '4 mails' }))
+			.toHaveAttribute('href', '/inbox?in=everywhere&date=7d');
+	});
+
+	it('narrow the list to the day chosen, until it is chosen again', async () => {
+		const screen = await render(Page);
+		const sunday = screen.getByRole('button', { name: /Sunday/ });
+		await sunday.click();
+		await expect.element(sunday).toHaveAttribute('aria-pressed', 'true');
+		const only = 'from=2026-12-27&to=2026-12-27';
+		expect(rows(screen, WEEK)).toEqual([
+			['Work 1', `/inbox?in=everywhere&tag=work&${only}`],
+			['Not sorted 1', `/inbox?in=everywhere&untagged=1&${only}`]
+		]);
+		await expect
+			.element(screen.getByRole('link', { name: '2 mails' }))
+			.toHaveAttribute('href', `/inbox?in=everywhere&${only}`);
+		await sunday.click();
+		await expect.element(sunday).toHaveAttribute('aria-pressed', 'false');
+		expect(rows(screen, WEEK)).toHaveLength(3);
+	});
+
+	it('say that a day is empty, without a link', async () => {
+		const screen = await render(Page);
+		await screen.getByRole('button', { name: /Monday/ }).click();
+		await expect
+			.element(screen.getByRole('status'))
+			.toMatchTextContent(/^Monday, December 28 0 mails$/);
+		expect(screen.getByRole('status').getByRole('link').elements()).toHaveLength(0);
+		expect(rows(screen, WEEK)).toEqual([]);
+	});
+
+	it('draw each column to scale, its tags in their order from the bottom', async () => {
+		mails = [
+			mail({ received_at: at(29), tag: null }),
+			mail({ received_at: at(29), tag: 'gone-tag' }),
+			mail({ received_at: at(29), tag: 'newsletter' }),
+			mail({ received_at: at(29), tag: 'work' }),
+			mail({ received_at: at(28), tag: 'work' }),
+			mail({ received_at: at(28), tag: 'work' })
+		];
+		const screen = await render(Page);
+		const today = screen.getByRole('button', { name: /Tuesday/ });
+		await expect.element(today).toBeInTheDocument();
+		const column = (button: typeof today) =>
+			button.element().querySelector<HTMLElement>('.column')!;
+		const high = column(today).getBoundingClientRect().height;
+		const half = column(screen.getByRole('button', { name: /Monday/ })).getBoundingClientRect();
+		expect(half.height / high).toBeCloseTo(0.5, 1);
+		const parts = [...column(today).children] as HTMLElement[];
+		const mute = 'var(--mute)';
+		const color = (key: string) => defaultTags.find((tag) => tag.key === key)!.color;
+		expect(parts.map((part) => part.style.getPropertyValue('--tag'))).toEqual([
+			color('work'),
+			color('newsletter'),
+			mute,
+			mute
+		]);
+		const [first, second] = parts.map((part) => part.getBoundingClientRect());
+		expect(first.top).toBeGreaterThan(second.bottom);
+	});
+
+	it('say it when no mail came', async () => {
+		mails = [];
+		const screen = await render(Page);
+		await expect.element(screen.getByText('No mail received in the last 7 days.')).toBeVisible();
+		await expect.element(screen.getByText('No mail received in the last 30 days.')).toBeVisible();
+		expect(screen.getByRole('button').elements()).toHaveLength(0);
+	});
+});
+
+it('gives the other numbers with their links, and none to a zero', async () => {
+	const screen = await render(Page);
+	await expect.element(screen.getByText('ann@example.net')).toBeVisible();
+	expect(rows(screen, 'Unread in the inbox')).toEqual([
+		['ann@example.com 1', '/inbox?is=unread&account=1'],
+		['ann@example.org 1', '/inbox?is=unread&account=2'],
+		['ann@example.net 0', null]
+	]);
+	expect(rows(screen, 'Set aside, last 7 days')).toEqual([
+		['Spam 1', '/inbox?in=inbox&in=junk&tag=spam&date=7d'],
+		['Look like phishing 0', null]
+	]);
+	expect(rows(screen, 'Sorted without you, last 30 days')).toEqual([
+		['Mails with a tag 4', '/inbox?in=everywhere&is=tagged&date=30d']
+	]);
+});
+
+it('names the senders, their address always there, and asks for ten', async () => {
+	mails = [
+		mail({ received_at: at(29), sender: 'a@example.com', sender_name: 'Bank\u202e' }),
+		mail({ received_at: at(28), sender: 'a@example.com', sender_name: 'Old name' }),
+		mail({ received_at: at(28), sender: 'b@example.com', sender_name: null })
+	];
+	const screen = await render(Page);
+	await expect.element(screen.getByText('Bank')).toBeVisible();
+	expect(rows(screen, 'Top senders, last 30 days')).toEqual([
+		['Bank a@example.com 2', '/inbox?in=everywhere&sender=a%40example.com&date=30d'],
+		['b@example.com 1', '/inbox?in=everywhere&sender=b%40example.com&date=30d']
+	]);
+	const asked = mocks.get.mock.calls.find(([path]) => path === '/api/v1/mails/senders');
+	expect(asked![1].params.query).toMatchObject({ limit: 10, hide_spam: true });
+});
+
+describe('Claude', () => {
+	const section = (screen: Screen) => screen.getByRole('region', { name: 'Claude' });
+
+	it('through the API is what the month cost', async () => {
+		const screen = await render(Page);
+		await expect
+			.element(section(screen))
+			.toMatchTextContent(
+				/Claude Haiku 5\.5, through the API Spent in December 2026 \(UTC\) \$1\.24 No budget set/
+			);
+	});
+
+	it('has a budget, that may be spent, and a pause', async () => {
+		claude = {
+			...api,
+			spent_nanodollars: 5_000_000_000,
+			budget_nanodollars: 5_000_000_000,
+			reached: true,
+			paused_until: at(29, 14)
+		};
+		const screen = await render(Page);
+		await expect.element(section(screen)).toMatchTextContent(/Of a budget of \$5\.00/);
+		await expect.element(section(screen)).toMatchTextContent(/Paused until 02:00 PM\./);
+		await expect.element(section(screen)).toMatchTextContent(/The budget is spent/);
+	});
+
+	it('with a subscription is the use of its limits, without a cost', async () => {
+		claude = {
+			...api,
+			engine: 'claude_code',
+			spent_nanodollars: 0,
+			usage: {
+				observed_at: at(29, 11),
+				windows: [window('five_hour', 0.13, at(29, 14)), window('seven_day', 1.02, at(31))]
+			}
+		};
+		const screen = await render(Page);
+		await expect
+			.element(section(screen))
+			.toMatchTextContent(
+				/with a Claude subscription 5-hour limit 13% Starts again: 02:00 PM\s*Weekly limit 102% Starts again: Thursday, December 31.* As told with the last mail sorted: 11:00 AM\.$/
+			);
+		// Past the limit, the bar is full.
+		const used = [...section(screen).element().querySelectorAll('.used')];
+		const track = used[1].parentElement!.clientWidth;
+		expect(used[0].getBoundingClientRect().width / track).toBeCloseTo(0.13, 1);
+		expect(used[1].getBoundingClientRect().width).toBeCloseTo(track, 0);
+
+		// The period of five hours ends while the page is open.
+		await vi.advanceTimersByTimeAsync(3 * 3_600_000);
+		await expect.element(section(screen)).not.toMatchTextContent(/5-hour limit/);
+	});
+
+	it('with a subscription may be unknown, and still shows what the API cost', async () => {
+		claude = { ...api, engine: 'claude_code' };
+		const screen = await render(Page);
+		await expect
+			.element(section(screen))
+			.toMatchTextContent(/known after the next sorted mail\..*Spent in December 2026.*\$1\.24/);
+	});
+});
+
+describe('loading', () => {
+	it.each([
+		'/api/v1/accounts',
+		'/api/v1/tags',
+		'/api/v1/classifier/status',
+		'/api/v1/mails/counts',
+		'/api/v1/mails/senders'
+	])('without %s shows no number, then all of them', async (path) => {
+		failing = path;
+		const screen = await render(Page);
+		await expect.element(screen.getByText('The statistics could not be loaded.')).toBeVisible();
+		expect(screen.getByRole('region').elements()).toHaveLength(0);
+		failing = null;
+		await screen.getByRole('button', { name: 'Try again' }).click();
+		await expect.element(screen.getByRole('region', { name: WEEK })).toBeVisible();
+		expect(screen.getByText('The statistics could not be loaded.').elements()).toHaveLength(0);
+	});
+
+	it('follows the mails, and keeps the numbers when it fails', async () => {
+		const screen = await render(Page);
+		await expect.element(screen.getByRole('link', { name: '4 mails' })).toBeVisible();
+		mails = [...mails, mail({ received_at: at(29, 11), tag: 'work' })];
+		mocks.stream.onEvent({ type: 'mails_changed' });
+		await vi.advanceTimersByTimeAsync(GROUP_MS);
+		await expect.element(screen.getByRole('link', { name: '5 mails' })).toBeVisible();
+		failing = '/api/v1/tags';
+		mocks.stream.onEvent({ type: 'tags_changed' });
+		await vi.advanceTimersByTimeAsync(GROUP_MS);
+		await expect.element(screen.getByText(/may be out of date/)).toBeVisible();
+		await expect.element(screen.getByRole('link', { name: '5 mails' })).toBeVisible();
+	});
+
+	it('invites to connect an account when there is none', async () => {
+		accounts = [];
+		const screen = await render(Page);
+		await expect
+			.element(screen.getByRole('link', { name: 'Connect one in Settings' }))
+			.toHaveAttribute('href', '/settings');
+		expect(screen.getByRole('region').elements()).toHaveLength(0);
+	});
+});
