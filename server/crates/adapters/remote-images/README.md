@@ -55,12 +55,14 @@ in the 15 seconds.
 - Redirects are followed by hand: each address goes through the same checks.
 - The proxy of the environment is ignored, since it would resolve the names
   itself.
+- The lookup of a name cannot be cancelled: its thread may outlive the delays
+  of the request.
 
 None of this can be turned off: what the tests need to reach a local server
 exists under `cfg(test)` only.
 
 A public address that leads back to the owner's own network cannot be told
-apart.
+apart (issue #221).
 
 ## Privacy
 

@@ -281,8 +281,8 @@ mail is written by a stranger, so each address is hostile:
   its addresses is not public. Refused: loopback, private, link-local (cloud
   metadata included), shared `100.64.0.0/10` (**Tailscale**), unique local IPv6
   `fc00::/7` (Tailscale and Docker), multicast, reserved, documentation and
-  unspecified ranges, and IPv6 forms that hold an IPv4 address (mapped,
-  NAT64, 6to4, Teredo).
+  unspecified ranges, and IPv6 forms that hold an IPv4 address (mapped, the
+  well-known NAT64 prefixes, 6to4, Teredo).
 - **No second resolution:** the connection goes to the address that was
   checked, so a name that changes its answer in between (DNS rebinding) gains
   nothing. An address written as an IP goes through the same check: HTTP
