@@ -8,10 +8,10 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
-use domain::{AccountId, Category, FolderPath, Location, MailId, TagKey};
+use domain::{AccountId, Category, EmailAddress, FolderPath, Location, MailId, TagKey};
 use ports::{
     MAIL_PAGE_DEFAULT, MAIL_PAGE_MAX, MailCounts, MailFolder, MailListPage, MailListQuery,
-    MailPosition, MailSummary, TagCount, TagFilter,
+    MailPosition, MailSummary, SenderCount, TagCount, TagFilter,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -282,6 +282,38 @@ impl From<MailCounts> for MailCountsDto {
     }
 }
 
+/// The mails of one address.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SenderCountDto {
+    pub address: String,
+    /// The name on the newest of these mails; null when it has none.
+    #[schema(required = true)]
+    pub name: Option<String>,
+    pub count: u64,
+}
+
+/// Who sent the mails that match.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MailSendersDto {
+    /// Most mails first, then by address.
+    pub senders: Vec<SenderCountDto>,
+}
+
+impl From<Vec<SenderCount>> for MailSendersDto {
+    fn from(senders: Vec<SenderCount>) -> Self {
+        MailSendersDto {
+            senders: senders
+                .into_iter()
+                .map(|sender| SenderCountDto {
+                    address: sender.address.as_str().to_owned(),
+                    name: sender.name,
+                    count: sender.count,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// A position as the opaque `before`: milliseconds, then the id.
 fn cursor(position: MailPosition) -> String {
     format!(
@@ -353,6 +385,8 @@ pub struct MailQueryDto {
     /// old to be sorted is not one of them.
     #[serde(default)]
     pub sort_failed: bool,
+    /// Only the mails of this address, whatever the case.
+    pub sender: Option<String>,
     /// Received at or after this time (RFC 3339).
     pub since: Option<DateTime<Utc>>,
     /// Received before this time (RFC 3339), excluded.
@@ -399,6 +433,12 @@ impl MailQueryDto {
             phishing: self.phishing,
             tagged: self.tagged,
             sort_failed: self.sort_failed,
+            sender: self
+                .sender
+                .map(|raw| {
+                    EmailAddress::parse(&raw).map_err(|_| invalid("sender must be an address"))
+                })
+                .transpose()?,
             since: self.since,
             until: self.until,
             before: self
@@ -416,7 +456,7 @@ impl MailQueryDto {
     responses(
         (status = 200, description = "A page of the mails that match", body = MailPageDto),
         (status = 401, description = "Missing or invalid token", body = ErrorBody),
-        (status = 422, description = "Unknown location, malformed folder, tag, date or cursor, or `limit` outside 1..200", body = ErrorBody),
+        (status = 422, description = "Unknown location, malformed folder, tag, sender, date or cursor, or `limit` outside 1..200", body = ErrorBody),
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn list_mails(
@@ -445,6 +485,26 @@ async fn count_mails(
 ) -> Result<Json<MailCountsDto>, ApiError> {
     let counts = state.count_mails.execute(query.into_query()?).await?;
     Ok(Json(counts.into()))
+}
+
+/// Counts the mails that `GET /mails` lists for the same filters, on every
+/// page, by sender. `limit` is how many senders (`before` changes nothing);
+/// the mails without a sender are left out.
+#[utoipa::path(get, path = "/mails/senders", operation_id = "count_senders",
+    params(MailQueryDto),
+    responses(
+        (status = 200, description = "The senders with the most mails", body = MailSendersDto),
+        (status = 401, description = "Missing or invalid token", body = ErrorBody),
+        (status = 422, description = "As for `GET /mails`", body = ErrorBody),
+        (status = 500, description = "Internal error", body = ErrorBody),
+    ))]
+async fn count_senders(
+    _: CurrentDevice,
+    State(state): State<AppState>,
+    ApiQueryMany(query): ApiQueryMany<MailQueryDto>,
+) -> Result<Json<MailSendersDto>, ApiError> {
+    let senders = state.count_senders.execute(query.into_query()?).await?;
+    Ok(Json(senders.into()))
 }
 
 /// Reads one mail: its facts and its stored text.
@@ -603,6 +663,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_mails))
         .routes(routes!(count_mails))
+        .routes(routes!(count_senders))
         .routes(routes!(get_mail))
         .routes(routes!(list_mail_folders))
         .routes(routes!(mark_mail_read))

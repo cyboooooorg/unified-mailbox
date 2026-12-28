@@ -11,7 +11,7 @@ use domain::backoff::{next_delay, pause_end};
 use domain::{Budget, BudgetAlert, Cost, Event, Month};
 use ports::{
     Billing, Classifier, ClassifierError, ClassifierOutcome, ClassifierSpendRepository,
-    ClassifyRequest, Clock, EventBus, RepositoryError,
+    ClassifyRequest, Clock, EventBus, RepositoryError, SubscriptionUsage,
 };
 use tracing::{error, info, warn};
 
@@ -153,6 +153,15 @@ impl ClassifierGate {
             permanent: state.permanent,
             detail: state.detail.clone(),
         })
+    }
+
+    /// The use of the subscription, without the periods that ended: their
+    /// use is unknown until the next call. `None` when none is left.
+    pub fn subscription_usage(&self) -> Option<SubscriptionUsage> {
+        let now = self.clock.now();
+        let mut usage = self.classifier.subscription_usage()?;
+        usage.windows.retain(|window| window.resets_at > now);
+        (!usage.windows.is_empty()).then_some(usage)
     }
 
     pub fn budget(&self) -> Budget {

@@ -437,6 +437,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mails/senders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Counts the mails that `GET /mails` lists for the same filters, on every
+         *     page, by sender. `limit` is how many senders (`before` changes nothing);
+         *     the mails without a sender are left out.
+         */
+        get: operations["count_senders"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mails/{id}": {
         parameters: {
             query?: never;
@@ -925,6 +946,12 @@ export interface components {
          * @enum {string}
          */
         BudgetAlertDto: "warning" | "reached";
+        /**
+         * @description How the classifier is reached: the API, billed by the token, or the
+         *     Claude Code CLI, billed to a subscription.
+         * @enum {string}
+         */
+        ClassifierEngineDto: "api" | "claude_code";
         /** @description This month's classifier spend and whether the classifier is paused. */
         ClassifierStatusDto: {
             /**
@@ -932,6 +959,9 @@ export interface components {
              * @description Always present, `null` when the budget is unlimited.
              */
             budget_nanodollars: number | null;
+            engine: components["schemas"]["ClassifierEngineDto"];
+            /** @description The configured model, such as `claude-haiku-5-5`. */
+            model: string;
             /** @description The UTC month the spend counts, such as `2026-12`. */
             month: string;
             /**
@@ -947,6 +977,16 @@ export interface components {
              * @description What the API calls cost this month, in nanodollars (1e-9 USD).
              */
             spent_nanodollars: number;
+            /**
+             * @description Always present, `null` while unknown: with `api`, and with
+             *     `claude_code` from a start of the server until a mail is sorted.
+             */
+            usage: null | {
+                /** Format: date-time */
+                observed_at: string;
+                /** @description The periods still running, the shortest first; at least one. */
+                windows: components["schemas"]["UsageWindowDto"][];
+            };
             /** @description The 80 % alert was raised this month. */
             warned: boolean;
         };
@@ -1348,6 +1388,11 @@ export interface components {
          * @enum {string}
          */
         MailScopeDto: "inbox" | "archive" | "junk" | "sent" | "trash";
+        /** @description Who sent the mails that match. */
+        MailSendersDto: {
+            /** @description Most mails first, then by address. */
+            senders: components["schemas"]["SenderCountDto"][];
+        };
         /** @description A mail ready to be shown as HTML. */
         MailViewDto: {
             /** @description Null when the mail has no HTML to show: show its text. */
@@ -1505,6 +1550,14 @@ export interface components {
              */
             sync_labels?: boolean;
         };
+        /** @description The mails of one address. */
+        SenderCountDto: {
+            address: string;
+            /** Format: int64 */
+            count: number;
+            /** @description The name on the newest of these mails; null when it has none. */
+            name: string | null;
+        };
         /** @description The pause to set. */
         SyncPausedDto: {
             paused: boolean;
@@ -1609,6 +1662,22 @@ export interface components {
          * @enum {string}
          */
         TrustedSenderSourceDto: "config" | "user";
+        /** @description How much of one period's limit is used. */
+        UsageWindowDto: {
+            /** Format: date-time */
+            resets_at: string;
+            /**
+             * Format: double
+             * @description 0 to 1, or more past the limit.
+             */
+            utilization: number;
+            window: components["schemas"]["UsageWindowKindDto"];
+        };
+        /**
+         * @description A period a subscription limits the use of.
+         * @enum {string}
+         */
+        UsageWindowKindDto: "five_hour" | "seven_day";
     };
     responses: never;
     parameters: never;
@@ -2617,6 +2686,8 @@ export interface operations {
                  *     old to be sorted is not one of them.
                  */
                 sort_failed?: boolean;
+                /** @description Only the mails of this address, whatever the case. */
+                sender?: string;
                 /** @description Received at or after this time (RFC 3339). */
                 since?: string;
                 /** @description Received before this time (RFC 3339), excluded. */
@@ -2650,7 +2721,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
-            /** @description Unknown location, malformed folder, tag, date or cursor, or `limit` outside 1..200 */
+            /** @description Unknown location, malformed folder, tag, sender, date or cursor, or `limit` outside 1..200 */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -2706,6 +2777,8 @@ export interface operations {
                  *     old to be sorted is not one of them.
                  */
                 sort_failed?: boolean;
+                /** @description Only the mails of this address, whatever the case. */
+                sender?: string;
                 /** @description Received at or after this time (RFC 3339). */
                 since?: string;
                 /** @description Received before this time (RFC 3339), excluded. */
@@ -2809,6 +2882,97 @@ export interface operations {
                 };
             };
             /** @description Malformed body, no mail, or more than 1,000 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    count_senders: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Without a `location` nor a `folder`: every place but the trash, the
+                 *     sent mails and the junk.
+                 */
+                location?: components["schemas"]["MailScopeDto"][];
+                /**
+                 * @description `<account id>:<path>`, as `GET /folders` gives them; subfolders are
+                 *     included, and the case is ignored.
+                 */
+                folder?: string[];
+                account_id?: number[];
+                /** @description Keys of tags. */
+                tag?: string[];
+                /** @description The mails that have no tag. */
+                untagged?: boolean;
+                /** @description Only the unread mails. */
+                unread?: boolean;
+                /** @description Only the locked mails. */
+                locked?: boolean;
+                /** @description Only the mails no longer found in their mailbox. */
+                gone?: boolean;
+                /** @description Leaves out the mails tagged `spam` or flagged as phishing. */
+                hide_spam?: boolean;
+                /** @description Only the mails flagged as phishing. */
+                phishing?: boolean;
+                /** @description Only the mails that have a tag. */
+                tagged?: boolean;
+                /**
+                 * @description Only the mails without a tag that could not be sorted: the
+                 *     classifier refused or failed, or its budget was spent. A mail too
+                 *     old to be sorted is not one of them.
+                 */
+                sort_failed?: boolean;
+                /** @description Only the mails of this address, whatever the case. */
+                sender?: string;
+                /** @description Received at or after this time (RFC 3339). */
+                since?: string;
+                /** @description Received before this time (RFC 3339), excluded. */
+                until?: string;
+                /** @description The `next_before` of the previous page. */
+                before?: string;
+                /** @description Page size, 1 to 200; 50 when absent. */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The senders with the most mails */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailSendersDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description As for `GET /mails` */
             422: {
                 headers: {
                     [name: string]: unknown;

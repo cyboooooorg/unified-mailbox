@@ -2,14 +2,17 @@
 //! for the CLI: no test runs the real CLI or reaches the network.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{TimeZone, Utc};
+use application::testing::FixedClock;
+use chrono::{DateTime, TimeZone, Utc};
 use classifier_prompt::{MaxBodyChars, output_schema, render, system_prompt};
 use claude_code::{ClaudeCodeClassifier, ClaudeCodeConfig, ClaudeModel, Effort};
 use domain::{EmailAddress, Language, default_tags};
 use ports::{
     Classifier, ClassifierError, ClassifierOutcome, ClassifyRequest, MailToClassify, Secret,
+    SubscriptionUsage, UsageWindow, UsageWindowKind,
 };
 use tempfile::TempDir;
 
@@ -61,8 +64,16 @@ fn home(stream: Option<&str>, files: &[(&str, &str)]) -> TempDir {
     dir
 }
 
+fn now() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 29, 9, 0, 0).unwrap()
+}
+
+fn classifier(config: ClaudeCodeConfig) -> ClaudeCodeClassifier {
+    ClaudeCodeClassifier::new(config, Arc::new(FixedClock::new(now())))
+}
+
 async fn classify(config: ClaudeCodeConfig) -> Result<ClassifierOutcome, ClassifierError> {
-    ClaudeCodeClassifier::new(config).classify(&request()).await
+    classifier(config).classify(&request()).await
 }
 
 fn read(home: &Path, name: &str) -> String {
@@ -243,9 +254,7 @@ async fn empty_tags_spawn_nothing() {
     let dir = home(Some(CLASSIFICATION), &[]);
     let mut request = request();
     request.tags.clear();
-    let result = ClaudeCodeClassifier::new(config(dir.path()))
-        .classify(&request)
-        .await;
+    let result = classifier(config(dir.path())).classify(&request).await;
     assert_eq!(
         result,
         Err(ClassifierError::Failed {
@@ -258,7 +267,7 @@ async fn empty_tags_spawn_nothing() {
 #[test]
 fn classifier_debug_hides_token() {
     let dir = tempfile::tempdir().unwrap();
-    let classifier = ClaudeCodeClassifier::new(config(dir.path()));
+    let classifier = classifier(config(dir.path()));
     let debug = format!("{classifier:?}");
     assert!(!debug.contains(TOKEN));
     assert!(debug.contains("claude-haiku-5-5"));
@@ -320,8 +329,83 @@ async fn child_that_never_reads_stdin_does_not_block() {
     request.mail.body = "\u{1D538}".repeat(50_000);
     assert_eq!(request.mail.body.len(), 200_000);
     let started = Instant::now();
-    let result = ClaudeCodeClassifier::new(config).classify(&request).await;
+    let result = classifier(config).classify(&request).await;
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(unavailable_detail(result), "claude_code_timeout");
     assert!(!alive(dir.path()));
+}
+
+fn window(kind: UsageWindowKind, utilization: f64, resets_at: i64) -> UsageWindow {
+    UsageWindow {
+        kind,
+        utilization,
+        resets_at: DateTime::from_timestamp(resets_at, 0).unwrap(),
+    }
+}
+
+/// The next run's stream, in place of the one before.
+fn stream(dir: &TempDir, stream: &str) {
+    std::fs::write(dir.path().join("stream.jsonl"), stream).unwrap();
+}
+
+#[tokio::test]
+async fn usage_is_that_of_the_last_runs() {
+    let dir = home(Some(CLASSIFICATION), &[]);
+    let classifier = classifier(config(dir.path()));
+    // This stream tells nothing.
+    classifier.classify(&request()).await.unwrap();
+    assert_eq!(classifier.subscription_usage(), None);
+
+    stream(
+        &dir,
+        include_str!("fixtures/cli_2_1_334_classification.jsonl"),
+    );
+    classifier.classify(&request()).await.unwrap();
+    let seven_day = window(UsageWindowKind::SevenDay, 0.71, 1_796_936_400);
+    assert_eq!(
+        classifier.subscription_usage(),
+        Some(SubscriptionUsage {
+            observed_at: now(),
+            windows: vec![
+                window(UsageWindowKind::FiveHour, 0.13, 1_796_730_600),
+                seven_day,
+            ],
+        })
+    );
+
+    // Only names the five hours: what is known of the week stays.
+    stream(
+        &dir,
+        include_str!("fixtures/warning_then_classification.jsonl"),
+    );
+    classifier.classify(&request()).await.unwrap();
+    let expected = [
+        window(UsageWindowKind::FiveHour, 0.9, 1_796_482_800),
+        seven_day,
+    ];
+    assert_eq!(classifier.subscription_usage().unwrap().windows, expected);
+
+    // A run that tells nothing forgets nothing.
+    stream(&dir, CLASSIFICATION);
+    classifier.classify(&request()).await.unwrap();
+    assert_eq!(classifier.subscription_usage().unwrap().windows, expected);
+}
+
+#[tokio::test]
+async fn usage_is_read_from_a_run_the_limit_stopped() {
+    let dir = home(
+        Some(concat!(
+            r#"{"type":"system","subtype":"init","apiKeySource":"none"}"#,
+            "\n",
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1796730600,"unifiedWindows":{"five_hour":{"utilization":1.02,"resetsAt":1796730600}}}}"#,
+            "\n",
+        )),
+        &[],
+    );
+    let classifier = classifier(config(dir.path()));
+    assert!(classifier.classify(&request()).await.is_err());
+    assert_eq!(
+        classifier.subscription_usage().unwrap().windows,
+        [window(UsageWindowKind::FiveHour, 1.02, 1_796_730_600)]
+    );
 }

@@ -120,6 +120,31 @@ pub enum ClassifierError {
     Failed { detail: String },
 }
 
+/// A period a subscription limits the use of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UsageWindowKind {
+    FiveHour,
+    SevenDay,
+}
+
+/// How much of one period's limit is used.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UsageWindow {
+    pub kind: UsageWindowKind,
+    /// 0 to 1, or more past the limit.
+    pub utilization: f64,
+    /// When the period ends and the use starts again from 0.
+    pub resets_at: DateTime<Utc>,
+}
+
+/// What the service last said of the subscription's use.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubscriptionUsage {
+    pub observed_at: DateTime<Utc>,
+    /// At most one for each kind, in the order of the kinds.
+    pub windows: Vec<UsageWindow>,
+}
+
 /// Classifies one mail. The code decides every action from the result;
 /// the model never triggers one.
 #[async_trait]
@@ -128,6 +153,13 @@ pub trait Classifier: Send + Sync {
         &self,
         request: &ClassifyRequest,
     ) -> Result<ClassifierOutcome, ClassifierError>;
+
+    /// The use of the subscription as the last calls told it, kept in
+    /// memory; it may hold periods that ended since. `None` until a call
+    /// tells it, and always for a service billed by the token.
+    fn subscription_usage(&self) -> Option<SubscriptionUsage> {
+        None
+    }
 }
 
 #[cfg(test)]

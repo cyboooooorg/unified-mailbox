@@ -4,12 +4,13 @@ use common::{Harness, at, harness, json, one_mail, pair, send, send_auth, send_w
 use domain::{AccountId, Category, EmailAddress, FolderPath, Location, MailId, TagKey};
 use ports::{
     MailCounts, MailDetail, MailFolder, MailListPage, MailListQuery, MailPosition,
-    MailProviderError, MailSummary, TagCount, TagFilter,
+    MailProviderError, MailSummary, SenderCount, TagCount, TagFilter,
 };
 use serde_json::json;
 
 const MAILS: &str = "/api/v1/mails";
 const COUNTS: &str = "/api/v1/mails/counts";
+const SENDERS: &str = "/api/v1/mails/senders";
 const FOLDERS: &str = "/api/v1/folders";
 
 fn summary() -> MailSummary {
@@ -45,7 +46,7 @@ async fn received(query: &str) -> MailListQuery {
 #[tokio::test]
 async fn the_routes_require_a_token() {
     let h = harness();
-    for uri in [MAILS, COUNTS, FOLDERS] {
+    for uri in [MAILS, COUNTS, SENDERS, FOLDERS] {
         assert_eq!(send(&h.router, "GET", uri).await.status(), 401, "{uri}");
     }
     assert!(h.mail_queries.queries().is_empty());
@@ -63,7 +64,7 @@ async fn every_parameter_reaches_the_query() {
     let query = received(
         "?location=inbox&location=trash&folder=2:Clients/Acme&folder=3:%C3%89t%C3%A9%3A%20100%25\
          &account_id=2&account_id=3&tag=work&tag=important&untagged=true&unread=true&locked=true\
-         &gone=true&hide_spam=true&phishing=true&tagged=true&sort_failed=true&since=2026-12-08T09:00:00Z&until=2026-12-08T10:00:00%2B01:00\
+         &gone=true&hide_spam=true&phishing=true&tagged=true&sort_failed=true&sender=News%2BA@Example.test&since=2026-12-08T09:00:00Z&until=2026-12-08T10:00:00%2B01:00\
          &limit=200",
     )
     .await;
@@ -83,6 +84,7 @@ async fn every_parameter_reaches_the_query() {
             phishing: true,
             tagged: true,
             sort_failed: true,
+            sender: Some(EmailAddress::parse("news+a@example.test").unwrap()),
             since: Some(at(0)),
             until: Some(at(0)),
             before: None,
@@ -155,13 +157,14 @@ async fn counts_take_the_filters_of_the_list() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;
     let filters = "location=inbox&unread=true&tag=work&tagged=true&since=2026-12-08T09:00:00Z";
-    for uri in [MAILS, COUNTS] {
+    for uri in [MAILS, COUNTS, SENDERS] {
         let res = send_auth(&h.router, "GET", &format!("{uri}?{filters}"), &token).await;
         assert_eq!(res.status(), 200, "{uri}");
     }
     let queries = h.mail_queries.queries();
     assert!(queries[0].tagged);
     assert_eq!(queries[0], queries[1]);
+    assert_eq!(queries[0], queries[2]);
 }
 
 #[tokio::test]
@@ -191,11 +194,37 @@ async fn counts_name_each_tag_and_null_for_none() {
 }
 
 #[tokio::test]
+async fn senders_carry_their_address_name_and_count() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let sender = |address, name: Option<&str>, count| SenderCount {
+        address: EmailAddress::parse(address).unwrap(),
+        name: name.map(str::to_owned),
+        count,
+    };
+    h.mail_queries.set_senders(vec![
+        sender("news@example.test", Some("Example News"), 41),
+        sender("shop@example.test", None, 2),
+    ]);
+    let res = send_auth(&h.router, "GET", &format!("{SENDERS}?limit=10"), &token).await;
+    assert_eq!(
+        json(res).await,
+        json!({"senders": [
+            {"address": "news@example.test", "name": "Example News", "count": 41},
+            {"address": "shop@example.test", "name": null, "count": 2},
+        ]})
+    );
+    assert_eq!(h.mail_queries.queries()[0].limit, 10);
+}
+
+#[tokio::test]
 async fn counts_refuse_what_the_list_refuses() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;
-    let res = send_auth(&h.router, "GET", &format!("{COUNTS}?tag=unknown"), &token).await;
-    assert_eq!(res.status(), 422);
+    for uri in [COUNTS, SENDERS] {
+        let res = send_auth(&h.router, "GET", &format!("{uri}?tag=unknown"), &token).await;
+        assert_eq!(res.status(), 422, "{uri}");
+    }
     assert!(h.mail_queries.queries().is_empty());
 }
 
@@ -289,6 +318,8 @@ async fn invalid_parameters_answer_422() {
         "tag=Not%20a%20key",
         // What is stored for a mail no tag fits: ask with `untagged`.
         "tag=unknown",
+        "sender=",
+        "sender=nobody",
         "unread=maybe",
         "since=yesterday",
         "until=2026-13-01",

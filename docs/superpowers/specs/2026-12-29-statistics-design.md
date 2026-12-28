@@ -81,8 +81,8 @@ be done adds the mark, and follows this:
 
 ### `GET /api/v1/mails/senders`
 
-Takes the filters of `GET /api/v1/mails`, and `limit` (10 by default, 50 at
-most). `before` changes nothing.
+Takes the parameters of `GET /api/v1/mails`; `limit` is how many senders (the
+page asks for ten), and `before` changes nothing.
 
 ```json
 { "senders": [{ "address": "news@example.com", "name": "Example News", "count": 41 }] }

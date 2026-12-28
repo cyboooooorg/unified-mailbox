@@ -1,12 +1,14 @@
 use chrono::{DateTime, Utc};
-use domain::{Budget, BudgetLevel, Cost, Month};
-use ports::RepositoryError;
+use domain::{Budget, BudgetLevel, ClassifierIdentity, Cost, Month};
+use ports::{RepositoryError, SubscriptionUsage};
 
 use crate::Deps;
 
 /// What the classifier costs this month and whether it is paused.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ClassifierStatusView {
+    /// What is configured.
+    pub identity: ClassifierIdentity,
     pub month: Month,
     pub spent: Cost,
     pub budget: Budget,
@@ -16,6 +18,8 @@ pub struct ClassifierStatusView {
     pub reached: bool,
     /// The end of the pause, only when in the future.
     pub paused_until: Option<DateTime<Utc>>,
+    /// The periods still running; `None` when nothing is known.
+    pub usage: Option<SubscriptionUsage>,
 }
 
 /// Reads the classifier's budget and pause, without changing anything.
@@ -32,12 +36,14 @@ impl ClassifierStatus {
         let budget = self.0.classifier.budget();
         let level = budget.level(spend.spent);
         Ok(ClassifierStatusView {
+            identity: self.0.classifier_identity.clone(),
             month,
             spent: spend.spent,
             budget,
             warned: level != BudgetLevel::Under,
             reached: level == BudgetLevel::Reached,
             paused_until: self.0.classifier.paused_until(),
+            usage: self.0.classifier.subscription_usage(),
         })
     }
 }
@@ -46,8 +52,10 @@ impl ClassifierStatus {
 mod tests {
     use std::sync::Arc;
 
-    use chrono::TimeZone;
-    use ports::{ClassifierError, ClassifyRequest, MailToClassify, MonthSpend};
+    use chrono::{TimeDelta, TimeZone};
+    use ports::{
+        ClassifierError, ClassifyRequest, MailToClassify, MonthSpend, UsageWindow, UsageWindowKind,
+    };
 
     use super::*;
     use crate::ClassifierGate;
@@ -158,6 +166,38 @@ mod tests {
         // One read, nothing written: the month is still empty.
         assert_eq!(f.spend.calls(), 1);
         assert_eq!(f.spend.get(view.month), MonthSpend::default());
+    }
+
+    #[tokio::test]
+    async fn usage_leaves_out_the_periods_that_ended() {
+        let f = fixture();
+        assert_eq!(f.status.execute().await.unwrap().usage, None);
+        let window = |kind, resets_at| UsageWindow {
+            kind,
+            utilization: 0.5,
+            resets_at,
+        };
+        let usage = |five_hour, seven_day| SubscriptionUsage {
+            observed_at: t0() - TimeDelta::hours(1),
+            windows: vec![
+                window(UsageWindowKind::FiveHour, five_hour),
+                window(UsageWindowKind::SevenDay, seven_day),
+            ],
+        };
+        let later = t0() + TimeDelta::seconds(1);
+        f.classifier.set_usage(usage(later, later));
+        let view = f.status.execute().await.unwrap();
+        assert_eq!(view.usage, Some(usage(later, later)));
+
+        f.classifier.set_usage(usage(t0(), later));
+        let view = f.status.execute().await.unwrap();
+        assert_eq!(
+            view.usage.unwrap().windows,
+            [window(UsageWindowKind::SevenDay, later)]
+        );
+
+        f.classifier.set_usage(usage(t0(), t0()));
+        assert_eq!(f.status.execute().await.unwrap().usage, None);
     }
 
     #[tokio::test]
