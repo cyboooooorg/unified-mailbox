@@ -42,6 +42,8 @@ pub struct GmailConfig {
     pub timeout: Duration,
     /// Overridden only by tests, so that retries do not sleep.
     pub retry_delay: Duration,
+    /// Overridden only by tests: [`ports::INLINE_IMAGES_TIMEOUT`].
+    pub images_timeout: Duration,
 }
 
 impl GmailConfig {
@@ -57,6 +59,7 @@ impl GmailConfig {
             revoke_url: parse(DEFAULT_REVOKE_URL),
             timeout: DEFAULT_TIMEOUT,
             retry_delay: DEFAULT_RETRY_DELAY,
+            images_timeout: ports::INLINE_IMAGES_TIMEOUT,
         }
     }
 }

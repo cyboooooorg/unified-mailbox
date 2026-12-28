@@ -4,6 +4,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use application::testing::RecordingSink;
 use base64::Engine;
@@ -11,6 +12,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{TimeZone, Utc};
 use common::*;
 use domain::{AccountId, FolderPath, ImageKind, Located, Location, MessageKey, ProviderMailId};
+use gmail::GmailConnector;
 use ports::{InlineImage, ListScope, MailConnector, MailHtml, MailProvider, MailProviderError};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path, path_regex, query_param, query_param_is_missing};
@@ -2012,9 +2014,9 @@ async fn fetch_html_stops_asking_for_images_on_a_rate_limit_or_an_outage() {
 
         let mail = html_of(&provider).await.unwrap().unwrap();
 
-        // The first image, then the three attempts of the second.
-        assert_eq!(attachment_requests(&env.server).await, 4, "{status}");
-        assert_eq!(mail.images, [image("0@x", PNG), image("here@x", PNG)]);
+        // The first image, then one attempt for the second.
+        assert_eq!(attachment_requests(&env.server).await, 2, "{status}");
+        assert_eq!(mail.images, [image("here@x", PNG), image("0@x", PNG)]);
         assert!(mail.complete);
     }
 }
@@ -2035,4 +2037,47 @@ async fn fetch_html_requests_at_most_fifty_html_parts() {
         assert_eq!(mail.html, format!("{}end", "<br>\n".repeat(50)));
         assert_eq!(mail.complete, complete, "{count}");
     }
+}
+
+#[tokio::test]
+async fn fetch_html_does_not_wait_to_ask_for_an_image_again() {
+    let (env, provider) = html_mailbox(many_images()).await;
+    let limited = ResponseTemplate::new(429).insert_header("Retry-After", "20");
+    mount_any_attachment(&env.server, limited).await;
+
+    let mail = html_of(&provider).await.unwrap().unwrap();
+
+    assert_eq!(attachment_requests(&env.server).await, 1);
+    assert_eq!(mail.images, [image("here@x", PNG)]);
+}
+
+#[tokio::test]
+async fn fetch_html_returns_what_it_has_when_the_images_take_too_long() {
+    let mut env = env().await;
+    let mut short = config(&env.server);
+    short.images_timeout = Duration::from_millis(500);
+    env.connector = GmailConnector::new(short, env.clock.clone()).unwrap();
+    let provider = open(&env).await;
+    let payload = multipart(
+        "multipart/related",
+        vec![
+            part(
+                "text/html",
+                b"<img src=cid:a@x><img src=cid:slow@x><img src=cid:here@x>",
+            ),
+            with_cid(apart("image/png", "a1", PNG.len()), "a@x"),
+            with_cid(apart("image/png", "a2", PNG.len()), "slow@x"),
+            // In the message itself: it takes no time.
+            with_cid(part("image/png", PNG), "here@x"),
+        ],
+    );
+    let message = json!({"id": "m1", "labelIds": ["INBOX"], "payload": payload});
+    mount_message(&env.server, "m1", &message).await;
+    mount_attachment(&env.server, "a1", attachment(PNG), 1).await;
+    let slow = attachment(PNG).set_delay(Duration::from_secs(4));
+    mount_attachment(&env.server, "a2", slow, 1).await;
+
+    let mail = html_of(&provider).await.unwrap().unwrap();
+
+    assert_eq!(mail.images, [image("here@x", PNG), image("a@x", PNG)]);
 }

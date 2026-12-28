@@ -3,10 +3,12 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
 use common::*;
 use domain::{AccountId, ImageKind, Located, Location, MessageKey, ProviderMailId};
+use outlook::OutlookConnector;
 use ports::{FetchedMail, InlineImage, MailConnector, MailHtml, MailProvider, MailProviderError};
 use serde_json::{Value, json as value};
 use wiremock::matchers::{headers, method, path, path_regex, query_param};
@@ -746,8 +748,8 @@ async fn fetch_html_stops_asking_for_images_on_a_rate_limit_or_an_outage() {
 
         let mail = html_of(&provider).await.unwrap().unwrap();
 
-        // The first image, then the three attempts of the second.
-        assert_eq!(attachment_requests(&env).await, 4, "{status}");
+        // The first image, then one attempt for the second.
+        assert_eq!(attachment_requests(&env).await, 2, "{status}");
         assert_eq!(mail.images, [image("0@x")]);
     }
 }
@@ -767,4 +769,90 @@ async fn fetch_html_looks_at_a_thousand_attachments() {
     let mail = html_of(&provider).await.unwrap().unwrap();
 
     assert_eq!(mail.images, [image("in@x")]);
+}
+
+fn limited() -> ResponseTemplate {
+    ResponseTemplate::new(429).insert_header("Retry-After", "20")
+}
+
+#[tokio::test]
+async fn fetch_html_does_not_wait_to_ask_for_an_image_again() {
+    let (env, provider) = many_images().await;
+    mount_any_attachment(&env, limited()).await;
+
+    let mail = html_of(&provider).await.unwrap().unwrap();
+
+    assert_eq!(attachment_requests(&env).await, 1);
+    assert!(mail.images.is_empty());
+}
+
+#[tokio::test]
+async fn fetch_html_does_not_wait_to_list_the_attachments_again() {
+    let (env, provider) = html_mailbox("html", "<img src=cid:a@x>").await;
+    mount_attachments(&env, limited(), 1).await;
+
+    let mail = html_of(&provider).await.unwrap().unwrap();
+
+    assert!(mail.images.is_empty());
+}
+
+#[tokio::test]
+async fn fetch_html_asks_for_no_image_when_the_listing_ends_on_an_outage() {
+    for status in [429, 503] {
+        let (env, provider) = html_mailbox("html", "<img src=cid:a@x>").await;
+        let next = format!("{}/v1.0/next-attachments", env.server.uri());
+        let first = value!({
+            "value": [{"id": "a1", "contentId": "a@x", "size": 13}],
+            "@odata.nextLink": next,
+        });
+        mount_attachments(&env, json(200, &first.to_string()), 1).await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/next-attachments"))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&env.server)
+            .await;
+        mount_attachment(&env, "a1", content(), 0).await;
+
+        let mail = html_of(&provider).await.unwrap().unwrap();
+
+        assert!(mail.images.is_empty(), "{status}");
+    }
+}
+
+/// [`html_mailbox`] with a short time for the images.
+async fn impatient_mailbox(html: &str) -> (Env, Arc<dyn MailProvider>) {
+    let mut env = env().await;
+    let mut short = config(&env.server);
+    short.images_timeout = Duration::from_millis(500);
+    env.connector = OutlookConnector::new(short, env.clock.clone()).unwrap();
+    mount_token(&env.server).await;
+    let body = value!({"id": "m1", "body": {"contentType": "html", "content": html}});
+    mount_message(&env, "m1", json(200, &body.to_string())).await;
+    let provider = env
+        .connector
+        .open(AccountId::new(1), credentials(), env.sink.clone())
+        .await
+        .unwrap();
+    (env, provider)
+}
+
+#[tokio::test]
+async fn fetch_html_returns_what_it_has_when_the_images_take_too_long() {
+    let html = "<img src=cid:a@x><img src=cid:slow@x>";
+    let slow = Duration::from_secs(4);
+    let listing = || listed(&[("a1", "a@x", 13), ("a2", "slow@x", 13)]);
+
+    let (env, provider) = impatient_mailbox(html).await;
+    mount_attachments(&env, listing(), 1).await;
+    mount_attachment(&env, "a1", content(), 1).await;
+    mount_attachment(&env, "a2", content().set_delay(slow), 1).await;
+    let mail = html_of(&provider).await.unwrap().unwrap();
+    assert_eq!(mail.images, [image("a@x")]);
+
+    let (env, provider) = impatient_mailbox(html).await;
+    mount_attachments(&env, listing().set_delay(slow), 1).await;
+    let mail = html_of(&provider).await.unwrap().unwrap();
+    assert_eq!(mail.html, html);
+    assert!(mail.images.is_empty());
 }

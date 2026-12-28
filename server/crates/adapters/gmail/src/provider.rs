@@ -121,21 +121,51 @@ impl GmailProvider {
         self.api.send(self.account, &self.grant, request).await
     }
 
-    /// The content of a part Gmail gives apart, as base64url.
+    /// The content of a part Gmail gives apart, as base64url. With `retry`
+    /// false, a single attempt that waits for nothing: an image's.
     async fn attachment(
         &self,
         message: &str,
         attachment: &str,
+        retry: bool,
     ) -> Result<String, MailProviderError> {
         // It goes into the URL path, as a message id does.
         let id = ProviderMailId::new(attachment).map_err(|_| unreadable())?;
         let attachment = path_id(&id).map_err(|_| unreadable())?;
         let path = format!("{MESSAGES_PATH}/{message}/attachments/{attachment}");
-        let mut value = self.send(RequestSpec::get(path)).await?;
+        let mut request = RequestSpec::get(path);
+        request.idempotent = retry;
+        let mut value = self.send(request).await?;
         match value.get_mut("data").map(Value::take) {
             Some(Value::String(data)) => Ok(data),
             _ => Err(unreadable()),
         }
+    }
+
+    /// Reads into `images` those Gmail gives apart, each a `(Content-ID,
+    /// size, attachment id)`. Only a refused credential fails.
+    async fn read_images(
+        &self,
+        message: &str,
+        apart: Vec<(String, usize, &str)>,
+        images: &mut InlineImages,
+    ) -> Result<(), MailProviderError> {
+        for (cid, size, attachment) in apart {
+            if !images.may_request(&cid, size) {
+                continue;
+            }
+            match self.attachment(message, attachment, false).await {
+                Ok(data) => {
+                    if let Some(bytes) = message::bytes_of(&data) {
+                        images.add(&cid, bytes);
+                    }
+                }
+                Err(error @ MailProviderError::Reconnect { .. }) => return Err(error),
+                Err(MailProviderError::Unavailable { .. }) => images.stop_requests(),
+                Err(_) => {}
+            }
+        }
+        Ok(())
     }
 
     /// The ids matching `query`, newest first, at most `limit`, and
@@ -389,7 +419,7 @@ impl MailProvider for GmailProvider {
                 }
                 Some(Content::Apart(attachment)) => {
                     requests += 1;
-                    self.attachment(id_text, attachment).await?
+                    self.attachment(id_text, attachment, true).await?
                 }
                 None => continue,
             };
@@ -407,31 +437,29 @@ impl MailProvider for GmailProvider {
             .collect();
         let referred = domain::referred_cids(&html, &cids);
         let mut images = InlineImages::new();
+        // Those in the message first: they cost nothing.
+        let mut apart = Vec::new();
         for part in parts {
             let Some(cid) = message::content_id_of(part).filter(|cid| referred.contains(cid))
             else {
                 continue;
             };
             let size = message::size_of(part);
-            let data = match message::content_of(part) {
-                Some(Content::Here(data)) if images.accepts(&cid, size) => data.to_owned(),
-                Some(Content::Apart(attachment)) if images.may_request(&cid, size) => {
-                    match self.attachment(id_text, attachment).await {
-                        Ok(data) => data,
-                        Err(error @ MailProviderError::Reconnect { .. }) => return Err(error),
-                        Err(error) => {
-                            if matches!(error, MailProviderError::Unavailable { .. }) {
-                                images.stop_requests();
-                            }
-                            continue;
-                        }
+            match message::content_of(part) {
+                Some(Content::Here(data)) if images.accepts(&cid, size) => {
+                    if let Some(bytes) = message::bytes_of(data) {
+                        images.add(&cid, bytes);
                     }
                 }
-                _ => continue,
-            };
-            if let Some(bytes) = message::bytes_of(&data) {
-                images.add(&cid, bytes);
+                Some(Content::Apart(attachment)) => apart.push((cid, size, attachment)),
+                _ => {}
             }
+        }
+        // Past the time given, the mail keeps the images already read.
+        let timeout = self.api.config().images_timeout;
+        let read = self.read_images(id_text, apart, &mut images);
+        if let Ok(read) = tokio::time::timeout(timeout, read).await {
+            read?;
         }
         Ok(Some(MailHtml {
             html,

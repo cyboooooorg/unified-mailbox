@@ -15,6 +15,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -157,6 +158,10 @@ pub const INLINE_IMAGE_MAX_BYTES: usize = 3_000_000;
 pub const INLINE_IMAGES_MAX_BYTES: usize = 8_000_000;
 /// The most inline images kept of a mail.
 pub const INLINE_IMAGES_MAX: usize = 50;
+
+/// The longest the inline images of one mail are read for; past it the mail
+/// is returned with those already read. An image never costs the mail.
+pub const INLINE_IMAGES_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Cuts `html` to [`HTML_MAX_BYTES`], on a character boundary. Returns
 /// whether it was whole.

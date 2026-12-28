@@ -10,9 +10,8 @@ use domain::{
     ProviderMailId, TagKey,
 };
 use ports::{
-    CredentialsSink, FetchedMail, InlineImage, InlineImages, Inventory, ListScope, Listed, Listing,
-    LockedIds, MailConnector, MailHtml, MailProvider, MailProviderError, ProviderCredentials,
-    Tagged,
+    CredentialsSink, FetchedMail, InlineImages, Inventory, ListScope, Listed, Listing, LockedIds,
+    MailConnector, MailHtml, MailProvider, MailProviderError, ProviderCredentials, Tagged,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -21,7 +20,7 @@ use crate::OutlookConnector;
 use crate::categories::{LOCK_CATEGORY, category_of, with_lock, with_tag};
 use crate::error::{Failure, is_missing_destination, unreadable};
 use crate::folders::{FolderCache, Place, path_key};
-use crate::http::{Api, RequestSpec};
+use crate::http::{Api, Replay, RequestSpec};
 use crate::message;
 
 #[async_trait]
@@ -163,20 +162,23 @@ impl OutlookProvider {
         }
     }
 
-    /// The attachments of `mail` that `html` names, within the limits.
-    /// Graph leaves inline ones out of `hasAttachments`: they are listed
-    /// whatever it says.
-    async fn inline_images(
+    /// Reads into `images` the attachments of `mail` that `html` names,
+    /// within the limits. Graph leaves inline ones out of `hasAttachments`:
+    /// they are listed whatever it says. Each request is a single attempt
+    /// that waits for nothing. Only a refused credential or a mail gone
+    /// fails.
+    async fn read_images(
         &self,
         mail: &ProviderMailId,
         html: &str,
-    ) -> Result<Vec<InlineImage>, MailProviderError> {
-        let mut images = InlineImages::new();
+        images: &mut InlineImages,
+    ) -> Result<(), MailProviderError> {
         if !domain::holds_cid(html) {
-            return Ok(images.into_vec());
+            return Ok(());
         }
         let path = ["me", "messages", mail.as_str(), "attachments"];
         let mut request = RequestSpec::get(&path);
+        request.replay = Replay::Never;
         request.query.push((
             "$select".into(),
             // `contentId` is a file attachment's: without the type Graph
@@ -197,10 +199,12 @@ impl OutlookProvider {
             .await;
         // On any other failure the mail is shown without what could not be
         // listed.
-        if let Err(error @ (MailProviderError::Reconnect { .. } | MailProviderError::NotFound)) =
-            listed
-        {
-            return Err(error);
+        match listed {
+            Err(error @ (MailProviderError::Reconnect { .. } | MailProviderError::NotFound)) => {
+                return Err(error);
+            }
+            Err(MailProviderError::Unavailable { .. }) => images.stop_requests(),
+            Ok(_) | Err(_) => {}
         }
         let cids: Vec<String> = found.iter().map(|(_, cid, _)| cid.clone()).collect();
         let referred = domain::referred_cids(html, &cids);
@@ -213,11 +217,9 @@ impl OutlookProvider {
             }
             let mut segments = path.to_vec();
             segments.push(&id);
-            match self
-                .api
-                .send(self.account, RequestSpec::get(&segments))
-                .await
-            {
+            let mut request = RequestSpec::get(&segments);
+            request.replay = Replay::Never;
+            match self.api.send(self.account, request).await {
                 Ok(attachment) => {
                     if let Some(bytes) = message::content_of(&attachment) {
                         images.add(&cid, bytes);
@@ -228,7 +230,7 @@ impl OutlookProvider {
                 Err(_) => {}
             }
         }
-        Ok(images.into_vec())
+        Ok(())
     }
 
     fn log_listing_cut(&self) {
@@ -417,10 +419,17 @@ impl MailProvider for OutlookProvider {
             return Ok(None);
         };
         let complete = ports::cut_html(&mut html);
-        let images = self.inline_images(id, &html).await?;
+        // An image never costs the mail: past the time given, the mail keeps
+        // the images already read.
+        let mut images = InlineImages::new();
+        let timeout = self.api.config().images_timeout;
+        let read = self.read_images(id, &html, &mut images);
+        if let Ok(read) = tokio::time::timeout(timeout, read).await {
+            read?;
+        }
         Ok(Some(MailHtml {
             html,
-            images,
+            images: images.into_vec(),
             complete,
         }))
     }

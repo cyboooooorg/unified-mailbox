@@ -44,6 +44,7 @@ serves. `open` makes no network call.
 | `authorize_url` | consent screen, `common` authority | Microsoft's |
 | `token_url` | code exchange and refresh, `common` authority | Microsoft's |
 | `timeout` | per request | 30 s |
+| `images_timeout` | for the inline images of one mail (`ports::INLINE_IMAGES_TIMEOUT`) | 10 s |
 | `retry_delay` | first wait before a retry | 1 s |
 
 `OutlookConfig::new` fills every field but the first three. The client
@@ -203,7 +204,9 @@ bytes, 3 MB each, 8 MB in all, 50 at most. The first 200 `Content-ID`s
 of the mail are searched for in its first 10,000 `cid:`. One that breaks a limit, or
 cannot be read, is left out; refused credentials or a mail gone fail the
 call. At most 50 images are asked for, whatever comes of it, and none
-after a rate limit or an outage.
+after a rate limit or an outage. An image never costs the mail: each is
+asked for once, without waiting, and after 10 seconds of images the HTML
+comes back with those already read.
 
 ## Reception date
 

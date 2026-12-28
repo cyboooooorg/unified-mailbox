@@ -46,6 +46,7 @@ grant.
 | `token_url` | code exchange and refresh (`DEFAULT_TOKEN_URL`) | Google's |
 | `revoke_url` | revocation (`DEFAULT_REVOKE_URL`) | Google's |
 | `timeout` | per request (`DEFAULT_TIMEOUT`) | 30 s |
+| `images_timeout` | for the inline images of one mail (`ports::INLINE_IMAGES_TIMEOUT`) | 10 s |
 | `retry_delay` | first wait before a retry (`DEFAULT_RETRY_DELAY`) | 1 s |
 
 `GmailConfig::new` fills every field but the first three. The scope is
@@ -165,7 +166,9 @@ bytes, 3 MB each, 8 MB in all, 50 at most. The first 200 `Content-ID`s
 of the mail are searched for in its first 10,000 `cid:`. One that breaks a limit, or
 cannot be read, is left out; refused credentials or a mail gone fail the
 call. At most 50 images are asked for, whatever comes of it, and none
-after a rate limit or an outage.
+after a rate limit or an outage. An image never costs the mail: each is
+asked for once, without waiting, and after 10 seconds of images the HTML
+comes back with those already read.
 
 ## Reception date
 
