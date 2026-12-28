@@ -29,6 +29,10 @@ pub struct SyncStatusDto {
     /// loop has not started a wait yet).
     #[schema(required = true, inline)]
     pub next_sync_at: Option<DateTime<Utc>>,
+    /// The inbox mails found in the mailboxes that are not in the index
+    /// yet, because the classifier is paused or the sync is catching up.
+    /// No list shows them. `sync_changed` says when it changes.
+    pub waiting: u64,
 }
 
 impl From<SyncStatus> for SyncStatusDto {
@@ -37,6 +41,7 @@ impl From<SyncStatus> for SyncStatusDto {
             paused: status.paused,
             running: status.running,
             next_sync_at: status.next_sync_at,
+            waiting: status.waiting,
         }
     }
 }

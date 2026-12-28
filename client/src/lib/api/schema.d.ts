@@ -1524,6 +1524,20 @@ export interface components {
              *     running on its own does not count.
              */
             running: boolean;
+            /**
+             * Format: int64
+             * @description The inbox mails found in the mailboxes that are not in the index
+             *     yet, because the classifier is paused or the sync is catching up.
+             *     No list shows them. `sync_changed` says when it changes.
+             */
+            waiting: number;
+        };
+        /** @description The mails of one tag. */
+        TagCountDto: {
+            /** Format: int64 */
+            count: number;
+            /** @description The key of the tag; null for the mails without one. */
+            tag: string | null;
         };
         /** @description A new tag. */
         TagCreateDto: {

@@ -5080,9 +5080,12 @@ mod account_fakes_tests {
 }
 
 /// A [`ports::SyncStateRepository`] in memory: the default state until
-/// written, one entry per account and folder.
+/// written, one entry per account and folder. Then the mails waiting.
 #[derive(Debug, Default)]
-pub struct InMemorySyncState(Mutex<HashMap<(AccountId, domain::SyncFolder), ports::SyncState>>);
+pub struct InMemorySyncState(
+    Mutex<HashMap<(AccountId, domain::SyncFolder), ports::SyncState>>,
+    Mutex<HashMap<(AccountId, ProviderMailId), DateTime<Utc>>>,
+);
 
 impl InMemorySyncState {
     pub fn new() -> std::sync::Arc<InMemorySyncState> {
@@ -5138,6 +5141,30 @@ impl ports::SyncStateRepository for InMemorySyncState {
             .or_default()
             .retry_from = retry_from;
         Ok(())
+    }
+
+    async fn record_waiting(
+        &self,
+        account: AccountId,
+        pass: &ports::InboxPass,
+    ) -> Result<bool, RepositoryError> {
+        let mut waiting = self.1.lock().unwrap();
+        let before = waiting.len();
+        waiting.retain(|(owner, id), listed_since| {
+            *owner != account
+                || pass.left.contains(id)
+                || !(pass.settled.contains(id)
+                    || pass.complete && (pass.whole || *listed_since >= pass.since))
+        });
+        for id in &pass.left {
+            let since = waiting.entry((account, id.clone())).or_insert(pass.since);
+            *since = pass.since.max(*since);
+        }
+        Ok(waiting.len() != before)
+    }
+
+    async fn waiting(&self) -> Result<u64, RepositoryError> {
+        Ok(self.1.lock().unwrap().len() as u64)
     }
 }
 

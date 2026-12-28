@@ -4793,7 +4793,8 @@
         "required": [
           "paused",
           "running",
-          "next_sync_at"
+          "next_sync_at",
+          "waiting"
         ],
         "properties": {
           "next_sync_at": {
@@ -4811,6 +4812,34 @@
           "running": {
             "type": "boolean",
             "description": "A sync cycle (the incremental passes) is running. A resync round\nrunning on its own does not count."
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The inbox mails found in the mailboxes that are not in the index\nyet, because the classifier is paused or the sync is catching up.\nNo list shows them. `sync_changed` says when it changes.",
+            "minimum": 0
+          }
+        }
+      },
+      "TagCountDto": {
+        "type": "object",
+        "description": "The mails of one tag.",
+        "required": [
+          "tag",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "tag": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The key of the tag; null for the mails without one."
           }
         }
       },

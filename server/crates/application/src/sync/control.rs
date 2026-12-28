@@ -25,6 +25,9 @@ pub struct SyncStatus {
     pub running: bool,
     /// When the next cycle starts, when known.
     pub next_sync_at: Option<DateTime<Utc>>,
+    /// The inbox mails the passes found and could not store yet: the
+    /// classifier is paused, or the sync is catching up.
+    pub waiting: u64,
 }
 
 /// Reads the pause and the loop's in-memory state.
@@ -41,10 +44,13 @@ impl GetSyncStatus {
 }
 
 async fn status(deps: &Deps) -> Result<SyncStatus, RepositoryError> {
+    // Before the lock of the next sync time, which no wait may hold.
+    let waiting = deps.sync_state.waiting().await?;
     Ok(SyncStatus {
         paused: deps.settings.sync_paused().await?,
         running: deps.sync.running.load(Ordering::SeqCst),
         next_sync_at: *deps.sync.next_sync_at.lock().unwrap(),
+        waiting,
     })
 }
 
@@ -312,6 +318,8 @@ mod tests {
     use chrono::TimeZone;
     use domain::SystemTask;
     use ports::JobRepository;
+
+    use ports::SyncStateRepository;
 
     use super::*;
     use crate::sync::account::tests::{Fixture, fixture, t0};
@@ -799,12 +807,28 @@ mod tests {
             SyncStatus {
                 paused: false,
                 running: false,
-                next_sync_at: None
+                next_sync_at: None,
+                waiting: 0,
             }
         );
         let at = chrono::Utc.with_ymd_and_hms(2026, 12, 9, 10, 0, 0).unwrap();
         f.deps.sync.set_next_sync(Some(at));
         f.deps.sync.running.store(true, Ordering::SeqCst);
+        f.state
+            .record_waiting(
+                f.id(),
+                &ports::InboxPass {
+                    since: t0(),
+                    complete: true,
+                    whole: true,
+                    settled: vec![],
+                    left: ["m1", "m2", "m3"]
+                        .map(|id| domain::ProviderMailId::new(id).unwrap())
+                        .to_vec(),
+                },
+            )
+            .await
+            .unwrap();
         f.deps
             .settings
             .set_sync_paused(
@@ -819,7 +843,8 @@ mod tests {
             SyncStatus {
                 paused: true,
                 running: true,
-                next_sync_at: Some(at)
+                next_sync_at: Some(at),
+                waiting: 3,
             }
         );
     }

@@ -5,12 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
-    Account, AccountId, Actor, AuditAction, AuditEntry, Details, Event, MailId, Resource,
-    SyncError, SyncFolder, SystemTask,
+    Account, AccountId, Actor, AuditAction, AuditEntry, Details, Event, MailId, ProviderMailId,
+    Resource, SyncError, SyncFolder, SystemTask,
 };
 use futures_util::{StreamExt, stream};
 use ports::{
-    CredentialsError, ListScope, Listing, MailProvider, MailProviderError, Refused,
+    CredentialsError, InboxPass, ListScope, Listing, MailProvider, MailProviderError, Refused,
     RepositoryError, StopSignal, SyncState,
 };
 use tracing::{info, warn};
@@ -187,6 +187,9 @@ struct Pass {
     /// the first listing: the inventory moves the run to its next phase
     /// meanwhile, and the Sent folder is listed after it.
     lists_full: bool,
+    /// The mails found stored, or gone from the mailbox, when their turn
+    /// came.
+    ignored: Vec<ProviderMailId>,
 }
 
 /// The full resync run of a pass.
@@ -635,6 +638,17 @@ impl SyncAccount {
                 }
             }
         }
+        let inbox = listed
+            .iter()
+            .find(|listed| listed.folder == SyncFolder::Inbox)
+            .map(|inbox| InboxPass {
+                since: inbox.since,
+                complete: inbox.listing.complete,
+                // As `list_folder` lists it.
+                whole: pass.full_listing() || !inbox.complete,
+                settled: Vec::new(),
+                left: inbox.listing.items.iter().map(|m| m.id.clone()).collect(),
+            });
         for folder_listing in listed {
             if pass.end.is_some() || pass.cut {
                 break;
@@ -645,6 +659,10 @@ impl SyncAccount {
             }
             self.index_folder(id, &provider, folder_listing, progress, stop, pass)
                 .await?;
+        }
+        // Whatever ended the pass: nobody else knows the mails it left.
+        if let Some(inbox) = inbox {
+            self.record_waiting(id, inbox, &pass.ignored).await?;
         }
         if pass.end.is_none() && !pass.cut && pass.full_listing() {
             self.inventory(account, provider.as_ref(), stop, pass)
@@ -674,6 +692,26 @@ impl SyncAccount {
             }
         }
         Ok(Run::Ran(Some(provider)))
+    }
+
+    /// Records the listed inbox mails that are still not stored.
+    async fn record_waiting(
+        &self,
+        id: AccountId,
+        mut inbox: InboxPass,
+        ignored: &[ProviderMailId],
+    ) -> Result<(), RepositoryError> {
+        let deps = &self.0;
+        let mut settled = deps.mails.known(id, &inbox.left).await?;
+        settled.extend(ignored.iter().cloned());
+        (inbox.settled, inbox.left) = inbox
+            .left
+            .into_iter()
+            .partition(|mail| settled.contains(mail));
+        if deps.sync_state.record_waiting(id, &inbox).await? {
+            deps.events.publish(Event::SyncChanged);
+        }
+        Ok(())
     }
 
     /// The full pass's inventory: every stored mail follows the mailbox,
@@ -1061,7 +1099,7 @@ impl SyncAccount {
         id: AccountId,
         provider: &Arc<dyn MailProvider>,
         folder: SyncFolder,
-        batch: Vec<domain::ProviderMailId>,
+        batch: Vec<ProviderMailId>,
         ask_since: DateTime<Utc>,
         progress: Option<&Progress>,
         stop: &dyn StopSignal,
@@ -1072,24 +1110,24 @@ impl SyncAccount {
         let index_sent = IndexSentMail::new(deps.clone());
         let halt = AtomicBool::new(false);
         let taking = || !stop.stopped() && !halt.load(Ordering::SeqCst);
-        let outcomes: Vec<Outcome> = stream::iter(batch)
+        let outcomes: Vec<(ProviderMailId, Outcome)> = stream::iter(batch)
             .map(|mail| {
                 let (process, index_sent, halt, taking) = (&process, &index_sent, &halt, &taking);
                 async move {
                     if !taking() {
-                        return Outcome::Skipped;
+                        return (mail, Outcome::Skipped);
                     }
                     let permit = deps.sync.slots.acquire().await;
                     // The wait for a slot may have outlasted the pass.
                     if !taking() {
-                        return Outcome::Skipped;
+                        return (mail, Outcome::Skipped);
                     }
                     let outcome = if folder == SyncFolder::Sent {
                         let result = index_sent
                             .execute(SentMailToIndex {
                                 account: id,
                                 provider: provider.clone(),
-                                id: mail,
+                                id: mail.clone(),
                             })
                             .await;
                         Outcome::of_sent(result, id)
@@ -1098,7 +1136,7 @@ impl SyncAccount {
                             .execute(MailToProcess {
                                 account: id,
                                 provider: provider.clone(),
-                                id: mail,
+                                id: mail.clone(),
                                 ask_since,
                             })
                             .await;
@@ -1111,7 +1149,7 @@ impl SyncAccount {
                     if let (Some(progress), Some(ok)) = (progress, outcome.step()) {
                         progress.step(ok).await;
                     }
-                    outcome
+                    (mail, outcome)
                 }
             })
             .buffer_unordered(MAILS_IN_FLIGHT_PER_ACCOUNT)
@@ -1119,10 +1157,10 @@ impl SyncAccount {
             .await;
 
         let mut tally = Tally::default();
-        for outcome in outcomes {
+        for (mail, outcome) in outcomes {
             match outcome {
                 Outcome::Skipped => tally.skipped += 1,
-                Outcome::Ignored => {}
+                Outcome::Ignored => pass.ignored.push(mail),
                 Outcome::Stored => tally.processed += 1,
                 Outcome::StoredFailed => {
                     tally.processed += 1;
@@ -2053,6 +2091,193 @@ pub(crate) mod tests {
         assert!(t0() - days(2) <= received);
         assert_eq!(report.processed, 1);
         assert_eq!(f.stored(), ["m1"]);
+    }
+
+    #[tokio::test]
+    async fn a_mail_that_left_the_listings_still_waits_until_a_resync() {
+        for error in [failed(), unavailable(None)] {
+            let f = fixture();
+            f.complete().await;
+            f.add("m1", Location::Inbox, t0() - TimeDelta::hours(1));
+            f.provider.fail_on("fetch", error);
+            assert_eq!(waiting_after(&f).await, 1);
+            // Three days on, the listing no longer reaches the mail: that
+            // proves nothing.
+            f.clock.advance(days(3));
+            assert_eq!(waiting_after(&f).await, 1);
+            assert_eq!(f.fetches(), 1);
+            full_pass(&f, full_inventory()).await;
+            assert_eq!(f.stored(), ["m1"]);
+            assert_eq!(f.state.waiting().await.unwrap(), 0);
+        }
+    }
+
+    /// The mails waiting once a pass is over.
+    async fn waiting_after(f: &Fixture) -> u64 {
+        f.pass().await;
+        f.state.waiting().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn waiting_counts_every_mail_left_out_of_the_index() {
+        // Put off by the classifier, and by its pause.
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(1));
+        f.classifier.push(classifier_unavailable());
+        assert_eq!(waiting_after(&f).await, 1);
+        f.add("m2", Location::Inbox, t0() - days(1));
+        f.pause_classifier().await;
+        assert_eq!(waiting_after(&f).await, 2);
+
+        // Over the batch.
+        let f = fixture_with(SyncPolicy {
+            index_per_cycle: 1,
+            ..crate::testing::sync_policy()
+        });
+        for id in ["m1", "m2", "m3"] {
+            f.add(id, Location::Inbox, t0() - days(10));
+        }
+        assert_eq!(waiting_after(&f).await, 2);
+        assert_eq!(waiting_after(&f).await, 1);
+        assert_eq!(waiting_after(&f).await, 0);
+
+        // Not downloaded, then downloaded.
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        f.provider.fail_on("fetch", failed());
+        assert_eq!(waiting_after(&f).await, 1);
+        assert_eq!(waiting_after(&f).await, 0);
+
+        // The provider ends the pass.
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        f.provider.fail_on("fetch", unavailable(None));
+        assert_eq!(waiting_after(&f).await, 1);
+
+        // The server stops.
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(10));
+        f.add("m2", Location::Inbox, t0() - days(11));
+        let stop = Arc::new(StopFlag::new());
+        let raised = stop.clone();
+        *f.hooked.on_fetch.lock().unwrap() = Some(Box::new(move || raised.stop()));
+        f.pass_with(&stop).await;
+        assert_eq!(f.state.waiting().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn waiting_leaves_out_what_nobody_waits_for() {
+        // Gone from the mailbox since the listing.
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(1));
+        f.provider.fail_on("fetch", MailProviderError::NotFound);
+        assert_eq!(waiting_after(&f).await, 0);
+
+        // Stored, though its move failed.
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(1));
+        f.classifier.push(answer("spam", 99));
+        f.provider.fail_on("move_to", failed());
+        assert_eq!(waiting_after(&f).await, 0);
+
+        // Stored, though the refusal of its move ended the pass.
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(1));
+        f.classifier.push(answer("spam", 99));
+        f.provider
+            .fail_on("move_to", unavailable(Some(t0() + days(1))));
+        assert_eq!(waiting_after(&f).await, 0);
+
+        // Archived by the user before the server could store it.
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(1));
+        f.pause_classifier().await;
+        assert_eq!(waiting_after(&f).await, 1);
+        f.provider.remove_from_box("m1");
+        assert_eq!(waiting_after(&f).await, 0);
+
+        // Junk.
+        let f = fixture();
+        f.add("j1", Location::Junk, t0() - days(1));
+        f.pause_classifier().await;
+        assert_eq!(waiting_after(&f).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_change_of_the_mails_waiting_is_announced_once() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(1));
+        f.pause_classifier().await;
+        let announced = || {
+            let events = f.bus.events();
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::SyncChanged))
+                .count()
+        };
+        f.pass().await;
+        assert_eq!(announced(), 1);
+        f.pass().await;
+        assert_eq!(announced(), 1);
+    }
+
+    #[tokio::test]
+    async fn waiting_counts_the_listed_mails_when_the_pass_ends_before_them() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(1));
+        f.provider.fail_on("list Junk", unavailable(None));
+        assert_eq!(waiting_after(&f).await, 1);
+        assert_eq!(f.fetches(), 0);
+    }
+
+    /// Each listing of the whole window starts later than the one before.
+    #[tokio::test]
+    async fn a_mail_archived_during_the_first_indexing_does_not_wait_for_ever() {
+        let f = fixture_with(SyncPolicy {
+            index_per_cycle: 1,
+            ..crate::testing::sync_policy()
+        });
+        for (id, age) in [("m1", 10), ("m2", 11), ("m3", 12)] {
+            f.add(id, Location::Inbox, t0() - days(age));
+        }
+        assert_eq!(waiting_after(&f).await, 2);
+        f.provider.remove_from_box("m3");
+        f.clock.advance(TimeDelta::minutes(1));
+        assert_eq!(waiting_after(&f).await, 0);
+
+        // The same when a full resync found the mail and could not store it.
+        let f = fixture();
+        f.complete().await;
+        f.add("m1", Location::Inbox, t0() - days(10));
+        f.provider.fail_on("fetch", failed());
+        full_pass(&f, full_inventory()).await;
+        assert_eq!(f.state.waiting().await.unwrap(), 1);
+        f.provider.remove_from_box("m1");
+        f.clock.advance(days(1));
+        assert_eq!(waiting_after(&f).await, 1);
+        full_pass(&f, full_inventory()).await;
+        assert_eq!(f.state.waiting().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_mail_missing_from_a_cut_listing_still_waits() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(1));
+        f.pause_classifier().await;
+        assert_eq!(waiting_after(&f).await, 1);
+        f.provider.remove_from_box("m1");
+        f.provider.cut_listings();
+        assert_eq!(waiting_after(&f).await, 1);
+    }
+
+    #[tokio::test]
+    async fn waiting_is_kept_when_the_inbox_cannot_be_listed() {
+        let f = fixture();
+        f.add("m1", Location::Inbox, t0() - days(1));
+        f.classifier.push(classifier_unavailable());
+        assert_eq!(waiting_after(&f).await, 1);
+        f.provider.fail_on("list Inbox", unavailable(None));
+        assert_eq!(waiting_after(&f).await, 1);
     }
 
     #[tokio::test]

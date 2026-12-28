@@ -1,7 +1,7 @@
 mod common;
 
 use common::{harness, json, pair, send, send_auth, send_with};
-use ports::AccountRepository;
+use ports::{AccountRepository, SyncStateRepository};
 use serde_json::json;
 
 const URI: &str = "/api/v1/sync";
@@ -54,8 +54,30 @@ async fn get_returns_the_status() {
     assert_eq!(res.status(), 200);
     assert_eq!(
         json(res).await,
-        json!({"paused": false, "running": false, "next_sync_at": null})
+        json!({"paused": false, "running": false, "next_sync_at": null, "waiting": 0})
     );
+}
+
+#[tokio::test]
+async fn the_status_counts_the_mails_waiting() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let account = domain::AccountId::new(1);
+    h.sync_state
+        .record_waiting(
+            account,
+            &ports::InboxPass {
+                since: common::at(0),
+                complete: true,
+                whole: true,
+                settled: vec![],
+                left: vec![domain::ProviderMailId::new("m1").unwrap()],
+            },
+        )
+        .await
+        .unwrap();
+    let res = send_auth(&h.router, "GET", URI, &token).await;
+    assert_eq!(json(res).await["waiting"], 1);
 }
 
 #[tokio::test]
