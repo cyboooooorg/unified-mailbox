@@ -9,12 +9,11 @@ use domain::{
     MailId, Resource,
 };
 use futures_util::future::{BoxFuture, try_join_all};
-use ports::{CredentialsError, MailProvider, MailProviderError, Refused, RepositoryError};
+use ports::{MailProvider, MailProviderError, RepositoryError};
 use tracing::Instrument;
 
-use super::apply::ends_pass;
+use super::mailbox::{self, MailboxError};
 use crate::Deps;
-use crate::accounts::{AccountCredentialsSink, MarkForReconnect};
 use crate::jobs::{JobError, Progress, StartJob};
 use crate::sync::locate::locate_row;
 
@@ -33,7 +32,7 @@ pub enum MarkReadError {
     #[error("not_found")]
     NotFound,
     /// The mailbox cannot be reached, or its account must be reconnected.
-    /// `over`: for its other mails too, as [`ends_pass`] tells.
+    /// `over`: for its other mails too, as `ends_pass` tells.
     #[error("provider_unavailable")]
     Unavailable { over: bool },
     /// The mailbox answered, and did not take the change.
@@ -41,6 +40,17 @@ pub enum MarkReadError {
     Refused,
     #[error(transparent)]
     Repository(#[from] RepositoryError),
+}
+
+impl From<MailboxError> for MarkReadError {
+    fn from(error: MailboxError) -> Self {
+        match error {
+            MailboxError::Gone | MailboxError::Missing => MarkReadError::NotFound,
+            MailboxError::Unavailable { over } => MarkReadError::Unavailable { over },
+            MailboxError::Refused => MarkReadError::Refused,
+            MailboxError::Repository(error) => MarkReadError::Repository(error),
+        }
+    }
 }
 
 /// Marks one mail read or unread. The user asked for it, so the dry-run
@@ -66,7 +76,7 @@ impl MarkRead {
         let asked_at = deps.clock.now();
         let target = deps.mails.read_targets(&[id]).await?.pop();
         let target = target.ok_or(MarkReadError::NotFound)?;
-        let provider = open(deps, target.account).await?;
+        let provider = mailbox::open(deps, target.account).await?;
         mark(deps, provider.as_ref(), id, read, actor, asked_at).await
     }
 }
@@ -149,7 +159,7 @@ async fn mark_many(
             .push(target.id);
     }
     try_join_all(accounts.into_iter().map(|(account, ids)| async move {
-        let mut provider = reachable(open(deps, AccountId::new(account)).await)?;
+        let mut provider = reachable(mailbox::open(deps, AccountId::new(account)).await)?;
         let mut unreachable = 0;
         for id in ids {
             let Some(opened) = &provider else {
@@ -177,35 +187,11 @@ async fn mark_many(
 
 /// `None` for a mailbox that cannot be opened; only a storage error stops
 /// the job.
-fn reachable<T>(opened: Result<T, MarkReadError>) -> Result<Option<T>, RepositoryError> {
+fn reachable<T>(opened: Result<T, MailboxError>) -> Result<Option<T>, RepositoryError> {
     match opened {
         Ok(provider) => Ok(Some(provider)),
-        Err(MarkReadError::Repository(error)) => Err(error),
+        Err(MailboxError::Repository(error)) => Err(error),
         Err(_) => Ok(None),
-    }
-}
-
-async fn open(deps: &Deps, id: AccountId) -> Result<Arc<dyn MailProvider>, MarkReadError> {
-    // An account being removed is gone for the user.
-    let account = deps.accounts.get(id).await?;
-    let account = account.ok_or(MarkReadError::NotFound)?;
-    let credentials = match deps.accounts.credentials(id).await {
-        Ok(Some(credentials)) => credentials,
-        Ok(None) => return Err(MarkReadError::Unavailable { over: true }),
-        Err(CredentialsError::Undecryptable) => {
-            MarkForReconnect::new(deps.clone())
-                .execute(id, &Refused::Undecryptable, "secret_undecryptable")
-                .await?;
-            return Err(MarkReadError::Unavailable { over: true });
-        }
-        Err(CredentialsError::Repository(error)) => return Err(error.into()),
-    };
-    let entry = deps.mail.get(account.provider);
-    let entry = entry.ok_or(MarkReadError::Unavailable { over: true })?;
-    let sink = Arc::new(AccountCredentialsSink(deps.accounts.clone()));
-    match entry.connector.open(id, credentials, sink).await {
-        Ok(provider) => Ok(provider),
-        Err(error) => Err(refusal(deps, id, error).await?),
     }
 }
 
@@ -240,7 +226,7 @@ async fn mark(
         };
     }
     if let Err(error) = sent {
-        return Err(refusal(deps, target.account, error).await?);
+        return Err(mailbox::refusal(deps, target.account, error).await?.into());
     }
     // After the mailbox took it: a listing asked for before is older.
     let now = deps.clock.now();
@@ -254,32 +240,6 @@ async fn mark(
         .set_read(target.id, read, asked_at, now, audit)
         .await?;
     Ok(())
-}
-
-/// What `error` means for the user. An account whose credentials were
-/// refused is marked for a reconnection, as a pass does.
-async fn refusal(
-    deps: &Deps,
-    account: AccountId,
-    error: MailProviderError,
-) -> Result<MarkReadError, RepositoryError> {
-    tracing::warn!(account = account.get(), %error, "mail not marked read or unread");
-    let over = ends_pass(&error);
-    Ok(match error {
-        MailProviderError::NotFound => MarkReadError::NotFound,
-        MailProviderError::Unavailable { .. } => MarkReadError::Unavailable { over },
-        MailProviderError::Reconnect { detail, refused } => {
-            if let Some(refused) = refused {
-                MarkForReconnect::new(deps.clone())
-                    .execute(account, &Refused::Credentials(refused), &detail)
-                    .await?;
-            }
-            MarkReadError::Unavailable { over }
-        }
-        MailProviderError::Rejected { .. } | MailProviderError::Failed { .. } => {
-            MarkReadError::Refused
-        }
-    })
 }
 
 #[cfg(test)]

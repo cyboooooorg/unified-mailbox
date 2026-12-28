@@ -8,6 +8,7 @@ mod index_sent;
 pub(crate) mod judge;
 mod list_mail_folders;
 mod list_mails;
+mod mailbox;
 mod mark_read;
 mod process_mail;
 
