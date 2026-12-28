@@ -134,7 +134,9 @@ of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
   apart; below, one pane, and the window scrolls. The list is 410 px wide, from
   320 px to half of the window: the separator moves with the pointer or with
   Left, Right, Home and End, and a double click brings back 410 px. The width is
-  kept per device (`localStorage`, key `unified-mailbox.list-width`). A page of
+  kept per device (`localStorage`, key `unified-mailbox.list-width`). Settings,
+  Appearance, offers the same width as Narrow (320), Usual (410) or Wide (560),
+  for who cannot drag. A page of
   panes marks its `<main>` with `data-panes`, and the layout gives it the height
   of the window.
 - **Filters.** The address holds them, so a link or Back restores them:

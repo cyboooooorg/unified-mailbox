@@ -336,6 +336,10 @@ From 900 px                                  Below 900 px
   arrows (`role="separator"`), and returns to 410 px on a double click. The
   width is kept on the device. Without an open mail, the second pane says to
   choose one.
+- The width can be chosen without dragging (WCAG 2.5.7): Settings,
+  Appearance, "Width of the list" offers Narrow (320 px), Usual (410 px) and
+  Wide (560 px, half of the window at most), stored as the same width. No
+  choice is shown once it was set by hand.
 - Below 900 px: the mail replaces the list, with a back button at the top.
 - Below 600 px the actions replace the navigation at the bottom; from 600 to
   900 px they are above the mail.

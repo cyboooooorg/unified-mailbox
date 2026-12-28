@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { m } from '#lib/paraglide/messages.js';
+	import { loadWidth, PRESETS, saveWidth } from '../inbox/list-width';
 	import { theme, type Density, type Mode, type Palette } from '../theme/theme.svelte';
 	import { RadioGroup } from '../ui';
 	import Section from './Section.svelte';
@@ -18,6 +19,24 @@
 		{ value: 'airy', label: m.settings_density_airy() },
 		{ value: 'compact', label: m.settings_density_compact() }
 	]);
+
+	/** The same stored width as the separator of the inbox moves. */
+	let listWidth = $state(loadWidth());
+	type Preset = keyof typeof PRESETS;
+	const widths = $derived<{ value: Preset; label: string }[]>([
+		{ value: 'narrow', label: m.settings_list_narrow() },
+		{ value: 'usual', label: m.settings_list_usual() },
+		{ value: 'wide', label: m.settings_list_wide() }
+	]);
+	/** None once it was set by hand. */
+	const preset = $derived(
+		widths.find(({ value }) => PRESETS[value] === listWidth)?.value ?? ('' as Preset)
+	);
+
+	function setWidth(value: Preset) {
+		listWidth = PRESETS[value];
+		saveWidth(listWidth);
+	}
 </script>
 
 <Section title={m.settings_appearance()}>
@@ -48,6 +67,7 @@
 			options={densities}
 			onchange={(density: Density) => theme.set({ density })}
 		/>
+		<RadioGroup label={m.inbox_list_width()} value={preset} options={widths} onchange={setWidth} />
 	</div>
 </Section>
 

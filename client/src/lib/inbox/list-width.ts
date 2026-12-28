@@ -1,6 +1,9 @@
 /** The width of the list beside the open mail, in pixels, kept on this device. */
 export const WIDTH = { usual: 410, min: 320 };
 
+/** The choices of the settings, for who cannot drag. A window too narrow gives less. */
+export const PRESETS = { narrow: WIDTH.min, usual: WIDTH.usual, wide: 560 };
+
 const KEY = 'unified-mailbox.list-width';
 
 /** Between the least width and half of the window. */

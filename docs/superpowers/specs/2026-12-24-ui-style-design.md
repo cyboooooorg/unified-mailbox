@@ -180,7 +180,8 @@ what floats (menu, panel, message) has a shadow.
 ### Modes, palettes and density
 
 - Settings, Appearance: mode (light, dark, same as the device, shown as
-  "Auto"), palette, density. The choices of a setting share one line, in
+  "Auto"), palette, density, and the width of the list beside an open mail
+  ([mail reader](2026-12-27-mail-reader-design.md)). The choices of a setting share one line, in
   equal columns, on a phone too. Defaults: same as the device, Highlighter, airy.
 - On a computer, an icon in the top bar also switches light and dark.
 - A palette or a mode changes colours only.
