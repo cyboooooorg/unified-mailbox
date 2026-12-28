@@ -288,7 +288,8 @@
 	@media (max-width: 599.98px) {
 		h1,
 		:global(:root[data-density='compact']) h1 {
-			font-size: 2.0625rem;
+			/* With large text, its longest word still fits. */
+			font-size: min(2.0625rem, 14vw);
 		}
 	}
 	mark {

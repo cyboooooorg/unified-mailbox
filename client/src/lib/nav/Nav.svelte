@@ -105,6 +105,7 @@
 		}
 		li {
 			flex: 1;
+			min-width: 0;
 		}
 		a {
 			flex-direction: column;
@@ -112,7 +113,8 @@
 			gap: 0.125rem;
 			min-height: 3rem;
 			padding: 0.25rem;
-			font-size: var(--small);
+			/* With large text, three labels still fit side by side. */
+			font-size: min(var(--small), 5.5vw);
 			text-align: center;
 		}
 		a[aria-current] {

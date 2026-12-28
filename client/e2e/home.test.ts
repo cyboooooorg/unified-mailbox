@@ -83,8 +83,12 @@ eachBrowser('Home follows the mails, and so does the title', async ({ page, expe
 });
 
 for (const width of [320, 1100]) {
-	eachBrowser(`Home fits in ${width} px`, async (tools) => {
+	eachBrowser(`Home fits in ${width} px, and twice as large`, async (tools) => {
 		await open(tools.page, width);
+		await expectNothingWider(tools);
+		await tools.page.evaluate(() => {
+			document.documentElement.style.fontSize = '200%';
+		});
 		await expectNothingWider(tools);
 	});
 }
