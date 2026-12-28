@@ -1128,8 +1128,9 @@ describe('what the page asks and passes on', () => {
 
 	it('gives the reader the address of the account', async () => {
 		await open('?mail=1000');
-		const email = accounts.length && (mails[0].account_id === 1 ? 'ann@example.com' : null);
-		await expect.element(browser.getByRole('definition').nth(1)).toMatchTextContent(email!);
+		await expect
+			.element(browser.getByRole('definition').nth(1))
+			.toMatchTextContent('ann@example.com');
 	});
 
 	it('marks with u a mail that the list does not show, and leaves once for two Escapes', async () => {
