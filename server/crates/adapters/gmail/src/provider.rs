@@ -410,7 +410,7 @@ impl MailProvider for GmailProvider {
 
         let mut texts = Vec::new();
         let (mut requests, mut all_read) = (0, true);
-        for part in parts.iter().filter(|part| message::is_html_body(part)) {
+        for part in message::html_parts(&parts) {
             // Gmail gives a large HTML part apart, with no `data`: seen on
             // the real service at 1.5 MB.
             let text = match message::content_of(part) {

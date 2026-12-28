@@ -195,7 +195,8 @@ A next page link is followed only on the origin of `api_base`
 `fetch_html` asks for the body without the text preference, so Graph sends
 HTML; `None` when it says the body is text. Only when the HTML holds
 `cid:` are the attachments listed, whatever `hasAttachments` says (it
-leaves inline ones out), and those needed read one by one.
+leaves inline ones out), and those the HTML names read one by one. Graph's
+`size` is about 200 bytes above the content.
 
 The HTML is raw, hostile data, returned as is and never logged. It is cut
 at 16 MiB (`complete` is then `false`). Only the images the HTML refers to

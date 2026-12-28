@@ -1820,26 +1820,38 @@ async fn fetch_html_of_a_text_mail_is_none() {
 
 #[tokio::test]
 async fn fetch_html_leaves_the_attachments_out() {
+    let file = || part("text/html", b"<p>file</p>");
     let attached = [
-        named(part("text/html", b"<p>file</p>"), "page.html"),
+        with_header(file(), "Content-Disposition", " Attachment"),
         with_header(
-            part("text/html", b"<p>file</p>"),
-            "Content-Disposition",
-            " Attachment",
+            file(),
+            "content-disposition",
+            "attachment; filename=x.html; size=11",
         ),
-        multipart("message/rfc822", vec![part("text/html", b"<p>other</p>")]),
+        multipart("message/rfc822", vec![file()]),
+        multipart("message/RFC822", vec![file()]),
     ];
     for attachment in attached {
-        let payload = |first: Option<Value>| {
-            let parts = first.into_iter().chain([attachment.clone()]).collect();
-            multipart("multipart/mixed", parts)
-        };
-        let mail = fetched_html(payload(Some(part("text/html", b"<p>mine</p>"))))
+        let payload = |first: Value| multipart("multipart/mixed", vec![first, attachment.clone()]);
+        let mail = fetched_html(payload(part("text/html", b"<p>mine</p>")))
             .await
             .unwrap();
         assert_eq!(mail.html, "<p>mine</p>", "{attachment}");
-        assert_eq!(fetched_html(payload(None)).await, None, "{attachment}");
+        let mail = fetched_html(payload(part("text/plain", b"mine"))).await;
+        assert_eq!(mail, None, "{attachment}");
     }
+}
+
+#[tokio::test]
+async fn fetch_html_takes_a_named_part_only_without_an_unnamed_one() {
+    let file = named(part("text/html", b"<p>file</p>"), "page.html");
+    let payload = |first: Value| multipart("multipart/mixed", vec![first, file.clone()]);
+
+    let mail = fetched_html(payload(part("text/html", b"<p>mine</p>"))).await;
+    assert_eq!(mail.unwrap().html, "<p>mine</p>");
+
+    let mail = fetched_html(payload(part("text/plain", b"mine"))).await;
+    assert_eq!(mail.unwrap().html, "<p>file</p>");
 }
 
 #[tokio::test]

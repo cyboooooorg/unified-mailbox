@@ -2399,7 +2399,7 @@ async fn attachments_are_not_part_of_the_html() {
     let forwarded = format!("Content-Type: message/rfc822\n\nSubject: other\n{HTML_PART}");
     let attached = [
         "Content-Type: text/html\nContent-Disposition: attachment; filename=a.html\n\n<p>file</p>",
-        "Content-Type: text/html; name=a.html\n\n<p>file</p>",
+        "Content-Type: text/html\nContent-Disposition: Attachment\n\n<p>file</p>",
         &forwarded,
     ];
     for attachment in attached {
@@ -2411,6 +2411,36 @@ async fn attachments_are_not_part_of_the_html() {
     // The mail itself declared an attachment.
     let raw = "Content-Type: text/html\nContent-Disposition: attachment\n\n<p>file</p>";
     assert_eq!(html_of(raw).await, None);
+}
+
+#[tokio::test]
+async fn a_named_html_part_counts_only_without_an_unnamed_one() {
+    let file = "Content-Type: text/html; name=a.html\n\n<p>file</p>";
+
+    let mail = html_of(&multipart("mixed", &[HTML_PART, file])).await;
+    assert_eq!(mail.unwrap().html, "<p>Rich</p>");
+
+    let mail = html_of(&multipart("mixed", &[TEXT_PART, file])).await;
+    assert_eq!(mail.unwrap().html, "<p>file</p>");
+}
+
+#[tokio::test]
+async fn the_html_parts_of_a_mail_are_joined_in_order() {
+    let second = "Content-Type: text/html\n\n<p>two</p>";
+
+    let mail = html_of(&multipart("mixed", &[HTML_PART, second])).await;
+
+    assert_eq!(mail.unwrap().html, "<p>Rich</p>\n<p>two</p>");
+}
+
+#[tokio::test]
+async fn the_html_beside_a_text_inside_an_alternative_is_read() {
+    // Apple Mail sends this shape.
+    let inner = multipart("mixed", &[TEXT_PART, HTML_PART]);
+
+    let mail = html_of(&multipart("alternative", &[TEXT_PART, &inner])).await;
+
+    assert_eq!(mail.unwrap().html, "<p>Rich</p>");
 }
 
 #[tokio::test]

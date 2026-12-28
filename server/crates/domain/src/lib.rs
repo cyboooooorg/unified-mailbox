@@ -37,6 +37,8 @@
 //! - [`sync`]: [`SyncPolicy`], what the sync loop reads and how far back.
 //! - [`content_id`](mod@content_id): the ids that tie a mail's HTML to its
 //!   inline images.
+//! - [`html_body`](mod@html_body): [`html_body()`], the HTML parts that make
+//!   a mail's body.
 //! - [`image`]: [`ImageKind`], an image told by its first bytes.
 //!
 //! Types are validated when built, so an invalid value cannot travel
@@ -56,6 +58,7 @@ pub mod device;
 pub mod dmarc;
 pub mod event;
 pub mod history;
+pub mod html_body;
 pub mod image;
 pub mod job;
 pub mod label_check;
@@ -82,6 +85,7 @@ pub use decision::*;
 pub use device::*;
 pub use event::*;
 pub use history::*;
+pub use html_body::*;
 pub use image::*;
 pub use job::*;
 pub use label_check::*;

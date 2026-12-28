@@ -27,6 +27,9 @@ merged).
   (8,000,000 bytes) in all, 50 at most. One that breaks a limit, or that cannot
   be read, is left out, not the mail. A `Reconnect` or a mail gone still fails
   the whole call.
+- An image never costs the mail: 50 image requests at most, failed ones
+  included, none after a rate limit or an outage; each is a single attempt, and
+  the image phase has 10 seconds, after which the mail keeps what was read.
 - HTML: 16 MiB at most, cut on a character boundary, `complete` false when cut.
 - The bodies the sync stores do not change.
 - Invented data only; no real network in the tests.
@@ -116,8 +119,12 @@ each adapter as you go.
 `adapters/gmail/src/message.rs`; tests beside those of `fetch`.
 
 One `GET` with `format=full`. Take each `text/html` part, in order, joined by
-`\n`, decoded with its charset (`decode`), a part with a file name, with
-`Content-Disposition: attachment` or inside a `message/rfc822` left out. A part
+`\n`, decoded with its charset (`decode`). Which parts make the body is one
+rule of `domain` (`html_body`), shared with IMAP: every part except inside a
+`message/rfc822`, never one with `Content-Disposition: attachment`, and a part
+with a file name only when no part without one exists. A part given apart that
+answers 404 or has no readable `data` is skipped, `complete` false;
+`NotFound` is only for the mail. A part
 without `body.data` but with `body.attachmentId` is read from
 `users/me/messages/{id}/attachments/{attachmentId}` (`data`, base64url). The
 same for the images: any part with a `Content-ID` the HTML refers to, its
@@ -125,7 +132,8 @@ same for the images: any part with a `Content-ID` the HTML refers to, its
 
 - [ ] Tests: HTML and text parts, only the HTML comes back; two HTML parts;
   Latin-1; HTML delivered by `attachmentId`; a text-only mail gives `None`; an
-  `.html` attachment and an attached mail are left out; an image referred to is
+  `.html` attachment and an attached mail are left out, a named part alone is
+  not; an image referred to is
   read, one not referred to is **not requested**; one too large is not
   requested; an image that answers 404 is left out and the HTML stays; a 404 on
   the mail is `NotFound`.
@@ -136,11 +144,13 @@ same for the images: any part with a `Content-ID` the HTML refers to, its
 **Files:** modify `adapters/outlook/src/provider.rs`,
 `adapters/outlook/src/message.rs`; tests beside those of `fetch`.
 
-`GET me/messages/{id}?$select=body,hasAttachments` without `text_body`, so that
+`GET me/messages/{id}?$select=body` without `text_body`, so that
 Graph sends HTML; `None` unless `body.contentType` is `html` (any case). Only
-when the HTML refers to a `cid:`, list the attachments with their size and
+when the HTML holds `cid:`, list the attachments with their size and
 `contentId` (`microsoft.graph.fileAttachment/contentId` in `$select`), then read
-each one needed (`contentBytes`, base64). Do not trust `hasAttachments`: Graph
+each one the HTML names (`contentBytes`, base64). Graph does list `contentId`
+with that `$select`, and its `size` is about 200 bytes above the content
+(checked on the real service). Do not trust `hasAttachments`: Graph
 leaves inline ones out of it. Follow the pages of the list with the existing
 helper.
 
@@ -158,13 +168,16 @@ partial fetch.
 
 `BODY.PEEK[]<0.N>` with `N = HTML_MAX_BYTES + 1`, on the path of `fetch`
 (`open`, then `one`); `complete` is false when more than `HTML_MAX_BYTES` came.
-The sync keeps its 2 MiB. Of `mail-parser`'s HTML bodies, keep the parts that
-are HTML themselves (`PartType::Html`), not the text it converts. Images: any
+The sync keeps its 2 MiB. Walk the parts of the
+message and keep those of kind HTML, with the body rule of task 2:
+`mail-parser`'s `html_body` misses the HTML of
+`alternative[text, mixed[text, html]]`, as Apple Mail sends it. Images: any
 part with a `Content-ID` the HTML refers to, whatever its type is declared to
 be.
 
 - [ ] Tests: HTML and text alternative; a text-only mail gives `None`; Latin-1;
-  an `.html` attachment and an attached mail left out; an image referred to
+  an `.html` attachment and an attached mail left out, a named part alone not;
+  two HTML parts joined; the Apple Mail shape; an image referred to
   comes back, one not referred to does not; a message past 2 MiB is whole; a cut
   message gives its HTML with `complete` false; the command sent is
   `BODY.PEEK` and the mail stays unread; an unknown UID is `NotFound`.

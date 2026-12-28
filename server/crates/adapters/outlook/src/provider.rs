@@ -191,6 +191,8 @@ impl OutlookProvider {
             .each_item(self.account, request, ATTACHMENTS_LIMIT, |item| {
                 let cid = item["contentId"].as_str().and_then(domain::content_id);
                 if let (Some(cid), Some(id)) = (cid, item["id"].as_str()) {
+                    // About 200 bytes above the content (seen on the real
+                    // service): an image just under the limit is left out.
                     let size = item["size"].as_u64().unwrap_or(0);
                     let size = usize::try_from(size).unwrap_or(usize::MAX);
                     found.push((id.to_owned(), cid, size));

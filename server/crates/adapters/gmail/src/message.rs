@@ -9,7 +9,7 @@ use base64::Engine;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, EmailAddress, FolderPath, Location, MailMeta, MessageKey, ProviderMailId,
+    AccountId, EmailAddress, FolderPath, HtmlPart, Location, MailMeta, MessageKey, ProviderMailId,
     ReceivedSource, ThreadId, dmarc,
 };
 use ports::{FetchedMail, MailProviderError};
@@ -257,17 +257,24 @@ pub(crate) fn parts_of(payload: &Value) -> Vec<&Value> {
     parts
 }
 
-/// A `text/html` part that is not an attachment.
-pub(crate) fn is_html_body(part: &Value) -> bool {
-    let named = part
-        .get("filename")
-        .and_then(Value::as_str)
-        .is_some_and(|name| !name.is_empty());
-    let attached = header(&headers_of(part), "content-disposition").is_some_and(|d| {
-        let kind = d.split(';').next().unwrap_or("");
-        kind.trim().eq_ignore_ascii_case("attachment")
-    });
-    mime_of(part).eq_ignore_ascii_case("text/html") && !named && !attached
+/// The `text/html` parts that make the body, of the [`parts_of`] a mail.
+pub(crate) fn html_parts<'a>(parts: &[&'a Value]) -> Vec<&'a Value> {
+    domain::html_body(
+        parts
+            .iter()
+            .filter(|part| mime_of(part).eq_ignore_ascii_case("text/html"))
+            .map(|&part| HtmlPart {
+                part,
+                attachment: header(&headers_of(part), "content-disposition").is_some_and(|d| {
+                    let kind = d.split(';').next().unwrap_or("");
+                    kind.trim().eq_ignore_ascii_case("attachment")
+                }),
+                named: part
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| !name.is_empty()),
+            }),
+    )
 }
 
 /// The text of a part whose content is `data`; `None` when not base64.

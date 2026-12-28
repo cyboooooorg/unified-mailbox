@@ -6,8 +6,8 @@
 
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, EmailAddress, Location, MailMeta, MessageKey, ProviderMailId, ReceivedSource,
-    ThreadId,
+    AccountId, EmailAddress, HtmlPart, Location, MailMeta, MessageKey, ProviderMailId,
+    ReceivedSource, ThreadId,
 };
 use mail_parser::{MessageParser, PartKind};
 use ports::{FetchedMail, InlineImages, MailHtml};
@@ -106,16 +106,20 @@ pub(crate) fn parse(
 pub(crate) fn html(raw: &[u8]) -> Option<MailHtml> {
     let message = MessageParser::default().parse(raw)?;
     let root = message.root();
-    // `html_body` leaves the attachments out, but lists the text parts that
-    // stand in for HTML.
-    let texts: Vec<_> = root
-        .html_body()
+    // Walked here: `html_body` misses the HTML beside a text inside a
+    // `multipart/alternative`, as Apple Mail sends it.
+    let parts = root
+        .parts()
         .filter(|part| matches!(part.kind(), PartKind::Html))
-        .filter(|part| {
-            !part
+        .map(|part| HtmlPart {
+            part,
+            attachment: part
                 .content_disposition()
-                .is_some_and(|d| d.is_attachment())
-        })
+                .is_some_and(|d| d.is_attachment()),
+            named: part.attachment_name().is_some_and(|name| !name.is_empty()),
+        });
+    let texts: Vec<_> = domain::html_body(parts)
+        .into_iter()
         .filter_map(|part| part.text())
         .collect();
     let mut html = texts.join("\n");

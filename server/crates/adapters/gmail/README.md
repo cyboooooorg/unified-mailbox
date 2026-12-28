@@ -153,9 +153,9 @@ place; the mail's other user labels stay.
 ## HTML of a mail
 
 `fetch_html` reads the mail with one `messages.get` (`format=full`) and
-joins its `text/html` parts, each in its charset, without the attachments
-(a part with a file name or `Content-Disposition: attachment`) and without
-what an attached mail holds. A part or an image Gmail gives apart is read
+joins its `text/html` parts, each in its charset, without those with
+`Content-Disposition: attachment` and without what an attached mail holds.
+A part with a file name counts only when no part without one exists. A part or an image Gmail gives apart is read
 with `messages.attachments.get`, 50 HTML parts at most (past it `complete`
 is `false`). A part that is gone or unreadable is skipped, and `complete`
 is `false`; an outage or a refusal fails the call. The answer is `None` without an HTML part.

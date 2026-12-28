@@ -110,8 +110,10 @@ An id is `<uidvalidity>:<uid>:<folder>`. It changes at every move. The
 
 `fetch_html` reads the whole message, up to 16 MiB instead of the 2 MiB of
 `fetch`, with `BODY.PEEK`: the mail stays unread. It joins the `text/html`
-parts of the body, each in its charset; attachments, attached mails and the
-text parts are not among them, and a mail without HTML gives `None`.
+parts, each in its charset, without those with `Content-Disposition:
+attachment` and without what an attached mail holds. A part with a file
+name counts only when no part without one exists. A mail without HTML gives
+`None`.
 A message cut at the limit gives what it has, with `complete` `false`.
 
 The HTML is raw, hostile data, returned as is and never logged. It is cut
