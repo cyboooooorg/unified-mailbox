@@ -10,7 +10,7 @@ use domain::{
     Location, MailId, MailMeta, ProviderKind, ProviderMailId, Resource, SystemTask, TagKey,
 };
 use ports::{
-    AccountRepository, FetchedMail, Inserted, MailFolder, MailListPage, MailListQuery,
+    AccountRepository, FetchedMail, Inserted, MailDetail, MailFolder, MailListPage, MailListQuery,
     MailPosition, MailProviderError, MailRepository, MailSummary, NewMail, ProviderCredentials,
     Secret, TagFilter, Upserted,
 };
@@ -288,6 +288,105 @@ async fn a_mail_carries_every_field() {
             "next_before": null
         })
     );
+}
+
+fn mail_detail() -> MailDetail {
+    MailDetail {
+        mail: summary(),
+        authenticated: true,
+        reason: Some("A reason".into()),
+        gone_since: Some(at(0)),
+        text: Some("Hello Alice".into()),
+        seen_in_junk: false,
+        review: None,
+    }
+}
+
+#[tokio::test]
+async fn one_mail_is_read_with_its_facts_and_its_text() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    h.mail_queries.add_detail(mail_detail());
+    let res = send_auth(&h.router, "GET", &format!("{MAILS}/7"), &token).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        json(res).await,
+        json!({
+            "id": 7,
+            "account_id": 2,
+            "received_at": "2026-12-08T09:00:00Z",
+            "sender": "sender@example.test",
+            "sender_name": "Sender",
+            "recipients": ["alice@example.test"],
+            "subject": "Hello",
+            "location": "folder",
+            "folder_path": "Clients/Acme",
+            "sent": false,
+            "tag": "work",
+            "sorted": true,
+            "is_phishing": false,
+            "is_read": false,
+            "locked": true,
+            "gone": false,
+            "summary": "A summary",
+            "authenticated": true,
+            "reason": "A reason",
+            "gone_since": "2026-12-08T09:00:00Z",
+            "text": "Hello Alice",
+            "text_truncated": false,
+            "formatted": true
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_mail_says_it_is_unauthenticated_text_only_and_truncated() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    h.mail_queries.add_detail(MailDetail {
+        authenticated: false,
+        seen_in_junk: true,
+        text: Some("a".repeat(50_000)),
+        ..mail_detail()
+    });
+    let body = json(send_auth(&h.router, "GET", &format!("{MAILS}/7"), &token).await).await;
+    for (field, value) in [
+        ("authenticated", false),
+        ("formatted", false),
+        ("text_truncated", true),
+    ] {
+        assert_eq!(body[field], json!(value), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn a_mail_without_a_reason_nor_a_text_says_null() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    h.mail_queries.add_detail(MailDetail {
+        reason: None,
+        gone_since: None,
+        text: None,
+        ..mail_detail()
+    });
+    let body = json(send_auth(&h.router, "GET", &format!("{MAILS}/7"), &token).await).await;
+    for field in ["reason", "gone_since", "text"] {
+        assert_eq!(body.get(field), Some(&json!(null)), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn reading_a_mail_refuses_no_token_an_unknown_id_and_a_word() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    h.mail_queries.add_detail(mail_detail());
+    let res = send(&h.router, "GET", &format!("{MAILS}/7")).await;
+    assert_eq!(res.status(), 401);
+    for id in ["8", "seven"] {
+        let res = send_auth(&h.router, "GET", &format!("{MAILS}/{id}"), &token).await;
+        assert_eq!(res.status(), 404, "{id}");
+        assert_eq!(json(res).await["error"]["code"], "not_found", "{id}");
+    }
 }
 
 #[tokio::test]

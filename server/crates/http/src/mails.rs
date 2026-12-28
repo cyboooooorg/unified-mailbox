@@ -3,6 +3,7 @@
 //! The text of a mail (subject, summary, preview) goes out as plain text:
 //! a client never renders it as HTML.
 
+use application::OpenedMail;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -138,6 +139,91 @@ impl From<MailSummary> for MailDto {
             gone: mail.gone,
             summary: mail.summary,
             preview: mail.preview,
+        }
+    }
+}
+
+/// One mail, as its reader shows it.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MailDetailDto {
+    pub id: i64,
+    pub account_id: i64,
+    pub received_at: DateTime<Utc>,
+    /// Null when the mail names no valid address.
+    #[schema(required = true)]
+    pub sender: Option<String>,
+    #[schema(required = true)]
+    pub sender_name: Option<String>,
+    pub recipients: Vec<String>,
+    /// May be empty.
+    pub subject: String,
+    pub location: MailLocationDto,
+    /// The path of a user folder, levels separated by `/`.
+    #[schema(required = true)]
+    pub folder_path: Option<String>,
+    /// Sent by the user: it is never sorted.
+    pub sent: bool,
+    /// The key of its tag; null when it has none.
+    #[schema(required = true)]
+    pub tag: Option<String>,
+    /// Whether it was sorted, even when no tag came out of it.
+    pub sorted: bool,
+    pub is_phishing: bool,
+    /// Null when the server does not know: shown as read.
+    #[schema(required = true)]
+    pub is_read: Option<bool>,
+    pub locked: bool,
+    /// No longer found in its mailbox.
+    pub gone: bool,
+    /// The classifier's summary.
+    #[schema(required = true)]
+    pub summary: Option<String>,
+    /// The mail passed DMARC.
+    pub authenticated: bool,
+    /// The classifier's reason; null when the classifier gave none.
+    #[schema(required = true)]
+    pub reason: Option<String>,
+    /// When it went missing from its mailbox.
+    #[schema(required = true)]
+    pub gone_since: Option<DateTime<Utc>>,
+    /// The stored text, 50,000 characters at most; null when the mail has no
+    /// text stored.
+    #[schema(required = true)]
+    pub text: Option<String>,
+    /// The text reached that limit.
+    pub text_truncated: bool,
+    /// The mail may be shown as HTML.
+    pub formatted: bool,
+}
+
+impl From<OpenedMail> for MailDetailDto {
+    fn from(opened: OpenedMail) -> Self {
+        let detail = opened.detail;
+        let mail = MailDto::from(detail.mail);
+        MailDetailDto {
+            id: mail.id,
+            account_id: mail.account_id,
+            received_at: mail.received_at,
+            sender: mail.sender,
+            sender_name: mail.sender_name,
+            recipients: mail.recipients,
+            subject: mail.subject,
+            location: mail.location,
+            folder_path: mail.folder_path,
+            sent: mail.sent,
+            tag: mail.tag,
+            sorted: mail.sorted,
+            is_phishing: mail.is_phishing,
+            is_read: mail.is_read,
+            locked: mail.locked,
+            gone: mail.gone,
+            summary: mail.summary,
+            authenticated: detail.authenticated,
+            reason: detail.reason,
+            gone_since: detail.gone_since,
+            text: detail.text,
+            text_truncated: opened.text_truncated,
+            formatted: opened.formatted,
         }
     }
 }
@@ -295,6 +381,30 @@ async fn list_mails(
     Ok(Json(page.into()))
 }
 
+/// Reads one mail: its facts and its stored text.
+///
+/// Read from the index: it answers with the mailbox out of reach.
+#[utoipa::path(get, path = "/mails/{id}", operation_id = "get_mail",
+    params(("id" = i64, Path, description = "Mail id")),
+    responses(
+        (status = 200, description = "The mail", body = MailDetailDto),
+        (status = 401, description = "Missing or invalid token", body = ErrorBody),
+        (status = 404, description = "Unknown mail, or one whose account is being removed; an id that is not a number", body = ErrorBody),
+        (status = 500, description = "Internal error", body = ErrorBody),
+    ))]
+async fn get_mail(
+    _: CurrentDevice,
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<MailDetailDto>, ApiError> {
+    let opened = state
+        .get_mail
+        .execute(MailId::new(id))
+        .await?
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "mail not found"))?;
+    Ok(Json(opened.into()))
+}
+
 /// A user folder that holds at least one mail.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct MailFolderDto {
@@ -426,6 +536,7 @@ async fn mark_mails_read(
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_mails))
+        .routes(routes!(get_mail))
         .routes(routes!(list_mail_folders))
         .routes(routes!(mark_mail_read))
         .routes(routes!(mark_mails_read))

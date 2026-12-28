@@ -942,7 +942,7 @@ asked for.
 
 ### Mails and folders
 
-The mails of every account, in one list. Both routes, under `/api/v1`, need
+The mails of every account, in one list. Every route, under `/api/v1`, needs
 the bearer token:
 
 - `GET /mails` returns `{"items": […], "total": 12, "next_before": "…"}`,
@@ -952,6 +952,23 @@ the bearer token:
 - `GET /folders` returns the user folders that hold a mail the server knows,
   as `{"folders": [{"account_id": 1, "path": "Clients/Acme"}]}`. Folders fill
   up with history indexing, which is off by default.
+- `GET /mails/{id}` returns one mail: the fields of a list item without
+  `preview`, and those below. It is read from the index, so it answers even
+  when the mailbox is out of reach. `404` for an unknown mail, or one whose
+  account is being removed.
+
+| Field of `/mails/{id}` | Meaning |
+| --- | --- |
+| `authenticated` | The mail passed DMARC |
+| `reason` | The classifier's reason, `null` when the classifier gave none |
+| `gone_since` | When the mail went missing from the mailbox, or `null` |
+| `text` | The stored text, `null` when the mail has no text stored |
+| `text_truncated` | The text reached the 50,000 characters kept |
+| `formatted` | The mail may be shown as HTML |
+
+`formatted` is `false` for a mail in the junk folder or flagged as phishing.
+Otherwise it is `true` for a mail rescued from junk, and for any other mail
+neither first seen in junk nor tagged `spam`.
 
 | Parameter of `/mails` | Keeps |
 | --- | --- |
