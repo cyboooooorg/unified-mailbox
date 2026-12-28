@@ -1,4 +1,5 @@
-//! Mail use cases: what happens to a mail the server has not seen yet.
+//! Mail use cases: what happens to a mail the server has not seen yet, and
+//! what the user does with the others.
 
 mod announced;
 pub(crate) mod apply;
@@ -10,7 +11,9 @@ mod list_mail_folders;
 mod list_mails;
 mod mailbox;
 mod mark_read;
+mod open_view;
 mod process_mail;
+mod views;
 
 pub use announced::*;
 pub use get_mail::*;
@@ -19,4 +22,6 @@ pub use index_sent::*;
 pub use list_mail_folders::*;
 pub use list_mails::*;
 pub use mark_read::*;
+pub use open_view::*;
 pub use process_mail::*;
+pub use views::*;

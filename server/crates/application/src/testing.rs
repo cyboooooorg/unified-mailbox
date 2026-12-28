@@ -464,6 +464,13 @@ impl InMemoryMailQueries {
         self.details.lock().unwrap().push(detail);
     }
 
+    /// Changes a mail that `detail` answers.
+    pub fn edit_detail(&self, id: MailId, edit: impl FnOnce(&mut ports::MailDetail)) {
+        let mut details = self.details.lock().unwrap();
+        let detail = details.iter_mut().find(|d| d.mail.id == id);
+        edit(detail.expect("edit_detail: unknown mail"));
+    }
+
     /// The queries received, in order.
     pub fn queries(&self) -> Vec<ports::MailListQuery> {
         self.queries.lock().unwrap().clone()
@@ -490,6 +497,24 @@ impl ports::MailQueries for InMemoryMailQueries {
     ) -> Result<Option<ports::MailDetail>, RepositoryError> {
         let details = self.details.lock().unwrap();
         Ok(details.iter().find(|d| d.mail.id == id).cloned())
+    }
+}
+
+/// A [`MailSanitizer`](ports::MailSanitizer) that cleans nothing: the HTML
+/// as it is, in one piece, without a link; `None` when it is empty.
+#[derive(Debug, Default)]
+pub struct PlainSanitizer;
+
+#[async_trait]
+impl ports::MailSanitizer for PlainSanitizer {
+    async fn clean(&self, mail: ports::MailHtml) -> Option<ports::CleanMail> {
+        (!mail.html.is_empty()).then(|| ports::CleanMail {
+            pieces: vec![mail.html],
+            slots: vec![],
+            remote_images: vec![],
+            links: vec![],
+            truncated: !mail.complete,
+        })
     }
 }
 
@@ -2393,6 +2418,10 @@ struct MailState {
     fetch_hooks: FetchHooks,
     /// Provider ids whose location `inventory` reports as unknown.
     no_location: std::collections::HashSet<String>,
+    /// The HTML of a mail, by provider id.
+    html: std::collections::HashMap<String, ports::MailHtml>,
+    /// `fetch_html` never answers.
+    html_hangs: bool,
 }
 
 type FetchHook = Box<dyn Fn() + Send + Sync>;
@@ -2533,6 +2562,29 @@ impl FakeMailProvider {
         if let Some(tags) = state.extra_tags.remove(old) {
             state.extra_tags.insert(new.to_owned(), tags);
         }
+        if let Some(html) = state.html.remove(old) {
+            state.html.insert(new.to_owned(), html);
+        }
+    }
+
+    /// The HTML of a mail, without an image.
+    pub fn set_html(&self, id: &str, html: &str) {
+        let html = ports::MailHtml {
+            html: html.to_owned(),
+            images: vec![],
+            complete: true,
+        };
+        self.0.lock().unwrap().html.insert(id.to_owned(), html);
+    }
+
+    /// The mail is plain text again.
+    pub fn clear_html(&self, id: &str) {
+        self.0.lock().unwrap().html.remove(id);
+    }
+
+    /// Makes `fetch_html` wait for ever.
+    pub fn html_hangs(&self) {
+        self.0.lock().unwrap().html_hangs = true;
     }
 
     /// Every tag a stored mail carries, main and extra, sorted.
@@ -2728,14 +2780,22 @@ impl ports::MailProvider for FakeMailProvider {
         state.find(id).cloned()
     }
 
-    /// The mails of the fake are plain text.
+    /// The mails of the fake are plain text, but those of `set_html`.
     async fn fetch_html(
         &self,
         id: &ProviderMailId,
     ) -> Result<Option<ports::MailHtml>, ports::MailProviderError> {
+        let hangs = {
+            let mut state = self.0.lock().unwrap();
+            state.enter(format!("fetch_html {}", id.as_str()))?;
+            state.html_hangs
+        };
+        if hangs {
+            std::future::pending::<()>().await;
+        }
         let mut state = self.0.lock().unwrap();
-        state.enter(format!("fetch_html {}", id.as_str()))?;
-        state.find(id).map(|_| None)
+        state.find(id)?;
+        Ok(state.html.get(id.as_str()).cloned())
     }
 
     async fn locate(

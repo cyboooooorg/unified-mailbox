@@ -15,10 +15,17 @@ use application::{ClassifierGate, Deps, MailConnectorEntry, UnsavedJobEnds};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, Response};
-use chrono::{TimeZone, Utc};
-use domain::{Budget, ProviderKind, TagKey, TrustedPattern};
+use chrono::{DateTime, TimeZone, Utc};
+use domain::{
+    Actor, AiOutcome, AuditAction, AuditEntry, Budget, EmailAddress, Location, MailId, MailMeta,
+    ProviderKind, ProviderMailId, Resource, SystemTask, TagKey, TrustedPattern,
+};
 use events_memory::MemoryBus;
 use http_api::AppState;
+use ports::{
+    AccountRepository, FetchedMail, Inserted, MailRepository, NewMail, ProviderCredentials, Secret,
+    Upserted,
+};
 use tower::ServiceExt;
 
 pub struct Harness {
@@ -226,6 +233,8 @@ fn harness_full(
             sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
             mails: mails.clone(),
             mail_queries: mail_queries.clone(),
+            sanitizer: Arc::new(mail_html::HtmlSanitizer::new()),
+            views: Default::default(),
             default_mode: domain::Mode::DryRun,
             spam_policy: application::testing::spam_policy(),
             classifier_identity: application::testing::classifier_identity(),
@@ -370,4 +379,75 @@ pub async fn next_chunk(body: &mut Body, within: Duration) -> Option<String> {
         .expect("body error");
     let data = frame.into_data().expect("a data frame");
     Some(String::from_utf8(data.to_vec()).unwrap())
+}
+
+pub fn at(milli: i64) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 8, 9, 0, 0).unwrap() + chrono::TimeDelta::milliseconds(milli)
+}
+
+/// A mailbox that holds one unread mail, `m1`, and the harness that
+/// indexed it: its id, and the token of a paired device.
+pub async fn one_mail() -> (Harness, Arc<FakeMailProvider>, MailId, String) {
+    let provider = FakeMailProvider::new();
+    let h = harness_with_mailbox(provider.clone());
+    let (_, token) = pair(&h, "Phone").await;
+    let audit = AuditEntry::new(
+        at(0),
+        &Actor::system(SystemTask::Sync),
+        Resource::Account,
+        AuditAction::Added,
+    );
+    let added = h
+        .accounts
+        .upsert_connected(
+            ProviderKind::Gmail,
+            &EmailAddress::parse("alice@example.test").unwrap(),
+            &ProviderCredentials::new(Secret::new("invented".to_owned())),
+            at(0),
+            audit,
+        )
+        .await
+        .unwrap();
+    let Upserted::Added(account) = added else {
+        panic!("not added");
+    };
+    let meta = MailMeta {
+        account,
+        provider_id: ProviderMailId::new("m1").unwrap(),
+        thread: None,
+        received_at: at(0),
+        sender: None,
+        sender_name: None,
+        recipients: vec![],
+        subject: "Invented subject".to_owned(),
+        dmarc_passed: true,
+        is_read: Some(false),
+        locked: false,
+        location: Location::Inbox,
+    };
+    provider.insert(FetchedMail {
+        meta: meta.clone(),
+        message_key: None,
+        body: String::new(),
+        tag: None,
+        has_unsubscribe: false,
+    });
+    let new = NewMail {
+        meta,
+        message_key: None,
+        body: String::new(),
+        source: Location::Inbox,
+        category: None,
+        classification: None,
+        classified_at: None,
+        usage: None,
+        ai_outcome: AiOutcome::NotAsked,
+        ai_tried_at: None,
+        action: None,
+        action_status: None,
+    };
+    let Inserted::Stored(id) = h.mails.insert(new, None).await.unwrap() else {
+        panic!("not stored");
+    };
+    (h, provider, id, token)
 }
