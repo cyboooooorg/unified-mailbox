@@ -4,6 +4,7 @@
 //! `tokio`, `sqlx`, `reqwest` or `axum`. The `layering` test in `app`
 //! fails if one of them enters its dependency graph.
 //!
+//! - [`address`]: [`is_public_address`], which addresses are the internet's.
 //! - [`account`]: accounts, their provider kind, mail addresses.
 //! - [`connect`]: [`ConnectOutcome`], how a connection attempt ended.
 //! - [`mail`]: mail metadata and where a mail sits ([`Location`]).
@@ -48,6 +49,7 @@
 //! derives `serde`; the HTTP layer converts to its own DTOs.
 
 pub mod account;
+pub mod address;
 pub mod audit;
 pub mod backoff;
 pub mod budget;
@@ -78,6 +80,7 @@ pub mod sync;
 pub mod tag;
 
 pub use account::*;
+pub use address::*;
 pub use audit::*;
 pub use budget::*;
 pub use classification::*;
