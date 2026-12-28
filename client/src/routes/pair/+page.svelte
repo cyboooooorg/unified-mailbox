@@ -5,6 +5,7 @@
 	import { session } from '../../lib/auth/session.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import { suggestDeviceName, validateDeviceName } from '../../lib/auth/device-name';
+	import PageTitle from '../../lib/nav/PageTitle.svelte';
 	import { Button, ErrorMessage, TextField } from '../../lib/ui';
 
 	let code = $state('');
@@ -36,9 +37,7 @@
 	}
 </script>
 
-<svelte:head>
-	<title>{m.pair_title()} – {m.app_title()}</title>
-</svelte:head>
+<PageTitle title={m.pair_title()} />
 
 <main>
 	<h1>{m.pair_title()}</h1>

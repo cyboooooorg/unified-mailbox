@@ -107,7 +107,7 @@ describe('the query', () => {
 		const all = filters({
 			places: ['inbox', 'sent'],
 			folders: [{ account: 3, path: 'Clients/Acme' }],
-			states: ['unread', 'locked', 'gone'],
+			states: ['unread', 'locked', 'gone', 'phishing', 'tagged', 'sort_failed'],
 			tags: ['work'],
 			untagged: true,
 			accounts: [2],
@@ -119,6 +119,9 @@ describe('the query', () => {
 			unread: true,
 			locked: true,
 			gone: true,
+			phishing: true,
+			tagged: true,
+			sort_failed: true,
 			tag: ['work'],
 			untagged: true,
 			account_id: [2]

@@ -55,7 +55,8 @@ Run from `client/`:
 - `static/theme.js`: the appearance, applied before the first paint.
 - `src/routes/`: the screens (`+layout.svelte` holds the sign-in redirects, the
   navigation, the event stream and the messages, `pair/` the pairing page,
-  `inbox/` the list of mails, `settings/` the settings and the IMAP form, `accounts/oauth/` the end of a consent).
+  `inbox/` the list of mails, `settings/` the settings and the IMAP form,
+  `accounts/oauth/` the end of a consent).
 - `src/lib/ui/`: the tokens, the base styles and the components.
 - `src/lib/theme/`: typed access to `static/theme.js`.
 - `src/lib/nav/`: the navigation, and the title of the tab with its unread count.
@@ -139,7 +140,9 @@ of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
   said. A new number starts there.
 - **The sentence.** `src/lib/home/sentence.ts` says that nothing needs attention
   only when the server knows it: not while mails wait to be sorted or could not
-  be, an account is out of reach, the sync is paused, or the last load failed.
+  be, an account is out of reach, the sync is paused, the last load failed (15
+  seconds without an answer count as a failure), or the event stream has been
+  down for 5 seconds: nobody would say that a mail arrived.
 - **Freshness.** Home loads whole or not at all: half of it could say that nothing
   is left. It loads again on `mails_changed`, `tags_changed`, `accounts_changed`
   and `sync_changed` (once for the changes of the same 800 ms), on a new

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
 import { inventedMails, mailCounts, mailPage, tags as defaultTags } from '../../e2e/mails';
 import type { components } from '../lib/api/schema';
+import type { TokenStore } from '../lib/auth/token-store';
 import { GROUP_MS } from '../lib/home/grouped';
 import { locale } from '../lib/i18n/locale.svelte';
 import '../lib/ui/tokens.css';
@@ -12,18 +13,25 @@ type Query = Record<string, string | number | boolean | string[]>;
 
 const mocks = vi.hoisted(() => ({
 	get: vi.fn(),
-	listeners: new Set<{ onConnect(): void; onEvent(event: unknown): void }>()
+	/** What the hub gave to the stream. */
+	stream: {} as {
+		onConnect(): void;
+		onEvent(event: unknown): void;
+		onState(state: string): void;
+	}
 }));
 vi.mock('../lib/api/app', () => ({ api: { GET: mocks.get } }));
 vi.mock('../lib/nav/unread.svelte', () => ({ unread: { count: null } }));
-vi.mock('../lib/events/hub.svelte', () => ({
-	events: {
-		subscribe(listener: { onConnect(): void; onEvent(event: unknown): void }) {
-			mocks.listeners.add(listener);
-			return () => mocks.listeners.delete(listener);
-		}
-	}
-}));
+// The real hub, on a stream the test drives.
+vi.mock('../lib/events/hub.svelte', async (original) => {
+	const { createEventHub } = await original<typeof import('../lib/events/hub.svelte')>();
+	const events = createEventHub((options) => {
+		Object.assign(mocks.stream, options);
+		return new Promise(() => {});
+	});
+	events.start({ tokens: {} as TokenStore, onUnauthorized: () => {} });
+	return { events };
+});
 
 const account = (over: object = {}) => ({
 	id: 1,
@@ -38,6 +46,7 @@ let mails: Schemas['MailDto'][];
 let accounts: unknown[];
 let tags: Schemas['TagDto'][];
 let waiting: number;
+let paused: boolean;
 let pausedUntil: string | null;
 /** The path whose requests fail. */
 let failing: string | null;
@@ -53,6 +62,8 @@ beforeEach(() => {
 	accounts = [account()];
 	tags = defaultTags;
 	waiting = 0;
+	paused = false;
+	mocks.stream.onState('connected');
 	pausedUntil = null;
 	failing = null;
 	mocks.get.mockReset().mockImplementation((path: string, init?: { params: { query: Query } }) => {
@@ -60,7 +71,7 @@ beforeEach(() => {
 		const answers: Record<string, () => unknown> = {
 			'/api/v1/accounts': () => ({ accounts, connectable: [] }),
 			'/api/v1/tags': () => tags,
-			'/api/v1/sync': () => ({ paused: false, running: false, next_sync_at: null, waiting }),
+			'/api/v1/sync': () => ({ paused, running: false, next_sync_at: null, waiting }),
 			'/api/v1/classifier/status': () => ({ paused_until: pausedUntil }),
 			'/api/v1/mails': () => mailPage(mails, query),
 			'/api/v1/mails/counts': () => mailCounts(mails, query)
@@ -70,7 +81,12 @@ beforeEach(() => {
 });
 afterEach(() => vi.useRealTimers());
 
-const tell = (type: string) => mocks.listeners.forEach((one) => one.onEvent({ type }));
+const tell = (type: string) => mocks.stream.onEvent({ type });
+const fakeClock = (now: Date) =>
+	vi.useFakeTimers({
+		toFake: ['Date', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'],
+		now
+	});
 const loads = () => mocks.get.mock.calls.filter(([path]) => path === '/api/v1/tags').length;
 /** Only the mails that `keep` holds. */
 const only = (keep: (mail: Schemas['MailDto']) => boolean) => (mails = mails.filter(keep));
@@ -101,6 +117,35 @@ describe('what needs attention', () => {
 		expect(screen.getByRole('link', { name: /See all/ }).elements()).toHaveLength(0);
 	});
 
+	it('falls back when a mail lacks a name, a summary or a subject, and says it is missing', async () => {
+		const [mail] = mails;
+		mails = [
+			{ ...mail, id: 3, sender_name: null, sender: 'zoe\u202e@example.com', summary: null },
+			{ ...mail, id: 2, sender_name: null, sender: null, summary: '', subject: '', gone: true }
+		];
+		const screen = await render(Page);
+		const row = (id: number) => screen.getByRole('listitem').nth(id);
+		await expect
+			.element(row(0))
+			.toMatchTextContent(/^zoe@example\.com .*Visite de mardi : confirmez avant ce soir$/);
+		expect(row(0).element().textContent).not.toContain('Missing');
+		await expect
+			.element(row(1))
+			.toMatchTextContent(/^\(unknown sender\) Missing .*\(no subject\)$/);
+	});
+
+	it('cannot be told without the tag Important: the rest still shows', async () => {
+		tags = defaultTags.filter((tag) => tag.key !== 'important');
+		const screen = await render(Page);
+		await expect
+			.element(screen.getByRole('heading', { level: 1 }))
+			.toHaveTextContent(
+				'Home cannot tell what needs your attention: the Important tag is missing.'
+			);
+		await expect.element(screen.getByText('8 mails look like phishing.')).toBeVisible();
+		await expect.element(screen.getByText(/^16 mails to read/)).toBeVisible();
+	});
+
 	it('never shows a text as HTML, nor lets a name turn the row around', async () => {
 		only((mail) => mail.id === 1000);
 		mails = [{ ...mails[0], sender_name: 'Ann\u202egnp', summary: '<b>bold</b>' }];
@@ -129,7 +174,7 @@ it('links each other number to what it counted', async () => {
 		[/^16 mails to read when you want/, '?is=unread&tag=personal&tag=work&tag=transaction'],
 		[/^45 mails$/, '?in=everywhere&is=tagged&date=2d'],
 		[/^7 Newsletters/, '?in=everywhere&tag=newsletter&date=2d'],
-		[/^8 spam mails set aside/, '?in=inbox&in=junk&tag=spam&date=2d']
+		[/^9 spam mails set aside/, '?in=inbox&in=junk&tag=spam&date=2d']
 	];
 	for (const [name, search] of links) {
 		await expect
@@ -139,6 +184,31 @@ it('links each other number to what it counted', async () => {
 	await expect
 		.element(screen.getByRole('link', { name: /to read/ }))
 		.toMatchTextContent(/Personal, Work, Purchases & invoices$/);
+});
+
+it('counts one mail in the singular', async () => {
+	waiting = 1;
+	mails = [1, 2, 3, 6].map((at) => ({ ...mails[at], received_at: new Date().toISOString() }));
+	mails = mails.filter((mail) => mail.tag !== 'transaction');
+	const screen = await render(Page);
+	for (const text of [
+		'Nothing yet, but 1 mail is waiting to be sorted.',
+		'1 mail is waiting to be sorted.',
+		'1 mail could not be sorted.',
+		'1 mail looks like phishing.',
+		'1 mail',
+		'1 spam mail set aside'
+	]) {
+		await expect.element(screen.getByText(text, { exact: true })).toBeVisible();
+	}
+	await expect.element(screen.getByText(/^1 mail to read when you want/)).toBeVisible();
+});
+
+it('shows the spam when nothing else was sorted', async () => {
+	only((mail) => mail.location === 'junk');
+	mails = mails.map((mail) => ({ ...mail, received_at: new Date().toISOString() }));
+	const screen = await render(Page);
+	await expect.element(screen.getByRole('link')).toHaveTextContent('1 spam mail set aside');
 });
 
 it('leaves out what is to be read when no tag is', async () => {
@@ -183,6 +253,37 @@ describe('the warnings', () => {
 	});
 });
 
+it('gives the hour of a pause that ends today, until it is over', async () => {
+	fakeClock(new Date(2026, 11, 27, 13, 50));
+	waiting = 3;
+	pausedUntil = new Date(2026, 11, 27, 14, 0).toISOString();
+	const screen = await render(Page);
+	await expect
+		.element(screen.getByText(/Claude is paused/))
+		.toHaveTextContent('3 mails are waiting to be sorted. Claude is paused until 02:00 PM.');
+	vi.advanceTimersByTime(10 * 60_000);
+	await expect.element(screen.getByText(/Claude is paused/)).not.toBeInTheDocument();
+	expect(loads()).toBe(1);
+});
+
+it('says that the sync is paused', async () => {
+	mails = [];
+	paused = true;
+	const screen = await render(Page);
+	await expect.element(screen.getByText('The sync is paused.')).toBeVisible();
+	await expect.element(screen.getByText('Nothing among the mails received so far.')).toBeVisible();
+});
+
+it('says that some mails are not sorted, or not there yet', async () => {
+	only((mail) => !mail.sorted);
+	const screen = await render(Page);
+	await expect.element(screen.getByText('Nothing among the sorted mails.')).toBeVisible();
+	mails = [];
+	accounts = [account({ last_sync_at: null })];
+	tell('mails_changed');
+	await expect.element(screen.getByText('The first sync is not finished.')).toBeVisible();
+});
+
 it('invites to connect a first account', async () => {
 	mails = [];
 	accounts = [];
@@ -217,11 +318,44 @@ describe('a failure', () => {
 		await expect.element(screen.getByText('Nothing needs your attention.')).toBeVisible();
 		failing = '/api/v1/sync';
 		tell('mails_changed');
-		await expect.element(screen.getByText(/could not be refreshed/)).toBeVisible();
+		await expect.element(screen.getByText(/may be out of date/)).toBeVisible();
 		await expect
 			.element(screen.getByText('Nothing among the mails received so far.'))
 			.toBeVisible();
 		await expect.element(screen.getByText(/mails to read when you want/)).toBeVisible();
+	});
+});
+
+describe('a server that does not answer', () => {
+	beforeEach(() => only((mail) => mail.tag !== 'important' && mail.sorted));
+
+	it('is no reason to say that nothing is left, once the stream is down', async () => {
+		fakeClock(new Date(2026, 11, 27, 13, 0));
+		const screen = await render(Page);
+		await expect.element(screen.getByText('Nothing needs your attention.')).toBeVisible();
+		mocks.stream.onState('reconnecting');
+		vi.advanceTimersByTime(4000);
+		await expect.element(screen.getByText('Nothing needs your attention.')).toBeVisible();
+		vi.advanceTimersByTime(1000);
+		await expect.element(screen.getByText(/may be out of date/)).toBeVisible();
+		await expect
+			.element(screen.getByText('Nothing among the mails received so far.'))
+			.toBeVisible();
+		mocks.stream.onState('connected');
+		await expect.element(screen.getByText('Nothing needs your attention.')).toBeVisible();
+		await expect.element(screen.getByText(/may be out of date/)).not.toBeInTheDocument();
+	});
+
+	it('fails the load after 15 s', async () => {
+		fakeClock(new Date(2026, 11, 27, 13, 0));
+		mocks.get.mockImplementation(() => new Promise(() => {}));
+		const screen = await render(Page);
+		await expect.element(screen.getByRole('status')).toHaveTextContent('Loading…');
+		vi.advanceTimersByTime(14_000);
+		await expect.element(screen.getByRole('status')).toBeVisible();
+		vi.advanceTimersByTime(1000);
+		await expect.element(screen.getByText('Home could not be loaded.')).toBeVisible();
+		await expect.element(screen.getByRole('status')).not.toBeInTheDocument();
 	});
 });
 
@@ -234,17 +368,24 @@ describe('the numbers follow', () => {
 			only((mail) => mail.id === 1000);
 			tell(type);
 			tell(type);
-			tell('job');
 			await expect.element(screen.getByText(/needs your attention/)).toBeVisible();
 			await new Promise((done) => setTimeout(done, GROUP_MS + 200));
 			expect(loads()).toBe(2);
 		}
 	);
 
+	it('no job', async () => {
+		const screen = await render(Page);
+		await expect.element(screen.getByText(/need your attention/)).toBeVisible();
+		tell('job');
+		await new Promise((done) => setTimeout(done, GROUP_MS + 200));
+		expect(loads()).toBe(1);
+	});
+
 	it('a new connection', async () => {
 		const screen = await render(Page);
 		await expect.element(screen.getByText(/need your attention/)).toBeVisible();
-		mocks.listeners.forEach((one) => one.onConnect());
+		mocks.stream.onConnect();
 		await vi.waitFor(() => expect(loads()).toBe(2), 3000);
 	});
 
@@ -253,6 +394,16 @@ describe('the numbers follow', () => {
 		await expect.element(screen.getByText(/need your attention/)).toBeVisible();
 		document.dispatchEvent(new Event('visibilitychange'));
 		await vi.waitFor(() => expect(loads()).toBe(2));
+	});
+
+	it('not the page being hidden', async () => {
+		const screen = await render(Page);
+		await expect.element(screen.getByText(/need your attention/)).toBeVisible();
+		const hidden = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+		document.dispatchEvent(new Event('visibilitychange'));
+		hidden.mockRestore();
+		await new Promise((done) => setTimeout(done, 100));
+		expect(loads()).toBe(1);
 	});
 
 	it('the day', async () => {
@@ -272,6 +423,10 @@ describe('the numbers follow', () => {
 		expect(since()).toBe(new Date(2026, 11, 26).toISOString());
 		vi.advanceTimersByTime(60_000);
 		await vi.waitFor(() => expect(since()).toBe(new Date(2026, 11, 27).toISOString()));
+		await screen.unmount();
+		const asked = loads();
+		vi.advanceTimersByTime(86_400_000);
+		expect(loads()).toBe(asked);
 	});
 
 	it('nothing once the page is left', async () => {
@@ -281,6 +436,8 @@ describe('the numbers follow', () => {
 		await screen.unmount();
 		await new Promise((done) => setTimeout(done, GROUP_MS + 200));
 		expect(loads()).toBe(1);
-		expect(mocks.listeners.size).toBe(0);
+		tell('mails_changed');
+		await new Promise((done) => setTimeout(done, GROUP_MS + 200));
+		expect(loads()).toBe(1);
 	});
 });

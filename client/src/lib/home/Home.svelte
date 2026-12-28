@@ -17,12 +17,13 @@
 
 	interface Props {
 		data: HomeData | null;
-		/** The last load failed: `data` is older, or missing. */
+		/** `data` may be old, or is missing: a load failed, or the server is out of reach. */
 		failed: boolean;
+		now: Date;
 		onretry: () => void;
 	}
 
-	let { data, failed, onretry }: Props = $props();
+	let { data, failed, now, onretry }: Props = $props();
 
 	const inbox = (filters: Filters, mail: number | null = null) =>
 		`/inbox${withMail(toSearch(filters), mail)}`;
@@ -33,14 +34,14 @@
 		withoutBidi(mail.sender_name) || withoutBidi(mail.sender) || m.mail_no_sender();
 
 	/** The hour of a pause that ends today, else the day too. */
-	function hour(time: string, now: Date): string {
+	function hour(time: string): string {
 		return new Date(time).toDateString() === now.toDateString()
 			? formatMailTime(time, now, locale.current)
 			: formatDateTime(time, locale.current);
 	}
 
 	const sentence = $derived(data && sentenceOf(data, failed));
-	const warnings = $derived(data ? warningsOf(data) : []);
+	const warnings = $derived(data ? warningsOf(data, now) : []);
 
 	/** What the message says around the number, which is a link. */
 	const around = $derived(
@@ -86,7 +87,7 @@
 				const text = one ? m.home_warn_waiting_one() : m.home_warn_waiting({ count });
 				const { until } = warning;
 				return {
-					text: until ? `${text} ${m.home_warn_until({ time: hour(until, home.at) })}` : text,
+					text: until ? `${text} ${m.home_warn_until({ time: hour(until) })}` : text,
 					href: null
 				};
 			}
@@ -151,7 +152,7 @@
 								datetime={mail.received_at}
 								title={formatDateTime(mail.received_at, locale.current)}
 							>
-								{formatMailTime(mail.received_at, data.at, locale.current)}
+								{formatMailTime(mail.received_at, now, locale.current)}
 							</time>
 						</span>
 						<bdi class="text">{mail.summary || mail.subject || m.mail_no_subject()}</bdi>
@@ -277,6 +278,18 @@
 	}
 	h1 {
 		margin-bottom: 0.75rem;
+		font-size: 2.625rem;
+		font-weight: 750;
+		line-height: 1.15;
+	}
+	:global(:root[data-density='compact']) h1 {
+		font-size: 1.875rem;
+	}
+	@media (max-width: 599.98px) {
+		h1,
+		:global(:root[data-density='compact']) h1 {
+			font-size: 2.0625rem;
+		}
 	}
 	mark {
 		padding: 0 0.3rem;

@@ -87,6 +87,17 @@ it('shows the navigation, with the current page, to a paired browser', async () 
 		.toHaveAttribute('aria-current', 'page');
 });
 
+it('puts Home first', async () => {
+	const screen = await open('/', true);
+	const links = screen.getByRole('navigation').getByRole('link');
+	await expect.element(links.first()).toHaveAttribute('aria-current', 'page');
+	expect(links.elements().map((link) => link.getAttribute('href'))).toEqual([
+		'/',
+		'/inbox',
+		'/settings'
+	]);
+});
+
 it('marks Settings from a page under it', async () => {
 	const screen = await open('/settings/accounts/imap', true);
 	await expect

@@ -56,11 +56,34 @@ it('asks once for the changes that come together, and keeps the count when that 
 	await vi.waitFor(() => expect(unread.count).toBe(3));
 	total = null;
 	tell('mails_changed');
-	tell('accounts_changed');
-	tell('job');
+	tell('mails_changed');
 	await new Promise((done) => setTimeout(done, GROUP_MS + 300));
 	expect(mocks.get).toHaveBeenCalledTimes(2);
 	expect(unread.count).toBe(3);
+});
+
+it.each([
+	['mails_changed', () => tell('mails_changed'), 2],
+	['accounts_changed', () => tell('accounts_changed'), 2],
+	['a new connection', () => mocks.listeners.forEach((one) => one.onConnect()), 2],
+	['a job, which changes nothing', () => tell('job'), 1]
+])('after %s, has asked the right number of times', async (_, happen, times) => {
+	await vi.waitFor(() => expect(unread.count).toBe(3));
+	happen();
+	await new Promise((done) => setTimeout(done, GROUP_MS + 300));
+	expect(mocks.get).toHaveBeenCalledTimes(times);
+});
+
+it('ignores an answer that comes after the browser is unpaired', async () => {
+	await vi.waitFor(() => expect(unread.count).toBe(3));
+	stop();
+	let answer: (value: unknown) => void = () => {};
+	mocks.get.mockImplementation(() => new Promise((done) => (answer = done)));
+	stop = unread.start();
+	stop();
+	answer({ data: { total: 9 } });
+	await new Promise((done) => setTimeout(done, 50));
+	expect(unread.count).toBeNull();
 });
 
 it('forgets the count once the browser is unpaired', async () => {

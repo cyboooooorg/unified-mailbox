@@ -5,6 +5,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { session } from '../../../lib/auth/session.svelte';
 	import { consentOutcome } from '../../../lib/i18n/account';
+	import PageTitle from '../../../lib/nav/PageTitle.svelte';
 	import { Button, ErrorMessage, messages } from '../../../lib/ui';
 
 	const outcome = $derived(consentOutcome(page.url.searchParams.get('result')));
@@ -21,9 +22,7 @@
 	});
 </script>
 
-<svelte:head>
-	<title>{m.consent_title()} – {m.app_title()}</title>
-</svelte:head>
+<PageTitle title={m.consent_title()} />
 
 <main>
 	<h1>{m.consent_title()}</h1>

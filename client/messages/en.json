@@ -212,7 +212,7 @@
 	"home_title": "Home",
 	"home_loading": "Loading…",
 	"home_failed": "Home could not be loaded.",
-	"home_stale": "The numbers could not be refreshed: these are the last known.",
+	"home_stale": "These numbers may be out of date: the server does not answer.",
 	"home_attention": "{mails} need your attention.",
 	"home_attention_one": "{mails} needs your attention.",
 	"home_waiting": "Nothing yet, but {count} mails are waiting to be sorted.",

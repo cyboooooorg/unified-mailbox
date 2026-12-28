@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
 import type { components } from '../api/schema';
+import type { Chip } from './filters';
 import { chipName, periodName, tagName } from './names';
 
 type Schemas = components['schemas'];
@@ -17,7 +18,17 @@ it.each([
 	expect(tagName(key, tags)).toBe(name);
 });
 
+it.each([
+	['phishing', 'Phishing'],
+	['tagged', 'Sorted'],
+	['sort_failed', 'Could not be sorted']
+] as const)('names the state %s', (state, name) => {
+	const chip = { kind: 'state', state, without: null } as unknown as Chip;
+	expect(chipName(chip, { tags: [], accounts: [], language: 'en' })).toBe(name);
+});
+
 it('names a period', () => {
+	expect(periodName({ last: '2d' }, 'en')).toBe('Since yesterday');
 	const name = (from: string | null, to: string | null) => periodName({ from, to }, 'en');
 	const day = name('2026-12-24', '2026-12-24');
 	expect(day).toContain('24');

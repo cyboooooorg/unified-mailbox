@@ -71,9 +71,15 @@ const SAMPLES: Partial<Mail>[] = [
 	}
 ];
 
-/** 60 mails, newest first, for `now`. */
+/** Out of the inbox, and recent: only a number that asks for their place counts them. */
+const ELSEWHERE: Partial<Mail>[] = [
+	{ id: 500, location: 'junk', tag: 'spam', sender_name: 'Loterie', subject: 'Vous avez gagné' },
+	{ id: 499, location: 'trash', tag: 'work', sender_name: 'Nadia Benali', subject: 'Brouillon' }
+];
+
+/** 60 mails of the inbox, newest first, for `now`, then those out of it. */
 export function inventedMails(now: number): Mail[] {
-	return Array.from({ length: 60 }, (_, at) => ({
+	const inbox: Mail[] = Array.from({ length: 60 }, (_, at) => ({
 		id: 1000 - at,
 		account_id: at % 3 === 2 ? 2 : 1,
 		received_at: new Date(now - (at < 3 ? at * 37 * MINUTE : at * 0.4 * DAY)).toISOString(),
@@ -94,6 +100,9 @@ export function inventedMails(now: number): Mail[] {
 		preview: '',
 		...SAMPLES[at % SAMPLES.length]
 	}));
+	const received_at = new Date(now - 2 * MINUTE).toISOString();
+	const base = { ...inbox[1], received_at, summary: null };
+	return [...inbox, ...ELSEWHERE.map((mail) => ({ ...base, ...mail }))];
 }
 
 export const tags: Schemas['TagDto'][] = (
@@ -134,9 +143,10 @@ function matching(mails: Mail[], query: URLSearchParams): Mail[] {
 	const until = query.get('until');
 	return mails.filter(
 		(mail) =>
-			(places.length === 0 || places.includes(mail.location)) &&
-			(!asks('hide_spam') ||
-				(mail.location !== 'junk' && mail.tag !== 'spam' && !mail.is_phishing)) &&
+			(places.length === 0
+				? !['junk', 'sent', 'trash'].includes(mail.location)
+				: places.includes(mail.location)) &&
+			(!asks('hide_spam') || (mail.tag !== 'spam' && !mail.is_phishing)) &&
 			(!asks('unread') || mail.is_read === false) &&
 			(!asks('phishing') || mail.is_phishing) &&
 			(!asks('tagged') || mail.tag !== null) &&
@@ -163,5 +173,8 @@ export function mailCounts(mails: Mail[], query: URLSearchParams): Schemas['Mail
 	const byTag = new Map<string | null, number>();
 	for (const { tag } of kept) byTag.set(tag ?? null, (byTag.get(tag ?? null) ?? 0) + 1);
 	const counted = [...byTag].map(([tag, count]) => ({ tag, count }));
-	return { total: kept.length, tags: counted.sort((a, b) => b.count - a.count) };
+	return {
+		total: kept.length,
+		tags: counted.sort((a, b) => b.count - a.count || ((a.tag ?? '') < (b.tag ?? '') ? -1 : 1))
+	};
 }

@@ -186,15 +186,18 @@ The first case that applies:
 5. Mails could not be sorted: "Nothing among the sorted mails."
 6. An account has never been synced: "The first sync is not finished."
 7. The sync is paused, or an account must be connected again or could not be
-   reached: "Nothing among the mails received so far."
+   reached, or the numbers may be old (the last load failed, or the event
+   stream has been down for 5 seconds): "Nothing among the mails received so
+   far."
 8. "Nothing needs your attention."
 
 - An account "could not be reached" when its `last_error` is
   `provider_unavailable` or a code the client does not know. The other codes
   do not count: `classifier_paused` and the downloads of `mails_failed` are
   in the mails waiting, and with `locks_failed` the mails were read.
-- While something is loading, or when a request failed, neither the sentence
-  nor a zero is shown: the page says it is loading or what failed.
+- Before a first load succeeds, neither the sentence nor a zero is shown: the
+  page says it is loading or what failed. A load without an answer after 15
+  seconds failed.
 - Without any tag "to read", that line is left out: an empty list of tags
   would match every mail.
 

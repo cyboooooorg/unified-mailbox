@@ -35,6 +35,7 @@ function home(over: Partial<HomeData> = {}): HomeData {
 }
 const sync = (over: Partial<HomeData['sync']>) => ({ ...home().sync, ...over });
 
+const now = new Date('2026-12-28T10:00:00Z');
 const reconnect = account({ status: 'needs_reconnect', last_error: 'outlook_invalid_grant' });
 const outOfReach = account({ last_error: 'provider_unavailable' });
 const neverSynced = account({ last_sync_at: null });
@@ -75,6 +76,12 @@ describe('the sentence', () => {
 		['an account is out of reach', { accounts: [account(), outOfReach] }, false],
 		// Never reached at all: the first sync is not "not finished", it cannot start.
 		['a new account is out of reach', { accounts: [{ ...outOfReach, last_sync_at: null }] }, false],
+		// It will not be synced before it is connected again.
+		[
+			'a new account must reconnect',
+			{ accounts: [{ ...reconnect, last_error: null, last_sync_at: null }] },
+			false
+		],
 		[
 			'the last sync failed for a reason unknown here',
 			{ accounts: [account({ last_error: 'new_one' })] },
@@ -91,14 +98,14 @@ describe('the sentence', () => {
 		(last_error) => {
 			const data = home({ accounts: [account({ last_error })] });
 			expect(sentenceOf(data, false).kind).toBe('nothing');
-			expect(warningsOf(data)).toEqual([]);
+			expect(warningsOf(data, now)).toEqual([]);
 		}
 	);
 });
 
 describe('the warnings', () => {
 	it('are none when all is well', () => {
-		expect(warningsOf(home({ attention: { total: 2, mails: [] }, spam: 4 }))).toEqual([]);
+		expect(warningsOf(home({ attention: { total: 2, mails: [] }, spam: 4 }), now)).toEqual([]);
 	});
 
 	it('come in order', () => {
@@ -109,7 +116,7 @@ describe('the warnings', () => {
 			failed: 2,
 			phishing: 1
 		});
-		expect(warningsOf(data)).toEqual([
+		expect(warningsOf(data, now)).toEqual([
 			{ kind: 'reconnect', email: 'ann@example.com' },
 			{ kind: 'out_of_reach', email: 'ann@example.com' },
 			{ kind: 'paused' },
@@ -121,6 +128,6 @@ describe('the warnings', () => {
 
 	it('leave out the end of a pause that is over', () => {
 		const data = home({ sync: sync({ waiting: 3 }), pausedUntil: '2026-12-28T09:59:00Z' });
-		expect(warningsOf(data)).toEqual([{ kind: 'waiting', count: 3, until: null }]);
+		expect(warningsOf(data, now)).toEqual([{ kind: 'waiting', count: 3, until: null }]);
 	});
 });

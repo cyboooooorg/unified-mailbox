@@ -26,8 +26,21 @@ eachBrowser(
 		// The links that say a number: not a mail, nor an account to reconnect.
 		const numbers = page.locator('main a:not([href*="mail="]):not([href="/settings"])');
 		const count = await numbers.count();
-		// Attention, all of them, to read, failed, phishing, sorted, and one tag at least.
-		expect(count).toBeGreaterThanOrEqual(7);
+		const links = await numbers.evaluateAll((all) =>
+			all.map((link) => link.getAttribute('href')!.replace('/inbox', ''))
+		);
+		// The first three samples were received within the last two hours: one tag at least.
+		const oneTag = /^\?in=everywhere&tag=\w+&date=2d$/;
+		expect(links.some((link) => oneTag.test(link))).toBe(true);
+		expect(links.filter((link) => !oneTag.test(link))).toEqual([
+			'?is=unread&is=sort_failed',
+			'?is=unread&is=phishing',
+			'?is=unread&tag=important',
+			'?is=unread&tag=important',
+			'?is=unread&tag=personal&tag=work&tag=transaction',
+			'?in=everywhere&is=tagged&date=2d',
+			'?in=inbox&in=junk&tag=spam&date=2d'
+		]);
 		for (let at = 0; at < count; at++) {
 			const said = /\d+/.exec(await numbers.nth(at).innerText())![0];
 			await numbers.nth(at).click();

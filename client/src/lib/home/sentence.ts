@@ -7,8 +7,7 @@ type Account = components['schemas']['AccountDto'];
 const READ_ANYWAY = [null, 'classifier_paused', 'mails_failed', 'locks_failed'];
 
 const mustReconnect = (account: Account) => account.status === 'needs_reconnect';
-const outOfReach = (account: Account) =>
-	!mustReconnect(account) && !READ_ANYWAY.includes(account.last_error);
+const outOfReach = (account: Account) => !READ_ANYWAY.includes(account.last_error);
 
 export type Sentence =
 	| { kind: 'no_account' | 'no_tag' | 'unsorted' | 'first_sync' | 'so_far' | 'nothing' }
@@ -16,7 +15,8 @@ export type Sentence =
 
 /**
  * What may be said, the first case that applies. "Nothing" comes last: it is only said when
- * the server knows it. `stale`: the last load failed, and these numbers are older.
+ * the server knows it. `stale`: the last load failed or the server is out of
+ * reach, and these numbers may be old.
  */
 export function sentenceOf(data: HomeData, stale: boolean): Sentence {
 	const { accounts, sync } = data;
@@ -42,7 +42,7 @@ export type Warning =
 	| { kind: 'failed' | 'phishing'; count: number };
 
 /** What the user should know before trusting the rest, in the order it is shown. */
-export function warningsOf(data: HomeData): Warning[] {
+export function warningsOf(data: HomeData, now: Date): Warning[] {
 	const { sync, pausedUntil } = data;
 	const warnings: Warning[] = [];
 	for (const account of data.accounts) {
@@ -52,7 +52,7 @@ export function warningsOf(data: HomeData): Warning[] {
 	}
 	if (sync.paused) warnings.push({ kind: 'paused' });
 	if (sync.waiting > 0) {
-		const until = pausedUntil && new Date(pausedUntil) > data.at ? pausedUntil : null;
+		const until = pausedUntil && new Date(pausedUntil) > now ? pausedUntil : null;
 		warnings.push({ kind: 'waiting', count: sync.waiting, until });
 	}
 	if (data.failed > 0) warnings.push({ kind: 'failed', count: data.failed });

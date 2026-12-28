@@ -212,7 +212,7 @@
 	"home_title": "Accueil",
 	"home_loading": "Chargement…",
 	"home_failed": "L'accueil n'a pas pu être chargé.",
-	"home_stale": "Les nombres n'ont pas pu être actualisés : ce sont les derniers connus.",
+	"home_stale": "Ces nombres ne sont peut-être plus à jour : le serveur ne répond pas.",
 	"home_attention": "{mails} demandent votre attention.",
 	"home_attention_one": "{mails} demande votre attention.",
 	"home_waiting": "Rien pour l'instant, mais {count} mails attendent le tri.",

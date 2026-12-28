@@ -11,11 +11,41 @@
 
 	const CHANGES = ['mails_changed', 'tags_changed', 'accounts_changed', 'sync_changed'];
 
+	/** A request has no end of its own: after this, the load failed. */
+	const LOAD_MS = 15_000;
+	/** Longer than a reconnection takes when the server is there. */
+	const LOST_MS = 5000;
+
 	let home = $state<Loaded<HomeData>>({ data: null, failed: false });
 	const sync = createReloadSync(
-		() => loadHome(api, new Date()),
-		(state) => (home = state)
+		async () => {
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const late = new Promise<null>((done) => (timer = setTimeout(() => done(null), LOAD_MS)));
+			try {
+				return await Promise.race([loadHome(api, new Date()), late]);
+			} finally {
+				clearTimeout(timer);
+			}
+		},
+		(state) => {
+			home = state;
+			now = new Date();
+		}
 	);
+
+	/** The minutes pass: a pause ends, "today" becomes yesterday. */
+	let now = $state(new Date());
+
+	// Without the stream nobody says that a mail arrived: what is shown may be old.
+	let lost = $state(false);
+	$effect(() => {
+		if (events.state === 'connected') {
+			lost = false;
+			return;
+		}
+		const timer = setTimeout(() => (lost = true), LOST_MS);
+		return () => clearTimeout(timer);
+	});
 
 	onMount(() => {
 		const changes = grouped(() => sync.changed());
@@ -29,7 +59,8 @@
 		// The day changes, and "since yesterday" with it. A sleeping device wakes up late: the
 		// day is looked at every minute rather than waited for.
 		const clock = setInterval(() => {
-			if (home.data && home.data.at.toDateString() !== new Date().toDateString()) sync.changed();
+			now = new Date();
+			if (home.data && home.data.at.toDateString() !== now.toDateString()) sync.changed();
 		}, 60_000);
 		return () => {
 			clearInterval(clock);
@@ -47,7 +78,12 @@
 />
 
 <main>
-	<Home data={home.data} failed={home.failed} onretry={() => void sync.load()} />
+	<Home
+		data={home.data}
+		failed={home.failed || (lost && home.data !== null)}
+		{now}
+		onretry={() => void sync.load()}
+	/>
 </main>
 
 <style>
