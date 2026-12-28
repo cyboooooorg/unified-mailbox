@@ -62,6 +62,7 @@ between, the pieces show no image.
      the policy: escapes hide an address from any filter.
 
 `html5ever` must be the version `ammonia` depends on: update them together.
+A test fails when `Cargo.lock` holds two versions of it.
 
 ## Tests
 

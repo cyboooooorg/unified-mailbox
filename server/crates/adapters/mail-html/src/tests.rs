@@ -755,6 +755,14 @@ mod rest {
         );
     }
 
+    /// The depth is measured with the parser that `ammonia` cleans with: two
+    /// versions could read the same mail differently.
+    #[test]
+    fn one_html_parser_for_ammonia_and_us() {
+        let lock = include_str!("../../../../Cargo.lock");
+        assert_eq!(lock.matches("name = \"html5ever\"").count(), 1);
+    }
+
     #[tokio::test]
     async fn the_port_cleans_a_mail() {
         let sanitizer = HtmlSanitizer::new();
