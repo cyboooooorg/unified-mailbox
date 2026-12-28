@@ -137,9 +137,10 @@ Each later feature adds its variables to this table and to
 
 ### Pairing a device
 
-Every route but `GET /api/v1/health` and `POST /api/v1/pairing` needs an
-`Authorization: Bearer <token>` header. A token belongs to one device and
-is revocable on its own.
+Every route needs an `Authorization: Bearer <token>` header, except
+`GET /api/v1/health`, `POST /api/v1/pairing` and the two under
+`/api/v1/mail-views`, whose address holds a short-lived token of its own. A
+bearer token belongs to one device and is revocable on its own.
 
 For the first device, print a one-time code on the server (from
 `server/`, or `unified-mailbox pair-code` in the container):
@@ -942,8 +943,8 @@ asked for.
 
 ### Mails and folders
 
-The mails of every account, in one list. Every route, under `/api/v1`, needs
-the bearer token:
+The mails of every account, in one list. The routes are under `/api/v1`, and
+need the bearer token, except the two under `/mail-views`:
 
 - `GET /mails` returns `{"items": […], "total": 12, "next_before": "…"}`,
   newest first, 50 mails at a time (`limit`, up to 200). Pass `next_before`
@@ -992,6 +993,9 @@ neither first seen in junk nor tagged `spam`.
   `sandbox="allow-same-origin"`, and never with `allow-scripts`. The address
   works for 10 minutes, until the device is revoked, the mail may no longer
   be shown as HTML, or the server restarts; then it answers an empty `404`.
+- `GET /mail-views/image?t=…&n=…` is an image that the mail holds, which the
+  document names itself: 100 of them at most, 3 MB each and 8 MB in all. It
+  works as long as the document. Remote images do not load yet.
 
 | Error of `/mails/{id}/view` | When |
 | --- | --- |

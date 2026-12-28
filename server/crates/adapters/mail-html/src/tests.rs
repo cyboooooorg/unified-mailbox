@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use domain::ImageKind;
-use ports::InlineImage;
+use ports::{InlineImage, ViewImage};
 
 use super::*;
 
@@ -21,7 +21,7 @@ fn clean(html: &str) -> CleanMail {
     sanitize(&mail(html)).unwrap_or_else(|| panic!("nothing left of {html}"))
 }
 
-/// The HTML left, `[n]` where the source of remote image `n` goes.
+/// The HTML left, `[n]` where the source of image `n` goes.
 fn joined(mail: &CleanMail) -> String {
     assert_eq!(mail.pieces.len(), mail.slots.len() + 1);
     let mut html = mail.pieces[0].clone();
@@ -63,12 +63,10 @@ fn inline(id: &str, bytes: Vec<u8>) -> InlineImage {
     }
 }
 
-fn with_images(html: &str, images: Vec<InlineImage>) -> String {
-    let mail = MailHtml {
-        images,
-        ..mail(html)
-    };
-    joined(&sanitize(&mail).unwrap())
+fn remote(url: &str) -> ViewImage {
+    ViewImage::Remote {
+        url: url.to_owned(),
+    }
 }
 
 /// The cases of Mailbot's `tests/test_html_sanitizer.py`, in its order.
@@ -210,7 +208,7 @@ mod mailbot {
     #[test]
     fn a_remote_image_is_kept_apart() {
         let mail = clean(r#"<img src="https://ex.example/p.png">"#);
-        assert_eq!(mail.remote_images, ["https://ex.example/p.png"]);
+        assert_eq!(mail.images, [remote("https://ex.example/p.png")]);
         assert_eq!(joined(&mail), "<img[0]>");
     }
 }
@@ -292,6 +290,24 @@ mod links {
         }
     }
 
+    /// Taking the images out of the text never changes what is shown.
+    #[test]
+    fn an_address_that_holds_a_data_image_shows_whole() {
+        let hidden = "data:image/png;base64,QUJD/evil/login";
+        for url in [
+            format!("https://shop.test/r?u={hidden}"),
+            format!("https://shop.test/r?src={hidden}"),
+        ] {
+            // Beside an image taken out.
+            let image = data_uri("image/png", &png(20));
+            let html = format!("<img src='{image}'><a href='{url}'>src={hidden}</a>");
+            assert_eq!(links(&html), [link(&format!("src={hidden}"), &url)]);
+            let left = shown(&html);
+            assert!(left.contains(&format!("title=\"{url}\"")), "{left}");
+            assert!(left.contains(&format!(">src={hidden}<")), "{left}");
+        }
+    }
+
     #[test]
     fn a_link_inside_another_keeps_its_own_text() {
         assert_eq!(
@@ -339,52 +355,57 @@ mod images {
         data_uri("image/png", &png(size))
     }
 
+    /// The mail with these inline images.
+    fn view(html: &str, images: Vec<InlineImage>) -> CleanMail {
+        let mail = MailHtml {
+            images,
+            ..mail(html)
+        };
+        sanitize(&mail).unwrap()
+    }
+
+    fn kept(bytes: Vec<u8>) -> ViewImage {
+        ViewImage::Inline {
+            kind: ImageKind::Png,
+            bytes,
+        }
+    }
+
     #[test]
-    fn a_cid_image_becomes_its_bytes() {
-        let expected = format!(r#"<img alt="a" src="{}">"#, uri(20));
+    fn a_cid_image_is_kept_apart_from_the_text() {
         for src in ["cid:logo@x", "CID:logo@x", "cid:logo%40x", " cid:logo@x "] {
             let html = format!("<img src='{src}' alt=a>");
-            assert_eq!(
-                with_images(&html, vec![inline("logo@x", png(20))]),
-                expected,
-                "{src}"
-            );
+            let view = view(&html, vec![inline("logo@x", png(20))]);
+            assert_eq!(view.pieces, [r#"<img alt="a""#, ">"], "{src}");
+            assert_eq!(view.slots, [0], "{src}");
+            assert_eq!(view.images, [kept(png(20))], "{src}");
         }
     }
 
     #[test]
     fn an_unknown_cid_leaves_its_alt() {
-        assert_eq!(
-            with_images("<img src='cid:other' alt=a>", vec![inline("x", png(20))]),
-            r#"<img alt="a">"#
-        );
+        let view = view("<img src='cid:other' alt=a>", vec![inline("x", png(20))]);
+        assert_eq!(view.pieces, [r#"<img alt="a">"#]);
+        assert!(view.images.is_empty());
     }
 
     #[test]
     fn a_data_image_is_told_by_its_bytes() {
-        assert_eq!(
-            shown(&format!("<img src='{}'>", uri(20))),
-            format!(r#"<img src="{}">"#, uri(20))
-        );
         // The type is the one found, whatever is declared.
-        assert_eq!(
-            shown(&format!(
-                "<img src='{}'>",
-                data_uri("image/x-odd", &png(20))
-            )),
-            format!(r#"<img src="{}">"#, uri(20))
-        );
+        for mime in ["image/png", "image/x-odd"] {
+            let mail = clean(&format!("<img src='{}'>", data_uri(mime, &png(20))));
+            assert_eq!(joined(&mail), "<img[0]>", "{mime}");
+            assert_eq!(mail.images, [kept(png(20))], "{mime}");
+        }
         for uri in [
             data_uri("image/svg+xml", b"<svg onload='x'/>"),
             data_uri("image/png", b"<svg onload='x'/>"),
             "data:image/svg+xml,%3Csvg/%3E".to_owned(),
             "data:image/png;base64,".to_owned(),
         ] {
-            assert_eq!(
-                shown(&format!("<img src='{uri}' alt=a>")),
-                r#"<img alt="a">"#,
-                "{uri}"
-            );
+            let mail = clean(&format!("<img src='{uri}' alt=a>"));
+            assert_eq!(joined(&mail), r#"<img alt="a">"#, "{uri}");
+            assert!(mail.images.is_empty(), "{uri}");
         }
     }
 
@@ -394,32 +415,73 @@ mod images {
             let html = format!("<img src='{src}' alt=a>");
             assert_eq!(shown(&html), r#"<img alt="a">"#, "{src}");
         }
-        let html = format!("<img src='{}'><img src='data:um,0x' alt=a>", uri(20));
-        assert!(shown(&html).ends_with(r#"<img alt="a">"#));
+        for forged in ["<img src='data:um,0x' alt=a>", "<p>data:um,0</p>"] {
+            let mail = clean(&format!("<img src='{}'>{forged}", uri(20)));
+            assert_eq!(mail.slots, [0], "{forged}");
+            assert_eq!(mail.images, [kept(png(20))], "{forged}");
+        }
+        assert_eq!(shown("<p>data:um,0</p>"), "<p>data:um,0</p>");
     }
 
     #[test]
     fn one_image_has_a_limit() {
-        for (size, kept) in [(3_000_000, true), (3_000_001, false)] {
-            let left = shown(&format!("<img src='{}' alt=a>", uri(size)));
-            assert_eq!(left.contains("src="), kept, "data: {size}");
-            let left = with_images("<img src='cid:x' alt=a>", vec![inline("x", png(size))]);
-            assert_eq!(left.contains("src="), kept, "cid: {size}");
+        for (size, count) in [(3_000_000, 1), (3_000_001, 0)] {
+            let data = clean(&format!("<img src='{}' alt=a>", uri(size)));
+            assert_eq!(data.images.len(), count, "data: {size}");
+            let cid = view("<img src='cid:x' alt=a>", vec![inline("x", png(size))]);
+            assert_eq!(cid.images.len(), count, "cid: {size}");
         }
     }
 
-    /// Both kinds together, each use counted.
+    /// Both kinds together, one used twice counted once.
     #[test]
     fn the_images_of_a_mail_have_a_limit_together() {
-        for (last, kept) in [(2_000_000, 4), (2_000_001, 3)] {
+        for (last, slots) in [(2_000_000, 5), (2_000_001, 4)] {
             let html = format!(
-                "<img src='cid:x'><img src='{}'><img src='cid:x'><img src='{}'>",
-                uri(2_000_000),
+                "<img src='cid:x'><img src='{}'><img src='{}'><img src='cid:x'><img src='{}'>",
+                uri(2_000_002),
+                uri(1_999_998),
                 uri(last)
             );
-            let left = with_images(&html, vec![inline("x", png(2_000_000))]);
-            assert_eq!(left.matches("src=").count(), kept, "{last}");
+            let view = view(&html, vec![inline("x", png(2_000_000))]);
+            assert_eq!(view.slots.len(), slots, "{last}");
         }
+    }
+
+    #[test]
+    fn the_same_image_is_kept_once_whatever_its_source() {
+        let one = format!("<img src='{}'>", uri(20));
+        let html = format!("<img src='cid:x'><img src='cid:y'>{one}{one}<img src='cid:x'>");
+        let view = view(&html, vec![inline("x", png(20)), inline("y", png(20))]);
+        assert_eq!(view.images, [kept(png(20))]);
+        assert_eq!(view.slots, [0; 5]);
+    }
+
+    #[test]
+    fn a_hundred_inline_images_are_kept_beside_the_remote_ones() {
+        let html: String = (0..101)
+            .map(|n| format!("<img src='{}'>", uri(20 + n)))
+            .collect();
+        let mail = clean(&format!("{html}<img src='https://a.test/'>"));
+        assert_eq!(mail.images.len(), 101);
+        assert_eq!(mail.slots.len(), 101);
+        assert!(matches!(mail.images[100], ViewImage::Remote { .. }));
+    }
+
+    /// The first pass gives up for the text, the second reads the images
+    /// where they are.
+    #[test]
+    fn an_image_beside_a_text_that_looks_like_one_still_shows() {
+        let html = format!("<img src='{}'><p>src={}</p>", uri(20), uri(30));
+        let mail = clean(&html);
+        assert_eq!(mail.images, [kept(png(20))]);
+        assert_eq!(joined(&mail), format!("<img[0]><p>src={}</p>", uri(30)));
+    }
+
+    #[test]
+    fn a_remote_address_that_holds_a_data_image_is_whole() {
+        let url = "https://a.test/?src=data:image/png;base64,QUJD/x";
+        assert_eq!(clean(&format!("<img src='{url}'>")).images, [remote(url)]);
     }
 
     #[test]
@@ -435,7 +497,7 @@ mod images {
         ] {
             let mail = clean(&format!("<img src='{src}' alt=a>"));
             assert_eq!(joined(&mail), r#"<img alt="a">"#, "{src}");
-            assert!(mail.remote_images.is_empty(), "{src}");
+            assert!(mail.images.is_empty(), "{src}");
         }
     }
 
@@ -445,7 +507,10 @@ mod images {
             "<img src='https://a.test/1'><img src='https://a.test/2'>\
              <img src='HTTPS://A.test/1' alt=x>",
         );
-        assert_eq!(mail.remote_images, ["https://a.test/1", "https://a.test/2"]);
+        assert_eq!(
+            mail.images,
+            [remote("https://a.test/1"), remote("https://a.test/2")]
+        );
         assert_eq!(mail.slots, [0, 1, 0]);
         assert_eq!(mail.pieces, ["<img", "><img", r#"><img alt="x""#, ">"]);
     }
@@ -456,8 +521,8 @@ mod images {
             .map(|n| format!("<img src='https://a.test/{n}' alt=a>"))
             .collect();
         let mail = clean(&format!("{html}<img src='https://a.test/0'>"));
-        assert_eq!(mail.remote_images.len(), 100);
-        assert_eq!(mail.remote_images[99], "https://a.test/99");
+        assert_eq!(mail.images.len(), 100);
+        assert_eq!(mail.images[99], remote("https://a.test/99"));
         // The 101st has no slot; one already known still does.
         assert_eq!(mail.slots.len(), 101);
         assert_eq!(mail.slots[100], 0);
@@ -487,7 +552,7 @@ mod images {
 fn the_last_pass_does_not_rely_on_the_one_before() {
     let html = "<p title='https://bank.test/' href='/x' src='/api/v1/x'>a\0 0\0</p>\
                 <img title=b src='//h.test/x'><img um-src=\"\0 0\0\">";
-    let mail = rewrite::rewrite(html, &[], &vec![]).unwrap();
+    let mail = rewrite::rewrite(html, &[], &vec![]).unwrap().unwrap();
     assert_eq!(mail.slots, []);
     assert_eq!(mail.pieces, ["<p>a 0</p><img><img um-src=\" 0\">"]);
 }
@@ -528,8 +593,7 @@ mod limits {
         assert_eq!(uri.len(), 2_500_022);
         let mail = clean(&format!("<img src='{uri}'><p>after</p>"));
         assert!(!mail.truncated);
-        assert!(joined(&mail).ends_with("<p>after</p>"));
-        assert!(joined(&mail).contains(&uri));
+        assert_eq!(joined(&mail), "<img[0]><p>after</p>");
     }
 
     #[test]
@@ -625,22 +689,6 @@ mod rest {
         // Anything else with an escape stays as it is.
         let other = r#"<style>p::before { content: "\201C\"é"; padding: 0\9 }</style>x"#;
         assert_eq!(shown(other), other);
-    }
-
-    #[test]
-    fn css_shows_the_images_of_the_mail_and_no_other_data() {
-        let uri = data_uri("image/png", &png(20));
-        let svg = "data:image/svg+xml,x";
-        assert_eq!(
-            shown(&format!(
-                "<style>p{{background:url({uri})}} a{{background:url({svg})}}</style>\
-                 <p style='background:url({uri}),url(DATA:text/html,x)'>x</p>"
-            )),
-            format!(
-                "<style>p{{background:url({uri})}} a{{background:url(data-:image/svg+xml,x)}}\
-                 </style><p style=\"background:url({uri}),url(data-:text/html,x)\">x</p>"
-            )
-        );
     }
 
     /// `light-dark()` and `CanvasText` follow the `color-scheme` property.

@@ -185,7 +185,7 @@ mod tests {
         let mut mail = CleanMail {
             pieces: vec![String::new()],
             slots: vec![],
-            remote_images: vec![],
+            images: vec![],
             links: vec![],
             truncated: false,
         };

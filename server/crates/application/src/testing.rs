@@ -442,6 +442,7 @@ pub struct InMemoryMailQueries {
     folders: Mutex<Vec<ports::MailFolder>>,
     queries: Mutex<Vec<ports::MailListQuery>>,
     details: Mutex<Vec<ports::MailDetail>>,
+    details_fail: std::sync::atomic::AtomicBool,
 }
 
 impl InMemoryMailQueries {
@@ -471,6 +472,17 @@ impl InMemoryMailQueries {
         edit(detail.expect("edit_detail: unknown mail"));
     }
 
+    /// Forgets the mails, as when their account is being removed.
+    pub fn clear_details(&self) {
+        self.details.lock().unwrap().clear();
+    }
+
+    /// Every later `detail` is a storage error.
+    pub fn fail_details(&self) {
+        self.details_fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// The queries received, in order.
     pub fn queries(&self) -> Vec<ports::MailListQuery> {
         self.queries.lock().unwrap().clone()
@@ -495,6 +507,9 @@ impl ports::MailQueries for InMemoryMailQueries {
         &self,
         id: domain::MailId,
     ) -> Result<Option<ports::MailDetail>, RepositoryError> {
+        if self.details_fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(RepositoryError("invented failure".into()));
+        }
         let details = self.details.lock().unwrap();
         Ok(details.iter().find(|d| d.mail.id == id).cloned())
     }
@@ -511,7 +526,7 @@ impl ports::MailSanitizer for PlainSanitizer {
         (!mail.html.is_empty()).then(|| ports::CleanMail {
             pieces: vec![mail.html],
             slots: vec![],
-            remote_images: vec![],
+            images: vec![],
             links: vec![],
             truncated: !mail.complete,
         })

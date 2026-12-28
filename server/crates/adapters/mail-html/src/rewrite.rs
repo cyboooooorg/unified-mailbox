@@ -1,23 +1,26 @@
 //! The pass over ammonia's output: addresses, links, images and CSS.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use ammonia::Url;
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use domain::{ImageKind, cid_names};
 use lol_html::html_content::{ContentType, Element, TextChunk, TextType};
 use lol_html::{HandlerResult, RewriteStrSettings, doc_text, element, rewrite_str};
-use ports::{CleanMail, INLINE_IMAGE_MAX_BYTES, INLINE_IMAGES_MAX_BYTES, InlineImage, MailLink};
+use ports::{
+    CleanMail, INLINE_IMAGE_MAX_BYTES, INLINE_IMAGES_MAX_BYTES, InlineImage, MailLink, ViewImage,
+};
 
-use crate::data_uris::{DataImages, placeholder};
+use crate::data_uris::{DataImages, PLACEHOLDER, image_bytes, placeholder};
 
 const LINKS_MAX: usize = 200;
 const REMOTE_IMAGES_MAX: usize = 100;
+/// Each is a request of the browser.
+const INLINE_IMAGES_MAX: usize = 100;
 
-/// The attribute that marks a remote image, its value between two NUL. No
+/// The attribute that marks an image, its value between two NUL. No
 /// NUL is left in the mail by then, so it cannot write one.
 const MARK: &str = "um-src";
 
@@ -62,12 +65,21 @@ const BREAKS: &[&str] = &[
     "ul",
 ];
 
+/// A placeholder sits elsewhere than in the `src` of an image: what it
+/// stands for was not an image, and must show as written.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Misplaced;
+
 /// `None` when nothing is left to see, or when the HTML is not what ammonia
 /// should have given.
-pub fn rewrite(html: &str, images: &[InlineImage], data: &DataImages) -> Option<CleanMail> {
+pub fn rewrite(
+    html: &str,
+    images: &[InlineImage],
+    data: &DataImages,
+) -> Result<Option<CleanMail>, Misplaced> {
     let html = html.replace('\0', "");
     let state = RefCell::new(State::new(images, data));
-    let marked = rewrite_str(
+    let marked = match rewrite_str(
         &html,
         RewriteStrSettings {
             element_content_handlers: vec![element!("*", |el| element(
@@ -80,20 +92,24 @@ pub fn rewrite(html: &str, images: &[InlineImage], data: &DataImages) -> Option<
             })],
             ..RewriteStrSettings::new()
         },
-    )
-    .ok()?;
+    ) {
+        Ok(marked) => marked,
+        Err(_) => return Ok(None),
+    };
     let state = state.into_inner();
-    if !state.visible {
-        return None;
+    if !data.is_empty() && html.matches(PLACEHOLDER).count() != state.placeholders {
+        return Err(Misplaced);
     }
-    let (pieces, slots) = split(&marked)?;
-    Some(CleanMail {
+    if !state.visible {
+        return Ok(None);
+    }
+    Ok(split(&marked).map(|(pieces, slots)| CleanMail {
         pieces,
         slots,
+        images: state.kept,
         links: state.links.take().into_vec(),
-        remote_images: state.remote,
         truncated: false,
-    })
+    }))
 }
 
 /// Cuts at the marks.
@@ -121,7 +137,7 @@ fn element(el: &mut Element<'_, '_>, state: &mut State<'_>) -> HandlerResult {
         el.remove_attribute(attribute);
     }
     if let Some(style) = el.get_attribute("style") {
-        let css = state.css(&decode(&style));
+        let css = without_dark_mode(&decode(&style));
         el.set_attribute("style", &encode(&css))?;
     }
     if BREAKS.contains(&name.as_str()) {
@@ -146,10 +162,7 @@ fn element(el: &mut Element<'_, '_>, state: &mut State<'_>) -> HandlerResult {
                 state.visible |= !is_blank(&alt);
             }
             match src.and_then(|src| state.image(decode(&src).trim())) {
-                Some(Image::Inline(uri)) => el.set_attribute("src", &uri)?,
-                Some(Image::Remote(index)) => {
-                    el.set_attribute(MARK, &format!("\0{index}\0"))?;
-                }
+                Some(index) => el.set_attribute(MARK, &format!("\0{index}\0"))?,
                 None => return Ok(()),
             }
             state.visible = true;
@@ -170,22 +183,27 @@ fn element(el: &mut Element<'_, '_>, state: &mut State<'_>) -> HandlerResult {
     Ok(())
 }
 
-/// What the source of an image becomes.
-enum Image {
-    /// A `data:` address, safe in an attribute.
-    Inline(String),
-    /// The index of a remote one.
-    Remote(usize),
+/// Where an inline image comes from, by its index there.
+#[derive(PartialEq, Eq, Hash)]
+enum Source {
+    Cid(usize),
+    Data(usize),
 }
 
 struct State<'a> {
     images: &'a [InlineImage],
     data: &'a DataImages,
-    /// The bytes of inline images still allowed, decoded. Each use counts:
-    /// a mail may name one image any number of times.
+    /// The images of the view.
+    kept: Vec<ViewImage>,
+    /// The bytes of inline images still allowed.
     left: usize,
-    remote: Vec<String>,
-    remote_index: HashMap<String, usize>,
+    /// The index in `kept` of the inline ones, by content, of the remote
+    /// ones, by address, and of the sources read, `None` when refused.
+    inline: HashMap<Cow<'a, [u8]>, usize>,
+    remote: HashMap<String, usize>,
+    sources: HashMap<Source, Option<usize>>,
+    /// How many images were a placeholder.
+    placeholders: usize,
     links: Rc<RefCell<Links>>,
     /// A text or an image was seen.
     visible: bool,
@@ -198,9 +216,12 @@ impl<'a> State<'a> {
         State {
             images,
             data,
+            kept: Vec::new(),
             left: INLINE_IMAGES_MAX_BYTES,
-            remote: Vec::new(),
-            remote_index: HashMap::new(),
+            inline: HashMap::new(),
+            remote: HashMap::new(),
+            sources: HashMap::new(),
+            placeholders: 0,
             links: Rc::default(),
             visible: false,
             node: String::new(),
@@ -221,82 +242,72 @@ impl<'a> State<'a> {
         if chunk.last_in_text_node() {
             let node = std::mem::take(&mut self.node);
             if style {
-                // Raw text: nothing `css` writes can close the element.
-                chunk.replace(&self.css(&node), ContentType::Html);
+                // Raw text: nothing `without_dark_mode` writes can close the element.
+                chunk.replace(&without_dark_mode(&node), ContentType::Html);
             } else {
                 self.visible |= !is_blank(&node);
             }
         }
     }
 
-    fn image(&mut self, src: &str) -> Option<Image> {
-        if let Some((number, length)) = placeholder(src) {
-            let whole = length == src.len();
-            return self.data_image(number).filter(|_| whole).map(Image::Inline);
+    /// The index in `kept` of the image `src` names, if it may show.
+    fn image(&mut self, src: &str) -> Option<usize> {
+        if let Some(number) = placeholder(src) {
+            self.placeholders += 1;
+            let data = self.data;
+            return self.known(Source::Data(number), data.get(number)?);
         }
-        if let Some(image) = self.images.iter().find(|i| cid_names(src, &i.content_id)) {
-            return self.inline(&image.bytes).map(Image::Inline);
+        let images = self.images;
+        let named = images.iter().position(|i| cid_names(src, &i.content_id));
+        if let Some(at) = named {
+            return self.known(Source::Cid(at), &images[at].bytes);
+        }
+        if let Some(bytes) = image_bytes(src) {
+            return self.inline(Cow::Owned(bytes));
         }
         let url = Url::parse(src).ok().filter(|url| url.scheme() == "https")?;
         let url = String::from(url);
-        if let Some(&index) = self.remote_index.get(&url) {
-            return Some(Image::Remote(index));
+        if let Some(&index) = self.remote.get(&url) {
+            return Some(index);
         }
-        let index = self.remote.len();
-        if index == REMOTE_IMAGES_MAX {
+        if self.remote.len() == REMOTE_IMAGES_MAX {
             return None;
         }
-        self.remote.push(url.clone());
-        self.remote_index.insert(url, index);
-        Some(Image::Remote(index))
+        let index = self.kept.len();
+        self.kept.push(ViewImage::Remote { url: url.clone() });
+        self.remote.insert(url, index);
+        Some(index)
     }
 
-    fn data_image(&mut self, number: usize) -> Option<String> {
-        let data = self.data;
-        self.inline(data.get(number)?)
+    /// Reads the bytes of an image once, however often the mail names it.
+    fn known(&mut self, source: Source, bytes: &'a [u8]) -> Option<usize> {
+        if let Some(&index) = self.sources.get(&source) {
+            return index;
+        }
+        let index = self.inline(Cow::Borrowed(bytes));
+        self.sources.insert(source, index);
+        index
     }
 
-    /// The `data:` address of an image, of the type its bytes tell.
-    fn inline(&mut self, bytes: &[u8]) -> Option<String> {
-        let kind = ImageKind::of(bytes)?;
-        if bytes.len() > INLINE_IMAGE_MAX_BYTES || bytes.len() > self.left {
+    fn inline(&mut self, bytes: Cow<'a, [u8]>) -> Option<usize> {
+        let kind = ImageKind::of(&bytes)?;
+        if bytes.len() > INLINE_IMAGE_MAX_BYTES {
+            return None;
+        }
+        if let Some(&index) = self.inline.get(&bytes) {
+            return Some(index);
+        }
+        if bytes.len() > self.left || self.inline.len() == INLINE_IMAGES_MAX {
             return None;
         }
         self.left -= bytes.len();
-        Some(format!(
-            "data:{};base64,{}",
-            kind.mime(),
-            STANDARD.encode(bytes)
-        ))
-    }
-
-    /// CSS without its dark mode, its `data:` images back in place and any
-    /// other `data:` disarmed. What else it would load is stopped by the
-    /// policy of the document.
-    fn css(&mut self, css: &str) -> String {
-        const DATA: &str = "data:";
-        let css = without_dark_mode(css);
-        let lower = css.to_ascii_lowercase();
-        let mut out = String::with_capacity(css.len());
-        let mut done = 0;
-        for (at, _) in lower.match_indices(DATA) {
-            out.push_str(&css[done..at]);
-            let image = placeholder(&lower[at..])
-                .and_then(|(number, length)| Some((self.data_image(number)?, length)));
-            let length = match image {
-                Some((uri, length)) => {
-                    out.push_str(&uri);
-                    length
-                }
-                None => {
-                    out.push_str("data-:");
-                    DATA.len()
-                }
-            };
-            done = at + length;
-        }
-        out.push_str(&css[done..]);
-        out
+        let index = self.kept.len();
+        self.kept.push(ViewImage::Inline {
+            kind,
+            bytes: bytes.to_vec(),
+        });
+        self.inline.insert(bytes, index);
+        Some(index)
     }
 }
 

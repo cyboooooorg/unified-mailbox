@@ -5,7 +5,7 @@ implements `ports::MailSanitizer`.
 
 It is the first of two protections. The second, the barrier, is the policy
 of the document the result is shown in (`mail_views` in `http`): no script,
-no address but `data:` images.
+and images from our own server only.
 
 ## Prerequisites
 
@@ -27,13 +27,16 @@ use ports::{MailHtml, MailSanitizer};
 
 Keep one `HtmlSanitizer`: its clones share the limit of two at once.
 
-The result is cut where the source of each remote image goes. Joined with
-nothing in between, the pieces load nothing.
+The result is cut where the source of each image goes, and `images` holds the
+bytes of an inline one or the address of a remote one. Joined with nothing in
+between, the pieces show no image.
 
 ## What it does
 
-1. `data_uris` takes the `data:` images out of the text, which is then cut
-   at 2,000,000 characters.
+1. `data_uris` takes the `data:` images that follow `src=` out of the text,
+   which is then cut at 2,000,000 characters. When step 4 finds that one was
+   not an image, but a part of a link or of a text, all starts again with
+   nothing taken out: what the mail shows is never changed.
 2. `depth` parses the mail once, with the parser ammonia uses and a tree
    that keeps sizes only, and gives up on a mail that would take minutes:
 
@@ -48,14 +51,15 @@ nothing in between, the pieces load nothing.
 4. `rewrite` goes over the result once more. Every `src`, `href` and `title`
    is removed, then written again from what it recognizes:
 
-   - a `cid:` or `data:` image becomes a `data:` address, of the type its
-     bytes tell, 3 MB each and 8 MB in all, each use counted;
+   - a `cid:` or `data:` image gets a number and its bytes are kept apart,
+     with the type they tell: 3 MB each, 8 MB and 100 images in all, the same
+     one counted once;
    - an `https:` image gets a number, for 100 addresses at most;
    - a link is never clickable: its real address goes in its `title` and in
      the list of links, 200 at most;
    - in CSS, `prefers-color-scheme` conditions no longer match, the
-     `color-scheme` property is disarmed, and so are the `data:` addresses
-     other than images.
+     `color-scheme` property is disarmed. What the CSS would load is left to
+     the policy: escapes hide an address from any filter.
 
 `html5ever` must be the version `ammonia` depends on: update them together.
 

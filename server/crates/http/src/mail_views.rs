@@ -1,10 +1,18 @@
 //! A mail as HTML, in a document of its own that an iframe loads.
 //!
 //! The HTML is a stranger's. The policy of the document is the barrier: no
-//! script, and no request to any server but this one, whatever the
-//! sanitizer let through. An iframe sends no bearer token, so the address
-//! holds a short-lived one, for this view only.
+//! script, and nothing loads from any server but this one, whatever the
+//! sanitizer let through. It does not stop a click on a link, nor the
+//! `preconnect` of WebKit: there the sanitizer is the barrier, and the
+//! `default-src 'self'` of the app's own page keeps the iframe on our origin.
+//!
+//! `data:` is not a source either: an SVG hidden in the CSS could freeze the
+//! app. The images a mail holds have an address of their own.
+//!
+//! An iframe sends no bearer token, so the addresses hold a short-lived one,
+//! for this view only.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use application::OpenView;
@@ -14,7 +22,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use domain::MailId;
-use ports::{CleanMail, MailLink};
+use ports::{CleanMail, MailLink, ViewImage};
 use serde::Serialize;
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
@@ -31,8 +39,14 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// `allow-same-origin` lets the app measure the document. It is only safe
 /// without `allow-scripts`: the two never go together. `sandbox` is here as
 /// well as on the iframe, for an address opened in a tab.
-const DOCUMENT_CSP: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; \
+const DOCUMENT_CSP: &str = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; \
      base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-same-origin";
+
+/// An image alone, should its address be opened in a tab.
+const IMAGE_CSP: &str = "default-src 'none'; sandbox";
+
+const DOCUMENT_PATH: &str = "/api/v1/mail-views/document";
+const IMAGE_PATH: &str = "/api/v1/mail-views/image";
 
 /// The mail stays on white, in a dark app too.
 const DOCUMENT_STYLE: &str = "html{background:#fff;color-scheme:only light}\
@@ -92,7 +106,7 @@ impl From<Option<OpenView>> for MailViewDto {
         };
         MailViewDto {
             document: Some(MailDocumentDto {
-                url: format!("/api/v1/mail-views/document?t={}", view.token.as_str()),
+                url: format!("{DOCUMENT_PATH}?t={}", view.token.as_str()),
                 expires_at: view.expires_at,
             }),
             links: view.mail.links.iter().map(MailLinkDto::from).collect(),
@@ -147,35 +161,88 @@ async fn open_mail_view(
         (status = 404, description = "Unknown or expired token, revoked device, or a mail that may no longer be shown as HTML; the body is empty"),
     ))]
 async fn get_mail_document(State(state): State<AppState>, RawQuery(query): RawQuery) -> Response {
-    let Some(token) = query.as_deref().and_then(only_token) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let query = query.unwrap_or_default();
+    match view(&state, &query).await {
+        Some((token, mail)) => (
+            headers("text/html; charset=utf-8", DOCUMENT_CSP),
+            document(&mail, token),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// The body of an image, for the contract only.
+#[derive(ToSchema)]
+#[schema(value_type = String, format = Binary)]
+#[expect(dead_code, reason = "only its schema is used")]
+struct ImageBytes(Vec<u8>);
+
+/// Gives an image that a mail holds, for the document of its view.
+///
+/// Needs no bearer token but the `t` of the view. Any refusal is the same
+/// empty 404 as for the document.
+#[utoipa::path(get, path = "/mail-views/image", operation_id = "get_mail_image",
+    security(()),
+    params(
+        ("t" = String, Query, description = "The token of the view"),
+        ("n" = u32, Query, description = "The number of the image in the document"),
+    ),
+    responses(
+        (status = 200, description = "The image: PNG, GIF, JPEG, WebP or BMP", body = inline(ImageBytes), content_type = "image/*"),
+        (status = 404, description = "The document would not show either, or it has no such image; the body is empty"),
+    ))]
+async fn get_mail_image(State(state): State<AppState>, RawQuery(query): RawQuery) -> Response {
+    let query = query.unwrap_or_default();
+    let number = only(&query, "n").and_then(image_number);
+    let image = match (number, view(&state, &query).await) {
+        (Some(number), Some((_, mail))) => mail.images.get(number).cloned(),
+        _ => None,
     };
+    match image {
+        Some(ViewImage::Inline { kind, bytes }) => {
+            (headers(kind.mime(), IMAGE_CSP), bytes).into_response()
+        }
+        // The server does not fetch the remote ones yet.
+        Some(ViewImage::Remote { .. }) | None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// The view that the `t` of `query` opens, and this token. `None` whatever
+/// the reason.
+async fn view<'q>(state: &AppState, query: &'q str) -> Option<(&'q str, Arc<CleanMail>)> {
+    let token = only(query, "t")?;
     match state.read_mail_view.execute(token).await {
-        Ok(Some(mail)) => (document_headers(), document(&mail)).into_response(),
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Ok(mail) => Some((token, mail?)),
         Err(error) => {
             tracing::error!(%error, "storage error while showing a mail");
-            StatusCode::NOT_FOUND.into_response()
+            None
         }
     }
 }
 
-/// The value of `t`, given once. A token holds nothing to decode.
-fn only_token(query: &str) -> Option<&str> {
-    let mut tokens = query
+/// The value of `key`, given once. Ours hold nothing to decode.
+fn only<'q>(query: &'q str, key: &str) -> Option<&'q str> {
+    let mut values = query
         .split('&')
         .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
-        .filter(|(key, _)| *key == "t")
+        .filter(|(name, _)| *name == key)
         .map(|(_, value)| value);
-    let token = tokens.next()?;
-    tokens.next().is_none().then_some(token)
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
 }
 
-fn document_headers() -> HeaderMap {
+/// Digits only: `parse` alone accepts a sign.
+fn image_number(text: &str) -> Option<usize> {
+    let digits = text.bytes().all(|b| b.is_ascii_digit());
+    text.parse().ok().filter(|_| digits)
+}
+
+fn headers(content_type: &'static str, policy: &'static str) -> HeaderMap {
     HeaderMap::from_iter(
         [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CONTENT_SECURITY_POLICY, DOCUMENT_CSP),
+            (header::CONTENT_TYPE, content_type),
+            (header::CONTENT_SECURITY_POLICY, policy),
             (header::REFERRER_POLICY, "no-referrer"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::CACHE_CONTROL, "no-store"),
@@ -188,10 +255,18 @@ fn document_headers() -> HeaderMap {
     )
 }
 
-/// The mail between our own tags. The slots of its remote images stay
-/// empty: none loads.
-fn document(mail: &CleanMail) -> String {
-    let body = mail.pieces.concat();
+/// The mail between our own tags. Only the images it holds have a source: a
+/// remote one does not load. `token` is the one its view was found by.
+fn document(mail: &CleanMail, token: &str) -> String {
+    let mut body = String::new();
+    for (at, piece) in mail.pieces.iter().enumerate() {
+        body += piece;
+        if let Some(&n) = mail.slots.get(at)
+            && let Some(ViewImage::Inline { .. }) = mail.images.get(n)
+        {
+            body += &format!(" src=\"{IMAGE_PATH}?t={token}&amp;n={n}\"");
+        }
+    }
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><style>{DOCUMENT_STYLE}</style>\
          </head><body>{body}</body></html>"
@@ -202,6 +277,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(open_mail_view))
         .routes(routes!(get_mail_document))
+        .routes(routes!(get_mail_image))
 }
 
 #[cfg(test)]
@@ -210,24 +286,34 @@ mod tests {
 
     #[test]
     fn the_token_is_given_once() {
-        assert_eq!(only_token("t=abc"), Some("abc"));
-        assert_eq!(only_token("x=1&t=abc"), Some("abc"));
+        assert_eq!(only("t=abc", "t"), Some("abc"));
+        assert_eq!(only("n=1&t=abc", "t"), Some("abc"));
         for query in ["", "x=1", "T=abc", "t=abc&t=abc", "t=abc&t"] {
-            assert_eq!(only_token(query), None, "{query}");
+            assert_eq!(only(query, "t"), None, "{query}");
         }
     }
 
     #[test]
-    fn a_remote_image_is_left_without_a_source() {
+    fn only_the_images_the_mail_holds_have_a_source() {
         let mail = CleanMail {
-            pieces: vec!["<img alt=\"a\"".into(), ">".into()],
-            slots: vec![0],
-            remote_images: vec!["https://host.test/x.png".into()],
+            pieces: vec!["<img alt=\"a\"".into(), "><img".into(), ">".into()],
+            slots: vec![0, 1],
+            images: vec![
+                ViewImage::Remote {
+                    url: "https://host.test/x.png".into(),
+                },
+                ViewImage::Inline {
+                    kind: domain::ImageKind::Png,
+                    bytes: vec![],
+                },
+            ],
             links: vec![],
             truncated: false,
         };
-        let html = document(&mail);
-        assert!(html.contains("<body><img alt=\"a\"></body>"), "{html}");
+        let html = document(&mail, "abc");
+        let body =
+            "<body><img alt=\"a\"><img src=\"/api/v1/mail-views/image?t=abc&amp;n=1\"></body>";
+        assert!(html.contains(body), "{html}");
         assert!(!html.contains("host.test"), "{html}");
     }
 }

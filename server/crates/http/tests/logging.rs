@@ -291,6 +291,8 @@ async fn a_mail_view_is_not_logged() {
     let m = html_mailbox().await;
     let url = m.url().await;
     assert_eq!(m.get(&url).await.status(), 200);
+    let image = format!("{}&n=0", url.replace("/document?", "/image?"));
+    assert_eq!(m.get(&image).await.status(), 404);
     m.h.clock.advance(chrono::TimeDelta::minutes(10));
     assert_eq!(m.get(&url).await.status(), 404);
     m.provider.fail_next(ports::MailProviderError::Failed {
@@ -299,7 +301,9 @@ async fn a_mail_view_is_not_logged() {
     m.code(503).await;
 
     let logs = buffer.text();
-    assert!(logs.contains("/api/v1/mail-views/document"), "{logs}");
+    for path in ["/api/v1/mail-views/document", "/api/v1/mail-views/image"] {
+        assert!(logs.contains(path), "{path} not in {logs}");
+    }
     let token = url.split_once("t=").unwrap().1;
     for secret in [token, "Hello", "real.test", "bank.test", "host.test"] {
         assert!(!logs.contains(secret), "{secret} in {logs}");

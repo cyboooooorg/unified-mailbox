@@ -57,18 +57,32 @@ impl MailSanitizer for HtmlSanitizer {
 }
 
 fn sanitize(mail: &MailHtml) -> Option<CleanMail> {
-    let (mut html, data) = data_uris::take_out(&mail.html);
+    let (html, data) = data_uris::take_out(&mail.html);
+    attempt(mail, html, &data).unwrap_or_else(|_| {
+        // Rare, and at most once: its `data:` images then count in the length.
+        let nothing_taken = attempt(mail, mail.html.clone(), &vec![]);
+        nothing_taken.unwrap_or(None)
+    })
+}
+
+fn attempt(
+    mail: &MailHtml,
+    mut html: String,
+    data: &data_uris::DataImages,
+) -> Result<Option<CleanMail>, rewrite::Misplaced> {
     let cut = html.char_indices().nth(CHARS_MAX).map(|(at, _)| at);
     if let Some(at) = cut {
         html.truncate(at);
     }
     if let Err(limit) = depth::probe(&html) {
         tracing::warn!(?limit, "a mail is too complex to show as HTML");
-        return None;
+        return Ok(None);
     }
-    let mut clean = rewrite::rewrite(&clean::clean(&html), &mail.images, &data)?;
-    clean.truncated = cut.is_some() || !mail.complete;
-    Some(clean)
+    let clean = rewrite::rewrite(&clean::clean(&html), &mail.images, data)?;
+    Ok(clean.map(|clean| CleanMail {
+        truncated: cut.is_some() || !mail.complete,
+        ..clean
+    }))
 }
 
 #[cfg(test)]

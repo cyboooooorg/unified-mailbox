@@ -1132,6 +1132,55 @@
         ]
       }
     },
+    "/api/v1/mail-views/image": {
+      "get": {
+        "summary": "Gives an image that a mail holds, for the document of its view.",
+        "description": "Needs no bearer token but the `t` of the view. Any refusal is the same\nempty 404 as for the document.",
+        "operationId": "get_mail_image",
+        "parameters": [
+          {
+            "name": "t",
+            "in": "query",
+            "description": "The token of the view",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "n",
+            "in": "query",
+            "description": "The number of the image in the document",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The image: PNG, GIF, JPEG, WebP or BMP",
+            "content": {
+              "image/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "The body of an image, for the contract only."
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The document would not show either, or it has no such image; the body is empty"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
     "/api/v1/mails": {
       "get": {
         "summary": "Lists the mails of every account, newest first, a page at a time.",

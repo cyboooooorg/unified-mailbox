@@ -53,7 +53,10 @@ policy on the page and the view's policy on the frame
   and receive its clicks and keys;
 - on a device in dark mode, Chromium applied the mail's
   `prefers-color-scheme: dark` rules, even with `color-scheme: light` on the
-  iframe. Firefox and WebKit did not.
+  iframe. Firefox and WebKit did not;
+- an SVG of nested `<use>` elements, in a CSS `data:` address written with
+  escapes, froze the page around the iframe in Chromium and Firefox while the
+  policy allowed `data:`. With `img-src 'self'` the page answers at once.
 
 Not checked: Safari itself, on macOS and iOS (#207).
 
@@ -132,9 +135,10 @@ result in memory and answers:
   itself, unlike a device token: it is next to the mail it opens, for 10
   minutes, and never on disk. It is looked up by its SHA-256, so that the time
   of an answer tells nothing.
-- Valid 10 minutes, not extended by use, and tied to the device that asked.
-  Asking again for a mail whose view has at least 5 minutes left returns the
-  same view, for the same device.
+- Valid 10 minutes, not extended by use. An expired view leaves the memory at
+  the next use of the store, not at a set time. A view is tied to the
+  device that asked. Asking again for a mail whose view has at least 5 minutes
+  left returns the same view, for the same device.
 - At most 32 views and 64 MiB in all; the oldest leaves first. Nothing on
   disk: a restart forgets them, and the client asks again.
 - It travels in the query string, which the request log leaves out. The
@@ -149,7 +153,7 @@ With `&images=1` it is the one of `url_with_images`. Headers:
 
 ```text
 Content-Type: text/html; charset=utf-8
-Content-Security-Policy: default-src 'none'; img-src data:;
+Content-Security-Policy: default-src 'none'; img-src 'self';
   style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';
   frame-ancestors 'self'; sandbox allow-same-origin
 Referrer-Policy: no-referrer
@@ -158,9 +162,21 @@ Cache-Control: no-store
 Cross-Origin-Resource-Policy: same-origin
 ```
 
-With images, `img-src` becomes `'self' data:`. It never holds `https:` nor
-`http:`: the browser cannot reach a sender's server, whatever the sanitizer
-let through.
+The policy is the same with and without remote images. `img-src` never holds
+`https:` nor `http:`: nothing loads from a sender's server, whatever the
+sanitizer let through.
+
+It never holds `data:` either. An SVG in a `data:` address, written in the CSS
+with escapes (`url("\64 ata:…")`), passes any filter of the text, and nested
+`<use>` elements in it froze the whole app. No address of ours serves an SVG,
+so none can draw. The cost: a `data:` background in the CSS of a mail does not
+load.
+
+The policy stops what loads, not everything: neither a click on a link, nor
+the `preconnect` of WebKit, which opens a connection without a request. For
+those the sanitizer is the barrier: it leaves no `href` and no `<link>`. The
+`default-src 'self'` of the app's own page also keeps the iframe on our
+origin, wherever a link would lead.
 
 `sandbox` is in the header as well as on the iframe, so that the address
 opened in a tab is confined too. `allow-same-origin` lets the app measure the
@@ -193,21 +209,25 @@ barrier; sanitizing is the first of the two.
   `links`, and in the `title` of the element. The mail's own `title` is
   removed: in Mailbot it wins, so a sender can show a false address. A host is
   written in its ASCII form (`xn--…`), so that look-alike letters show.
-- **Images:** a `cid:` becomes a `data:` URI; a `data:` one stays if of an
-  allowed type and size (3 MB each, 8 MB in all for both kinds, decoded, each
-  use counted: a mail may name one image a thousand times); an
-  `https:` one is numbered, with a source only in the version with images;
+- **Images:** a `cid:` or `data:` one, in an `<img src>`, is kept as bytes in
+  the view, apart from the text, and served by the image route below. Its type
+  is told by its bytes; 3 MB each, 8 MB and 100 images in all for both kinds,
+  one used several times counted once. An
+  `https:` one is numbered too, with a source only in the version with images;
   anything else, `http:` first, never loads and leaves its `alt`. SVG is
   refused everywhere.
 - **CSS** is kept, except what would follow a dark device, escaped or not: its
   `prefers-color-scheme` rules no longer apply, and its `color-scheme`
   properties, which `light-dark()` and `CanvasText` follow, are disarmed. The
-  mail stays on white, and they could write in white on it. Its
-  `data:` addresses are the images above or do not load. What else it would
-  load is stopped by the policy.
+  mail stays on white, and they could write in white on it. What it would
+  load is stopped by the policy, `data:` backgrounds included.
 - **Limits:** 16 MiB read from the mailbox; then 2,000,000 characters, the
   `data:` images not counted, then cut, with `truncated`. It runs off the
-  async threads, two mails at once at most.
+  async threads, two mails at once at most. Those images are taken out before
+  the cut, where the HTML is not parsed yet. When one turns out to be a part
+  of a link, of a text or of another address, the mail is sanitized again with
+  nothing taken out, so that everything shows as written; its images then
+  count.
 - **Nesting:** more than 1,000 levels counts as no HTML, and the stored text
   shows. The parser's time grows with the square of the depth: 100,000 nested
   `<div>` took it 39 seconds. Browsers stop nesting far below 1,000.
@@ -224,9 +244,24 @@ barrier; sanitizing is the first of the two.
 Our own style in the document: white background, 16 px, long words cut, images
 no wider than the page.
 
-## The image proxy: `GET /api/v1/mail-views/image?t=…&n=…`
+## The images: `GET /api/v1/mail-views/image?t=…&n=…`
 
-`n` is the number of an image in the view of that token. The route takes no
+`n` is the number of an image in the view of that token. No bearer token, and
+the same checks as the document: the same empty 404 for a wrong number, an
+expired token, a revoked device or a mail flagged meanwhile. An image the mail
+holds comes from the view. It is sent with the type its bytes tell and:
+
+```text
+Content-Security-Policy: default-src 'none'; sandbox
+Referrer-Policy: no-referrer
+X-Content-Type-Options: nosniff
+Cache-Control: no-store
+Cross-Origin-Resource-Policy: same-origin
+```
+
+### Remote images
+
+They go through the server, as a proxy. The route takes no
 address, so it cannot be used to reach anything a mail does not name. Yet a
 mail is written by a stranger, so each address is hostile:
 
@@ -248,13 +283,11 @@ mail is written by a stranger, so each address is hostile:
 - **Answer:** the type is read from the first bytes, never from the header:
   PNG, GIF, JPEG, WebP or BMP. Anything else is refused, SVG and HTML included.
   5 MB, counted while reading; 5 seconds to connect, 15 in all.
-- **Bounds:** 100 images per view, 16 requests at once for the server; the
+- **Bounds:** 100 remote images per view, 16 requests at once for the server; the
   others wait. A browser on HTTP/1.1 has six connections for the whole app, so
   slow images could hold up everything else: 20 seconds after the first image
   of a view is asked for, those not received yet fail.
-- **Sent** with the type found, `nosniff`, `Cache-Control: no-store`,
-  `Content-Security-Policy: default-src 'none'; sandbox` and
-  `Cross-Origin-Resource-Policy: same-origin`.
+- **Sent** with the type found and the headers above.
 - **Failure:** an empty 404, whatever the reason, so the route does not tell
   what exists on the network. The reason is logged without the address: it
   often identifies the recipient.

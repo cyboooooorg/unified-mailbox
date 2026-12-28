@@ -354,6 +354,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mail-views/image": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Gives an image that a mail holds, for the document of its view.
+         * @description Needs no bearer token but the `t` of the view. Any refusal is the same
+         *     empty 404 as for the document.
+         */
+        get: operations["get_mail_image"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mails": {
         parameters: {
             query?: never;
@@ -2461,6 +2482,38 @@ export interface operations {
                 };
             };
             /** @description Unknown or expired token, revoked device, or a mail that may no longer be shown as HTML; the body is empty */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_mail_image: {
+        parameters: {
+            query: {
+                /** @description The token of the view */
+                t: string;
+                /** @description The number of the image in the document */
+                n: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The image: PNG, GIF, JPEG, WebP or BMP */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/*": string;
+                };
+            };
+            /** @description The document would not show either, or it has no such image; the body is empty */
             404: {
                 headers: {
                     [name: string]: unknown;

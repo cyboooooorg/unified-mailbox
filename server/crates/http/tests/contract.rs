@@ -34,10 +34,9 @@ fn public_routes_declare_no_security() {
         doc["paths"]["/api/v1/pairing"]["post"]["security"],
         json!([{}])
     );
-    assert_eq!(
-        doc["paths"]["/api/v1/mail-views/document"]["get"]["security"],
-        json!([{}])
-    );
+    for path in ["/api/v1/mail-views/document", "/api/v1/mail-views/image"] {
+        assert_eq!(doc["paths"][path]["get"]["security"], json!([{}]), "{path}");
+    }
 }
 
 #[test]
@@ -100,6 +99,7 @@ fn contract_is_user_facing() {
             r#"get /api/v1/jobs "list_jobs""#,
             r#"get /api/v1/jobs/{id} "get_job""#,
             r#"get /api/v1/mail-views/document "get_mail_document""#,
+            r#"get /api/v1/mail-views/image "get_mail_image""#,
             r#"get /api/v1/mails "list_mails""#,
             r#"get /api/v1/mails/{id} "get_mail""#,
             r#"get /api/v1/settings/language "get_language""#,
