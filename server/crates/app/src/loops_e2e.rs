@@ -231,6 +231,7 @@ async fn env(accounts: usize) -> Env {
         mails: store.clone(),
         mail_queries: store.clone(),
         sanitizer: std::sync::Arc::new(application::testing::PlainSanitizer),
+        remote_images: application::testing::FakeRemoteImages::new(),
         views: Default::default(),
         default_mode: Mode::DryRun,
         spam_policy: application::testing::spam_policy(),

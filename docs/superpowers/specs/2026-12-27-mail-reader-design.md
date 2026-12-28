@@ -118,7 +118,7 @@ result in memory and answers:
 
 - `url_with_images` is null without a remote image.
 - `load_images` is true only when the sender is trusted (`SenderStanding`)
-  **and** this mail passed DMARC.
+  **and** this mail passed DMARC, with or without images to load.
 - Errors: `not_found`; `formatted_view_refused` (403) when `formatted` is
   false, checked before the mailbox is read; `mail_missing` (409) when the
   index has the mail but the mailbox does not; `provider_unavailable` when the
@@ -281,8 +281,8 @@ mail is written by a stranger, so each address is hostile:
   its addresses is not public. Refused: loopback, private, link-local (cloud
   metadata included), shared `100.64.0.0/10` (**Tailscale**), unique local IPv6
   `fc00::/7` (Tailscale and Docker), multicast, reserved, documentation and
-  unspecified ranges, and IPv6 forms that hold an IPv4 address (mapped,
-  NAT64, 6to4, Teredo).
+  unspecified ranges, and IPv6 forms that hold an IPv4 address (mapped, the
+  well-known NAT64 prefixes, 6to4, Teredo).
 - **No second resolution:** the connection goes to the address that was
   checked, so a name that changes its answer in between (DNS rebinding) gains
   nothing. An address written as an IP goes through the same check: HTTP
@@ -294,20 +294,40 @@ mail is written by a stranger, so each address is hostile:
 - **Answer:** the type is read from the first bytes, never from the header:
   PNG, GIF, JPEG, WebP or BMP. Anything else is refused, SVG and HTML included.
   5 MB, counted while reading; 5 seconds to connect, 15 in all.
-- **Bounds:** 100 remote images per view, 16 requests at once for the server; the
-  others wait. A browser on HTTP/1.1 has six connections for the whole app, so
-  slow images could hold up everything else: 20 seconds after the first image
-  of a view is asked for, those not received yet fail.
+- **Pixels:** 50 million at most, read from the headers as for the images the
+  mail holds; one whose size cannot be read is refused. The remote images of a
+  view have 100 million in all, apart from those the mail holds.
+- **Bytes:** the remote images of a view have 30 MB in all. One leaves its
+  place when its download ends, but its bytes stay in memory until the client
+  has read them, and over HTTP/2 a slow one can ask for 100 at once.
+- **Both totals** last as long as the view. An image asked for again counts
+  once, for the largest its server has sent.
+- **Checked again** once the bytes are there: the image of a mail flagged
+  meanwhile, or of a device revoked meanwhile, is not given.
+- **Bounds:** 100 remote images per view, 16 requests at once for the server;
+  the others wait. A mail loads 4 at once, so that it does not take the 16
+  places. 20 seconds after the first image of a view is asked for, those not
+  received yet fail, and later ones fail at once: slow senders keep neither
+  the places nor, on HTTP/1.1, the few connections of a browser. None of this
+  relies on how many requests a client sends at once: HTTP/2 does not stop at
+  six. The images the mail holds do not count. A request whose client has left
+  ends and gives its place back. Asking for the view again starts the 20
+  seconds again, even when it is the same view: the browser kept none of the
+  images.
 - **Sent** with the type found and the headers above.
 - **Failure:** an empty 404, whatever the reason, so the route does not tell
   what exists on the network. The reason is logged without the address: it
   often identifies the recipient.
 
 What remains: very heavy CSS can still slow the page (#223). Remote
-backgrounds in the CSS do not load, not even on demand (#217). Loading images tells the sender that the mail was opened, which
-is why it is asked for; tracking pixels are not told apart. A public address
-that leads back to the owner's own network cannot be recognized, and only an
-image served there over HTTPS would come back.
+backgrounds in the CSS do not load, not even on demand (#217). Loading images
+tells the sender that the mail was opened, which is why it is asked for;
+tracking pixels are not told apart. A public address that leads back to the
+owner's own network cannot be recognized, and only an image served there over
+HTTPS would come back. The machines of a home network often have public IPv6
+addresses, which pass the check: #221. The limits are those of one view:
+several opened together add up, by 30 MB of remote images each. The owner has
+to ask for the images of each, except for trusted senders.
 
 ## The screen
 

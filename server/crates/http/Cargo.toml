@@ -31,6 +31,7 @@ utoipa-axum.workspace = true
 
 [dev-dependencies]
 application = { workspace = true, features = ["testing"] }
+async-trait.workspace = true
 events-memory.workspace = true
 mail-html.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

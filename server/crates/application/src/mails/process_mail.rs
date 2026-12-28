@@ -487,6 +487,7 @@ mod tests {
             mails: mails.clone(),
             mail_queries: crate::testing::InMemoryMailQueries::new(),
             sanitizer: std::sync::Arc::new(crate::testing::PlainSanitizer),
+            remote_images: crate::testing::FakeRemoteImages::new(),
             views: Default::default(),
             default_mode: mode,
             spam_policy: SpamPolicy {

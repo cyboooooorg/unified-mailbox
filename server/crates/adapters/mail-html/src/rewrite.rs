@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use ammonia::Url;
-use domain::{ImageKind, ImageSize, cid_names};
+use domain::{IMAGE_PIXELS_MAX, IMAGES_PIXELS_MAX, ImageKind, ImageSize, cid_names};
 use lol_html::html_content::{ContentType, Element, TextChunk, TextType};
 use lol_html::{HandlerResult, RewriteStrSettings, doc_text, element, rewrite_str};
 use ports::{
@@ -20,10 +20,6 @@ const LINKS_MAX: usize = 200;
 const REMOTE_IMAGES_MAX: usize = 100;
 /// Each is a request of the browser.
 const INLINE_IMAGES_MAX: usize = 100;
-/// The pixels of an inline image, and of all those of a mail: a browser
-/// decodes them whole, and a few kilobytes can hold any number.
-const PIXELS_MAX: u64 = 50_000_000;
-const ALL_PIXELS_MAX: u64 = 100_000_000;
 
 /// The attribute that marks an image, its value between two NUL. No
 /// NUL is left in the mail by then, so it cannot write one.
@@ -224,7 +220,7 @@ impl<'a> State<'a> {
             data,
             kept: Vec::new(),
             left: INLINE_IMAGES_MAX_BYTES,
-            pixels_left: ALL_PIXELS_MAX,
+            pixels_left: IMAGES_PIXELS_MAX,
             inline: HashMap::new(),
             remote: HashMap::new(),
             sources: HashMap::new(),
@@ -307,7 +303,7 @@ impl<'a> State<'a> {
         let pixels = ImageSize::of(&bytes)?.pixels();
         if bytes.len() > self.left
             || self.inline.len() == INLINE_IMAGES_MAX
-            || pixels > PIXELS_MAX
+            || pixels > IMAGE_PIXELS_MAX
             || pixels > self.pixels_left
         {
             return None;

@@ -1,0 +1,30 @@
+[package]
+name = "remote-images"
+description = "Fetches the remote images of a mail, from the public internet only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+domain.workspace = true
+ports.workspace = true
+reqwest.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "time"] }
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+h2.workspace = true
+http.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread"] }
+tokio-rustls.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

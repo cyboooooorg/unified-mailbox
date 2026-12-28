@@ -252,6 +252,7 @@ fn deps_over(h: &Harness, devices: Arc<InMemoryDevices>) -> Deps {
         mails: application::testing::InMemoryMails::new(),
         mail_queries: application::testing::InMemoryMailQueries::new(),
         sanitizer: std::sync::Arc::new(application::testing::PlainSanitizer),
+        remote_images: application::testing::FakeRemoteImages::new(),
         views: Default::default(),
         default_mode: domain::Mode::DryRun,
         spam_policy: application::testing::spam_policy(),

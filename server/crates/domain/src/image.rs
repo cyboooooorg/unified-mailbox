@@ -48,6 +48,11 @@ impl ImageKind {
     }
 }
 
+/// The pixels of one image, and of all those of a mail from the same place: a
+/// browser decodes them whole, and a few kilobytes can hold any number.
+pub const IMAGE_PIXELS_MAX: u64 = 50_000_000;
+pub const IMAGES_PIXELS_MAX: u64 = 100_000_000;
+
 /// The size an image will have once decoded, in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageSize {

@@ -362,8 +362,12 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Gives an image that a mail holds, for the document of its view.
-         * @description Needs no bearer token but the `t` of the view. Any refusal is the same
+         * Gives an image of a mail, for the document of its view.
+         * @description One the mail points to on the internet is fetched by this server, 4 at once
+         *     for a view; those not received 20 seconds after the first one was asked for
+         *     fail, until the view is asked for again.
+         *
+         *     Needs no bearer token but the `t` of the view. Any refusal is the same
          *     empty 404 as for the document.
          */
         get: operations["get_mail_image"];
@@ -1323,7 +1327,7 @@ export interface components {
             document: null | {
                 /**
                  * Format: date-time
-                 * @description The address answers 404 from then on: ask for a new view.
+                 * @description The addresses answer 404 from then on: ask for a new view.
                  */
                 expires_at: string;
                 /**
@@ -1331,9 +1335,21 @@ export interface components {
                  *     read the mail until it expires.
                  */
                 url: string;
+                /**
+                 * @description The same document with its remote images, which this server fetches:
+                 *     their senders learn that the mail was opened. Null without any.
+                 */
+                url_with_images: string | null;
             };
             /** @description The distinct links, in the order of the mail, 200 at most. */
             links: components["schemas"]["MailLinkDto"][];
+            /**
+             * @description Show `url_with_images` at once, if there is one: the sender is
+             *     trusted, and the mail passed DMARC.
+             */
+            load_images: boolean;
+            /** @description How many remote images the mail has, 100 at most. */
+            remote_images: number;
             /** @description The mail was too long, and cut. */
             truncated: boolean;
         };
@@ -2465,6 +2481,8 @@ export interface operations {
             query: {
                 /** @description The token of the view */
                 t: string;
+                /** @description `1` for the document with its remote images */
+                images?: string;
             };
             header?: never;
             path?: never;
@@ -2513,7 +2531,7 @@ export interface operations {
                     "image/*": string;
                 };
             };
-            /** @description The document would not show either, or it has no such image; the body is empty */
+            /** @description The document would not show either, it has no such image, or a remote one could not be had; the body is empty */
             404: {
                 headers: {
                     [name: string]: unknown;

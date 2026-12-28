@@ -3,14 +3,15 @@
 
 use std::sync::Arc;
 
-use domain::{DeviceId, MailId};
-use ports::{CleanMail, MailHtml, MailProviderError, RepositoryError};
+use domain::{DeviceId, ImageKind, MailId};
+use ports::{CleanMail, MailDetail, MailHtml, MailProviderError, RepositoryError, ViewImage};
 
 use super::get_mail::GetMail;
 use super::mailbox::{self, MailboxError};
-use super::views::OpenView;
+use super::views::{Found, OpenView};
 use crate::Deps;
 use crate::devices::DeviceIsActive;
+use crate::senders::SenderStanding;
 use crate::sync::locate::locate_row;
 
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +43,15 @@ impl From<MailboxError> for OpenViewError {
     }
 }
 
+/// A mail ready to be shown.
+#[derive(Clone, Debug)]
+pub struct ShownMail {
+    pub view: OpenView,
+    /// Show the remote images at once: the sender is trusted, and this mail
+    /// proved to be from them.
+    pub load_images: bool,
+}
+
 /// Makes the view of a mail, for the device that asks.
 pub struct OpenMailView(Deps);
 
@@ -57,7 +67,7 @@ impl OpenMailView {
         &self,
         id: MailId,
         device: DeviceId,
-    ) -> Result<Option<OpenView>, OpenViewError> {
+    ) -> Result<Option<ShownMail>, OpenViewError> {
         let deps = &self.0;
         let opened = GetMail::new(deps.clone()).execute(id).await?;
         let opened = opened.ok_or(OpenViewError::NotFound)?;
@@ -67,24 +77,44 @@ impl OpenMailView {
         if opened.detail.mail.gone {
             return Err(OpenViewError::Missing);
         }
-        if let Some(view) = deps.views.reusable(id, device, deps.clock.now()) {
-            return Ok(Some(view));
-        }
-        let Some(html) = fetch(deps, id).await? else {
-            return Ok(None);
+        let view = match deps.views.reusable(id, device, deps.clock.now()) {
+            Some(view) => Some(view),
+            None => make(deps, id, device).await?,
         };
-        let Some(mail) = deps.sanitizer.clean(html).await else {
-            return Ok(None);
-        };
-        let now = deps.clock.now();
-        let view = deps
-            .views
-            .keep(id, device, mail, deps.secrets.as_ref(), now);
-        if view.is_none() {
-            tracing::warn!(mail = %id, "a sanitized mail is too large to be kept");
-        }
-        Ok(view)
+        let Some(view) = view else { return Ok(None) };
+        let load_images = loads_images(deps, &opened.detail).await?;
+        Ok(Some(ShownMail { view, load_images }))
     }
+}
+
+/// An address is easily forged: a trusted one counts only once DMARC passed.
+async fn loads_images(deps: &Deps, detail: &MailDetail) -> Result<bool, RepositoryError> {
+    let Some(sender) = detail.mail.sender.as_ref().filter(|_| detail.authenticated) else {
+        return Ok(false);
+    };
+    let standing = SenderStanding::new(deps.clone());
+    Ok(standing.execute(sender, None).await?.trusted)
+}
+
+async fn make(
+    deps: &Deps,
+    id: MailId,
+    device: DeviceId,
+) -> Result<Option<OpenView>, OpenViewError> {
+    let Some(html) = fetch(deps, id).await? else {
+        return Ok(None);
+    };
+    let Some(mail) = deps.sanitizer.clean(html).await else {
+        return Ok(None);
+    };
+    let now = deps.clock.now();
+    let view = deps
+        .views
+        .keep(id, device, mail, deps.secrets.as_ref(), now);
+    if view.is_none() {
+        tracing::warn!(mail = %id, "a sanitized mail is too large to be kept");
+    }
+    Ok(view)
 }
 
 async fn fetch(deps: &Deps, id: MailId) -> Result<Option<MailHtml>, OpenViewError> {
@@ -116,19 +146,69 @@ impl ReadMailView {
         ReadMailView(deps)
     }
 
-    /// `None` whatever the reason: unknown, expired, device revoked, or a
-    /// mail that may no longer show as HTML. Both are checked again at each
-    /// read: the mail may have been flagged as phishing meanwhile.
+    /// `None` whatever the reason: see [`readable`].
     pub async fn execute(&self, token: &str) -> Result<Option<Arc<CleanMail>>, RepositoryError> {
+        Ok(readable(&self.0, token).await?.map(|found| found.mail))
+    }
+}
+
+/// `None` whatever the reason: unknown, expired, device revoked, or a mail
+/// that may no longer show as HTML. Both are checked again at each read: the
+/// mail may have been flagged as phishing meanwhile.
+async fn readable(deps: &Deps, token: &str) -> Result<Option<Found>, RepositoryError> {
+    let Some(found) = deps.views.find(token, deps.clock.now()) else {
+        return Ok(None);
+    };
+    if !DeviceIsActive::new(deps.clone())
+        .execute(found.device)
+        .await?
+    {
+        return Ok(None);
+    }
+    let opened = GetMail::new(deps.clone()).execute(found.id).await?;
+    Ok(opened.filter(|opened| opened.formatted).map(|_| found))
+}
+
+/// Gives an image of a view: from the view when the mail holds it, from the
+/// internet otherwise.
+pub struct ReadMailImage(Deps);
+
+impl ReadMailImage {
+    pub fn new(deps: Deps) -> Self {
+        ReadMailImage(deps)
+    }
+
+    /// `None` when the view cannot be read, has no such image, or when the
+    /// image could not be fetched.
+    pub async fn execute(
+        &self,
+        token: &str,
+        number: usize,
+    ) -> Result<Option<(ImageKind, Vec<u8>)>, RepositoryError> {
         let deps = &self.0;
-        let Some((id, device, mail)) = deps.views.find(token, deps.clock.now()) else {
+        let Some(found) = readable(deps, token).await? else {
             return Ok(None);
         };
-        if !DeviceIsActive::new(deps.clone()).execute(device).await? {
+        let url = match found.mail.images.get(number) {
+            Some(ViewImage::Inline { kind, bytes }) => return Ok(Some((*kind, bytes.clone()))),
+            Some(ViewImage::Remote { url }) => url,
+            None => return Ok(None),
+        };
+        let fetch = deps.remote_images.fetch(url);
+        let loaded = found.remote.load(&deps.sleeper, fetch).await;
+        // The mail may have been flagged while the image came.
+        if readable(deps, token).await?.is_none() {
             return Ok(None);
         }
-        let opened = GetMail::new(deps.clone()).execute(id).await?;
-        Ok(opened.filter(|opened| opened.formatted).map(|_| mail))
+        let counted = loaded.and_then(|image| {
+            found.totals.reserve(number, &image)?;
+            Ok((image.kind, image.bytes))
+        });
+        if let Err(error) = &counted {
+            // Never the address: it often identifies the recipient.
+            tracing::info!(mail = %found.id, code = %error, "a remote image did not load");
+        }
+        Ok(counted.ok())
     }
 }
 
@@ -205,6 +285,11 @@ mod tests {
 
     impl Reader {
         async fn open_for(&self, device: DeviceId) -> Result<Option<OpenView>, OpenViewError> {
+            let shown = self.show(device).await?;
+            Ok(shown.map(|shown| shown.view))
+        }
+
+        async fn show(&self, device: DeviceId) -> Result<Option<ShownMail>, OpenViewError> {
             OpenMailView::new(self.f.deps.clone())
                 .execute(self.id, device)
                 .await
@@ -236,6 +321,36 @@ mod tests {
         let other = r.open_for(laptop).await.unwrap().unwrap();
         assert_ne!(other.token, view.token);
         assert_eq!(r.f.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn images_load_at_once_for_a_trusted_sender_that_passed_dmarc() {
+        let cases = [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+        ];
+        for (trusted, authenticated, expected) in cases {
+            let mut r = reader().await;
+            if trusted {
+                let pattern = domain::TrustedPattern::parse("shop.example").unwrap();
+                r.f.deps.trusted_config = [pattern].into();
+            }
+            r.queries.edit_detail(r.id, |detail| {
+                detail.mail.sender = Some(domain::EmailAddress::parse("a@shop.example").unwrap());
+                detail.authenticated = authenticated;
+            });
+            // Made, then given again.
+            for _ in 0..2 {
+                let shown = r.show(r.device).await.unwrap().unwrap();
+                assert_eq!(shown.load_images, expected, "{trusted} {authenticated}");
+            }
+            r.queries
+                .edit_detail(r.id, |detail| detail.mail.sender = None);
+            let shown = r.show(r.device).await.unwrap().unwrap();
+            assert!(!shown.load_images, "no sender");
+        }
     }
 
     #[tokio::test]
