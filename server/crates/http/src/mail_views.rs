@@ -6,6 +6,9 @@
 //! `preconnect` of WebKit: there the sanitizer is the barrier, and the
 //! `default-src 'self'` of the app's own page keeps the iframe on our origin.
 //!
+//! Nor does it stop a flood of requests to this server from the CSS: the
+//! sanitizer leaves no address in it.
+//!
 //! `data:` is not a source either: an SVG hidden in the CSS could freeze the
 //! app. The images have an address of their own here, those of the internet
 //! too: this server fetches them.

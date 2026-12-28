@@ -221,9 +221,9 @@ async fn a_revoked_device_loses_its_views() {
     assert_refused(m.get(&image(url, "0")).await, "image, revoked").await;
 }
 
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\ninvented";
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01invented";
 /// A `data:` address of `PNG`.
-const PNG_URI: &str = "data:image/png;base64,iVBORw0KGgppbnZlbnRlZA==";
+const PNG_URI: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABaW52ZW50ZWQ=";
 
 /// The address of image `n` of the view whose document is at `url`.
 fn image(url: &str, n: &str) -> String {
@@ -491,12 +491,14 @@ async fn nothing_can_draw_an_svg_hidden_in_a_mail() {
     );
     let res = m.get(&m.url().await).await;
     let policy = res.headers()["content-security-policy"].to_str().unwrap();
-    // The CSS stays: only the policy keeps it from loading.
     let images = policy.split("; ").find(|rule| rule.starts_with("img-src"));
     assert_eq!(images, Some("img-src 'self'"));
     let html = text(res).await;
-    assert!(html.ends_with("<img></body></html>"), "{html}");
-    assert!(!html.contains("<svg") && !html.contains("<use"), "{html}");
+    let body = html.split_once("<body>").unwrap().1;
+    assert_eq!(
+        body,
+        "<style>p{background:none}</style><p style=\"background:none\">x</p><img></body></html>"
+    );
 }
 
 #[tokio::test]

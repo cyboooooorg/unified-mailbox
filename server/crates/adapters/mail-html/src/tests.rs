@@ -7,7 +7,8 @@ use ports::{InlineImage, ViewImage};
 
 use super::*;
 
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+/// The start of a PNG, its size left to add.
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
 
 fn mail(html: impl Into<String>) -> MailHtml {
     MailHtml {
@@ -44,11 +45,16 @@ fn link(text: &str, url: &str) -> (String, String) {
     (text.to_owned(), url.to_owned())
 }
 
-/// A PNG of `size` bytes, as far as its first bytes tell.
+/// A PNG of `size` bytes, 24 at least, and one pixel, as far as its header
+/// tells.
 fn png(size: usize) -> Vec<u8> {
-    let mut bytes = PNG.to_vec();
+    let mut bytes = png_of(1, 1);
     bytes.resize(size, 0);
     bytes
+}
+
+fn png_of(width: u32, height: u32) -> Vec<u8> {
+    [PNG, &width.to_be_bytes(), &height.to_be_bytes()].concat()
 }
 
 fn data_uri(mime: &str, bytes: &[u8]) -> String {
@@ -299,7 +305,7 @@ mod links {
             format!("https://shop.test/r?src={hidden}"),
         ] {
             // Beside an image taken out.
-            let image = data_uri("image/png", &png(20));
+            let image = data_uri("image/png", &png(24));
             let html = format!("<img src='{image}'><a href='{url}'>src={hidden}</a>");
             assert_eq!(links(&html), [link(&format!("src={hidden}"), &url)]);
             let left = shown(&html);
@@ -375,16 +381,16 @@ mod images {
     fn a_cid_image_is_kept_apart_from_the_text() {
         for src in ["cid:logo@x", "CID:logo@x", "cid:logo%40x", " cid:logo@x "] {
             let html = format!("<img src='{src}' alt=a>");
-            let view = view(&html, vec![inline("logo@x", png(20))]);
+            let view = view(&html, vec![inline("logo@x", png(24))]);
             assert_eq!(view.pieces, [r#"<img alt="a""#, ">"], "{src}");
             assert_eq!(view.slots, [0], "{src}");
-            assert_eq!(view.images, [kept(png(20))], "{src}");
+            assert_eq!(view.images, [kept(png(24))], "{src}");
         }
     }
 
     #[test]
     fn an_unknown_cid_leaves_its_alt() {
-        let view = view("<img src='cid:other' alt=a>", vec![inline("x", png(20))]);
+        let view = view("<img src='cid:other' alt=a>", vec![inline("x", png(24))]);
         assert_eq!(view.pieces, [r#"<img alt="a">"#]);
         assert!(view.images.is_empty());
     }
@@ -393,9 +399,9 @@ mod images {
     fn a_data_image_is_told_by_its_bytes() {
         // The type is the one found, whatever is declared.
         for mime in ["image/png", "image/x-odd"] {
-            let mail = clean(&format!("<img src='{}'>", data_uri(mime, &png(20))));
+            let mail = clean(&format!("<img src='{}'>", data_uri(mime, &png(24))));
             assert_eq!(joined(&mail), "<img[0]>", "{mime}");
-            assert_eq!(mail.images, [kept(png(20))], "{mime}");
+            assert_eq!(mail.images, [kept(png(24))], "{mime}");
         }
         for uri in [
             data_uri("image/svg+xml", b"<svg onload='x'/>"),
@@ -416,9 +422,9 @@ mod images {
             assert_eq!(shown(&html), r#"<img alt="a">"#, "{src}");
         }
         for forged in ["<img src='data:um,0x' alt=a>", "<p>data:um,0</p>"] {
-            let mail = clean(&format!("<img src='{}'>{forged}", uri(20)));
+            let mail = clean(&format!("<img src='{}'>{forged}", uri(24)));
             assert_eq!(mail.slots, [0], "{forged}");
-            assert_eq!(mail.images, [kept(png(20))], "{forged}");
+            assert_eq!(mail.images, [kept(png(24))], "{forged}");
         }
         assert_eq!(shown("<p>data:um,0</p>"), "<p>data:um,0</p>");
     }
@@ -448,19 +454,53 @@ mod images {
         }
     }
 
+    fn sized(width: u32, height: u32) -> String {
+        let uri = data_uri("image/png", &png_of(width, height));
+        format!("<img src='{uri}' alt=a>")
+    }
+
+    /// A few kilobytes can hold more pixels than a page can draw.
+    #[test]
+    fn one_image_has_a_limit_of_pixels() {
+        for (width, height, count) in [
+            (50_000, 1_000, 1),
+            (1_000, 50_001, 0),
+            (u32::MAX, u32::MAX, 0),
+            (0, 10, 0),
+            (10, 0, 0),
+        ] {
+            let mail = clean(&sized(width, height));
+            assert_eq!(mail.images.len(), count, "{width}x{height}");
+        }
+        // Its size cannot be read.
+        let cut = data_uri("image/png", &png_of(1, 1)[..20]);
+        assert!(clean(&format!("<img src='{cut}' alt=a>")).images.is_empty());
+    }
+
+    #[test]
+    fn the_images_of_a_mail_have_a_limit_of_pixels_together() {
+        let (half, rest) = (sized(5_000, 10_000), sized(49_999_999, 1));
+        let html = format!("{half}{rest}{half}{}{}", sized(1, 2), sized(1, 1));
+        let mail = clean(&html);
+        // One used twice counts once; the one that passes the limit is left
+        // out, not those after it.
+        assert_eq!(mail.slots, [0, 1, 0, 2]);
+        assert_eq!(mail.images[2], kept(png_of(1, 1)));
+    }
+
     #[test]
     fn the_same_image_is_kept_once_whatever_its_source() {
-        let one = format!("<img src='{}'>", uri(20));
+        let one = format!("<img src='{}'>", uri(24));
         let html = format!("<img src='cid:x'><img src='cid:y'>{one}{one}<img src='cid:x'>");
-        let view = view(&html, vec![inline("x", png(20)), inline("y", png(20))]);
-        assert_eq!(view.images, [kept(png(20))]);
+        let view = view(&html, vec![inline("x", png(24)), inline("y", png(24))]);
+        assert_eq!(view.images, [kept(png(24))]);
         assert_eq!(view.slots, [0; 5]);
     }
 
     #[test]
     fn a_hundred_inline_images_are_kept_beside_the_remote_ones() {
         let html: String = (0..101)
-            .map(|n| format!("<img src='{}'>", uri(20 + n)))
+            .map(|n| format!("<img src='{}'>", uri(24 + n)))
             .collect();
         let mail = clean(&format!("{html}<img src='https://a.test/'>"));
         assert_eq!(mail.images.len(), 101);
@@ -472,9 +512,9 @@ mod images {
     /// where they are.
     #[test]
     fn an_image_beside_a_text_that_looks_like_one_still_shows() {
-        let html = format!("<img src='{}'><p>src={}</p>", uri(20), uri(30));
+        let html = format!("<img src='{}'><p>src={}</p>", uri(24), uri(30));
         let mail = clean(&html);
-        assert_eq!(mail.images, [kept(png(20))]);
+        assert_eq!(mail.images, [kept(png(24))]);
         assert_eq!(joined(&mail), format!("<img[0]><p>src={}</p>", uri(30)));
     }
 
@@ -648,7 +688,7 @@ mod rest {
 
     #[test]
     fn an_image_alone_is_something_to_see() {
-        let uri = data_uri("image/png", &png(20));
+        let uri = data_uri("image/png", &png(24));
         for src in ["https://a.test/", &uri] {
             assert!(sanitize(&mail(format!("<img src='{src}'>"))).is_some());
         }
@@ -715,11 +755,103 @@ mod rest {
         assert_eq!(shown(other), other);
     }
 
+    /// One request to our own server for each would starve the app.
+    #[test]
+    fn no_address_of_the_css_is_left() {
+        for (css, left) in [
+            ("a:url(/x)", "a:none"),
+            ("a:URL( '/x' )", "a:none"),
+            (r"a:u\52 l(/x)", "a:none"),
+            (r"a:\75\72\6c(/x)", "a:none"),
+            ("a:src('/x')", "a:none"),
+            ("a:src(var(--x))", "a:none"),
+            ("a:image('/x')", "a:none"),
+            ("a:image-set('/x' 1x,url(/y) 2x)", "a:none"),
+            ("a:-webkit-image-set(url('/x') 1x)", "a:none"),
+            ("--x:url(/x);a:var(--x)", "--x:none;a:var(--x)"),
+            // Names the browser reads right after another token.
+            ("a:<!--url(/x)", "a:<!--none"),
+            ("a:1%url(/x)", "a:1%none"),
+            ("a:é()url(/x)", "a:é()none"),
+        ] {
+            assert_eq!(
+                shown(&format!("<style>p{{{css}}}</style>x")),
+                format!("<style>p{{{left}}}</style>x"),
+                "{css}"
+            );
+            assert_eq!(
+                shown(&format!("<p style=\"{css}\">x</p>")),
+                format!("<p style=\"{}\">x</p>", left.replace('<', "&lt;")),
+                "{css}"
+            );
+        }
+        for name in ["import", "IMPORT", r"\69mport"] {
+            assert_eq!(
+                shown(&format!(
+                    "<style>@{name} '/x';@{name} url(/x) print;</style>x"
+                )),
+                "<style>@no-import '/x';@no-import none print;</style>x"
+            );
+        }
+    }
+
+    #[test]
+    fn the_css_around_an_address_is_the_same() {
+        for (css, left) in [
+            (
+                "background:#eee url(/x) no-repeat;color:red",
+                "background:#eee none no-repeat;color:red",
+            ),
+            // Unquoted, it is one token: it ends at the first `)` that is not
+            // escaped, and holds neither comment, string nor block.
+            ("a:url(/*);b:c", "a:none;b:c"),
+            ("a:url(x'y);b:c", "a:none;b:c"),
+            ("a:url(x{;[);b:c", "a:none;b:c"),
+            (r"a:url(x\)y);b:c", "a:none;b:c"),
+            (r"a:url(x\29 y);b:c", "a:none;b:c"),
+            // Quoted, it is a function.
+            ("a:url('/*)');b:c", "a:none;b:c"),
+            (r"a:url('x\')');b:c", "a:none;b:c"),
+            ("a:url('x' f([)] {)} /*)*/ url(/*) ));b:c", "a:none;b:c"),
+            ("a:url(x)b", "a:none/**/b"),
+            ("a:url(x)url(y)", "a:none/**/none"),
+            // Never closed.
+            ("a:url(x;b:c", "a:none"),
+            ("a:url('x;b:c", "a:none"),
+        ] {
+            let shown = shown(&format!("<p style=\"{css}\">x</p>"));
+            assert_eq!(shown, format!("<p style=\"{left}\">x</p>"), "{css}");
+        }
+        // Neither an address nor `color-scheme` in a string, a comment or a
+        // longer name.
+        for same in [
+            "content:'url(';a:b",
+            r"content:'\'url(x';a:b",
+            "/* url( color-scheme */a:b",
+            "a:url;url:b",
+            "a:url (x)",
+            "a:url/**/(x)",
+            r"a:url\(x)",
+            "a:urls(x)",
+            "a:linear-gradient(red,blue)",
+            r"a:b\",
+        ] {
+            let html = format!("<p style=\"{same}\">x</p>");
+            assert_eq!(shown(&html), html);
+        }
+        // A string ends with its line.
+        assert_eq!(
+            shown("<style>a{b:'x\nurl(y)}c{d:'x\\\nurl(y)'}</style>x"),
+            "<style>a{b:'x\nnone}c{d:'x\\\nurl(y)'}</style>x"
+        );
+    }
+
     #[test]
     fn a_style_sheet_cannot_let_markup_out() {
         for html in [
             "<style></sty</style><img src=x onerror=alert(1)></style>x",
             "<style><!--</style><img src=q onerror=alert(1)>--></style>x",
+            "<style><url(x)/style><img src=q onerror=alert(1)></style>x",
             "<style></\0style><img src=q onerror=alert(1)></style>x",
             "<svg><style><img src=x onerror=alert(1)></style></svg>x",
             "<math><mtext><style><img src=x onerror=alert(1)></style></mtext></math>x",
@@ -753,6 +885,14 @@ mod rest {
             shown("<o:p>a</o:p><details><summary>b</summary>c</details><!--[if mso]>d<![endif]-->"),
             "abc"
         );
+    }
+
+    /// The depth is measured with the parser that `ammonia` cleans with: two
+    /// versions could read the same mail differently.
+    #[test]
+    fn one_html_parser_for_ammonia_and_us() {
+        let lock = include_str!("../../../../Cargo.lock");
+        assert_eq!(lock.matches("name = \"html5ever\"").count(), 1);
     }
 
     #[tokio::test]

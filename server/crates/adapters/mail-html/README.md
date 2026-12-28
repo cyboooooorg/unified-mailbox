@@ -36,7 +36,8 @@ between, the pieces show no image.
 1. `data_uris` takes the `data:` images that follow `src=` out of the text,
    which is then cut at 2,000,000 characters. When step 4 finds that one was
    not an image, but a part of a link or of a text, all starts again with
-   nothing taken out: what the mail shows is never changed.
+   nothing taken out: links and texts show as written. One exception is
+   known: a tag crafted with a stray quote can lose its link (#222).
 2. `depth` parses the mail once, with the parser ammonia uses and a tree
    that keeps sizes only, and gives up on a mail that would take minutes:
 
@@ -53,15 +54,18 @@ between, the pieces show no image.
 
    - a `cid:` or `data:` image gets a number and its bytes are kept apart,
      with the type they tell: 3 MB each, 8 MB and 100 images in all, the same
-     one counted once;
+     one counted once; 50 million pixels each and 100 million in all, read
+     from their headers;
    - an `https:` image gets a number, for 100 addresses at most;
    - a link is never clickable: its real address goes in its `title` and in
      the list of links, 200 at most;
    - in CSS, `prefers-color-scheme` conditions no longer match, the
-     `color-scheme` property is disarmed. What the CSS would load is left to
-     the policy: escapes hide an address from any filter.
+     `color-scheme` property is disarmed, the addresses (`url()`,
+     `image-set()`…) become `none` and `@import` is unknown. `css` reads it
+     token by token, escapes included.
 
 `html5ever` must be the version `ammonia` depends on: update them together.
+A test fails when `Cargo.lock` holds two versions of it.
 
 ## Tests
 

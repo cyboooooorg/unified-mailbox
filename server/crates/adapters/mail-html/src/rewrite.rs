@@ -6,19 +6,24 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use ammonia::Url;
-use domain::{ImageKind, cid_names};
+use domain::{ImageKind, ImageSize, cid_names};
 use lol_html::html_content::{ContentType, Element, TextChunk, TextType};
 use lol_html::{HandlerResult, RewriteStrSettings, doc_text, element, rewrite_str};
 use ports::{
     CleanMail, INLINE_IMAGE_MAX_BYTES, INLINE_IMAGES_MAX_BYTES, InlineImage, MailLink, ViewImage,
 };
 
+use crate::css;
 use crate::data_uris::{DataImages, PLACEHOLDER, image_bytes, placeholder};
 
 const LINKS_MAX: usize = 200;
 const REMOTE_IMAGES_MAX: usize = 100;
 /// Each is a request of the browser.
 const INLINE_IMAGES_MAX: usize = 100;
+/// The pixels of an inline image, and of all those of a mail: a browser
+/// decodes them whole, and a few kilobytes can hold any number.
+const PIXELS_MAX: u64 = 50_000_000;
+const ALL_PIXELS_MAX: u64 = 100_000_000;
 
 /// The attribute that marks an image, its value between two NUL. No
 /// NUL is left in the mail by then, so it cannot write one.
@@ -137,7 +142,7 @@ fn element(el: &mut Element<'_, '_>, state: &mut State<'_>) -> HandlerResult {
         el.remove_attribute(attribute);
     }
     if let Some(style) = el.get_attribute("style") {
-        let css = without_dark_mode(&decode(&style));
+        let css = css::disarm(&decode(&style));
         el.set_attribute("style", &encode(&css))?;
     }
     if BREAKS.contains(&name.as_str()) {
@@ -153,7 +158,7 @@ fn element(el: &mut Element<'_, '_>, state: &mut State<'_>) -> HandlerResult {
     match name.as_str() {
         "style" => {
             if let Some(media) = el.get_attribute("media") {
-                el.set_attribute("media", &encode(&without_dark_mode(&decode(&media))))?;
+                el.set_attribute("media", &encode(&css::disarm(&decode(&media))))?;
             }
         }
         "img" => {
@@ -195,8 +200,9 @@ struct State<'a> {
     data: &'a DataImages,
     /// The images of the view.
     kept: Vec<ViewImage>,
-    /// The bytes of inline images still allowed.
+    /// The bytes and the pixels of inline images still allowed.
     left: usize,
+    pixels_left: u64,
     /// The index in `kept` of the inline ones, by content, of the remote
     /// ones, by address, and of the sources read, `None` when refused.
     inline: HashMap<Cow<'a, [u8]>, usize>,
@@ -218,6 +224,7 @@ impl<'a> State<'a> {
             data,
             kept: Vec::new(),
             left: INLINE_IMAGES_MAX_BYTES,
+            pixels_left: ALL_PIXELS_MAX,
             inline: HashMap::new(),
             remote: HashMap::new(),
             sources: HashMap::new(),
@@ -242,8 +249,8 @@ impl<'a> State<'a> {
         if chunk.last_in_text_node() {
             let node = std::mem::take(&mut self.node);
             if style {
-                // Raw text: nothing `without_dark_mode` writes can close the element.
-                chunk.replace(&without_dark_mode(&node), ContentType::Html);
+                // Raw text: nothing `css::disarm` writes can close the element.
+                chunk.replace(&css::disarm(&node), ContentType::Html);
             } else {
                 self.visible |= !is_blank(&node);
             }
@@ -297,10 +304,16 @@ impl<'a> State<'a> {
         if let Some(&index) = self.inline.get(&bytes) {
             return Some(index);
         }
-        if bytes.len() > self.left || self.inline.len() == INLINE_IMAGES_MAX {
+        let pixels = ImageSize::of(&bytes)?.pixels();
+        if bytes.len() > self.left
+            || self.inline.len() == INLINE_IMAGES_MAX
+            || pixels > PIXELS_MAX
+            || pixels > self.pixels_left
+        {
             return None;
         }
         self.left -= bytes.len();
+        self.pixels_left -= pixels;
         let index = self.kept.len();
         self.kept.push(ViewImage::Inline {
             kind,
@@ -365,82 +378,6 @@ impl Links {
 fn link_url(href: &str) -> Option<String> {
     let url = Url::parse(href).ok()?;
     matches!(url.scheme(), "http" | "https" | "mailto").then(|| url.into())
-}
-
-/// Keeps the mail on white, where it could write in white for a dark device.
-/// No rule under a `prefers-color-scheme` condition applies any more, and
-/// the `color-scheme` property, which `light-dark()` and `CanvasText`
-/// follow, is unknown.
-fn without_dark_mode(css: &str) -> String {
-    let mut out = String::with_capacity(css.len());
-    let mut done = 0;
-    // Every way to write the names starts with one of these.
-    while let Some(next) = css[done..].find(['p', 'P', 'c', 'C', '\\']) {
-        let at = done + next;
-        out.push_str(&css[done..at]);
-        let rest = &css[at..];
-        done = at
-            + if let Some(length) = css_name(rest, "prefers-color-scheme") {
-                out.push_str("no-color-scheme");
-                length
-            } else if let Some(length) =
-                css_name(rest, "color-scheme").filter(|length| is_whole_name(css, at, at + length))
-            {
-                out.push_str("no-scheme");
-                length
-            } else {
-                out.push_str(&rest[..1]);
-                1
-            };
-    }
-    out.push_str(&css[done..]);
-    out
-}
-
-/// Whether what sits in `css` from `start` to `end` is not part of a longer
-/// name, as in `.my-color-scheme`.
-fn is_whole_name(css: &str, start: usize, end: usize) -> bool {
-    let in_name = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | 0x80..);
-    let bytes = css.as_bytes();
-    !bytes[..start].last().is_some_and(in_name)
-        && !bytes.get(end).is_some_and(|b| in_name(b) || *b == b'\\')
-}
-
-/// The length of `name` at the start of `css`, in any case, each letter
-/// possibly escaped (`\70` or `\p`).
-fn css_name(css: &str, name: &str) -> Option<usize> {
-    let bytes = css.as_bytes();
-    let mut at = 0;
-    for wanted in name.bytes() {
-        let mut byte = *bytes.get(at)?;
-        at += 1;
-        if byte == b'\\' {
-            let hex = bytes[at..]
-                .iter()
-                .take(6)
-                .take_while(|b| b.is_ascii_hexdigit())
-                .count();
-            if hex == 0 {
-                byte = *bytes.get(at)?;
-                at += 1;
-            } else {
-                byte = u32::from_str_radix(&css[at..at + hex], 16)
-                    .ok()?
-                    .try_into()
-                    .ok()?;
-                at += hex;
-                if bytes[at..].starts_with(b"\r\n") {
-                    at += 2;
-                } else if bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
-                    at += 1;
-                }
-            }
-        }
-        if !byte.eq_ignore_ascii_case(&wanted) {
-            return None;
-        }
-    }
-    Some(at)
 }
 
 fn is_blank(raw: &str) -> bool {

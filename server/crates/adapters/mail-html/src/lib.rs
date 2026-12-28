@@ -6,9 +6,11 @@
 //! 1. `data_uris`: the `data:` images leave the text, which is then cut;
 //! 2. `depth`: a mail that would take the parser minutes is given up;
 //! 3. `clean`: ammonia keeps the tags and attributes of an allow-list;
-//! 4. `rewrite`: every address is replaced or removed, the links are listed.
+//! 4. `rewrite`: every address is replaced or removed, those of the CSS
+//!    (`css`) too, and the links are listed.
 
 mod clean;
+mod css;
 mod data_uris;
 mod depth;
 mod rewrite;
