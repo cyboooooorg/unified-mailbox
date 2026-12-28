@@ -37,13 +37,6 @@ async function withServer(run: (own: App) => Promise<void>) {
 	}
 }
 
-eachBrowser('the app opens on the inbox', async ({ page, violations, expect }) => {
-	await open(page, '/', 1100);
-	expect(new URL(page.url()).pathname).toBe('/inbox');
-	await page.getByText('52 mails').waitFor();
-	expect(await violations()).toEqual([]);
-});
-
 eachBrowser('filters live in the address, and Back undoes them', async (tools) => {
 	const { page, violations, expect } = tools;
 	await open(page, '/inbox', 360);

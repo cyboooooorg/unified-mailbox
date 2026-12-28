@@ -1,0 +1,71 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { render } from 'vitest-browser-svelte';
+import { GROUP_MS } from '../home/grouped';
+import { locale } from '../i18n/locale.svelte';
+import PageTitle from './PageTitle.svelte';
+import { unread } from './unread.svelte';
+
+const mocks = vi.hoisted(() => ({
+	get: vi.fn(),
+	listeners: new Set<{ onConnect(): void; onEvent(event: unknown): void }>()
+}));
+vi.mock('../api/app', () => ({ api: { GET: mocks.get } }));
+vi.mock('../events/hub.svelte', () => ({
+	events: {
+		subscribe(listener: { onConnect(): void; onEvent(event: unknown): void }) {
+			mocks.listeners.add(listener);
+			return () => mocks.listeners.delete(listener);
+		}
+	}
+}));
+
+let total: number | null;
+let stop: () => void;
+const tell = (type: string) => mocks.listeners.forEach((one) => one.onEvent({ type }));
+
+beforeEach(() => {
+	locale.set('en');
+	total = 3;
+	mocks.get
+		.mockReset()
+		.mockImplementation(() => Promise.resolve({ data: total === null ? undefined : { total } }));
+	stop = unread.start();
+});
+afterEach(() => stop());
+
+it('counts the unread mails of the inbox, without the spam', async () => {
+	await render(PageTitle, { title: 'Settings' });
+	await vi.waitFor(() => expect(document.title).toBe('(3) Settings – Unified Mailbox'));
+	expect(mocks.get.mock.calls).toEqual([
+		[
+			'/api/v1/mails/counts',
+			{ params: { query: { location: ['inbox'], unread: true, hide_spam: true } } }
+		]
+	]);
+});
+
+it('shows no number at 0', async () => {
+	await render(PageTitle, { title: 'Settings' });
+	await vi.waitFor(() => expect(document.title).toContain('(3)'));
+	total = 0;
+	tell('mails_changed');
+	await vi.waitFor(() => expect(document.title).toBe('Settings – Unified Mailbox'), 3000);
+});
+
+it('asks once for the changes that come together, and keeps the count when that fails', async () => {
+	await vi.waitFor(() => expect(unread.count).toBe(3));
+	total = null;
+	tell('mails_changed');
+	tell('accounts_changed');
+	tell('job');
+	await new Promise((done) => setTimeout(done, GROUP_MS + 300));
+	expect(mocks.get).toHaveBeenCalledTimes(2);
+	expect(unread.count).toBe(3);
+});
+
+it('forgets the count once the browser is unpaired', async () => {
+	await vi.waitFor(() => expect(unread.count).toBe(3));
+	stop();
+	expect(unread.count).toBeNull();
+	expect(mocks.listeners.size).toBe(0);
+});

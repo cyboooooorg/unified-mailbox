@@ -10,6 +10,7 @@
 		PRESETS,
 		type MailboxKind
 	} from '../../../../lib/accounts/imap';
+	import PageTitle from '../../../../lib/nav/PageTitle.svelte';
 	import { api } from '../../../../lib/api/app';
 	import { describeError, genericError } from '../../../../lib/api/errors';
 	import type { components } from '../../../../lib/api/schema';
@@ -171,9 +172,7 @@
 	);
 </script>
 
-<svelte:head>
-	<title>{title} – {m.app_title()}</title>
-</svelte:head>
+<PageTitle {title} />
 
 <main>
 	<h1>{title}</h1>

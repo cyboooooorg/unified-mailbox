@@ -124,7 +124,7 @@
 						onchange={(on: boolean) => set({ states: toggled(filters.states, state, on) })}
 					/>
 				{/each}
-				<!-- Off and disabled while junk or the spam tag is asked for. -->
+				<!-- Off and disabled while junk, phishing or the spam tag is asked for. -->
 				<Checkbox
 					label={m.filters_hide_spam()}
 					checked={hidesSpam(filters)}
@@ -179,6 +179,7 @@
 				options={[
 					{ value: 'any', label: m.period_any() },
 					{ value: 'today', label: m.period_today() },
+					{ value: '2d', label: m.period_2d() },
 					{ value: '7d', label: m.period_7d() },
 					{ value: '30d', label: m.period_30d() },
 					{ value: 'custom', label: m.period_custom() }

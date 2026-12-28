@@ -3,6 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { m } from '#lib/paraglide/messages.js';
+	import PageTitle from '../../lib/nav/PageTitle.svelte';
 	import { api } from '../../lib/api/app';
 	import type { components } from '../../lib/api/schema';
 	import { events } from '../../lib/events/hub.svelte';
@@ -145,9 +146,7 @@
 	);
 </script>
 
-<svelte:head>
-	<title>{m.inbox_title()} – {m.app_title()}</title>
-</svelte:head>
+<PageTitle title={m.inbox_title()} />
 <svelte:window bind:innerWidth={windowWidth} onkeydown={windowKey} />
 
 <!-- The list stays the same component in one pane and in two, open mail or not. -->

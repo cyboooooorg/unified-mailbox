@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import House from '@lucide/svelte/icons/house';
 	import Inbox from '@lucide/svelte/icons/inbox';
 	import Settings from '@lucide/svelte/icons/settings';
 	import { goto } from '$app/navigation';
@@ -12,6 +13,7 @@
 	import { session } from '../lib/auth/session.svelte';
 	import { events } from '../lib/events/hub.svelte';
 	import Nav from '../lib/nav/Nav.svelte';
+	import { unread } from '../lib/nav/unread.svelte';
 	import { openMail } from '../lib/reader/address';
 	import { Messages } from '../lib/ui';
 	import { narrow } from '../lib/ui/width.svelte';
@@ -35,6 +37,7 @@
 
 	// Only the screens that exist.
 	const items = $derived([
+		{ href: '/', label: m.home_title(), icon: House },
 		{ href: '/inbox', label: m.inbox_title(), icon: Inbox },
 		{ href: '/settings', label: m.settings_title(), icon: Settings }
 	]);
@@ -43,6 +46,11 @@
 	$effect(() => {
 		if (!session.signedIn) return;
 		return events.start({ tokens: session.tokens, onUnauthorized: () => session.signOut() });
+	});
+
+	// The number in the title of every page.
+	$effect(() => {
+		if (session.signedIn) return unread.start();
 	});
 
 	// The routes are fixed app paths, so there is nothing to resolve against a base.

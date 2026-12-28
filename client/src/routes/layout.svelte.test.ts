@@ -12,11 +12,14 @@ const mocks = vi.hoisted(() => ({
 	page: { url: new URL('http://localhost/') },
 	session: { signedIn: false, tokens: {}, signOut: vi.fn() },
 	closeStream: vi.fn(),
-	startStream: vi.fn()
+	startStream: vi.fn(),
+	startUnread: vi.fn(),
+	stopUnread: vi.fn()
 }));
 vi.mock('$app/navigation', () => ({ goto: mocks.goto }));
 vi.mock('$app/state', () => ({ page: mocks.page }));
 vi.mock('../lib/auth/session.svelte', () => ({ session: mocks.session }));
+vi.mock('../lib/nav/unread.svelte', () => ({ unread: { start: mocks.startUnread } }));
 vi.mock('../lib/events/hub.svelte', () => ({ events: { start: mocks.startStream } }));
 
 const children = createRawSnippet(() => ({ render: () => '<p>The page</p>' }));
@@ -31,6 +34,8 @@ beforeEach(async () => {
 	mocks.goto.mockClear();
 	mocks.closeStream.mockClear();
 	mocks.startStream.mockReset().mockReturnValue(mocks.closeStream);
+	mocks.stopUnread.mockClear();
+	mocks.startUnread.mockReset().mockReturnValue(mocks.stopUnread);
 	locale.set('en');
 	await runThemeScript();
 });
@@ -100,8 +105,17 @@ it('keeps one event stream open while the browser is paired', async () => {
 	expect(mocks.closeStream).toHaveBeenCalledTimes(1);
 });
 
+it('counts the unread mails while the browser is paired', async () => {
+	const screen = await open('/settings', true);
+	expect(mocks.startUnread).toHaveBeenCalledTimes(1);
+	expect(mocks.stopUnread).not.toHaveBeenCalled();
+	await screen.unmount();
+	expect(mocks.stopUnread).toHaveBeenCalledTimes(1);
+});
+
 it('opens no event stream without a pairing', async () => {
 	await open('/pair', false);
+	expect(mocks.startUnread).not.toHaveBeenCalled();
 	expect(mocks.startStream).not.toHaveBeenCalled();
 });
 

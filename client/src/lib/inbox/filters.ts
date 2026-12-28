@@ -7,11 +7,11 @@ export type MailQuery = NonNullable<operations['list_mails']['parameters']['quer
 export const PLACES = ['inbox', 'archive', 'junk', 'sent', 'trash'] as const;
 export type Place = (typeof PLACES)[number];
 
-export const STATES = ['unread', 'locked', 'gone'] as const;
+export const STATES = ['unread', 'locked', 'gone', 'phishing', 'tagged', 'sort_failed'] as const;
 export type MailState = (typeof STATES)[number];
 
 /** Whole days of the device, today included. */
-export const RELATIVE_DAYS = { today: 1, '7d': 7, '30d': 30 } as const;
+export const RELATIVE_DAYS = { today: 1, '2d': 2, '7d': 7, '30d': 30 } as const;
 export type RelativePeriod = keyof typeof RELATIVE_DAYS;
 
 /** `from` and `to` are days, `YYYY-MM-DD`, both included. */
@@ -52,7 +52,10 @@ export const START: Filters = {
 
 /** Spam is shown while it is asked for, and hidden again after. */
 export const hidesSpam = (filters: Filters): boolean =>
-	filters.spamHidden && !filters.places.includes('junk') && !filters.tags.includes('spam');
+	filters.spamHidden &&
+	!filters.places.includes('junk') &&
+	!filters.tags.includes('spam') &&
+	!filters.states.includes('phishing');
 
 export const isEverywhere = (filters: Filters): boolean =>
 	filters.places.length === 0 && filters.folders.length === 0;

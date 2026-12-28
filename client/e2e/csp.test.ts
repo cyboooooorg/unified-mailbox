@@ -19,8 +19,7 @@ async function pair(page: Page, url: string) {
 	await page.waitForURL('**/pair');
 	await page.getByLabel('Pairing code').fill('ABCD-1234');
 	await page.getByRole('button', { name: 'Pair' }).click();
-	await page.waitForURL('**/inbox');
-	await page.getByRole('feed').waitFor();
+	await page.getByRole('link', { name: '8 mails', exact: true }).waitFor();
 	await page.getByRole('link', { name: 'Settings' }).click();
 	await page.getByText('Office computer').waitFor();
 }

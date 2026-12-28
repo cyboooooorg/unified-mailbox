@@ -36,12 +36,20 @@ export const PLACE_NAMES: Record<Place, () => string> = {
 export const STATE_NAMES: Record<MailState, () => string> = {
 	unread: () => m.filters_unread(),
 	locked: () => m.filters_locked(),
-	gone: () => m.filters_gone()
+	gone: () => m.filters_gone(),
+	phishing: () => m.filters_phishing(),
+	tagged: () => m.filters_tagged(),
+	sort_failed: () => m.filters_sort_failed()
 };
 
 export function periodName(period: Period, language: Language): string {
 	if ('last' in period) {
-		const names = { today: m.period_today, '7d': m.period_7d, '30d': m.period_30d };
+		const names = {
+			today: m.period_today,
+			'2d': m.period_2d,
+			'7d': m.period_7d,
+			'30d': m.period_30d
+		};
 		return names[period.last]();
 	}
 	const date = (day: string | null) => (day ? formatDate(startOfDay(day)!, language) : null);

@@ -125,18 +125,43 @@ export const folders: Schemas['MailFoldersDto'] = {
 	]
 };
 
-/** The part of `GET /mails` the tests need: spam, unread, tags, and the pages. */
-export function mailPage(mails: Mail[], query: URLSearchParams): Schemas['MailPageDto'] {
+/** The filters of `GET /mails` the tests need: not the folders, nor the accounts. */
+function matching(mails: Mail[], query: URLSearchParams): Mail[] {
 	const tag = query.getAll('tag');
-	const kept = mails.filter(
+	const places = query.getAll('location');
+	const asks = (name: string) => query.get(name) === 'true';
+	const since = query.get('since');
+	const until = query.get('until');
+	return mails.filter(
 		(mail) =>
-			(query.get('hide_spam') !== 'true' || (mail.tag !== 'spam' && !mail.is_phishing)) &&
-			(query.get('unread') !== 'true' || mail.is_read === false) &&
-			(tag.length === 0 || (mail.tag !== null && tag.includes(mail.tag)))
+			(places.length === 0 || places.includes(mail.location)) &&
+			(!asks('hide_spam') ||
+				(mail.location !== 'junk' && mail.tag !== 'spam' && !mail.is_phishing)) &&
+			(!asks('unread') || mail.is_read === false) &&
+			(!asks('phishing') || mail.is_phishing) &&
+			(!asks('tagged') || mail.tag !== null) &&
+			(!asks('sort_failed') || (!mail.sorted && !mail.sent)) &&
+			(tag.length === 0 || (mail.tag !== null && tag.includes(mail.tag))) &&
+			(since === null || new Date(mail.received_at) >= new Date(since)) &&
+			(until === null || new Date(mail.received_at) < new Date(until))
 	);
+}
+
+/** `GET /mails`: 50 by page, as the server, or `limit`. */
+export function mailPage(mails: Mail[], query: URLSearchParams): Schemas['MailPageDto'] {
+	const kept = matching(mails, query);
 	const before = query.get('before');
 	const start = before === null ? 0 : kept.findIndex((mail) => String(mail.id) === before) + 1;
-	const items = kept.slice(start, start + 50);
+	const items = kept.slice(start, start + Number(query.get('limit') ?? 50));
 	const more = start + items.length < kept.length;
 	return { items, total: kept.length, next_before: more ? String(items.at(-1)!.id) : null };
+}
+
+/** `GET /mails/counts`: how many, and by tag, most mails first. */
+export function mailCounts(mails: Mail[], query: URLSearchParams): Schemas['MailCountsDto'] {
+	const kept = matching(mails, query);
+	const byTag = new Map<string | null, number>();
+	for (const { tag } of kept) byTag.set(tag ?? null, (byTag.get(tag ?? null) ?? 0) + 1);
+	const counted = [...byTag].map(([tag, count]) => ({ tag, count }));
+	return { total: kept.length, tags: counted.sort((a, b) => b.count - a.count) };
 }

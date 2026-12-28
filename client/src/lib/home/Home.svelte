@@ -1,0 +1,416 @@
+<!-- What needs attention, then the rest. Each number is a link to the mails it counted. -->
+<script lang="ts">
+	import ChevronRight from '@lucide/svelte/icons/chevron-right';
+	import TriangleAlert from '@lucide/svelte/icons/triangle-alert';
+	import type { components } from '../api/schema';
+	import { withoutBidi } from '../i18n/bidi';
+	import { formatDateTime, formatNumber } from '../i18n/format';
+	import { locale } from '../i18n/locale.svelte';
+	import { m } from '#lib/paraglide/messages.js';
+	import { toSearch, type Filters } from '../inbox/filters';
+	import { tagName } from '../inbox/names';
+	import { formatMailTime } from '../inbox/time';
+	import { withMail } from '../reader/address';
+	import { Button, ErrorMessage } from '../ui';
+	import type { HomeData } from './load';
+	import { sentenceOf, warningsOf, type Sentence, type Warning } from './sentence';
+
+	interface Props {
+		data: HomeData | null;
+		/** The last load failed: `data` is older, or missing. */
+		failed: boolean;
+		onretry: () => void;
+	}
+
+	let { data, failed, onretry }: Props = $props();
+
+	const inbox = (filters: Filters, mail: number | null = null) =>
+		`/inbox${withMail(toSearch(filters), mail)}`;
+	const number = (count: number) => formatNumber(count, locale.current);
+	const mails = (count: number) =>
+		count === 1 ? m.inbox_count_one() : m.inbox_count({ count: number(count) });
+	const who = (mail: components['schemas']['MailDto']) =>
+		withoutBidi(mail.sender_name) || withoutBidi(mail.sender) || m.mail_no_sender();
+
+	/** The hour of a pause that ends today, else the day too. */
+	function hour(time: string, now: Date): string {
+		return new Date(time).toDateString() === now.toDateString()
+			? formatMailTime(time, now, locale.current)
+			: formatDateTime(time, locale.current);
+	}
+
+	const sentence = $derived(data && sentenceOf(data, failed));
+	const warnings = $derived(data ? warningsOf(data) : []);
+
+	/** What the message says around the number, which is a link. */
+	const around = $derived(
+		(data?.attention.total === 1 ? m.home_attention_one : m.home_attention)({
+			mails: '\u0000'
+		}).split('\u0000')
+	);
+
+	function say(what: Sentence): string {
+		switch (what.kind) {
+			case 'no_account':
+				return m.inbox_no_account();
+			case 'no_tag':
+				return m.home_no_tag();
+			case 'waiting':
+				return what.count === 1
+					? m.home_waiting_one()
+					: m.home_waiting({ count: number(what.count) });
+			case 'unsorted':
+				return m.home_unsorted();
+			case 'first_sync':
+				return m.home_first_sync();
+			case 'so_far':
+				return m.home_so_far();
+			case 'nothing':
+				return m.home_nothing();
+			case 'attention':
+				return '';
+		}
+	}
+
+	function warn(warning: Warning, home: HomeData): { text: string; href: string | null } {
+		const one = 'count' in warning && warning.count === 1;
+		const count = 'count' in warning ? number(warning.count) : '';
+		switch (warning.kind) {
+			case 'reconnect':
+				return { text: m.home_warn_reconnect({ email: warning.email }), href: '/settings' };
+			case 'out_of_reach':
+				return { text: m.home_warn_out_of_reach({ email: warning.email }), href: '/settings' };
+			case 'paused':
+				return { text: m.home_warn_paused(), href: null };
+			case 'waiting': {
+				const text = one ? m.home_warn_waiting_one() : m.home_warn_waiting({ count });
+				const { until } = warning;
+				return {
+					text: until ? `${text} ${m.home_warn_until({ time: hour(until, home.at) })}` : text,
+					href: null
+				};
+			}
+			case 'failed':
+				return {
+					text: one ? m.home_warn_failed_one() : m.home_warn_failed({ count }),
+					href: inbox(home.filters.failed)
+				};
+			case 'phishing':
+				return {
+					text: one ? m.home_warn_phishing_one() : m.home_warn_phishing({ count }),
+					href: inbox(home.filters.phishing)
+				};
+		}
+	}
+</script>
+
+<!-- The links are fixed app paths: there is nothing to resolve against a base. -->
+<!-- eslint-disable svelte/no-navigation-without-resolve -->
+{#if failed}
+	<div class="failed">
+		<ErrorMessage>{data ? m.home_stale() : m.home_failed()}</ErrorMessage>
+		<Button onclick={onretry}>{m.inbox_retry()}</Button>
+	</div>
+{/if}
+
+{#if data && sentence}
+	{@const { filters, attention, sorted } = data}
+	{#if warnings.length > 0}
+		<ul class="warnings" aria-label={m.home_warnings()}>
+			{#each warnings as warning, at (at)}
+				{@const { text, href } = warn(warning, data)}
+				<li>
+					{#if href}
+						<a class="row" {href}>
+							<TriangleAlert size={17} aria-hidden="true" />
+							<span class="grow">{text}</span>
+							<ChevronRight size={17} aria-hidden="true" />
+						</a>
+					{:else}
+						<p class="row"><TriangleAlert size={17} aria-hidden="true" /><span>{text}</span></p>
+					{/if}
+				</li>
+			{/each}
+		</ul>
+	{/if}
+
+	{#if sentence.kind === 'attention' && filters.attention}
+		<h1>
+			{around[0]}<a href={inbox(filters.attention)}>
+				<mark>{mails(attention.total)}</mark>
+			</a>{around[1]}
+		</h1>
+		<ul class="mails">
+			{#each attention.mails as mail (mail.id)}
+				<li>
+					<a class="mail" href={inbox(filters.attention, mail.id)}>
+						<span class="line">
+							<bdi class="who">{who(mail)}</bdi>
+							{#if mail.gone}<span class="mute">{m.mail_gone_short()}</span>{/if}
+							<time
+								datetime={mail.received_at}
+								title={formatDateTime(mail.received_at, locale.current)}
+							>
+								{formatMailTime(mail.received_at, data.at, locale.current)}
+							</time>
+						</span>
+						<bdi class="text">{mail.summary || mail.subject || m.mail_no_subject()}</bdi>
+					</a>
+				</li>
+			{/each}
+		</ul>
+		{#if attention.total > attention.mails.length}
+			<a class="row all" href={inbox(filters.attention)}>
+				<span class="grow">{m.home_see_all({ count: number(attention.total) })}</span>
+				<ChevronRight size={17} aria-hidden="true" />
+			</a>
+		{/if}
+	{:else}
+		<h1>{say(sentence)}</h1>
+		{#if sentence.kind === 'no_account'}
+			<a class="row all" href="/settings">
+				<span class="grow">{m.inbox_connect()}</span>
+				<ChevronRight size={17} aria-hidden="true" />
+			</a>
+		{/if}
+	{/if}
+
+	{#if filters.toRead && data.toRead > 0}
+		<a class="read" href={inbox(filters.toRead)}>
+			<span class="grow">
+				{data.toRead === 1 ? m.home_to_read_one() : m.home_to_read({ count: number(data.toRead) })}
+				<span class="names">
+					{filters.toRead.tags.map((key) => tagName(key, data.tags)).join(', ')}
+				</span>
+			</span>
+			<ChevronRight size={17} aria-hidden="true" />
+		</a>
+	{/if}
+
+	{#if sorted.total > 0 || data.spam > 0}
+		<section aria-labelledby="home-sorted">
+			<div class="title">
+				<h2 id="home-sorted">{m.home_sorted()}</h2>
+				{#if sorted.total > 0}
+					<a class="total" href={inbox(filters.sorted)}>{mails(sorted.total)}</a>
+				{/if}
+			</div>
+			{#if sorted.tags.length > 0}
+				<ul class="tags">
+					{#each sorted.tags as { tag, count } (tag)}
+						{#if tag}
+							<li>
+								<a href={inbox(filters.sortedAs(tag))}>
+									<span
+										class="dot"
+										style:--tag={data.tags.find((one) => one.key === tag)?.color ?? 'var(--mute)'}
+									></span>
+									<b>{number(count)}</b>
+									<span class="name">{tagName(tag, data.tags)}</span>
+								</a>
+							</li>
+						{/if}
+					{/each}
+				</ul>
+			{/if}
+			{#if data.spam > 0}
+				<a class="row mute" href={inbox(filters.spam)}>
+					<span class="grow">
+						{data.spam === 1 ? m.home_spam_one() : m.home_spam({ count: number(data.spam) })}
+					</span>
+					<ChevronRight size={17} aria-hidden="true" />
+				</a>
+			{/if}
+		</section>
+	{/if}
+{:else if !failed}
+	<p class="mute" role="status">{m.home_loading()}</p>
+{/if}
+
+<style>
+	ul {
+		margin: 0;
+		padding: 0;
+		list-style: none;
+	}
+	a {
+		color: inherit;
+		text-decoration: none;
+	}
+	a :global(svg),
+	p :global(svg) {
+		flex: none;
+	}
+	.grow {
+		flex: 1;
+		min-width: 0;
+	}
+	.mute,
+	.names,
+	time {
+		color: var(--mute);
+	}
+	.row {
+		display: flex;
+		align-items: center;
+		gap: 0.625rem;
+		min-height: 2.75rem;
+		padding-block: 0.375rem;
+		overflow-wrap: anywhere;
+	}
+	.failed {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.5rem 1rem;
+		margin-bottom: 1.25rem;
+	}
+	.warnings {
+		margin-bottom: 1.5rem;
+		padding: 0.25rem 0.875rem;
+		border: 1px solid var(--line);
+		border-radius: var(--radius-large);
+	}
+	.warnings li + li {
+		border-top: 1px solid var(--line);
+	}
+	h1 {
+		margin-bottom: 0.75rem;
+	}
+	mark {
+		padding: 0 0.3rem;
+		border-radius: var(--radius);
+		background: var(--hl);
+		color: var(--on-hl);
+	}
+	h1 a {
+		position: relative;
+		white-space: nowrap;
+	}
+	/* A finger needs 44 px. */
+	h1 a::after {
+		position: absolute;
+		inset: -0.375rem 0;
+		content: '';
+	}
+	.mails li {
+		border-bottom: 1px solid var(--line);
+	}
+	.mail {
+		display: block;
+		padding-block: var(--row-y);
+	}
+	.line {
+		display: flex;
+		align-items: baseline;
+		gap: 0.5rem;
+	}
+	.who {
+		flex: 1;
+		min-width: 0;
+		overflow: hidden;
+		font-weight: 700;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	time,
+	.line .mute,
+	.names {
+		font-size: var(--small);
+	}
+	.text {
+		display: -webkit-box;
+		overflow: hidden;
+		-webkit-box-orient: vertical;
+		-webkit-line-clamp: 3;
+		line-clamp: 3;
+		overflow-wrap: anywhere;
+	}
+	.all {
+		font-weight: 600;
+	}
+	.read {
+		display: flex;
+		align-items: center;
+		gap: 0.625rem;
+		margin-top: 1.5rem;
+		padding: 0.75rem 0.875rem;
+		border-radius: var(--radius-large);
+		background: var(--sel);
+		font-weight: 650;
+	}
+	.names {
+		display: block;
+		font-weight: 400;
+		overflow-wrap: anywhere;
+	}
+	section {
+		margin-top: 2rem;
+	}
+	.title {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: 0 1rem;
+	}
+	.total {
+		display: inline-flex;
+		align-items: center;
+		min-height: 2.75rem;
+		text-decoration: underline;
+		text-underline-offset: 0.2em;
+	}
+	/* The pills are 32 px high and catch 44: the gap keeps them from overlapping. */
+	.tags {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.75rem 0.5rem;
+		margin-block: 0.375rem 0.625rem;
+	}
+	.tags li {
+		max-width: 100%;
+	}
+	.tags a {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		gap: 0.375rem;
+		max-width: 100%;
+		min-height: 2rem;
+		padding: 0.25rem 0.6875rem;
+		border: 1px solid var(--line);
+		border-radius: calc(var(--radius) * 2);
+		font-size: 0.875rem;
+	}
+	.tags a::after {
+		position: absolute;
+		inset: calc(-0.375rem - 1px) 0;
+		content: '';
+	}
+	.dot {
+		flex: none;
+		width: 0.5rem;
+		height: 0.5rem;
+		border-radius: 50%;
+		background: var(--tag);
+	}
+	.name {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	@media (hover: hover) {
+		a.row:hover .grow,
+		.mail:hover .who,
+		.read:hover .grow,
+		h1 a:hover {
+			text-decoration: underline;
+			text-underline-offset: 0.2em;
+		}
+		.tags a:hover {
+			background: var(--sel);
+		}
+	}
+</style>
