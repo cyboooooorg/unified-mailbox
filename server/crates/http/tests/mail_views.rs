@@ -310,12 +310,14 @@ async fn nothing_can_draw_an_svg_hidden_in_a_mail() {
     );
     let res = m.get(&m.url().await).await;
     let policy = res.headers()["content-security-policy"].to_str().unwrap();
-    // The CSS stays: only the policy keeps it from loading.
     let images = policy.split("; ").find(|rule| rule.starts_with("img-src"));
     assert_eq!(images, Some("img-src 'self'"));
     let html = text(res).await;
-    assert!(html.ends_with("<img></body></html>"), "{html}");
-    assert!(!html.contains("<svg") && !html.contains("<use"), "{html}");
+    let body = html.split_once("<body>").unwrap().1;
+    assert_eq!(
+        body,
+        "<style>p{background:none}</style><p style=\"background:none\">x</p><img></body></html>"
+    );
 }
 
 #[tokio::test]

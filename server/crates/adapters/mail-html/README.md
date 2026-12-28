@@ -60,8 +60,9 @@ between, the pieces show no image.
    - a link is never clickable: its real address goes in its `title` and in
      the list of links, 200 at most;
    - in CSS, `prefers-color-scheme` conditions no longer match, the
-     `color-scheme` property is disarmed. What the CSS would load is left to
-     the policy: escapes hide an address from any filter.
+     `color-scheme` property is disarmed, the addresses (`url()`,
+     `image-set()`…) become `none` and `@import` is unknown. `css` reads it
+     token by token, escapes included.
 
 `html5ever` must be the version `ammonia` depends on: update them together.
 A test fails when `Cargo.lock` holds two versions of it.

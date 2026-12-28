@@ -181,10 +181,13 @@ origin, wherever a link would lead.
 `sandbox` is in the header as well as on the iframe, so that the address
 opened in a tab is confined too. `allow-same-origin` lets the app measure the
 document; it is only safe without `allow-scripts`, so **the two never go
-together**, and a test says so. The mail's CSS may name a path of our own
-server (`url(/api/…)`): such a request carries no bearer token, and no `GET`
-route changes anything without one, or without the secret `state` of a
-consent.
+together**, and a test says so.
+
+`'self'` lets the mail's CSS name a path of our own server (`url(/api/…)`).
+Such a request changes nothing: it carries no bearer token, and no `GET` route
+acts without one, or without the secret `state` of a consent. But thousands of
+them starved the app, so here too the sanitizer is the barrier: no address is
+left in the CSS.
 
 The web app and the API share an origin. The iOS and Android apps may not, and
 could then not measure the document: noted on #58.
@@ -222,8 +225,13 @@ barrier; sanitizing is the first of the two.
 - **CSS** is kept, except what would follow a dark device, escaped or not: its
   `prefers-color-scheme` rules no longer apply, and its `color-scheme`
   properties, which `light-dark()` and `CanvasText` follow, are disarmed. The
-  mail stays on white, and they could write in white on it. What it would
-  load is stopped by the policy, `data:` backgrounds included.
+  mail stays on white, and they could write in white on it.
+- **Addresses in CSS** show nothing any more, so none is left, escaped or not:
+  `url()`, `src()`, `image()`, `image-set()` and `-webkit-image-set()` become
+  `none`, which keeps the rest of a declaration such as
+  `background: #eee url(…) no-repeat`, and `@import` is made unknown. The CSS
+  is read token by token, as a browser does: what follows an address keeps its
+  meaning.
 - **Limits:** 16 MiB read from the mailbox; then 2,000,000 characters, the
   `data:` images not counted, then cut, with `truncated`. It runs off the
   async threads, two mails at once at most. Those images are taken out before
@@ -295,7 +303,8 @@ mail is written by a stranger, so each address is hostile:
   what exists on the network. The reason is logged without the address: it
   often identifies the recipient.
 
-What remains: loading images tells the sender that the mail was opened, which
+What remains: very heavy CSS can still slow the page (#223). Remote
+backgrounds in the CSS do not load, not even on demand (#217). Loading images tells the sender that the mail was opened, which
 is why it is asked for; tracking pixels are not told apart. A public address
 that leads back to the owner's own network cannot be recognized, and only an
 image served there over HTTPS would come back.

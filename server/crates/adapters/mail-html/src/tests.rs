@@ -755,11 +755,103 @@ mod rest {
         assert_eq!(shown(other), other);
     }
 
+    /// One request to our own server for each would starve the app.
+    #[test]
+    fn no_address_of_the_css_is_left() {
+        for (css, left) in [
+            ("a:url(/x)", "a:none"),
+            ("a:URL( '/x' )", "a:none"),
+            (r"a:u\52 l(/x)", "a:none"),
+            (r"a:\75\72\6c(/x)", "a:none"),
+            ("a:src('/x')", "a:none"),
+            ("a:src(var(--x))", "a:none"),
+            ("a:image('/x')", "a:none"),
+            ("a:image-set('/x' 1x,url(/y) 2x)", "a:none"),
+            ("a:-webkit-image-set(url('/x') 1x)", "a:none"),
+            ("--x:url(/x);a:var(--x)", "--x:none;a:var(--x)"),
+            // Names the browser reads right after another token.
+            ("a:<!--url(/x)", "a:<!--none"),
+            ("a:1%url(/x)", "a:1%none"),
+            ("a:é()url(/x)", "a:é()none"),
+        ] {
+            assert_eq!(
+                shown(&format!("<style>p{{{css}}}</style>x")),
+                format!("<style>p{{{left}}}</style>x"),
+                "{css}"
+            );
+            assert_eq!(
+                shown(&format!("<p style=\"{css}\">x</p>")),
+                format!("<p style=\"{}\">x</p>", left.replace('<', "&lt;")),
+                "{css}"
+            );
+        }
+        for name in ["import", "IMPORT", r"\69mport"] {
+            assert_eq!(
+                shown(&format!(
+                    "<style>@{name} '/x';@{name} url(/x) print;</style>x"
+                )),
+                "<style>@no-import '/x';@no-import none print;</style>x"
+            );
+        }
+    }
+
+    #[test]
+    fn the_css_around_an_address_is_the_same() {
+        for (css, left) in [
+            (
+                "background:#eee url(/x) no-repeat;color:red",
+                "background:#eee none no-repeat;color:red",
+            ),
+            // Unquoted, it is one token: it ends at the first `)` that is not
+            // escaped, and holds neither comment, string nor block.
+            ("a:url(/*);b:c", "a:none;b:c"),
+            ("a:url(x'y);b:c", "a:none;b:c"),
+            ("a:url(x{;[);b:c", "a:none;b:c"),
+            (r"a:url(x\)y);b:c", "a:none;b:c"),
+            (r"a:url(x\29 y);b:c", "a:none;b:c"),
+            // Quoted, it is a function.
+            ("a:url('/*)');b:c", "a:none;b:c"),
+            (r"a:url('x\')');b:c", "a:none;b:c"),
+            ("a:url('x' f([)] {)} /*)*/ url(/*) ));b:c", "a:none;b:c"),
+            ("a:url(x)b", "a:none/**/b"),
+            ("a:url(x)url(y)", "a:none/**/none"),
+            // Never closed.
+            ("a:url(x;b:c", "a:none"),
+            ("a:url('x;b:c", "a:none"),
+        ] {
+            let shown = shown(&format!("<p style=\"{css}\">x</p>"));
+            assert_eq!(shown, format!("<p style=\"{left}\">x</p>"), "{css}");
+        }
+        // Neither an address nor `color-scheme` in a string, a comment or a
+        // longer name.
+        for same in [
+            "content:'url(';a:b",
+            r"content:'\'url(x';a:b",
+            "/* url( color-scheme */a:b",
+            "a:url;url:b",
+            "a:url (x)",
+            "a:url/**/(x)",
+            r"a:url\(x)",
+            "a:urls(x)",
+            "a:linear-gradient(red,blue)",
+            r"a:b\",
+        ] {
+            let html = format!("<p style=\"{same}\">x</p>");
+            assert_eq!(shown(&html), html);
+        }
+        // A string ends with its line.
+        assert_eq!(
+            shown("<style>a{b:'x\nurl(y)}c{d:'x\\\nurl(y)'}</style>x"),
+            "<style>a{b:'x\nnone}c{d:'x\\\nurl(y)'}</style>x"
+        );
+    }
+
     #[test]
     fn a_style_sheet_cannot_let_markup_out() {
         for html in [
             "<style></sty</style><img src=x onerror=alert(1)></style>x",
             "<style><!--</style><img src=q onerror=alert(1)>--></style>x",
+            "<style><url(x)/style><img src=q onerror=alert(1)></style>x",
             "<style></\0style><img src=q onerror=alert(1)></style>x",
             "<svg><style><img src=x onerror=alert(1)></style></svg>x",
             "<math><mtext><style><img src=x onerror=alert(1)></style></mtext></math>x",
