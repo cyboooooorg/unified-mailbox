@@ -16,8 +16,9 @@ Goals:
 - What is unknown is said to be unknown, never shown as 0.
 
 Waiting for other issues: "archive all" of a sender (#40), leaving mails out
-of the statistics (#43), "create rule" and the share sorted by rules (#44,
-#45), "unsubscribe" (#231), the counters of the provider (#101).
+of the statistics (#43 by hand, #44 by a rule; see below), "create rule" and
+the share sorted by rules (#44, #45), "unsubscribe" (#231), the counters of
+the provider (#101).
 
 ## Approaches
 
@@ -60,6 +61,21 @@ whole days of the device, by date of reception, today included.
 - A mail can be both spam and phishing: the two numbers are not added.
 - The 7-day total is the sum of the seven days, from the same answers.
 - The mails of a removed account leave the statistics with it.
+
+### Mails left out of the statistics
+
+In Mailbot, a rule ("hide from stats") or the user can leave a mail out of
+the statistics. Nothing can mark a mail so yet: the first of #43 and #44 to
+be done adds the mark, and follows this:
+
+- As in Mailbot, a mail left out is missing from the received mails (the
+  chart, its tags and its total) and from the top senders. It still counts as
+  unread, sorted, spam or phishing.
+- A switch on the page includes these mails again. It is remembered on the
+  device.
+- The mark becomes a filter of the list, with its chip, so that these numbers
+  still open exactly the mails they counted.
+- Home does not change: a mail left out can still need attention.
 
 ## Server
 
