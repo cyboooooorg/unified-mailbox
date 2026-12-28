@@ -12,6 +12,7 @@
 	import { session } from '../lib/auth/session.svelte';
 	import { events } from '../lib/events/hub.svelte';
 	import Nav from '../lib/nav/Nav.svelte';
+	import { openMail } from '../lib/reader/address';
 	import { Messages } from '../lib/ui';
 	import { narrow } from '../lib/ui/width.svelte';
 	import type { LayoutProps } from './$types';
@@ -26,6 +27,11 @@
 	const onPairPage = $derived(page.url.pathname === '/pair');
 	// A provider's consent page may come back to a browser that is not paired.
 	const onConsentPage = $derived(page.url.pathname === '/accounts/oauth');
+
+	// On a phone, the actions of an open mail take the place of the navigation.
+	const reading = $derived(
+		page.url.pathname === '/inbox' && openMail(new URLSearchParams(page.url.search)) !== null
+	);
 
 	// Only the screens that exist.
 	const items = $derived([
@@ -70,7 +76,7 @@
 		<div class="page">
 			{@render children()}
 		</div>
-		{#if narrow.current}
+		{#if narrow.current && !reading}
 			{@render nav()}
 		{/if}
 	{/if}
@@ -88,5 +94,20 @@
 	.page {
 		flex: 1;
 		min-width: 0;
+	}
+	/* A page of panes is as tall as what is left under the navigation. */
+	.app:has(:global([data-panes])) .page {
+		display: flex;
+		flex-direction: column;
+	}
+	/* Its panes scroll apart: it fills the window, no more. */
+	@media (min-width: 900px) {
+		.app:has(:global([data-panes])) {
+			height: 100vh;
+			height: 100dvh;
+		}
+		.app:has(:global([data-panes])) .page {
+			min-height: 0;
+		}
 	}
 </style>

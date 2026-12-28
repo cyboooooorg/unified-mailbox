@@ -180,7 +180,8 @@ what floats (menu, panel, message) has a shadow.
 ### Modes, palettes and density
 
 - Settings, Appearance: mode (light, dark, same as the device, shown as
-  "Auto"), palette, density. The choices of a setting share one line, in
+  "Auto"), palette, density, and the width of the list beside an open mail
+  ([mail reader](2026-12-27-mail-reader-design.md)). The choices of a setting share one line, in
   equal columns, on a phone too. Defaults: same as the device, Highlighter, airy.
 - On a computer, an icon in the top bar also switches light and dark.
 - A palette or a mode changes colours only.
@@ -219,7 +220,9 @@ Unread is bold plus the "unread" state for assistive technology.
 - An action used often is an icon button: 38 px on a computer, 44 px on a
   phone. It always has an accessible name, and a tooltip on a computer.
 - Buttons, fields, navigation and menu items are at least as tall as an
-  icon button.
+  icon button. On a phone, the text buttons of an open mail (above it,
+  and in its list of links) look smaller (32 px), as the filter chips do, and
+  still catch a finger on 44 px.
 - A field is written in 16 px on a phone: Safari on iOS zooms the page
   when a smaller one takes the focus.
 - Text stays on navigation, on rare actions (in the menus), and on the

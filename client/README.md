@@ -61,7 +61,9 @@ Run from `client/`:
 - `src/lib/accounts/`: starts a consent, follows the removals to their end,
   the rules of the IMAP form.
 - `src/lib/inbox/`: the filters and their address, the list and how it follows
-  the server, the row of a mail, the Filters panel.
+  the server, the row of a mail, the Filters panel, the separator of the two
+  panes and the width it keeps.
+- `src/lib/reader/`: the open mail: its address, what loads it, its screen.
 - `src/lib/settings/`: one component per section of Settings.
 - `src/lib/api/`: the typed client, the error messages, the generated types.
 - `src/lib/auth/`: the token store, the session, the device name rules.
@@ -128,6 +130,15 @@ of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
 
 ## Inbox
 
+- **Panes.** From 900 px, the list and the open mail are side by side and scroll
+  apart; below, one pane, and the window scrolls. The list is 410 px wide, from
+  320 px to half of the window: the separator moves with the pointer or with
+  Left, Right, Home and End, and a double click brings back 410 px. The width is
+  kept per device (`localStorage`, key `unified-mailbox.list-width`). Settings,
+  Appearance, offers the same width as Narrow (320), Usual (410) or Wide (560),
+  for who cannot drag. A page of
+  panes marks its `<main>` with `data-panes`, and the layout gives it the height
+  of the window.
 - **Filters.** The address holds them, so a link or Back restores them:
   `src/lib/inbox/filters.ts` reads it (`parseFilters`), writes it (`toSearch`)
   and makes the query of `GET /api/v1/mails` (`toQuery`). `/inbox` alone is the
@@ -144,14 +155,61 @@ of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
   | `date`, or `from` and `to` | `today`, `7d`, `30d`; days such as `2026-12-24`, both included                  |
   | `spam`                     | `shown`                                                                         |
 
+- **Opening a mail.** The address holds it (`/inbox?mail=<id>`, next to the
+  filters; `src/lib/reader/address.ts`). A click, `Enter` or `o` open a row. The
+  first opening adds an entry to the history, the next mails replace it, so one
+  Back closes. Beside the list, `j` and `k` open the next and previous mails; in
+  one pane the mail takes the place of the list, which stays in the document,
+  and on a phone the navigation leaves its place. The open row stays in the list
+  while it is open, even once read under the "unread" filter.
 - **Following the server.** `mails_changed` is grouped for 800 ms. The list then
   refreshes by itself at its top, with one page loaded and no selection; anywhere
   else it only offers to, and only when what is on screen changed.
 - **Read and unread.** Shown at once, and put back when the mailbox refuses. One
   mail uses `PUT /mails/{id}/read`; a selection is a job, and can be undone for 8
   seconds.
-- **Keyboard.** `j`, `k` and the arrows, `x`, `u`, `Escape` and `?` work while the
-  focus is in the list, which has one stop for Tab.
+- **Keyboard.** `j`, `k`, the arrows, `Enter`, `o`, `x`, `u`, `Escape` and `?`
+  work while the focus is in the list, which has one stop for Tab. From the open
+  mail, `j`, `k`, `u`, `Escape` and `?` work too; the arrows scroll it. They
+  work as well once a press on the text of the mail has left the focus nowhere,
+  but not from a field, a menu or a panel. `j` from a mail that the list does not
+  show opens its first one. Closing a mail gives the focus to its row, scrolled
+  into view if need be.
+
+## Reader
+
+`src/lib/reader/`. The open mail shows its facts first, read from the index
+(`GET /api/v1/mails/{id}`), then its document (`POST /api/v1/mails/{id}/view`).
+
+- **State.** `reader.svelte.ts` holds what is loaded and drops the answers of a
+  mail that was left. After another mail, the view is asked for 300 ms later, so
+  that going fast through the list reads no mailbox. `mails_changed` reads the
+  facts again, not the document, which leaves at once if the mail may no longer
+  be shown as HTML.
+- **The mail** is only ever in an iframe (`MailFrame.svelte`) with
+  `sandbox="allow-same-origin"` and no script, whose `src` is the address the
+  server gave: no `srcdoc`, no `{@html}`. The frame is as tall as its content,
+  scaled down to 60 % when wider than its space, and stays white in every mode.
+  It is measured at each frame for 3 s, then four times a second at most
+  (`pace.ts`). Its keys reach the app, and a click on a link opens the Links
+  panel. An address that gives no document (aborted, or the empty 404 of a view
+  the server has forgotten) leaves the text, a message and "Try again", which
+  asks for a new view.
+- **Text from a mail** is isolated where it shows (`<bdi>`), so that none turns
+  its neighbours round. Names and addresses also lose their bidirectional
+  controls, through `withoutBidi` (`src/lib/i18n/bidi.ts`).
+- **Remote images** are asked for, unless the sender is trusted. "Load images"
+  asks for the view again first, which gives the server new time to fetch them.
+- **Links** are never clickable: the panel gives each address to read and copy,
+  with a hidden field where `navigator.clipboard` does not exist (`http:`). A
+  clicked link that the list does not hold (it stops at 200) shows apart, at the
+  top.
+- **Read** after 1.5 s of visible page, once per opening; not for a mail missing
+  from the mailbox or in the trash.
+
+The fake server of the end-to-end tests (`e2e/serve.ts`, `e2e/contents.ts`)
+answers these routes with the headers of the real one, copied from
+`server/crates/http/src/mail_views.rs`: change both together.
 
 ## API client and session
 

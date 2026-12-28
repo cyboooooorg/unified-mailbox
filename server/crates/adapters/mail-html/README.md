@@ -61,8 +61,9 @@ between, the pieces show no image.
      the list of links, 200 at most;
    - in CSS, `prefers-color-scheme` conditions no longer match, the
      `color-scheme` property is disarmed, the addresses (`url()`,
-     `image-set()`…) become `none` and `@import` is unknown. `css` reads it
-     token by token, escapes included.
+     `image-set()`…) become `none`, lengths in `vh`, `vmin`, `vmax` and the
+     like become `vw`, and `@import` and `@keyframes` are unknown. `css` reads
+     it token by token, escapes included.
 
 `html5ever` must be the version `ammonia` depends on: update them together.
 A test fails when `Cargo.lock` holds two versions of it.

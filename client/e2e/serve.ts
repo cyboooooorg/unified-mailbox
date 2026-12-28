@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { text } from 'node:stream/consumers';
 import { extname, join, normalize } from 'node:path';
 import type { components } from '../src/lib/api/schema';
+import { DOCUMENT_HEADERS, documentOf, factsOf, IMAGE_HEADERS, png, viewOf } from './contents';
 import { folders, inventedMails, mailPage, tags } from './mails';
 
 type Schemas = components['schemas'];
@@ -145,6 +146,11 @@ export async function serve(
 		status: 'succeeded',
 		finished_at: '2026-01-05T09:00:01Z'
 	};
+	/** The mail of each view, by its token; and the view of each mail, with its end. */
+	const views = new Map<string, number>();
+	const given = new Map<number, { token: string; until: number }>();
+	const byId = (id: number) => mails.find((one) => one.id === id);
+	const pictures = [png(120, 40, [59, 76, 200]), png(528, 220, [190, 205, 225])];
 	const inbox: Record<string, (body: unknown, query: URLSearchParams) => [number, unknown]> = {
 		'GET /api/v1/mails': (_, query) => [200, mailPage(mails, query)],
 		'POST /api/v1/mails/read': (body) => {
@@ -163,6 +169,20 @@ export async function serve(
 			response.on('close', () => streams.delete(response));
 			return;
 		}
+		// Without a bearer token, as the iframe asks for them.
+		if (path.startsWith('/api/v1/mail-views/')) {
+			const token = searchParams.get('t') ?? '';
+			const mail = byId(views.get(token) ?? 0);
+			const number = searchParams.get('n');
+			const picture = /^\d+$/.test(number ?? '') ? pictures[Number(number)] : undefined;
+			if (mail && path.endsWith('/document')) {
+				const remote = searchParams.get('images') === '1';
+				response.writeHead(200, DOCUMENT_HEADERS).end(documentOf(mail, token, remote));
+			} else if (mail && path.endsWith('/image') && picture) {
+				response.writeHead(200, IMAGE_HEADERS).end(picture);
+			} else response.writeHead(404).end();
+			return;
+		}
 		if (path.startsWith('/api/')) {
 			const route = `${request.method} ${path}`;
 			if (failing && path.startsWith('/api/v1/mails')) {
@@ -175,6 +195,33 @@ export async function serve(
 					mark([Number(one[1])], (JSON.parse(body) as Schemas['MarkReadRequest']).read);
 					response.writeHead(204).end();
 				});
+				return;
+			}
+			const mail = /^GET \/api\/v1\/mails\/(\d+)$/.exec(route);
+			const found = mail && byId(Number(mail[1]));
+			if (found) {
+				json(response, 200, factsOf(found));
+				return;
+			}
+			const view = /^POST \/api\/v1\/mails\/(\d+)\/view$/.exec(route);
+			const shown = view && byId(Number(view[1]));
+			if (shown) {
+				if (!factsOf(shown).formatted) {
+					json(response, 403, { error: { code: 'formatted_view_refused' } });
+					return;
+				}
+				if (shown.gone) {
+					json(response, 409, { error: { code: 'mail_missing' } });
+					return;
+				}
+				// The same view while more than 5 minutes are left, as the server.
+				let one = given.get(shown.id);
+				if (!one || one.until - Date.now() <= 5 * 60_000) {
+					one = { token: `invented-${views.size}`, until: Date.now() + 10 * 60_000 };
+					given.set(shown.id, one);
+					views.set(one.token, shown.id);
+				}
+				json(response, 200, viewOf(shown, one.token, one.until));
 				return;
 			}
 			const answer = inbox[route] ?? API[route];

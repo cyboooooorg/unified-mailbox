@@ -1,0 +1,536 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { page as browser, userEvent } from 'vitest/browser';
+import { render } from 'vitest-browser-svelte';
+import { locale } from '../i18n/locale.svelte';
+import { messages } from '../ui';
+import '../ui/tokens.css';
+import '../ui/base.css';
+import Reader from './Reader.svelte';
+import { createReader, type Facts, type View } from './reader.svelte';
+
+const facts = (over: Partial<Facts> = {}): Facts => ({
+	id: 1,
+	account_id: 1,
+	received_at: '2026-01-05T09:00:00Z',
+	sender: 'ann@example.com',
+	sender_name: 'Ann Invented',
+	recipients: ['bob@example.net', 'cleo@example.org'],
+	subject: 'Invented subject',
+	location: 'inbox',
+	folder_path: null,
+	sent: false,
+	tag: 'work',
+	sorted: true,
+	is_phishing: false,
+	is_read: true,
+	locked: false,
+	gone: false,
+	gone_since: null,
+	summary: 'An invented summary.',
+	reason: 'An invented reason.',
+	authenticated: true,
+	text: 'First line\nhttps://example.org/a',
+	text_truncated: false,
+	formatted: true,
+	...over
+});
+
+const view = (over: Partial<View> = {}): View => ({
+	document: {
+		url: `${DOCUMENT}#a`,
+		url_with_images: `${DOCUMENT}#a&images=1`,
+		expires_at: '2026-01-05T09:10:00Z'
+	},
+	load_images: false,
+	remote_images: 12,
+	links: [
+		{ text: 'Offers', url: 'https://example.org/offers' },
+		{ text: '', url: 'https://xn--exmple-cua.test/a-very-long-path' }
+	],
+	truncated: false,
+	...over
+});
+
+let answer: {
+	facts: Facts | 'missing' | null;
+	view: View | 'refused' | 'missing' | null;
+};
+const onclose = vi.fn();
+const onmark = vi.fn();
+const onkey = vi.fn();
+
+/** A document with the head the server writes. */
+const DOCUMENT = URL.createObjectURL(
+	new Blob(
+		[
+			'<!doctype html><meta charset="utf-8"><style></style><p>Invented</p>' +
+				'<a title="https://example.org/far">Far</a>'
+		],
+		{ type: 'text/html' }
+	)
+);
+
+beforeEach(async () => {
+	answer = { facts: facts(), view: view() };
+	onclose.mockReset();
+	onmark.mockReset();
+	messages.hide();
+	locale.set('en');
+	await browser.viewport(1100, 800);
+});
+afterEach(() => vi.useRealTimers());
+
+const never = new Promise<never>(() => {});
+
+/** The reader on a mail; `pending` leaves one of the two requests without an answer. */
+async function read(pending?: 'facts' | 'view') {
+	const reader = createReader({
+		fetchFacts: (id) =>
+			pending === 'facts'
+				? never
+				: Promise.resolve(
+						typeof answer.facts === 'object' && answer.facts
+							? { ...answer.facts, id }
+							: answer.facts
+					),
+		openView: () => (pending === 'view' ? never : Promise.resolve(answer.view)),
+		now: () => Date.now()
+	});
+	const screen = await render(Reader, {
+		reader,
+		focus: false,
+		onfocused: () => {},
+		account: 'me@example.com',
+		tags: [],
+		onclose,
+		onmark,
+		onkey
+	});
+	reader.open(1);
+	return { screen, reader };
+}
+
+const heading = () => browser.getByRole('heading', { level: 1 });
+const text = (what: string | RegExp) => browser.getByText(what);
+const button = (name: string) => browser.getByRole('button', { name });
+const frame = () => document.querySelector('iframe');
+/** The value beside a label of the table. */
+const fact = (label: string) =>
+	[...document.querySelectorAll('dt')].find((one) => one.textContent === label)?.nextElementSibling
+		?.textContent;
+const labels = () => [...document.querySelectorAll('dt')].map((one) => one.textContent);
+
+describe('the states', () => {
+	it('announces that the facts, then the mail, are loading', async () => {
+		await read('facts');
+		await expect.element(heading()).toHaveTextContent('Loading the mail…');
+		await expect.element(browser.getByRole('status')).toHaveTextContent('Loading the mail…');
+		expect(labels()).toEqual([]);
+	});
+
+	it('shows the facts and no text while the document is on its way', async () => {
+		await read('view');
+		await expect.element(heading()).toHaveTextContent('Invented subject');
+		expect(labels()).toContain('From');
+		await expect.element(browser.getByRole('status')).toHaveTextContent('Loading the mail…');
+		await expect.element(text(/First line/)).not.toBeInTheDocument();
+		expect(frame()).toBeNull();
+	});
+
+	it('shows the document in a sandboxed frame, at its address only', async () => {
+		await read();
+		await expect.poll(frame).not.toBeNull();
+		expect(frame()!.getAttribute('sandbox')).toBe('allow-same-origin');
+		expect(frame()!.getAttribute('src')).toBe(`${DOCUMENT}#a`);
+		expect(frame()!.hasAttribute('srcdoc')).toBe(false);
+		expect(frame()!.title).toBe('Content of the mail');
+	});
+
+	it('shows the text with a message and a way to try again, then the document', async () => {
+		answer.view = null;
+		await read();
+		await expect.element(text('The formatted mail could not be loaded.')).toBeVisible();
+		await expect.element(text(/First line/)).toBeVisible();
+		answer.view = view();
+		await button('Try again').click();
+		await expect.poll(frame).not.toBeNull();
+	});
+
+	it('shows the text of a mail without HTML, its lines and addresses as they are', async () => {
+		answer.view = view({ document: null, links: [] });
+		await read();
+		const body = text(/First line/);
+		await expect.element(body).toBeVisible();
+		expect(getComputedStyle(body.element()).whiteSpace).toBe('pre-wrap');
+		expect(body.element().textContent).toBe('First line\nhttps://example.org/a');
+		expect(body.element().querySelector('a')).toBeNull();
+		await expect.element(button('Plain text')).not.toBeInTheDocument();
+		await expect.element(button('Try again')).not.toBeInTheDocument();
+	});
+
+	it('says why a mail only shows as text, and lists no link', async () => {
+		answer.facts = facts({ formatted: false });
+		await read();
+		await expect.element(text('This mail is only shown as text, for your safety.')).toBeVisible();
+		await expect.element(text(/First line/)).toBeVisible();
+		await expect.element(button('Try again')).not.toBeInTheDocument();
+	});
+
+	it('notes since when a mail is missing, with its text and without another try', async () => {
+		answer.facts = facts({ gone: true, gone_since: '2026-01-07T09:00:00Z' });
+		await read();
+		await expect.element(text('Missing from the mailbox since Jan 7, 2026.')).toBeVisible();
+		await expect.element(text(/First line/)).toBeVisible();
+		await expect.element(button('Try again')).not.toBeInTheDocument();
+		await expect.element(button('Mark as unread')).toBeDisabled();
+	});
+
+	it('notes a mail the mailbox no longer has, before the index knows', async () => {
+		answer.view = 'missing';
+		await read();
+		await expect.element(text('Missing from the mailbox.')).toBeVisible();
+		await expect.element(button('Try again')).not.toBeInTheDocument();
+	});
+
+	it('says that a mail has no text', async () => {
+		answer = { facts: facts({ text: null }), view: view({ document: null, links: [] }) };
+		await read();
+		await expect.element(text('This mail has no text.')).toBeVisible();
+	});
+
+	it('says that a mail no longer exists, with the way back', async () => {
+		answer.facts = 'missing';
+		await read();
+		await expect.element(heading()).toHaveTextContent('This mail no longer exists');
+		await button('Back to the list').click();
+		expect(onclose).toHaveBeenCalledTimes(1);
+	});
+
+	it('says that the facts are out of reach, and tries again', async () => {
+		answer.facts = null;
+		await read();
+		await expect
+			.element(browser.getByRole('alert'))
+			.toHaveTextContent('This mail could not be loaded.');
+		answer.facts = facts();
+		await button('Try again').click();
+		await expect.element(heading()).toHaveTextContent('Invented subject');
+	});
+
+	it('says when a mail or its text was cut', async () => {
+		answer = { facts: facts({ text_truncated: true }), view: view({ truncated: true }) };
+		await read();
+		await expect.element(text('This mail was too long, and was cut.')).toBeVisible();
+		await button('Plain text').click();
+		await expect.element(text('This mail was too long, and was cut.')).toBeVisible();
+	});
+});
+
+describe('the facts', () => {
+	async function shown(over: Partial<Facts>) {
+		answer = { facts: facts(over), view: view({ document: null }) };
+		await read();
+		await expect.element(browser.getByRole('term').first()).toBeVisible();
+	}
+
+	it('are always in the same order', async () => {
+		await shown({ locked: true });
+		expect(labels()).toEqual(['From', 'Received', 'Filed under', 'Why', 'Summary', 'Lock']);
+		expect(fact('From')).toContain('Ann Invented');
+		expect(fact('From')).toContain('ann@example.com');
+		expect(fact('From')).toContain('Verified sender');
+		expect(fact('Received')).toMatch(/Jan 5, 2026.*me@example\.com/);
+		expect(fact('Filed under')).toBe('Work');
+		expect(fact('Why')).toBe('An invented reason.');
+		expect(fact('Summary')).toBe('An invented summary.');
+		expect(fact('Lock')).toBe('No automatic action touches this mail.');
+		await expect.element(button('Work')).not.toBeInTheDocument();
+	});
+
+	it('leave out a reason or a summary the classifier did not give', async () => {
+		await shown({ reason: null, summary: null, tag: null, authenticated: false });
+		expect(labels()).toEqual(['From', 'Received', 'Filed under']);
+		expect(fact('Filed under')).toBe('No tag');
+		expect(fact('From')).toContain('Sender not verified');
+	});
+
+	it('say that a mail is not sorted yet, without why nor summary', async () => {
+		await shown({ sorted: false, tag: null });
+		expect(labels()).toEqual(['From', 'Received', 'Filed under']);
+		expect(fact('Filed under')).toBe('Not sorted');
+	});
+
+	it('say who a sent mail went to, and nothing about sorting', async () => {
+		await shown({ sent: true, sorted: false, tag: null, reason: null, summary: null });
+		expect(labels()).toEqual(['To', 'Received']);
+		expect(fact('To')).toBe('bob@example.net, cleo@example.org');
+	});
+
+	it('say that a sent mail has no visible recipient', async () => {
+		await shown({ sent: true, recipients: [] });
+		expect(fact('To')).toBe('(no visible recipient)');
+	});
+
+	it.each([
+		['a name', { sender_name: null }, 'ann@example.com'],
+		['an address', { sender: null }, 'Ann Invented (no address)'],
+		['both', { sender: null, sender_name: null }, '(unknown sender)']
+	])('show a sender without %s', async (_, over, expected) => {
+		await shown(over);
+		expect(document.querySelector('.who')!.textContent).toBe(expected);
+	});
+
+	it('warn above the facts about phishing, with an icon and text', async () => {
+		await shown({ is_phishing: true, formatted: false, tag: 'spam' });
+		const warning = browser.getByRole('note').first();
+		await expect.element(warning).toMatchTextContent(/This mail looks like phishing\./);
+		expect(warning.element().querySelector('svg')).not.toBeNull();
+		expect(
+			warning.element().compareDocumentPosition(document.querySelector('dl')!) &
+				Node.DOCUMENT_POSITION_FOLLOWING
+		).toBeTruthy();
+	});
+
+	it('name a mail without a subject', async () => {
+		await shown({ subject: '' });
+		await expect.element(heading()).toHaveTextContent('(no subject)');
+	});
+
+	it.each([360, 1100])('hold a subject of 300 characters at %d px', async (width) => {
+		await browser.viewport(width, 800);
+		await shown({ subject: 'a'.repeat(300), sender: `${'b'.repeat(200)}@example.com` });
+		expect(document.documentElement.scrollWidth).toBe(document.documentElement.clientWidth);
+		const size = getComputedStyle(heading().element()).fontSize;
+		expect(size).toBe(width < 600 ? '26px' : '30px');
+		const [label, value] = [...document.querySelector('dl > div')!.children].map((one) =>
+			one.getBoundingClientRect()
+		);
+		// Under 600 px each label is above its value.
+		if (width < 600) expect(value.top).toBeGreaterThanOrEqual(label.bottom);
+		else expect(value.left).toBeGreaterThanOrEqual(label.right);
+	});
+});
+
+describe('above the mail', () => {
+	it('on a phone, its small buttons do not take the presses of each other', async () => {
+		await browser.viewport(320, 700);
+		// Longer than English: they take two lines.
+		locale.set('fr');
+		await read();
+		await expect.poll(() => document.querySelectorAll('.tools button').length).toBe(3);
+		const boxes = [...document.querySelectorAll('.tools button')].map((one) =>
+			one.getBoundingClientRect()
+		);
+		expect(boxes.map(({ height }) => height)).toEqual([32, 32, 32]);
+		const lines = [...new Set(boxes.map(({ top }) => top))];
+		expect(lines).toHaveLength(2);
+		// 44 px each, without an overlap.
+		expect(lines[1] - lines[0]).toBeGreaterThanOrEqual(44);
+	});
+
+	it('loads the images on demand, and says when it cannot', async () => {
+		await read();
+		await expect.element(button('Load images (12)')).toBeVisible();
+		const first = answer.view;
+		answer.view = null;
+		await button('Load images (12)').click();
+		await expect.poll(() => messages.current?.text).toBe('The images could not be loaded.');
+		answer.view = first;
+		await button('Load images (12)').click();
+		await expect.element(button('Load images (12)')).not.toBeInTheDocument();
+		expect(frame()!.getAttribute('src')).toBe(`${DOCUMENT}#a&images=1`);
+	});
+
+	it('switches to plain text and back', async () => {
+		await read();
+		await button('Plain text').click();
+		await expect.element(text(/First line/)).toBeVisible();
+		expect(frame()).toBeNull();
+		await expect.element(button('Load images (12)')).not.toBeInTheDocument();
+		await button('Formatted').click();
+		await expect.poll(frame).not.toBeNull();
+	});
+
+	it('lists the links with their whole address, to copy and never to follow', async () => {
+		const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
+		await read();
+		await button('Links (2)').click();
+		const panel = browser.getByRole('dialog');
+		await expect.element(panel).toMatchTextContent(/Offers.*https:\/\/example\.org\/offers/s);
+		await expect.element(panel).toMatchTextContent(/\(no text\).*xn--exmple-cua/s);
+		expect(panel.element().querySelector('a')).toBeNull();
+		await panel.getByRole('button', { name: 'Copy https://example.org/offers' }).click();
+		expect(writeText).toHaveBeenCalledExactlyOnceWith('https://example.org/offers');
+		await expect.poll(() => messages.current?.text).toBe('Address copied.');
+		writeText.mockRejectedValue(new Error('refused'));
+		vi.spyOn(document, 'execCommand').mockReturnValue(false);
+		await panel.getByRole('button', { name: 'Copy https://example.org/offers' }).click();
+		await expect.poll(() => messages.current?.text).toMatch(/could not be copied/);
+		vi.restoreAllMocks();
+	});
+});
+
+describe('read or unread', () => {
+	it.each([
+		[true, 'Mark as unread', false],
+		[null, 'Mark as unread', false],
+		[false, 'Mark as read', true]
+	])('offers the other state for is_read %o', async (is_read, name, asked) => {
+		answer = { facts: facts({ is_read }), view: view({ document: null }) };
+		await read();
+		await button(name).click();
+		expect(onmark).toHaveBeenCalledExactlyOnceWith(asked);
+	});
+
+	it('is at the bottom on a phone, and at the top from 600 px', async () => {
+		await browser.viewport(360, 700);
+		await read();
+		const place = () => button('Mark as unread').element().getBoundingClientRect().top;
+		await expect.element(button('Mark as unread')).toBeVisible();
+		await expect.element(button('Back')).toBeVisible();
+		expect(place()).toBeGreaterThan(600);
+		await browser.viewport(700, 700);
+		await expect.poll(place).toBeLessThan(60);
+		await expect.element(button('Back')).toBeVisible();
+		await browser.viewport(1100, 700);
+		await expect.element(button('Back')).not.toBeInTheDocument();
+	});
+
+	const unread = async (over: Partial<Facts> = {}) => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+		answer = { facts: facts({ is_read: false, ...over }), view: view({ document: null }) };
+		const { screen, reader } = await read();
+		await vi.advanceTimersByTimeAsync(0);
+		return { screen, reader };
+	};
+
+	it('marks as read after 1.5 s, once', async () => {
+		const { reader } = await unread();
+		await vi.advanceTimersByTimeAsync(1400);
+		expect(onmark).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(100);
+		expect(onmark).toHaveBeenCalledExactlyOnceWith(true);
+		reader.setRead(true);
+		reader.setRead(false);
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(onmark).toHaveBeenCalledTimes(1);
+	});
+
+	it('counts from the opening of the mail on screen, not of the one before', async () => {
+		const { reader } = await unread();
+		await vi.advanceTimersByTimeAsync(1000);
+		reader.open(2);
+		await vi.advanceTimersByTimeAsync(1400);
+		expect(onmark).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(100);
+		expect(onmark).toHaveBeenCalledExactlyOnceWith(true);
+	});
+
+	it.each([
+		['read already', { is_read: true }],
+		['of unknown state', { is_read: null }],
+		['missing', { gone: true }],
+		['in the trash', { location: 'trash' as const }]
+	])('leaves a mail %s as it is', async (_, over) => {
+		await unread(over);
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(onmark).not.toHaveBeenCalled();
+	});
+
+	it('leaves a mail marked by hand in between', async () => {
+		const { reader } = await unread();
+		await vi.advanceTimersByTimeAsync(500);
+		reader.setRead(true);
+		await vi.advanceTimersByTimeAsync(0);
+		reader.setRead(false);
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(onmark).not.toHaveBeenCalled();
+	});
+
+	it('cancels once the mail is left', async () => {
+		const { screen } = await unread();
+		await vi.advanceTimersByTimeAsync(500);
+		await screen.unmount();
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(onmark).not.toHaveBeenCalled();
+	});
+});
+
+describe('the panel of the links', () => {
+	const panel = () => browser.getByRole('dialog');
+	const clickInMail = async () => {
+		await expect.poll(() => document.querySelector('.space.shown')).not.toBeNull();
+		frame()!.contentDocument!.querySelector('a')!.click();
+		await expect.element(panel()).toBeVisible();
+	};
+
+	it('forgets the clicked link once closed, and closes with the mail', async () => {
+		const { reader } = await read();
+		await expect.poll(frame).not.toBeNull();
+		await clickInMail();
+		await expect.element(panel()).toMatchTextContent(/The link you clicked/);
+		await userEvent.keyboard('{Escape}');
+		await expect.element(panel()).not.toBeInTheDocument();
+		await button('Links (2)').click();
+		await expect.element(panel()).toBeVisible();
+		await expect.element(panel()).not.toMatchTextContent(/The link you clicked/);
+		reader.open(2);
+		await expect.element(panel()).not.toBeInTheDocument();
+	});
+});
+
+describe('a document that does not come', () => {
+	it.each(['/invented/nowhere', 'data:text/html,'])('gives the text for %s', async (url) => {
+		answer.view = view({ document: { ...view().document!, url, url_with_images: url } });
+		await read();
+		await expect.element(text('The formatted mail could not be loaded.')).toBeVisible();
+		await expect.element(text(/First line/)).toBeVisible();
+		expect(frame()).toBeNull();
+		await expect.element(button('Try again')).toBeVisible();
+	});
+});
+
+describe('the text of a mail', () => {
+	const RLO = '\u202e';
+
+	it('is isolated wherever it shows, and no name or address turns another round', async () => {
+		answer = {
+			facts: facts({
+				sender_name: `Bank${RLO} <`,
+				sender: `ann${RLO}@example.com`,
+				subject: `Subject${RLO}`,
+				reason: `Reason${RLO}`,
+				summary: `Summary${RLO}`
+			}),
+			view: view({ links: [{ text: `Text${RLO}`, url: 'https://example.org/x' }] })
+		};
+		await read();
+		await expect.poll(frame).not.toBeNull();
+		const who = document.querySelector('.who')!;
+		expect(who.textContent).not.toContain(RLO);
+		expect([...who.querySelectorAll('bdi')].map((one) => one.textContent)).toEqual([
+			'Bank <',
+			'ann@example.com'
+		]);
+		const isolated = () => [...document.querySelectorAll('bdi')].map((one) => one.textContent);
+		for (const text of [`Subject${RLO}`, `Reason${RLO}`, `Summary${RLO}`]) {
+			expect(isolated()).toContain(text);
+		}
+		await button('Links (1)').click();
+		await expect.element(browser.getByRole('dialog')).toBeVisible();
+		expect(isolated()).toContain(`Text${RLO}`);
+		expect(isolated()).toContain('https://example.org/x');
+	});
+
+	it('isolates each recipient, without its controls', async () => {
+		answer = {
+			facts: facts({ sent: true, recipients: [`bob${RLO}@example.net`, 'cleo@example.org'] }),
+			view: view({ document: null })
+		};
+		await read();
+		await expect.element(browser.getByRole('term').first()).toBeVisible();
+		expect(fact('To')).toBe('bob@example.net, cleo@example.org');
+		const names = [...document.querySelectorAll('dd bdi')].map((one) => one.textContent);
+		expect(names.slice(0, 2)).toEqual(['bob@example.net', 'cleo@example.org']);
+	});
+});

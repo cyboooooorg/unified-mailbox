@@ -87,3 +87,38 @@ it('shows the colours of each palette, in the mode on screen', async () => {
 		])
 	);
 });
+
+const widthOf = () => localStorage.getItem('unified-mailbox.list-width');
+
+it.each([
+	['Narrow', '320'],
+	['Usual', '410'],
+	['Wide', '560']
+])('keeps the %s list where the separator keeps its width', async (name, width) => {
+	localStorage.setItem('unified-mailbox.list-width', '500');
+	await runThemeScript();
+	const screen = await render(AppearanceSection);
+	const radio = screen
+		.getByRole('group', { name: 'Width of the list' })
+		.getByRole('radio', { name });
+	await radio.click();
+	expect(widthOf()).toBe(width);
+	await expect.element(radio).toBeChecked();
+});
+
+it.each([
+	[null, 'Usual'],
+	['320', 'Narrow'],
+	['560', 'Wide'],
+	['500', null]
+])('shows the choice of the stored width %o', async (stored, name) => {
+	if (stored !== null) localStorage.setItem('unified-mailbox.list-width', stored);
+	await runThemeScript();
+	const screen = await render(AppearanceSection);
+	const group = screen.getByRole('group', { name: 'Width of the list' });
+	await expect.element(group).toBeVisible();
+	const checked = [...group.element().querySelectorAll('input')]
+		.filter((input) => input.checked)
+		.map((input) => input.closest('label')!.textContent.trim());
+	expect(checked).toEqual(name === null ? [] : [name]);
+});

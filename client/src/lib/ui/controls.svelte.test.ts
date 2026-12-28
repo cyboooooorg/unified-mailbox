@@ -207,6 +207,27 @@ describe('Tag', () => {
 	});
 });
 
+it.each([
+	[1000, 38],
+	[390, 32]
+])('at %i px wide, a compact button is %i px tall', async (width, height) => {
+	await page.viewport(width, 700);
+	const screen = await render(Button, { compact: true, children: text('Links') });
+	expect(screen.getByRole('button').element().getBoundingClientRect().height).toBe(height);
+});
+
+it('on a phone, a compact button catches a finger on 44 px', async () => {
+	await page.viewport(390, 700);
+	const screen = await render(Button, { compact: true, children: text('Links') });
+	const button = screen.getByRole('button').element() as HTMLElement;
+	button.style.margin = '20px';
+	const { left, width, top, bottom } = button.getBoundingClientRect();
+	const at = (y: number) => document.elementFromPoint(left + width / 2, y);
+	expect(at(top - 5.5)).toBe(button);
+	expect(at(bottom + 5.5)).toBe(button);
+	expect(at(top - 8)).not.toBe(button);
+});
+
 it('ErrorMessage is announced, unless the page has several', async () => {
 	const screen = await render(ErrorMessage, { children: text('It failed.') });
 	await expect.element(screen.getByRole('alert')).toHaveTextContent('It failed.');

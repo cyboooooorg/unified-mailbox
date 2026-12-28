@@ -1,0 +1,690 @@
+<!-- The list of mails: its bar, its chips, and how it follows the server. -->
+<script lang="ts">
+	import { onMount, tick, untrack } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
+	import ListChecks from '@lucide/svelte/icons/list-checks';
+	import MailIcon from '@lucide/svelte/icons/mail';
+	import MailOpen from '@lucide/svelte/icons/mail-open';
+	import X from '@lucide/svelte/icons/x';
+	import { goto } from '$app/navigation';
+	import { page } from '$app/state';
+	import { m } from '#lib/paraglide/messages.js';
+	import { api } from '../api/app';
+	import type { components } from '../api/schema';
+	import { session } from '../auth/session.svelte';
+	import { events } from '../events/hub.svelte';
+	import { formatNumber } from '../i18n/format';
+	import { locale } from '../i18n/locale.svelte';
+	import FiltersPanel from './FiltersPanel.svelte';
+	import {
+		chipsOf,
+		isStart,
+		parseFilters,
+		START,
+		toQuery,
+		toSearch,
+		type Filters
+	} from './filters';
+	import { createMailList, isUnread, type Mail } from './list.svelte';
+	import MailRow from './MailRow.svelte';
+	import { chipName } from './names';
+	import Shortcuts from './Shortcuts.svelte';
+	import { followJob } from '../status/follow-job';
+	import { createReloadSync, type Loaded } from '../status/sync';
+	import { Button, Checkbox, Chip, ErrorMessage, IconButton, messages } from '../ui';
+	import { hovers, narrow, twoPanes } from '../ui/width.svelte';
+	import { withMail } from '../reader/address';
+
+	interface Props {
+		/** The mail open beside the list, or in its place. */
+		openId: number | null;
+		/** Out of sight, while a mail takes its place. */
+		hidden: boolean;
+		/** `move`: from the open mail to the next one. */
+		onopen: (mail: Mail, how: 'click' | 'key' | 'move') => void;
+		onclose: () => void;
+		/** A choice of read or unread, and that the mailbox did not take all of it. */
+		onmarked: (ids: number[], read: boolean) => void;
+		onrefused: () => void;
+	}
+
+	let { openId, hidden, onopen, onclose, onmarked, onrefused }: Props = $props();
+
+	type Schemas = components['schemas'];
+
+	let accounts = $state<Loaded<Schemas['AccountsDto']>>({ data: null, failed: false });
+	let tags = $state<Loaded<Schemas['TagDto'][]>>({ data: null, failed: false });
+	let folders = $state<Loaded<Schemas['MailFoldersDto']>>({ data: null, failed: false });
+	const accountSync = createReloadSync(
+		async () => (await api.GET('/api/v1/accounts')).data ?? null,
+		(state) => (accounts = state)
+	);
+	const tagSync = createReloadSync(
+		async () => (await api.GET('/api/v1/tags')).data ?? null,
+		(state) => (tags = state)
+	);
+	const folderSync = createReloadSync(
+		async () => (await api.GET('/api/v1/folders')).data ?? null,
+		(state) => (folders = state)
+	);
+
+	async function fetchJob(id: number) {
+		// Nobody left to tell, and a request without a token would undo a new pairing.
+		if (!session.signedIn) return 'gone';
+		const { data, response } = await api.GET('/api/v1/jobs/{id}', { params: { path: { id } } });
+		return data ?? ([401, 404].includes(response.status) ? 'gone' : null);
+	}
+
+	/** What scrolls the list from 900 px; below, the window does. */
+	let pane = $state<HTMLElement>();
+	/** Where the window was when a mail took the place of the list. */
+	let left = 0;
+	/** Whichever of the two does not scroll stays at 0. */
+	const atTop = () => (pane?.scrollTop ?? 0) < 8 && (hidden ? left : window.scrollY) < 8;
+
+	let selecting = $state(false);
+	const selected = new SvelteSet<number>();
+
+	const list = createMailList({
+		fetchPage: async (query) =>
+			(await api.GET('/api/v1/mails', { params: { query } })).data ?? null,
+		markOne: async (id, read) =>
+			(await api.PUT('/api/v1/mails/{id}/read', { params: { path: { id } }, body: { read } }))
+				.response.ok,
+		markMany: async (ids, read) => {
+			const { data } = await api.POST('/api/v1/mails/read', { body: { ids, read } });
+			if (!data) return null;
+			const job = await followJob(data.job_id, events, fetchJob);
+			return job?.status === 'succeeded' ? job.failed : 'unknown';
+		},
+		mayRefresh: () => !selecting && atTop()
+	});
+
+	/** The minutes pass: "today" becomes yesterday while the app stays open. */
+	let now = $state(new Date());
+
+	const filters = $derived(parseFilters(new URLSearchParams(page.url.search)));
+	const search = $derived(toSearch(filters));
+	const known = $derived({
+		tags: tags.data ?? [],
+		accounts: accounts.data?.accounts ?? [],
+		language: locale.current
+	});
+	const chips = $derived(
+		chipsOf(filters).map((chip) => ({ ...chip, name: chipName(chip, known) }))
+	);
+
+	// By the text of the filters: a link that changes nothing reloads nothing.
+	$effect(() => {
+		const from = parseFilters(new URLSearchParams(search));
+		untrack(() => {
+			leaveSelection();
+			current = null;
+			place = 0;
+			now = new Date();
+			void list.open(() => toQuery(from, new Date())).then(focusOnArrival);
+		});
+	});
+
+	onMount(() => {
+		void accountSync.load();
+		void tagSync.load();
+		void folderSync.load();
+		const clock = setInterval(() => (now = new Date()), 60_000);
+		// The first connection may come after the first load, and miss a change in between.
+		const leave = events.subscribe({
+			onConnect: () => {
+				void accountSync.load();
+				void tagSync.load();
+				void folderSync.load();
+				list.changed();
+			},
+			onEvent: (event) => {
+				if (event.type === 'mails_changed') {
+					list.changed();
+					folderSync.changed();
+				} else if (event.type === 'tags_changed') {
+					tagSync.changed();
+					list.changed();
+				} else if (event.type === 'accounts_changed') {
+					accountSync.changed();
+					folderSync.changed();
+					list.changed();
+				}
+			}
+		});
+		return () => {
+			clearInterval(clock);
+			leave();
+			list.stop();
+		};
+	});
+
+	function show(next: Filters) {
+		// A fixed app path: there is nothing to resolve against a base.
+		// eslint-disable-next-line svelte/no-navigation-without-resolve
+		void goto(`/inbox${withMail(toSearch(next), twoPanes.current ? openId : null)}`, {
+			reset: false
+		});
+	}
+
+	// The list: one stop for Tab, then the arrows go from mail to mail.
+	let feed = $state<HTMLElement>();
+	/** By its id: mails come and go above it. */
+	let current = $state<number | null>(null);
+	/** Where it was last, for the one that takes over when it leaves. */
+	let place = $state(0);
+	let shortcuts = $state(false);
+	let arrived = false;
+	const rowOf = (index: number) => feed?.children[index] as HTMLElement | undefined;
+	const found = $derived(list.items.findIndex((mail) => mail.id === current));
+	const active = $derived(found >= 0 ? found : Math.min(place, Math.max(0, list.items.length - 1)));
+	$effect(() => {
+		if (found >= 0) place = found;
+	});
+
+	const indexOf = (id: number | null) => list.items.findIndex((mail) => mail.id === id);
+
+	// Before the list leaves the screen, and once it is back.
+	let was: number | null = null;
+	let out = false;
+	$effect.pre(() => {
+		if (hidden && !out) left = window.scrollY;
+	});
+	$effect(() => {
+		const id = openId;
+		const gone = hidden;
+		untrack(() => {
+			list.hold(id);
+			if (gone) window.scrollTo(0, 0);
+			else if (out) window.scrollTo(0, left);
+			// Closed: the row has the focus again.
+			if (id === null && was !== null) returnTo = was;
+			else if (id !== null) current = id;
+			was = id;
+			out = gone;
+		});
+	});
+
+	/** The mail just closed, whose row takes the focus once the list shows it. */
+	let returnTo = $state<number | null>(null);
+	$effect(() => {
+		const closed = returnTo;
+		// After a reload, the list may still be on its way.
+		if (closed === null || hidden || !list.loaded) return;
+		untrack(() => {
+			returnTo = null;
+			// Once the rows are those the list now holds.
+			void tick().then(() => showRow(closed));
+		});
+	});
+
+	/** The height of the navigation at the bottom of a phone. */
+	const BOTTOM_BAR = 57;
+	function showRow(id: number) {
+		const at = indexOf(id);
+		const row = rowOf(at >= 0 ? at : active);
+		if (!row) return;
+		row.focus({ preventScroll: true });
+		const { top, bottom } = row.getBoundingClientRect();
+		// Where the list was is the rule; after a reload, it was never there.
+		if (top < 0 || bottom > window.innerHeight - (narrow.current ? BOTTOM_BAR : 0)) {
+			row.scrollIntoView({ block: 'center' });
+		}
+	}
+
+	/** On a computer the shortcuts work at once; a phone has none. */
+	function focusOnArrival() {
+		if (arrived || !list.loaded) return;
+		arrived = true;
+		if (!narrow.current && document.activeElement === document.body) {
+			// An open mail has its row, or the focus stays where it is.
+			const at = openId === null ? 0 : indexOf(openId);
+			void tick().then(() => rowOf(at)?.focus({ preventScroll: true }));
+		}
+	}
+
+	function move(index: number) {
+		if (index < 0 || index >= list.items.length) return;
+		const mail = list.items[index];
+		current = mail.id;
+		rowOf(index)?.focus();
+		if (openId !== null && twoPanes.current) onopen(mail, 'move');
+	}
+
+	function openRow(index: number, how: 'click' | 'key') {
+		current = list.items[index].id;
+		// A click leaves the focus in the list, in every browser.
+		if (how === 'click' && twoPanes.current) rowOf(index)?.focus({ preventScroll: true });
+		onopen(list.items[index], how);
+	}
+
+	// The focus never falls out of the screen with the mail or the button that had it.
+	let inside = false;
+	$effect(() => {
+		void [list.items, list.outdated, selecting];
+		if (inside && document.activeElement === document.body) {
+			rowOf(untrack(() => active))?.focus({ preventScroll: true });
+		}
+	});
+	function onfocusin(event: FocusEvent) {
+		inside = true;
+		const row = (event.target as HTMLElement).closest('article');
+		if (row) current = Number(row.dataset.id);
+	}
+	function onfocusout(event: FocusEvent & { currentTarget: HTMLElement }) {
+		const from = event.target as HTMLElement;
+		const screen = event.currentTarget;
+		// What is removed loses the focus too, and that is not leaving.
+		setTimeout(() => {
+			if (from.isConnected && !screen.contains(document.activeElement)) inside = false;
+		});
+	}
+
+	/** The action of a key, from the list or, without its arrows, from the open mail. */
+	function press(event: KeyboardEvent, from: number, arrows: boolean) {
+		if (event.ctrlKey || event.metaKey || event.altKey) return;
+		const mail = list.items[from];
+		const openKey = () => openRow(from, 'key');
+		/** Enter on a button of the row is for the button. */
+		const onRow = (event.target as HTMLElement).localName === 'article';
+		const moves = arrows || twoPanes.current;
+		const next = moves && list.items.length > 0 ? () => move(from + 1) : undefined;
+		const previous = moves && mail ? () => move(from - 1) : undefined;
+		const keys: Record<string, (() => void) | undefined> = {
+			j: next,
+			k: previous,
+			ArrowDown: arrows ? next : undefined,
+			ArrowUp: arrows ? previous : undefined,
+			Enter: arrows && onRow && !selecting && mail ? openKey : undefined,
+			o: arrows && !selecting && mail ? openKey : undefined,
+			x:
+				arrows && mail
+					? () => {
+							selecting = true;
+							toggle(mail.id);
+						}
+					: undefined,
+			u: mail ? () => void (selected.size > 0 ? markSelection() : markOne(mail)) : undefined,
+			Escape: selecting ? leaveSelection : openId !== null ? onclose : undefined,
+			'?': () => (shortcuts = true)
+		};
+		const action = Object.hasOwn(keys, event.key) ? keys[event.key] : undefined;
+		if (!action) return;
+		event.preventDefault();
+		action();
+	}
+
+	const onkeydown = (event: KeyboardEvent) => press(event, active, true);
+
+	/** The accounts and tags the list loaded, which the open mail names too. */
+	export function names() {
+		return { accounts: accounts.data?.accounts ?? [], tags: tags.data ?? [] };
+	}
+
+	export const stamp = () => list.stamp();
+	export const choice = (id: number, since: number) => list.choice(id, since);
+
+	/** A key pressed in the open mail. */
+	export function readerKey(event: KeyboardEvent): void {
+		const at = indexOf(openId);
+		// From a mail the list does not show, the next one is the first.
+		press(event, at >= 0 || openId !== null ? at : active, false);
+	}
+
+	function toggle(id: number) {
+		if (!selected.delete(id)) selected.add(id);
+	}
+	function leaveSelection() {
+		selecting = false;
+		selected.clear();
+	}
+	/** Of the mails still on screen: a refresh may have taken some away. */
+	const selection = $derived(list.items.filter((mail) => selected.has(mail.id)));
+	const allSelected = $derived(selection.length > 0 && selection.length === list.items.length);
+	const makesRead = $derived(selection.length === 0 || selection.some(isUnread));
+
+	const markOne = (mail: Mail) => setRead(mail.id, isUnread(mail));
+
+	/** Marks one mail, listed or not. */
+	export async function setRead(id: number, read: boolean): Promise<void> {
+		onmarked([id], read);
+		const { failed } = await list.mark([id], read);
+		if (failed > 0) {
+			messages.show(m.inbox_mark_failed());
+			onrefused();
+		}
+	}
+
+	async function markSelection() {
+		const read = makesRead;
+		const ids = selection.filter((mail) => isUnread(mail) === read).map((mail) => mail.id);
+		leaveSelection();
+		if (ids.length === 0) return;
+		const count = formatNumber(ids.length, locale.current);
+		messages.show(read ? m.inbox_marked_read({ count }) : m.inbox_marked_unread({ count }), {
+			undo: () => void mark(ids, !read)
+		});
+		await mark(ids, read);
+	}
+	async function mark(ids: number[], read: boolean) {
+		onmarked(ids, read);
+		const { failed, unsure } = await list.mark(ids, read);
+		if (unsure || failed > 0) onrefused();
+		if (unsure) messages.show(m.inbox_mark_unsure());
+		else if (failed === 1) messages.show(m.inbox_mark_failed());
+		else if (failed > 1) {
+			messages.show(m.inbox_mark_failed_many({ count: formatNumber(failed, locale.current) }));
+		}
+	}
+
+	async function refresh() {
+		leaveSelection();
+		pane?.scrollTo(0, 0);
+		window.scrollTo(0, 0);
+		await list.refresh();
+	}
+
+	const count = $derived(
+		list.total === 1
+			? m.inbox_count_one()
+			: m.inbox_count({ count: formatNumber(list.total, locale.current) })
+	);
+	const noAccount = $derived(accounts.data !== null && accounts.data.accounts.length === 0);
+</script>
+
+<div class="list" id="mail-list" bind:this={pane} {hidden} {onfocusin} {onfocusout}>
+	<div class="top">
+		{#if selecting}
+			<div class="bar" role="toolbar" aria-label={m.inbox_select()}>
+				<Checkbox
+					label={allSelected ? m.inbox_unselect_all() : m.inbox_select_all()}
+					hideLabel
+					checked={allSelected}
+					onchange={(on: boolean) => {
+						selected.clear();
+						if (on) for (const mail of list.items) selected.add(mail.id);
+					}}
+				/>
+				<span class="title" role="status">
+					{m.inbox_selected({ count: formatNumber(selection.length, locale.current) })}
+				</span>
+				<IconButton
+					label={makesRead ? m.inbox_mark_read() : m.inbox_mark_unread()}
+					icon={makesRead ? MailOpen : MailIcon}
+					disabled={selection.length === 0}
+					onclick={markSelection}
+				/>
+				<IconButton label={m.inbox_select_done()} icon={X} onclick={leaveSelection} />
+			</div>
+		{:else}
+			<div class="bar">
+				<div class="title">
+					<h1>{m.inbox_title()}</h1>
+					<span class="count" role="status">{list.loaded ? count : ''}</span>
+				</div>
+				<FiltersPanel
+					{filters}
+					{tags}
+					{accounts}
+					{folders}
+					total={list.loaded ? list.total : null}
+					onchange={show}
+				/>
+				<IconButton
+					label={m.inbox_select()}
+					icon={ListChecks}
+					disabled={list.items.length === 0}
+					onclick={() => (selecting = true)}
+				/>
+			</div>
+		{/if}
+		<ul class="chips" aria-label={m.filters_active()}>
+			{#each chips as { name, without }, index (index)}
+				<li>
+					<Chip
+						label={name}
+						removeLabel={m.filters_remove({ name })}
+						onremove={without ? () => show(without) : undefined}
+					/>
+				</li>
+			{/each}
+		</ul>
+		<!-- In the bar: whoever is far down the list must see it. -->
+		{#if list.outdated}
+			<div class="outdated"><Button onclick={refresh}>{m.inbox_outdated()}</Button></div>
+		{/if}
+	</div>
+
+	{#if list.failed}
+		<div class="notice">
+			<ErrorMessage>{m.inbox_failed()}</ErrorMessage>
+			<Button onclick={() => void list.refresh()}>{m.inbox_retry()}</Button>
+		</div>
+	{/if}
+
+	{#if list.items.length > 0}
+		<!-- The keys are those of the mails inside, which take the focus. -->
+		<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+		<div
+			class="feed"
+			role="feed"
+			aria-label={m.inbox_title()}
+			aria-busy={list.loading || list.loadingMore}
+			bind:this={feed}
+			{onkeydown}
+		>
+			{#each list.items as mail, index (mail.id)}
+				{@const picked = selected.has(mail.id)}
+				<!-- A press anywhere on the row is a shortcut for its checkbox. -->
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+				<article
+					data-id={mail.id}
+					tabindex={index === active ? 0 : -1}
+					aria-labelledby="mail-{mail.id} mail-{mail.id}-subject"
+					aria-posinset={index + 1}
+					aria-setsize={Math.max(list.total, list.items.length)}
+					aria-current={mail.id === openId ? 'true' : undefined}
+					class:selecting
+					class:picked={selecting && picked}
+					onclick={(event) => {
+						const on = (event.target as Element).closest('label, button');
+						if (selecting) {
+							if (!on) toggle(mail.id);
+						} else if (!on) openRow(index, 'click');
+					}}
+				>
+					{#if selecting}
+						<Checkbox
+							label={m.mail_select({ subject: mail.subject || m.mail_no_subject() })}
+							hideLabel
+							tabindex={index === active ? 0 : -1}
+							checked={picked}
+							onchange={() => toggle(mail.id)}
+						/>
+					{/if}
+					<MailRow {mail} tags={known.tags} {now} nameId="mail-{mail.id}" />
+					<!-- A finger cannot see it before pressing it: it goes through the selection. -->
+					{#if !selecting && !narrow.current && hovers.current}
+						<span class="actions">
+							<IconButton
+								label={isUnread(mail) ? m.inbox_mark_read() : m.inbox_mark_unread()}
+								icon={isUnread(mail) ? MailOpen : MailIcon}
+								tabindex={index === active ? 0 : -1}
+								onclick={() => void markOne(mail)}
+							/>
+						</span>
+					{/if}
+				</article>
+			{/each}
+		</div>
+		{#if list.moreFailed}
+			<div class="notice"><ErrorMessage>{m.inbox_failed()}</ErrorMessage></div>
+		{/if}
+		{#if list.hasMore}
+			<div class="more">
+				<Button disabled={list.loadingMore} onclick={() => void list.more()}>
+					{list.loadingMore ? m.inbox_loading_more() : m.inbox_more()}
+				</Button>
+			</div>
+		{/if}
+	{:else if list.loading}
+		<p class="empty" role="status">{m.inbox_loading()}</p>
+	{:else if list.loaded && noAccount}
+		<div class="empty">
+			<p>{m.inbox_no_account()}</p>
+			<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
+			<a href="/settings">{m.inbox_connect()}</a>
+		</div>
+	{:else if list.loaded}
+		<div class="empty">
+			<p>{isStart(filters) ? m.inbox_empty_start() : m.inbox_empty()}</p>
+			{#if !isStart(filters)}
+				<Button onclick={() => show(START)}>{m.inbox_clear_filters()}</Button>
+			{/if}
+		</div>
+	{/if}
+</div>
+<Shortcuts bind:open={shortcuts} />
+
+<style>
+	.list {
+		width: 100%;
+		max-width: 48rem;
+		margin: 0 auto;
+		padding: 0 1.125rem 1.75rem;
+	}
+	/* Its own pane, as wide as the page says. */
+	@media (min-width: 900px) {
+		.list {
+			width: auto;
+			max-width: none;
+			min-width: 0;
+			margin: 0;
+			overflow-y: auto;
+		}
+	}
+	/* Stays in sight: the selection acts on mails far down the list. */
+	.top {
+		position: sticky;
+		z-index: 4;
+		top: 0;
+		margin-inline: -0.5rem;
+		padding: 0.75rem 0.5rem 0.625rem;
+		border-bottom: 1px solid var(--line);
+		background: var(--bg);
+	}
+	.bar {
+		display: flex;
+		align-items: center;
+		gap: 0.375rem;
+		min-height: var(--control);
+	}
+	.title {
+		display: flex;
+		flex: 1;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: 0 0.625rem;
+		min-width: 0;
+	}
+	span.title {
+		padding-left: 0.375rem;
+		font-weight: 650;
+	}
+	h1 {
+		font-size: 1.5rem;
+	}
+	.count {
+		color: var(--mute);
+	}
+	.chips {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.375rem;
+		margin: 0.5rem 0 0;
+		padding: 0;
+		list-style: none;
+	}
+	li {
+		min-width: 0;
+		max-width: 100%;
+	}
+	article {
+		position: relative;
+		display: flex;
+		align-items: flex-start;
+		gap: 0.75rem;
+		padding: var(--row-y) 0.5rem;
+		margin-inline: -0.5rem;
+		border-bottom: 1px solid var(--line);
+		/* What takes the focus must not hide under the bar. */
+		scroll-margin-top: 7rem;
+	}
+	article:focus-visible {
+		outline-offset: -2px;
+	}
+	article > :global(.mail) {
+		flex: 1;
+	}
+	article {
+		cursor: pointer;
+	}
+	/* The box at the height of the first line, on a target as tall as a control. */
+	.selecting > :global(label) {
+		margin: calc((1.45em - var(--control)) / 2) 0;
+	}
+	.picked,
+	article[aria-current] {
+		background: var(--sel);
+	}
+	/* Its place is kept: showing it moves nothing and hides nothing. */
+	.actions {
+		flex: none;
+		align-self: center;
+		margin-block: -0.5rem;
+		opacity: 0;
+	}
+	article:focus-within .actions {
+		opacity: 1;
+	}
+	@media (hover: hover) {
+		article:hover {
+			background: var(--sel);
+		}
+		article:hover .actions {
+			opacity: 1;
+		}
+	}
+	.outdated {
+		display: grid;
+		justify-content: center;
+		margin-top: 0.5rem;
+	}
+	.notice,
+	.empty {
+		display: grid;
+		justify-items: center;
+		gap: 0.75rem;
+		padding: 1rem 0;
+		text-align: center;
+	}
+	.empty {
+		padding: 3rem 0;
+		color: var(--mute);
+	}
+	a {
+		color: var(--ink);
+		font-weight: 600;
+	}
+	.more {
+		display: grid;
+		justify-content: center;
+		padding: 1.25rem 0;
+	}
+	@media (max-width: 599.98px) {
+		.list {
+			padding-inline: 0.875rem;
+		}
+	}
+</style>

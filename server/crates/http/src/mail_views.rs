@@ -292,6 +292,7 @@ fn document(mail: &CleanMail, token: &str, remote: bool) -> String {
             body += &format!(" src=\"{IMAGE_PATH}?t={token}&amp;n={n}\"");
         }
     }
+    // The client tells it from an error page by this head: `MailFrame.svelte`.
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><style>{DOCUMENT_STYLE}</style>\
          </head><body>{body}</body></html>"

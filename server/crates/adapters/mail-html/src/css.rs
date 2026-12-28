@@ -1,10 +1,13 @@
-//! The CSS of a mail, without its addresses nor its dark mode.
+//! The CSS of a mail, without its addresses, its dark mode, its animations
+//! nor its lengths that follow a height.
 //!
 //! It is read token by token, as in [CSS Syntax]: the unquoted `url(…)`,
 //! strings, comments and escapes each have their own rules, and a browser
 //! must read what is left as the author wrote it.
 //!
 //! [CSS Syntax]: https://www.w3.org/TR/css-syntax-3/#tokenization
+
+use std::borrow::Cow;
 
 /// Disarms what a sheet, a `style` or a `media` attribute could do to the
 /// app:
@@ -14,29 +17,41 @@
 /// - no rule under a `prefers-color-scheme` condition applies, and the
 ///   `color-scheme` property, which `light-dark()` and `CanvasText` follow,
 ///   is unknown: the mail stays on white, where it could write in white for
-///   a dark device.
+///   a dark device;
+/// - a length that follows the height of the window becomes the same number
+///   of `vw`: the window is the frame, which is as tall as its content, so
+///   the two would grow each other without end;
+/// - `@keyframes` is unknown, so that no animation makes the app lay the
+///   mail out again at every frame.
 pub fn disarm(css: &str) -> String {
     let mut out = String::with_capacity(css.len());
     let mut at = 0;
     let mut after_at_sign = false;
+    let mut after_hash = false;
     while at < css.len() {
         let (token, end) = token(css, at);
-        let instead = match &token {
-            Token::Name(name) if after_at_sign && name == "import" => Some("no-import"),
-            Token::Name(name) if name == "prefers-color-scheme" => Some("no-color-scheme"),
-            Token::Name(name) if name == "color-scheme" => Some("no-scheme"),
-            Token::Url => Some("none"),
-            Token::Function(name) if loads(name) => Some("none"),
+        let instead: Option<Cow<str>> = match &token {
+            Token::Name(name) if after_at_sign && name == "import" => Some("no-import".into()),
+            Token::Name(name) if after_at_sign && animates(name) => Some("no-keyframes".into()),
+            Token::Name(name) if name == "prefers-color-scheme" => Some("no-color-scheme".into()),
+            Token::Name(name) if name == "color-scheme" => Some("no-scheme".into()),
+            // A hash and an at-keyword are no numbers.
+            Token::Name(name) if !after_at_sign && !after_hash && is_number(&css[at..]) => {
+                in_widths(name).map(Cow::Owned)
+            }
+            Token::Url => Some("none".into()),
+            Token::Function(name) if loads(name) => Some("none".into()),
             _ => None,
         };
         after_at_sign = token == Token::Other && &css[at..end] == "@";
+        after_hash = token == Token::Other && &css[at..end] == "#";
         let end = match token {
             Token::Function(_) if instead.is_some() => function_end(css, end),
             _ => end,
         };
-        out.push_str(instead.unwrap_or(&css[at..end]));
+        out.push_str(instead.as_deref().unwrap_or(&css[at..end]));
         // `none` must not become the start of a longer name, nor of a function.
-        if instead == Some("none")
+        if instead.as_deref() == Some("none")
             && css[end..].starts_with(|c| in_name(c) || matches!(c, '\\' | '('))
         {
             out.push_str("/**/");
@@ -52,6 +67,44 @@ fn loads(function: &str) -> bool {
     ["url", "src", "image", "image-set"]
         .iter()
         .any(|name| function.ends_with(name))
+}
+
+fn animates(at_rule: &str) -> bool {
+    ["keyframes", "-webkit-keyframes", "-moz-keyframes"].contains(&at_rule)
+}
+
+/// Whether what is written there starts as a number: a name whose first digit
+/// is escaped is not one.
+fn is_number(css: &str) -> bool {
+    let unsigned = css.strip_prefix('-').unwrap_or(css);
+    unsigned.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// `dimension`, a number and its unit, in `vw` when the unit follows a
+/// height: those of the window, and of a container, which is the window when
+/// the mail declares none.
+fn in_widths(dimension: &str) -> Option<String> {
+    // `vi` and `cqi` follow the height in a vertical writing mode, and equal
+    // `vw` otherwise.
+    const HEIGHTS: [&str; 25] = [
+        "vh", "svh", "lvh", "dvh", "vb", "svb", "lvb", "dvb", "vi", "svi", "lvi", "dvi", "vmin",
+        "svmin", "lvmin", "dvmin", "vmax", "svmax", "lvmax", "dvmax", "cqh", "cqb", "cqi", "cqmin",
+        "cqmax",
+    ];
+    let digits = |from: usize| {
+        let rest = &dimension[from..];
+        from + rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len()
+    };
+    let mut end = digits(usize::from(dimension.starts_with('-')));
+    if let Some(exponent) = dimension[end..].strip_prefix('e') {
+        let sign = usize::from(exponent.starts_with('-'));
+        let after = digits(end + 1 + sign);
+        if after > end + 1 + sign {
+            end = after;
+        }
+    }
+    let (number, unit) = dimension.split_at(end);
+    HEIGHTS.contains(&unit).then(|| format!("{number}vw"))
 }
 
 #[derive(PartialEq, Eq)]

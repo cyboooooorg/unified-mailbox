@@ -1,10 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page as browser, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import { inventedMails, mailPage, folders, tags } from '../../../e2e/mails';
 import type { components } from '../../lib/api/schema';
 import { locale } from '../../lib/i18n/locale.svelte';
 import { CHANGES_MS } from '../../lib/inbox/list.svelte';
+import * as app from '../../lib/reader/fixtures-app.svelte';
 import { messages } from '../../lib/ui';
 import '../../lib/ui/tokens.css';
 import Page from './+page.svelte';
@@ -13,7 +14,6 @@ type Schemas = components['schemas'];
 type Query = Record<string, string | number | boolean | (string | number)[]>;
 
 const mocks = vi.hoisted(() => ({
-	page: { url: new URL('http://localhost/inbox') },
 	session: { signedIn: true },
 	goto: vi.fn(),
 	get: vi.fn(),
@@ -22,7 +22,7 @@ const mocks = vi.hoisted(() => ({
 	listeners: new Set<{ onConnect(): void; onEvent(event: unknown): void }>()
 }));
 vi.mock('$app/navigation', () => ({ goto: mocks.goto }));
-vi.mock('$app/state', () => ({ page: mocks.page }));
+vi.mock('$app/state', () => import('../../lib/reader/fixtures-app.svelte'));
 vi.mock('../../lib/api/app', () => ({
 	api: { GET: mocks.get, PUT: mocks.put, POST: mocks.post }
 }));
@@ -55,6 +55,22 @@ let jobStatus: number;
 const answer = (data: unknown, status = 200) =>
 	Promise.resolve({ data, response: { status, ok: status < 400 } });
 
+/** Its facts, from the mail of the list: a text only, so that no view is asked for. */
+function factsOf(id: number) {
+	const mail = mails.find((one) => one.id === id);
+	if (!mail) return answer(undefined, 404);
+	const { preview, ...rest } = mail;
+	return answer({
+		...rest,
+		authenticated: true,
+		reason: null,
+		gone_since: null,
+		text: preview,
+		text_truncated: false,
+		formatted: false
+	});
+}
+
 beforeEach(async () => {
 	mails = inventedMails(Date.now());
 	accounts = [account(1, 'ann@example.com'), account(2, 'ann@example.org')];
@@ -63,25 +79,29 @@ beforeEach(async () => {
 	jobStatus = 200;
 	mocks.session.signedIn = true;
 	document.documentElement.removeAttribute('data-density');
-	mocks.page.url = new URL('http://localhost/inbox');
 	mocks.goto.mockReset();
+	app.arrive('');
 	mocks.put.mockReset().mockImplementation(() => answer(undefined, 204));
 	mocks.post.mockReset().mockImplementation(() => answer({ job_id: 20 }, 202));
 	mocks.get
 		.mockReset()
-		.mockImplementation((path: string, options?: { params: { query: Query } }) => {
-			if (path === '/api/v1/accounts') return answer({ accounts, connectable: [] });
-			if (path === '/api/v1/tags') return answer(tags);
-			if (path === '/api/v1/folders') return answer(folders);
-			if (path === '/api/v1/jobs/{id}')
-				return answer(jobStatus === 200 ? job : undefined, jobStatus);
-			if (failing) return Promise.reject(new TypeError('Failed to fetch'));
-			const query = new URLSearchParams();
-			for (const [key, value] of Object.entries(options?.params.query ?? {}))
-				for (const one of [value].flat()) query.append(key, String(one));
-			return answer(mailPage(mails, query));
-		});
+		.mockImplementation(
+			(path: string, options?: { params: { query: Query; path?: { id: number } } }) => {
+				if (path === '/api/v1/accounts') return answer({ accounts, connectable: [] });
+				if (path === '/api/v1/tags') return answer(tags);
+				if (path === '/api/v1/folders') return answer(folders);
+				if (path === '/api/v1/mails/{id}') return factsOf(options!.params.path!.id);
+				if (path === '/api/v1/jobs/{id}')
+					return answer(jobStatus === 200 ? job : undefined, jobStatus);
+				if (failing) return Promise.reject(new TypeError('Failed to fetch'));
+				const query = new URLSearchParams();
+				for (const [key, value] of Object.entries(options?.params.query ?? {}))
+					for (const one of [value].flat()) query.append(key, String(one));
+				return answer(mailPage(mails, query));
+			}
+		);
 	messages.hide();
+	localStorage.removeItem('unified-mailbox.list-width');
 	locale.set('en');
 	await browser.viewport(1100, 800);
 	window.scrollTo(0, 0);
@@ -93,7 +113,7 @@ const focused = () => rows().indexOf(document.activeElement as HTMLElement);
 const mailRequests = () => mocks.get.mock.calls.filter(([path]) => path === '/api/v1/mails').length;
 
 async function open(search = '') {
-	mocks.page.url = new URL(`http://localhost/inbox${search}`);
+	app.arrive(search);
 	const screen = await render(Page);
 	await expect.element(screen.getByRole('article').first()).toBeVisible();
 	return screen;
@@ -202,7 +222,7 @@ describe('the list', () => {
 	});
 
 	it('clears the filters that match nothing', async () => {
-		mocks.page.url = new URL('http://localhost/inbox?tag=promotion');
+		app.arrive('?tag=promotion');
 		const screen = await render(Page);
 		await expect.element(screen.getByText('No mail matches these filters.')).toBeVisible();
 		await screen.getByRole('button', { name: 'Clear the filters' }).click();
@@ -314,7 +334,7 @@ describe('filters', () => {
 
 describe('the panel', () => {
 	async function panelOf(search: string, ready = 'article') {
-		mocks.page.url = new URL(`http://localhost/inbox${search}`);
+		app.arrive(search);
 		const screen = await render(Page);
 		await vi.waitFor(() => expect(document.querySelector(ready)).not.toBeNull());
 		await screen.getByRole('button', { name: 'Filters' }).click();
@@ -638,4 +658,561 @@ it('takes a typed date once it makes sense', async () => {
 	field.blur();
 	expect(mocks.goto).toHaveBeenCalledTimes(1);
 	expect(field.value).toBe('');
+});
+
+describe('two panes', () => {
+	const separator = () => browser.getByRole('separator', { name: 'Width of the list' });
+	const listWidth = () => document.getElementById('mail-list')!.getBoundingClientRect().width;
+	/** What the separator says, and what the list measures. */
+	async function expectWidth(width: number) {
+		await expect.element(separator()).toHaveAttribute('aria-valuenow', String(width));
+		expect(listWidth()).toBe(width);
+	}
+
+	it('says to choose a mail beside the list', async () => {
+		await browser.viewport(900, 800);
+		const screen = await open();
+		await expect.element(screen.getByText('Choose a mail to read it.')).toBeVisible();
+		await expect.element(separator()).toHaveAttribute('aria-controls', 'mail-list');
+		await expect.element(separator()).toHaveAttribute('aria-orientation', 'vertical');
+		await expect.element(separator()).toHaveAttribute('tabindex', '0');
+		await expect.element(separator()).toHaveAttribute('aria-valuemin', '320');
+		await expect.element(separator()).toHaveAttribute('aria-valuemax', '450');
+		await expectWidth(410);
+	});
+
+	it('has one pane below 900 px, and keeps its list when the window changes', async () => {
+		await browser.viewport(899, 800);
+		const screen = await open();
+		await expect.element(separator()).not.toBeInTheDocument();
+		await expect.element(screen.getByText('Choose a mail to read it.')).not.toBeInTheDocument();
+		await browser.viewport(1100, 800);
+		await expect.element(separator()).toBeVisible();
+		expect(mailRequests()).toBe(1);
+	});
+
+	it('moves the separator with the keys, between its limits', async () => {
+		await open();
+		(separator().element() as HTMLElement).focus();
+		await userEvent.keyboard('{ArrowRight}');
+		await expectWidth(426);
+		await userEvent.keyboard('{ArrowLeft}{ArrowLeft}');
+		await expectWidth(394);
+		await userEvent.keyboard('{Home}');
+		await expectWidth(320);
+		await userEvent.keyboard('{ArrowLeft}');
+		await expectWidth(320);
+		await userEvent.keyboard('{End}');
+		await expectWidth(550);
+		await userEvent.keyboard('{ArrowRight}');
+		await expectWidth(550);
+		// Those of the browser, such as going back.
+		await userEvent.keyboard('{Alt>}{ArrowLeft}{/Alt}');
+		await expectWidth(550);
+	});
+
+	it.each([
+		[0, 450],
+		[2, 410]
+	])('follows the pointer held by button %i to %i px', async (button, width) => {
+		await open();
+		const line = separator().element() as HTMLElement;
+		// An invented pointer cannot be captured.
+		line.setPointerCapture = () => {};
+		const at = (type: string, clientX: number) =>
+			line.dispatchEvent(new PointerEvent(type, { button, clientX, pointerId: 1, bubbles: true }));
+		at('pointerdown', 410);
+		at('pointermove', 450);
+		at('lostpointercapture', 450);
+		await expectWidth(width);
+	});
+
+	it('returns to 410 px on a double click', async () => {
+		await open();
+		(separator().element() as HTMLElement).focus();
+		await userEvent.keyboard('{End}');
+		await separator().dblClick();
+		await expectWidth(410);
+		expect(localStorage.getItem('unified-mailbox.list-width')).toBe('410');
+	});
+
+	it('keeps the chosen width, whatever the window allows for a while', async () => {
+		await browser.viewport(1600, 800);
+		const first = await open();
+		(separator().element() as HTMLElement).focus();
+		await userEvent.keyboard('{End}');
+		await expectWidth(800);
+		await browser.viewport(1000, 800);
+		await expectWidth(500);
+		await first.unmount();
+		await browser.viewport(1600, 800);
+		await open();
+		await expectWidth(800);
+	});
+});
+
+describe('opening a mail', () => {
+	const goBack = vi.fn(() => app.back());
+	const subject = () => browser.getByRole('heading', { level: 1 }).last();
+	const back = () => browser.getByRole('button', { name: 'Back' });
+	const row = (at: number) => browser.getByRole('article').nth(at);
+	const open1 = () => document.querySelector('article[aria-current="true"]');
+	const address = () => app.page.url.search;
+	const factsRequests = () =>
+		mocks.get.mock.calls.filter(([path]) => path === '/api/v1/mails/{id}').length;
+
+	beforeEach(() => {
+		mocks.goto.mockImplementation(app.navigate);
+		goBack.mockClear();
+		vi.spyOn(history, 'back').mockImplementation(goBack);
+	});
+	afterEach(() => vi.restoreAllMocks());
+
+	async function reading(search = '') {
+		const screen = await open(search);
+		await vi.waitFor(() => expect(focused()).toBe(0));
+		return screen;
+	}
+
+	it('opens a row with a click, beside the list, which keeps the focus', async () => {
+		await reading('?is=unread');
+		await row(1).click();
+		expect(address()).toBe('?is=unread&mail=999');
+		expect(app.entries).toHaveLength(2);
+		await expect.element(subject()).toHaveTextContent('Photos du week-end');
+		await expect.element(row(1)).toHaveAttribute('aria-current', 'true');
+		expect(document.querySelectorAll('[aria-current="true"]')).toHaveLength(1);
+		expect(focused()).toBe(1);
+		await expect.element(row(0)).toBeVisible();
+	});
+
+	it.each(['{Enter}', 'o'])('opens with %s, and moves to the subject', async (key) => {
+		await reading();
+		await userEvent.keyboard(`j${key}`);
+		expect(address()).toBe('?mail=999');
+		await expect.element(subject()).toHaveFocus();
+	});
+
+	it('leaves Enter to a button of the row', async () => {
+		await reading();
+		const button = document.querySelector('article button') as HTMLButtonElement;
+		button.focus();
+		await userEvent.keyboard('{Enter}');
+		expect(address()).toBe('');
+		expect(mocks.put).toHaveBeenCalledTimes(1);
+		await row(1).hover();
+		await row(1).getByRole('button', { name: 'Mark as read' }).click();
+		expect(address()).toBe('');
+	});
+
+	it('opens nothing while mails are selected', async () => {
+		const screen = await reading();
+		await screen.getByRole('button', { name: 'Select', exact: true }).click();
+		await row(1).click();
+		await userEvent.keyboard('{Enter}o');
+		expect(address()).toBe('');
+	});
+
+	it('goes to other mails in one entry of the history', async () => {
+		await reading();
+		await row(0).click();
+		await userEvent.keyboard('j');
+		expect(address()).toBe('?mail=999');
+		await expect.element(subject()).toHaveTextContent('Photos du week-end');
+		await userEvent.keyboard('jk');
+		await row(3).click();
+		expect(address()).toBe('?mail=996');
+		expect(app.entries).toHaveLength(2);
+		expect(app.page.state).toEqual({ fromList: true });
+	});
+
+	it('closes with Escape, after the selection, and gives the focus back', async () => {
+		await reading();
+		await userEvent.keyboard('j{Enter}');
+		await expect.element(subject()).toHaveFocus();
+		(row(1).element() as HTMLElement).focus();
+		await userEvent.keyboard('x{Escape}');
+		expect(address()).toBe('?mail=999');
+		await userEvent.keyboard('{Escape}');
+		expect(goBack).toHaveBeenCalledTimes(1);
+		expect(address()).toBe('');
+		await vi.waitFor(() => expect(focused()).toBe(1));
+		await expect.element(browser.getByText('Choose a mail to read it.')).toBeVisible();
+		expect(open1()).toBeNull();
+	});
+
+	it('replaces the address to close a mail the list did not open', async () => {
+		await open('?is=unread&mail=999');
+		// The open mail's own row takes the focus.
+		await vi.waitFor(() => expect(focused()).toBe(1));
+		await userEvent.keyboard('{Escape}');
+		expect(goBack).not.toHaveBeenCalled();
+		expect(address()).toBe('?is=unread');
+		expect(app.entries).toHaveLength(1);
+	});
+
+	it.each(['mail=0', 'mail=abc'])('ignores %s in an address', async (search) => {
+		await reading(`?${search}`);
+		await expect.element(browser.getByText('Choose a mail to read it.')).toBeVisible();
+		expect(factsRequests()).toBe(0);
+	});
+
+	it('takes the keys from the mail too, the arrows left to it', async () => {
+		await reading();
+		await userEvent.keyboard('{Enter}');
+		await expect.element(subject()).toHaveFocus();
+		await userEvent.keyboard('{ArrowDown}');
+		expect(address()).toBe('?mail=1000');
+		await userEvent.keyboard('j');
+		expect(address()).toBe('?mail=999');
+		await vi.waitFor(() => expect(focused()).toBe(1));
+		(subject().element() as HTMLElement).focus();
+		await userEvent.keyboard('k');
+		expect(address()).toBe('?mail=1000');
+		(subject().element() as HTMLElement).focus();
+		await userEvent.keyboard('?');
+		await expect.element(browser.getByRole('dialog')).toMatchTextContent(/Open the mail/);
+		await userEvent.keyboard('{Escape}');
+		await expect.element(browser.getByRole('dialog')).not.toBeInTheDocument();
+		expect(address()).toBe('?mail=1000');
+		(subject().element() as HTMLElement).focus();
+		await userEvent.keyboard('u');
+		expect(mocks.put).toHaveBeenLastCalledWith('/api/v1/mails/{id}/read', {
+			params: { path: { id: 1000 } },
+			body: { read: true }
+		});
+		(subject().element() as HTMLElement).focus();
+		await userEvent.keyboard('{Escape}');
+		expect(address()).toBe('');
+	});
+
+	it('keeps the open row once read under an unread filter', async () => {
+		await reading('?is=unread');
+		await row(1).click();
+		const before = rows().length;
+		await userEvent.keyboard('u');
+		await vi.waitFor(() => expect(mocks.put).toHaveBeenCalled());
+		mails = mails.map((mail) => (mail.id === 999 ? { ...mail, is_read: true } : mail));
+		const asked = mailRequests();
+		say('mails_changed');
+		await vi.waitFor(() => expect(mailRequests()).toBeGreaterThan(asked), CHANGES_MS + 2000);
+		await new Promise((done) => setTimeout(done, 100));
+		expect(rows()).toHaveLength(before);
+		await expect.element(row(1)).toHaveAttribute('aria-current', 'true');
+	});
+
+	it('reads the facts again when the mails change', async () => {
+		await reading();
+		await row(0).click();
+		await expect.element(subject()).toMatchTextContent(/Visite de mardi/);
+		mails[0] = { ...mails[0], subject: 'Renamed meanwhile' };
+		say('mails_changed');
+		await expect.element(subject()).toHaveTextContent('Renamed meanwhile');
+	});
+
+	it('keeps the mail open through a change of filter in two panes', async () => {
+		await open('?is=unread&mail=999');
+		await browser.getByRole('button', { name: 'Remove the filter Unread' }).click();
+		expect(address()).toBe('?mail=999');
+		await expect.element(subject()).toHaveTextContent('Photos du week-end');
+	});
+
+	it('takes the place of the list in one pane, and comes back to the same row', async () => {
+		await browser.viewport(800, 700);
+		const screen = await open();
+		await row(2).click();
+		await expect.element(subject()).toHaveFocus();
+		await expect.element(screen.getByRole('feed')).not.toBeInTheDocument();
+		await userEvent.keyboard('j');
+		expect(address()).toBe('?mail=998');
+		await back().click();
+		expect(goBack).toHaveBeenCalledTimes(1);
+		await vi.waitFor(() => expect(focused()).toBe(2));
+		expect(mailRequests()).toBe(1);
+	});
+
+	it('closes the mail through a change of filter in one pane', async () => {
+		await browser.viewport(800, 700);
+		await open('?is=unread');
+		await row(0).click();
+		// The browser goes to other filters while the list is out of sight.
+		await app.navigate('/inbox');
+		await expect.element(browser.getByRole('feed')).toBeVisible();
+		await expect.element(back()).not.toBeInTheDocument();
+	});
+
+	it('takes the focus to the subject of an address opened in one pane', async () => {
+		await browser.viewport(800, 700);
+		app.arrive('?mail=999');
+		await render(Page);
+		await expect.element(subject()).toHaveTextContent('Photos du week-end');
+		await expect.element(subject()).toHaveFocus();
+		await back().click();
+		expect(goBack).not.toHaveBeenCalled();
+		expect(address()).toBe('');
+		await expect.element(browser.getByRole('feed')).toBeVisible();
+	});
+});
+
+describe('the open mail and the list', () => {
+	const subject = () => browser.getByRole('heading', { level: 1 }).last();
+	const row = (at: number) => browser.getByRole('article').nth(at);
+	const address = () => app.page.url.search;
+	const toFocusNothing = () => (document.activeElement as HTMLElement).blur();
+	const goBack = vi.fn(() => app.back());
+
+	beforeEach(() => {
+		mocks.goto.mockImplementation(app.navigate);
+		goBack.mockClear();
+		vi.spyOn(history, 'back').mockImplementation(goBack);
+	});
+	afterEach(() => vi.restoreAllMocks());
+
+	async function reading(search = '') {
+		const screen = await open(search);
+		await vi.waitFor(() => expect(focused()).toBeGreaterThanOrEqual(0));
+		return screen;
+	}
+
+	it('turns no name round, and isolates what a row says', async () => {
+		mails[0] = { ...mails[0], sender_name: 'Bank\u202e', subject: 'Subject\u202e' };
+		mails[1] = { ...mails[1], sent: true, recipients: ['bob\u202e@example.net'] };
+		await reading();
+		const isolated = (at: number) =>
+			[...rows()[at].querySelectorAll('bdi')].map((one) => one.textContent);
+		expect(isolated(0).slice(0, 2)).toEqual(['Bank', 'Subject\u202e']);
+		expect(isolated(1)[0]).toBe('bob@example.net');
+		expect(rows()[1].querySelector('.who')!.textContent).toBe('To: bob@example.net');
+	});
+
+	it('moves the focus to the subject only for the openings that ask for it', async () => {
+		await reading();
+		await userEvent.keyboard('{Enter}');
+		await expect.element(subject()).toHaveFocus();
+		await userEvent.keyboard('{Escape}');
+		await vi.waitFor(() => expect(focused()).toBe(0));
+		await row(2).click();
+		await expect.element(subject()).toMatchTextContent('Votre commande');
+		expect(focused()).toBe(2);
+		await row(1).click();
+		await expect.element(subject()).toHaveTextContent('Photos du week-end');
+		expect(focused()).toBe(1);
+	});
+
+	it('takes the keys once the focus is on nothing', async () => {
+		await reading('?mail=999');
+		toFocusNothing();
+		await userEvent.keyboard('j');
+		expect(address()).toBe('?mail=998');
+		toFocusNothing();
+		await userEvent.keyboard('?');
+		await expect.element(browser.getByRole('dialog')).toBeVisible();
+		// From a panel, a key is for the panel.
+		await userEvent.keyboard('j');
+		expect(address()).toBe('?mail=998');
+		await userEvent.keyboard('{Escape}');
+		await expect.element(browser.getByRole('dialog')).not.toBeInTheDocument();
+		expect(address()).toBe('?mail=998');
+		toFocusNothing();
+		await userEvent.keyboard('{Escape}');
+		expect(address()).toBe('');
+	});
+
+	it('leaves the keys of a field to the field', async () => {
+		await reading('?mail=999');
+		const field = document.createElement('input');
+		document.body.append(field);
+		try {
+			field.focus();
+			await userEvent.keyboard('j{Escape}');
+			expect(address()).toBe('?mail=999');
+		} finally {
+			field.remove();
+		}
+	});
+
+	it('takes no key on nothing without an open mail', async () => {
+		await reading();
+		toFocusNothing();
+		await userEvent.keyboard('j?');
+		expect(address()).toBe('');
+		await expect.element(browser.getByRole('dialog')).not.toBeInTheDocument();
+	});
+
+	it('moves the focus to the subject when the window leaves no room for two panes', async () => {
+		await reading();
+		await row(1).click();
+		expect(focused()).toBe(1);
+		await browser.viewport(899, 800);
+		await expect.element(subject()).toHaveFocus();
+	});
+
+	it('goes to the first row with j from a mail the list does not show', async () => {
+		// No row is that of the open mail: the focus is left where it is.
+		await open('?is=unread&mail=997');
+		await expect.element(subject()).toMatchTextContent(/colis/);
+		(subject().element() as HTMLElement).focus();
+		await userEvent.keyboard('j');
+		expect(address()).toBe('?is=unread&mail=1000');
+	});
+
+	it('keeps a choice of read while the mailbox has not taken it', async () => {
+		let taken!: () => void;
+		mocks.put.mockImplementation(
+			() => new Promise((done) => (taken = () => done({ response: { ok: true } })))
+		);
+		await reading('?mail=1000');
+		(subject().element() as HTMLElement).focus();
+		await userEvent.keyboard('u');
+		const unreadButton = browser
+			.getByRole('region', { name: /Visite de mardi/ })
+			.getByRole('button', { name: 'Mark as unread' });
+		await expect.element(unreadButton).toBeVisible();
+		mails[0] = { ...mails[0], subject: 'Visite de mardi, relu' };
+		say('mails_changed');
+		await expect.element(subject()).toHaveTextContent('Visite de mardi, relu');
+		await expect.element(unreadButton).toBeVisible();
+		taken();
+	});
+});
+
+describe('what the page asks and passes on', () => {
+	const subject = () => browser.getByRole('heading', { level: 1 }).last();
+	const row = (at: number) => browser.getByRole('article').nth(at);
+	const pane = () => document.querySelector<HTMLElement>('.reader')!;
+	const asked = (path: string) => mocks.get.mock.calls.filter(([one]) => one === path).length;
+	const goBack = vi.fn(() => app.back());
+
+	beforeEach(() => {
+		mocks.goto.mockImplementation(app.navigate);
+		goBack.mockClear();
+		vi.spyOn(history, 'back').mockImplementation(goBack);
+	});
+	afterEach(() => vi.restoreAllMocks());
+
+	/** The facts of every mail say that it can be shown formatted. */
+	function formatted() {
+		const get = mocks.get.getMockImplementation() as (
+			path: string,
+			options?: unknown
+		) => Promise<{ data: object; response: unknown }>;
+		mocks.get.mockImplementation((path: string, options: unknown) =>
+			path === '/api/v1/mails/{id}'
+				? get(path, options).then((got) => ({
+						...got,
+						data: { ...got.data, formatted: true }
+					}))
+				: get(path, options)
+		);
+	}
+
+	it.each([
+		[403, /only shown as text/],
+		[404, /Missing from the mailbox\./],
+		[409, /Missing from the mailbox\./]
+	])('says what a %i to the view means', async (status, said) => {
+		formatted();
+		mocks.post.mockImplementation(() => answer(undefined, status));
+		await open('?mail=999');
+		await expect.element(browser.getByText(said)).toBeVisible();
+		await expect.element(browser.getByText(/could not be loaded/)).not.toBeInTheDocument();
+		expect(mocks.post).toHaveBeenCalledWith('/api/v1/mails/{id}/view', {
+			params: { path: { id: 999 } }
+		});
+	});
+
+	it('says that a mail is unknown when its facts answer 404', async () => {
+		await open('?mail=1');
+		await expect.element(subject()).toHaveTextContent('This mail no longer exists');
+	});
+
+	it('gives the reader the address of the account', async () => {
+		await open('?mail=1000');
+		await expect
+			.element(browser.getByRole('definition').nth(1))
+			.toMatchTextContent('ann@example.com');
+	});
+
+	it('marks with u a mail that the list does not show, and leaves once for two Escapes', async () => {
+		await open('?is=unread&mail=997');
+		await expect.element(subject()).toMatchTextContent(/colis/);
+		(subject().element() as HTMLElement).focus();
+		await userEvent.keyboard('u');
+		expect(mocks.put).toHaveBeenCalledWith('/api/v1/mails/{id}/read', {
+			params: { path: { id: 997 } },
+			body: { read: mails.find((one) => one.id === 997)!.is_read === false }
+		});
+		mocks.goto.mockReset();
+		goBack.mockImplementationOnce(() => {});
+		app.arrive('');
+		await open('?mail=999');
+		await row(0).click();
+		app.page.state = { fromList: true };
+		(subject().element() as HTMLElement).focus();
+		await userEvent.keyboard('{Escape}{Escape}');
+		expect(goBack).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		[
+			'the stream connects again',
+			() => Promise.resolve(mocks.listeners.forEach((one) => one.onConnect()))
+		],
+		[
+			'the mailbox refuses a mark',
+			async () => {
+				mocks.put.mockImplementation(() => answer(undefined, 502));
+				(subject().element() as HTMLElement).focus();
+				await userEvent.keyboard('u');
+			}
+		]
+	])('reads the facts again when %s', async (_, happen) => {
+		await open('?mail=999');
+		await expect.element(subject()).toHaveTextContent('Photos du week-end');
+		const before = asked('/api/v1/mails/{id}');
+		await happen();
+		await vi.waitFor(() => expect(asked('/api/v1/mails/{id}')).toBeGreaterThan(before));
+	});
+
+	it('shows a new mail from its top', async () => {
+		mails[1] = { ...mails[1], preview: 'A long line.\n'.repeat(200) };
+		mails[2] = { ...mails[2], preview: 'Another long line.\n'.repeat(200) };
+		await open();
+		await row(1).click();
+		// Here nothing bounds the height of the page: the pane is given one.
+		pane().style.height = '300px';
+		await expect.poll(() => pane().scrollHeight).toBeGreaterThan(pane().clientHeight + 500);
+		pane().scrollTo(0, 500);
+		expect(pane().scrollTop).toBeGreaterThan(0);
+		await row(2).click();
+		await vi.waitFor(() => expect(pane().scrollTop).toBe(0));
+	});
+
+	it('takes the focus to the subject when the open mail is opened again with Enter', async () => {
+		await open();
+		await row(1).click();
+		await expect.element(subject()).toHaveTextContent('Photos du week-end');
+		expect(focused()).toBe(1);
+		await userEvent.keyboard('{Enter}');
+		await expect.element(subject()).toHaveFocus();
+	});
+
+	it('keeps the place in the list of one pane, which does not refresh under the mail', async () => {
+		await browser.viewport(800, 700);
+		await open();
+		window.scrollTo(0, 900);
+		const at = window.scrollY;
+		rows()[12].click();
+		await expect.element(subject()).toHaveFocus();
+		const before = mailRequests();
+		mails = [{ ...mails[0], id: 2000, subject: 'Arrived meanwhile' }, ...mails];
+		say('mails_changed');
+		await new Promise((done) => setTimeout(done, CHANGES_MS + 500));
+		await userEvent.keyboard('{Escape}');
+		await vi.waitFor(() => expect(focused()).toBe(12));
+		expect(window.scrollY).toBe(at);
+		expect(document.body.textContent).not.toContain('Arrived meanwhile');
+		// It heard, and looked, without showing anything under the user.
+		expect(mailRequests()).toBeGreaterThan(before);
+	});
 });

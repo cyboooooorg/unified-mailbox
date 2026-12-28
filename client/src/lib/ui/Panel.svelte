@@ -11,12 +11,14 @@
 		label: string;
 		/** Makes the button an icon button. */
 		icon?: Component<{ size?: number }>;
+		/** Makes the button a compact one. */
+		compact?: boolean;
 		open?: boolean;
 		/** Mounted again when the window crosses 600 px: its state belongs to the caller. */
 		children: Snippet;
 	}
 
-	let { label, icon, open = $bindable(false), children }: Props = $props();
+	let { label, icon, compact = false, open = $bindable(false), children }: Props = $props();
 </script>
 
 <Popover.Root bind:open>
@@ -25,7 +27,7 @@
 			{#if icon}
 				<IconButton {...props} {label} {icon} />
 			{:else}
-				<Button {...props}>{label}</Button>
+				<Button {...props} {compact}>{label}</Button>
 			{/if}
 		{/snippet}
 	</Popover.Trigger>

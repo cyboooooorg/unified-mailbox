@@ -4,8 +4,10 @@
 	import TriangleAlert from '@lucide/svelte/icons/triangle-alert';
 	import Unlink from '@lucide/svelte/icons/unlink';
 	import type { components } from '../api/schema';
+	import { withoutBidi } from '../i18n/bidi';
 	import { formatDateTime } from '../i18n/format';
 	import { locale } from '../i18n/locale.svelte';
+	import Recipients from '../i18n/Recipients.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import { Tag } from '../ui';
 	import { isUnread, type Mail } from './list.svelte';
@@ -23,10 +25,10 @@
 	let { mail, tags, now, nameId }: Props = $props();
 
 	const who = $derived(
-		mail.sent
-			? m.mail_to({ names: mail.recipients.join(', ') || m.mail_no_recipient() })
-			: mail.sender_name || mail.sender || m.mail_no_sender()
+		withoutBidi(mail.sender_name) || withoutBidi(mail.sender) || m.mail_no_sender()
 	);
+	/** What the message says around the names, which are markup of their own. */
+	const to = $derived(m.mail_to({ names: '\u0000' }).split('\u0000'));
 	const tag = $derived(tags.find((one) => one.key === mail.tag));
 	const text = $derived(mail.summary || mail.preview);
 </script>
@@ -34,7 +36,11 @@
 <div class="mail" class:unread={isUnread(mail)}>
 	<div class="line" id={nameId}>
 		{#if isUnread(mail)}<span class="hidden">{m.mail_unread()}</span>{/if}
-		<span class="who">{who}</span>
+		{#if mail.sent}
+			<span class="who">{to[0]}<Recipients list={mail.recipients} />{to[1]}</span>
+		{:else}
+			<bdi class="who">{who}</bdi>
+		{/if}
 		{#if mail.locked}
 			<span class="lock"><Lock size={15} aria-hidden="true" /></span>
 			<span class="hidden">{m.mail_locked()}</span>
@@ -44,7 +50,7 @@
 		</time>
 	</div>
 	<div class="line wraps">
-		<span class="subject" id="{nameId}-subject">{mail.subject || m.mail_no_subject()}</span>
+		<bdi class="subject" id="{nameId}-subject">{mail.subject || m.mail_no_subject()}</bdi>
 		<span class="marks">
 			{#if mail.gone}
 				<span class="mark" title={m.mail_gone()}>
@@ -62,7 +68,7 @@
 			{/if}
 		</span>
 	</div>
-	{#if text}<p>{text}</p>{/if}
+	{#if text}<p><bdi>{text}</bdi></p>{/if}
 </div>
 
 <style>

@@ -6,6 +6,7 @@
 
 	const shortcuts = $derived([
 		{ keys: ['j', 'k', '↓', '↑'], text: m.shortcuts_move() },
+		{ keys: ['Enter', 'o'], text: m.shortcuts_open() },
 		{ keys: ['x'], text: m.shortcuts_select() },
 		{ keys: ['u'], text: m.shortcuts_read() },
 		{ keys: ['Esc'], text: m.shortcuts_leave() },
