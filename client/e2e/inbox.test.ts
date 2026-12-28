@@ -104,6 +104,8 @@ eachBrowser('marking a selection read, then undoing it', ({ page, expect, violat
 
 eachBrowser('a failure can be tried again', ({ page, expect }) =>
 	withServer(async (own) => {
+		// Without the event stream: once connected, the list loads again by itself.
+		await page.route('**/api/v1/events', (route) => route.abort());
 		own.fail(true);
 		await open(page, '/inbox', 360, own.url, 'alert');
 		own.fail(false);
