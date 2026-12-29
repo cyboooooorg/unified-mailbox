@@ -1,6 +1,8 @@
 <!-- What needs attention, then the rest. Each number is a link to the mails it counted. -->
 <script lang="ts">
+	import ChevronDown from '@lucide/svelte/icons/chevron-down';
 	import ChevronRight from '@lucide/svelte/icons/chevron-right';
+	import Info from '@lucide/svelte/icons/info';
 	import TriangleAlert from '@lucide/svelte/icons/triangle-alert';
 	import type { components } from '../api/schema';
 	import { withoutBidi } from '../i18n/bidi';
@@ -41,7 +43,7 @@
 	}
 
 	const sentence = $derived(data && sentenceOf(data, failed));
-	const warnings = $derived(data ? warningsOf(data, now) : []);
+	const warnings = $derived(data && sentence && warningsOf(data, now, sentence.kind));
 
 	/** What the message says around the number, which is a link. */
 	const around = $derived(
@@ -91,6 +93,8 @@
 					href: null
 				};
 			}
+			case 'claude_paused':
+				return { text: m.home_warn_until({ time: hour(warning.until) }), href: null };
 			case 'failed':
 				return {
 					text: one ? m.home_warn_failed_one() : m.home_warn_failed({ count }),
@@ -103,6 +107,33 @@
 				};
 		}
 	}
+
+	/** The line that gathers several warnings: a few words each, one for all the accounts. */
+	function gathered(all: Warning[]): string {
+		const accounts = all.filter(({ kind }) => kind === 'out_of_reach').length;
+		const words = all.flatMap((warning) => {
+			const one = 'count' in warning && warning.count === 1;
+			const count = 'count' in warning ? number(warning.count) : '';
+			switch (warning.kind) {
+				case 'paused':
+					return m.home_warn_short_paused();
+				case 'waiting':
+					return one ? m.home_warn_short_waiting_one() : m.home_warn_short_waiting({ count });
+				case 'claude_paused':
+					return m.home_warn_short_claude_paused();
+				case 'failed':
+					return one ? m.home_warn_short_failed_one() : m.home_warn_short_failed({ count });
+				// Counted above, or never gathered: a new kind does not compile without its words.
+				case 'out_of_reach':
+				case 'reconnect':
+				case 'phishing':
+					return [];
+			}
+		});
+		if (accounts === 1) words.unshift(m.home_warn_short_out_of_reach_one());
+		if (accounts > 1) words.unshift(m.home_warn_short_out_of_reach({ count: number(accounts) }));
+		return words.join(', ');
+	}
 </script>
 
 <!-- The links are fixed app paths: there is nothing to resolve against a base. -->
@@ -114,24 +145,47 @@
 	</div>
 {/if}
 
-{#if data && sentence}
+{#snippet line(warning: Warning, home: HomeData, Icon: typeof Info | null)}
+	{@const { text, href } = warn(warning, home)}
+	{#if href}
+		<a class="row" class:phishing={warning.kind === 'phishing'} {href}>
+			{#if Icon}<Icon size={17} aria-hidden="true" />{/if}
+			<span class="grow">{text}</span>
+			<ChevronRight size={17} aria-hidden="true" />
+		</a>
+	{:else}
+		<p class="row">
+			{#if Icon}<Icon size={17} aria-hidden="true" />{/if}<span>{text}</span>
+		</p>
+	{/if}
+{/snippet}
+
+{#if data && sentence && warnings}
 	{@const { filters, attention, sorted } = data}
-	{#if warnings.length > 0}
+	{@const { toDo, toKnow } = warnings}
+	{#if toDo.length + toKnow.length > 0}
 		<ul class="warnings" aria-label={m.home_warnings()}>
-			{#each warnings as warning, at (at)}
-				{@const { text, href } = warn(warning, data)}
-				<li>
-					{#if href}
-						<a class="row" class:phishing={warning.kind === 'phishing'} {href}>
-							<TriangleAlert size={17} aria-hidden="true" />
-							<span class="grow">{text}</span>
-							<ChevronRight size={17} aria-hidden="true" />
-						</a>
-					{:else}
-						<p class="row"><TriangleAlert size={17} aria-hidden="true" /><span>{text}</span></p>
-					{/if}
-				</li>
+			{#each toDo as warning, at (at)}
+				<li>{@render line(warning, data, TriangleAlert)}</li>
 			{/each}
+			{#if toKnow.length === 1}
+				<li>{@render line(toKnow[0], data, Info)}</li>
+			{:else if toKnow.length > 1}
+				<li>
+					<details>
+						<summary class="row">
+							<Info size={17} aria-hidden="true" />
+							<span class="grow gathered">{gathered(toKnow)}</span>
+							<ChevronDown size={17} aria-hidden="true" />
+						</summary>
+						<ul>
+							{#each toKnow as warning, at (at)}
+								<li>{@render line(warning, data, null)}</li>
+							{/each}
+						</ul>
+					</details>
+				</li>
+			{/if}
 		</ul>
 	{/if}
 
@@ -246,7 +300,8 @@
 		text-decoration: none;
 	}
 	a :global(svg),
-	p :global(svg) {
+	p :global(svg),
+	summary :global(svg) {
 		flex: none;
 	}
 	.grow {
@@ -284,8 +339,27 @@
 	.phishing > :global(svg:first-child) {
 		color: var(--danger);
 	}
-	.warnings li + li {
+	.warnings li + li,
+	details li {
 		border-top: 1px solid var(--line);
+	}
+	summary {
+		cursor: pointer;
+		list-style: none;
+	}
+	summary::-webkit-details-marker {
+		display: none;
+	}
+	/* Whichever word comes first. */
+	.gathered::first-letter {
+		text-transform: uppercase;
+	}
+	details[open] > summary > :global(svg:last-child) {
+		transform: rotate(180deg);
+	}
+	/* Under the words of the line that opens it: its icon and its gap. */
+	details ul {
+		padding-left: calc(17px + 0.625rem);
 	}
 	h1 {
 		margin-bottom: 0.75rem;
@@ -432,6 +506,7 @@
 	}
 	@media (hover: hover) {
 		a.row:hover .grow,
+		summary:hover .grow,
 		.mail:hover .who,
 		.read:hover .grow,
 		h1 a:hover {

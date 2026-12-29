@@ -211,7 +211,6 @@ it('counts one mail in the singular', async () => {
 	const screen = await render(Page);
 	for (const text of [
 		'Nothing yet, but 1 mail is waiting to be sorted.',
-		'1 mail is waiting to be sorted.',
 		'1 mail could not be sorted.',
 		'1 mail looks like phishing.',
 		'1 mail',
@@ -243,7 +242,8 @@ it('names a tag that was deleted by its key', async () => {
 });
 
 describe('the warnings', () => {
-	it('lead to the settings for an account', async () => {
+	it('lead to the settings for an account to connect again or out of reach', async () => {
+		only((mail) => mail.sorted);
 		accounts = [
 			account({ status: 'needs_reconnect' }),
 			account({ id: 2, email: 'bob@example.org', last_error: 'provider_unavailable' })
@@ -262,23 +262,87 @@ describe('the warnings', () => {
 		waiting = 3;
 		pausedUntil = new Date(Date.now() + 3 * 86_400_000).toISOString();
 		const screen = await render(Page);
-		await expect
-			.element(screen.getByText(/^3 mails are waiting to be sorted\. Claude is paused until .+\.$/))
-			.toBeVisible();
+		await expect.element(screen.getByText(/^Claude is paused until .+\.$/)).toBeVisible();
 		await expect
 			.element(screen.getByRole('heading', { level: 1 }))
 			.toHaveTextContent('Nothing yet, but 3 mails are waiting to be sorted.');
+		expect(screen.getByText(/are waiting to be sorted/).elements()).toHaveLength(1);
+	});
+
+	it('gather what asks for nothing in one line, which opens on each of them', async () => {
+		accounts = [
+			account({ status: 'needs_reconnect' }),
+			account({ id: 2, email: 'bob@example.org', last_error: 'provider_unavailable' }),
+			account({ id: 3, email: 'eve@example.net', last_error: 'provider_unavailable' })
+		];
+		paused = true;
+		waiting = 1;
+		const failed = mailCounts(mails, searchOf({ unread: true, sort_failed: true })).total;
+		expect(failed).toBeGreaterThan(1);
+		const screen = await render(Page);
+		const all = screen.getByRole('list', { name: 'Warnings' });
+		await expect.element(all).toBeVisible();
+		const shown = [...all.element().children].map((line) =>
+			(line.querySelector('summary') ?? line).textContent.trim()
+		);
+		expect(shown).toEqual([
+			'ann@example.com must be connected again.',
+			'8 mails look like phishing.',
+			`2 accounts out of reach, sync paused, 1 mail waiting, ${failed} mails not sorted`
+		]);
+		const icons = [...all.element().children].map((line) => line.querySelector('svg')!.classList);
+		expect(icons.map((names) => names.contains('lucide-info'))).toEqual([false, false, true]);
+		const inside = screen.getByRole('link', { name: `${failed} mails could not be sorted.` });
+		expect(inside.elements()).toHaveLength(0);
+		await screen.getByText(/^2 accounts out of reach/).click();
+		await expect.element(inside).toHaveAttribute('href', '/inbox?is=unread&is=sort_failed');
+		for (const email of ['bob@example.org', 'eve@example.net']) {
+			await expect
+				.element(screen.getByRole('link', { name: `The last sync could not reach ${email}.` }))
+				.toHaveAttribute('href', '/settings');
+		}
+		await expect.element(screen.getByText('The sync is paused.')).toBeVisible();
+		await expect.element(screen.getByText('1 mail is waiting to be sorted.')).toBeVisible();
+	});
+
+	it('gather a pause of Claude under the sentence that says how many mails wait', async () => {
+		mails = mails.filter((mail) => !mail.sorted && !mail.is_read).slice(0, 1);
+		accounts = [account({ last_error: 'provider_unavailable' })];
+		waiting = 3;
+		pausedUntil = new Date(Date.now() + 3 * 86_400_000).toISOString();
+		const screen = await render(Page);
+		await screen.getByText('1 account out of reach, Claude paused, 1 mail not sorted').click();
+		await expect.element(screen.getByText(/^Claude is paused until .+\.$/)).toBeVisible();
+	});
+
+	it('stay open when the numbers change', async () => {
+		paused = true;
+		waiting = 2;
+		const screen = await render(Page);
+		const line = screen.getByText(/^sync paused, 2 mails waiting/);
+		await line.click();
+		expect(getComputedStyle(line.element(), '::first-letter').textTransform).toBe('uppercase');
+		waiting = 5;
+		tell('sync_changed');
+		await expect.element(screen.getByText('5 mails are waiting to be sorted.')).toBeVisible();
 	});
 });
 
 it('gives the hour of a pause that ends today, until it is over', async () => {
 	fakeClock(new Date(2026, 11, 27, 13, 50));
+	only((mail) => mail.sorted);
 	waiting = 3;
 	pausedUntil = new Date(2026, 11, 27, 14, 0).toISOString();
 	const screen = await render(Page);
 	await expect
 		.element(screen.getByText(/Claude is paused/))
 		.toHaveTextContent('3 mails are waiting to be sorted. Claude is paused until 02:00 PM.');
+	await expect.element(screen.getByText(/Claude is paused/)).toBeVisible();
+	const icon = screen
+		.getByText(/Claude is paused/)
+		.element()
+		.parentElement!.querySelector('svg')!;
+	expect(icon.classList.contains('lucide-info')).toBe(true);
 	vi.advanceTimersByTime(10 * 60_000);
 	await expect.element(screen.getByText(/Claude is paused/)).not.toBeInTheDocument();
 	expect(loads()).toBe(1);

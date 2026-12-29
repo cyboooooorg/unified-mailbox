@@ -98,36 +98,59 @@ describe('the sentence', () => {
 		(last_error) => {
 			const data = home({ accounts: [account({ last_error })] });
 			expect(sentenceOf(data, false).kind).toBe('nothing');
-			expect(warningsOf(data, now)).toEqual([]);
+			expect(warningsOf(data, now, 'nothing')).toEqual({ toDo: [], toKnow: [] });
 		}
 	);
 });
 
 describe('the warnings', () => {
 	it('are none when all is well', () => {
-		expect(warningsOf(home({ attention: { total: 2, mails: [] }, spam: 4 }), now)).toEqual([]);
+		const data = home({ attention: { total: 2, mails: [] }, spam: 4 });
+		expect(warningsOf(data, now, 'attention')).toEqual({ toDo: [], toKnow: [] });
 	});
 
-	it('come in order', () => {
+	it('set apart what asks for an action, each in order', () => {
 		const data = home({
-			accounts: [reconnect, outOfReach],
+			accounts: [outOfReach, reconnect],
 			sync: sync({ paused: true, waiting: 3 }),
 			pausedUntil: '2026-12-28T10:30:00Z',
 			failed: 2,
 			phishing: 1
 		});
-		expect(warningsOf(data, now)).toEqual([
-			{ kind: 'reconnect', email: 'ann@example.com' },
-			{ kind: 'out_of_reach', email: 'ann@example.com' },
-			{ kind: 'paused' },
-			{ kind: 'waiting', count: 3, until: '2026-12-28T10:30:00Z' },
-			{ kind: 'failed', count: 2 },
-			{ kind: 'phishing', count: 1 }
-		]);
+		expect(warningsOf(data, now, 'attention')).toEqual({
+			toDo: [
+				{ kind: 'reconnect', email: 'ann@example.com' },
+				{ kind: 'phishing', count: 1 }
+			],
+			toKnow: [
+				{ kind: 'out_of_reach', email: 'ann@example.com' },
+				{ kind: 'paused' },
+				{ kind: 'waiting', count: 3, until: '2026-12-28T10:30:00Z' },
+				{ kind: 'failed', count: 2 }
+			]
+		});
 	});
 
 	it('leave out the end of a pause that is over', () => {
 		const data = home({ sync: sync({ waiting: 3 }), pausedUntil: '2026-12-28T09:59:00Z' });
-		expect(warningsOf(data, now)).toEqual([{ kind: 'waiting', count: 3, until: null }]);
+		expect(warningsOf(data, now, 'attention').toKnow).toEqual([
+			{ kind: 'waiting', count: 3, until: null }
+		]);
+	});
+
+	it('do not repeat the mails that the sentence says are waiting', () => {
+		const data = home({ sync: sync({ waiting: 3 }), failed: 2 });
+		expect(warningsOf(data, now, 'waiting').toKnow).toEqual([{ kind: 'failed', count: 2 }]);
+	});
+
+	it('say nothing under that sentence of a pause that is over', () => {
+		const data = home({ sync: sync({ waiting: 3 }), pausedUntil: '2026-12-28T09:59:00Z' });
+		expect(warningsOf(data, now, 'waiting').toKnow).toEqual([]);
+	});
+
+	it('still say until when Claude is paused under that sentence', () => {
+		const until = '2026-12-28T10:30:00Z';
+		const data = home({ sync: sync({ waiting: 3 }), pausedUntil: until });
+		expect(warningsOf(data, now, 'waiting').toKnow).toEqual([{ kind: 'claude_paused', until }]);
 	});
 });
