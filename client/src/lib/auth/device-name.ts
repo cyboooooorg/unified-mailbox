@@ -1,7 +1,6 @@
 import { m } from '#lib/paraglide/messages.js';
 
 const MAX_LENGTH = 64;
-const FALLBACK = 'Web browser';
 
 // Order matters: Edge and Opera also say Chrome, and Chrome also says Safari.
 const BROWSERS: readonly [RegExp, string][] = [
@@ -24,14 +23,14 @@ const SYSTEMS: readonly [RegExp, string][] = [
 ];
 
 /**
- * A name for this browser, such as "Firefox on Linux", to prefill the pairing
- * form. Built from the fixed names above, so it is always a valid name.
+ * A name for this browser, such as "Firefox on Linux", in the language of the app,
+ * to prefill the pairing form. Built from the fixed names above, so it is always a valid name.
  */
 export function suggestDeviceName(userAgent: string): string {
 	const browser = BROWSERS.find(([pattern]) => pattern.test(userAgent))?.[1];
-	if (!browser) return FALLBACK;
+	if (!browser) return m.pair_name_unknown();
 	const system = SYSTEMS.find(([pattern]) => pattern.test(userAgent))?.[1];
-	return system ? `${browser} on ${system}` : browser;
+	return system ? m.pair_name_suggested({ browser, system }) : browser;
 }
 
 /** The server's rule (`PairingRequest`): trimmed, 1 to 64 characters, no control character.

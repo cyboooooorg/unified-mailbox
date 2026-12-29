@@ -47,6 +47,8 @@
 	"nav_label": "Main",
 	"nav_to_dark": "Switch to dark mode",
 	"nav_to_light": "Switch to light mode",
+	"pair_name_suggested": "{browser} on {system}",
+	"pair_name_unknown": "Web browser",
 	"pair_name_empty": "Enter a name.",
 	"pair_name_too_long": "At most 64 characters.",
 	"pair_name_control": "No control characters.",

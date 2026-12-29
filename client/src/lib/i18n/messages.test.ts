@@ -56,6 +56,11 @@ describe('message files', () => {
 describe('french punctuation', () => {
 	afterEach(async () => (await import('./locale.svelte')).locale.set('en'));
 
+	it('apostrophes_are_all_straight', () => {
+		const curly = keys(fr).filter((key) => JSON.stringify(fr[key]).includes('\u2019'));
+		expect(curly).toEqual([]);
+	});
+
 	it('colon_follows_a_narrow_no_break_space', async () => {
 		const { m } = await import('#lib/paraglide/messages.js');
 		const { locale } = await import('./locale.svelte');

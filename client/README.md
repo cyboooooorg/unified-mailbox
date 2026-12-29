@@ -7,7 +7,8 @@ generated from `api/openapi.json`, and the Rust server serves its build (see
 
 Its screens:
 
-- `/pair`: pairing code and device name, the name suggested from the browser.
+- `/pair`: pairing code and device name, the name suggested from the browser, in
+  the language of the app.
 - `/`: Home: what needs attention, what is to be read, what was sorted alone;
   see [Home](#home).
 - `/inbox`: the mails of every account in one list, newest first, with filters,
