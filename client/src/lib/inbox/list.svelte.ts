@@ -352,7 +352,6 @@ export function createMailList(deps: MailListDeps) {
 			base = [];
 			kept = null;
 			labels.clear();
-			uncounted.clear();
 			render();
 			total = 0;
 			next = null;

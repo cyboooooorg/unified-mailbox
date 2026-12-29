@@ -89,10 +89,13 @@ beforeEach(() => {
 	failing = null;
 	archivable = 3;
 	job = {};
-	messages.hide();
-	mocks.post
-		.mockReset()
-		.mockImplementation(() => Promise.resolve({ data: { job_id: 20 }, response: { status: 202 } }));
+	while (messages.current) messages.hide();
+	mocks.post.mockReset().mockImplementation((path: string) =>
+		Promise.resolve({
+			data: { job_id: path.endsWith('/undo') ? 21 : 20 },
+			response: { status: 202 }
+		})
+	);
 	mocks.stream.onState('connected');
 	mocks.get.mockReset().mockImplementation((path: string, init?: { params: { query: Query } }) => {
 		const query = new URLSearchParams(
@@ -262,6 +265,9 @@ it('names the senders, their address always there, and asks for ten', async () =
 		['Bank a@example.com 2 Archive all', '/inbox?in=everywhere&sender=a%40example.com&date=30d'],
 		['b@example.com 1 Archive all', '/inbox?in=everywhere&sender=b%E2%80%AE%40example.com&date=30d']
 	]);
+	await expect
+		.element(screen.getByRole('button', { name: 'Archive all: b@example.com', exact: true }))
+		.toBeVisible();
 	expect(mocks.get).toHaveBeenCalledWith('/api/v1/mails/senders', {
 		// eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- the matcher is untyped
 		params: { query: expect.objectContaining({ limit: 10, hide_spam: true }) }
@@ -505,5 +511,64 @@ describe('archive all', () => {
 		await screen.getByRole('button', { name: 'Archive all: a@example.com' }).click();
 		await screen.getByRole('dialog').getByRole('button', { name: 'Archive all' }).click();
 		await vi.waitFor(() => expect(text()).toMatch(/^The mails could not be archived/));
+	});
+
+	const confirm = async (screen: Awaited<ReturnType<typeof ask>>) =>
+		screen.getByRole('dialog').getByRole('button', { name: 'Archive all' }).click();
+	const ends = (id: number, failed: number) =>
+		mocks.stream.onEvent({ type: 'job', job: { id, status: 'succeeded', failed, counters: {} } });
+
+	it('undoes before the end of the job, which then says nothing', async () => {
+		job = { status: 'running' };
+		const screen = await ask();
+		await confirm(screen);
+		await vi.waitFor(() => expect(text()).toBe('3 mails archived.'));
+		messages.undo();
+		await vi.waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(2));
+		await vi.advanceTimersByTimeAsync(0);
+		ends(21, 0);
+		await vi.waitFor(() => expect(text()).toBe('Action undone.'));
+		ends(20, 1);
+		await vi.advanceTimersByTimeAsync(10);
+		expect(text()).toBe('Action undone.');
+	});
+
+	it('says when an undo did not start, or ended nobody knows how', async () => {
+		const screen = await ask();
+		await confirm(screen);
+		await vi.waitFor(() => expect(text()).toBe('3 mails archived.'));
+		mocks.post.mockRejectedValueOnce(new TypeError());
+		messages.undo();
+		await vi.waitFor(() => expect(text()).toBe('3 mails could not be put back.'));
+		await screen.getByRole('button', { name: /^Archive all/ }).click();
+		await confirm(screen);
+		await vi.waitFor(() => expect(text()).toBe('3 mails archived.'));
+		await vi.advanceTimersByTimeAsync(0);
+		job = { status: 'failed' };
+		messages.undo();
+		await vi.waitFor(() => expect(text()).toBe('Some mails may not have been put back.'));
+	});
+
+	it('speaks of one mail', async () => {
+		archivable = 1;
+		const screen = await ask();
+		await expect
+			.element(screen.getByRole('dialog'))
+			.toMatchTextContent(/1 mail in the inbox will be archived\./);
+	});
+
+	it('counts once for two presses, and says when it cannot', async () => {
+		const get = mocks.get.getMockImplementation()!;
+		let refuse!: () => void;
+		const slow = new Promise((_, reject) => (refuse = () => reject(new TypeError())));
+		mocks.get.mockImplementation((path: string, init: unknown) =>
+			path === '/api/v1/mails/archive-sender' ? slow : (get(path, init) as unknown)
+		);
+		await ask();
+		await userEvent.keyboard('{Enter}');
+		refuse();
+		await vi.waitFor(() => expect(text()).toMatch(/^The mails could not be archived/));
+		const counts = mocks.get.mock.calls.filter(([path]) => String(path).endsWith('archive-sender'));
+		expect(counts).toHaveLength(1);
 	});
 });

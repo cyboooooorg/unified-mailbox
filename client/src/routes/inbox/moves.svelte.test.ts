@@ -24,13 +24,30 @@ vi.mock('../../lib/api/app', () => ({
 	api: { GET: mocks.get, PUT: mocks.put, POST: mocks.post }
 }));
 vi.mock('../../lib/auth/session.svelte', () => ({ session: { signedIn: true } }));
-vi.mock('../../lib/events/hub.svelte', () => ({ events: { subscribe: () => () => {} } }));
+const listeners = vi.hoisted(() => new Set<{ onConnect(): void }>());
+vi.mock('../../lib/events/hub.svelte', () => ({
+	events: {
+		subscribe(listener: { onConnect(): void }) {
+			listeners.add(listener);
+			return () => listeners.delete(listener);
+		}
+	}
+}));
 
 let mails: Mail[];
 /** What the next jobs count as failed. */
 let failed: number;
-/** The jobs, still running while `held`. */
+/** The jobs still run while `held`, but those `released`. */
 let held: boolean;
+const released = new Set<number>();
+/** Ends these jobs, or all of them; what follows them looks again. */
+function release(...jobs: number[]) {
+	for (const id of jobs) released.add(id);
+	if (jobs.length === 0) held = false;
+	for (const listener of [...listeners]) listener.onConnect();
+}
+/** The mails whose document is no longer in the mailbox. */
+let missing: number[];
 
 const answer = (data: unknown, status = 200) =>
 	Promise.resolve({ data, response: { status, ok: status < 400 } });
@@ -47,13 +64,18 @@ beforeEach(async () => {
 	mails = inventedMails(Date.now());
 	failed = 0;
 	held = false;
+	released.clear();
+	missing = [];
+	let jobs = 20;
 	const before = new Map<number, Mail[]>();
 	mocks.goto.mockReset().mockImplementation(app.navigate);
 	vi.spyOn(history, 'back').mockImplementation(app.back);
 	app.arrive('');
 	mocks.put.mockReset().mockImplementation(() => answer(undefined, 204));
 	mocks.post.mockReset().mockImplementation((path: string, asked: Asked) => {
-		const job_id = 20 + before.size;
+		if (path === '/api/v1/mails/{id}/view')
+			return answer(undefined, missing.length > 0 ? 404 : 500);
+		const job_id = jobs++;
 		if (asked.body) {
 			before.set(job_id, mails);
 			const { ids, to } = asked.body;
@@ -74,11 +96,21 @@ beforeEach(async () => {
 				if (path === '/api/v1/tags') return answer(tags);
 				if (path === '/api/v1/folders') return answer(folders);
 				if (path === '/api/v1/jobs/{id}') {
-					return answer({ id, status: held ? 'running' : 'succeeded', failed, counters: {} });
+					return answer({
+						id,
+						status: held && !released.has(id!) ? 'running' : 'succeeded',
+						failed,
+						counters: {}
+					});
 				}
 				if (path === '/api/v1/mails/{id}') {
 					const mail = mails.find((one) => one.id === id);
-					return answer({ ...mail, text: 'Invented', formatted: false, authenticated: true });
+					return answer({
+						...mail,
+						text: 'Invented',
+						formatted: missing.includes(id!),
+						authenticated: true
+					});
 				}
 				const query = new URLSearchParams();
 				for (const [key, value] of Object.entries(options?.params.query ?? {}))
@@ -86,7 +118,7 @@ beforeEach(async () => {
 				return answer(mailPage(mails, query));
 			}
 		);
-	messages.hide();
+	while (messages.current) messages.hide();
 	localStorage.removeItem('unified-mailbox.list-width');
 	locale.set('en');
 	await browser.viewport(1100, 800);
@@ -94,7 +126,11 @@ beforeEach(async () => {
 	// Away from the rows and the buttons: no tooltip opens by itself.
 	await userEvent.unhover(document.body);
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+	// No job of this test ends in the next one.
+	release();
+	vi.restoreAllMocks();
+});
 
 const rows = () => [...document.querySelectorAll('article')];
 const ids = () => rows().map((row) => Number(row.dataset.id));
@@ -247,7 +283,34 @@ describe('a selection', () => {
 		await vi.waitFor(() => expect(said()).toBe('2 mails archived. 1 mail could not be moved.'));
 		failed = 0;
 		messages.undo();
-		await vi.waitFor(() => expect(undos()).toEqual([20]));
+		await vi.waitFor(() => expect(said()).toBe('Action undone.'));
+		expect(undos()).toEqual([20]);
+		expect(ids().slice(0, 3)).toEqual([1000, 999, 998]);
+	});
+
+	it('stays when the key applies to none of its mails', async () => {
+		mails[0] = { ...mails[0], gone: true };
+		const screen = await open();
+		await select(screen, 0);
+		await press('e');
+		expect(moves()).toEqual([]);
+		await expect.element(screen.getByRole('toolbar')).toBeVisible();
+	});
+
+	it('speaks of spam in its menu only when every mail is in the junk', async () => {
+		mails[0] = { ...mails[0], location: 'junk' };
+		const screen = await open('?in=inbox&in=junk&spam=shown');
+		const more = screen.getByRole('button', { name: 'More actions' });
+		const inbox = screen.getByRole('menuitem', { name: 'Move to inbox' });
+		await select(screen);
+		await more.click();
+		await expect.element(inbox).toHaveAttribute('aria-disabled', 'true');
+		await press('{Escape}');
+		await expect.element(inbox).not.toBeInTheDocument();
+		await row(0).click();
+		await row(1).click();
+		await more.click();
+		await expect.element(inbox).toBeVisible();
 	});
 });
 
@@ -353,20 +416,140 @@ describe('from the open mail', () => {
 		await press('{Enter}');
 		expect(moves()).toHaveLength(1);
 	});
+
+	it('takes a held key once', async () => {
+		await reading(0);
+		(subject().element() as HTMLElement).focus();
+		subject()
+			.element()
+			.dispatchEvent(
+				new KeyboardEvent('keydown', { key: 'e', repeat: true, bubbles: true, cancelable: true })
+			);
+		expect(moves()).toEqual([]);
+	});
+
+	it('moves nothing once the mailbox no longer has the mail', async () => {
+		missing = [1000];
+		await open('?mail=1000');
+		const button = reader().getByRole('button', { name: 'Archive' });
+		await expect.element(button).toHaveAttribute('aria-disabled', 'true');
+		(subject().element() as HTMLElement).focus();
+		await press('e');
+		expect(moves()).toEqual([]);
+	});
+
+	it('knows the new place of a mail opened while it moves', async () => {
+		await open('?in=everywhere');
+		held = true;
+		// The server still says "inbox".
+		const before = mails;
+		rows()[1].focus();
+		await press('e');
+		mails = before;
+		await row(1).click();
+		const button = reader().getByRole('button', { name: 'Archive' });
+		await expect.element(button).toHaveAttribute('aria-disabled', 'true');
+	});
+
+	it('leaves the focus in the list when the key came from there', async () => {
+		await reading(1);
+		rows()[1].focus();
+		await press('e');
+		await expect.element(subject()).toMatchTextContent('Votre commande');
+		await vi.waitFor(() => expect(document.activeElement).toBe(rows()[1]));
+	});
+
+	it('reads the facts again when a move or its undo failed', async () => {
+		await reading(0, '?in=everywhere');
+		const reads = () =>
+			mocks.get.mock.calls.filter(([path]) => path === '/api/v1/mails/{id}').length;
+		failed = 1;
+		let before = reads();
+		await reader().getByRole('button', { name: 'Archive' }).click();
+		await vi.waitFor(() => expect(said()).toBe('1 mail could not be moved.'));
+		await vi.waitFor(() => expect(reads()).toBe(before + 1));
+		failed = 0;
+		await reader().getByRole('button', { name: 'Archive' }).click();
+		await vi.waitFor(() => expect(said()).toBe('Mail archived.'));
+		failed = 1;
+		before = reads();
+		messages.undo();
+		await vi.waitFor(() => expect(said()).toBe('1 mail could not be put back.'));
+		await vi.waitFor(() => expect(reads()).toBe(before + 1));
+	});
 });
 
-it('keeps the Undo of the last action when an earlier one ends', async () => {
+describe('several actions', () => {
+	const trashed = 'Mail moved to the trash.';
+	/** Moves the third mail to the trash, once the first was archived. */
+	async function trashAnother() {
+		rows()[2].focus();
+		await press('#');
+		expect(said()).toBe(trashed);
+	}
+
+	it('keep the Undo of the last one when an earlier undo fails', async () => {
+		await open();
+		rows()[0].focus();
+		await press('e');
+		await vi.waitFor(() => expect(document.activeElement).toBe(rows()[0]));
+		held = true;
+		await press('z');
+		await vi.waitFor(() => expect(undos()).toEqual([20]));
+		await trashAnother();
+		failed = 1;
+		const following = listeners.size;
+		release(21);
+		await vi.waitFor(() => expect(listeners.size).toBe(following - 1));
+		await new Promise((done) => setTimeout(done));
+		expect(said()).toBe(trashed);
+		expect(messages.current?.undo).toBeDefined();
+		messages.hide();
+		expect(said()).toBe('1 mail could not be put back.');
+	});
+
+	it('keep the Undo of the last one when an earlier reading fails', async () => {
+		let refuse!: () => void;
+		mocks.put.mockReturnValueOnce(
+			new Promise((_, reject) => (refuse = () => reject(new TypeError())))
+		);
+		await open();
+		rows()[0].focus();
+		await press('u');
+		await trashAnother();
+		refuse();
+		await new Promise((done) => setTimeout(done, 50));
+		expect(said()).toBe(trashed);
+		messages.hide();
+		expect(said()).toMatch(/did not take the change/);
+	});
+});
+
+it('brings the mail back when the server refuses to start', async () => {
 	await open();
+	mocks.post.mockImplementationOnce(() => answer(undefined, 500));
 	rows()[0].focus();
 	await press('e');
-	await vi.waitFor(() => expect(document.activeElement).toBe(rows()[0]));
-	held = true;
-	await press('z');
-	rows()[2].focus();
-	await press('#');
-	held = false;
-	await vi.waitFor(() => expect(undos()).toEqual([20]));
-	await new Promise((done) => setTimeout(done, 1500));
-	expect(said()).toBe('Mail moved to the trash.');
-	expect(messages.current?.undo).toBeDefined();
+	await vi.waitFor(() => expect(said()).toBe('1 mail could not be moved.'));
+	expect(ids()[0]).toBe(1000);
+	expect(mocks.get).not.toHaveBeenCalledWith('/api/v1/jobs/{id}', expect.anything());
+});
+
+it('says that it loads when the mails that left make room for the next page', async () => {
+	mails = mails.map((mail) => ({ ...mail, gone: false }));
+	const screen = await open();
+	const get = mocks.get.getMockImplementation()!;
+	let go!: () => void;
+	const wait = new Promise<void>((done) => (go = done));
+	mocks.get.mockImplementation(async (path: string, options?: { params: { query: Query } }) => {
+		if (path === '/api/v1/mails' && options?.params.query.before) await wait;
+		return get(path, options) as unknown;
+	});
+	await screen.getByRole('button', { name: 'Select' }).click();
+	await screen.getByRole('toolbar').getByRole('checkbox').click();
+	await screen.getByRole('toolbar').getByRole('button', { name: 'Archive' }).click();
+	await expect.element(screen.getByText(/^Loading/)).toBeVisible();
+	await expect.element(screen.getByText('Nothing in your inbox.')).not.toBeInTheDocument();
+	go();
+	await expect.element(row(0)).toBeVisible();
 });

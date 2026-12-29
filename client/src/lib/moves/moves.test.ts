@@ -1,6 +1,14 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { locale } from '../i18n/locale.svelte';
-import { applies, endText, movedText, undoText, type Movable, type MoveTarget } from './moves';
+import {
+	applies,
+	endText,
+	movedText,
+	samePlace,
+	undoText,
+	type Movable,
+	type MoveTarget
+} from './moves';
 
 const mail = (over: Partial<Movable>): Movable => ({
 	id: 1,
@@ -67,4 +75,10 @@ describe('what is said', () => {
 	])('once an undo ended with %o', (end, text) => {
 		expect(undoText(end)).toBe(text);
 	});
+});
+
+it('tells two folders apart', () => {
+	const place = (folder_path: string) => ({ location: 'folder' as const, folder_path });
+	expect(samePlace(place('Clients'), place('Clients'))).toBe(true);
+	expect(samePlace(place('Clients'), place('Invoices'))).toBe(false);
 });
