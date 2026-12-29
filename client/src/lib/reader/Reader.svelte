@@ -12,6 +12,7 @@
 	import { locale } from '../i18n/locale.svelte';
 	import MoveButton from '../moves/MoveButton.svelte';
 	import MoveMenu from '../moves/MoveMenu.svelte';
+	import { mayCorrect } from '../moves/corrections';
 	import type { MoveTarget } from '../moves/moves';
 	import { Button, ErrorMessage, IconButton, messages } from '../ui';
 	import { narrow, twoPanes } from '../ui/width.svelte';
@@ -35,6 +36,11 @@
 		onmove: (to: MoveTarget) => void;
 		onlock: (locked: boolean) => void;
 		onmute: (muted: boolean) => void;
+		/** The list of tags is open: by its button, the menu, or the key. */
+		tagOpen: boolean;
+		ontag: (tag: string) => void;
+		onphishing: (phishing: boolean) => void;
+		onconfirm: () => void;
 		/** A key pressed inside the mail. */
 		onkey: (event: KeyboardEvent) => void;
 	}
@@ -50,6 +56,10 @@
 		onmove,
 		onlock,
 		onmute,
+		tagOpen = $bindable(),
+		ontag,
+		onphishing,
+		onconfirm,
 		onkey
 	}: Props = $props();
 
@@ -65,6 +75,12 @@
 	const unread = $derived(facts?.is_read === false);
 	const links = $derived(reader.view?.links ?? []);
 	const cut = $derived(reader.body === 'document' ? reader.view?.truncated : facts?.text_truncated);
+
+	const correctable = $derived(facts !== null && mayCorrect({ ...facts, gone: reader.gone }));
+	// Its button leaves with the mail, or when it can no longer be corrected.
+	$effect(() => {
+		if (!correctable) tagOpen = false;
+	});
 
 	let heading = $state<HTMLElement>();
 	$effect(() => {
@@ -130,7 +146,15 @@
 			onclick={() => onmark(unread)}
 		/>
 		<MoveButton to="trash" {mails} {onmove} />
-		<MoveMenu {mails} {onmove} {onlock} {onmute} />
+		<MoveMenu
+			{mails}
+			{onmove}
+			{onlock}
+			{onmute}
+			ontag={() => (tagOpen = tags.length > 0)}
+			{onphishing}
+			{onconfirm}
+		/>
 	{/if}
 {/snippet}
 
@@ -159,7 +183,12 @@
 		{#if facts.is_phishing}
 			<div class="warning" role="note">
 				<TriangleAlert size={22} aria-hidden="true" />
-				<p><strong>{m.reader_phishing_title()}</strong> {m.reader_phishing_text()}</p>
+				<div>
+					<p><strong>{m.reader_phishing_title()}</strong> {m.reader_phishing_text()}</p>
+					{#if correctable}
+						<Button compact onclick={() => onphishing(false)}>{m.correct_clear_phishing()}</Button>
+					{/if}
+				</div>
 			</div>
 		{/if}
 		{#if reader.gone}
@@ -172,7 +201,7 @@
 				</span>
 			</p>
 		{/if}
-		<Facts {facts} {account} {tags} />
+		<Facts facts={{ ...facts, gone: reader.gone }} {account} {tags} bind:tagOpen {ontag} />
 
 		{#if reader.images === 'blocked' || links.length > 0 || linkAt !== null || (reader.view?.document && !reader.notice)}
 			<div class="tools">
@@ -278,6 +307,11 @@
 	.warning > :global(svg),
 	.note > :global(svg) {
 		flex: none;
+	}
+	.warning > div {
+		display: grid;
+		justify-items: start;
+		gap: 0.75rem;
 	}
 	.warning > :global(svg) {
 		color: var(--danger);

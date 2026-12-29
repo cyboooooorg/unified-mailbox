@@ -3,15 +3,21 @@
 		label: string;
 		/** Kept in its place, so that nothing moves from one mail to another. */
 		disabled?: boolean;
+		/** One of several, of which one is chosen: says whether it is this one. */
+		checked?: boolean;
+		/** Of the dot before the label, for a tag. */
+		color?: string;
 		onselect: () => void;
 	}
 </script>
 
 <script lang="ts">
-	import type { Component } from 'svelte';
+	import type { Component, Snippet } from 'svelte';
+	import Check from '@lucide/svelte/icons/check';
 	import { DropdownMenu, mergeProps } from 'bits-ui';
 	import Button from './Button.svelte';
 	import IconButton from './IconButton.svelte';
+	import Tag from './Tag.svelte';
 	import { narrow } from './width.svelte';
 	import './floating.css';
 
@@ -20,11 +26,13 @@
 		/** Makes the button an icon button. */
 		icon?: Component<{ size?: number }>;
 		items: MenuItem[];
+		/** A key may open it too. */
+		open?: boolean;
+		/** What a compact button shows; `label` still names it. */
+		children?: Snippet;
 	}
 
-	let { label, icon, items }: Props = $props();
-
-	let open = $state(false);
+	let { label, icon, items, open = $bindable(false), children }: Props = $props();
 
 	/** Once the menu has given the focus back, so that a dialog opened by the item keeps it. */
 	function select(item: MenuItem) {
@@ -44,10 +52,19 @@
 </script>
 
 {#snippet list()}
-	{#each items as item (item.label)}
+	<!-- Two tags may have the same name. -->
+	{#each items as item, index (index)}
 		<DropdownMenu.Item disabled={item.disabled} onSelect={() => select(item)}>
 			{#snippet child({ props })}
-				<div {...props} class="item">{item.label}</div>
+				{@const one = item.checked === undefined ? {} : { role: 'menuitemradio' }}
+				<div {...props} {...one} aria-checked={item.checked} class="item">
+					{#if item.color}<Tag
+							name={item.label}
+							color={item.color}
+						/>{:else}{item.label}{/if}{#if item.checked}<span class="check">
+							<Check size={19} aria-hidden="true" />
+						</span>{/if}
+				</div>
 			{/snippet}
 		</DropdownMenu.Item>
 	{/each}
@@ -58,6 +75,8 @@
 		{#snippet child({ props })}
 			{#if icon}
 				<IconButton {...props} {label} {icon} />
+			{:else if children}
+				<Button {...props} compact aria-label={label}>{@render children()}</Button>
 			{:else}
 				<Button {...props}>{label}</Button>
 			{/if}
@@ -100,6 +119,15 @@
 		padding: 0.375rem 0.75rem;
 		border-radius: var(--radius);
 		cursor: pointer;
+	}
+	.item > :global(span:not(.check)) {
+		color: inherit;
+		font-size: inherit;
+	}
+	.check {
+		display: flex;
+		margin-left: auto;
+		padding-left: 0.75rem;
 	}
 	/*
 	 * Bits UI moves the focus with the pointer too, so the ring is for the keyboard.

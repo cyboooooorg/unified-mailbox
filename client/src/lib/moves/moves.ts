@@ -7,7 +7,10 @@ import { m } from '#lib/paraglide/messages.js';
 type Schemas = components['schemas'];
 export type MoveTarget = Schemas['MoveTargetDto'];
 /** Where a mail is; `folder_path` for a folder only. */
-export type Place = Pick<Schemas['MailDto'], 'location' | 'folder_path'>;
+export type Place = Pick<Schemas['MailDto'], 'location' | 'folder_path'> & {
+	/** Where the mail is put back: in the junk, what it was. The user who sends it there confirms it. */
+	spam_confirmed?: boolean;
+};
 /** What a move needs to know of a mail. */
 export type Movable = Place & Pick<Schemas['MailDto'], 'id' | 'sent' | 'gone'>;
 
@@ -22,6 +25,19 @@ export const MOVE_KEYS: Record<string, MoveTarget> = {
 
 export const samePlace = (a: Place, b: Place): boolean =>
 	a.location === b.location && (a.folder_path ?? null) === (b.folder_path ?? null);
+
+/**
+ * The open mail once it is at this place. Whether it was confirmed as spam is only sure when
+ * it leaves the junk: the server says the rest.
+ */
+export const placedAt = <T extends Place & { spam_confirmed: boolean }>(
+	mail: T,
+	place: Place
+): T => ({
+	...mail,
+	...place,
+	spam_confirmed: mail.spam_confirmed && place.location === 'junk'
+});
 
 /** Whether the server would move the mail: it leaves the others where they are. */
 export function applies(to: MoveTarget, mail: Movable): boolean {

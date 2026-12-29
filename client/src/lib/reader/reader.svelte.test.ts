@@ -500,3 +500,53 @@ describe('requests that cross', () => {
 		expect(asked.view).toHaveLength(2);
 	});
 });
+
+describe('a correction', () => {
+	const settle = () => vi.waitFor(() => {});
+
+	it('takes the document away at once when it says phishing', async () => {
+		const reader = createReader(deps);
+		reader.open(1);
+		asked.facts[0].resolve(facts());
+		await vi.waitFor(() => expect(asked.view).toHaveLength(1));
+		asked.view[0].resolve(view());
+		await vi.waitFor(() => expect(reader.body).toBe('document'));
+		reader.correct({ is_phishing: true });
+		expect([reader.body, reader.notice]).toEqual(['text', 'refused']);
+		// An answer older than the choice, which the page lays over it.
+		reader.reload();
+		asked.facts[1].resolve(facts({ is_phishing: true, formatted: true }));
+		await settle();
+		expect(reader.body).toBe('text');
+		expect(asked.view).toHaveLength(1);
+		// Taken back: only the server says that the mail may show again.
+		reader.correct({ is_phishing: false });
+		expect(reader.body).toBe('text');
+		reader.reload();
+		asked.facts[2].resolve(facts());
+		await vi.waitFor(() => expect(asked.view).toHaveLength(2));
+	});
+
+	it('leaves the document for another tag, and does nothing without a mail', async () => {
+		const reader = createReader(deps);
+		reader.correct({ tag: 'personal' });
+		expect(reader.facts).toBeNull();
+		reader.open(1);
+		asked.facts[0].resolve(facts());
+		await vi.waitFor(() => expect(asked.view).toHaveLength(1));
+		asked.view[0].resolve(view());
+		await vi.waitFor(() => expect(reader.body).toBe('document'));
+		reader.correct({ tag: 'personal', is_phishing: false });
+		expect(reader.facts?.tag).toBe('personal');
+		expect(reader.body).toBe('document');
+	});
+
+	it('is no longer confirmed as spam out of the junk', async () => {
+		const reader = createReader(deps);
+		reader.open(1);
+		asked.facts[0].resolve(facts({ location: 'junk', spam_confirmed: true }));
+		await vi.waitFor(() => expect(reader.facts?.spam_confirmed).toBe(true));
+		reader.setPlace({ location: 'inbox', folder_path: null });
+		expect(reader.facts?.spam_confirmed).toBe(false);
+	});
+});

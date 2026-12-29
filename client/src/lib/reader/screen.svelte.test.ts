@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page as browser, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
+import { tags } from '../../../e2e/mails';
 import { locale } from '../i18n/locale.svelte';
 import { messages } from '../ui';
 import '../ui/tokens.css';
@@ -65,6 +66,9 @@ let answer: {
 const onclose = vi.fn();
 const onmark = vi.fn();
 const onkey = vi.fn();
+const ontag = vi.fn();
+const onphishing = vi.fn();
+const onconfirm = vi.fn();
 
 /** A document with the head the server writes. */
 const DOCUMENT = URL.createObjectURL(
@@ -81,6 +85,7 @@ beforeEach(async () => {
 	answer = { facts: facts(), view: view() };
 	onclose.mockReset();
 	onmark.mockReset();
+	for (const one of [ontag, onphishing, onconfirm]) one.mockReset();
 	messages.hide();
 	locale.set('en');
 	await browser.viewport(1100, 800);
@@ -90,7 +95,7 @@ afterEach(() => vi.useRealTimers());
 const never = new Promise<never>(() => {});
 
 /** The reader on a mail; `pending` leaves one of the two requests without an answer. */
-async function read(pending?: 'facts' | 'view') {
+async function read(pending?: 'facts' | 'view', known: typeof tags = []) {
 	const reader = createReader({
 		fetchFacts: (id) =>
 			pending === 'facts'
@@ -108,7 +113,11 @@ async function read(pending?: 'facts' | 'view') {
 		focus: false,
 		onfocused: () => {},
 		account: 'me@example.com',
-		tags: [],
+		tags: known,
+		tagOpen: false,
+		ontag,
+		onphishing,
+		onconfirm,
 		onclose,
 		onmark,
 		onlock: vi.fn(),
@@ -126,8 +135,9 @@ const button = (name: string) => browser.getByRole('button', { name });
 const frame = () => document.querySelector('iframe');
 /** The value beside a label of the table. */
 const fact = (label: string) =>
-	[...document.querySelectorAll('dt')].find((one) => one.textContent === label)?.nextElementSibling
-		?.textContent;
+	[...document.querySelectorAll('dt')]
+		.find((one) => one.textContent === label)
+		?.nextElementSibling?.textContent?.trim();
 const labels = () => [...document.querySelectorAll('dt')].map((one) => one.textContent);
 
 describe('the states', () => {
@@ -603,5 +613,163 @@ describe('the text of a mail', () => {
 		expect(fact('To')).toBe('bob@example.net, cleo@example.org');
 		const names = [...document.querySelectorAll('dd bdi')].map((one) => one.textContent);
 		expect(names.slice(0, 2)).toEqual(['bob@example.net', 'cleo@example.org']);
+	});
+});
+
+describe('correcting', () => {
+	const filed = () => browser.getByRole('button', { name: /: change the tag$/ });
+	const choice = (name: string) => browser.getByRole('menuitemradio', { name, exact: true });
+	const item = (name: string) => browser.getByRole('menuitem', { name, exact: true });
+	const more = () => button('More actions').click();
+
+	it('opens the tags from the one it has, which is ticked', async () => {
+		await read(undefined, tags);
+		await expect.element(filed()).toHaveAccessibleName('Work: change the tag');
+		await filed().click();
+		await expect.element(choice('Work')).toHaveAttribute('aria-checked', 'true');
+		await expect.element(choice('Personal')).toHaveAttribute('aria-checked', 'false');
+		expect(browser.getByRole('menuitemradio').elements()).toHaveLength(tags.length);
+		await choice('Personal').click();
+		await vi.waitFor(() => expect(ontag).toHaveBeenCalledWith('personal'));
+	});
+
+	it.each<[Partial<Facts>, string]>([
+		[{ tag: null }, 'No tag: change the tag'],
+		[{ tag: null, sorted: false }, 'Not sorted: change the tag'],
+		[{ tag: 'old-one' }, 'old-one: change the tag']
+	])('has the button without a known tag: %o', async (over, name) => {
+		answer.facts = facts(over);
+		await read(undefined, tags);
+		await expect.element(filed()).toHaveAccessibleName(name);
+	});
+
+	it.each<[string, Partial<Facts>, typeof tags]>([
+		['sent', { sent: true }, tags],
+		['missing', { gone: true }, tags],
+		['read before the tags', {}, []]
+	])('leaves plain text for a mail %s', async (_, over, known) => {
+		answer.facts = facts(over);
+		await read(undefined, known);
+		await expect.element(heading()).toHaveTextContent('Invented subject');
+		expect(fact('Filed under')).toMatch(/Work/);
+		await expect.element(filed()).not.toBeInTheDocument();
+	});
+
+	it.each<[Facts['corrected'], string]>([
+		[{ from: 'spam', by_claude: true }, 'Corrected by you. Claude had said: Spam.'],
+		[{ from: 'spam', by_claude: false }, 'Corrected by you. Before: Spam.'],
+		[{ from: null, by_claude: false }, 'Corrected by you. It had no tag.'],
+		[{ from: 'old-one', by_claude: true }, 'Corrected by you. Claude had said: a deleted tag.']
+	])('says what it was before: %o', async (corrected, said) => {
+		answer.facts = facts({ corrected });
+		await read(undefined, tags);
+		await expect.element(text(said)).toBeVisible();
+	});
+
+	it('does not call deleted a tag it does not know yet', async () => {
+		answer.facts = facts({ corrected: { from: 'spam', by_claude: true } });
+		await read();
+		await expect.element(text('Corrected by you. Claude had said: Spam.')).toBeVisible();
+	});
+
+	it('shows two tags of the same name', async () => {
+		const [first] = tags;
+		await read(undefined, [...tags, { ...first, key: 'twin', name: 'Work' }]);
+		await filed().click();
+		await vi.waitFor(() => expect(choice('Work').elements()).toHaveLength(2));
+	});
+
+	it('leaves plain text once the mailbox says that the mail is missing', async () => {
+		answer.view = 'missing';
+		await read(undefined, tags);
+		await expect.element(text('Missing from the mailbox.')).toBeVisible();
+		await expect.element(filed()).not.toBeInTheDocument();
+	});
+
+	it('closes the tags when the mail changes or goes', async () => {
+		const { reader } = await read(undefined, tags);
+		await filed().click();
+		await expect.element(choice('Work')).toBeVisible();
+		reader.open(2);
+		await expect.element(filed()).toBeInTheDocument();
+		await expect.element(choice('Work')).not.toBeInTheDocument();
+		await filed().click();
+		await expect.element(choice('Work')).toBeVisible();
+		answer.facts = facts({ gone: true });
+		reader.reload();
+		await expect.element(choice('Work')).not.toBeInTheDocument();
+		answer.facts = facts();
+		reader.reload();
+		await expect.element(filed()).toBeVisible();
+		await expect.element(choice('Work')).not.toBeInTheDocument();
+	});
+
+	it('says no more that it was corrected once its first tag is back', async () => {
+		answer.facts = facts({ corrected: { from: 'spam', by_claude: true } });
+		const { reader } = await read(undefined, tags);
+		await expect.element(text(/^Corrected by you/)).toBeVisible();
+		reader.correct({ tag: 'spam' });
+		await expect.element(text(/^Corrected by you/)).not.toBeInTheDocument();
+	});
+
+	it('clears the phishing flag from its warning', async () => {
+		answer.facts = facts({ is_phishing: true, formatted: false });
+		await read(undefined, tags);
+		await button('Not phishing').click();
+		expect(onphishing).toHaveBeenCalledWith(false);
+	});
+
+	it.each<Partial<Facts>>([{ sent: true }, { gone: true }])(
+		'has no such button where the server refuses it: %o',
+		async (over) => {
+			answer.facts = facts({ is_phishing: true, formatted: false, ...over });
+			await read(undefined, tags);
+			await expect.element(text(/This mail looks like phishing/)).toBeVisible();
+			await expect.element(button('Not phishing')).not.toBeInTheDocument();
+			await more();
+			for (const name of ['Not phishing', 'Change tag', 'Confirm spam']) {
+				await expect.element(item(name)).toHaveAttribute('aria-disabled', 'true');
+			}
+		}
+	);
+
+	it('reports phishing, and opens the tags, from the menu', async () => {
+		await read(undefined, tags);
+		await more();
+		await item('Report as phishing').click();
+		await vi.waitFor(() => expect(onphishing).toHaveBeenCalledWith(true));
+		await more();
+		await item('Change tag').click();
+		await expect.element(choice('Work')).toBeVisible();
+	});
+
+	it('confirms a spam of the junk only, once', async () => {
+		answer.facts = facts({ location: 'junk', tag: 'spam' });
+		const { reader } = await read(undefined, tags);
+		await more();
+		await item('Confirm spam').click();
+		await vi.waitFor(() => expect(onconfirm).toHaveBeenCalledTimes(1));
+		expect(labels()).not.toContain('Spam');
+		reader.correct({ spam_confirmed: true });
+		await vi.waitFor(() => expect(fact('Spam')).toBe('Confirmed by you.'));
+		await more();
+		await expect.element(item('Confirm spam')).toHaveAttribute('aria-disabled', 'true');
+		reader.correct({ spam_confirmed: false });
+		await expect.element(item('Confirm spam')).not.toHaveAttribute('aria-disabled', 'true');
+		reader.setPlace({ location: 'inbox', folder_path: null });
+		await expect.element(item('Confirm spam')).toHaveAttribute('aria-disabled', 'true');
+	});
+
+	it('is easy to press on a phone, and small to see', async () => {
+		await browser.viewport(360, 740);
+		answer.facts = facts({ is_phishing: true, formatted: false });
+		await read(undefined, tags);
+		for (const one of [filed(), button('Not phishing')]) {
+			await expect.element(one).toBeVisible();
+			const { height } = one.element().getBoundingClientRect();
+			expect(height).toBe(32);
+			const area = getComputedStyle(one.element(), '::after');
+			expect(parseFloat(area.height)).toBeGreaterThanOrEqual(44);
+		}
 	});
 });

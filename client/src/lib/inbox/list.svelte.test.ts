@@ -46,6 +46,7 @@ function setup() {
 		lockOne: vi.fn().mockResolvedValue({ failed: 0, waiting: 0, unsupported: 0 }),
 		lockMany: vi.fn().mockResolvedValue({ failed: 0, waiting: 0, unsupported: 0 }),
 		mute: vi.fn().mockResolvedValue({ job: null, archiving: [] }),
+		confirmSpam: vi.fn((ids: number[]): Promise<number[] | null> => Promise.resolve(ids)),
 		startMove: vi.fn().mockResolvedValue(20),
 		startUndo: vi.fn().mockResolvedValue(21),
 		moveEnd: vi.fn().mockResolvedValue({ failed: 0, skipped: 0 }),
@@ -854,6 +855,331 @@ describe('muting', () => {
 		unmuted.resolve();
 		expect(await undone).toEqual({ failed: 0, unsure: false });
 		expect(deps.startUndo).toHaveBeenCalledExactlyOnceWith(40);
+	});
+});
+
+describe('correcting', () => {
+	const done = () => Promise.resolve({});
+	const byDate = (id: number, over: Partial<Mail> = {}) =>
+		mail(id, { received_at: `2026-12-0${id}T09:00:00Z`, ...over });
+	const listOf = (...items: Mail[]) => ({ items, total: items.length, next_before: null });
+
+	it('shows a tag at once, and puts it back when it is refused', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([1]));
+		await list.open(() => ({}));
+		const answer = deferred<null>();
+		const sent = list.correct(1, { tag: 'personal', is_phishing: false }, () => answer.promise);
+		expect(list.items[0].tag).toBe('personal');
+		answer.resolve(null);
+		expect(await sent).toBeNull();
+		expect(list.items[0].tag).toBe('work');
+	});
+
+	it('keeps what the server says it stored, rather than what was guessed', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([1]));
+		await list.open(() => ({}));
+		await list.correct(1, { tag: 'personal' }, () => Promise.resolve({ tag: 'newsletter' }));
+		expect(list.items[0].tag).toBe('newsletter');
+	});
+
+	it('sends the corrections of a mail one after the other, and ends on the last', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([2, 1]));
+		await list.open(() => ({}));
+		const first = deferred<object | null>();
+		const second = vi.fn(done);
+		const other = vi.fn(done);
+		const one = list.correct(1, { tag: 'personal' }, () => first.promise);
+		const two = list.correct(1, { tag: 'newsletter' }, second);
+		await list.correct(2, { tag: 'personal' }, other);
+		// Another mail waits for nobody.
+		expect(other).toHaveBeenCalled();
+		expect(second).not.toHaveBeenCalled();
+		first.resolve(null);
+		expect([await one, await two]).toEqual([null, { tag: 'newsletter' }]);
+		expect(second).toHaveBeenCalledTimes(1);
+		expect(list.items.map((one) => one.tag)).toEqual(['personal', 'newsletter']);
+	});
+
+	it('goes on with the next one when a request breaks', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([1]));
+		await list.open(() => ({}));
+		const broken = list.correct(1, { tag: 'personal' }, () => Promise.reject(new TypeError()));
+		const next = list.correct(1, { tag: 'newsletter' }, done);
+		expect([await broken, await next]).toEqual([null, { tag: 'newsletter' }]);
+		expect(list.items[0].tag).toBe('newsletter');
+	});
+
+	it('holds back the third too while the second is on its way', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([1]));
+		await list.open(() => ({}));
+		const [first, second] = [deferred<object>(), deferred<object>()];
+		const one = list.correct(1, { tag: 'personal' }, () => first.promise);
+		const two = list.correct(1, { tag: 'newsletter' }, () => second.promise);
+		first.resolve({});
+		await one;
+		const third = vi.fn(done);
+		const three = list.correct(1, { tag: 'important' }, third);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(third).not.toHaveBeenCalled();
+		second.resolve({});
+		await Promise.all([two, three]);
+		expect(list.items[0].tag).toBe('important');
+	});
+
+	it('goes back to what the server has when there was nothing to send', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([1]));
+		await list.open(() => ({ tag: ['work'] }));
+		const end = await list.correct(1, { tag: 'personal' }, () => Promise.resolve('nothing'));
+		expect(end).toBe('nothing');
+		expect(ids()).toEqual([1]);
+		expect(list.items[0].tag).toBe('work');
+		expect(list.choice(1, -1)).toEqual({});
+	});
+
+	it('takes the mail out of its filter when only the second of two is refused', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([2, 1]));
+		await list.open(() => ({ tag: ['work'] }));
+		const one = list.correct(1, { tag: 'personal' }, done);
+		const two = list.correct(1, { tag: 'newsletter' }, () => Promise.resolve(null));
+		await Promise.all([one, two]);
+		expect(ids()).toEqual([2]);
+		expect(list.total).toBe(1);
+	});
+
+	it.each<[string, MailQuery, Partial<Mail>, Partial<Mail>]>([
+		['another tag', { tag: ['work'] }, {}, { tag: 'personal' }],
+		['no tag', { untagged: true }, { tag: null }, { tag: 'work' }],
+		[
+			'a tag asked for with no tag',
+			{ untagged: true, tag: ['spam'] },
+			{ tag: null },
+			{ tag: 'work' }
+		],
+		[
+			'not sorted',
+			{ sort_failed: true },
+			{ tag: null, sorted: false },
+			{ tag: 'work', sorted: true }
+		],
+		['sorted', { tagged: true }, {}, { tag: null }],
+		['phishing', { phishing: true }, { is_phishing: true }, { is_phishing: false }],
+		['spam hidden, tagged spam', { hide_spam: true }, {}, { tag: 'spam' }],
+		['spam hidden, phishing', { hide_spam: true }, {}, { is_phishing: true }]
+	])('takes the mail out of a filter it no longer matches: %s', async (_, query, was, choice) => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValueOnce(listOf(byDate(2, was), byDate(1, was)));
+		await list.open(() => query);
+		expect(ids()).toEqual([2, 1]);
+		list.hold(1);
+		await list.correct(2, choice, done);
+		await list.correct(1, choice, done);
+		// The open one stays until it is closed.
+		expect(ids()).toEqual([1]);
+		expect(list.total).toBe(0);
+		list.hold(null);
+		expect(ids()).toEqual([]);
+	});
+
+	it.each<[MailQuery, Partial<Mail>, Partial<Mail>]>([
+		[{ tag: ['work', 'personal'] }, {}, { tag: 'personal' }],
+		[{ tag: ['work'], untagged: true }, {}, { tag: null }],
+		[{ tagged: true }, {}, { tag: 'spam' }],
+		[{ hide_spam: true }, {}, { tag: 'personal' }],
+		[{ phishing: true }, { is_phishing: true }, { tag: 'personal' }],
+		[{ sort_failed: true }, { tag: null, sorted: false }, { is_phishing: true }],
+		[{}, {}, { tag: 'spam', is_phishing: true }]
+	])('keeps it where it still matches: %o, %o', async (query, was, choice) => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValueOnce(listOf(byDate(1, was)));
+		await list.open(() => query);
+		await list.correct(1, choice, done);
+		expect(ids()).toEqual([1]);
+	});
+
+	it('is known to the open mail and to a page asked for before the answer', async () => {
+		const { deps, list } = setup();
+		const slow = deferred<ReturnType<typeof page>>();
+		deps.fetchPage.mockResolvedValueOnce(page([1])).mockReturnValueOnce(slow.promise);
+		await list.open(() => ({}));
+		const since = list.stamp();
+		const reading = list.refresh();
+		await list.correct(1, { tag: null, is_phishing: true }, done);
+		expect(list.choice(1, since)).toEqual({ tag: null, is_phishing: true });
+		expect(list.choice(1, list.stamp())).toEqual({});
+		slow.resolve(page([1]));
+		await reading;
+		expect(list.items[0]).toMatchObject({ tag: null, is_phishing: true });
+	});
+
+	it('confirms spam in parts, and names the mails that changed', async () => {
+		const { deps, list } = setup();
+		const all = Array.from({ length: MARK_MAX + 2 }, (_, at) => at + 1);
+		deps.confirmSpam.mockResolvedValueOnce([1, 2]).mockResolvedValueOnce(null);
+		deps.fetchPage.mockResolvedValue(page([1]));
+		await list.open(() => ({}));
+		const end = await list.confirm(all, true);
+		expect(deps.confirmSpam.mock.calls.map(([ids]) => ids.length)).toEqual([MARK_MAX, 2]);
+		expect(end).toEqual({ changed: [1, 2], failed: 2, lost: [] });
+	});
+
+	it('takes a confirmation back only where it changed something, once it is known', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValue(page([3, 2, 1]));
+		await list.open(() => ({}));
+		const answer = deferred<number[]>();
+		deps.confirmSpam.mockReturnValueOnce(answer.promise);
+		const first = list.confirm([3, 2], true);
+		expect(list.items.map((one) => one.spam_confirmed)).toEqual([true, true, false]);
+		const back = list.confirm(
+			[3, 2],
+			false,
+			first.then(({ changed }) => changed)
+		);
+		expect(list.items.map((one) => one.spam_confirmed)).toEqual([false, false, false]);
+		expect(deps.confirmSpam).toHaveBeenCalledTimes(1);
+		answer.resolve([2]);
+		expect(await back).toEqual({ changed: [2], failed: 0, lost: [] });
+		expect(deps.confirmSpam.mock.calls[1]).toEqual([[2], false]);
+	});
+
+	it('asks nothing to take back a confirmation that changed nothing', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValue(page([1]));
+		await list.open(() => ({}));
+		await list.confirm([1], false, Promise.resolve([]));
+		expect(deps.confirmSpam).not.toHaveBeenCalled();
+	});
+
+	it('says whose confirmation may have been taken, when no answer came', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValue(page([1]));
+		deps.confirmSpam.mockRejectedValueOnce(new TypeError());
+		await list.open(() => ({}));
+		expect(await list.confirm([1], true)).toEqual({ changed: [], failed: 1, lost: [1] });
+		expect(list.items[0].spam_confirmed).toBe(false);
+	});
+
+	it('reads the list again when some mails were left alone', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValue(page([2, 1]));
+		deps.confirmSpam.mockResolvedValueOnce([2]);
+		await list.open(() => ({}));
+		await list.confirm([2, 1], true);
+		expect(deps.fetchPage).toHaveBeenCalledTimes(2);
+	});
+
+	// The server confirms a mail that the user sends to the junk, and only there.
+	it.each<[Partial<Mail>, 'junk' | 'inbox', boolean]>([
+		[{ location: 'inbox' }, 'junk', true],
+		[{ location: 'junk', spam_confirmed: true }, 'inbox', false]
+	])('is not outdated by a move that changes the confirmation: %o', async (was, to, confirmed) => {
+		const { deps, list } = setup();
+		const query = () => ({ location: ['inbox', 'junk'] as ('inbox' | 'junk')[] });
+		deps.fetchPage
+			.mockResolvedValueOnce(listOf(byDate(1, was)))
+			.mockResolvedValue(listOf(byDate(1, { location: to, spam_confirmed: confirmed })));
+		await list.open(query);
+		await list.move([list.items[0]], to).ended;
+		expect(list.items[0].spam_confirmed).toBe(confirmed);
+		deps.mayRefresh.mockReturnValue(false);
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(list.outdated).toBe(false);
+	});
+});
+
+it('puts a mail back in the junk as it was, confirmed or not', async () => {
+	const { deps, list } = setup();
+	const there = (over: Partial<Mail>) => ({ ...page([1]), items: [mail(1, over)] });
+	deps.fetchPage
+		.mockResolvedValueOnce(there({ location: 'junk' }))
+		.mockResolvedValueOnce(there({ location: 'inbox' }));
+	await list.open(() => ({ location: ['inbox', 'junk'] }));
+	const move = list.move([list.items[0]], 'inbox');
+	await move.ended;
+	await list.refresh();
+	deps.mayRefresh.mockReturnValue(false);
+	await move.undo();
+	expect(list.items[0]).toMatchObject({ location: 'junk', spam_confirmed: false });
+});
+
+describe('what the open mail tells', () => {
+	const read = (over: Partial<Mail> = {}) => mail(2, over);
+
+	/** The open mail, which the list no longer has. */
+	async function kept() {
+		const all = setup();
+		all.deps.fetchPage.mockResolvedValueOnce(page([3, 2, 1])).mockResolvedValue(page([3, 1]));
+		await all.list.open(() => ({}));
+		all.list.hold(2);
+		await all.list.refresh();
+		return { ...all, row: () => all.list.items.find((one) => one.id === 2)! };
+	}
+
+	it.each<Partial<Mail>>([
+		{ is_read: true },
+		{ locked: true },
+		{ muted: true },
+		{ tag: 'personal' },
+		{ tag: null, sorted: false },
+		{ is_phishing: true },
+		{ spam_confirmed: true }
+	])('refreshes the row kept for it: %o', async (over) => {
+		const { list, row } = await kept();
+		list.learn(read(over), list.stamp());
+		expect(row()).toEqual(read(over));
+	});
+
+	it('holds when the mail leaves the list only after', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([2, 1])).mockResolvedValue(page([1]));
+		await list.open(() => ({}));
+		list.hold(2);
+		list.learn(read({ is_read: true }), list.stamp());
+		// Listed, it is as the list says.
+		expect(list.items[0].is_read).toBe(false);
+		await list.refresh();
+		expect(list.items[0].is_read).toBe(true);
+	});
+
+	it('does not undo a choice made after the facts were asked for', async () => {
+		const { deps, list, row } = await kept();
+		const since = list.stamp();
+		await list.lock([2], true);
+		list.learn(read(), since);
+		expect(row().locked).toBe(true);
+		const put = deferred<boolean>();
+		deps.markOne.mockReturnValueOnce(put.promise);
+		const marked = list.mark([2], true);
+		list.learn(read(), list.stamp());
+		expect(row().is_read).toBe(true);
+		put.resolve(false);
+		await marked;
+		expect(row().is_read).toBe(false);
+	});
+
+	it('is changed by what is chosen after it', async () => {
+		const { list, row } = await kept();
+		list.learn(read({ locked: true }), list.stamp());
+		await list.lock([2], false);
+		expect(row().locked).toBe(false);
+	});
+
+	it('says nothing of another mail', async () => {
+		const { list, row } = await kept();
+		list.learn(mail(7, { locked: true }), list.stamp());
+		expect(row().locked).toBe(false);
+		list.learn(read({ locked: true }), list.stamp());
+		list.hold(1);
+		list.hold(null);
+		expect(list.items.map((one) => one.locked)).toEqual([false, false]);
 	});
 });
 

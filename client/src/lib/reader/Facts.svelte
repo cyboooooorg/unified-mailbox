@@ -9,17 +9,23 @@
 	import { locale } from '../i18n/locale.svelte';
 	import Recipients from '../i18n/Recipients.svelte';
 	import { tagName } from '../inbox/names';
+	import { mayCorrect } from '../moves/corrections';
 	import { Tag } from '../ui';
 	import type { Facts } from './reader.svelte';
+	import TagMenu from './TagMenu.svelte';
 
 	interface Props {
 		facts: Facts;
 		/** The address of its account; `null` while the accounts are not loaded. */
 		account: string | null;
+		/** Empty while they are not loaded. */
 		tags: components['schemas']['TagDto'][];
+		/** The list of tags is open. */
+		tagOpen: boolean;
+		ontag: (tag: string) => void;
 	}
 
-	let { facts, account, tags }: Props = $props();
+	let { facts, account, tags, tagOpen = $bindable(), ontag }: Props = $props();
 
 	const address = $derived(withoutBidi(facts.sender));
 	const name = $derived(withoutBidi(facts.sender_name));
@@ -27,6 +33,19 @@
 	const tag = $derived(tags.find((one) => one.key === facts.tag));
 	/** A mail the user sent is never sorted: nothing to say about it. */
 	const filed = $derived(!(facts.sent && !facts.sorted && !facts.tag));
+	const filedName = $derived.by(() => {
+		if (facts.tag) return tagName(facts.tag, tags);
+		return facts.sorted ? m.filters_untagged() : m.mail_unsorted();
+	});
+	const corrected = $derived.by(() => {
+		const first = facts.corrected;
+		// A tag just chosen may be the first one, which ends the correction.
+		if (!first || first.from === facts.tag) return null;
+		if (first.from === null) return m.reader_corrected_none();
+		const deleted = tags.length > 0 && !tags.some((one) => one.key === first.from);
+		const tag = deleted ? m.reader_deleted_tag() : tagName(first.from, tags);
+		return first.by_claude ? m.reader_corrected_claude({ tag }) : m.reader_corrected({ tag });
+	});
 </script>
 
 <dl>
@@ -68,11 +87,14 @@
 		<div>
 			<dt>{m.reader_filed()}</dt>
 			<dd>
-				{#if facts.tag}
-					<Tag name={tagName(facts.tag, tags)} color={tag?.color ?? 'var(--mute)'} />
+				{#if mayCorrect(facts) && tags.length > 0}
+					<TagMenu tag={facts.tag} name={filedName} {tags} bind:open={tagOpen} onselect={ontag} />
+				{:else if facts.tag}
+					<Tag name={filedName} color={tag?.color ?? 'var(--mute)'} />
 				{:else}
-					{facts.sorted ? m.filters_untagged() : m.mail_unsorted()}
+					{filedName}
 				{/if}
+				{#if corrected}<p class="corrected">{corrected}</p>{/if}
 			</dd>
 		</div>
 	{/if}
@@ -86,6 +108,12 @@
 		<div>
 			<dt>{m.reader_summary()}</dt>
 			<dd><bdi>{facts.summary}</bdi></dd>
+		</div>
+	{/if}
+	{#if facts.spam_confirmed}
+		<div>
+			<dt>{m.reader_spam()}</dt>
+			<dd>{m.reader_spam_confirmed()}</dd>
 		</div>
 	{/if}
 	{#if facts.locked}
@@ -110,6 +138,8 @@
 	div {
 		display: grid;
 		grid-template-columns: 8rem minmax(0, 1fr);
+		/* The label on the line of the text, in a button too. */
+		align-items: baseline;
 		gap: 0 0.75rem;
 		padding: 0.4375rem 0;
 		border-bottom: 1px solid var(--line);
@@ -129,6 +159,10 @@
 		display: flex;
 		align-items: center;
 		gap: 0.3125rem;
+		color: var(--mute);
+	}
+	.corrected {
+		margin: 0.25rem 0 0;
 		color: var(--mute);
 	}
 	@media (max-width: 599.98px) {

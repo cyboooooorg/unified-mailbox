@@ -9,11 +9,18 @@
 	import { events } from '../../lib/events/hub.svelte';
 	import { clampWidth, loadWidth, saveWidth } from '../../lib/inbox/list-width';
 	import MailList from '../../lib/inbox/MailList.svelte';
-	import type { Choice, Mail } from '../../lib/inbox/list.svelte';
+	import type { Choice, Mail, Switch } from '../../lib/inbox/list.svelte';
 	import Splitter from '../../lib/inbox/Splitter.svelte';
+	import { mayCorrect, type Correctable } from '../../lib/moves/corrections';
 	import { LOCK_KEY, type Lockable } from '../../lib/moves/locks';
 	import { MUTE_KEY } from '../../lib/moves/mutes';
-	import { MOVE_KEYS, type Movable, type MoveTarget, type Place } from '../../lib/moves/moves';
+	import {
+		MOVE_KEYS,
+		placedAt,
+		type Movable,
+		type MoveTarget,
+		type Place
+	} from '../../lib/moves/moves';
 	import { openMail, withMail } from '../../lib/reader/address';
 	import Reader from '../../lib/reader/Reader.svelte';
 	import { createReader } from '../../lib/reader/reader.svelte';
@@ -34,13 +41,23 @@
 
 	const openId = $derived(openMail(new URLSearchParams(page.url.search)));
 
+	/** The requests for facts, and the latest one whose answer the list was given. */
+	let asked = 0;
+	let told = 0;
+
 	const reader = createReader({
 		fetchFacts: async (id) => {
 			const since = list?.stamp() ?? 0;
+			const mine = ++asked;
 			const { data, response } = await api.GET('/api/v1/mails/{id}', { params: { path: { id } } });
 			if (!data) return response.status === 404 ? 'missing' : null;
+			if (mine > told) {
+				told = mine;
+				list?.learn(data, since);
+			}
 			// The list knows the choices the server does not have yet.
-			return { ...data, ...list?.placeOf(id, since), ...list?.choice(id, since) };
+			const place = list?.placeOf(id, since);
+			return { ...(place ? placedAt(data, place) : data), ...list?.choice(id, since) };
 		},
 		openView: async (id) => {
 			const { data, response } = await api.POST('/api/v1/mails/{id}/view', {
@@ -56,6 +73,10 @@
 	let list = $state<{
 		readerKey(event: KeyboardEvent): void;
 		setRead(id: number, read: boolean): Promise<void>;
+		setTag(mail: Correctable, tag: string): void;
+		setPhishing(mail: Correctable, phishing: boolean): void;
+		confirm(mails: Correctable[]): void;
+		learn(mail: Pick<Mail, 'id' | Switch>, since: number): void;
 		stamp(): number;
 		choice(id: number, since: number): Choice;
 		placeOf(id: number, since: number): Place | undefined;
@@ -72,6 +93,8 @@
 	const account = $derived(
 		names?.accounts.find((one) => one.id === reader.facts?.account_id)?.email ?? null
 	);
+	/** The list of tags of the open mail is open. */
+	let tagOpen = $state(false);
 	let pane = $state<HTMLElement>();
 	/** The subject of the open mail is to take the focus. */
 	let focus = $state(false);
@@ -174,6 +197,14 @@
 		if (reader.facts) list?.lock(locked, [{ ...reader.facts, gone: reader.gone }]);
 	}
 
+	/** The open mail, as the actions of the list take it. */
+	const opened = () => reader.facts && { ...reader.facts, gone: reader.gone };
+
+	function tagKey() {
+		const mail = opened();
+		if (mail && mayCorrect(mail) && names?.tags.length) tagOpen = true;
+	}
+
 	onMount(() =>
 		events.subscribe({
 			onConnect: () => reader.reload(),
@@ -204,7 +235,11 @@
 		onmuted={(ids: number[], muted: boolean) => {
 			if (openId !== null && ids.includes(openId)) reader.setMuted(muted);
 		}}
-		onrefused={() => reader.reload()}
+		oncorrected={(ids: number[], choice: Choice) => {
+			if (openId !== null && ids.includes(openId)) reader.correct(choice);
+		}}
+		ontagkey={tagKey}
+		onstale={() => reader.reload()}
 		onplaced={(id: number, place: Place) => {
 			if (id === openId) reader.setPlace(place);
 		}}
@@ -233,6 +268,19 @@
 					onmove={move}
 					onlock={lock}
 					onmute={(muted: boolean) => void list?.mute(openId, muted)}
+					bind:tagOpen
+					ontag={(tag: string) => {
+						const mail = opened();
+						if (mail) list?.setTag(mail, tag);
+					}}
+					onphishing={(phishing: boolean) => {
+						const mail = opened();
+						if (mail) list?.setPhishing(mail, phishing);
+					}}
+					onconfirm={() => {
+						const mail = opened();
+						if (mail) list?.confirm([mail]);
+					}}
 					onkey={readerKey}
 				/>
 			{:else}
