@@ -247,15 +247,17 @@ navigation.
   conversation, so those that were not archived follow at the next refresh. Undo
   unmutes first, then puts the mails back, and says which of the two failed.
   Unmuting has no Undo: muting again would archive mails put back in the inbox.
+  One request is sent at a time, and its message, which waits for the answer,
+  leaves the Undo of a later action on screen and comes after it.
   The "Muted" filter, with the place "Everywhere", finds them again.
 - **Keyboard.** `j`, `k`, the arrows, `Enter`, `o`, `x`, `u`, `e` (archive), `#`
-  or `Delete` (trash), `!` (spam), `i` (inbox), `v` (lock), `m`
-  (mute the conversation), `z` (undo), `Escape` and `?` work while the focus is in the list, which has one stop for Tab. From the open
-  mail, all but `Enter`, `o` and `x` work too; the arrows scroll it. They
-  work as well once a press on the text of the mail has left the focus nowhere,
-  but not from a field, a menu or a panel. `j` from a mail that the list does not
-  show opens its first one. Closing a mail gives the focus to its row, scrolled
-  into view if need be.
+  or `Delete` (trash), `!` (spam), `i` (inbox), `v` (lock), `m` (mute the
+  conversation), `z` (undo), `Escape` and `?` work while the focus is in the
+  list, which has one stop for Tab. From the open mail, all but `Enter`, `o` and
+  `x` work too; the arrows scroll it. They work as well once a press on the text
+  of the mail has left the focus nowhere, but not from a field, a menu or a
+  panel. `j` from a mail that the list does not show opens its first one.
+  Closing a mail gives the focus to its row, scrolled into view if need be.
 
 ## Reader
 

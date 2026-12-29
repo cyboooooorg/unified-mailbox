@@ -867,8 +867,6 @@ describe('muting', () => {
 			[999, false]
 		]);
 		expect(undos()).toEqual([20]);
-		const [undo] = mocks.post.mock.invocationCallOrder;
-		expect(mocks.put.mock.invocationCallOrder[1]).toBeLessThan(undo);
 		await expect.element(bell(1)).not.toBeInTheDocument();
 	});
 
@@ -1019,16 +1017,165 @@ describe('muting', () => {
 		await expect.element(bell(1)).toBeInTheDocument();
 	});
 
+	/** Holds the next answer about a mute; the server is asked once released. */
+	function holdMute() {
+		const put = mocks.put.getMockImplementation()!;
+		let go!: () => void;
+		const wait = new Promise<void>((done) => (go = done));
+		mocks.put.mockImplementationOnce(async (...asked: unknown[]) => {
+			await wait;
+			return put(...asked) as unknown;
+		});
+		return () => go();
+	}
+
+	it('brings nobody back to an inbox that was left before the answer', async () => {
+		const screen = await open('?mail=999');
+		await expect.element(reader().getByRole('button', { name: 'Archive' })).toBeVisible();
+		const answered = holdMute();
+		focusSubject();
+		await press('m');
+		await screen.unmount();
+		mocks.goto.mockClear();
+		answered();
+		await vi.waitFor(() => expect(said()).toBe(MUTED));
+		await new Promise((done) => setTimeout(done, 50));
+		expect(mocks.goto).not.toHaveBeenCalled();
+		// It can still be undone.
+		messages.undo();
+		await vi.waitFor(() => expect(undos()).toEqual([20]));
+	});
+
+	it('asks once for two mails of a conversation, and still undoes it all', async () => {
+		await open();
+		const answered = holdMute();
+		rows()[1].focus();
+		await press('m');
+		rows()[2].focus();
+		await press('m');
+		answered();
+		await vi.waitFor(() => expect(said()).toBe(MUTED));
+		await new Promise((done) => setTimeout(done, 50));
+		expect(mutes()).toEqual([[999, true]]);
+		expect(said()).toBe(MUTED);
+		await press('z');
+		await vi.waitFor(() => expect(undos()).toEqual([20]));
+	});
+
+	it('mutes another conversation once the first has its answer', async () => {
+		await open();
+		const answered = holdMute();
+		rows()[1].focus();
+		await press('m');
+		rows()[3].focus();
+		await press('m');
+		expect(mutes()).toEqual([[999, true]]);
+		conversation = [999];
+		answered();
+		await vi.waitFor(() =>
+			expect(mutes()).toEqual([
+				[999, true],
+				[996, true]
+			])
+		);
+	});
+
+	it('leaves its Undo to an action done before the answer, then shows its own', async () => {
+		await open();
+		const answered = holdMute();
+		rows()[1].focus();
+		await press('m');
+		rows()[3].focus();
+		await press('e');
+		expect(said()).toBe('Mail archived.');
+		answered();
+		await vi.waitFor(() => expect(ids()).not.toContain(998));
+		expect(said()).toBe('Mail archived.');
+		expect(messages.current?.undo).toBeDefined();
+		messages.hide();
+		expect(said()).toBe(MUTED);
+		messages.undo();
+		await vi.waitFor(() => expect(undos()).toEqual([21]));
+	});
+
+	it('puts the mails back only once the conversation is unmuted', async () => {
+		await open();
+		rows()[1].focus();
+		await press('m');
+		await vi.waitFor(() => expect(said()).toBe(MUTED));
+		const answered = holdMute();
+		await press('z');
+		// On screen at once.
+		await vi.waitFor(() => expect(ids().slice(0, 3)).toEqual([1000, 999, 998]));
+		await new Promise((done) => setTimeout(done, 50));
+		expect(undos()).toEqual([]);
+		// An unmute is on its way: the key does not cross it.
+		rows()[1].focus();
+		await press('m');
+		expect(mutes()).toHaveLength(2);
+		answered();
+		await vi.waitFor(() => expect(undos()).toEqual([20]));
+		await vi.waitFor(() => expect(said()).toBe('Action undone.'));
+	});
+
+	it('says that the mails could not be put back, once unmuted', async () => {
+		await open();
+		rows()[1].focus();
+		await press('m');
+		await vi.waitFor(() => expect(said()).toBe(MUTED));
+		failed = 2;
+		await press('z');
+		await vi.waitFor(() => expect(said()).toBe('2 mails could not be put back.'));
+	});
+
+	it('changes the open mail when it is another one of the conversation', async () => {
+		await open('?in=everywhere&mail=998');
+		await expect.element(reader().getByRole('button', { name: 'Archive' })).toBeVisible();
+		await vi.waitFor(() => expect(ids()).toContain(998));
+		// The answer alone, not the facts read again.
+		const get = mocks.get.getMockImplementation()!;
+		mocks.get.mockImplementation((path: string, ...rest: unknown[]) =>
+			path === '/api/v1/mails/{id}' ? new Promise(() => {}) : (get(path, ...rest) as unknown)
+		);
+		rows()[1].focus();
+		await press('m');
+		await expect.element(fact()).toBeVisible();
+		await press('z');
+		await expect.element(fact()).not.toBeInTheDocument();
+	});
+
+	it('leaves the open mail of another conversation alone, and a held key in the list', async () => {
+		await open('?mail=996');
+		await expect.element(reader().getByRole('button', { name: 'Archive' })).toBeVisible();
+		rows()[1].focus();
+		rows()[1].dispatchEvent(
+			new KeyboardEvent('keydown', { key: 'm', repeat: true, bubbles: true, cancelable: true })
+		);
+		expect(mutes()).toEqual([]);
+		await press('m');
+		await vi.waitFor(() => expect(said()).toBe(MUTED));
+		await expect.element(fact()).not.toBeInTheDocument();
+		expect(app.page.url.search).toContain('mail=996');
+	});
+
 	it('says nothing more of the archiving once undone', async () => {
 		held = true;
+		failed = 2;
 		await open();
 		rows()[1].focus();
 		await press('m');
 		await vi.waitFor(() => expect(said()).toBe(MUTED));
 		await press('z');
 		await vi.waitFor(() => expect(undos()).toEqual([20]));
+		// The archiving failed; its undo did not.
+		release(20);
+		await new Promise((done) => setTimeout(done, 50));
+		expect(said()).toBeUndefined();
+		failed = 0;
 		release();
 		await vi.waitFor(() => expect(said()).toBe('Action undone.'));
+		messages.hide();
+		expect(said()).toBeUndefined();
 	});
 
 	it('is told by its row, rather than that the mail is not sorted', async () => {

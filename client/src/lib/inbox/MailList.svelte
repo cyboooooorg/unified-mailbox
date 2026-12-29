@@ -180,6 +180,7 @@
 			}
 		});
 		return () => {
+			destroyed = true;
 			clearInterval(clock);
 			leave();
 			list.stop();
@@ -483,13 +484,29 @@
 		if (selection.length === 0 && mail) void mute(mail.id, !mail.muted);
 	}
 
-	/** The mails whose request is on its way: an opposite one could overtake it. */
+	/** The mails whose request waits or is on its way: an opposite one could overtake it. */
 	const muting = new SvelteSet<number>();
+	/** Ends with the last request. */
+	let turn: Promise<unknown> = Promise.resolve();
+	/** The screen was left: an answer that comes late opens and closes no mail. */
+	let destroyed = false;
 
-	/** Mutes or unmutes the conversation of a mail, listed or not. */
+	/**
+	 * Mutes or unmutes the conversation of a mail, listed or not. One at a time: the answer
+	 * tells which mails are of the same conversation, and have nothing left to ask.
+	 */
 	export async function mute(id: number, muted: boolean): Promise<void> {
 		if (muting.has(id)) return;
-		const answer = await sendMute(id, muted);
+		muting.add(id);
+		const asked = messages.stamp();
+		const since = list.stamp();
+		const sent = turn.then(async () =>
+			list.choice(id, since).muted === muted ? ('done' as const) : await sendMute(id, muted)
+		);
+		turn = sent;
+		const answer = await sent;
+		muting.delete(id);
+		if (answer === 'done') return;
 		if (answer === null || answer === 'no_conversation') {
 			const refused = muted ? m.mute_refused() : m.mute_undo_refused();
 			messages.follow(answer === null ? refused : m.error_no_conversation());
@@ -497,7 +514,7 @@
 		}
 		if (!muted) {
 			// No Undo: muting again would archive the mails put back in the inbox.
-			messages.show(m.mute_unmuted());
+			messages.show(m.mute_unmuted(), { asked });
 			return;
 		}
 		// The server archives those of the inbox only.
@@ -510,7 +527,7 @@
 		}));
 		const move = answer.job === null ? null : showMove(mails, 'archive', answer.job);
 		const undo = () => void unmute(id, move, mails);
-		const of = messages.show(mutedText(mails.length), { undo });
+		const of = messages.show(mutedText(mails.length), { undo, asked });
 		if (!move) return;
 		const text = muteEndText(await move.ended);
 		if (text === null) return;
@@ -518,10 +535,8 @@
 		onrefused();
 	}
 	async function sendMute(id: number, muted: boolean, others: number[] = []) {
-		muting.add(id);
 		onmuted([id], muted);
 		const answer = await list.mute(id, muted, others);
-		muting.delete(id);
 		if (answer === null || answer === 'no_conversation') onrefused();
 		else onmuted([...answer.archiving, ...others], muted);
 		return answer;
@@ -529,7 +544,8 @@
 	/** Unmutes first: a mail put back in a muted conversation is one the user wants there. */
 	async function unmute(id: number, move: Move | null, mails: Movable[]) {
 		const others = mails.map((mail) => mail.id);
-		const unmuted = sendMute(id, false, others);
+		muting.add(id);
+		const unmuted = sendMute(id, false, others).finally(() => muting.delete(id));
 		const back = move ? await takeBack(move, mails, unmuted) : { failed: 0, unsure: false };
 		const answer = await unmuted;
 		const done = answer !== null && answer !== 'no_conversation';
@@ -555,6 +571,7 @@
 
 	/** The open mail left the list: the next one takes its place, or the list on a phone. */
 	function leaveOpenMail(before: Mail[]) {
+		if (destroyed) return;
 		const at = before.findIndex((mail) => mail.id === openId);
 		if (at < 0 || indexOf(openId) >= 0) return;
 		const stays = (mail: Mail) => indexOf(mail.id) >= 0;
