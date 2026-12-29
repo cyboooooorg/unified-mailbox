@@ -193,6 +193,41 @@ async fn move_out_of_trash_untrashes_first() {
 }
 
 #[tokio::test]
+async fn a_mail_goes_back_from_the_trash_to_its_label() {
+    let env = env().await;
+    let provider = open(&env).await;
+    mount_labels(
+        &env.server,
+        r#"{"labels":[{"id":"Label_15","name":"Clients","type":"user"}]}"#,
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{MESSAGES}/m1/untrash")))
+        .respond_with(json(200, r#"{"id":"m1"}"#))
+        .mount(&env.server)
+        .await;
+    expect_modify(
+        &env.server,
+        json!({"addLabelIds": ["Label_15"], "removeLabelIds": ["INBOX", "SPAM"]}),
+    )
+    .await;
+
+    let to = Move::Folder(FolderPath::parse("Clients").unwrap());
+    provider
+        .move_to(&mail(), &Location::Trash, &to)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        post_paths(&env.server).await,
+        [
+            format!("{MESSAGES}/m1/untrash"),
+            format!("{MESSAGES}/m1/modify")
+        ]
+    );
+}
+
+#[tokio::test]
 async fn move_to_folder_creates_missing_levels() {
     let env = env().await;
     let provider = open(&env).await;

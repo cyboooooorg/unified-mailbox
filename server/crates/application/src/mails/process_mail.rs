@@ -253,7 +253,12 @@ impl ProcessMail {
         let _held = deps.sync.mail(stored).await;
         let planned = deps.mails.pending_mail(stored).await;
         let planned = planned.map_err(ProcessError::Storage)?;
-        if planned.map(|row| row.action) != action {
+        let as_stored = planned.is_some_and(|row| {
+            Some(row.action) == action
+                && row.location == fetched.meta.location
+                && row.provider_id == mail.id
+        });
+        if !as_stored {
             return Ok(Processed::Stored {
                 mail: stored,
                 outcome: judgment.outcome,

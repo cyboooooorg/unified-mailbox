@@ -52,6 +52,12 @@ How a move and a pass avoid each other on the same mail:
 - As in Mailbot: a mail in the trash only leaves it for the inbox. A locked
   mail moves, since the user asked for it by hand. All of it applies in
   dry-run (new origin `ActionOrigin::Move`).
+- The place of a mail is the one its mailbox gives (`locate`), asked right
+  before the move. The index can be days late on a mail moved from a
+  webmail: a click on "archive" would do nothing, and Undo would put the
+  mail in the wrong place. It costs a call per mail (0.2 s in the trials).
+  A mail already there, unknown to the index, counts as moved: the list
+  shows it at its place.
 - A skipped mail is neither a success nor a failure. It has its own count.
 - An unknown id counts as failed, as for read or unread.
 - **Sent mails do not move.** No provider move puts a mail back among the
@@ -99,7 +105,11 @@ taken for a new mail.
   does not make the sender known**, as it does in Mailbot.
 - A mail that moved since is skipped. The mailbox is asked where the mail is
   (`locate`), not the index, which may be late. An archived Gmail mail reads
-  as being in one of its other labels: that is no move.
+  as being in one of its other labels, or as sent when the user wrote it to
+  themselves: that is no move. On Outlook and IMAP it is one.
+- Not covered: a server stopped in the middle. The mail being moved at that
+  instant cannot be undone, and an undo cut short is not started again. These
+  mails can still be moved by hand.
 - An undo that fails for some mails says how many. Mailbot always says that
   the action was undone.
 - A folder deleted meanwhile is created again, as in Mailbot. The mailbox is

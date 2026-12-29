@@ -2,9 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use domain::{AccountId, MailId};
-use futures_util::future::try_join_all;
+use futures_util::future::join_all;
 use ports::{CredentialsError, MailProvider, MailProviderError, Refused, RepositoryError};
 
 use super::apply::ends_pass;
@@ -43,7 +44,8 @@ pub(crate) const UNREACHABLE_IN_A_ROW: u32 = 3;
 /// account in turn. A mailbox that cannot be opened, must be reconnected,
 /// asks to wait or was out of reach [`UNREACHABLE_IN_A_ROW`] times is not
 /// called any more: `step` gets `None` for its mails left. Only a storage
-/// error stops the run.
+/// error stops the run, once each account is done with its current mail: a
+/// move cut in the middle would never be recorded.
 pub(crate) async fn for_each<F, Fut>(
     deps: &Deps,
     mails: Vec<(AccountId, MailId)>,
@@ -57,15 +59,21 @@ where
     for (account, id) in mails {
         accounts.entry(account.get()).or_default().push(id);
     }
-    let step = &step;
-    try_join_all(accounts.into_iter().map(|(account, ids)| async move {
+    let (step, stopped) = (&step, &AtomicBool::new(false));
+    let run = accounts.into_iter().map(|(account, ids)| async move {
         let mut provider = match open(deps, AccountId::new(account)).await {
             Ok(provider) => Some(provider),
-            Err(MailboxError::Repository(error)) => return Err(error),
+            Err(MailboxError::Repository(error)) => {
+                stopped.store(true, Ordering::Relaxed);
+                return Err(error);
+            }
             Err(_) => None,
         };
         let mut unreachable = 0;
         for id in ids {
+            if stopped.load(Ordering::Relaxed) {
+                break;
+            }
             match step(provider.clone(), id).await {
                 Err(MailboxError::Unavailable { over }) => {
                     unreachable += 1;
@@ -73,14 +81,16 @@ where
                         provider = None;
                     }
                 }
-                Err(MailboxError::Repository(error)) => return Err(error),
+                Err(MailboxError::Repository(error)) => {
+                    stopped.store(true, Ordering::Relaxed);
+                    return Err(error);
+                }
                 Ok(()) | Err(_) => unreachable = 0,
             }
         }
         Ok(())
-    }))
-    .await?;
-    Ok(())
+    });
+    join_all(run).await.into_iter().collect()
 }
 
 /// Opens the mailbox of `account`.

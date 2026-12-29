@@ -852,6 +852,20 @@ async fn a_folder_gone_is_looked_up_again_and_the_move_retried() {
 }
 
 #[tokio::test]
+async fn a_mail_goes_back_from_the_trash_to_its_folder() {
+    let (env, provider) = mailbox().await;
+    mount_children(&env, ROOT, &[folder("a", "A", 0)]).await;
+    mount_move(&env, "m1").await;
+
+    provider
+        .move_to(&id("m1"), &Location::Trash, &to_folder("A"))
+        .await
+        .unwrap();
+
+    assert_eq!(posts(&env).await, [moved_to("m1", "a")]);
+}
+
+#[tokio::test]
 async fn a_folder_deleted_is_created_again() {
     let (env, provider) = mailbox().await;
     root_changes(&env, &[folder("old", "A", 0)], &[]).await;

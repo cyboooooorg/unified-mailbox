@@ -3339,6 +3339,8 @@ pub struct MailNow {
     pub gone_since: Option<DateTime<Utc>>,
     /// Set by `record_action` and by a move, never by `reconcile`.
     pub touched_at: Option<DateTime<Utc>>,
+    /// When the user last moved it.
+    pub moved_at: Option<DateTime<Utc>>,
     /// Set by `set_read`.
     pub read_set_at: Option<DateTime<Utc>>,
     pub read_asked_at: Option<DateTime<Utc>>,
@@ -3596,7 +3598,7 @@ impl MailsState {
             mail.action = Some(domain::PlannedAction::None);
         }
         let now = self.current.get_mut(&id)?;
-        now.touched_at = Some(at);
+        now.moved_at = Some(at);
         Some(ports::MoveSubject {
             id,
             account: mail.meta.account,
@@ -3614,7 +3616,7 @@ impl MailsState {
             now.location = done.location;
             now.provider_id = done.provider_id;
             (now.review, now.review_at) = done.review.unzip();
-            now.touched_at = Some(done.at);
+            now.moved_at = Some(done.at);
             now.gone_since = None;
         }
         self.audit.push(audit);
@@ -3954,6 +3956,7 @@ impl MailRepository for InMemoryMails {
                 review_at: None,
                 gone_since: None,
                 touched_at: None,
+                moved_at: None,
                 read_set_at: None,
                 read_asked_at: None,
             },
@@ -4431,7 +4434,10 @@ impl MailRepository for InMemoryMails {
             || now.location != expected.location
             || now.provider_id != expected.provider_id
             || now.is_read != expected.is_read
-            || now.touched_at.is_some_and(|t| t >= reconcile_from)
+            || now
+                .touched_at
+                .max(now.moved_at)
+                .is_some_and(|t| t >= reconcile_from)
             || (update.is_read.is_some() && now.read_set_at.is_some_and(|t| t >= reconcile_from))
         {
             return Ok(false);
@@ -4486,7 +4492,10 @@ impl MailRepository for InMemoryMails {
         let now = &state.current[&id];
         if pending
             || now.gone_since != Some(expected_gone_since)
-            || now.touched_at.is_some_and(|t| t >= reconcile_from)
+            || now
+                .touched_at
+                .max(now.moved_at)
+                .is_some_and(|t| t >= reconcile_from)
         {
             return Ok(false);
         }

@@ -45,7 +45,7 @@ fn path_of(location: &Location) -> Option<String> {
     location.folder_path().map(|path| path.to_path_string())
 }
 
-/// Drops the move planned for the mail, not its tag, and stamps it touched.
+/// Drops the move planned for the mail, not its tag, and stamps it moved.
 /// `None` when the mail is gone.
 async fn take(
     conn: &mut SqliteConnection,
@@ -53,7 +53,7 @@ async fn take(
     at: DateTime<Utc>,
 ) -> Result<Option<MoveSubject>, RepositoryError> {
     let row = sqlx::query(
-        "UPDATE mails SET touched_at = ?, \
+        "UPDATE mails SET moved_at = ?, \
          action = CASE WHEN action_status = 'pending' THEN 'none' ELSE action END \
          WHERE id = ? \
          RETURNING account_id, provider_id, message_key, subject, location, folder_path, \
@@ -89,7 +89,7 @@ async fn place(
 ) -> Result<(), RepositoryError> {
     sqlx::query(
         "UPDATE mails SET location = ?, folder_path = ?, provider_id = ?, review = ?, \
-         review_at = ?, touched_at = ?, gone_since = NULL WHERE id = ?",
+         review_at = ?, moved_at = ?, gone_since = NULL WHERE id = ?",
     )
     .bind(done.location.code())
     .bind(path_of(&done.location))
@@ -482,7 +482,7 @@ mod tests {
             .unwrap();
         assert_eq!(audited(&store).await, 1);
         let row: (String, Option<String>, String, Option<String>, String) = sqlx::query_as(
-            "SELECT location, folder_path, provider_id, gone_since, touched_at FROM mails",
+            "SELECT location, folder_path, provider_id, gone_since, moved_at FROM mails",
         )
         .fetch_one(store.read())
         .await
@@ -614,6 +614,51 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(row, ("inbox".into(), "moving".into()));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_listing_from_before_the_move_neither_moves_nor_removes_the_mail() {
+        let (store, _dir) = open().await;
+        let id = insert(&store, new_mail(1, "m1", Location::Inbox)).await;
+        let job = job_of_moves(&store).await;
+        MoveRepository::create(&store, job, UserMove::Archive, &[id])
+            .await
+            .unwrap();
+        store.begin(job, id, t0()).await.unwrap();
+        // The label check takes `touched_at` for a label written.
+        let target = store.label_target(id).await.unwrap().unwrap();
+        assert_eq!(target.touched_at, None);
+
+        sqlx::query("UPDATE mails SET gone_since = ?, action_status = 'applied'")
+            .bind(to_db(t0()))
+            .execute(store.write())
+            .await
+            .unwrap();
+        let (is_read, received_at): (Option<bool>, String) =
+            sqlx::query_as("SELECT is_read, received_at FROM mails")
+                .fetch_one(store.read())
+                .await
+                .unwrap();
+        let expected = domain::Stored {
+            provider_id: ProviderMailId::new("m1").unwrap(),
+            message_key: None,
+            location: Location::Inbox,
+            is_read,
+            received_at: from_db(&received_at).unwrap(),
+            gone_since: Some(t0()),
+        };
+        let update = domain::MailUpdate {
+            location: Some(Location::Junk),
+            ..Default::default()
+        };
+        let later = t0() + chrono::TimeDelta::seconds(1);
+        for (asked, done) in [(t0(), false), (later, true)] {
+            let written = store.reconcile(id, &expected, &update, asked, later, None);
+            assert_eq!(written.await.unwrap(), done);
+            let pruned = store.prune(id, t0(), asked, entry(id));
+            assert_eq!(pruned.await.unwrap(), done);
+        }
         store.close().await;
     }
 

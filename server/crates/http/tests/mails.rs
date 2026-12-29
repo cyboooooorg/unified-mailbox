@@ -654,6 +654,7 @@ async fn moving_mails_answers_with_a_job_that_is_undone_once() {
     assert_eq!(
         provider.calls(),
         [
+            "locate m1",
             "move_to m1 Inbox Trash",
             "locate m1",
             "move_to m1 Trash Inbox"

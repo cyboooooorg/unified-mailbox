@@ -151,6 +151,7 @@ mod tests {
             (UserMove::Archive, Location::Junk, old(Confirmed), None),
             (UserMove::Trash, Location::Junk, old(Confirmed), None),
             (UserMove::Archive, Location::Junk, None, None),
+            (UserMove::Trash, Location::Junk, old(Rescued), old(Rescued)),
             (
                 UserMove::Archive,
                 Location::Inbox,

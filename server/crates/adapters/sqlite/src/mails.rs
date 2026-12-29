@@ -843,6 +843,7 @@ impl MailRepository for Store {
              WHERE id = ?10 AND location = ?11 AND folder_path IS ?12 \
              AND provider_id = ?13 AND is_read IS ?14 \
              AND (touched_at IS NULL OR touched_at < ?15) \
+             AND (moved_at IS NULL OR moved_at < ?15) \
              AND (?4 IS NULL OR read_set_at IS NULL OR read_set_at < ?15) \
              AND action_status IS NOT 'pending'",
         )
@@ -889,9 +890,10 @@ impl MailRepository for Store {
         let mut tx = self.write().begin().await.map_err(fail)?;
         // The FTS delete trigger removes the search entry.
         let account: Option<i64> = sqlx::query_scalar(
-            "DELETE FROM mails WHERE id = ? AND gone_since = ? \
+            "DELETE FROM mails WHERE id = ?1 AND gone_since = ?2 \
              AND action_status IS NOT 'pending' \
-             AND (touched_at IS NULL OR touched_at < ?) \
+             AND (touched_at IS NULL OR touched_at < ?3) \
+             AND (moved_at IS NULL OR moved_at < ?3) \
              RETURNING account_id",
         )
         .bind(id.get())

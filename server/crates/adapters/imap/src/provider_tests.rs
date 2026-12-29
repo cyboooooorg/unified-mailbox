@@ -750,6 +750,30 @@ async fn each_place_has_its_folder_and_never_a_subfolder() {
 }
 
 #[tokio::test]
+async fn a_mail_goes_back_from_the_trash_to_its_folder() {
+    for (env, clients) in [(generic(), "Clients"), (bridge(), "Folders/Clients")] {
+        env.server.with(|s| {
+            if !s.folders.iter().any(|f| f.name == "Trash") {
+                s.folders.push(folder("Trash", "\\Trash"));
+            }
+        });
+        env.server.add(clients, &[], TODAY, &mail(1));
+        let provider = env.open().await;
+        let there = Location::Folder(path("Clients"));
+        let stored = id(&format!("105:1:{clients}"));
+        let trashed = provider.move_to(&stored, &there, &Move::Trash).await;
+        let trashed = trashed.unwrap();
+        assert_eq!(uids(&env, clients), [0u32; 0]);
+        let back = provider
+            .move_to(&trashed, &Location::Trash, &Move::Folder(path("Clients")))
+            .await
+            .unwrap();
+        assert_eq!(uids(&env, clients).len(), 1);
+        assert_eq!(provider.fetch(&back).await.unwrap().meta.location, there);
+    }
+}
+
+#[tokio::test]
 async fn a_mail_already_there_or_gone_is_not_moved() {
     let env = generic();
     env.server.add("INBOX", &[], TODAY, &mail(1));

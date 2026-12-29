@@ -401,6 +401,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_mail_being_moved_is_not_stored_again() {
+        let key = domain::MessageKey::new("<m1@example.test>").unwrap();
+        let mut m = mail("m1", Location::Archive);
+        m.message_key = Some(key.clone());
+        let account = AccountId::new(1);
+        let f = fixture_for(m);
+        let moving = f.deps.sync.moving(account, key);
+        assert_eq!(f.index().await.unwrap(), HistoryIndexed::AlreadyKnown);
+        assert!(f.mails.rows().is_empty());
+        drop(moving);
+        f.index().await.unwrap();
+        assert_eq!(f.mails.rows().len(), 1);
+    }
+
+    #[tokio::test]
     async fn known_mail_is_not_fetched() {
         let f = fixture_for(mail("m1", Location::Archive));
         f.index().await.unwrap();

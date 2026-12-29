@@ -5,16 +5,15 @@ use std::sync::Arc;
 
 use domain::{
     AccountId, Actor, AuditAction, AuditEntry, EmailAddress, JobId, JobKind, Location, MailId,
-    Move, ProviderMailId, Resource, Review, UserMove,
+    Move, ProviderKind, ProviderMailId, Resource, Review, UserMove,
 };
 use ports::{
-    MailProvider, MailProviderError, MoveDone, MoveMissed, MoveOrigin, MoveSubject,
-    RepositoryError, UndoOpened,
+    MailProvider, MoveDone, MoveMissed, MoveOrigin, MoveSubject, RepositoryError, UndoOpened,
 };
 use tracing::Instrument;
 
 use super::MailJob;
-use super::apply::{Subject, apply_action, is_at, move_changes};
+use super::apply::{Subject, apply_action, move_changes};
 use super::mailbox::{self, MailboxError};
 use crate::Deps;
 use crate::jobs::{JobError, JobHandle, Progress, StartJob};
@@ -222,27 +221,27 @@ async fn move_one(
         // Undone before its turn, or gone with its account.
         return Ok(Outcome::Skipped);
     };
-    if to.skips(&subject.location, subject.sent) {
+    if subject.sent {
         deps.moves.missed(job, id, MoveMissed::Skipped).await?;
         return Ok(Outcome::Skipped);
     }
-    let sent = send(deps, provider, &subject, &to.as_move()).await;
-    let Sent {
-        from,
-        provider_id,
-        already,
-    } = match sent {
+    let sent = match send(deps, provider, &subject, to).await {
         Ok(sent) => sent,
         Err(error) => {
             deps.moves.missed(job, id, MoveMissed::Failed).await?;
             return Err(error);
         }
     };
-    if already {
-        // The next pass stores where it is, as the mailbox's own move.
+    // It counts as being moved until that is stored.
+    let Some(Sent {
+        from,
+        provider_id,
+        _moving,
+    }) = sent
+    else {
         deps.moves.missed(job, id, MoveMissed::Skipped).await?;
         return Ok(Outcome::Skipped);
-    }
+    };
     let now = deps.clock.now();
     let review = to.review(&from, subject.review, now);
     let rescued = from == Location::Junk && to == UserMove::Inbox;
@@ -256,7 +255,7 @@ async fn move_one(
         location: from,
         review: subject.review,
     };
-    let entry = entry(actor, &subject, &origin.location, &done, rescued);
+    let entry = entry(actor, &subject, &subject.location, &done, rescued);
     deps.moves.moved(job, id, origin, done, entry).await?;
     Ok(Outcome::Moved)
 }
@@ -274,7 +273,7 @@ async fn undo_one(
         // It was being moved when Undo came, and did not move after all.
         return Ok(Outcome::Skipped);
     };
-    let (provider, _moving) = reach(deps, provider, &subject).await?;
+    let (provider, kind, _moving) = reach(deps, provider, &subject).await?;
     let provider = provider.as_ref();
     let key = subject.message_key.as_ref();
     let account = subject.account;
@@ -284,12 +283,12 @@ async fn undo_one(
         Err(error) => return Err(mailbox::refusal(deps, account, error).await?),
     };
     let there = target.location();
-    // On a provider with labels, an archived mail reads as being in one of
-    // its other labels; its id did not change.
-    let labelled = target == UserMove::Archive
-        && located.id == subject.provider_id
-        && matches!(located.location, Location::Folder(_));
-    if located.location != there && !labelled {
+    let archived = target == UserMove::Archive && reads_archived(kind, &located.location);
+    if located.location != there && !archived {
+        return Ok(Outcome::Skipped);
+    }
+    // It was there before the job, unknown to the index.
+    if origin.location == there {
         return Ok(Outcome::Skipped);
     }
     let Some(back) = Move::back_to(&origin.location) else {
@@ -316,81 +315,85 @@ async fn undo_one(
     Ok(Outcome::Moved)
 }
 
+/// Whether a mail the server archived is still so, read at `location`. Gmail
+/// has no archive folder: an archived mail reads as being in one of its
+/// other labels, or sent when the user wrote it to themselves.
+fn reads_archived(kind: ProviderKind, location: &Location) -> bool {
+    match location {
+        Location::Archive => true,
+        Location::Folder(_) | Location::Sent => kind == ProviderKind::Gmail,
+        _ => false,
+    }
+}
+
 /// The mailbox to call for this mail, which counts as being moved as long
-/// as the second value lives.
+/// as the last value lives.
 async fn reach(
     deps: &Deps,
     provider: Option<Arc<dyn MailProvider>>,
     subject: &MoveSubject,
-) -> Result<(Arc<dyn MailProvider>, Option<Moving>), MailboxError> {
+) -> Result<(Arc<dyn MailProvider>, ProviderKind, Option<Moving>), MailboxError> {
     let provider = provider.ok_or(MailboxError::Unavailable { over: true })?;
     // The user may remove the account during a long job.
-    if deps.accounts.get(subject.account).await?.is_none() {
-        return Err(MailboxError::Gone);
-    }
+    let account = deps.accounts.get(subject.account).await?;
+    let account = account.ok_or(MailboxError::Gone)?;
     let key = subject.message_key.clone();
     let moving = key.map(|key| deps.sync.moving(subject.account, key));
-    Ok((provider, moving))
+    Ok((provider, account.provider, moving))
 }
 
-/// A move the mailbox took.
+/// A mail the mailbox has where it was asked to be.
 struct Sent {
-    /// Where the mail was.
+    /// Where it was.
     from: Location,
     provider_id: ProviderMailId,
-    /// The mailbox had it there before.
-    already: bool,
+    _moving: Option<Moving>,
 }
 
-/// Moves the mail in its mailbox, found again by its key when it has
-/// another id since the last pass.
+/// Moves the mail in its mailbox, which is asked first where it is: the
+/// index can be days late on a mail moved from a webmail, and Undo must
+/// find the real place. `None` when the mail is to stay.
 async fn send(
     deps: &Deps,
     provider: Option<Arc<dyn MailProvider>>,
     subject: &MoveSubject,
-    to: &Move,
-) -> Result<Sent, MailboxError> {
-    let (provider, _moving) = reach(deps, provider, subject).await?;
+    to: UserMove,
+) -> Result<Option<Sent>, MailboxError> {
+    let (provider, kind, _moving) = reach(deps, provider, subject).await?;
     let provider = provider.as_ref();
     let account = subject.account;
     let key = subject.message_key.as_ref();
-    let mut from = subject.location.clone();
-    let mut id = subject.provider_id.clone();
-    for again in [true, false] {
-        let mail = Subject {
-            account,
-            id: &id,
-            key,
-            from: &from,
-        };
-        let applied = apply_action(deps, provider, mail, None, Some(to.clone())).await;
-        let error = match applied.error {
-            None => {
-                return Ok(Sent {
-                    from,
-                    provider_id: applied.provider_id,
-                    already: false,
-                });
-            }
-            Some(error) => error,
-        };
-        if !again || !matches!(error, MailProviderError::NotFound) {
-            return Err(mailbox::refusal(deps, account, error).await?);
-        }
-        let located = match locate_row(deps, account, provider, &id, key).await? {
-            Ok(located) => located,
-            Err(error) => return Err(mailbox::refusal(deps, account, error).await?),
-        };
-        if is_at(&located.location, to) {
-            return Ok(Sent {
-                from,
-                provider_id: located.id,
-                already: true,
-            });
-        }
-        (from, id) = (located.location, located.id);
+    let mut located = match locate_row(deps, account, provider, &subject.provider_id, key).await? {
+        Ok(located) => located,
+        Err(error) => return Err(mailbox::refusal(deps, account, error).await?),
+    };
+    if subject.location == Location::Archive && reads_archived(kind, &located.location) {
+        located.location = Location::Archive;
     }
-    unreachable!("the second try returns")
+    if to.skips(&located.location, false) {
+        // Already there, and the index did not know: it learns it now.
+        let late = located.location == to.location() && subject.location != located.location;
+        return Ok(late.then_some(Sent {
+            from: located.location,
+            provider_id: located.id,
+            _moving,
+        }));
+    }
+    let mail = Subject {
+        account,
+        id: &located.id,
+        key,
+        from: &located.location,
+    };
+    let applied = apply_action(deps, provider, mail, None, Some(to.as_move())).await;
+    if let Some(error) = applied.error {
+        return Err(mailbox::refusal(deps, account, error).await?);
+    }
+    Ok(Some(Sent {
+        from: located.location,
+        provider_id: applied.provider_id,
+        _moving,
+    }))
 }
 
 fn entry(
@@ -419,18 +422,20 @@ fn entry(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use chrono::{DateTime, Utc};
     use domain::{
         ActionStatus, DeviceId, DeviceName, FolderPath, JobProgress, JobStatus, MessageKey,
         PlannedAction,
     };
     use futures_util::FutureExt;
-    use ports::{AccountRepository, JobRepository, MailRepository};
+    use ports::{AccountRepository, JobRepository, MailProviderError, MailRepository};
 
     use super::*;
     use crate::sync::account::tests::{
-        Fixture, connect, fixture, hours, moves, reconnect, row, seed, seed_keyed, seed_with, t0,
-        unavailable,
+        Fixture, answer, connect, connect_to, fixture, hours, moves, reconnect, row, seed,
+        seed_keyed, seed_with, t0, unavailable,
     };
 
     fn actor() -> Actor {
@@ -454,6 +459,14 @@ mod tests {
     async fn keyed(f: &Fixture, id: &str, location: Location) -> MailId {
         let key = Some(MessageKey::new(format!("<{id}@example.test>")).unwrap());
         seed_keyed(f, id, location, t0() - hours(1), Some(false), None, key).await
+    }
+
+    fn new_job() -> ports::NewJob {
+        ports::NewJob {
+            kind: JobKind::new(MOVE_JOB).unwrap(),
+            total: None,
+            created_at: t0(),
+        }
     }
 
     fn in_box(f: &Fixture, id: &str) -> Location {
@@ -506,14 +519,16 @@ mod tests {
                 let (job, counts) = send_to(&f, &[id], to).await;
                 if to.skips(&from, false) {
                     assert_eq!(counts, (0, 1, 0), "{from:?} {to:?}");
-                    assert!(f.calls().is_empty());
+                    assert_eq!(f.calls(), ["locate m1"]);
                     assert_eq!(undo(&f, job).await, (0, 0, 0));
                     continue;
                 }
                 assert_eq!(counts, (1, 0, 0), "{from:?} {to:?}");
                 assert_eq!(in_box(&f, "m1"), to.location());
                 assert_eq!(row(&f, id).location, to.location());
-                assert_eq!(row(&f, id).touched_at, Some(t0()));
+                assert_eq!(row(&f, id).moved_at, Some(t0()));
+                // The label check takes `touched_at` for a label written.
+                assert_eq!(row(&f, id).touched_at, None);
                 assert_eq!(undo(&f, job).await, (1, 0, 0), "{from:?} {to:?}");
                 assert_eq!(in_box(&f, "m1"), from);
                 assert_eq!(row(&f, id).location, from);
@@ -601,7 +616,7 @@ mod tests {
         let id = at(&f, "m1", Location::Inbox).await;
         f.mails.set_lock(id, true, true);
         assert_eq!(send_to(&f, &[id], UserMove::Trash).await.1, (1, 0, 0));
-        assert_eq!(f.calls(), ["move_to m1 Inbox Trash"]);
+        assert_eq!(f.calls(), ["locate m1", "move_to m1 Inbox Trash"]);
     }
 
     #[tokio::test]
@@ -610,7 +625,7 @@ mod tests {
         let id = at(&f, "m1", Location::Inbox).await;
         let ids = [id, MailId::new(999), id];
         assert_eq!(send_to(&f, &ids, UserMove::Archive).await.1, (1, 0, 1));
-        assert_eq!(f.calls().len(), 1);
+        assert_eq!(f.calls().len(), 2);
     }
 
     #[tokio::test]
@@ -667,6 +682,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_account_removed_during_the_job_is_not_called_any_more() {
+        let f = fixture();
+        let a = at(&f, "a", Location::Inbox).await;
+        let b = at(&f, "b", Location::Inbox).await;
+        let held = f.deps.sync.mail(b).await;
+        let mut job = start(&f, &[a, b], UserMove::Archive).await;
+        assert!((&mut job.work).now_or_never().is_none());
+        f.accounts.begin_removal_now(f.id());
+        drop(held);
+        assert_eq!(finish(&f, job).await.1, (1, 0, 1));
+        assert_eq!(in_box(&f, "b"), Location::Inbox);
+    }
+
+    #[tokio::test]
     async fn a_lost_answer_is_looked_up() {
         let f = fixture();
         let id = keyed(&f, "m1", Location::Inbox).await;
@@ -680,26 +709,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_mail_under_another_id_is_found_by_its_key_and_goes_back_where_it_really_was() {
-        let f = fixture();
-        let id = keyed(&f, "m1", Location::Inbox).await;
-        f.provider.set_box_location("m1", folder("Bills"));
-        f.provider.change_id("m1", "m1-new");
-        let (job, counts) = send_to(&f, &[id], UserMove::Archive).await;
-        assert_eq!(counts, (1, 0, 0));
-        assert_eq!(undo(&f, job).await, (1, 0, 0));
-        assert_eq!(in_box(&f, "m1-new"), folder("Bills"));
+    async fn a_mail_goes_back_where_it_really_was() {
+        // Moved from a webmail since the last pass, under another id or not.
+        for new in ["m1", "m1-new"] {
+            let f = fixture();
+            let id = keyed(&f, "m1", Location::Inbox).await;
+            f.provider.set_box_location("m1", folder("Bills"));
+            f.provider.change_id("m1", new);
+            let (job, counts) = send_to(&f, &[id], UserMove::Archive).await;
+            assert_eq!(counts, (1, 0, 0));
+            assert_eq!(row(&f, id).provider_id.as_str(), new);
+            assert_eq!(undo(&f, job).await, (1, 0, 0));
+            assert_eq!(in_box(&f, new), folder("Bills"));
+            assert_eq!(row(&f, id).location, folder("Bills"));
+        }
+    }
 
-        // Already there: neither moved nor failed.
-        let other = keyed(&f, "m2", Location::Inbox).await;
-        f.provider.set_box_location("m2", Location::Archive);
-        f.provider.change_id("m2", "m2-new");
-        assert_eq!(send_to(&f, &[other], UserMove::Archive).await.1, (0, 1, 0));
+    #[tokio::test]
+    async fn what_applies_is_told_by_the_mailbox_not_by_a_late_index() {
+        let f = fixture();
+        // The index has it archived, the mailbox in the inbox.
+        let back = at(&f, "a", Location::Archive).await;
+        f.provider.set_box_location("a", Location::Inbox);
+        assert_eq!(send_to(&f, &[back], UserMove::Archive).await.1, (1, 0, 0));
+        assert_eq!(in_box(&f, "a"), Location::Archive);
+
+        // The other way round: nothing to move, and the index learns it.
+        let there = at(&f, "b", Location::Inbox).await;
+        f.provider.set_box_location("b", Location::Archive);
+        let (job, counts) = send_to(&f, &[there], UserMove::Archive).await;
+        assert_eq!(counts, (1, 0, 0));
+        assert_eq!(row(&f, there).location, Location::Archive);
+        assert_eq!(undo(&f, job).await, (0, 1, 0));
+        assert_eq!(in_box(&f, "b"), Location::Archive);
+
+        // In the trash of the mailbox: it stays there.
+        let trashed = at(&f, "c", Location::Inbox).await;
+        f.provider.set_box_location("c", Location::Trash);
+        assert_eq!(send_to(&f, &[trashed], UserMove::Junk).await.1, (0, 1, 0));
+        assert_eq!(in_box(&f, "c"), Location::Trash);
 
         // Nowhere any more.
-        let lost = keyed(&f, "m3", Location::Inbox).await;
-        f.provider.remove_from_box("m3");
+        let lost = keyed(&f, "d", Location::Inbox).await;
+        f.provider.remove_from_box("d");
         assert_eq!(send_to(&f, &[lost], UserMove::Archive).await.1, (0, 0, 1));
+        assert_eq!(row(&f, lost).location, Location::Inbox);
     }
 
     async fn pending(f: &Fixture, id: &str) -> MailId {
@@ -796,30 +850,56 @@ mod tests {
         let f = fixture();
         let here = at(&f, "a", Location::Inbox).await;
         let webmail = at(&f, "b", Location::Inbox).await;
-        let labelled = at(&f, "c", Location::Inbox).await;
-        let (job, _) = send_to(&f, &[here, webmail, labelled], UserMove::Archive).await;
+        let (job, _) = send_to(&f, &[here, webmail], UserMove::Archive).await;
         send_to(&f, &[here], UserMove::Trash).await;
         // The index does not know yet.
         f.provider.set_box_location("b", Location::Trash);
-        // Gmail: archived, and read as being in another label it had.
-        f.provider.set_box_location("c", folder("Friends"));
-        assert_eq!(undo(&f, job).await, (1, 2, 0));
+        assert_eq!(undo(&f, job).await, (0, 2, 0));
         assert_eq!(in_box(&f, "a"), Location::Trash);
         assert_eq!(in_box(&f, "b"), Location::Trash);
-        assert_eq!(in_box(&f, "c"), Location::Inbox);
-        // From the archive: that other label is kept.
-        assert!(f.calls().contains(&"move_to c Archive Inbox".to_owned()));
     }
 
     #[tokio::test]
-    async fn a_mail_put_in_a_folder_since_under_a_new_id_stays_there() {
+    async fn a_gmail_mail_read_elsewhere_once_archived_is_still_archived() {
+        // Another label it had, or a mail the user wrote to themselves.
+        for read_at in [folder("Friends"), Location::Sent] {
+            let f = fixture();
+            let id = at(&f, "m1", Location::Inbox).await;
+            let (job, _) = send_to(&f, &[id], UserMove::Archive).await;
+            f.provider.set_box_location("m1", read_at.clone());
+            assert_eq!(send_to(&f, &[id], UserMove::Archive).await.1, (0, 1, 0));
+            assert_eq!(in_box(&f, "m1"), read_at);
+            assert_eq!(undo(&f, job).await, (1, 0, 0));
+            assert_eq!(in_box(&f, "m1"), Location::Inbox);
+            // From the archive: that other label is kept.
+            assert_eq!(f.calls().last().unwrap(), "move_to m1 Archive Inbox");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_archived_mail_may_be_read_elsewhere() {
         let f = fixture();
-        let id = keyed(&f, "m1", Location::Inbox).await;
-        let (job, _) = send_to(&f, &[id], UserMove::Archive).await;
+        for to in [UserMove::Trash, UserMove::Junk] {
+            let id = at(&f, to.code(), Location::Inbox).await;
+            let (job, _) = send_to(&f, &[id], to).await;
+            f.provider.set_box_location(to.code(), folder("Bills"));
+            assert_eq!(undo(&f, job).await, (0, 1, 0));
+            assert_eq!(in_box(&f, to.code()), folder("Bills"));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_outlook_mail_filed_since_stays_in_its_folder() {
+        let f = fixture();
+        let kind = domain::ProviderKind::Outlook;
+        let account = connect_to(&f.accounts, kind, "me@example.test").await;
+        let id = at(&f, "m1", Location::Inbox).await;
+        f.mails.edit(id, |mail, _| mail.meta.account = account.id);
+        let (job, counts) = send_to(&f, &[id], UserMove::Archive).await;
+        assert_eq!(counts, (1, 0, 0));
         f.provider.set_box_location("m1", folder("Bills"));
-        f.provider.change_id("m1", "m1-new");
         assert_eq!(undo(&f, job).await, (0, 1, 0));
-        assert_eq!(in_box(&f, "m1-new"), folder("Bills"));
+        assert_eq!(in_box(&f, "m1"), folder("Bills"));
     }
 
     #[tokio::test]
@@ -832,6 +912,98 @@ mod tests {
         assert_eq!(undo(&f, job).await, (1, 0, 1));
         assert_eq!(row(&f, a).location, Location::Trash);
         assert_eq!(row(&f, b).location, Location::Inbox);
+    }
+
+    #[tokio::test]
+    async fn an_undo_of_a_mail_lost_since_fails() {
+        let f = fixture();
+        let id = keyed(&f, "m1", Location::Inbox).await;
+        let (job, _) = send_to(&f, &[id], UserMove::Archive).await;
+        f.provider.remove_from_box("m1");
+        assert_eq!(undo(&f, job).await, (0, 0, 1));
+        assert_eq!(row(&f, id).location, Location::Archive);
+    }
+
+    #[tokio::test]
+    async fn an_undo_waits_for_the_mail_it_finds_moving() {
+        // The move ends well, or is refused: nothing to put back then.
+        for (error, moved, undone) in [
+            (None, (1, 0, 0), (1, 0, 0)),
+            (Some(refused()), (0, 0, 1), (0, 1, 0)),
+        ] {
+            let f = fixture();
+            let id = at(&f, "m1", Location::Inbox).await;
+            f.hooked.hold_moves.store(true, Ordering::SeqCst);
+            let mut job = start(&f, &[id], UserMove::Archive).await;
+            assert!((&mut job.work).now_or_never().is_none());
+            let undoing = UndoMove::new(f.deps.clone());
+            let mut undoing = undoing.execute(job.job_id, &actor()).await.unwrap();
+            assert!((&mut undoing.work).now_or_never().is_none());
+            assert_eq!(f.calls(), ["locate m1"]);
+            if let Some(error) = error {
+                f.provider.fail_on("move_to m1", error);
+            }
+            f.hooked.hold_moves.store(false, Ordering::SeqCst);
+            assert_eq!(finish(&f, job).await.1, moved);
+            assert_eq!(finish(&f, undoing).await.1, undone);
+            assert_eq!(in_box(&f, "m1"), Location::Inbox);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_undo_waits_for_whoever_holds_the_mail() {
+        let f = fixture();
+        let id = at(&f, "m1", Location::Inbox).await;
+        let (job, _) = send_to(&f, &[id], UserMove::Archive).await;
+        let calls = f.calls().len();
+        let held = f.deps.sync.mail(id).await;
+        let undoing = UndoMove::new(f.deps.clone());
+        let mut undoing = undoing.execute(job, &actor()).await.unwrap();
+        assert!((&mut undoing.work).now_or_never().is_none());
+        assert_eq!(f.calls().len(), calls);
+        drop(held);
+        assert_eq!(finish(&f, undoing).await.1, (1, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_pass_leaves_alone_a_mail_the_user_moved_as_it_was_stored() {
+        // Claude planned the junk folder, or only a tag.
+        for (tag, spam) in [("spam", 99), ("work", 0)] {
+            let f = fixture();
+            let new = crate::sync::account::tests::mail("m1", Location::Inbox, t0() - hours(1));
+            f.provider.insert(new);
+            f.classifier.push(answer(tag, spam));
+            // The first mail stored gets this id.
+            let id = MailId::new(1);
+            let held = f.deps.sync.mail(id).await;
+            let mut pass = Box::pin(f.pass());
+            assert!((&mut pass).now_or_never().is_none());
+            let job = f.jobs.create(new_job()).await.unwrap().id;
+            let moves = &f.deps.moves;
+            moves.create(job, UserMove::Archive, &[id]).await.unwrap();
+            let subject = moves.begin(job, id, t0()).await.unwrap().unwrap();
+            let origin = MoveOrigin {
+                location: Location::Inbox,
+                review: None,
+            };
+            let done = MoveDone {
+                location: Location::Archive,
+                provider_id: ProviderMailId::new("m1-new").unwrap(),
+                review: None,
+                at: t0(),
+            };
+            f.provider.set_box_location("m1", Location::Archive);
+            f.provider.change_id("m1", "m1-new");
+            let entry = entry(&actor(), &subject, &Location::Inbox, &done, false);
+            moves.moved(job, id, origin, done, entry).await.unwrap();
+            drop(held);
+            pass.await;
+            let calls = f.calls();
+            let wrote = |call: &String| call.starts_with("move_to") || call.starts_with("set_tag");
+            assert!(!calls.iter().any(wrote), "{tag}: {calls:?}");
+            assert_eq!(row(&f, id).location, Location::Archive, "{tag}");
+            assert_eq!(row(&f, id).provider_id.as_str(), "m1-new", "{tag}");
+        }
     }
 
     #[tokio::test]
@@ -905,6 +1077,45 @@ mod tests {
         let job = start(&f, &[id], UserMove::Archive).await;
         f.mails.fail_next(boom());
         assert_eq!(job.work.await, JobStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn a_mail_counts_as_being_moved_until_its_new_place_is_stored() {
+        struct Watch(Arc<crate::sync::SyncRuntime>, AccountId, MessageKey);
+        impl ports::SyncWaker for Watch {
+            fn wake(&self) {
+                assert!(self.0.is_moving(self.1, Some(&self.2)));
+            }
+        }
+        let mut f = fixture();
+        let id = keyed(&f, "m1", Location::Inbox).await;
+        let key = row(&f, id).message_key.unwrap();
+        let watch = Arc::new(Watch(f.deps.sync.clone(), f.id(), key.clone()));
+        f.deps.moves = Arc::new(crate::AnnouncedMoves::new(f.mails.clone(), watch));
+        let (job, counts) = send_to(&f, &[id], UserMove::Archive).await;
+        assert_eq!(counts, (1, 0, 0));
+        assert_eq!(undo(&f, job).await, (1, 0, 0));
+        assert!(!f.deps.sync.is_moving(f.id(), Some(&key)));
+    }
+
+    #[tokio::test]
+    async fn a_storage_error_lets_the_other_accounts_finish_their_mail() {
+        let f = fixture();
+        let first = at(&f, "a", Location::Inbox).await;
+        let next = at(&f, "b", Location::Inbox).await;
+        let other = at(&f, "c", Location::Inbox).await;
+        let second = connect(&f.accounts, "second@example.test").await;
+        f.mails.edit(other, |mail, _| mail.meta.account = second.id);
+        let held = f.deps.sync.mail(first).await;
+        let mut job = start(&f, &[first, next, other], UserMove::Archive).await;
+        f.mails.fail_next(RepositoryError("invented".into()));
+        assert!((&mut job.work).now_or_never().is_none());
+        drop(held);
+        assert_eq!(job.work.await, JobStatus::Failed);
+        assert_eq!(row(&f, first).location, Location::Archive);
+        for id in ["b", "c"] {
+            assert_eq!(in_box(&f, id), Location::Inbox, "{id}");
+        }
     }
 
     #[tokio::test]

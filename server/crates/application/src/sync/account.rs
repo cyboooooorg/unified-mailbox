@@ -1352,7 +1352,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn answer(tag: &str, spam: i64) -> Result<ClassifierOutcome, ClassifierError> {
+    pub(crate) fn answer(tag: &str, spam: i64) -> Result<ClassifierOutcome, ClassifierError> {
         Ok(ClassifierOutcome::Classified {
             classification: Classification {
                 category: TagKey::from_stored(tag).unwrap(),
@@ -1439,6 +1439,9 @@ pub(crate) mod tests {
         /// Makes `fetch` of a mail wait, yielding, until it answers true
         /// for that mail (at most 1,000 yields).
         pub(crate) fetch_gate: Mutex<Option<FetchGate>>,
+        /// Makes `move_to` wait, yielding, as long as it is set (at most
+        /// 1,000 yields).
+        pub(crate) hold_moves: AtomicBool,
     }
 
     pub(crate) type FetchGate = Box<dyn Fn(&ProviderMailId) -> bool + Send>;
@@ -1459,6 +1462,7 @@ pub(crate) mod tests {
                 after_locked: Mutex::new(None),
                 after_set_read: Mutex::new(None),
                 fetch_gate: Mutex::new(None),
+                hold_moves: AtomicBool::new(false),
             })
         }
 
@@ -1524,6 +1528,12 @@ pub(crate) mod tests {
             from: &Location,
             to: &Move,
         ) -> Result<ProviderMailId, MailProviderError> {
+            for _ in 0..1_000 {
+                if !self.hold_moves.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
             self.inner.move_to(id, from, to).await
         }
 
@@ -1665,14 +1675,18 @@ pub(crate) mod tests {
             audit_retention: domain::AuditRetention::DEFAULT,
             classifier: gate,
             classifier_spend: spend,
-            mail: MailConnectors::default().with(
-                ProviderKind::Gmail,
-                MailConnectorEntry {
-                    connector: connector.clone(),
-                    oauth: None,
-                    password: None,
-                },
-            ),
+            mail: [ProviderKind::Gmail, ProviderKind::Outlook]
+                .into_iter()
+                .fold(MailConnectors::default(), |mail, kind| {
+                    mail.with(
+                        kind,
+                        MailConnectorEntry {
+                            connector: connector.clone(),
+                            oauth: None,
+                            password: None,
+                        },
+                    )
+                }),
             accounts: accounts.clone(),
             pending: Arc::new(crate::PendingAuthorizations::new()),
             sleeper: FakeSleeper::new(SleepMode::Never),
@@ -1715,9 +1729,17 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn connect(accounts: &InMemoryAccounts, email: &str) -> Account {
+        connect_to(accounts, ProviderKind::Gmail, email).await
+    }
+
+    pub(crate) async fn connect_to(
+        accounts: &InMemoryAccounts,
+        kind: ProviderKind,
+        email: &str,
+    ) -> Account {
         let upserted = accounts
             .upsert_connected(
-                ProviderKind::Gmail,
+                kind,
                 &EmailAddress::parse(email).unwrap(),
                 &creds("r-test"),
                 t0(),
