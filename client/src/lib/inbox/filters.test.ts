@@ -240,7 +240,7 @@ describe('the folder tree', () => {
 });
 
 it('asks for a sender whatever the case, with a chip that can go', () => {
-	const of = parse('sender=News@Example.com');
+	const of = parse('sender=%20News@Example.com%20');
 	expect(of.sender).toBe('news@example.com');
 	expect(toQuery(of, noon)).toMatchObject({ sender: 'news@example.com' });
 	expect(chip(of, 'sender').without).toEqual(START);

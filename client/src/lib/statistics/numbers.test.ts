@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { toQuery, toSearch } from '../inbox/filters';
 import { lastDays, numbers } from './numbers';
 
@@ -30,6 +30,8 @@ describe('the address of each number', () => {
 });
 
 describe('the seven days', () => {
+	afterEach(() => vi.unstubAllEnvs());
+
 	it('end today, over a month and a year', () => {
 		expect(lastDays(new Date(2027, 0, 2, 0, 5))).toEqual([
 			'2026-12-27',
@@ -42,11 +44,16 @@ describe('the seven days', () => {
 		]);
 	});
 
-	// The clocks change on 29 March and 25 October 2026 in Paris, the zone of these tests or not.
+	// In Paris, 29 March 2026 lasts 23 hours and 25 October 25: steps of 24 hours would skip
+	// the first and give the second twice.
 	it.each([
-		['spring', new Date(2026, 2, 31, 23, 30)],
-		['autumn', new Date(2026, 9, 27, 0, 30)]
-	])('follow each other without a gap in %s, and make the week', (_, now) => {
+		['spring', '2026-03-31T00:30'],
+		['autumn', '2026-10-27T23:30']
+	])('follow each other without a gap in %s, and make the week', (_, time) => {
+		vi.stubEnv('TZ', 'Europe/Paris');
+		expect(new Date(2026, 6, 1).getTimezoneOffset()).toBe(-120);
+		const now = new Date(time);
+		expect(new Set(lastDays(now)).size).toBe(7);
 		const asked = lastDays(now).map((day) => toQuery(numbers.received(day), now));
 		for (let at = 1; at < asked.length; at++) expect(asked[at].since).toBe(asked[at - 1].until);
 		expect(asked[0].since).toBe(toQuery(numbers.received(null), now).since);

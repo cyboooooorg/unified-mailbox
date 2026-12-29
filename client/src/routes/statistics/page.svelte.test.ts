@@ -116,7 +116,7 @@ describe('the seven days', () => {
 	it('are columns, then a list that names each tag, the deleted one by its key', async () => {
 		const screen = await render(Page);
 		const day = screen.getByRole('button', { name: /mail/ });
-		await expect.element(day.last()).toHaveAccessibleName('Tuesday, December 29, 2 mails');
+		await expect.element(day.last()).toHaveAccessibleName('Today, Tuesday, December 29, 2 mails');
 		expect(day.elements().map((one) => one.getAttribute('aria-label'))).toEqual([
 			'Wednesday, December 23, 0 mails',
 			'Thursday, December 24, 0 mails',
@@ -124,8 +124,10 @@ describe('the seven days', () => {
 			'Saturday, December 26, 0 mails',
 			'Sunday, December 27, 2 mails',
 			'Monday, December 28, 0 mails',
-			'Tuesday, December 29, 2 mails'
+			'Today, Tuesday, December 29, 2 mails'
 		]);
+		const labels = [...document.querySelectorAll('button .day')].map((one) => one.textContent);
+		expect(labels).toEqual(['Wed', 'Thu', 'Fri', 'Sat', 'Sun', 'Mon', 'Today']);
 		expect(rows(screen, WEEK)).toEqual([
 			['Work 2', '/inbox?in=everywhere&tag=work&date=7d'],
 			['gone-tag 1', '/inbox?in=everywhere&tag=gone-tag&date=7d'],
@@ -162,6 +164,18 @@ describe('the seven days', () => {
 			.toMatchTextContent(/^Monday, December 28 0 mails$/);
 		expect(screen.getByRole('status').getByRole('link').elements()).toHaveLength(0);
 		expect(rows(screen, WEEK)).toEqual([]);
+	});
+
+	it('forget the day chosen once it leaves the chart, at midnight', async () => {
+		vi.setSystemTime(new Date(2026, 11, 29, 23, 58));
+		const screen = await render(Page);
+		await screen.getByRole('button', { name: /December 23/ }).click();
+		await expect.element(screen.getByRole('status')).toMatchTextContent(/December 23/);
+		await vi.advanceTimersByTimeAsync(3 * 60_000);
+		await expect.element(screen.getByRole('status')).toMatchTextContent(/^The 7 days/);
+		await expect
+			.element(screen.getByRole('button').last())
+			.toHaveAccessibleName('Today, Wednesday, December 30, 0 mails');
 	});
 
 	it('draw each column to scale, its tags in their order from the bottom', async () => {
@@ -224,13 +238,13 @@ it('names the senders, their address always there, and asks for ten', async () =
 	mails = [
 		mail({ received_at: at(29), sender: 'a@example.com', sender_name: 'Bank\u202e' }),
 		mail({ received_at: at(28), sender: 'a@example.com', sender_name: 'Old name' }),
-		mail({ received_at: at(28), sender: 'b@example.com', sender_name: null })
+		mail({ received_at: at(28), sender: 'b\u202e@example.com', sender_name: null })
 	];
 	const screen = await render(Page);
 	await expect.element(screen.getByText('Bank')).toBeVisible();
 	expect(rows(screen, 'Top senders, last 30 days')).toEqual([
 		['Bank a@example.com 2', '/inbox?in=everywhere&sender=a%40example.com&date=30d'],
-		['b@example.com 1', '/inbox?in=everywhere&sender=b%40example.com&date=30d']
+		['b@example.com 1', '/inbox?in=everywhere&sender=b%E2%80%AE%40example.com&date=30d']
 	]);
 	expect(mocks.get).toHaveBeenCalledWith('/api/v1/mails/senders', {
 		// eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- the matcher is untyped
@@ -248,6 +262,16 @@ describe('Claude', () => {
 			.toMatchTextContent(
 				/Claude Haiku 5\.5, through the API Spent in December 2026 \(UTC\) \$1\.24 No budget set/
 			);
+	});
+
+	it('has a budget, and says nothing of a pause that ended', async () => {
+		claude = { ...api, budget_nanodollars: 4_960_000_000, paused_until: at(29, 11) };
+		const screen = await render(Page);
+		await expect.element(section(screen)).toMatchTextContent(/Of a budget of \$4\.96$/);
+		expect(section(screen).element().textContent).not.toContain('Paused');
+		const used = section(screen).element().querySelector('.used')!;
+		const share = used.getBoundingClientRect().width / used.parentElement!.clientWidth;
+		expect(share).toBeCloseTo(0.25, 1);
 	});
 
 	it('has a budget, that may be spent, and a pause', async () => {
@@ -287,8 +311,16 @@ describe('Claude', () => {
 		expect(used[1].getBoundingClientRect().width).toBeCloseTo(track, 0);
 
 		// The period of five hours ends while the page is open.
-		await vi.advanceTimersByTimeAsync(3 * 3_600_000);
+		vi.setSystemTime(at(29, 15));
+		await vi.advanceTimersByTimeAsync(60_000);
 		await expect.element(section(screen)).not.toMatchTextContent(/5-hour limit/);
+		await expect.element(section(screen)).toMatchTextContent(/Weekly limit/);
+		// Then the week: nothing is known any more, not even when it was told.
+		vi.setSystemTime(at(31, 10));
+		await vi.advanceTimersByTimeAsync(60_000);
+		await expect
+			.element(section(screen))
+			.toMatchTextContent(/subscription is known after the next sorted mail\.$/);
 	});
 
 	it('with a subscription may be unknown, and still shows what the API cost', async () => {
@@ -317,6 +349,40 @@ describe('loading', () => {
 		await expect.element(screen.getByRole('region', { name: WEEK })).toBeVisible();
 		expect(screen.getByText('The statistics could not be loaded.').elements()).toHaveLength(0);
 	});
+
+	it('says that it loads, without a 0', async () => {
+		mocks.get.mockImplementation(() => new Promise(() => {}));
+		const screen = await render(Page);
+		await expect.element(screen.getByRole('status')).toHaveTextContent('Loading…');
+		expect(screen.getByRole('main').element().textContent).not.toContain('0');
+	});
+
+	// A day or an account left out would be shown as a 0.
+	it.each([
+		['a day', (query: Query) => 'until' in query],
+		['an account', (query: Query) => 'account_id' in query]
+	])('without the count of %s shows no number', async (_, lost) => {
+		const answer = mocks.get.getMockImplementation()!;
+		mocks.get.mockImplementation((path: string, init?: { params: { query: Query } }) =>
+			init && lost(init.params.query) ? Promise.resolve({}) : (answer(path, init) as unknown)
+		);
+		const screen = await render(Page);
+		await expect.element(screen.getByText('The statistics could not be loaded.')).toBeVisible();
+		expect(screen.getByRole('region').elements()).toHaveLength(0);
+	});
+
+	// `mails_changed` is below. A pause of Claude stores no mail: only the sync tells it.
+	it.each(['tags_changed', 'accounts_changed', 'sync_changed', 'classifier_budget'])(
+		'follows %s',
+		async (type) => {
+			const screen = await render(Page);
+			await expect.element(screen.getByRole('region', { name: 'Claude' })).toBeVisible();
+			claude = { ...api, paused_until: at(29, 14) };
+			mocks.stream.onEvent({ type });
+			await vi.advanceTimersByTimeAsync(GROUP_MS);
+			await expect.element(screen.getByText('Paused until 02:00 PM.')).toBeVisible();
+		}
+	);
 
 	it('follows the mails, and keeps the numbers when it fails', async () => {
 		const screen = await render(Page);

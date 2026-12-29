@@ -405,3 +405,36 @@ async fn usage_is_read_from_a_run_the_limit_stopped() {
         [window(UsageWindowKind::FiveHour, 1.02, 1_796_730_600)]
     );
 }
+
+#[tokio::test]
+async fn usage_has_the_time_of_its_run_and_its_shortest_period_first() {
+    let told = concat!(
+        r#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"seven_day","utilization":0.5,"resetsAt":200}}"#,
+        "\n",
+        r#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","utilization":0.1,"resetsAt":100}}"#,
+        "\n",
+    );
+    let dir = home(Some(&format!("{told}{CLASSIFICATION}")), &[]);
+    let clock = Arc::new(FixedClock::new(now()));
+    let classifier = ClaudeCodeClassifier::new(config(dir.path()), clock.clone());
+    let hour = chrono::TimeDelta::hours(1);
+    for _ in 0..2 {
+        clock.advance(hour);
+        classifier.classify(&request()).await.unwrap();
+    }
+    let usage = classifier.subscription_usage().unwrap();
+    assert_eq!(usage.observed_at, now() + hour * 2);
+    assert_eq!(
+        usage.windows,
+        [
+            window(UsageWindowKind::FiveHour, 0.1, 100),
+            window(UsageWindowKind::SevenDay, 0.5, 200),
+        ]
+    );
+
+    // A run that tells nothing changes nothing, its date included.
+    stream(&dir, CLASSIFICATION);
+    clock.advance(hour);
+    classifier.classify(&request()).await.unwrap();
+    assert_eq!(classifier.subscription_usage(), Some(usage));
+}

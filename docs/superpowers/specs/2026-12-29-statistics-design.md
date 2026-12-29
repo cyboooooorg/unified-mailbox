@@ -185,7 +185,8 @@ Claude
 
 - With the API: the model, what was spent this month in dollars, and the
   budget when there is one. The month is that of the server, in UTC, and is
-  named. Under one dollar, three decimals.
+  named. Under one dollar, three decimals, and "< $0.001" below that. A share
+  is rounded down: 100 % is said once it is reached.
 - With Claude Code: the model and a bar per window. Without usage: "Usage is
   known after the next sorted mail." Money spent through the API earlier in
   the month is still shown when there is some.

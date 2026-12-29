@@ -130,8 +130,8 @@ fn usage_window(
 }
 
 impl RateLimitInfo {
-    /// The periods this event tells the use of. What cannot be read is
-    /// left out.
+    /// The periods this event tells the use of, `unifiedWindows` last: it
+    /// wins over the fields above. What cannot be read is left out.
     fn windows(&self) -> Vec<UsageWindow> {
         let single = self.rate_limit_type.as_deref().and_then(|kind| {
             usage_window(kind, self.utilization.as_ref(), self.resets_at.as_ref())
@@ -140,14 +140,10 @@ impl RateLimitInfo {
             .unified_windows
             .as_ref()
             .and_then(|all| all.as_object());
-        unified
-            .into_iter()
-            .flatten()
-            .filter_map(|(kind, one)| {
-                usage_window(kind, one.get("utilization"), one.get("resetsAt"))
-            })
-            .chain(single)
-            .collect()
+        let unified = unified.into_iter().flatten().filter_map(|(kind, one)| {
+            usage_window(kind, one.get("utilization"), one.get("resetsAt"))
+        });
+        single.into_iter().chain(unified).collect()
     }
 }
 
@@ -268,6 +264,11 @@ mod tests {
             (
                 r#"{"rateLimitType":"seven_day","utilization":0.5,"resetsAt":100}"#,
                 vec![(SevenDay, 0.5, 100)],
+            ),
+            // Both shapes: the one with every period wins.
+            (
+                r#"{"rateLimitType":"five_hour","utilization":0.9,"resetsAt":100,"unifiedWindows":{"five_hour":{"utilization":0.4,"resetsAt":200}}}"#,
+                vec![(FiveHour, 0.4, 200)],
             ),
         ] {
             assert_eq!(windows(info), expected, "{info}");

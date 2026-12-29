@@ -133,3 +133,16 @@ async fn get_classifier_status(
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new().routes(routes!(get_classifier_status))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_engine_keeps_its_code() {
+        for engine in [ClassifierEngine::Api, ClassifierEngine::ClaudeCode] {
+            let sent = serde_json::to_value(ClassifierEngineDto::from(engine)).unwrap();
+            assert_eq!(sent, engine.code());
+        }
+    }
+}

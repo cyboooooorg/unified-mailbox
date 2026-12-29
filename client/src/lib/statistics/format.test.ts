@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { formatCost, formatMoment, formatMonth, formatShare, modelName } from './format';
 
 /** Intl separates with spaces that do not break. */
@@ -38,7 +38,12 @@ it.each([
 	expect(formatShare(share, 'en')).toBe(percent);
 });
 
+afterEach(() => vi.unstubAllEnvs());
+
 it('names a month of UTC, wherever the device is', () => {
+	// Still in November there when December starts.
+	vi.stubEnv('TZ', 'America/New_York');
+	expect(new Date(2026, 11, 1).getTimezoneOffset()).toBe(300);
 	expect(formatMonth('2026-12', 'en')).toBe('December 2026');
 	expect(formatMonth('2026-12', 'fr')).toBe('décembre 2026');
 });

@@ -920,9 +920,13 @@ mod tests {
         .await;
         // Before every mail: a page from there is empty, the count is not.
         let before = Some(MailPosition {
-            received_at: at(0),
+            received_at: DateTime::UNIX_EPOCH,
             id: MailId::new(1),
         });
+        assert_eq!(
+            page(&store, MailListQuery { before, ..all() }).await.items,
+            []
+        );
         let queries = [
             all(),
             MailListQuery { before, ..all() },
