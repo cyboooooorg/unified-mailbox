@@ -355,7 +355,7 @@ eachBrowser('the bar of a selection fits a small phone, and its menu works', (to
 		await page.getByRole('article').nth(1).click();
 		await expectNothingWider(tools);
 		await page.getByRole('button', { name: 'More actions' }).click();
-		await page.getByRole('menuitem', { name: 'Spam' }).click();
+		await page.getByRole('menuitem', { name: 'Spam', exact: true }).click();
 		await page.getByText('2 mails moved to junk.').waitFor();
 		await page.getByText('50 mails').waitFor();
 		expect(await violations()).toEqual([]);
