@@ -4,11 +4,12 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { Menu } from '../ui';
 	import { mayConfirm, mayCorrect, type Correctable } from './corrections';
+	import { leavesOut, leftOutChanges, type Countable } from './left-out';
 	import { lockChanges, makesLocked, type Lockable } from './locks';
 	import { applies, type Movable, type MoveTarget } from './moves';
 
 	interface Props {
-		mails: (Movable & Lockable & Correctable & { muted: boolean })[];
+		mails: (Movable & Lockable & Correctable & Countable & { muted: boolean })[];
 		onmove: (to: MoveTarget) => void;
 		onlock: (locked: boolean) => void;
 		/** For the open mail only: a selection has no conversation. */
@@ -17,9 +18,10 @@
 		ontag?: () => void;
 		onphishing?: (phishing: boolean) => void;
 		onconfirm: () => void;
+		onleaveout: (leftOut: boolean) => void;
 	}
 
-	let { mails, onmove, onlock, onmute, ontag, onphishing, onconfirm }: Props = $props();
+	let { mails, onmove, onlock, onmute, ontag, onphishing, onconfirm, onleaveout }: Props = $props();
 
 	const item = (to: MoveTarget, label: string) => ({
 		label,
@@ -27,6 +29,7 @@
 		onselect: () => onmove(to)
 	});
 	const locks = $derived(makesLocked(mails));
+	const leaves = $derived(leavesOut(mails));
 	const muted = $derived(mails.some((mail) => mail.muted));
 	const correctable = $derived(mails.some(mayCorrect));
 	const phishing = $derived(mails.some((mail) => mail.is_phishing));
@@ -61,6 +64,11 @@
 		},
 		...(onmute
 			? [{ label: muted ? m.mute_unmute() : m.mute_mute(), onselect: () => onmute(!muted) }]
-			: [])
+			: []),
+		{
+			label: leaves ? m.left_out_leave() : m.left_out_count(),
+			disabled: leftOutChanges(mails, leaves).length === 0,
+			onselect: () => onleaveout(leaves)
+		}
 	]}
 />

@@ -462,5 +462,22 @@
 	"reader_deleted_tag": "a deleted tag",
 	"reader_spam": "Spam",
 	"reader_spam_confirmed": "Confirmed by you.",
-	"shortcuts_tag": "Change the tag of the open mail"
+	"shortcuts_tag": "Change the tag of the open mail",
+	"left_out_leave": "Leave out of statistics",
+	"left_out_count": "Count in statistics",
+	"left_out_one": "Left out of the statistics.",
+	"left_out_many": "{count} mails left out of the statistics.",
+	"left_out_again_one": "Counted in the statistics again.",
+	"left_out_again": "{count} mails counted in the statistics again.",
+	"left_out_none": "Nothing to change: already done.",
+	"left_out_failed_one": "The statistics could not be changed for 1 mail.",
+	"left_out_failed": "The statistics could not be changed for {count} mails.",
+	"reader_statistics": "Statistics",
+	"reader_left_out": "Left out of the statistics.",
+	"filters_statistics": "Statistics",
+	"filters_statistics_all": "All mails",
+	"filters_statistics_counted": "Counted in statistics",
+	"filters_statistics_left_out": "Left out of statistics",
+	"statistics_include_one": "Include the mail left out",
+	"statistics_include": "Include the {count} mails left out"
 }

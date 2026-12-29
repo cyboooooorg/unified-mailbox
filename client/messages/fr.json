@@ -462,5 +462,22 @@
 	"reader_deleted_tag": "une étiquette supprimée",
 	"reader_spam": "Spam",
 	"reader_spam_confirmed": "Confirmé par vous.",
-	"shortcuts_tag": "Changer l'étiquette du mail ouvert"
+	"shortcuts_tag": "Changer l'étiquette du mail ouvert",
+	"left_out_leave": "Ne plus compter dans les statistiques",
+	"left_out_count": "Compter dans les statistiques",
+	"left_out_one": "Mail laissé hors des statistiques.",
+	"left_out_many": "{count} mails laissés hors des statistiques.",
+	"left_out_again_one": "Mail compté à nouveau dans les statistiques.",
+	"left_out_again": "{count} mails comptés à nouveau dans les statistiques.",
+	"left_out_none": "Rien à changer : c'est déjà fait.",
+	"left_out_failed_one": "Les statistiques n'ont pas pu être changées pour 1 mail.",
+	"left_out_failed": "Les statistiques n'ont pas pu être changées pour {count} mails.",
+	"reader_statistics": "Statistiques",
+	"reader_left_out": "Laissé hors des statistiques.",
+	"filters_statistics": "Statistiques",
+	"filters_statistics_all": "Tous les mails",
+	"filters_statistics_counted": "Compté dans les statistiques",
+	"filters_statistics_left_out": "Hors des statistiques",
+	"statistics_include_one": "Inclure le mail laissé de côté",
+	"statistics_include": "Inclure les {count} mails laissés de côté"
 }

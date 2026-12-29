@@ -6,7 +6,7 @@
 	import { locale } from '../i18n/locale.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import { toSearch, type Filters } from '../inbox/filters';
-	import { Button, ErrorMessage } from '../ui';
+	import { Button, Checkbox, ErrorMessage } from '../ui';
 	import ArchiveAll from './ArchiveAll.svelte';
 	import Claude from './Claude.svelte';
 	import type { StatisticsData } from './load';
@@ -18,10 +18,13 @@
 		/** `data` may be old, or is missing: a load failed, or the server is out of reach. */
 		failed: boolean;
 		now: Date;
+		/** The mails left out of the statistics are in its numbers. */
+		included: boolean;
+		oninclude: (included: boolean) => void;
 		onretry: () => void;
 	}
 
-	let { data, failed, now, onretry }: Props = $props();
+	let { data, failed, now, included, oninclude, onretry }: Props = $props();
 </script>
 
 <!-- The links are fixed app paths: there is nothing to resolve against a base. -->
@@ -61,10 +64,22 @@
 		<ChevronRight size={17} aria-hidden="true" />
 	</a>
 {:else if data}
+	<!-- With none left out, it would change nothing. -->
+	{#if data.leftOut > 0}
+		<div class="include">
+			<Checkbox
+				label={data.leftOut === 1
+					? m.statistics_include_one()
+					: m.statistics_include({ count: formatNumber(data.leftOut, locale.current) })}
+				checked={included}
+				onchange={oninclude}
+			/>
+		</div>
+	{/if}
 	<div class="sections">
 		<section class="wide" aria-labelledby="statistics-week">
 			<h2 id="statistics-week">{m.statistics_week()}</h2>
-			<Received days={data.days} tags={data.tags} />
+			<Received days={data.days} tags={data.tags} only={data.only} />
 		</section>
 		<section aria-labelledby="statistics-unread">
 			<h2 id="statistics-unread">{m.statistics_unread()}</h2>
@@ -90,7 +105,7 @@
 						{@const shown = withoutBidi(name)}
 						{@const plain = withoutBidi(address)}
 						{@const detail = shown ? plain : ''}
-						{@render row(shown || plain, count, numbers.from(address), detail, address)}
+						{@render row(shown || plain, count, numbers.from(address, data.only), detail, address)}
 					{/each}
 				</ul>
 			{:else}
@@ -115,6 +130,9 @@
 {/if}
 
 <style>
+	.include {
+		margin-bottom: 1.25rem;
+	}
 	.sections {
 		display: grid;
 		grid-template-columns: minmax(0, 1fr);

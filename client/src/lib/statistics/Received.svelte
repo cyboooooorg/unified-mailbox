@@ -14,7 +14,7 @@
 	import { together, type StatisticsData } from './load';
 	import { numbers } from './numbers';
 
-	let { days, tags }: Pick<StatisticsData, 'days' | 'tags'> = $props();
+	let { days, tags, only }: Pick<StatisticsData, 'days' | 'tags' | 'only'> = $props();
 
 	let picked = $state<string | null>(null);
 	/** A day that left the chart at midnight is no longer chosen. */
@@ -86,7 +86,7 @@
 			<p class="shown" role="status">
 				<b>{day ? fullDay(day) : m.statistics_whole_week()}</b>
 				{#if shown.total > 0}
-					<a href="/inbox{toSearch(numbers.received(day))}">{mails(shown.total)}</a>
+					<a href="/inbox{toSearch(numbers.received(day, only))}">{mails(shown.total)}</a>
 				{:else}
 					<span class="mute">{mails(0)}</span>
 				{/if}
@@ -94,7 +94,7 @@
 			<ul>
 				{#each shown.tags as { tag, count } (tag)}
 					<li>
-						<a class="row" href="/inbox{toSearch(numbers.receivedAs(day, tag ?? null))}">
+						<a class="row" href="/inbox{toSearch(numbers.receivedAs(day, tag ?? null, only))}">
 							<span class="dot" style:--tag={color(tag ?? null)}></span>
 							<span class="grow">{name(tag ?? null)}</span>
 							<b>{number(count)}</b>

@@ -25,6 +25,10 @@ export type RelativePeriod = keyof typeof RELATIVE_DAYS;
 /** `from` and `to` are days, `YYYY-MM-DD`, both included. */
 export type Period = { last: RelativePeriod } | { from: string | null; to: string | null };
 
+/** Which mails, for what the user left out of the statistics. */
+export const STATISTICS = ['counted', 'left-out'] as const;
+export type InStatistics = (typeof STATISTICS)[number];
+
 export interface Folder {
 	account: number;
 	path: string;
@@ -43,6 +47,8 @@ export interface Filters {
 	accounts: number[];
 	/** One address, in lower case. */
 	sender: string | null;
+	/** `null`: the mails counted and those left out. */
+	statistics: InStatistics | null;
 	period: Period | null;
 	/** What the user wants; see `hidesSpam`. */
 	spamHidden: boolean;
@@ -57,6 +63,7 @@ export const START: Filters = {
 	untagged: false,
 	accounts: [],
 	sender: null,
+	statistics: null,
 	period: null,
 	spamHidden: true
 };
@@ -147,6 +154,7 @@ export function parseFilters(search: URLSearchParams): Filters {
 				.filter((id) => id !== null)
 		),
 		sender: parseSender(search.get('sender')),
+		statistics: STATISTICS.find((one) => one === search.get('statistics')) ?? null,
 		period: parsePeriod(search),
 		spamHidden: search.get('spam') !== 'shown'
 	};
@@ -169,6 +177,7 @@ export function toSearch(filters: Filters): string {
 	if (filters.untagged) search.set('untagged', '1');
 	for (const account of filters.accounts) search.append('account', String(account));
 	if (filters.sender) search.set('sender', filters.sender);
+	if (filters.statistics) search.set('statistics', filters.statistics);
 	if (period && 'last' in period) search.set('date', period.last);
 	else if (period) {
 		if (period.from) search.set('from', period.from);
@@ -191,6 +200,7 @@ export function toQuery(filters: Filters, now: Date): MailQuery {
 	if (filters.untagged) query.untagged = true;
 	if (filters.accounts.length > 0) query.account_id = filters.accounts;
 	if (filters.sender) query.sender = filters.sender;
+	if (filters.statistics) query.left_out = filters.statistics === 'left-out';
 	if (hidesSpam(filters)) query.hide_spam = true;
 	const { period } = filters;
 	if (period && 'last' in period) {
@@ -223,6 +233,7 @@ export type Chip = { without: Filters | null } & (
 	| { kind: 'untagged' }
 	| { kind: 'account'; id: number }
 	| { kind: 'sender'; address: string }
+	| { kind: 'statistics'; statistics: InStatistics }
 	| { kind: 'period'; period: Period }
 );
 
@@ -264,6 +275,10 @@ export function chipsOf(filters: Filters): Chip[] {
 			address: filters.sender,
 			without: without({ sender: null })
 		});
+	}
+	if (filters.statistics) {
+		const { statistics } = filters;
+		chips.push({ kind: 'statistics', statistics, without: without({ statistics: null }) });
 	}
 	if (filters.period) {
 		chips.push({ kind: 'period', period: filters.period, without: without({ period: null }) });

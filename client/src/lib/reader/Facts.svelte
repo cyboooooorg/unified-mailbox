@@ -128,6 +128,12 @@
 			<dd>{m.reader_muted_text()}</dd>
 		</div>
 	{/if}
+	{#if facts.left_out}
+		<div>
+			<dt>{m.reader_statistics()}</dt>
+			<dd>{m.reader_left_out()}</dd>
+		</div>
+	{/if}
 </dl>
 
 <style>

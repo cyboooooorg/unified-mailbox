@@ -28,6 +28,8 @@ export interface MailListDeps {
 	mute(id: number, muted: boolean): Promise<Muted | 'no_conversation' | null>;
 	/** The mails that changed; `null` when the server refused. */
 	confirmSpam(ids: number[], confirmed: boolean): Promise<number[] | null>;
+	/** The same, for the statistics. */
+	leaveOut(ids: number[], leftOut: boolean): Promise<number[] | null>;
 	/** The id of the job; `null` when it did not start. */
 	startMove(ids: number[], to: MoveTarget): Promise<number | null>;
 	startUndo(job: number): Promise<number | null>;
@@ -43,8 +45,8 @@ export interface Marked {
 	unsure: boolean;
 }
 
-/** What became of a confirmation of spam. */
-export interface Confirmed {
+/** What became of a choice that the server takes only for some of the mails. */
+export interface Some {
 	/** The mails that changed: the ones to undo. The others were left alone, or `failed`. */
 	changed: number[];
 	failed: number;
@@ -60,11 +62,14 @@ const SWITCHES = [
 	'tag',
 	'sorted',
 	'is_phishing',
-	'spam_confirmed'
+	'spam_confirmed',
+	'left_out'
 ] as const;
 export type Switch = (typeof SWITCHES)[number];
 export type Choice = Partial<Pick<Mail, Switch>>;
 type Value = Mail[Switch];
+/** The choices sent for many mails at once, one request after the other. */
+type Shared = 'spam' | 'statistics';
 interface Choices {
 	/** The last choice for each mail that waits for its answer: shown over `base`. */
 	sent: Map<number, { value: Value; order: number }>;
@@ -83,6 +88,7 @@ const passes = (query: MailQuery, mail: Pick<Mail, Switch>): boolean =>
 	(!query.tagged || mail.tag !== null) &&
 	(!query.sort_failed || mail.tag === null) &&
 	(!query.phishing || mail.is_phishing) &&
+	(query.left_out == null || mail.left_out === query.left_out) &&
 	(!query.hide_spam || (mail.tag !== 'spam' && !mail.is_phishing));
 
 /** What a move made here changes: sent to the junk by the user, a mail is confirmed spam. */
@@ -430,9 +436,9 @@ export function createMailList(deps: MailListDeps) {
 		return result;
 	}
 
-	/** The last request about each mail, or about spam: an opposite one could overtake it. */
-	const queue = new Map<number | 'spam', Promise<unknown>>();
-	function inTurn<T>(of: number | 'spam', ask: () => Promise<T>): Promise<T> {
+	/** The last request about each mail, or of each kind: an opposite one could overtake it. */
+	const queue = new Map<number | Shared, Promise<unknown>>();
+	function inTurn<T>(of: number | Shared, ask: () => Promise<T>): Promise<T> {
 		const last = queue.get(of);
 		const mine = last ? last.then(ask, ask) : ask();
 		queue.set(of, mine);
@@ -441,6 +447,37 @@ export function createMailList(deps: MailListDeps) {
 		};
 		mine.then(leave, leave);
 		return mine;
+	}
+
+	/** A choice the server takes only for some of the mails, which it names. */
+	async function changeSome(
+		ids: number[],
+		choice: Choice,
+		of: Shared,
+		among: Promise<number[]> | undefined,
+		ask: (some: number[]) => Promise<number[] | null>
+	): Promise<Some> {
+		const changed: number[] = [];
+		const lost: number[] = [];
+		let asked = 0;
+		const { failed } = await change(ids, choice, (part) =>
+			inTurn(of, async () => {
+				const only = among && (await among);
+				const some = only ? part.filter((id) => only.includes(id)) : part;
+				if (some.length === 0) return 'nothing';
+				const answer = await ask(some).catch(() => {
+					lost.push(...some);
+					return null;
+				});
+				if (answer === null) return null;
+				asked += part.length;
+				changed.push(...answer);
+				return 0;
+			})
+		);
+		// Those left alone are not what the screen says.
+		if (changed.length < asked) await reread();
+		return { changed, failed, lost };
 	}
 
 	/** `true`: they are there, `null`: some may not be, and the list is to be read again. */
@@ -524,9 +561,8 @@ export function createMailList(deps: MailListDeps) {
 		/** What the server says of the open mail, asked for at `since`: for the row kept for it. */
 		learn(mail: Pick<Mail, 'id' | Switch>, since: number): void {
 			if (mail.id !== held) return;
-			const { is_read, locked, muted, tag, sorted, is_phishing, spam_confirmed } = mail;
-			learned = { is_read, locked, muted, tag, sorted, is_phishing, spam_confirmed };
-			Object.assign(learned, takenSince(mail.id, since));
+			const read = Object.fromEntries(SWITCHES.map((name) => [name, mail[name]])) as Choice;
+			learned = { ...read, ...takenSince(mail.id, since) };
 			render();
 		},
 		more,
@@ -612,33 +648,15 @@ export function createMailList(deps: MailListDeps) {
 		 * Confirms that mails are spam, or takes it back, at once on screen; `among`: only
 		 * for those, known once an earlier request is answered.
 		 */
-		async confirm(
-			ids: number[],
-			confirmed: boolean,
-			among?: Promise<number[]>
-		): Promise<Confirmed> {
-			const changed: number[] = [];
-			const lost: number[] = [];
-			let asked = 0;
-			const { failed } = await change(ids, { spam_confirmed: confirmed }, (part) =>
-				inTurn('spam', async () => {
-					const only = among && (await among);
-					const some = only ? part.filter((id) => only.includes(id)) : part;
-					if (some.length === 0) return 'nothing';
-					const answer = await deps.confirmSpam(some, confirmed).catch(() => {
-						lost.push(...some);
-						return null;
-					});
-					if (answer === null) return null;
-					asked += part.length;
-					changed.push(...answer);
-					return 0;
-				})
-			);
-			// Those left alone are not what the screen says.
-			if (changed.length < asked) await reread();
-			return { changed, failed, lost };
-		},
+		confirm: (ids: number[], confirmed: boolean, among?: Promise<number[]>): Promise<Some> =>
+			changeSome(ids, { spam_confirmed: confirmed }, 'spam', among, (some) =>
+				deps.confirmSpam(some, confirmed)
+			),
+		/** Leaves mails out of the statistics, or counts them again, in the same way. */
+		leaveOut: (ids: number[], leftOut: boolean, among?: Promise<number[]>): Promise<Some> =>
+			changeSome(ids, { left_out: leftOut }, 'statistics', among, (some) =>
+				deps.leaveOut(some, leftOut)
+			),
 		/**
 		 * Moves mails, at once on screen: those the filters no longer show leave the list, and
 		 * come back when the mailbox did not take them. `started` is the job of a move the

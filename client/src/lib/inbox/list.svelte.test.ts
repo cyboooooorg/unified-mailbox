@@ -48,6 +48,7 @@ function setup() {
 		lockMany: vi.fn().mockResolvedValue({ failed: 0, waiting: 0, unsupported: 0 }),
 		mute: vi.fn().mockResolvedValue({ job: null, archiving: [] }),
 		confirmSpam: vi.fn((ids: number[]): Promise<number[] | null> => Promise.resolve(ids)),
+		leaveOut: vi.fn((ids: number[]): Promise<number[] | null> => Promise.resolve(ids)),
 		startMove: vi.fn().mockResolvedValue(20),
 		startUndo: vi.fn().mockResolvedValue(21),
 		moveEnd: vi.fn().mockResolvedValue({ failed: 0, skipped: 0 }),
@@ -1074,6 +1075,39 @@ describe('correcting', () => {
 		await list.open(() => ({}));
 		await list.confirm([2, 1], true);
 		expect(deps.fetchPage).toHaveBeenCalledTimes(2);
+	});
+
+	it('takes a mail left out from a list of those counted, and Undo brings it back', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValue(page([2, 1]));
+		await list.open(() => ({ left_out: false }));
+		const first = list.leaveOut([2], true);
+		expect(list.items[0].left_out).toBe(true);
+		expect((await first).changed).toEqual([2]);
+		expect(ids()).toEqual([1]);
+		expect(list.total).toBe(1);
+		deps.fetchPage.mockResolvedValue(page([2, 1]));
+		await list.leaveOut([2], false, Promise.resolve([2]));
+		// The server announces every change.
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(ids()).toEqual([2, 1]);
+		expect(deps.leaveOut.mock.calls).toEqual([
+			[[2], true],
+			[[2], false]
+		]);
+	});
+
+	it('shows under the filter only those left out, or only those counted', async () => {
+		const { deps, list, ids } = setup();
+		const some = {
+			...page([2, 1]),
+			items: [mail(2, { left_out: true }), mail(1, { left_out: true })]
+		};
+		deps.fetchPage.mockResolvedValue(some);
+		await list.open(() => ({ left_out: true }));
+		await list.leaveOut([1], false);
+		expect(ids()).toEqual([2]);
 	});
 
 	// The server confirms a mail that the user sends to the junk, and only there.

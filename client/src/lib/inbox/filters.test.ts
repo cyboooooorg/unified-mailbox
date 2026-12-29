@@ -39,6 +39,8 @@ describe('the URL', () => {
 		['?tag=work&tag=none&untagged=1', { tags: ['work', 'none'], untagged: true }],
 		['?account=2&account=5', { accounts: [2, 5] }],
 		['?sender=news%2Ba%40example.com', { sender: 'news+a@example.com' }],
+		['?statistics=counted', { statistics: 'counted' }],
+		['?statistics=left-out', { statistics: 'left-out' }],
 		['?date=2d', { period: { last: '2d' } }],
 		['?date=7d', { period: { last: '7d' } }],
 		['?from=2026-12-01', { period: { from: '2026-12-01', to: null } }],
@@ -63,6 +65,9 @@ describe('the URL', () => {
 		'untagged=true',
 		'account=abc',
 		'account=-1',
+		'statistics=',
+		'statistics=all',
+		'statistics=Counted',
 		'sender=',
 		'sender=nobody',
 		'sender=a@b@example.com',
@@ -220,13 +225,14 @@ describe('the chips', () => {
 			tags: ['work', 'personal'],
 			untagged: true,
 			accounts: [2, 5],
+			statistics: 'left-out',
 			period: { last: '7d' }
 		});
 		const chips = chipsOf(all);
-		expect(chips).toHaveLength(12);
+		expect(chips).toHaveLength(13);
 		for (const one of chips) {
 			const left = chipsOf(one.without!);
-			expect(left).toHaveLength(11);
+			expect(left).toHaveLength(12);
 			const same = (other: Chip) =>
 				JSON.stringify({ ...other, without: 0 }) === JSON.stringify({ ...one, without: 0 });
 			expect(left.some(same)).toBe(false);
@@ -262,4 +268,15 @@ it('asks for a sender whatever the case, with a chip that can go', () => {
 	expect(toQuery(of, noon)).toMatchObject({ sender: 'news@example.com' });
 	expect(chip(of, 'sender').without).toEqual(START);
 	expect(toQuery(START, noon)).not.toHaveProperty('sender');
+});
+
+it.each([
+	['counted', false],
+	['left-out', true]
+] as const)('asks for the mails %s, with a chip that can go', (statistics, left_out) => {
+	const of = filters({ statistics });
+	expect(toQuery(of, noon)).toMatchObject({ left_out });
+	expect(chip(of, 'statistics')).toMatchObject({ statistics, without: START });
+	expect(isStarting(chip(of, 'statistics'))).toBe(false);
+	expect(toQuery(START, noon)).not.toHaveProperty('left_out');
 });

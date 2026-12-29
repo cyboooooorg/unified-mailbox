@@ -41,6 +41,7 @@
 		ontag: (tag: string) => void;
 		onphishing: (phishing: boolean) => void;
 		onconfirm: () => void;
+		onleaveout: (leftOut: boolean) => void;
 		/** A key pressed inside the mail. */
 		onkey: (event: KeyboardEvent) => void;
 	}
@@ -60,6 +61,7 @@
 		ontag,
 		onphishing,
 		onconfirm,
+		onleaveout,
 		onkey
 	}: Props = $props();
 
@@ -154,6 +156,7 @@
 			ontag={() => (tagOpen = tags.length > 0)}
 			{onphishing}
 			{onconfirm}
+			{onleaveout}
 		/>
 	{/if}
 {/snippet}

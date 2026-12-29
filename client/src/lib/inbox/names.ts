@@ -3,7 +3,14 @@ import { withoutBidi } from '../i18n/bidi';
 import { formatDate } from '../i18n/format';
 import type { Language } from '../i18n/locale.svelte';
 import { m } from '#lib/paraglide/messages.js';
-import { startOfDay, type Chip, type MailState, type Period, type Place } from './filters';
+import {
+	startOfDay,
+	type Chip,
+	type InStatistics,
+	type MailState,
+	type Period,
+	type Place
+} from './filters';
 
 type Tag = components['schemas']['TagDto'];
 type Account = components['schemas']['AccountDto'];
@@ -42,6 +49,11 @@ export const STATE_NAMES: Record<MailState, () => string> = {
 	phishing: () => m.filters_phishing(),
 	tagged: () => m.filters_tagged(),
 	sort_failed: () => m.filters_sort_failed()
+};
+
+export const STATISTICS_NAMES: Record<InStatistics, () => string> = {
+	counted: () => m.filters_statistics_counted(),
+	'left-out': () => m.filters_statistics_left_out()
 };
 
 export function periodName(period: Period, language: Language): string {
@@ -90,6 +102,8 @@ export function chipName(
 			return email(chip.id);
 		case 'sender':
 			return m.filters_sender({ address: withoutBidi(chip.address) });
+		case 'statistics':
+			return STATISTICS_NAMES[chip.statistics]();
 		case 'period':
 			return periodName(chip.period, known.language);
 	}

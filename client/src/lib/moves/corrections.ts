@@ -2,7 +2,7 @@
 import type { components } from '../api/schema';
 import { formatNumber } from '../i18n/format';
 import { locale } from '../i18n/locale.svelte';
-import type { Confirmed } from '../inbox/list.svelte';
+import type { Some } from '../inbox/list.svelte';
 import { m } from '#lib/paraglide/messages.js';
 
 type Mail = components['schemas']['MailDto'];
@@ -44,7 +44,7 @@ export const confirmedText = (count: number): string =>
 	count === 1 ? m.correct_spam_one() : m.correct_spam({ count: number(count) });
 
 /** What to say once the server has answered for `asked` mails; `null`: nothing to add. */
-export function confirmEndText(asked: number, { changed, failed }: Confirmed): string | null {
+export function confirmEndText(asked: number, { changed, failed }: Some): string | null {
 	if (changed.length === asked) return null;
 	const lost =
 		failed === 1 ? m.correct_spam_failed_one() : m.correct_spam_failed({ count: number(failed) });
@@ -53,7 +53,7 @@ export function confirmEndText(asked: number, { changed, failed }: Confirmed): s
 }
 
 /** Of a confirmation taken back. */
-export function confirmUndoText({ failed }: Confirmed): string {
+export function confirmUndoText({ failed }: Some): string {
 	if (failed === 0) return m.move_undone();
 	return failed === 1
 		? m.correct_spam_undo_failed_one()

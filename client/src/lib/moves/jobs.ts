@@ -105,6 +105,13 @@ export async function flagPhishing(id: number, phishing: boolean): Promise<boole
 	return response.ok;
 }
 
+/** As `confirmSpam`, for the statistics. */
+export async function leaveOut(ids: number[], leftOut: boolean): Promise<number[] | null> {
+	const body = { ids, left_out: leftOut };
+	const { data } = await api.POST('/api/v1/mails/leave-out', { body });
+	return data?.changed ?? null;
+}
+
 /** The mails that changed; `null` when the server refused. */
 export async function confirmSpam(ids: number[], confirmed: boolean): Promise<number[] | null> {
 	const { data } = await api.POST('/api/v1/mails/confirm-spam', { body: { ids, confirmed } });
