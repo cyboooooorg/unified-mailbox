@@ -351,9 +351,12 @@ sync.
   changed since the last agreement wins: a lock set or removed in the
   webmail is taken into the database and logged in the audit log by
   the `mailbox` actor (`locked`, `unlocked`); a lock changed on the
-  server is written to the mailbox. In dry-run mode the mailbox is
-  read but no lock is written to it (the change goes out once the mode
-  is active); the webmail's changes are still taken. A Gmail listing
+  server that the mailbox did not take yet is written to it, wherever the
+  mail is and in dry-run mode too, since only you can have asked for it. A
+  mail you locked, unlocked or moved from the app after the listing started
+  is left to the next pass. An IMAP folder that takes no keyword cannot hold
+  a lock: the server keeps it, and tries again at each pass in case the mail
+  moves. A Gmail listing
   cut at the guard of 1,000,000 ids never unlocks anything: a mail missing
   from it is left as it is. A locked mail missing from a complete
   listing is looked up in the mailbox first: it is unlocked only when
@@ -846,8 +849,9 @@ With the API:
   the `Authentication-Results` headers. Without it, no sender of a generic
   mailbox counts as [known](#trusted-senders). Proton Mail does not need it.
 - Tags and the lock are labels `Mailbot: …` on Proton Mail. Elsewhere they are
-  IMAP keywords, which most webmails do not show; a server that accepts none
-  is sorted without them.
+  IMAP keywords, which most webmails do not show; a server or a folder that
+  accepts none is sorted without them, and a lock set from the app stays on
+  the server.
 - When Bridge gets another certificate, for instance after a reinstallation,
   the account shows as unavailable (`provider_unavailable`): reconnect it.
 - Bridge blocks logins for a while after three refusals. It also refuses an
@@ -1097,6 +1101,22 @@ each move is in the audit log. Nothing is ever deleted for good.
   address in the inbox of every account, the locked ones aside, and
   `POST /mails/archive-sender` with `{"sender": "news@example.com"}` archives
   them in a `mails_move` job.
+
+Two routes lock and unlock mails. Claude does not move a locked mail, and
+"archive all" from a sender leaves it, even one locked while it runs. The mail
+is still sorted and tagged, and you can still move it. The server holds the
+lock first, so it protects the mail even when the mailbox is out of reach; the
+lock is then written there, in dry-run mode too. Each change is in the audit
+log (`locked`, `unlocked`):
+
+- `PUT /mails/{id}/lock` with `{"locked": true}` answers `200` with
+  `{"mailbox": "written"}`; `waiting` when the mailbox did not take it (the
+  server tries again at each pass), `unsupported` when it cannot hold it
+  where the mail is. It answers `404` for a mail that no longer exists, or is
+  missing from its mailbox.
+- `POST /mails/lock` with `{"ids": [7, 8], "locked": false}`, 1 to 1,000 ids,
+  answers `202` with the id of a `mails_lock` job. The job counts `waiting`
+  and `unsupported`; only the mails not found are in `failed`.
 
 ```bash
 curl -s -X POST "$BASE_URL/api/v1/mails/move" \

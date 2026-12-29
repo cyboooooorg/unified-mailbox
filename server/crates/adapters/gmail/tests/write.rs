@@ -578,7 +578,10 @@ async fn set_locked_adds_lock_label() {
     )
     .await;
 
-    provider.set_locked(&mail(), true).await.unwrap();
+    assert_eq!(
+        provider.set_locked(&mail(), true).await,
+        Ok(ports::LockWritten::Yes)
+    );
 }
 
 #[tokio::test]
@@ -606,7 +609,10 @@ async fn set_locked_creates_the_lock_label() {
     )
     .await;
 
-    provider.set_locked(&mail(), true).await.unwrap();
+    assert_eq!(
+        provider.set_locked(&mail(), true).await,
+        Ok(ports::LockWritten::Yes)
+    );
 }
 
 #[tokio::test]
@@ -620,7 +626,10 @@ async fn set_unlocked_removes_lock_label() {
     )
     .await;
 
-    provider.set_locked(&mail(), false).await.unwrap();
+    assert_eq!(
+        provider.set_locked(&mail(), false).await,
+        Ok(ports::LockWritten::Yes)
+    );
 }
 
 #[tokio::test]
@@ -630,7 +639,10 @@ async fn set_unlocked_without_lock_label_sends_nothing() {
     mount_labels(&env.server, r#"{"labels":[]}"#).await;
     expect_no_modify(&env.server).await;
 
-    provider.set_locked(&mail(), false).await.unwrap();
+    assert_eq!(
+        provider.set_locked(&mail(), false).await,
+        Ok(ports::LockWritten::Yes)
+    );
 }
 
 #[tokio::test]
@@ -718,8 +730,14 @@ async fn no_delete_is_ever_called() {
     }
     provider.set_tag(&mail(), Some(&tag("news"))).await.unwrap();
     provider.set_tag(&mail(), None).await.unwrap();
-    provider.set_locked(&mail(), true).await.unwrap();
-    provider.set_locked(&mail(), false).await.unwrap();
+    assert_eq!(
+        provider.set_locked(&mail(), true).await,
+        Ok(ports::LockWritten::Yes)
+    );
+    assert_eq!(
+        provider.set_locked(&mail(), false).await,
+        Ok(ports::LockWritten::Yes)
+    );
     provider.set_read(&mail(), true).await.unwrap();
     provider.set_read(&mail(), false).await.unwrap();
 }

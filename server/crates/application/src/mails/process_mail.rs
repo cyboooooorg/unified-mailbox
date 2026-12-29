@@ -253,12 +253,12 @@ impl ProcessMail {
         let _held = deps.sync.mail(stored).await;
         let planned = deps.mails.pending_mail(stored).await;
         let planned = planned.map_err(ProcessError::Storage)?;
-        let as_stored = planned.is_some_and(|row| {
+        let as_stored = planned.filter(|row| {
             Some(row.action) == action
                 && row.location == fetched.meta.location
                 && row.provider_id == mail.id
         });
-        if !as_stored {
+        let Some(row) = as_stored else {
             return Ok(Processed::Stored {
                 mail: stored,
                 outcome: judgment.outcome,
@@ -266,7 +266,10 @@ impl ProcessMail {
                 status: action_status,
                 apply_error: None,
             });
-        }
+        };
+        // Locked since it was stored: tagged all the same, but it stays.
+        let target = action.and_then(PlannedAction::as_move);
+        let blocked = row.locked && target.is_some();
 
         let mut applied = apply_action(
             deps,
@@ -278,7 +281,7 @@ impl ProcessMail {
                 from: &fetched.meta.location,
             },
             Some(&classification.category),
-            action.and_then(PlannedAction::as_move),
+            target.filter(|_| !blocked),
         )
         .await;
         if applied.status == ActionStatus::Pending
@@ -296,6 +299,10 @@ impl ProcessMail {
                     apply_error: applied.error,
                 });
             }
+            applied.status = ActionStatus::Failed;
+        }
+        if blocked && applied.status == ActionStatus::Applied {
+            warn!(mail = %stored, code = "pending_locked", "pending action not applied");
             applied.status = ActionStatus::Failed;
         }
         let moved = applied.status == ActionStatus::Applied && applied.location != meta.location;
@@ -933,6 +940,46 @@ mod tests {
                 "set_tag m1 Some(\"spam\")".to_owned()
             ]
         );
+    }
+
+    /// Locks the first mail stored as soon as it is, as from a phone.
+    struct LockWhenStored(Arc<InMemoryMails>);
+
+    impl ports::SyncWaker for LockWhenStored {
+        fn wake(&self) {
+            self.0.set_lock(MailId::new(1), true, false);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mail_locked_as_it_was_stored_is_tagged_not_moved() {
+        // What was already to stay is not a move given up.
+        for (tag, spam, planned, status) in [
+            ("spam", 99, PlannedAction::Junk, ActionStatus::Failed),
+            ("work", 0, PlannedAction::None, ActionStatus::Applied),
+        ] {
+            let mut f = fixture();
+            let locker = Arc::new(LockWhenStored(f.mails.clone()));
+            f.deps.mails = Arc::new(crate::AnnouncedMails::new(f.mails.clone(), locker));
+            f.classifier.push(answer(tag, spam));
+            let processed = f.run().await;
+            assert_eq!(
+                stored_of(&processed),
+                (AiOutcome::Classified, Some(planned), Some(status))
+            );
+            assert_eq!(
+                f.provider.calls(),
+                ["fetch m1".to_owned(), format!("set_tag m1 Some(\"{tag}\")")]
+            );
+            let recorded = f.mails.recorded();
+            assert_eq!(recorded[0].1.status, status);
+            assert_eq!(recorded[0].1.location, Location::Inbox);
+            assert!(f.mails.recorded_entries()[0].1.is_none());
+            // Unlocking it later does not bring the move back.
+            f.mails.set_lock(MailId::new(1), false, false);
+            let pending = f.mails.pending_mail(MailId::new(1)).await.unwrap();
+            assert_eq!(pending, None);
+        }
     }
 
     #[tokio::test]

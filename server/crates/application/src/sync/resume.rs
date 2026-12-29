@@ -129,7 +129,8 @@ impl ResumePendingAction {
             Some("pending_untagged")
         } else if target.is_none() {
             None
-        } else if fetched.meta.locked {
+        } else if fetched.meta.locked || row.locked {
+            // Ours can be ahead of the mailbox's.
             Some("pending_locked")
         } else if current != row.location {
             Some("pending_moved")
@@ -468,6 +469,7 @@ mod tests {
                 subject: "Invented subject".to_owned(),
                 model: Some("served-model".to_owned()),
                 attempts: 0,
+                locked: false,
             };
             self.mails.set_pending(row.clone());
             row
@@ -625,6 +627,18 @@ mod tests {
         assert_eq!(f.resume(row).await.unwrap(), Resumed::Failed);
         let calls = f.provider.calls();
         assert_eq!(calls[1..], ["fetch m1", "set_tag m1 Some(\"work\")"]);
+        assert_eq!(recorded(&f).status, ActionStatus::Failed);
+        assert!(f.mails.recorded_entries().pop().unwrap().1.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_lock_the_mailbox_does_not_hold_yet_stops_the_move_too() {
+        let f = fixture(Location::Inbox);
+        let mut row = f.pending(Location::Inbox, PlannedAction::Archive);
+        row.locked = true;
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::Failed);
+        let calls = f.provider.calls();
+        assert_eq!(calls, ["fetch m1", "set_tag m1 Some(\"work\")"]);
         assert_eq!(recorded(&f).status, ActionStatus::Failed);
         assert!(f.mails.recorded_entries().pop().unwrap().1.is_none());
     }

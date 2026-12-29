@@ -11,8 +11,8 @@ use domain::{
     ProviderMailId, TagKey,
 };
 use ports::{
-    FetchedMail, HTML_MAX_BYTES, Inventory, ListScope, Listed, Listing, LockedIds, MailHtml,
-    MailProvider, MailProviderError, ProviderCredentials, Tagged,
+    FetchedMail, HTML_MAX_BYTES, Inventory, ListScope, Listed, Listing, LockWritten, LockedIds,
+    MailHtml, MailProvider, MailProviderError, ProviderCredentials, Tagged,
 };
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::Instant;
@@ -800,28 +800,23 @@ impl Work<'_> {
     }
 
     /// Puts `wanted` on a mail in place of every other mark of the tool of
-    /// the same `kind`.
+    /// the same `kind`. `Unsupported` when that takes a change to the
+    /// keywords in a folder that takes none.
     async fn mark(
         &mut self,
         id: &ProviderMailId,
         wanted: Option<&ToolTag>,
         kind: fn(&ToolTag) -> bool,
-    ) -> Result<(), MailProviderError> {
+    ) -> Result<LockWritten, MailProviderError> {
         let uid = Uid::parse(id)?;
         if self.connection.bridge {
-            return self.label(&uid, wanted, kind).await;
+            self.label(&uid, wanted, kind).await?;
+            return Ok(LockWritten::Yes);
         }
         let (_, opened, mail) = self.select(&uid, "(UID FLAGS)").await?;
-        // A folder may refuse them alone: a shared one, for instance.
-        if !opened.takes_keywords {
-            return Ok(());
-        }
-        if let Some(wanted) = wanted {
-            let keyword = tags::keyword_for(wanted);
-            if !mail.has(&keyword) {
-                self.connection.store(uid.uid, true, &keyword).await?;
-            }
-        }
+        let added = wanted
+            .map(tags::keyword_for)
+            .filter(|keyword| !mail.has(keyword));
         let others: Vec<&str> = mail
             .flags
             .iter()
@@ -831,11 +826,21 @@ impl Work<'_> {
             })
             .map(String::as_str)
             .collect();
+        if added.is_none() && others.is_empty() {
+            return Ok(LockWritten::Yes);
+        }
+        // A folder may refuse them alone: a shared one, for instance.
+        if !opened.takes_keywords {
+            return Ok(LockWritten::Unsupported);
+        }
+        if let Some(keyword) = added {
+            self.connection.store(uid.uid, true, &keyword).await?;
+        }
         if !others.is_empty() {
             let others = others.join(" ");
             self.connection.store(uid.uid, false, &others).await?;
         }
-        Ok(())
+        Ok(LockWritten::Yes)
     }
 
     /// [`mark`](Self::mark) on Bridge, with labels.
@@ -1148,10 +1153,16 @@ impl MailProvider for ImapProvider {
     ) -> Result<(), MailProviderError> {
         let tag = tag.map(|key| ToolTag::Key(key.as_str().to_owned()));
         let kind = |tag: &ToolTag| matches!(tag, ToolTag::Key(_));
-        write!(self, work => work.mark(id, tag.as_ref(), kind))
+        // A folder that takes no keyword does not stop the sorting.
+        let _ = write!(self, work => work.mark(id, tag.as_ref(), kind))?;
+        Ok(())
     }
 
-    async fn set_locked(&self, id: &ProviderMailId, locked: bool) -> Result<(), MailProviderError> {
+    async fn set_locked(
+        &self,
+        id: &ProviderMailId,
+        locked: bool,
+    ) -> Result<LockWritten, MailProviderError> {
         let lock = locked.then_some(ToolTag::Lock);
         let kind = |tag: &ToolTag| matches!(tag, ToolTag::Lock);
         write!(self, work => work.mark(id, lock.as_ref(), kind))

@@ -17,9 +17,9 @@ Goals:
   earlier.
 - The user knows when the lock is not in the mailbox, and whether it will be.
 
-Not here: a rule that locks (Mailbot has none), the purge of spam and the
-archiving of muted threads (#42, #43, #44), which will read the lock when
-they are written.
+Not here: a rule that locks (Mailbot has none); and the archiving of muted
+threads (#42), the rules (#44) and the purge of spam (#48), which will read the
+lock when they are written.
 
 Two pull requests: the server, then the screens.
 
@@ -59,7 +59,9 @@ How a user's lock and a pass avoid each other:
 
 1. All the mails asked for are written in the index together, in one
    transaction: `locked`, and `lock_changed_at`. A mail already in that state
-   does not change. One audit entry per change, `locked` or `unlocked`, with
+   does not change. `locked_remote` takes the opposite value, so that the
+   change is always sent: the mailbox may have taken an earlier request whose
+   answer was lost. One audit entry per change, `locked` or `unlocked`, with
    the device.
 2. Then the mailbox, mail by mail, as for the moves: the accounts side by
    side; once a mailbox must be reconnected, asks to wait, or was out of
@@ -81,7 +83,8 @@ Four changes:
 - **An older listing says nothing.** A row whose `lock_changed_at` is not
   before the start of the listing is left to the next pass. Today the mirror
   can take the former value back from the mailbox, as if the webmail had
-  changed it.
+  changed it. The same goes for a mail moved from here since: its new id is
+  not in the listing, which would read as unlocked.
 - **Under the lock of the mail.** Before it writes to the mailbox or to the
   index, the mirror takes the lock of the mail and reads the row again. A row
   that changed is left to the next pass.
@@ -98,7 +101,12 @@ Four changes:
 `ProcessMail` and `ResumePendingAction` read `mails.locked` once they hold the
 lock of the mail. Either lock is enough, that of the index or that of the
 mailbox. The move is then given up as today (`pending_locked`), and the tag is
-still written. Unlocking the mail later does not bring that move back.
+still written. Unlocking the mail later does not bring that move back, except
+when the tag could not be written: the next try decides again, with the lock
+as it is then.
+
+"Archive all" reads the lock again when the turn of each mail comes: one
+locked while the job runs stays, and counts in `skipped`.
 
 ### A folder that takes no keyword
 
@@ -113,7 +121,7 @@ in the mailbox if the mail has moved to a folder that takes it.
 
 Known limit: a mail locked in a folder that takes keywords, then moved from
 another client to one that does not, still reads as unlocked by the webmail.
-Nothing in the mailbox tells the two apart. An issue will follow it.
+Nothing in the mailbox tells the two apart. #243 follows it.
 
 ## API
 

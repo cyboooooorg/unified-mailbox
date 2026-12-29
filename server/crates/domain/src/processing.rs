@@ -25,8 +25,6 @@ coded_enum! {
     ActionOrigin {
         /// The move decided from Claude's classification (`W:720`, `W:742`).
         ClaudeDecision => "claude_decision",
-        /// The mirror of a lock to the mailbox (`W:443`).
-        LockMirror => "lock_mirror",
         /// The writes of the 90-day check label (`W:1023`).
         LabelCheck => "label_check",
         /// The label write after a re-classification (`W:978`).
@@ -47,7 +45,8 @@ coded_enum! {
         ClearPhishing => "clear_phishing",
         /// A manual label sync (`W:1115`).
         LabelSync => "label_sync",
-        /// A manual push of the locks (`W:1218`).
+        /// The user locked or unlocked mails (`W:1218`), at once or at a
+        /// later pass (`W:443`).
         LockPush => "lock_push",
         /// A manual category change; Mailbot skips it in dry-run, this
         /// rewrite applies it (`W:926`).
@@ -64,10 +63,9 @@ impl ActionOrigin {
     /// `match` has no wildcard arm: a new origin must be decided here.
     pub fn applies_in_dry_run(self) -> bool {
         match self {
-            ActionOrigin::ClaudeDecision
-            | ActionOrigin::LockMirror
-            | ActionOrigin::LabelCheck
-            | ActionOrigin::Reclassify => false,
+            ActionOrigin::ClaudeDecision | ActionOrigin::LabelCheck | ActionOrigin::Reclassify => {
+                false
+            }
             ActionOrigin::Rule
             | ActionOrigin::SpamPurge
             | ActionOrigin::Mute
@@ -298,9 +296,8 @@ mod tests {
     fn dry_run_applies_only_the_user_and_rule_origins() {
         use ActionOrigin::*;
         // (origin, applies in dry-run)
-        let table: [(ActionOrigin, bool); 15] = [
+        let table: [(ActionOrigin, bool); 14] = [
             (ClaudeDecision, false),
-            (LockMirror, false),
             (LabelCheck, false),
             (Reclassify, false),
             (Rule, true),

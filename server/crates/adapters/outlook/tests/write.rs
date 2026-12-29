@@ -185,7 +185,10 @@ async fn set_locked_adds_and_removes_the_lock() {
     ] {
         let (env, provider) = mail_with(held).await;
 
-        provider.set_locked(&id("m1"), locked).await.unwrap();
+        assert_eq!(
+            provider.set_locked(&id("m1"), locked).await,
+            Ok(ports::LockWritten::Yes)
+        );
 
         assert_eq!(patches(&env).await, [categories(written)], "{held:?}");
     }
@@ -196,7 +199,10 @@ async fn set_locked_already_there_sends_no_patch() {
     for (held, locked) in [(&[LOCK, "Red"][..], true), (&["Red"], false)] {
         let (env, provider) = mail_with(held).await;
 
-        provider.set_locked(&id("m1"), locked).await.unwrap();
+        assert_eq!(
+            provider.set_locked(&id("m1"), locked).await,
+            Ok(ports::LockWritten::Yes)
+        );
 
         assert!(patches(&env).await.is_empty(), "{held:?}");
     }
@@ -267,7 +273,7 @@ async fn a_write_on_a_missing_mail_is_not_found() {
     let locked = provider.set_locked(&gone, true).await;
     let read = provider.set_read(&gone, true).await;
 
-    for outcome in [tagged, locked, read] {
+    for outcome in [tagged, locked.map(|_| ()), read] {
         assert_eq!(outcome.err(), Some(MailProviderError::NotFound));
     }
 }
@@ -953,7 +959,10 @@ async fn a_category_patch_is_written_from_a_new_reading() {
         refuse_patches(&env, status, 1).await;
         mount_patch(&env, "m1").await;
 
-        provider.set_locked(&id("m1"), true).await.unwrap();
+        assert_eq!(
+            provider.set_locked(&id("m1"), true).await,
+            Ok(ports::LockWritten::Yes)
+        );
 
         assert_eq!(
             patches(&env).await,
@@ -1148,7 +1157,10 @@ async fn nothing_is_ever_deleted() {
         .await
         .unwrap();
     provider.set_tag(&id("m1"), None).await.unwrap();
-    provider.set_locked(&id("m1"), true).await.unwrap();
+    assert_eq!(
+        provider.set_locked(&id("m1"), true).await,
+        Ok(ports::LockWritten::Yes)
+    );
     provider.set_read(&id("m1"), true).await.unwrap();
     provider
         .set_tag_many(&[id("m1")], &tag("news"))

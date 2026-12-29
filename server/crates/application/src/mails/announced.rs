@@ -101,6 +101,32 @@ impl MailRepository for AnnouncedMails {
         self.inner.lock_states(account, box_ids).await
     }
 
+    async fn lock_targets(&self, ids: &[MailId]) -> Result<Vec<LockState>, RepositoryError> {
+        self.inner.lock_targets(ids).await
+    }
+
+    async fn set_locks(
+        &self,
+        mails: Vec<(MailId, AuditEntry)>,
+        locked: bool,
+        at: DateTime<Utc>,
+    ) -> Result<u64, RepositoryError> {
+        let result = self.inner.set_locks(mails, locked, at).await;
+        if matches!(result, Ok(changed) if changed > 0) {
+            self.waker.wake();
+        }
+        result
+    }
+
+    async fn lock_sent(
+        &self,
+        id: MailId,
+        locked: bool,
+        at: DateTime<Utc>,
+    ) -> Result<(), RepositoryError> {
+        self.inner.lock_sent(id, locked, at).await
+    }
+
     async fn mirror_lock(
         &self,
         id: MailId,
@@ -458,6 +484,20 @@ mod tests {
                 .await
                 .unwrap()
         );
+        assert_eq!(s.waker.wakes(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_lock_set_from_here_is_announced_when_it_changes_a_mail() {
+        let s = setup().await;
+        for _ in 0..2 {
+            s.mails
+                .set_locks(vec![(s.id, entry())], true, at(9))
+                .await
+                .unwrap();
+            assert_eq!(s.waker.wakes(), 1);
+        }
+        s.mails.lock_sent(s.id, true, at(9)).await.unwrap();
         assert_eq!(s.waker.wakes(), 1);
     }
 

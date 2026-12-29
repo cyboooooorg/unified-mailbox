@@ -53,6 +53,17 @@ impl MoveMails {
         to: UserMove,
         actor: &Actor,
     ) -> Result<MailJob, RepositoryError> {
+        self.run(ids, to, actor, false).await
+    }
+
+    /// `spare_locked`: a mail locked by the time its turn comes stays.
+    async fn run(
+        &self,
+        ids: &[MailId],
+        to: UserMove,
+        actor: &Actor,
+        spare_locked: bool,
+    ) -> Result<MailJob, RepositoryError> {
         let deps = self.0.clone();
         let mut seen = HashSet::new();
         let ids: Vec<MailId> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
@@ -74,7 +85,8 @@ impl MoveMails {
             mailbox::for_each(&deps, mails, |provider, id| {
                 let (deps, actor, progress) = (&deps, &actor, &progress);
                 async move {
-                    let outcome = move_one(deps, provider, job, id, to, actor).await;
+                    let outcome =
+                        move_one(deps, provider, job, id, (to, spare_locked), actor).await;
                     report(progress, outcome).await
                 }
             })
@@ -97,7 +109,7 @@ impl ArchiveSender {
     }
 
     /// The mails of this address in the inbox of every account, but the
-    /// locked ones.
+    /// locked ones, those locked while the job runs included.
     pub async fn execute(
         &self,
         sender: &EmailAddress,
@@ -105,7 +117,7 @@ impl ArchiveSender {
     ) -> Result<MailJob, RepositoryError> {
         let ids = self.0.moves.archivable_from(sender).await?;
         MoveMails::new(self.0.clone())
-            .execute(&ids, UserMove::Archive, actor)
+            .run(&ids, UserMove::Archive, actor, true)
             .await
     }
 }
@@ -213,7 +225,7 @@ async fn move_one(
     provider: Option<Arc<dyn MailProvider>>,
     job: JobId,
     id: MailId,
-    to: UserMove,
+    (to, spare_locked): (UserMove, bool),
     actor: &Actor,
 ) -> Result<Outcome, MailboxError> {
     let _held = deps.sync.mail(id).await;
@@ -221,7 +233,11 @@ async fn move_one(
         // Undone before its turn, or gone with its account.
         return Ok(Outcome::Skipped);
     };
-    if subject.sent {
+    let locked = spare_locked && {
+        let rows = deps.mails.lock_targets(&[id]).await?;
+        rows.iter().any(|row| row.locked)
+    };
+    if subject.sent || locked {
         deps.moves.missed(job, id, MoveMissed::Skipped).await?;
         return Ok(Outcome::Skipped);
     }
@@ -1151,5 +1167,18 @@ mod tests {
             assert_eq!(row(&f, id).location, location);
         }
         assert_eq!(archive.count(&sender).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn archive_all_leaves_a_mail_locked_while_it_runs() {
+        let f = fixture();
+        let id = at(&f, "m1", Location::Inbox).await;
+        let sender = f.mails.rows()[0].1.meta.sender.clone().unwrap();
+        let archive = ArchiveSender::new(f.deps.clone());
+        let job = archive.execute(&sender, &actor()).await.unwrap();
+        f.mails.set_lock(id, true, false);
+        assert_eq!(finish(&f, job).await.1, (0, 1, 0));
+        assert_eq!(in_box(&f, "m1"), Location::Inbox);
+        assert!(f.calls().is_empty());
     }
 }

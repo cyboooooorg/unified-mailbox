@@ -337,7 +337,7 @@ pub(crate) mod tests {
             &self,
             _id: &ProviderMailId,
             _locked: bool,
-        ) -> Result<(), MailProviderError> {
+        ) -> Result<ports::LockWritten, MailProviderError> {
             Err(MailProviderError::NotFound)
         }
 

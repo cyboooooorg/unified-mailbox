@@ -4,7 +4,8 @@
 /// What the sync does about one mail's lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LockStep {
-    /// Nothing differs, or the mail was not seen: leave everything.
+    /// Nothing differs, or the mail was not seen and nothing waits to be
+    /// sent: leave everything.
     Nothing,
     /// The mailbox and the server agree on a value that differs from
     /// the last one mirrored: record it as the last mirrored value.
@@ -18,7 +19,7 @@ pub enum LockStep {
 /// Decides the lock step of one mail.
 ///
 /// - `in_box`: the lock in the mailbox; `None` when the mail is absent
-///   from a cut listing, so nothing can be said about it.
+///   from a cut listing: only a change made on the server can be sent.
 /// - `ours`: the lock on the server.
 /// - `last`: the value mirrored the last time both sides agreed.
 ///
@@ -27,7 +28,11 @@ pub enum LockStep {
 /// pushed to the mailbox.
 pub fn lock_step(in_box: Option<bool>, ours: bool, last: bool) -> LockStep {
     let Some(theirs) = in_box else {
-        return LockStep::Nothing;
+        return if ours == last {
+            LockStep::Nothing
+        } else {
+            LockStep::PushToBox(ours)
+        };
     };
     if theirs == ours {
         return if ours == last {
@@ -49,7 +54,9 @@ mod tests {
 
     fn expected(in_box: Option<bool>, ours: bool, last: bool) -> LockStep {
         match (in_box, ours, last) {
-            (None, _, _) => LockStep::Nothing,
+            (None, true, true) | (None, false, false) => LockStep::Nothing,
+            (None, true, false) => LockStep::PushToBox(true),
+            (None, false, true) => LockStep::PushToBox(false),
             (Some(true), true, true) | (Some(false), false, false) => LockStep::Nothing,
             (Some(true), true, false) => LockStep::Refresh(true),
             (Some(false), false, true) => LockStep::Refresh(false),

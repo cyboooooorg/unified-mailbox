@@ -238,6 +238,16 @@ impl From<application::PasswordConnectError> for ApiError {
     }
 }
 
+impl From<application::LockMailError> for ApiError {
+    fn from(err: application::LockMailError) -> ApiError {
+        use application::LockMailError as E;
+        match err {
+            E::NotFound => ApiError::new(ErrorCode::NotFound, "mail not found"),
+            E::Repository(e) => e.into(),
+        }
+    }
+}
+
 impl From<application::MarkReadError> for ApiError {
     fn from(err: application::MarkReadError) -> ApiError {
         use application::MarkReadError as E;

@@ -4,6 +4,7 @@ import { m } from '#lib/paraglide/messages.js';
 export const JOB_KIND_LABELS: Record<string, () => string> = {
 	account_removal: () => m.job_kind_account_removal(),
 	mails_read: () => m.job_kind_mails_read(),
+	mails_lock: () => m.job_kind_mails_lock(),
 	mails_move: () => m.job_kind_mails_move(),
 	mails_move_undo: () => m.job_kind_mails_move_undo()
 };

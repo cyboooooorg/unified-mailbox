@@ -93,6 +93,16 @@ pub struct Listing {
     pub complete: bool,
 }
 
+/// What became of a lock sent to the mailbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockWritten {
+    /// The mailbox holds the state asked for.
+    Yes,
+    /// The mailbox cannot hold it where the mail is (an IMAP folder that
+    /// takes no keyword): nothing changed there.
+    Unsupported,
+}
+
 /// The ids of the locked mails.
 ///
 /// No `Default`: an empty default would read as a cut listing.
@@ -526,7 +536,11 @@ pub trait MailProvider: Send + Sync {
 
     /// Locks or unlocks a mail: a locked mail is never moved by a rule or
     /// a classification.
-    async fn set_locked(&self, id: &ProviderMailId, locked: bool) -> Result<(), MailProviderError>;
+    async fn set_locked(
+        &self,
+        id: &ProviderMailId,
+        locked: bool,
+    ) -> Result<LockWritten, MailProviderError>;
 
     /// Marks a mail read or unread.
     async fn set_read(&self, id: &ProviderMailId, read: bool) -> Result<(), MailProviderError>;
