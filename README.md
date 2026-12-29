@@ -1252,10 +1252,11 @@ Every parameter is optional and they combine with AND:
 - `actor` (`device`, `system`, `claude`, `rule`, `mailbox`) and
   `actor_id` (a device id, a task code; for `mailbox`, an account id).
 - `resource` (`tag`, `trusted_sender`, `device`, `pairing_code`,
-  `setting`, `audit`, `mail`) and `resource_id` (a tag key, a pattern…).
+  `setting`, `audit`, `account`, `mail`) and `resource_id` (a tag key, a pattern…).
 - `action` (`created`, `updated`, `deleted`, `added`, `removed`,
-  `paired`, `revoked`, `purged`, `locked`, `unlocked`,
-  `muted`, `unmuted`, `classification_abandoned`) and `account_id`.
+  `paired`, `revoked`, `purged`, `reconnected`, `disconnected`,
+  `classified`, `moved`, `rescued`, `locked`, `unlocked`, `muted`,
+  `unmuted`, `pruned`, `classification_abandoned`) and `account_id`.
 - `since` and `until`, RFC 3339 times, both inclusive.
 - `q`, a text searched in the actor and resource labels, the resource id
   and the values of the changes and details, never in their field names.
