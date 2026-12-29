@@ -39,12 +39,15 @@ async fn status_of_an_unlimited_budget() {
     assert_eq!(
         json(res).await,
         json!({
+            "engine": "api",
+            "model": "invented-model",
             "month": "2026-01",
             "spent_nanodollars": 0,
             "budget_nanodollars": null,
             "warned": false,
             "reached": false,
-            "paused_until": null
+            "paused_until": null,
+            "usage": null
         })
     );
 }
@@ -101,4 +104,34 @@ async fn status_shows_the_spend_and_the_warning() {
     assert_eq!(body["spent_nanodollars"], 850_000_000u64);
     assert_eq!(body["warned"], true);
     assert_eq!(body["reached"], false);
+}
+
+#[tokio::test]
+async fn status_shows_the_usage_of_the_subscription() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let at = |hour| chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 1, 1, hour, 0, 0);
+    let window = |kind, utilization, hour| ports::UsageWindow {
+        kind,
+        utilization,
+        resets_at: at(hour).unwrap(),
+    };
+    h.classifier.set_usage(ports::SubscriptionUsage {
+        observed_at: at(0).unwrap(),
+        windows: vec![
+            window(ports::UsageWindowKind::FiveHour, 0.13, 4),
+            window(ports::UsageWindowKind::SevenDay, 0.71, 9),
+        ],
+    });
+    let res = send_auth(&h.router, "GET", URI, &token).await;
+    assert_eq!(
+        json(res).await["usage"],
+        json!({
+            "observed_at": "2026-01-01T00:00:00Z",
+            "windows": [
+                {"window": "five_hour", "utilization": 0.13, "resets_at": "2026-01-01T04:00:00Z"},
+                {"window": "seven_day", "utilization": 0.71, "resets_at": "2026-01-01T09:00:00Z"},
+            ]
+        })
+    );
 }

@@ -1,10 +1,14 @@
 //! `ClaudeCodeClassifier`: the `Classifier` port over the Claude Code CLI.
 
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use classifier_prompt::render;
-use ports::{Classifier, ClassifierError, ClassifierOutcome, ClassifyRequest};
+use ports::{
+    Classifier, ClassifierError, ClassifierOutcome, ClassifyRequest, Clock, SubscriptionUsage,
+    UsageWindow,
+};
 
 use crate::ClaudeCodeConfig;
 use crate::mapping::outcome;
@@ -14,11 +18,30 @@ use crate::process::{command, run};
 /// subscription behind the configured token.
 pub struct ClaudeCodeClassifier {
     config: ClaudeCodeConfig,
+    clock: Arc<dyn Clock>,
+    usage: Mutex<Option<SubscriptionUsage>>,
 }
 
 impl ClaudeCodeClassifier {
-    pub fn new(config: ClaudeCodeConfig) -> Self {
-        Self { config }
+    pub fn new(config: ClaudeCodeConfig, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            config,
+            clock,
+            usage: Mutex::default(),
+        }
+    }
+
+    /// Keeps what a run told, in place of what was known: a period it did
+    /// not name would carry its date without being of it.
+    fn observe(&self, mut windows: Vec<UsageWindow>) {
+        if windows.is_empty() {
+            return;
+        }
+        windows.sort_by_key(|window| window.kind);
+        *self.usage.lock().unwrap() = Some(SubscriptionUsage {
+            observed_at: self.clock.now(),
+            windows,
+        });
     }
 }
 
@@ -52,6 +75,11 @@ impl Classifier for ClaudeCodeClassifier {
         let command = command(&self.config, token, &request.tags, request.language);
         let input = render(&request.mail, self.config.max_body_chars);
         let run = run(command, input, self.config.timeout).await?;
+        self.observe(run.windows.clone());
         outcome(run, &request.tags)
+    }
+
+    fn subscription_usage(&self) -> Option<SubscriptionUsage> {
+        self.usage.lock().unwrap().clone()
     }
 }

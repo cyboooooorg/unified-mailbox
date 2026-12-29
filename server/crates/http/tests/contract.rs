@@ -102,6 +102,7 @@ fn contract_is_user_facing() {
             r#"get /api/v1/mail-views/image "get_mail_image""#,
             r#"get /api/v1/mails "list_mails""#,
             r#"get /api/v1/mails/counts "count_mails""#,
+            r#"get /api/v1/mails/senders "count_senders""#,
             r#"get /api/v1/mails/{id} "get_mail""#,
             r#"get /api/v1/settings/language "get_language""#,
             r#"get /api/v1/settings/mode "get_mode""#,

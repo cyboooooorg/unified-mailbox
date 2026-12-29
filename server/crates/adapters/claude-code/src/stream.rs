@@ -6,6 +6,7 @@
 use std::fmt;
 
 use chrono::{DateTime, Utc};
+use ports::{UsageWindow, UsageWindowKind};
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
@@ -99,7 +100,51 @@ struct RateLimitInfo {
     resets_at: Option<serde_json::Value>,
     #[serde(rename = "rateLimitType")]
     rate_limit_type: Option<String>,
-    utilization: Option<f64>,
+    /// Read loosely too: it only informs.
+    utilization: Option<serde_json::Value>,
+    /// One entry for each period; older versions of the CLI only name the
+    /// period that is near its limit, in the fields above.
+    #[serde(rename = "unifiedWindows")]
+    unified_windows: Option<serde_json::Value>,
+}
+
+/// A Unix time in seconds.
+fn unix_time(value: &serde_json::Value) -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp(value.as_i64()?, 0)
+}
+
+fn usage_window(
+    kind: &str,
+    utilization: Option<&serde_json::Value>,
+    resets_at: Option<&serde_json::Value>,
+) -> Option<UsageWindow> {
+    Some(UsageWindow {
+        kind: match kind {
+            "five_hour" => UsageWindowKind::FiveHour,
+            "seven_day" => UsageWindowKind::SevenDay,
+            _ => return None,
+        },
+        utilization: utilization?.as_f64().filter(|used| *used >= 0.0)?,
+        resets_at: unix_time(resets_at?)?,
+    })
+}
+
+impl RateLimitInfo {
+    /// The periods this event tells the use of, `unifiedWindows` last: it
+    /// wins over the fields above. What cannot be read is left out.
+    fn windows(&self) -> Vec<UsageWindow> {
+        let single = self.rate_limit_type.as_deref().and_then(|kind| {
+            usage_window(kind, self.utilization.as_ref(), self.resets_at.as_ref())
+        });
+        let unified = self
+            .unified_windows
+            .as_ref()
+            .and_then(|all| all.as_object());
+        let unified = unified.into_iter().flatten().filter_map(|(kind, one)| {
+            usage_window(kind, one.get("utilization"), one.get("resetsAt"))
+        });
+        single.into_iter().chain(unified).collect()
+    }
 }
 
 /// What the stream said, line by line.
@@ -112,6 +157,8 @@ pub(crate) struct Run {
     pub api_key_source: Option<String>,
     pub limit_rejected: bool,
     pub retry_at: Option<DateTime<Utc>>,
+    /// The last use told of each period.
+    pub windows: Vec<UsageWindow>,
     pub assistant_error: Option<String>,
     pub result: Option<ResultLine>,
 }
@@ -152,20 +199,91 @@ impl Run {
     }
 
     fn rate_limit(&mut self, info: RateLimitInfo) {
+        for window in info.windows() {
+            match self.windows.iter_mut().find(|w| w.kind == window.kind) {
+                Some(known) => *known = window,
+                None => self.windows.push(window),
+            }
+        }
         match info.status.as_deref() {
             Some("rejected") => {
                 self.limit_rejected = true;
-                self.retry_at = info
-                    .resets_at
-                    .and_then(|value| value.as_i64())
-                    .and_then(|secs| DateTime::from_timestamp(secs, 0));
+                self.retry_at = info.resets_at.as_ref().and_then(unix_time);
             }
             Some("allowed_warning") => tracing::info!(
                 rate_limit_type = info.rate_limit_type.as_deref().unwrap_or("unknown"),
-                utilization = info.utilization,
+                utilization = info.utilization.as_ref().and_then(|used| used.as_f64()),
                 "claude code usage warning"
             ),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The periods told by one event, as (kind, use, reset).
+    fn windows(info: &str) -> Vec<(UsageWindowKind, f64, i64)> {
+        let mut run = Run::default();
+        let line = format!(r#"{{"type":"rate_limit_event","rate_limit_info":{info}}}"#);
+        assert_eq!(run.push(&line), Step::Continue);
+        run.windows
+            .iter()
+            .map(|w| (w.kind, w.utilization, w.resets_at.timestamp()))
+            .collect()
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_read_is_left_out() {
+        use UsageWindowKind::{FiveHour, SevenDay};
+        for (info, expected) in [
+            (
+                r#"{"unifiedWindows":{"five_hour":{"utilization":0,"resetsAt":100},"seven_day":{"utilization":"0.5","resetsAt":200}}}"#,
+                vec![(FiveHour, 0.0, 100)],
+            ),
+            (
+                r#"{"unifiedWindows":{"five_hour":{"utilization":-0.1,"resetsAt":100},"seven_day":{"utilization":0.5,"resetsAt":200}}}"#,
+                vec![(SevenDay, 0.5, 200)],
+            ),
+            (
+                r#"{"unifiedWindows":{"five_hour":{"utilization":0.1},"seven_day":{"utilization":0.5,"resetsAt":"soon"}}}"#,
+                vec![],
+            ),
+            (
+                r#"{"unifiedWindows":{"seven_day_opus":{"utilization":0.1,"resetsAt":100},"five_hour":null}}"#,
+                vec![],
+            ),
+            (r#"{"unifiedWindows":[1]}"#, vec![]),
+            (r#"{"rateLimitType":"five_hour","resetsAt":100}"#, vec![]),
+            (
+                r#"{"rateLimitType":"overage","utilization":0.5,"resetsAt":100}"#,
+                vec![],
+            ),
+            (
+                r#"{"rateLimitType":"seven_day","utilization":0.5,"resetsAt":100}"#,
+                vec![(SevenDay, 0.5, 100)],
+            ),
+            // Both shapes: the one with every period wins.
+            (
+                r#"{"rateLimitType":"five_hour","utilization":0.9,"resetsAt":100,"unifiedWindows":{"five_hour":{"utilization":0.4,"resetsAt":200}}}"#,
+                vec![(FiveHour, 0.4, 200)],
+            ),
+        ] {
+            assert_eq!(windows(info), expected, "{info}");
+        }
+    }
+
+    /// What only informs never hides that the limit was reached.
+    #[test]
+    fn a_rejection_is_read_whatever_the_usage_holds() {
+        let mut run = Run::default();
+        run.push(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":100,"utilization":"full","unifiedWindows":"none"}}"#,
+        );
+        assert!(run.limit_rejected);
+        assert_eq!(run.retry_at.unwrap().timestamp(), 100);
+        assert!(run.windows.is_empty());
     }
 }

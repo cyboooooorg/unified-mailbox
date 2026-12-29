@@ -98,6 +98,13 @@ it('puts Home first', async () => {
 	]);
 });
 
+it('marks Home from Statistics, which has no entry of its own', async () => {
+	const screen = await open('/statistics', true);
+	const links = screen.getByRole('navigation').getByRole('link');
+	await expect.element(links.first()).toHaveAttribute('aria-current', 'true');
+	expect(links.elements()).toHaveLength(3);
+});
+
 it('marks Settings from a page under it', async () => {
 	const screen = await open('/settings/accounts/imap', true);
 	await expect

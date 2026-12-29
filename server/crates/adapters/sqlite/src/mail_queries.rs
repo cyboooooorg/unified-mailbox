@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use domain::{AccountId, EmailAddress, FolderPath, Location, MailId, Review, TagKey};
 use ports::{
     MailCounts, MailDetail, MailFolder, MailListPage, MailListQuery, MailPosition, MailQueries,
-    MailSummary, PREVIEW_MAX_CHARS, RepositoryError, TagCount, TagFilter,
+    MailSummary, PREVIEW_MAX_CHARS, RepositoryError, SenderCount, TagCount, TagFilter,
 };
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
@@ -143,6 +143,10 @@ fn push_filters(
                  ('refused', 'truncated', 'over_budget', 'rejected', 'failed')",
             );
     }
+    if let Some(sender) = &query.sender {
+        sql.push(" AND sender = ")
+            .push_bind(sender.as_str().to_owned());
+    }
     if let Some(since) = query.since {
         sql.push(" AND received_at >= ").push_bind(to_db(since));
     }
@@ -203,6 +207,24 @@ fn tag_counts_query<'a>(
         .push(LISTED);
     push_filters(&mut sql, query, folders);
     sql.push(" GROUP BY tag ORDER BY mails DESC, tag");
+    sql
+}
+
+/// The senders of what `query` lists. The name is read from the table, once
+/// for each sender kept: `id` is the one of the row `max` picks.
+fn senders_query<'a>(
+    query: &MailListQuery,
+    folders: &BTreeSet<(i64, String)>,
+) -> QueryBuilder<'a, Sqlite> {
+    let mut sql = QueryBuilder::new(
+        "SELECT sender, (SELECT sender_name FROM mails WHERE id = newest) AS name, mails \
+         FROM (SELECT sender, count(*) AS mails, id AS newest, max(received_at)",
+    );
+    sql.push(LISTED);
+    push_filters(&mut sql, query, folders);
+    sql.push(" AND sender IS NOT NULL GROUP BY sender ORDER BY mails DESC, sender LIMIT ")
+        .push_bind(i64::from(query.limit))
+        .push(") ORDER BY mails DESC, sender");
     sql
 }
 
@@ -381,6 +403,29 @@ impl MailQueries for Store {
             total: tags.iter().map(|tag| tag.count).sum(),
             tags,
         })
+    }
+
+    async fn senders(&self, query: &MailListQuery) -> Result<Vec<SenderCount>, RepositoryError> {
+        // One transaction: the folders and the mails tell the same moment.
+        let mut tx = self.read().begin().await.map_err(fail)?;
+        let folders = named_folders(&mut tx, query).await?;
+        let rows: Vec<(String, Option<String>, i64)> = senders_query(query, &folders)
+            .build_query_as()
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(fail)?;
+        tx.commit().await.map_err(fail)?;
+        Ok(rows
+            .into_iter()
+            // As in the list, an address that does not parse is no sender.
+            .filter_map(|(address, name, count)| {
+                Some(SenderCount {
+                    address: EmailAddress::parse(&address).ok()?,
+                    name: name.filter(|name| !name.trim().is_empty()),
+                    count: count as u64,
+                })
+            })
+            .collect())
     }
 
     async fn folders(&self) -> Result<Vec<MailFolder>, RepositoryError> {
@@ -868,14 +913,20 @@ mod tests {
                 &[("location", "'folder'"), ("folder_path", "'Clients/Acme'")],
                 &[("received_at", "'2026-12-08T10:00:00.000Z'")],
                 &[("location", "'archive'"), ("category", "'personal'")],
+                &[("sender", "'news@example.test'"), ("is_read", "0")],
+                &[("sender", "'news@example.test'"), ("location", "'junk'")],
             ],
         )
         .await;
         // Before every mail: a page from there is empty, the count is not.
         let before = Some(MailPosition {
-            received_at: at(0),
+            received_at: DateTime::UNIX_EPOCH,
             id: MailId::new(1),
         });
+        assert_eq!(
+            page(&store, MailListQuery { before, ..all() }).await.items,
+            []
+        );
         let queries = [
             all(),
             MailListQuery { before, ..all() },
@@ -921,6 +972,10 @@ mod tests {
                 ..all()
             },
             MailListQuery {
+                sender: Some(address("news@example.test")),
+                ..all()
+            },
+            MailListQuery {
                 since: Some(at(10)),
                 ..all()
             },
@@ -945,7 +1000,148 @@ mod tests {
             )
             .await;
             assert_eq!(counted.total, listed.total, "{query:?}");
+            // The senders are those of the same mails.
+            let mut expected = std::collections::BTreeMap::new();
+            let whole = MailListQuery {
+                before: None,
+                ..query.clone()
+            };
+            for mail in page(&store, whole).await.items {
+                if let Some(sender) = mail.sender {
+                    *expected.entry(sender.as_str().to_owned()).or_insert(0) += 1;
+                }
+            }
+            let senders: std::collections::BTreeMap<String, u64> = senders(&store, &query)
+                .await
+                .into_iter()
+                .map(|sender| (sender.address.as_str().to_owned(), sender.count))
+                .collect();
+            assert_eq!(senders, expected, "{query:?}");
         }
+    }
+
+    fn address(raw: &str) -> EmailAddress {
+        EmailAddress::parse(raw).unwrap()
+    }
+
+    async fn senders(store: &Store, query: &MailListQuery) -> Vec<SenderCount> {
+        store.senders(query).await.unwrap()
+    }
+
+    fn sender(raw: &str, name: Option<&str>, count: u64) -> SenderCount {
+        SenderCount {
+            address: address(raw),
+            name: name.map(str::to_owned),
+            count,
+        }
+    }
+
+    #[tokio::test]
+    async fn sender_keeps_only_the_mails_of_that_address() {
+        let (store, _dir, a) = one_account().await;
+        let [news, _, _] = mails(
+            &store,
+            a,
+            [
+                &[("sender", "'news@example.test'")],
+                &[("sender", "'other-news@example.test'")],
+                &[("sender", "NULL")],
+            ],
+        )
+        .await;
+        let query = MailListQuery {
+            sender: Some(address("News@Example.test")),
+            ..all()
+        };
+        assert_eq!(found(&store, query).await, [news]);
+    }
+
+    #[tokio::test]
+    async fn senders_go_most_mails_first_then_by_address_up_to_the_limit() {
+        let (store, _dir, a) = one_account().await;
+        mails(
+            &store,
+            a,
+            [
+                &[("sender", "'c@example.test'")],
+                &[("sender", "'b@example.test'")],
+                &[("sender", "'a@example.test'")],
+                &[("sender", "'c@example.test'")],
+                &[("sender", "NULL")],
+                &[("sender", "'not an address'")],
+            ],
+        )
+        .await;
+        let addresses = |found: Vec<SenderCount>| -> Vec<(String, u64)> {
+            found
+                .into_iter()
+                .map(|one| (one.address.as_str().to_owned(), one.count))
+                .collect()
+        };
+        let expected = [
+            ("c@example.test".to_owned(), 2),
+            ("a@example.test".to_owned(), 1),
+            ("b@example.test".to_owned(), 1),
+        ];
+        assert_eq!(addresses(senders(&store, &all()).await), expected);
+        let two = MailListQuery { limit: 2, ..all() };
+        assert_eq!(addresses(senders(&store, &two).await), expected[..2]);
+    }
+
+    /// Stored out of order: the newest is by reception, not by id, and only
+    /// among the mails that match.
+    #[tokio::test]
+    async fn a_sender_has_the_name_of_its_newest_mail_that_matches() {
+        let (store, _dir, a) = one_account().await;
+        let named = |name, at| {
+            [
+                ("sender", "'news@example.test'"),
+                ("sender_name", name),
+                ("received_at", at),
+            ]
+        };
+        mails(
+            &store,
+            a,
+            [
+                &named("'Middle'", "'2026-12-08T09:00:00.000Z'"),
+                &named("'Newest'", "'2026-12-08T11:00:00.000Z'"),
+                &named("'Oldest'", "'2026-12-08T08:00:00.000Z'"),
+                &[
+                    ("sender", "'blank@example.test'"),
+                    ("sender_name", "' '"),
+                    ("received_at", "'2026-12-08T09:00:00.000Z'"),
+                ],
+            ],
+        )
+        .await;
+        let until = |hour| MailListQuery {
+            until: Some(at(hour)),
+            ..all()
+        };
+        assert_eq!(
+            senders(&store, &until(12)).await,
+            [
+                sender("news@example.test", Some("Newest"), 3),
+                sender("blank@example.test", None, 1),
+            ]
+        );
+        assert_eq!(
+            senders(&store, &until(10)).await[0],
+            sender("news@example.test", Some("Middle"), 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_senders_of_an_account_being_removed_do_not_show() {
+        let (store, _dir, a) = one_account().await;
+        mails(&store, a, [&[("sender", "'news@example.test'")]]).await;
+        assert_eq!(senders(&store, &all()).await.len(), 1);
+        sqlx::query("UPDATE accounts SET removing_at = '2026-12-08T09:00:00.000Z'")
+            .execute(store.write())
+            .await
+            .unwrap();
+        assert_eq!(senders(&store, &all()).await, []);
     }
 
     #[tokio::test]
@@ -1224,6 +1420,7 @@ mod tests {
             phishing: true,
             tagged: true,
             sort_failed: true,
+            sender: Some(address("news@example.test")),
             since: Some(at(9)),
             until: Some(at(10)),
             before: Some(MailPosition {
@@ -1242,6 +1439,7 @@ mod tests {
                 (count_query(&query, &folders), false),
                 (tag_counts_query(&query, &folders), false),
                 (page_query(&query, &folders), true),
+                (senders_query(&query, &folders), true),
             ] {
                 let plan: Vec<(i64, i64, i64, String)> =
                     sqlx::query_as(&format!("EXPLAIN QUERY PLAN {}", sql.sql()))

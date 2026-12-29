@@ -37,7 +37,7 @@
 
 	// Only the screens that exist.
 	const items = $derived([
-		{ href: '/', label: m.home_title(), icon: House },
+		{ href: '/', label: m.home_title(), icon: House, owns: '/statistics' },
 		{ href: '/inbox', label: m.inbox_title(), icon: Inbox },
 		{ href: '/settings', label: m.settings_title(), icon: Settings }
 	]);

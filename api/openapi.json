@@ -1316,6 +1316,15 @@
             }
           },
           {
+            "name": "sender",
+            "in": "query",
+            "description": "Only the mails of this address, whatever the case.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "since",
             "in": "query",
             "description": "Received at or after this time (RFC 3339).",
@@ -1379,7 +1388,7 @@
             }
           },
           "422": {
-            "description": "Unknown location, malformed folder, tag, date or cursor, or `limit` outside 1..200",
+            "description": "Unknown location, malformed folder, tag, sender, date or cursor, or `limit` outside 1..200",
             "content": {
               "application/json": {
                 "schema": {
@@ -1527,6 +1536,15 @@
             }
           },
           {
+            "name": "sender",
+            "in": "query",
+            "description": "Only the mails of this address, whatever the case.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "since",
             "in": "query",
             "description": "Received at or after this time (RFC 3339).",
@@ -1670,6 +1688,226 @@
           },
           "422": {
             "description": "Malformed body, no mail, or more than 1,000",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mails/senders": {
+      "get": {
+        "summary": "Counts the mails that `GET /mails` lists for the same filters, on every\npage, by sender. `limit` is how many senders (`before` changes nothing);\nthe mails without a sender are left out.",
+        "operationId": "count_senders",
+        "parameters": [
+          {
+            "name": "location",
+            "in": "query",
+            "description": "Without a `location` nor a `folder`: every place but the trash, the\nsent mails and the junk.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/MailScopeDto"
+              }
+            }
+          },
+          {
+            "name": "folder",
+            "in": "query",
+            "description": "`<account id>:<path>`, as `GET /folders` gives them; subfolders are\nincluded, and the case is ignored.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "name": "account_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "format": "int64"
+              }
+            }
+          },
+          {
+            "name": "tag",
+            "in": "query",
+            "description": "Keys of tags.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "name": "untagged",
+            "in": "query",
+            "description": "The mails that have no tag.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "unread",
+            "in": "query",
+            "description": "Only the unread mails.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "locked",
+            "in": "query",
+            "description": "Only the locked mails.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "gone",
+            "in": "query",
+            "description": "Only the mails no longer found in their mailbox.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "hide_spam",
+            "in": "query",
+            "description": "Leaves out the mails tagged `spam` or flagged as phishing.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "phishing",
+            "in": "query",
+            "description": "Only the mails flagged as phishing.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "tagged",
+            "in": "query",
+            "description": "Only the mails that have a tag.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "sort_failed",
+            "in": "query",
+            "description": "Only the mails without a tag that could not be sorted: the\nclassifier refused or failed, or its budget was spent. A mail too\nold to be sorted is not one of them.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "sender",
+            "in": "query",
+            "description": "Only the mails of this address, whatever the case.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "description": "Received at or after this time (RFC 3339).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "description": "Received before this time (RFC 3339), excluded.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "The `next_before` of the previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 200; 50 when absent.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 200,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The senders with the most mails",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailSendersDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "As for `GET /mails`",
             "content": {
               "application/json": {
                 "schema": {
@@ -3360,16 +3598,27 @@
           "reached"
         ]
       },
+      "ClassifierEngineDto": {
+        "type": "string",
+        "description": "How the classifier is reached: the API, billed by the token, or the\nClaude Code CLI, billed to a subscription.",
+        "enum": [
+          "api",
+          "claude_code"
+        ]
+      },
       "ClassifierStatusDto": {
         "type": "object",
         "description": "This month's classifier spend and whether the classifier is paused.",
         "required": [
+          "engine",
+          "model",
           "month",
           "spent_nanodollars",
           "budget_nanodollars",
           "warned",
           "reached",
-          "paused_until"
+          "paused_until",
+          "usage"
         ],
         "properties": {
           "budget_nanodollars": {
@@ -3380,6 +3629,13 @@
             "format": "int64",
             "description": "Always present, `null` when the budget is unlimited.",
             "minimum": 0
+          },
+          "engine": {
+            "$ref": "#/components/schemas/ClassifierEngineDto"
+          },
+          "model": {
+            "type": "string",
+            "description": "The configured model, such as `claude-haiku-5-5`."
           },
           "month": {
             "type": "string",
@@ -3402,6 +3658,35 @@
             "format": "int64",
             "description": "What the API calls cost this month, in nanodollars (1e-9 USD).",
             "minimum": 0
+          },
+          "usage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "description": "The use of the subscription, as the last mail sorted told it.",
+                "required": [
+                  "observed_at",
+                  "windows"
+                ],
+                "properties": {
+                  "observed_at": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "windows": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/UsageWindowDto"
+                    },
+                    "description": "The periods still running, the shortest first; at least one."
+                  }
+                }
+              }
+            ],
+            "description": "Always present, `null` while unknown: with `api`, and with\n`claude_code` from a start of the server until a mail is sorted."
           },
           "warned": {
             "type": "boolean",
@@ -4473,6 +4758,22 @@
           "trash"
         ]
       },
+      "MailSendersDto": {
+        "type": "object",
+        "description": "Who sent the mails that match.",
+        "required": [
+          "senders"
+        ],
+        "properties": {
+          "senders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SenderCountDto"
+            },
+            "description": "Most mails first, then by address."
+          }
+        }
+      },
       "MailViewDto": {
         "type": "object",
         "description": "A mail ready to be shown as HTML.",
@@ -4775,6 +5076,32 @@
           }
         }
       },
+      "SenderCountDto": {
+        "type": "object",
+        "description": "The mails of one address.",
+        "required": [
+          "address",
+          "name",
+          "count"
+        ],
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The name on the newest of these mails; null when it has none."
+          }
+        }
+      },
       "SyncPausedDto": {
         "type": "object",
         "description": "The pause to set.",
@@ -5000,6 +5327,38 @@
         "enum": [
           "config",
           "user"
+        ]
+      },
+      "UsageWindowDto": {
+        "type": "object",
+        "description": "How much of one period's limit is used.",
+        "required": [
+          "window",
+          "utilization",
+          "resets_at"
+        ],
+        "properties": {
+          "resets_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "utilization": {
+            "type": "number",
+            "format": "double",
+            "description": "0 to 1, or more past the limit.",
+            "minimum": 0
+          },
+          "window": {
+            "$ref": "#/components/schemas/UsageWindowKindDto"
+          }
+        }
+      },
+      "UsageWindowKindDto": {
+        "type": "string",
+        "description": "A period a subscription limits the use of.",
+        "enum": [
+          "five_hour",
+          "seven_day"
         ]
       }
     },

@@ -1,6 +1,6 @@
 import { api } from '../api/app';
 import { events } from '../events/hub.svelte';
-import { grouped } from '../home/grouped';
+import { grouped } from '../status/grouped';
 import { UNREAD } from '../home/numbers';
 import { toQuery } from '../inbox/filters';
 import { createReloadSync } from '../status/sync';

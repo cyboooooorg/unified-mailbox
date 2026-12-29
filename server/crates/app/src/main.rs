@@ -120,7 +120,7 @@ async fn main() -> ExitCode {
             }
             let mut claude = claude.clone();
             claude.search_path = search_path(std::env::var("PATH"));
-            Arc::new(ClaudeCodeClassifier::new(claude)) as Arc<dyn Classifier>
+            Arc::new(ClaudeCodeClassifier::new(claude, clock.clone())) as Arc<dyn Classifier>
         }
     };
     let classifier = Arc::new(ClassifierGate::new(

@@ -55,6 +55,8 @@ pub struct MailListQuery {
     /// Only the mails without a tag that the classifier was asked about,
     /// or would have been within its budget.
     pub sort_failed: bool,
+    /// Only the mails of this address.
+    pub sender: Option<EmailAddress>,
     /// Received at or after.
     pub since: Option<DateTime<Utc>>,
     /// Received strictly before.
@@ -78,6 +80,7 @@ impl Default for MailListQuery {
             phishing: false,
             tagged: false,
             sort_failed: false,
+            sender: None,
             since: None,
             until: None,
             before: None,
@@ -154,6 +157,15 @@ pub struct MailCounts {
     pub tags: Vec<TagCount>,
 }
 
+/// How many mails one address sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SenderCount {
+    pub address: EmailAddress,
+    /// The name on the newest of these mails, when it has one.
+    pub name: Option<String>,
+    pub count: u64,
+}
+
 /// A user folder that holds at least one mail.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MailFolder {
@@ -169,6 +181,12 @@ pub trait MailQueries: Send + Sync {
     /// Counts what [`list`](Self::list) gives for the same query, over all
     /// its pages: `before` and `limit` change nothing.
     async fn counts(&self, query: &MailListQuery) -> Result<MailCounts, RepositoryError>;
+
+    /// Who sent what [`list`](Self::list) gives for the same query, over
+    /// all its pages: most mails first, then by address. At most `limit`
+    /// senders; `before` changes nothing. Leaves out the mails without a
+    /// sender.
+    async fn senders(&self, query: &MailListQuery) -> Result<Vec<SenderCount>, RepositoryError>;
 
     /// By account, then by path; the mails missing from their mailbox do
     /// not count.

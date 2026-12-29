@@ -3,7 +3,7 @@ import { render } from 'vitest-browser-svelte';
 import { inventedMails, mailCounts, mailPage, tags as defaultTags } from '../../e2e/mails';
 import type { components } from '../lib/api/schema';
 import type { TokenStore } from '../lib/auth/token-store';
-import { GROUP_MS } from '../lib/home/grouped';
+import { GROUP_MS } from '../lib/status/grouped';
 import { locale } from '../lib/i18n/locale.svelte';
 import '../lib/ui/tokens.css';
 import Page from './+page.svelte';
@@ -159,7 +159,9 @@ it('says that nothing is left, and shows no number at 0', async () => {
 	mails = [];
 	const screen = await render(Page);
 	await expect.element(screen.getByText('Nothing needs your attention.')).toBeVisible();
-	expect(screen.getByRole('link').elements()).toHaveLength(0);
+	// Only the way to the statistics.
+	const links = screen.getByRole('link').elements();
+	expect(links.map((link) => link.getAttribute('href'))).toEqual(['/statistics']);
 	expect(screen.getByRole('list').elements()).toHaveLength(0);
 	expect(screen.getByRole('heading').elements()).toHaveLength(1);
 });
@@ -208,7 +210,7 @@ it('shows the spam when nothing else was sorted', async () => {
 	only((mail) => mail.location === 'junk');
 	mails = mails.map((mail) => ({ ...mail, received_at: new Date().toISOString() }));
 	const screen = await render(Page);
-	await expect.element(screen.getByRole('link')).toHaveTextContent('1 spam mail set aside');
+	await expect.element(screen.getByRole('link').first()).toHaveTextContent('1 spam mail set aside');
 });
 
 it('leaves out what is to be read when no tag is', async () => {

@@ -224,6 +224,13 @@
 			{/if}
 		</section>
 	{/if}
+
+	{#if data.accounts.length > 0}
+		<a class="row end" href="/statistics">
+			<span class="grow">{m.statistics_title()}</span>
+			<ChevronRight size={17} aria-hidden="true" />
+		</a>
+	{/if}
 {:else if !failed}
 	<p class="mute" role="status">{m.home_loading()}</p>
 {/if}
@@ -358,6 +365,10 @@
 		display: block;
 		font-weight: 400;
 		overflow-wrap: anywhere;
+	}
+	.end {
+		margin-top: 2rem;
+		border-top: 1px solid var(--line);
 	}
 	section {
 		margin-top: 2rem;

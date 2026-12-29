@@ -4,10 +4,10 @@ use std::time::Duration;
 use application::sync::{GetSyncStatus, RequestResync, RequestSync, SetSyncPaused};
 use application::{
     AddTrustedSender, AuthenticateDevice, ClassifierStatus, ConnectWithPassword, CountMails,
-    CreatePairingCode, CreateTag, DeleteTag, Deps, DeviceIsActive, EffectiveMode, FinishConnect,
-    GetJob, GetLanguage, GetMail, ListAccounts, ListActiveJobs, ListAudit, ListDevices,
-    ListMailFolders, ListMails, ListTags, ListTrustedSenders, MarkManyRead, MarkRead, OpenMailView,
-    PairDevice, ReadMailImage, ReadMailView, ReconnectWithPassword, RemoveAccount,
+    CountSenders, CreatePairingCode, CreateTag, DeleteTag, Deps, DeviceIsActive, EffectiveMode,
+    FinishConnect, GetJob, GetLanguage, GetMail, ListAccounts, ListActiveJobs, ListAudit,
+    ListDevices, ListMailFolders, ListMails, ListTags, ListTrustedSenders, MarkManyRead, MarkRead,
+    OpenMailView, PairDevice, ReadMailImage, ReadMailView, ReconnectWithPassword, RemoveAccount,
     RemoveTrustedSender, RevokeDevice, SetHistory, SetLanguage, SetMode, StartConnect,
     StartReconnect, SubscribeEvents, UpdateTag,
 };
@@ -35,6 +35,7 @@ pub struct AppState {
     pub list_audit: Arc<ListAudit>,
     pub list_mails: Arc<ListMails>,
     pub count_mails: Arc<CountMails>,
+    pub count_senders: Arc<CountSenders>,
     pub get_mail: Arc<GetMail>,
     pub open_mail_view: Arc<OpenMailView>,
     pub read_mail_view: Arc<ReadMailView>,
@@ -87,6 +88,7 @@ impl AppState {
             list_audit: Arc::new(ListAudit::new(deps.clone())),
             list_mails: Arc::new(ListMails::new(deps.clone())),
             count_mails: Arc::new(CountMails::new(deps.clone())),
+            count_senders: Arc::new(CountSenders::new(deps.clone())),
             get_mail: Arc::new(GetMail::new(deps.clone())),
             open_mail_view: Arc::new(OpenMailView::new(deps.clone())),
             read_mail_view: Arc::new(ReadMailView::new(deps.clone())),

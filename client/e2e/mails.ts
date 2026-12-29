@@ -134,10 +134,12 @@ export const folders: Schemas['MailFoldersDto'] = {
 	]
 };
 
-/** The filters of `GET /mails` the tests need: not the folders, nor the accounts. */
+/** The filters of `GET /mails` the tests need: not the folders. */
 function matching(mails: Mail[], query: URLSearchParams): Mail[] {
 	const tag = query.getAll('tag');
 	const places = query.getAll('location');
+	const accounts = query.getAll('account_id');
+	const sender = query.get('sender');
 	const asks = (name: string) => query.get(name) === 'true';
 	const since = query.get('since');
 	const until = query.get('until');
@@ -146,12 +148,15 @@ function matching(mails: Mail[], query: URLSearchParams): Mail[] {
 			(places.length === 0
 				? !['junk', 'sent', 'trash'].includes(mail.location)
 				: places.includes(mail.location)) &&
+			(accounts.length === 0 || accounts.includes(String(mail.account_id))) &&
+			(sender === null || mail.sender === sender) &&
 			(!asks('hide_spam') || (mail.tag !== 'spam' && !mail.is_phishing)) &&
 			(!asks('unread') || mail.is_read === false) &&
 			(!asks('phishing') || mail.is_phishing) &&
 			(!asks('tagged') || mail.tag !== null) &&
 			(!asks('sort_failed') || (!mail.sorted && !mail.sent)) &&
-			(tag.length === 0 || (mail.tag !== null && tag.includes(mail.tag))) &&
+			((tag.length === 0 && !asks('untagged')) ||
+				(mail.tag === null ? asks('untagged') : tag.includes(mail.tag))) &&
 			(since === null || new Date(mail.received_at) >= new Date(since)) &&
 			(until === null || new Date(mail.received_at) < new Date(until))
 	);
@@ -177,4 +182,20 @@ export function mailCounts(mails: Mail[], query: URLSearchParams): Schemas['Mail
 		total: kept.length,
 		tags: counted.sort((a, b) => b.count - a.count || ((a.tag ?? '') < (b.tag ?? '') ? -1 : 1))
 	};
+}
+
+/** `GET /mails/senders`: most mails first, then by address. */
+export function mailSenders(mails: Mail[], query: URLSearchParams): Schemas['MailSendersDto'] {
+	const bySender = new Map<string, Schemas['SenderCountDto']>();
+	// Newest first: the first name met is the one of the newest mail.
+	for (const { sender, sender_name } of matching(mails, query)) {
+		if (!sender) continue;
+		const known = bySender.get(sender);
+		if (known) known.count++;
+		else bySender.set(sender, { address: sender, name: sender_name ?? null, count: 1 });
+	}
+	const senders = [...bySender.values()].sort(
+		(a, b) => b.count - a.count || (a.address < b.address ? -1 : 1)
+	);
+	return { senders: senders.slice(0, Number(query.get('limit') ?? 50)) };
 }

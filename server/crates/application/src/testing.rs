@@ -440,6 +440,7 @@ impl EventBus for RecordingBus {
 pub struct InMemoryMailQueries {
     page: Mutex<ports::MailListPage>,
     counts: Mutex<ports::MailCounts>,
+    senders: Mutex<Vec<ports::SenderCount>>,
     folders: Mutex<Vec<ports::MailFolder>>,
     queries: Mutex<Vec<ports::MailListQuery>>,
     details: Mutex<Vec<ports::MailDetail>>,
@@ -459,6 +460,11 @@ impl InMemoryMailQueries {
     /// What every later `counts` returns.
     pub fn set_counts(&self, counts: ports::MailCounts) {
         *self.counts.lock().unwrap() = counts;
+    }
+
+    /// What every later `senders` returns.
+    pub fn set_senders(&self, senders: Vec<ports::SenderCount>) {
+        *self.senders.lock().unwrap() = senders;
     }
 
     /// The folders every later `folders` returns.
@@ -511,6 +517,14 @@ impl ports::MailQueries for InMemoryMailQueries {
     ) -> Result<ports::MailCounts, RepositoryError> {
         self.queries.lock().unwrap().push(query.clone());
         Ok(self.counts.lock().unwrap().clone())
+    }
+
+    async fn senders(
+        &self,
+        query: &ports::MailListQuery,
+    ) -> Result<Vec<ports::SenderCount>, RepositoryError> {
+        self.queries.lock().unwrap().push(query.clone());
+        Ok(self.senders.lock().unwrap().clone())
     }
 
     async fn folders(&self) -> Result<Vec<ports::MailFolder>, RepositoryError> {
@@ -1264,6 +1278,7 @@ type ClassifierResult = Result<ClassifierOutcome, ClassifierError>;
 pub struct ScriptedClassifier {
     results: Mutex<VecDeque<ClassifierResult>>,
     requests: Mutex<Vec<ClassifyRequest>>,
+    usage: Mutex<Option<ports::SubscriptionUsage>>,
 }
 
 impl ScriptedClassifier {
@@ -1274,6 +1289,11 @@ impl ScriptedClassifier {
     /// Queues the result of a later call.
     pub fn push(&self, result: ClassifierResult) {
         self.results.lock().unwrap().push_back(result);
+    }
+
+    /// What every later `subscription_usage` returns.
+    pub fn set_usage(&self, usage: ports::SubscriptionUsage) {
+        *self.usage.lock().unwrap() = Some(usage);
     }
 
     /// The requests received so far, in order.
@@ -1291,6 +1311,10 @@ impl Classifier for ScriptedClassifier {
                 detail: "no scripted result".to_owned(),
             })
         })
+    }
+
+    fn subscription_usage(&self) -> Option<ports::SubscriptionUsage> {
+        self.usage.lock().unwrap().clone()
     }
 }
 

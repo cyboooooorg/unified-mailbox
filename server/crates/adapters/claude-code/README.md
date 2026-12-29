@@ -15,6 +15,7 @@ and no environment variable.
 
 ```rust
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use claude_code::{
     ClaudeCodeClassifier, ClaudeCodeConfig, ClaudeModel, DEFAULT_PROGRAM, DEFAULT_TIMEOUT,
@@ -23,7 +24,7 @@ use claude_code::{
 use classifier_prompt::MaxBodyChars;
 use ports::Secret;
 
-let classifier = ClaudeCodeClassifier::new(ClaudeCodeConfig {
+let config = ClaudeCodeConfig {
     token: Some(Secret::new("invented-token".into())),
     program: PathBuf::from(DEFAULT_PROGRAM),
     model: ClaudeModel::DEFAULT,
@@ -32,10 +33,18 @@ let classifier = ClaudeCodeClassifier::new(ClaudeCodeConfig {
     home: PathBuf::from("/var/lib/unified-mailbox/claude"),
     search_path: Some("/usr/local/bin:/usr/bin:/bin".into()),
     timeout: DEFAULT_TIMEOUT,
-});
+};
+// `clock` is an `Arc<dyn ports::Clock>`: it dates the use of the subscription.
+let classifier = ClaudeCodeClassifier::new(config, Arc::clone(&clock));
 // `classifier` implements `ports::Classifier`; `Debug` shows the model
 // and effort only.
 ```
+
+`subscription_usage` gives the use of the subscription over 5 hours and
+7 days, read from the `rate_limit_event` lines of each run (their
+`unifiedWindows`, or the single period older versions name). It is kept in
+memory only: unknown until a mail is classified. A line that cannot be read
+changes nothing.
 
 `ClaudeModel` and `Effort` live in `classifier-prompt`, shared with
 `claude-api`; `claude-code` uses them and re-exports them.
