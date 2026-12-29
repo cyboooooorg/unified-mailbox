@@ -12,6 +12,7 @@
 	import type { Choice, Mail, Switch } from '../../lib/inbox/list.svelte';
 	import Splitter from '../../lib/inbox/Splitter.svelte';
 	import { mayCorrect, type Correctable } from '../../lib/moves/corrections';
+	import type { Countable } from '../../lib/moves/left-out';
 	import { LOCK_KEY, type Lockable } from '../../lib/moves/locks';
 	import { MUTE_KEY } from '../../lib/moves/mutes';
 	import {
@@ -75,6 +76,7 @@
 		setRead(id: number, read: boolean): Promise<void>;
 		setTag(mail: Correctable, tag: string): void;
 		setPhishing(mail: Correctable, phishing: boolean): void;
+		setLeftOut(asked: Countable[], leftOut: boolean): void;
 		confirm(mails: Correctable[]): void;
 		learn(mail: Pick<Mail, 'id' | Switch>, since: number): void;
 		stamp(): number;
@@ -280,6 +282,10 @@
 					onconfirm={() => {
 						const mail = opened();
 						if (mail) list?.confirm([mail]);
+					}}
+					onleaveout={(leftOut: boolean) => {
+						const mail = opened();
+						if (mail) list?.setLeftOut([mail], leftOut);
 					}}
 					onkey={readerKey}
 				/>

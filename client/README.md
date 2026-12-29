@@ -175,6 +175,12 @@ navigation.
   legend and the text version: the user picks the colours of the tags, which may
   look alike, and a finger opens no tooltip.
 - **Senders.** Their address is always shown: a name proves nothing.
+- **Mails left out.** The numbers of the received mails and of the senders leave out
+  the mails the user left out of the statistics (see Inbox). "Include the 12 mails
+  left out" counts them again; the box shows only when the last 30 days have some.
+  The choice is kept on the device (`src/lib/statistics/included.ts`). While they
+  are out, the links carry `statistics=counted`, so that a list has as many mails
+  as its number. "Archive all" takes them all the same.
 - **Claude.** What the month cost in dollars, or how much of the subscription is
   used, which the server knows only once a mail was sorted since its start.
 - **Archive all**, beside each of the top senders (`ArchiveAll.svelte`), before the
@@ -211,6 +217,7 @@ navigation.
   | `tag`, `untagged`          | the key of a tag; `1` for mails without a tag                                   |
   | `account`                  | an account id                                                                   |
   | `sender`                   | one exact address                                                               |
+  | `statistics`               | `counted`, or `left-out` for the mails left out of the statistics               |
   | `date`, or `from` and `to` | `today`, `2d`, `7d`, `30d`; days such as `2026-12-24`, both included            |
   | `spam`                     | `shown`                                                                         |
 
@@ -271,6 +278,14 @@ navigation.
   mails it says it changed. A mail that the filters no longer show leaves the
   list, unless it is open: the row kept for it then follows what the reader reads
   (`list.learn`).
+- **Leaving out of the statistics.** "Leave out of statistics" or "Count in
+  statistics" is in the "…" menu of the open mail and of the selection, without a
+  key. A selection leaves out as long as one of its mails is counted; the mails of
+  the sent folder, which no number counts, are left alone
+  (`src/lib/moves/left-out.ts`). The open mail says it, its row does not. The
+  "Statistics" filter (`statistics=counted` or `statistics=left-out`) finds them
+  again. As for "Confirm spam", the server says which mails changed, and Undo is
+  for those only (`sendSome` in `MailList.svelte`).
 - **Keyboard.** `j`, `k`, the arrows, `Enter`, `o`, `x`, `u`, `e` (archive), `#`
   or `Delete` (trash), `!` (spam), `i` (inbox), `v` (lock), `m` (mute the
   conversation), `l` (the tags of the open mail), `z` (undo), `Escape` and `?` work while the focus is in the

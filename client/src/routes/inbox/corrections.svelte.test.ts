@@ -14,7 +14,10 @@ type Mail = Schemas['MailDto'];
 interface Asked {
 	params?: { path: { id: number }; query?: Record<string, string | number | boolean | string[]> };
 	body?: Partial<
-		Schemas['CorrectTagRequest'] & Schemas['FlagPhishingRequest'] & Schemas['ConfirmSpamRequest']
+		Schemas['CorrectTagRequest'] &
+			Schemas['FlagPhishingRequest'] &
+			Schemas['ConfirmSpamRequest'] &
+			Schemas['LeaveOutRequest']
 	>;
 }
 
@@ -80,6 +83,15 @@ async function apply(path: string, { params, body = {} }: Asked) {
 		change(changed, { spam_confirmed: confirmed });
 		return answer({ changed });
 	}
+	if (path.endsWith('/leave-out')) {
+		const { ids = [], left_out = true } = body;
+		const changed = mails
+			.filter((mail) => ids.includes(mail.id) && mail.location !== 'sent')
+			.filter((mail) => mail.left_out !== left_out)
+			.map((mail) => mail.id);
+		change(changed, { left_out });
+		return answer({ changed });
+	}
 	const { tag: before, is_phishing } = mails.find((mail) => mail.id === id)!;
 	if (path.endsWith('/phishing')) {
 		change([id], { is_phishing: body.phishing });
@@ -101,7 +113,7 @@ beforeEach(async () => {
 	mocks.goto.mockReset().mockImplementation(app.navigate);
 	back = vi.spyOn(history, 'back').mockImplementation(app.back);
 	const write = (path: string, asked: Asked) => {
-		if (/\/(tag|phishing|confirm-spam)$/.test(path)) return correct(path, asked);
+		if (/\/(tag|phishing|confirm-spam|leave-out)$/.test(path)) return correct(path, asked);
 		if (path.endsWith('/lock')) {
 			change([asked.params!.path.id], asked.body as Partial<Mail>);
 			return Promise.resolve(answer({ mailbox: 'written' }));
@@ -154,11 +166,15 @@ async function reading(id: number, search = '?') {
 	await expect.element(filed()).toBeVisible();
 	return screen;
 }
+/** A menu acts in a task of its own, once closed: an Undo sent before would be of the action before. */
+async function acted(chosen: ReturnType<typeof item>) {
+	await expect.element(chosen).not.toBeInTheDocument();
+	await new Promise((done) => setTimeout(done));
+}
 async function choose(name: string) {
 	await filed().click();
 	await tag(name).click();
-	// The click may be handled after it returns: an Undo sent now would be of the action before.
-	await expect.element(tag(name)).not.toBeInTheDocument();
+	await acted(tag(name));
 }
 
 describe('the tag', () => {
@@ -719,6 +735,202 @@ describe('confirming spam', () => {
 		await vi.waitFor(() => expect(said()).toBe('1 mail could not be confirmed as spam.'));
 		expect(messages.current?.undo).toBeUndefined();
 		await expect.element(reader().getByText('Confirmed by you.')).not.toBeInTheDocument();
+	});
+});
+
+describe('the statistics', () => {
+	const fact = () => reader().getByText('Left out of the statistics.');
+	const LEAVE = 'Leave out of statistics';
+	const COUNT = 'Count in statistics';
+	const failed = 'The statistics could not be changed for 1 mail.';
+	async function pick(name: string) {
+		await more(reader());
+		await item(name).click();
+		await acted(item(name));
+	}
+
+	it('leave out the open mail, and Undo counts it again', async () => {
+		await reading(1000);
+		await pick(LEAVE);
+		await expect.element(fact()).toBeVisible();
+		expect(said()).toBe('Left out of the statistics.');
+		await vi.waitFor(() => expect(mails[0].left_out).toBe(true));
+		messages.undo();
+		await expect.element(fact()).not.toBeInTheDocument();
+		await vi.waitFor(() =>
+			expect(sent).toEqual([
+				['leave-out', { ids: [1000], left_out: true }],
+				['leave-out', { ids: [1000], left_out: false }]
+			])
+		);
+		await vi.waitFor(() => expect(said()).toBe('Action undone.'));
+	});
+
+	it('count again a mail left out', async () => {
+		change([1000], { left_out: true });
+		await reading(1000);
+		await pick(COUNT);
+		await expect.element(fact()).not.toBeInTheDocument();
+		expect(said()).toBe('Counted in the statistics again.');
+		await vi.waitFor(() => expect(mails[0].left_out).toBe(false));
+	});
+
+	it('leave out those of a mixed selection still counted, and Undo only those', async () => {
+		change([999], { left_out: true });
+		app.arrive('');
+		const screen = await render(Page);
+		await expect.element(row(2)).toBeVisible();
+		await screen.getByRole('button', { name: 'Select' }).click();
+		for (const at of [0, 1, 2]) await row(at).click();
+		const [first, , third] = ids();
+		// Left out elsewhere meanwhile.
+		change([third], { left_out: true });
+		await more(screen.getByRole('toolbar'));
+		await item(LEAVE).click();
+		await vi.waitFor(() => expect(said()).toBe('Left out of the statistics.'));
+		await expect.element(screen.getByRole('toolbar')).not.toBeInTheDocument();
+		messages.undo();
+		await vi.waitFor(() =>
+			expect(sent).toEqual([
+				['leave-out', { ids: [first, third], left_out: true }],
+				['leave-out', { ids: [first], left_out: false }]
+			])
+		);
+	});
+
+	it('count again a selection where every mail is left out', async () => {
+		change([1000, 999], { left_out: true });
+		app.arrive('');
+		const screen = await render(Page);
+		await expect.element(row(1)).toBeVisible();
+		await screen.getByRole('button', { name: 'Select' }).click();
+		for (const at of [0, 1]) await row(at).click();
+		await more(screen.getByRole('toolbar'));
+		await item(COUNT).click();
+		await vi.waitFor(() =>
+			expect(sent).toEqual([['leave-out', { ids: [1000, 999], left_out: false }]])
+		);
+		expect(said()).toBe('2 mails counted in the statistics again.');
+	});
+
+	it('are as they were when the server refuses, without Undo', async () => {
+		await reading(1000);
+		refused = true;
+		mocks.get.mockResolvedValue(answer(undefined, 503));
+		await pick(LEAVE);
+		await vi.waitFor(() => expect(said()).toBe(failed));
+		expect(messages.current?.undo).toBeUndefined();
+		await expect.element(fact()).not.toBeInTheDocument();
+	});
+
+	it('stay left out when the server refuses to count again', async () => {
+		change([1000], { left_out: true });
+		await reading(1000);
+		refused = true;
+		mocks.get.mockResolvedValue(answer(undefined, 503));
+		await pick(COUNT);
+		await vi.waitFor(() => expect(said()).toBe(failed));
+		await expect.element(fact()).toBeVisible();
+	});
+
+	it('say that Undo was refused', async () => {
+		await reading(1000);
+		await pick(LEAVE);
+		await vi.waitFor(() => expect(mails[0].left_out).toBe(true));
+		refused = true;
+		mocks.get.mockResolvedValue(answer(undefined, 503));
+		messages.undo();
+		await vi.waitFor(() => expect(said()).toBe(failed));
+		await expect.element(fact()).toBeVisible();
+	});
+
+	it('are as the server has them once two quick choices are refused', async () => {
+		await reading(1000);
+		mocks.get.mockResolvedValue(answer(undefined, 503));
+		held = [];
+		refused = true;
+		await pick(LEAVE);
+		await vi.waitFor(() => expect(held).toHaveLength(1));
+		await pick(COUNT);
+		held[0]();
+		await vi.waitFor(() => expect(held).toHaveLength(2));
+		held[1]();
+		await vi.waitFor(() => expect(said()).toBe(failed));
+		await more(reader());
+		await expect.element(item(LEAVE)).toBeVisible();
+		await expect.element(fact()).not.toBeInTheDocument();
+	});
+
+	it('keep the second of two quick choices when the first is refused', async () => {
+		await reading(1000);
+		mocks.get.mockResolvedValue(answer(undefined, 503));
+		held = [];
+		await pick(LEAVE);
+		await vi.waitFor(() => expect(held).toHaveLength(1));
+		await pick(COUNT);
+		await pick(LEAVE);
+		refused = true;
+		held[0]();
+		await vi.waitFor(() => expect(held).toHaveLength(2));
+		await expect.element(fact()).toBeVisible();
+		refused = false;
+		held[1]();
+		await vi.waitFor(() => expect(held).toHaveLength(3));
+		held[2]();
+		await vi.waitFor(() => expect(mails[0].left_out).toBe(true));
+		await expect.element(fact()).toBeVisible();
+		expect(sent.map((one) => (one as [string, { left_out: boolean }])[1].left_out)).toEqual([
+			true,
+			false,
+			true
+		]);
+	});
+
+	it('answered once the inbox was left, open and close nothing', async () => {
+		const screen = await reading(1000);
+		held = [];
+		await pick(LEAVE);
+		await vi.waitFor(() => expect(held).toHaveLength(1));
+		await screen.unmount();
+		mocks.goto.mockClear();
+		held[0]();
+		held = null;
+		messages.undo();
+		await vi.waitFor(() => expect(sent).toHaveLength(2));
+		await vi.waitFor(() => expect(mails[0].left_out).toBe(false));
+		expect(mocks.goto).not.toHaveBeenCalled();
+		expect(back).not.toHaveBeenCalled();
+	});
+
+	it('are a filter of the panel', async () => {
+		change([999], { left_out: true });
+		app.arrive('');
+		const screen = await render(Page);
+		await expect.element(row(0)).toBeVisible();
+		await screen.getByRole('button', { name: 'Filters' }).click();
+		const select = screen.getByRole('dialog').getByRole('combobox', { name: 'Statistics' });
+		await expect.element(select).toHaveValue('all');
+		await userEvent.selectOptions(select, 'left-out');
+		expect(mocks.goto.mock.lastCall?.[0]).toBe('/inbox?statistics=left-out');
+		await vi.waitFor(() => expect(ids()).toEqual([999]));
+		await userEvent.selectOptions(select, 'counted');
+		await vi.waitFor(() => expect(ids()).toContain(1000));
+		expect(ids()).not.toContain(999);
+		await userEvent.selectOptions(select, 'all');
+		expect(mocks.goto.mock.lastCall?.[0]).toBe('/inbox');
+	});
+
+	it.each([
+		['counted', 'Counted in statistics', 1000],
+		['left-out', 'Left out of statistics', 999]
+	])('narrow the list from the address: %s', async (statistics, name, first) => {
+		app.arrive(`?statistics=${statistics}`);
+		change([999], { left_out: true });
+		const screen = await render(Page);
+		await vi.waitFor(() => expect(ids()[0]).toBe(first));
+		expect(ids().includes(999)).toBe(first === 999);
+		await screen.getByRole('button', { name: `Remove the filter ${name}` }).click();
+		expect(mocks.goto.mock.lastCall?.[0]).toBe('/inbox');
 	});
 });
 

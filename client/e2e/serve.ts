@@ -166,6 +166,9 @@ export async function serve(
 		throw new Error(`${directory} has no index.html: build it first`);
 	}
 	const streams = new Set<ServerResponse>();
+	const publish = (event: Schemas['EventDto']) => {
+		for (const stream of streams) stream.write(`data: ${JSON.stringify(event)}\n\n`);
+	};
 	// Each server has its own mails: the tests mark them.
 	let mails = inventedMails(Date.now());
 	let failing = false;
@@ -253,6 +256,16 @@ export async function serve(
 				changed.includes(mail.id) ? { ...mail, spam_confirmed: confirmed } : mail
 			);
 			return [200, { changed } satisfies Schemas['SpamConfirmedDto']];
+		},
+		'POST /api/v1/mails/leave-out': (body) => {
+			const { ids, left_out } = body as Schemas['LeaveOutRequest'];
+			const changed = mails
+				.filter((mail) => ids.includes(mail.id) && mail.location !== 'sent')
+				.filter((mail) => mail.left_out !== left_out)
+				.map((mail) => mail.id);
+			mails = mails.map((mail) => (changed.includes(mail.id) ? { ...mail, left_out } : mail));
+			if (changed.length > 0) publish({ type: 'mails_changed' });
+			return [200, { changed } satisfies Schemas['LeftOutDto']];
 		},
 		'GET /api/v1/jobs/20': () => [200, markJob],
 		'POST /api/v1/mails/move': (body) => {
@@ -419,9 +432,7 @@ export async function serve(
 			mails = [{ ...mails[1], id, subject, received_at: new Date().toISOString() }, ...mails];
 		},
 		/** Sends an event to every open stream. */
-		publish: (event) => {
-			for (const stream of streams) stream.write(`data: ${JSON.stringify(event)}\n\n`);
-		},
+		publish,
 		close: () =>
 			new Promise((resolve) => {
 				server.close(() => resolve());

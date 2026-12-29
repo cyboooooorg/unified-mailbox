@@ -88,12 +88,11 @@ export function createReloadSync<T>(
 		inFlight++;
 		const data = await attempt(fetcher);
 		inFlight--;
-		if (id === latest) {
-			set(data ? { data, failed: false } : { ...state, failed: true });
-			if (stale) {
-				stale = false;
-				return load();
-			}
+		if (id === latest) set(data ? { data, failed: false } : { ...state, failed: true });
+		// An older request may end last: the change announced meanwhile counts all the same.
+		if (stale && (id === latest || inFlight === 0)) {
+			stale = false;
+			return load();
 		}
 	}
 

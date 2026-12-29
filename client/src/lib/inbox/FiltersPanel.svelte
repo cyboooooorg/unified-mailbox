@@ -15,11 +15,13 @@
 		sameFolder,
 		START,
 		STATES,
+		STATISTICS,
 		type Filters,
 		type Folder,
+		type InStatistics,
 		type RelativePeriod
 	} from './filters';
-	import { PLACE_NAMES, STATE_NAMES, tagName } from './names';
+	import { PLACE_NAMES, STATE_NAMES, STATISTICS_NAMES, tagName } from './names';
 
 	type Schemas = components['schemas'];
 
@@ -210,6 +212,21 @@
 					/>
 				</div>
 			{/if}
+		</fieldset>
+
+		<fieldset>
+			<legend>{m.filters_statistics()}</legend>
+			<Select
+				label={m.filters_statistics()}
+				hideLabel
+				value={filters.statistics ?? 'all'}
+				options={[
+					{ value: 'all' as const, label: m.filters_statistics_all() },
+					...STATISTICS.map((value) => ({ value, label: STATISTICS_NAMES[value]() }))
+				]}
+				onchange={(value: InStatistics | 'all') =>
+					set({ statistics: value === 'all' ? null : value })}
+			/>
 		</fieldset>
 
 		<fieldset>

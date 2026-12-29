@@ -153,6 +153,7 @@ function matching(mails: Mail[], query: URLSearchParams): Mail[] {
 				: places.includes(mail.location)) &&
 			(accounts.length === 0 || accounts.includes(String(mail.account_id))) &&
 			(sender === null || mail.sender === sender) &&
+			(query.get('left_out') === null || String(mail.left_out) === query.get('left_out')) &&
 			(!asks('hide_spam') || (mail.tag !== 'spam' && !mail.is_phishing)) &&
 			(!asks('unread') || mail.is_read === false) &&
 			(!asks('locked') || mail.locked) &&

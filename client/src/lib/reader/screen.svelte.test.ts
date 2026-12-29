@@ -70,6 +70,7 @@ const onkey = vi.fn();
 const ontag = vi.fn();
 const onphishing = vi.fn();
 const onconfirm = vi.fn();
+const onleaveout = vi.fn();
 
 /** A document with the head the server writes. */
 const DOCUMENT = URL.createObjectURL(
@@ -86,7 +87,7 @@ beforeEach(async () => {
 	answer = { facts: facts(), view: view() };
 	onclose.mockReset();
 	onmark.mockReset();
-	for (const one of [ontag, onphishing, onconfirm]) one.mockReset();
+	for (const one of [ontag, onphishing, onconfirm, onleaveout]) one.mockReset();
 	messages.hide();
 	locale.set('en');
 	await browser.viewport(1100, 800);
@@ -119,6 +120,7 @@ async function read(pending?: 'facts' | 'view', known: typeof tags = []) {
 		ontag,
 		onphishing,
 		onconfirm,
+		onleaveout,
 		onclose,
 		onmark,
 		onlock: vi.fn(),
@@ -284,7 +286,7 @@ describe('the facts', () => {
 	}
 
 	it('are always in the same order', async () => {
-		await shown({ locked: true, muted: true });
+		await shown({ locked: true, muted: true, left_out: true });
 		expect(labels()).toEqual([
 			'From',
 			'Received',
@@ -292,8 +294,10 @@ describe('the facts', () => {
 			'Why',
 			'Summary',
 			'Lock',
-			'Conversation'
+			'Conversation',
+			'Statistics'
 		]);
+		expect(fact('Statistics')).toBe('Left out of the statistics.');
 		expect(fact('From')).toContain('Ann Invented');
 		expect(fact('From')).toContain('ann@example.com');
 		expect(fact('From')).toContain('Verified sender');
@@ -742,6 +746,22 @@ describe('correcting', () => {
 		await more();
 		await item('Change tag').click();
 		await expect.element(choice('Work')).toBeVisible();
+	});
+
+	it('leaves out of the statistics, or counts again, whatever the mail but a sent one', async () => {
+		answer.facts = facts({ gone: true });
+		const { reader } = await read(undefined, tags);
+		expect(labels()).not.toContain('Statistics');
+		await more();
+		await item('Leave out of statistics').click();
+		await vi.waitFor(() => expect(onleaveout).toHaveBeenLastCalledWith(true));
+		reader.correct({ left_out: true });
+		await more();
+		await item('Count in statistics').click();
+		await vi.waitFor(() => expect(onleaveout).toHaveBeenLastCalledWith(false));
+		reader.setPlace({ location: 'sent', folder_path: null });
+		await more();
+		await expect.element(item('Leave out of statistics')).toHaveAttribute('aria-disabled', 'true');
 	});
 
 	it('confirms a spam of the junk only, once', async () => {

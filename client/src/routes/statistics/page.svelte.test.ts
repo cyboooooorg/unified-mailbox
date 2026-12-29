@@ -33,6 +33,8 @@ vi.mock('../../lib/events/hub.svelte', async (original) => {
 	return { events };
 });
 
+/** Where the choice of the switch is kept. */
+const KEPT = 'unified-mailbox.statistics-left-out';
 const NOW = new Date(2026, 11, 29, 12, 0);
 const at = (day: number, hour = 9) => new Date(2026, 11, day, hour).toISOString();
 
@@ -89,6 +91,7 @@ beforeEach(() => {
 	failing = null;
 	archivable = 3;
 	job = {};
+	localStorage.removeItem(KEPT);
 	while (messages.current) messages.hide();
 	mocks.post.mockReset().mockImplementation((path: string) =>
 		Promise.resolve({
@@ -271,6 +274,143 @@ it('names the senders, their address always there, and asks for ten', async () =
 	expect(mocks.get).toHaveBeenCalledWith('/api/v1/mails/senders', {
 		// eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- the matcher is untyped
 		params: { query: expect.objectContaining({ limit: 10, hide_spam: true }) }
+	});
+});
+
+describe('the mails left out', () => {
+	const SENDERS = 'Top senders, last 30 days';
+	const include = (screen: Screen) => screen.getByRole('checkbox', { name: /^Include the/ });
+	/** One of each: today at work, this month, a spam, and one too old. */
+	const leaveOut = () => {
+		for (const one of mails) one.sender_name = null;
+		mails[0].left_out = true;
+		mails[5].left_out = true;
+		mails[4].left_out = true;
+		mails.push(mail({ received_at: new Date(2026, 9, 1).toISOString(), left_out: true }));
+	};
+
+	it('are counted only once included, each link as its number', async () => {
+		leaveOut();
+		const screen = await render(Page);
+		await expect.element(include(screen)).toHaveAccessibleName('Include the 2 mails left out');
+		await expect.element(include(screen)).not.toBeChecked();
+		const total = (count: number) => screen.getByRole('link', { name: `${count} mails` });
+		const today = screen.getByRole('button', { name: /^Today/ });
+		await expect
+			.element(total(3))
+			.toHaveAttribute('href', '/inbox?in=everywhere&statistics=counted&date=7d');
+		await expect.element(today).toHaveAccessibleName(/1 mail$/);
+		expect(rows(screen, WEEK)).toContainEqual([
+			'Work 1',
+			'/inbox?in=everywhere&tag=work&statistics=counted&date=7d'
+		]);
+		expect(rows(screen, SENDERS)).toContainEqual([
+			'sender@example.com 2 Archive all',
+			'/inbox?in=everywhere&sender=sender%40example.com&statistics=counted&date=30d'
+		]);
+		const others = [
+			'Unread in the inbox',
+			'Set aside, last 7 days',
+			'Sorted without you, last 30 days'
+		];
+		const before = others.map((title) => rows(screen, title));
+		expect(
+			before
+				.flat()
+				.map(([, href]) => href)
+				.join()
+		).not.toContain('statistics=');
+
+		await include(screen).click();
+		await expect.element(total(4)).toHaveAttribute('href', '/inbox?in=everywhere&date=7d');
+		await expect.element(today).toHaveAccessibleName(/2 mails$/);
+		expect(rows(screen, WEEK)).toContainEqual(['Work 2', '/inbox?in=everywhere&tag=work&date=7d']);
+		expect(rows(screen, SENDERS)).toContainEqual([
+			'sender@example.com 4 Archive all',
+			'/inbox?in=everywhere&sender=sender%40example.com&date=30d'
+		]);
+		expect(others.map((title) => rows(screen, title))).toEqual(before);
+		await expect.element(include(screen)).toHaveAccessibleName('Include the 2 mails left out');
+
+		await include(screen).click();
+		await expect.element(total(3)).toBeVisible();
+	});
+
+	it('do not say that nothing came when all of it was left out', async () => {
+		mails = [mail({ received_at: at(29), left_out: true })];
+		const screen = await render(Page);
+		await expect.element(screen.getByText('No mail counted in the last 7 days.')).toBeVisible();
+		await expect.element(screen.getByText('No mail counted in the last 30 days.')).toBeVisible();
+		await include(screen).click();
+		await expect.element(screen.getByRole('link', { name: '1 mail' })).toBeVisible();
+	});
+
+	it('that cannot be counted show no number, rather than no switch', async () => {
+		const read = mocks.get.getMockImplementation()!;
+		mocks.get.mockImplementation((path: string, init?: { params: { query: Query } }) =>
+			init?.params.query.left_out === true ? Promise.resolve({}) : (read(path, init) as unknown)
+		);
+		const screen = await render(Page);
+		await expect.element(screen.getByText('The statistics could not be loaded.')).toBeVisible();
+		expect(screen.getByRole('region').elements()).toHaveLength(0);
+	});
+
+	it('have no switch when there are none', async () => {
+		const screen = await render(Page);
+		await expect.element(screen.getByRole('region', { name: WEEK })).toBeVisible();
+		expect(include(screen).elements()).toHaveLength(0);
+	});
+
+	it('are included on the next visit too', async () => {
+		leaveOut();
+		mails[5].left_out = false;
+		const screen = await render(Page);
+		await expect.element(include(screen)).toHaveAccessibleName('Include the mail left out');
+		await include(screen).click();
+		await expect.element(screen.getByRole('link', { name: '4 mails' })).toBeVisible();
+		await screen.unmount();
+		const again = await render(Page);
+		await expect.element(include(again)).toBeChecked();
+		await expect.element(again.getByRole('link', { name: '4 mails' })).toBeVisible();
+	});
+
+	it('stay included without storage, as long as the page', async () => {
+		leaveOut();
+		const refuse = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+			throw new DOMException('refused');
+		});
+		try {
+			const screen = await render(Page);
+			await include(screen).click();
+			await expect.element(screen.getByRole('link', { name: '4 mails' })).toBeVisible();
+			mails.push(mail({ received_at: at(28) }));
+			mocks.stream.onEvent({ type: 'mails_changed' });
+			await vi.advanceTimersByTimeAsync(GROUP_MS);
+			await expect.element(screen.getByRole('link', { name: '5 mails' })).toBeVisible();
+			await expect.element(include(screen)).toBeChecked();
+		} finally {
+			refuse.mockRestore();
+		}
+	});
+
+	it('leave the numbers on screen until the new ones are there', async () => {
+		leaveOut();
+		const screen = await render(Page);
+		await expect.element(screen.getByRole('link', { name: '3 mails' })).toBeVisible();
+		const read = mocks.get.getMockImplementation()!;
+		let go = (): void => {};
+		const wait = new Promise<void>((done) => (go = done));
+		mocks.get.mockImplementation(async (path: string, init?: { params: { query: Query } }) => {
+			await wait;
+			return read(path, init) as unknown;
+		});
+		await include(screen).click();
+		await expect.element(include(screen)).toBeChecked();
+		await expect
+			.element(screen.getByRole('link', { name: '3 mails' }))
+			.toHaveAttribute('href', '/inbox?in=everywhere&statistics=counted&date=7d');
+		go();
+		await expect.element(screen.getByRole('link', { name: '4 mails' })).toBeVisible();
 	});
 });
 

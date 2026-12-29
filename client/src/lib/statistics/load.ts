@@ -1,6 +1,6 @@
 import type { api } from '../api/app';
 import type { components } from '../api/schema';
-import { toQuery, type Filters } from '../inbox/filters';
+import { toQuery, type Filters, type InStatistics } from '../inbox/filters';
 import { lastDays, numbers, SENDERS } from './numbers';
 
 type Schemas = components['schemas'];
@@ -19,17 +19,29 @@ export interface StatisticsData {
 	spam: number;
 	phishing: number;
 	senders: Schemas['SenderCountDto'][];
+	/** The mails left out of the statistics in the last 30 days, included here or not. */
+	leftOut: number;
+	/** What the links of the received mails and of the senders ask for. */
+	only: InStatistics | null;
 	claude: Schemas['ClassifierStatusDto'];
 }
 
-/** Everything the page shows, or `null`: a number that is missing is not a 0. */
-export async function loadStatistics(client: typeof api, at: Date): Promise<StatisticsData | null> {
+/**
+ * Everything the page shows, or `null`: a number that is missing is not a 0. `included`: with
+ * the mails left out of the statistics.
+ */
+export async function loadStatistics(
+	client: typeof api,
+	at: Date,
+	included: boolean
+): Promise<StatisticsData | null> {
+	const counted = included ? null : 'counted';
 	const counts = async (wanted: Filters): Promise<Counts | null> => {
 		const query = toQuery(wanted, at);
 		return (await client.GET('/api/v1/mails/counts', { params: { query } })).data ?? null;
 	};
 	const senders = async () => {
-		const query = { ...toQuery(numbers.month, at), limit: SENDERS };
+		const query = { ...toQuery(numbers.month(counted), at), limit: SENDERS };
 		return (await client.GET('/api/v1/mails/senders', { params: { query } })).data?.senders;
 	};
 
@@ -37,17 +49,18 @@ export async function loadStatistics(client: typeof api, at: Date): Promise<Stat
 	if (!known) return null;
 	const { accounts } = known;
 	const days = lastDays(at);
-	const [tags, claude, top, sorted, spam, phishing, received, unread] = await Promise.all([
+	const [tags, claude, top, sorted, spam, phishing, leftOut, received, unread] = await Promise.all([
 		client.GET('/api/v1/tags').then(({ data }) => data),
 		client.GET('/api/v1/classifier/status').then(({ data }) => data),
 		senders(),
 		counts(numbers.sorted),
 		counts(numbers.spam),
 		counts(numbers.phishing),
-		Promise.all(days.map((day) => counts(numbers.received(day)))),
+		counts(numbers.month('left-out')),
+		Promise.all(days.map((day) => counts(numbers.received(day, counted)))),
 		Promise.all(accounts.map(({ id }) => counts(numbers.unread(id))))
 	]);
-	if (!tags || !claude || !top || !sorted || !spam || !phishing) return null;
+	if (!tags || !claude || !top || !sorted || !spam || !phishing || !leftOut) return null;
 	if (!received.every((one) => one !== null) || !unread.every((one) => one !== null)) return null;
 	return {
 		at,
@@ -59,6 +72,9 @@ export async function loadStatistics(client: typeof api, at: Date): Promise<Stat
 		spam: spam.total,
 		phishing: phishing.total,
 		senders: top,
+		leftOut: leftOut.total,
+		// With none left out, the filter would say nothing: the links stay without it.
+		only: leftOut.total > 0 ? counted : null,
 		claude
 	};
 }

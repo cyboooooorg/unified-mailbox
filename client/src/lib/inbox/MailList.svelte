@@ -33,6 +33,7 @@
 		type Choice,
 		type Mail,
 		type Move,
+		type Some,
 		type Switch
 	} from './list.svelte';
 	import MailRow from './MailRow.svelte';
@@ -50,10 +51,18 @@
 		type Correctable
 	} from '../moves/corrections';
 	import {
+		leftOutChanges,
+		leftOutEndText,
+		leftOutText,
+		leftOutUndoText,
+		type Countable
+	} from '../moves/left-out';
+	import {
 		confirmSpam,
 		correctTag,
 		flagPhishing,
 		jobEnd,
+		leaveOut,
 		lockMany,
 		lockOne,
 		moveEnd,
@@ -166,6 +175,7 @@
 		lockMany,
 		mute: muteOne,
 		confirmSpam,
+		leaveOut,
 		startMove,
 		startUndo,
 		moveEnd,
@@ -683,30 +693,42 @@
 	/** What the server has of the mails whose corrections wait for their answer. */
 	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- never read by the template
 	const correcting = new Map<number, { stored: Choice; waiting: number }>();
-	/** `was`: what the server has, as far as the screen knows. `false` when it refused. */
+	/**
+	 * Shows a choice in the open mail. To call once answered, with what the server stored;
+	 * `null`: nothing, and the mail is again as the server has it. `was`: what it has, as
+	 * far as the screen knows.
+	 */
+	function showChoice(id: number, was: Choice, choice: Choice): (stored: Choice | null) => void {
+		const mail = correcting.get(id) ?? { stored: {}, waiting: 0 };
+		correcting.set(id, mail);
+		// Said by the first choice that touches it: the next ones were shown a guess.
+		mail.stored = { ...was, ...mail.stored };
+		mail.waiting++;
+		oncorrected([id], choice);
+		return (done) => {
+			if (done !== null) Object.assign(mail.stored, done);
+			else {
+				const { stored } = mail;
+				const back = Object.keys(choice).map((name) => [name, stored[name as keyof Choice]]);
+				// A later choice still on its way stays on screen.
+				oncorrected([id], {
+					...(Object.fromEntries(back) as Choice),
+					...list.choice(id, list.stamp())
+				});
+			}
+			if (--mail.waiting === 0) correcting.delete(id);
+		};
+	}
+	/** `was`: as for `showChoice`. `false` when the server refused. */
 	async function sendCorrection(
 		id: number,
 		was: Choice,
 		choice: Choice,
 		ask: () => Promise<Choice | 'nothing' | null>
 	): Promise<boolean> {
-		const mail = correcting.get(id) ?? { stored: {}, waiting: 0 };
-		correcting.set(id, mail);
-		// Said by the first correction that touches it: the next ones were shown a guess.
-		mail.stored = { ...was, ...mail.stored };
-		mail.waiting++;
-		oncorrected([id], choice);
+		const answered = showChoice(id, was, choice);
 		const done = await list.correct(id, choice, ask);
-		if (done !== null && done !== 'nothing') Object.assign(mail.stored, done);
-		else {
-			const { stored } = mail;
-			const back = Object.keys(choice).map((name) => [name, stored[name as keyof Choice]]);
-			oncorrected([id], {
-				...(Object.fromEntries(back) as Choice),
-				...list.choice(id, list.stamp())
-			});
-		}
-		if (--mail.waiting === 0) correcting.delete(id);
+		answered(done === 'nothing' ? null : done);
 		onstale();
 		return done !== null;
 	}
@@ -719,28 +741,70 @@
 	}
 	/** Confirms that these mails of the junk, listed or not, are spam. They stay there. */
 	export function confirm(asked: Correctable[]): void {
-		const ids = asked.filter(mayConfirm).map((mail) => mail.id);
+		sendSome(asked.filter(mayConfirm), {
+			choice: { spam_confirmed: true },
+			before: { spam_confirmed: false },
+			send: (ids) => list.confirm(ids, true),
+			takeBack: (ids, among) => list.confirm(ids, false, among),
+			text: confirmedText,
+			endText: confirmEndText,
+			undoText: confirmUndoText
+		});
+	}
+
+	function leaveOutSelection(leftOut: boolean) {
+		const asked = selection;
+		leaveSelection();
+		setLeftOut(asked, leftOut);
+	}
+	/** Leaves these mails, listed or not, out of the statistics, or counts them again. */
+	export function setLeftOut(asked: Countable[], leftOut: boolean): void {
+		sendSome(leftOutChanges(asked, leftOut), {
+			choice: { left_out: leftOut },
+			before: { left_out: !leftOut },
+			send: (ids) => list.leaveOut(ids, leftOut),
+			takeBack: (ids, among) => list.leaveOut(ids, !leftOut, among),
+			text: (count) => leftOutText(count, leftOut),
+			endText: (count, end) => leftOutEndText(count, leftOut, end),
+			undoText: leftOutUndoText
+		});
+	}
+
+	interface ForSome {
+		choice: Choice;
+		before: Choice;
+		send: (ids: number[]) => Promise<Some>;
+		takeBack: (ids: number[], among: Promise<number[]>) => Promise<Some>;
+		text: (count: number) => string;
+		endText: (asked: number, end: Some) => string | null;
+		undoText: (end: Some) => string;
+	}
+	/** Shows at once what the server may take only for some of the mails; Undo is for those. */
+	function sendSome(mails: { id: number }[], what: ForSome): void {
+		const ids = mails.map((mail) => mail.id);
 		if (ids.length === 0) return;
+		const { choice, before } = what;
 		let undone = false;
-		const sent = sendConfirm(ids, true);
+		const sent = settleSome(ids, choice, before, what.send(ids));
 		const undo = () => {
 			undone = true;
 			const changed = sent.then((end) => [...end.changed, ...end.lost]);
-			void sendConfirm(ids, false, changed).then((end) =>
-				messages.follow(confirmUndoText(end), { minor: end.failed === 0 })
+			void settleSome(ids, before, choice, what.takeBack(ids, changed)).then((end) =>
+				messages.follow(what.undoText(end), { minor: end.failed === 0 })
 			);
 		};
-		const of = messages.show(confirmedText(ids.length), { undo });
+		const of = messages.show(what.text(ids.length), { undo });
 		void sent.then((end) => {
-			const text = confirmEndText(ids.length, end);
+			const text = what.endText(ids.length, end);
 			if (undone || text === null) return;
 			messages.follow(text, { of, undo: end.changed.length > 0 ? undo : undefined });
 		});
 	}
-	async function sendConfirm(ids: number[], confirmed: boolean, among?: Promise<number[]>) {
-		oncorrected(ids, { spam_confirmed: confirmed });
-		const end = await list.confirm(ids, confirmed, among);
-		if (end.failed >= ids.length) oncorrected(ids, { spam_confirmed: !confirmed });
+	async function settleSome(ids: number[], choice: Choice, before: Choice, asked: Promise<Some>) {
+		const answered = ids.map((id) => showChoice(id, before, choice));
+		const end = await asked;
+		const refused = end.failed > 0 && end.changed.length === 0;
+		for (const answer of answered) answer(refused ? null : choice);
 		onstale();
 		return end;
 	}
@@ -839,6 +903,7 @@
 					onmove={actSelection}
 					onlock={lockSelection}
 					onconfirm={confirmSelection}
+					onleaveout={leaveOutSelection}
 				/>
 				<IconButton label={m.inbox_select_done()} icon={X} onclick={leaveSelection} />
 			</div>

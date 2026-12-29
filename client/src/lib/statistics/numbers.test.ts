@@ -23,7 +23,23 @@ describe('the address of each number', () => {
 			'a sender',
 			numbers.from('news@example.com'),
 			'?in=everywhere&sender=news%40example.com&date=30d'
-		]
+		],
+		[
+			'the week, as counted',
+			numbers.received(null, 'counted'),
+			'?in=everywhere&statistics=counted&date=7d'
+		],
+		[
+			'a tag, as counted',
+			numbers.receivedAs(null, 'work', 'counted'),
+			'?in=everywhere&tag=work&statistics=counted&date=7d'
+		],
+		[
+			'a sender, as counted',
+			numbers.from('news@example.com', 'counted'),
+			'?in=everywhere&sender=news%40example.com&statistics=counted&date=30d'
+		],
+		['those left out', numbers.month('left-out'), '?in=everywhere&statistics=left-out&date=30d']
 	])('%s', (_, of, search) => {
 		expect(toSearch(of)).toBe(search);
 	});
