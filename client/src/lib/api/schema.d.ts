@@ -475,8 +475,8 @@ export interface paths {
         /**
          * Leaves mails out of the statistics, or counts them again.
          * @description The lists and the counts keep them, unless `left_out` filters them.
-         *     Nothing changes in their mailbox. A mail sent by the user, unknown or
-         *     already so is left alone.
+         *     Nothing changes in their mailbox. A mail of the sent folder, which no
+         *     number counts, unknown or already so is left alone.
          */
         post: operations["leave_out_mails"];
         delete?: never;

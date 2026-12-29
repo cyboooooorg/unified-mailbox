@@ -197,8 +197,8 @@ async fn confirm_spam(
 /// Leaves mails out of the statistics, or counts them again.
 ///
 /// The lists and the counts keep them, unless `left_out` filters them.
-/// Nothing changes in their mailbox. A mail sent by the user, unknown or
-/// already so is left alone.
+/// Nothing changes in their mailbox. A mail of the sent folder, which no
+/// number counts, unknown or already so is left alone.
 #[utoipa::path(post, path = "/mails/leave-out", operation_id = "leave_out_mails",
     request_body = LeaveOutRequest,
     responses(

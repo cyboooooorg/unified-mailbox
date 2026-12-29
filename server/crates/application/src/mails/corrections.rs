@@ -220,8 +220,8 @@ impl LeaveOut {
         LeaveOut(deps)
     }
 
-    /// Returns the mails that changed, by id: one the user sent, unknown, or
-    /// already so is left alone. Audited as `left_out` or `counted_again`,
+    /// Returns the mails that changed, by id: one of the sent folder,
+    /// unknown, or already so is left alone. Audited as `left_out` or `counted_again`,
     /// one entry per mail.
     pub async fn execute(
         &self,
@@ -573,7 +573,6 @@ mod tests {
         let one = planned(&f, "m1", ActionOrigin::ClaudeDecision).await;
         let two = filed(&f, "m2", Location::Trash, "work").await;
         let sent = filed(&f, "m3", Location::Sent, "work").await;
-        f.mails.edit(sent, |mail, _| mail.source = Location::Sent);
         let before = (f.mails.sorting(one), row(&f, one));
         let leave = LeaveOut::new(f.deps.clone());
         let ask = async |left_out| {

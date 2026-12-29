@@ -218,7 +218,7 @@ impl CorrectionRepository for Store {
         let mut rows: Vec<(i64, i64, String)> = sqlx::query_as(
             "UPDATE mails SET left_out = ?1 \
              WHERE id IN (SELECT value FROM json_each(?2)) AND left_out <> ?1 \
-             AND source <> 'sent' \
+             AND location <> 'sent' \
              AND account_id NOT IN (SELECT id FROM accounts WHERE removing_at IS NOT NULL) \
              RETURNING id, account_id, subject",
         )
@@ -607,14 +607,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn received_mails_are_left_out_wherever_they_are() {
+    async fn mails_are_left_out_wherever_they_are_but_in_the_sent_folder() {
         let (store, _dir) = open().await;
         let inbox = insert(&store, new_mail("inbox", tag("news"), Location::Inbox)).await;
-        let trash = insert(&store, new_mail("trash", None, Location::Trash)).await;
+        let mut trash = new_mail("trash", None, Location::Trash);
+        trash.source = Location::Inbox;
+        let trash = insert(&store, trash).await;
         let gone = insert(&store, new_mail("gone", None, Location::Inbox)).await;
         let mut sent = new_mail("sent", None, Location::Sent);
         sent.source = Location::Sent;
         let sent = insert(&store, sent).await;
+        // Sent, then filed: it counts as any mail of its folder.
+        let folder = Location::Folder(domain::FolderPath::parse("Bills").unwrap());
+        let mut filed = new_mail("filed", None, folder);
+        filed.source = Location::Sent;
+        let filed = insert(&store, filed).await;
         let removed = insert(&store, new_mail("removed", None, Location::Inbox)).await;
         let run = async |sql: &str, id: MailId| {
             let query = sqlx::query(sql).bind(id.get());
@@ -634,6 +641,11 @@ mod tests {
         .await
         .unwrap();
         run("UPDATE mails SET account_id = 2 WHERE id = ?", removed).await;
+        run("UPDATE mails SET locked = 1 WHERE id = ?", inbox).await;
+        // One conversation: only the mail asked for is marked.
+        for id in [inbox, trash] {
+            run("UPDATE mails SET thread_id = 't1' WHERE id = ?", id).await;
+        }
         let ask = async |ids: &[MailId], left_out: bool| {
             let action = if left_out {
                 AuditAction::LeftOut
@@ -645,8 +657,17 @@ mod tests {
             store.leave_out(ids, left_out, entry).await.unwrap()
         };
         assert_eq!(ask(&[trash], true).await, [trash]);
-        let all = [gone, sent, removed, trash, inbox, inbox, MailId::new(99)];
-        assert_eq!(ask(&all, true).await, [inbox, gone]);
+        let all = [
+            filed,
+            gone,
+            sent,
+            removed,
+            trash,
+            inbox,
+            inbox,
+            MailId::new(99),
+        ];
+        assert_eq!(ask(&all, true).await, [inbox, gone, filed]);
         assert!(ask(&all, true).await.is_empty());
         assert_eq!(ask(&[inbox], false).await, [inbox]);
         // It is no correction: what was planned stays.
@@ -669,9 +690,28 @@ mod tests {
                 entry("left_out", trash),
                 entry("left_out", inbox),
                 entry("left_out", gone),
+                entry("left_out", filed),
                 entry("counted_again", inbox),
             ]
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_entry_leaves_no_mail_out() {
+        let (store, _dir) = open().await;
+        let id = insert(&store, new_mail("m1", None, Location::Inbox)).await;
+        sqlx::query(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit \
+             BEGIN SELECT RAISE(ABORT, 'x'); END",
+        )
+        .execute(store.write())
+        .await
+        .unwrap();
+        let entry = entry(id, AuditAction::LeftOut);
+        assert!(store.leave_out(&[id], true, entry).await.is_err());
+        let detail = MailQueries::detail(&store, id).await.unwrap().unwrap();
+        assert!(!detail.mail.left_out);
         store.close().await;
     }
 
@@ -707,7 +747,8 @@ mod tests {
         let from = t0() + TimeDelta::hours(1);
         let written = store.reconcile(id, &stored, &update, from, from, None);
         assert!(written.await.unwrap());
-        let again = new_mail("m2", None, Location::Archive);
+        let mut again = new_mail("m2", None, Location::Archive);
+        again.source = Location::Inbox;
         let again = MailRepository::insert(&store, again, None).await.unwrap();
         assert!(!matches!(again, Inserted::Stored(_)));
         assert_eq!(left_out().await, (true, Location::Archive));

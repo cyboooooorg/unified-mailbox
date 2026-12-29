@@ -1022,6 +1022,7 @@ mod tests {
                 ],
                 &[("sender", "'news@example.test'"), ("is_read", "0")],
                 &[("sender", "'news@example.test'"), ("location", "'junk'")],
+                &[("left_out", "1")],
             ],
         )
         .await;

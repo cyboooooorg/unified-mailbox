@@ -41,8 +41,9 @@ What the page asks for:
 1. The mark is kept by the server only. Nothing is written in the mailbox,
    and the mail does not move.
 2. It can be set wherever the mail is, and on a mail gone from the mailbox,
-   which counts until it is removed from the index. Sent mails are ignored:
-   no number counts them.
+   which counts until it is removed from the index. The mails of the sent
+   folder are ignored: no number counts them. A sent mail filed in another
+   folder counts as any other there, and can be left out.
 3. It applies in dry-run, and to a locked mail.
 4. It changes neither the sorting of the mail nor an action still planned.
 5. It is set on the mails chosen, never on the rest of their conversation.
@@ -71,7 +72,7 @@ those left out included: it has its own count.
 | Over 1,000 mails | refused | sent in several requests |
 | Filter of the list | none | counted, or left out |
 | Switch | on three cards, always shown | once, when there is something to include |
-| Sent mails | can be marked, without effect | ignored |
+| Mails of the sent folder | can be marked, without effect | ignored |
 
 ## API
 
@@ -80,8 +81,8 @@ those left out included: it has its own count.
 | `POST /api/v1/mails/leave-out` | `{ids, left_out}`, 1 to 1,000 ids | 200 `{changed: [id]}` |
 
 - `left_out: false` counts the mails again.
-- `changed` has only the mails whose mark changed. An unknown id, a sent mail
-  and a mail of an account being removed are left out of it, without an error.
+- `changed` has only the mails whose mark changed. An unknown id, a mail of
+  the sent folder and a mail of an account being removed are left out of it, without an error.
 - The body is checked as for `confirm-spam`, with the same errors.
 - `left_out` joins the mails of the list and the open mail.
 - `GET /mails`, `/mails/counts` and `/mails/senders` take `left_out`: `false`
@@ -106,7 +107,7 @@ already in the state asked for is not written.
 ### Marking
 
 - "Leave out of statistics" or "Count in statistics" in the "…" menu of the
-  open mail and of a selection. Not for sent mails. No key.
+  open mail and of a selection. Not for the mails of the sent folder. No key.
 - For a selection, it leaves out as soon as one mail is counted, and counts
   again when all are left out, as for a lock.
 - The screen changes at once, with a message and Undo for 8 seconds: "Left out

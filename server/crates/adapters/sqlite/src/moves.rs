@@ -598,6 +598,12 @@ mod tests {
             .execute(store.write())
             .await
             .unwrap();
+        // Left out of the statistics: archived with the others.
+        sqlx::query("UPDATE mails SET left_out = 1 WHERE id = ?")
+            .bind(there.get())
+            .execute(store.write())
+            .await
+            .unwrap();
         let sender = EmailAddress::parse("news@example.test").unwrap();
         assert_eq!(store.archivable_from(&sender).await.unwrap(), [here, there]);
         store.close().await;

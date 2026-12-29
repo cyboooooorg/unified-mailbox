@@ -3896,8 +3896,7 @@ impl ports::CorrectionRepository for InMemoryMails {
             .collect::<std::collections::BTreeSet<_>>();
         let mut changed = Vec::new();
         for id in asked {
-            let row = state.rows.iter().find(|(row, _, _)| *row == id);
-            let sent = row.is_some_and(|(_, mail, _)| mail.source == Location::Sent);
+            let sent = state.current[&id].location == Location::Sent;
             let written = !sent
                 && if left_out {
                     state.left_out.insert(id)

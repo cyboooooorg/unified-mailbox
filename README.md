@@ -1184,8 +1184,8 @@ flagged as phishing or confirmed as spam.
 ids, leaves mails out of the statistics; `false` counts them again. The mark is
 kept by the server only: nothing changes in the mailbox, and the action Claude
 had planned stays. The lists and the counts still have these mails, unless they
-are asked with `left_out=false`. The answer is `200` with `{"changed": [7]}`: a
-mail you sent, or already so, is left alone. A mail missing from its mailbox is
+are asked with `left_out=false`. The answer is `200` with `{"changed": [7]}`: one
+of the sent folder, or already so, is left alone. A mail missing from its mailbox is
 marked too, since it still counts. In the lists, `left_out` says so. The audit
 log has one entry for each mail changed (`left_out`, `counted_again`).
 
@@ -1301,8 +1301,8 @@ Every parameter is optional and they combine with AND:
   `paired`, `revoked`, `purged`, `reconnected`, `disconnected`,
   `classified`, `moved`, `rescued`, `locked`, `unlocked`, `muted`,
   `unmuted`, `corrected`, `phishing_flagged`, `phishing_cleared`,
-  `spam_confirmed`, `spam_unconfirmed`, `pruned`,
-  `classification_abandoned`) and `account_id`.
+  `spam_confirmed`, `spam_unconfirmed`, `left_out`, `counted_again`,
+  `pruned`, `classification_abandoned`) and `account_id`.
 - `since` and `until`, RFC 3339 times, both inclusive.
 - `q`, a text searched in the actor and resource labels, the resource id
   and the values of the changes and details, never in their field names.

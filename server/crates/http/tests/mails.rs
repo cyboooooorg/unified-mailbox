@@ -177,13 +177,15 @@ async fn each_flag_sets_its_own_filter() {
 async fn counts_take_the_filters_of_the_list() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;
-    let filters = "location=inbox&unread=true&tag=work&tagged=true&since=2026-12-08T09:00:00Z";
+    let filters =
+        "location=inbox&unread=true&tag=work&tagged=true&left_out=true&since=2026-12-08T09:00:00Z";
     for uri in [MAILS, COUNTS, SENDERS] {
         let res = send_auth(&h.router, "GET", &format!("{uri}?{filters}"), &token).await;
         assert_eq!(res.status(), 200, "{uri}");
     }
     let queries = h.mail_queries.queries();
     assert!(queries[0].tagged);
+    assert_eq!(queries[0].left_out, Some(true));
     assert_eq!(queries[0], queries[1]);
     assert_eq!(queries[0], queries[2]);
 }
@@ -428,7 +430,9 @@ fn mail_detail() -> MailDetail {
 async fn one_mail_is_read_with_its_facts_and_its_text() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;
-    h.mail_queries.add_detail(mail_detail());
+    let mut detail = mail_detail();
+    detail.mail.left_out = true;
+    h.mail_queries.add_detail(detail);
     let res = send_auth(&h.router, "GET", &format!("{MAILS}/7"), &token).await;
     assert_eq!(res.status(), 200);
     assert_eq!(
@@ -452,7 +456,7 @@ async fn one_mail_is_read_with_its_facts_and_its_text() {
             "muted": true,
             "gone": false,
             "spam_confirmed": false,
-            "left_out": false,
+            "left_out": true,
             "summary": "A summary",
             "authenticated": true,
             "reason": "A reason",

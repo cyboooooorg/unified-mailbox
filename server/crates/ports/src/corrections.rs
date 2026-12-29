@@ -82,8 +82,8 @@ pub trait CorrectionRepository: Send + Sync {
     ) -> Result<Vec<MailId>, RepositoryError>;
 
     /// Leaves these mails out of the statistics, or counts them again. A mail
-    /// missing from its mailbox is marked too, since it still counts; one the
-    /// user sent, already so, unknown, or of an account being removed is left
+    /// missing from its mailbox is marked too, since it still counts; one of the
+    /// sent folder, already so, unknown, or of an account being removed is left
     /// alone. Returns the ones that changed, by id. `audit` is written once
     /// for each, with its id, its subject and its account, in the same
     /// transaction.

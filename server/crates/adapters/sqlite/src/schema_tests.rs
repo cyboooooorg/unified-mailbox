@@ -1502,7 +1502,8 @@ async fn migration_0034_leaves_no_mail_out_and_keeps_the_audit() {
         .fetch_all(store.read())
         .await
         .unwrap();
-    assert_eq!(marks, [0]);
+    // The one of `database_at_version`, and the one above.
+    assert_eq!(marks, [0, 0]);
     for action in ["left_out", "counted_again"] {
         exec(store.write(), &audit(action)).await.unwrap();
     }

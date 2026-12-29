@@ -1884,7 +1884,7 @@
     "/api/v1/mails/leave-out": {
       "post": {
         "summary": "Leaves mails out of the statistics, or counts them again.",
-        "description": "The lists and the counts keep them, unless `left_out` filters them.\nNothing changes in their mailbox. A mail sent by the user, unknown or\nalready so is left alone.",
+        "description": "The lists and the counts keep them, unless `left_out` filters them.\nNothing changes in their mailbox. A mail of the sent folder, which no\nnumber counts, unknown or already so is left alone.",
         "operationId": "leave_out_mails",
         "requestBody": {
           "content": {
