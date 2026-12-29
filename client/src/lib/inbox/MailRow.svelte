@@ -11,7 +11,8 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { Tag } from '../ui';
 	import { isUnread, type Mail } from './list.svelte';
-	import { tagName } from './names';
+	import { PLACE_NAMES, tagName } from './names';
+	import type { Place } from './filters';
 	import { formatMailTime } from './time';
 
 	interface Props {
@@ -20,9 +21,11 @@
 		now: Date;
 		/** The id of the first line, which names the mail with `<nameId>-subject`. */
 		nameId: string;
+		/** Moved from here: the row says where it is now. */
+		moved?: boolean;
 	}
 
-	let { mail, tags, now, nameId }: Props = $props();
+	let { mail, tags, now, nameId, moved = false }: Props = $props();
 
 	const who = $derived(
 		withoutBidi(mail.sender_name) || withoutBidi(mail.sender) || m.mail_no_sender()
@@ -52,6 +55,11 @@
 	<div class="line wraps">
 		<bdi class="subject" id="{nameId}-subject">{mail.subject || m.mail_no_subject()}</bdi>
 		<span class="marks">
+			{#if moved && Object.hasOwn(PLACE_NAMES, mail.location)}
+				<span class="mark strong">
+					{m.mail_moved_to({ place: PLACE_NAMES[mail.location as Place]() })}
+				</span>
+			{/if}
 			{#if mail.gone}
 				<span class="mark" title={m.mail_gone()}>
 					<Unlink size={15} aria-hidden="true" />{m.mail_gone_short()}

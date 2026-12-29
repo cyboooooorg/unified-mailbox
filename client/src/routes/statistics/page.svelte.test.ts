@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import { inventedMails, mailCounts, mailSenders, tags as defaultTags } from '../../../e2e/mails';
 import type { components } from '../../lib/api/schema';
 import type { TokenStore } from '../../lib/auth/token-store';
 import { locale } from '../../lib/i18n/locale.svelte';
 import { GROUP_MS } from '../../lib/status/grouped';
+import { messages } from '../../lib/ui';
 import '../../lib/ui/tokens.css';
 import '../../lib/ui/base.css';
 import Page from './+page.svelte';
@@ -14,9 +16,11 @@ type Query = Record<string, string | number | boolean | string[]>;
 
 const mocks = vi.hoisted(() => ({
 	get: vi.fn(),
+	post: vi.fn(),
 	stream: {} as { onEvent(event: unknown): void; onState(state: string): void }
 }));
-vi.mock('../../lib/api/app', () => ({ api: { GET: mocks.get } }));
+vi.mock('../../lib/api/app', () => ({ api: { GET: mocks.get, POST: mocks.post } }));
+vi.mock('../../lib/auth/session.svelte', () => ({ session: { signedIn: true } }));
 vi.mock('../../lib/nav/unread.svelte', () => ({ unread: { count: null } }));
 // The real hub, on a stream the test drives.
 vi.mock('../../lib/events/hub.svelte', async (original) => {
@@ -54,6 +58,9 @@ let accounts: unknown[];
 let tags: Schemas['TagDto'][];
 let claude: Schemas['ClassifierStatusDto'];
 let failing: string | null;
+/** What "archive all" would take, and how its jobs end. */
+let archivable: number;
+let job: Record<string, unknown>;
 
 const mail = (over: Partial<Schemas['MailDto']>) => ({ ...inventedMails(0)[1], ...over });
 
@@ -80,6 +87,15 @@ beforeEach(() => {
 	tags = defaultTags;
 	claude = api;
 	failing = null;
+	archivable = 3;
+	job = {};
+	while (messages.current) messages.hide();
+	mocks.post.mockReset().mockImplementation((path: string) =>
+		Promise.resolve({
+			data: { job_id: path.endsWith('/undo') ? 21 : 20 },
+			response: { status: 202 }
+		})
+	);
 	mocks.stream.onState('connected');
 	mocks.get.mockReset().mockImplementation((path: string, init?: { params: { query: Query } }) => {
 		const query = new URLSearchParams(
@@ -92,9 +108,12 @@ beforeEach(() => {
 			'/api/v1/tags': () => tags,
 			'/api/v1/classifier/status': () => claude,
 			'/api/v1/mails/counts': () => mailCounts(mails, query),
-			'/api/v1/mails/senders': () => mailSenders(mails, query)
+			'/api/v1/mails/senders': () => mailSenders(mails, query),
+			'/api/v1/mails/archive-sender': () => ({ count: archivable }),
+			'/api/v1/jobs/{id}': () => ({ status: 'succeeded', failed: 0, counters: {}, ...job })
 		};
-		return Promise.resolve({ data: path === failing ? undefined : answers[path]() });
+		const data = path === failing ? undefined : answers[path]();
+		return Promise.resolve({ data, response: { status: data ? 200 : 500 } });
 	});
 });
 afterEach(() => vi.useRealTimers());
@@ -174,7 +193,7 @@ describe('the seven days', () => {
 		await vi.advanceTimersByTimeAsync(3 * 60_000);
 		await expect.element(screen.getByRole('status')).toMatchTextContent(/^The 7 days/);
 		await expect
-			.element(screen.getByRole('button').last())
+			.element(screen.getByRole('group').getByRole('button').last())
 			.toHaveAccessibleName('Today, Wednesday, December 30, 0 mails');
 	});
 
@@ -243,9 +262,12 @@ it('names the senders, their address always there, and asks for ten', async () =
 	const screen = await render(Page);
 	await expect.element(screen.getByText('Bank')).toBeVisible();
 	expect(rows(screen, 'Top senders, last 30 days')).toEqual([
-		['Bank a@example.com 2', '/inbox?in=everywhere&sender=a%40example.com&date=30d'],
-		['b@example.com 1', '/inbox?in=everywhere&sender=b%E2%80%AE%40example.com&date=30d']
+		['Bank a@example.com 2 Archive all', '/inbox?in=everywhere&sender=a%40example.com&date=30d'],
+		['b@example.com 1 Archive all', '/inbox?in=everywhere&sender=b%E2%80%AE%40example.com&date=30d']
 	]);
+	await expect
+		.element(screen.getByRole('button', { name: 'Archive all: b@example.com', exact: true }))
+		.toBeVisible();
 	expect(mocks.get).toHaveBeenCalledWith('/api/v1/mails/senders', {
 		// eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- the matcher is untyped
 		params: { query: expect.objectContaining({ limit: 10, hide_spam: true }) }
@@ -405,5 +427,148 @@ describe('loading', () => {
 			.element(screen.getByRole('link', { name: 'Connect one in Settings' }))
 			.toHaveAttribute('href', '/settings');
 		expect(screen.getByRole('region').elements()).toHaveLength(0);
+	});
+});
+
+describe('archive all', () => {
+	async function ask() {
+		mails = [mail({ received_at: at(29), sender: 'a@example.com', sender_name: 'Shop' })];
+		const screen = await render(Page);
+		// From the keyboard: a click gives no focus to a button in every browser.
+		const button = screen.getByRole('button', { name: 'Archive all: a@example.com' });
+		await expect.element(button).toBeVisible();
+		(button.element() as HTMLElement).focus();
+		await userEvent.keyboard('{Enter}');
+		return screen;
+	}
+	const text = () => messages.current?.text;
+
+	it('gives the number first, and nothing moves when cancelled', async () => {
+		const screen = await ask();
+		const dialog = screen.getByRole('dialog', {
+			name: 'Archive all the mails from a@example.com?'
+		});
+		await expect
+			.element(dialog)
+			.toMatchTextContent(/3 mails in the inbox will be archived.*Locked mails stay/);
+		expect(mocks.get).toHaveBeenCalledWith('/api/v1/mails/archive-sender', {
+			params: { query: { sender: 'a@example.com' } }
+		});
+		await dialog.getByRole('button', { name: 'Cancel' }).click();
+		await expect.element(dialog).not.toBeInTheDocument();
+		await expect.element(screen.getByRole('button', { name: /^Archive all/ })).toHaveFocus();
+		expect(mocks.post).not.toHaveBeenCalled();
+	});
+
+	it('archives, then undoes', async () => {
+		const screen = await ask();
+		await screen.getByRole('dialog').getByRole('button', { name: 'Archive all' }).click();
+		expect(mocks.post).toHaveBeenCalledWith('/api/v1/mails/archive-sender', {
+			body: { sender: 'a@example.com' }
+		});
+		await vi.waitFor(() => expect(text()).toBe('3 mails archived.'));
+		messages.undo();
+		await vi.waitFor(() => expect(text()).toBe('Action undone.'));
+		expect(mocks.post).toHaveBeenLastCalledWith('/api/v1/mails/moves/{job_id}/undo', {
+			params: { path: { job_id: 20 } }
+		});
+	});
+
+	it.each([
+		[{ failed: 1 }, '2 mails archived. 1 mail could not be moved.', true],
+		[{ failed: 3 }, '3 mails could not be moved.', false],
+		[{ status: 'failed' }, 'Some mails may not have been moved.', true]
+	])('says how a job that ends with %o went', async (end, said, undo) => {
+		job = end;
+		const screen = await ask();
+		await screen.getByRole('dialog').getByRole('button', { name: 'Archive all' }).click();
+		await vi.waitFor(() => expect(text()).toBe(said));
+		expect(messages.current?.undo !== undefined).toBe(undo);
+	});
+
+	it('says when an undo left mails where they are', async () => {
+		const screen = await ask();
+		await screen.getByRole('dialog').getByRole('button', { name: 'Archive all' }).click();
+		await vi.waitFor(() => expect(text()).toBe('3 mails archived.'));
+		job = { counters: { skipped: 2 } };
+		messages.undo();
+		await vi.waitFor(() => expect(text()).toBe('2 mails could not be put back.'));
+	});
+
+	it('asks nothing when there is nothing to archive', async () => {
+		archivable = 0;
+		await ask();
+		await vi.waitFor(() => expect(text()).toMatch(/^No mail from this sender/));
+	});
+
+	it('says when it could not count, or not start', async () => {
+		failing = '/api/v1/mails/archive-sender';
+		const screen = await ask();
+		await vi.waitFor(() => expect(text()).toMatch(/^The mails could not be archived/));
+		failing = null;
+		messages.hide();
+		mocks.post.mockRejectedValue(new TypeError());
+		await screen.getByRole('button', { name: 'Archive all: a@example.com' }).click();
+		await screen.getByRole('dialog').getByRole('button', { name: 'Archive all' }).click();
+		await vi.waitFor(() => expect(text()).toMatch(/^The mails could not be archived/));
+	});
+
+	const confirm = async (screen: Awaited<ReturnType<typeof ask>>) =>
+		screen.getByRole('dialog').getByRole('button', { name: 'Archive all' }).click();
+	const ends = (id: number, failed: number) =>
+		mocks.stream.onEvent({ type: 'job', job: { id, status: 'succeeded', failed, counters: {} } });
+
+	it('undoes before the end of the job, which then says nothing', async () => {
+		job = { status: 'running' };
+		const screen = await ask();
+		await confirm(screen);
+		await vi.waitFor(() => expect(text()).toBe('3 mails archived.'));
+		messages.undo();
+		await vi.waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(2));
+		await vi.advanceTimersByTimeAsync(0);
+		ends(21, 0);
+		await vi.waitFor(() => expect(text()).toBe('Action undone.'));
+		ends(20, 1);
+		await vi.advanceTimersByTimeAsync(10);
+		expect(text()).toBe('Action undone.');
+	});
+
+	it('says when an undo did not start, or ended nobody knows how', async () => {
+		const screen = await ask();
+		await confirm(screen);
+		await vi.waitFor(() => expect(text()).toBe('3 mails archived.'));
+		mocks.post.mockRejectedValueOnce(new TypeError());
+		messages.undo();
+		await vi.waitFor(() => expect(text()).toBe('3 mails could not be put back.'));
+		await screen.getByRole('button', { name: /^Archive all/ }).click();
+		await confirm(screen);
+		await vi.waitFor(() => expect(text()).toBe('3 mails archived.'));
+		await vi.advanceTimersByTimeAsync(0);
+		job = { status: 'failed' };
+		messages.undo();
+		await vi.waitFor(() => expect(text()).toBe('Some mails may not have been put back.'));
+	});
+
+	it('speaks of one mail', async () => {
+		archivable = 1;
+		const screen = await ask();
+		await expect
+			.element(screen.getByRole('dialog'))
+			.toMatchTextContent(/1 mail in the inbox will be archived\./);
+	});
+
+	it('counts once for two presses, and says when it cannot', async () => {
+		const get = mocks.get.getMockImplementation()!;
+		let refuse!: () => void;
+		const slow = new Promise((_, reject) => (refuse = () => reject(new TypeError())));
+		mocks.get.mockImplementation((path: string, init: unknown) =>
+			path === '/api/v1/mails/archive-sender' ? slow : (get(path, init) as unknown)
+		);
+		await ask();
+		await userEvent.keyboard('{Enter}');
+		refuse();
+		await vi.waitFor(() => expect(text()).toMatch(/^The mails could not be archived/));
+		const counts = mocks.get.mock.calls.filter(([path]) => String(path).endsWith('archive-sender'));
+		expect(counts).toHaveLength(1);
 	});
 });

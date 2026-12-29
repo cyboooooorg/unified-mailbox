@@ -795,7 +795,9 @@ describe('opening a mail', () => {
 
 	it('leaves Enter to a button of the row', async () => {
 		await reading();
-		const button = document.querySelector('article button') as HTMLButtonElement;
+		const button = document.querySelector<HTMLButtonElement>(
+			'article button[aria-label="Mark as read"]'
+		)!;
 		button.focus();
 		await userEvent.keyboard('{Enter}');
 		expect(address()).toBe('');
@@ -871,7 +873,20 @@ describe('opening a mail', () => {
 		expect(address()).toBe('?mail=1000');
 		(subject().element() as HTMLElement).focus();
 		await userEvent.keyboard('?');
-		await expect.element(browser.getByRole('dialog')).toMatchTextContent(/Open the mail/);
+		const help = browser.getByRole('dialog');
+		await expect.element(help).toMatchTextContent(/Open the mail/);
+		const lines = [...help.element().querySelectorAll('dl > div')].map((line) =>
+			[...line.querySelectorAll('kbd, dd')].map((one) => one.textContent).join(' ')
+		);
+		expect(lines).toEqual(
+			expect.arrayContaining([
+				'e Archive',
+				'# Del Move to trash',
+				'! Spam',
+				'i Move to inbox',
+				'z Undo the last action'
+			])
+		);
 		await userEvent.keyboard('{Escape}');
 		await expect.element(browser.getByRole('dialog')).not.toBeInTheDocument();
 		expect(address()).toBe('?mail=1000');

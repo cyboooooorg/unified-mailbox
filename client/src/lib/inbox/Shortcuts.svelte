@@ -9,6 +9,11 @@
 		{ keys: ['Enter', 'o'], text: m.shortcuts_open() },
 		{ keys: ['x'], text: m.shortcuts_select() },
 		{ keys: ['u'], text: m.shortcuts_read() },
+		{ keys: ['e'], text: m.shortcuts_archive() },
+		{ keys: ['#', 'Del'], text: m.shortcuts_trash() },
+		{ keys: ['!'], text: m.shortcuts_junk() },
+		{ keys: ['i'], text: m.shortcuts_inbox() },
+		{ keys: ['z'], text: m.shortcuts_undo() },
 		{ keys: ['Esc'], text: m.shortcuts_leave() },
 		{ keys: ['?'], text: m.shortcuts_help() }
 	]);

@@ -104,6 +104,7 @@ async function read(pending?: 'facts' | 'view') {
 		tags: [],
 		onclose,
 		onmark,
+		onmove: () => {},
 		onkey
 	});
 	reader.open(1);

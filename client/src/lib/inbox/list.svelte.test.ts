@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { MailQuery } from './filters';
 import { CHANGES_MS, createMailList, MARK_MAX, type Mail } from './list.svelte';
 
 const mail = (id: number, over: Partial<Mail> = {}): Mail => ({
@@ -40,6 +41,9 @@ function setup() {
 		fetchPage: vi.fn(),
 		markOne: vi.fn().mockResolvedValue(true),
 		markMany: vi.fn().mockResolvedValue(0),
+		startMove: vi.fn().mockResolvedValue(20),
+		startUndo: vi.fn().mockResolvedValue(21),
+		moveEnd: vi.fn().mockResolvedValue({ failed: 0, skipped: 0 }),
 		mayRefresh: vi.fn().mockReturnValue(true)
 	};
 	const list = createMailList(deps);
@@ -588,5 +592,472 @@ describe('the choices made here', () => {
 		const since = list.stamp();
 		await list.mark([7], true);
 		expect(list.choice(7, since)).toBeUndefined();
+	});
+});
+
+describe('moving', () => {
+	const inbox = () => ({ location: ['inbox' as const] });
+
+	async function opened(ids: number[], query: () => MailQuery = inbox, total?: number) {
+		const all = setup();
+		all.deps.fetchPage.mockResolvedValue(page(ids, null, total));
+		await all.list.open(query);
+		return all;
+	}
+
+	it('takes the mails out at once, and out of the count', async () => {
+		const { deps, list, ids } = await opened([3, 2, 1], inbox, 9);
+		const end = deferred<{ failed: number; skipped: number }>();
+		deps.moveEnd.mockReturnValueOnce(end.promise);
+		const { ended } = list.move([mail(3), mail(1)], 'archive');
+		expect(ids()).toEqual([2]);
+		expect(list.total).toBe(7);
+		await vi.waitFor(() => expect(deps.moveEnd).toHaveBeenCalledWith(20));
+		expect(deps.startMove).toHaveBeenCalledWith([3, 1], 'archive');
+		end.resolve({ failed: 0, skipped: 0 });
+		expect(await ended).toEqual({ failed: 0, unsure: false });
+		expect(ids()).toEqual([2]);
+		expect(deps.fetchPage).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		['everywhere', {}, 'archive', true],
+		['everywhere', {}, 'trash', false],
+		['everywhere', {}, 'junk', false],
+		['the archive too', { location: ['inbox', 'archive'] }, 'archive', true],
+		['a folder', { folder: ['1:Clients'] }, 'archive', false]
+	] as const)('under %s (%o), a mail sent to %s', async (_, query, to, stays) => {
+		const { deps, list, ids } = await opened([2, 1], () => query as unknown as MailQuery);
+		await list.move([mail(2)], to).ended;
+		expect(ids()).toEqual(stays ? [2, 1] : [1]);
+		if (!stays) return;
+		expect(list.items[0]).toMatchObject({ location: to });
+		expect(list.movedHere(list.items[0])).toBe(true);
+		// The row still says it once the server has given the new place itself.
+		deps.fetchPage.mockResolvedValue({ ...page([]), items: [mail(2, { location: to }), mail(1)] });
+		await list.refresh();
+		expect(list.movedHere(list.items[0])).toBe(true);
+	});
+
+	it('does not believe a page asked for before the move', async () => {
+		const { deps, list, ids } = await opened([2, 1]);
+		const slow = deferred<ReturnType<typeof page>>();
+		deps.fetchPage.mockReturnValueOnce(slow.promise);
+		const refresh = list.refresh();
+		await list.move([mail(2)], 'archive').ended;
+		slow.resolve(page([2, 1]));
+		await refresh;
+		expect(ids()).toEqual([1]);
+		expect(list.total).toBe(1);
+		// One asked for since is right: the mail came back.
+		await list.refresh();
+		expect(ids()).toEqual([2, 1]);
+		expect(list.movedHere(list.items[0])).toBe(false);
+	});
+
+	it('knows for the open mail what an answer on its way cannot', async () => {
+		const { deps, list } = await opened([1]);
+		const since = list.stamp();
+		const end = deferred<{ failed: number; skipped: number }>();
+		deps.moveEnd.mockReturnValueOnce(end.promise);
+		const { ended } = list.move([mail(1)], 'junk');
+		const place = { location: 'junk', folder_path: null };
+		expect(list.place(1, list.stamp())).toEqual(place);
+		end.resolve({ failed: 0, skipped: 0 });
+		await ended;
+		expect(list.place(1, since)).toEqual(place);
+		expect(list.place(1, list.stamp())).toBeUndefined();
+	});
+
+	it('brings back the mails of a job that did not start, or took none', async () => {
+		const { deps, list, ids } = await opened([2, 1]);
+		deps.startMove.mockRejectedValueOnce(new TypeError());
+		const { ended } = list.move([mail(2)], 'trash');
+		expect(ids()).toEqual([1]);
+		expect(await ended).toEqual({ failed: 1, unsure: false });
+		expect(ids()).toEqual([2, 1]);
+		deps.moveEnd.mockResolvedValueOnce({ failed: 2, skipped: 0 });
+		expect(await list.move([mail(2), mail(1)], 'trash').ended).toEqual({
+			failed: 2,
+			unsure: false
+		});
+		expect(ids()).toEqual([2, 1]);
+		// Nothing moved: the list on screen is right as it is.
+		expect(deps.fetchPage).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		['some failed', { failed: 1, skipped: 0 }, { failed: 1, unsure: false }],
+		['some were left alone', { failed: 0, skipped: 1 }, { failed: 0, unsure: false }],
+		['nobody can say', null, { failed: 0, unsure: true }]
+	])('reads the list again when %s', async (_, end, said) => {
+		const { deps, list, ids } = await opened([3, 2, 1]);
+		deps.moveEnd.mockResolvedValueOnce(end);
+		deps.fetchPage.mockResolvedValue(page([3, 1]));
+		expect(await list.move([mail(3), mail(2)], 'archive').ended).toEqual(said);
+		expect(ids()).toEqual([3, 1]);
+	});
+
+	it('offers to read it again when the user is further down', async () => {
+		const { deps, list, ids } = await opened([3, 2, 1]);
+		deps.moveEnd.mockResolvedValueOnce({ failed: 1, skipped: 0 });
+		deps.mayRefresh.mockReturnValue(false);
+		await list.move([mail(3), mail(2)], 'archive').ended;
+		expect(ids()).toEqual([1]);
+		expect(list.outdated).toBe(true);
+	});
+
+	it('is not outdated by its own moves', async () => {
+		const { deps, list } = await opened([3, 2, 1]);
+		deps.mayRefresh.mockReturnValue(false);
+		await list.move([mail(3)], 'archive').ended;
+		deps.fetchPage.mockResolvedValue(page([2, 1]));
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(list.outdated).toBe(false);
+		deps.fetchPage.mockResolvedValue(page([4, 2, 1]));
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(list.outdated).toBe(true);
+	});
+
+	it('goes on with the next page once every mail has left', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage
+			.mockResolvedValueOnce(page([4, 3], '3', 4))
+			.mockResolvedValueOnce(page([2, 1], null, 4));
+		await list.open(inbox);
+		await list.move([mail(4), mail(3)], 'archive').ended;
+		expect(ids()).toEqual([2, 1]);
+		expect(list.total).toBe(2);
+	});
+
+	it('puts back at once what it undoes, even before the job has ended', async () => {
+		const { deps, list, ids } = await opened([2, 1]);
+		const end = deferred<{ failed: number; skipped: number }>();
+		deps.moveEnd.mockReturnValueOnce(end.promise);
+		const move = list.move([mail(2)], 'archive');
+		const undone = move.undo();
+		expect(ids()).toEqual([2, 1]);
+		expect(list.movedHere(list.items[0])).toBe(false);
+		await vi.waitFor(() => expect(deps.startUndo).toHaveBeenCalledWith(20));
+		end.resolve({ failed: 0, skipped: 1 });
+		expect(await undone).toEqual({ failed: 0, unsure: false });
+		expect(await move.ended).toEqual({ failed: 0, unsure: false });
+		expect(ids()).toEqual([2, 1]);
+	});
+
+	it('undoes a job that was still starting, and starts no other', async () => {
+		const many = Array.from({ length: MARK_MAX + 1 }, (_, at) => at + 1);
+		const { deps, list } = await opened(many);
+		const start = deferred<number>();
+		deps.startMove.mockReturnValueOnce(start.promise);
+		const move = list.move(
+			many.map((id) => mail(id)),
+			'archive'
+		);
+		const undone = move.undo();
+		expect(deps.startUndo).not.toHaveBeenCalled();
+		start.resolve(20);
+		await undone;
+		await move.ended;
+		expect(deps.startUndo.mock.calls).toEqual([[20]]);
+		expect(deps.startMove).toHaveBeenCalledTimes(1);
+	});
+
+	it('moves more than the server takes in several jobs, undone together', async () => {
+		const many = Array.from({ length: MARK_MAX + 1 }, (_, at) => at + 1);
+		const { deps, list } = await opened(many);
+		deps.startMove.mockResolvedValueOnce(30).mockResolvedValueOnce(31);
+		const move = list.move(
+			many.map((id) => mail(id)),
+			'archive'
+		);
+		await move.ended;
+		expect(deps.startMove.mock.calls.map(([ids]) => (ids as number[]).length)).toEqual([
+			MARK_MAX,
+			1
+		]);
+		await move.undo();
+		expect(deps.startUndo.mock.calls).toEqual([[30], [31]]);
+		expect(list.items).toHaveLength(MARK_MAX + 1);
+	});
+
+	it.each([
+		['did not start', null, undefined, { failed: 1, unsure: false }, 1],
+		['left the mail where it is', 21, { failed: 0, skipped: 1 }, { failed: 1, unsure: false }, 1],
+		['ended nobody knows how', 21, null, { failed: 0, unsure: true }, 2]
+	])('says when the undo %s', async (_, job, end, said, reads) => {
+		const { deps, list, ids } = await opened([2, 1]);
+		const move = list.move([mail(2)], 'archive');
+		await move.ended;
+		deps.fetchPage.mockResolvedValue(page([1]));
+		deps.startUndo.mockResolvedValueOnce(job);
+		if (end !== undefined) deps.moveEnd.mockResolvedValueOnce(end);
+		expect(await move.undo()).toEqual(said);
+		expect(ids()).toEqual([1]);
+		// It is read again only when nobody can say.
+		expect(deps.fetchPage).toHaveBeenCalledTimes(reads);
+	});
+
+	it('lets the open mail go when it is the one that moved', async () => {
+		const { deps, list, ids } = await opened([2, 1], () => ({
+			location: ['inbox'],
+			unread: true
+		}));
+		list.hold(2);
+		deps.fetchPage.mockResolvedValue(page([1]));
+		await list.refresh();
+		expect(ids()).toEqual([2, 1]);
+		await list.move([mail(2)], 'archive').ended;
+		expect(ids()).toEqual([1]);
+	});
+
+	/** 6 mails on two pages. */
+	async function twoPages(query: () => MailQuery = inbox) {
+		const all = setup();
+		all.deps.fetchPage
+			.mockResolvedValueOnce(page([6, 5, 4], '4', 6))
+			.mockResolvedValueOnce(page([3, 2, 1], null, 6));
+		await all.list.open(query);
+		await all.list.more();
+		return all;
+	}
+	async function told(list: ReturnType<typeof createMailList>) {
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+	}
+
+	it('counts right once more is loaded after a move, and after its undo', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([6, 5, 4], '4', 6));
+		await list.open(inbox);
+		const move = list.move([mail(6)], 'archive');
+		await move.ended;
+		deps.fetchPage.mockResolvedValueOnce(page([3, 2, 1], null, 5));
+		await list.more();
+		expect([list.items.length, list.total]).toEqual([5, 5]);
+		deps.fetchPage.mockResolvedValue(page([5, 4, 3], '3', 5));
+		await told(list);
+		expect(list.outdated).toBe(false);
+		await move.undo();
+		expect([list.items.length, list.total]).toEqual([6, 6]);
+	});
+
+	it('is not outdated by a mail it still shows, moved here', async () => {
+		const { deps, list } = await twoPages(() => ({}));
+		await list.move([mail(6)], 'archive').ended;
+		const now = page([6, 5, 4], '4', 6);
+		now.items[0] = mail(6, { location: 'archive' });
+		deps.fetchPage.mockResolvedValue(now);
+		await told(list);
+		expect(list.outdated).toBe(false);
+	});
+
+	it('waits for the end of a move to say that it is outdated', async () => {
+		const { deps, list } = await twoPages();
+		const end = deferred<{ failed: number; skipped: number }>();
+		deps.moveEnd.mockReturnValueOnce(end.promise);
+		const { ended } = list.move([mail(6), mail(2)], 'archive');
+		// 6 has moved, 2 not yet.
+		deps.fetchPage.mockResolvedValue(page([5, 4, 3], '3', 5));
+		await told(list);
+		expect(list.outdated).toBe(false);
+		// Not even asked: the answer would say nothing yet.
+		expect(deps.fetchPage).toHaveBeenCalledTimes(2);
+		deps.fetchPage.mockResolvedValue(page([7, 5, 4], '4', 5));
+		end.resolve({ failed: 0, skipped: 0 });
+		await ended;
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(list.outdated).toBe(true);
+	});
+
+	it('takes the right count at the next change when a page came during a move', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([6, 5, 4], '4', 6));
+		await list.open(inbox);
+		const end = deferred<{ failed: number; skipped: number }>();
+		deps.moveEnd.mockReturnValueOnce(end.promise);
+		const { ended } = list.move([mail(6), mail(5)], 'archive');
+		// The server had moved one of the two.
+		deps.fetchPage.mockResolvedValueOnce(page([3, 2, 1], null, 5));
+		await list.more();
+		end.resolve({ failed: 0, skipped: 0 });
+		await ended;
+		deps.fetchPage.mockResolvedValue(page([4, 3, 2], '2', 4));
+		await told(list);
+		expect([list.total, list.outdated]).toEqual([4, false]);
+	});
+
+	it('goes on when a page read again holds only mails still moving', async () => {
+		const { deps, list, ids } = await twoPages();
+		deps.moveEnd.mockReturnValueOnce(new Promise(() => {}));
+		void list.move([mail(6), mail(5), mail(4)], 'archive');
+		deps.fetchPage
+			.mockResolvedValueOnce(page([6, 5, 4], '4', 6))
+			.mockResolvedValueOnce(page([3, 2, 1], null, 6));
+		await list.open(inbox);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(ids()).toEqual([3, 2, 1]);
+		expect(list.total).toBe(3);
+	});
+
+	it('shows again a mail undone after the list was read without it', async () => {
+		const { deps, list, ids } = await opened([2, 1]);
+		const move = list.move([mail(2)], 'archive');
+		await move.ended;
+		deps.fetchPage.mockResolvedValue(page([1]));
+		await list.refresh();
+		deps.fetchPage.mockResolvedValue(page([2, 1]));
+		await move.undo();
+		expect(ids()).toEqual([2, 1]);
+		expect(list.total).toBe(2);
+	});
+
+	it('shows again a mail undone while the list was being read without it', async () => {
+		const { deps, list, ids } = await opened([2, 1]);
+		const move = list.move([mail(2)], 'archive');
+		await move.ended;
+		const slow = deferred<ReturnType<typeof page>>();
+		deps.fetchPage.mockReturnValueOnce(slow.promise).mockResolvedValue(page([2, 1]));
+		const refresh = list.refresh();
+		await move.undo();
+		slow.resolve(page([1]));
+		await refresh;
+		expect(ids()).toEqual([2, 1]);
+	});
+
+	it('says when a move, its undo or their jobs answer with an error', async () => {
+		const { deps, list } = await opened([2, 1]);
+		deps.moveEnd.mockRejectedValueOnce(new TypeError());
+		const move = list.move([mail(2)], 'archive');
+		expect(await move.ended).toEqual({ failed: 0, unsure: true });
+		deps.moveEnd.mockRejectedValueOnce(new TypeError());
+		expect(await move.undo()).toEqual({ failed: 0, unsure: true });
+		const other = list.move([mail(1)], 'archive');
+		await other.ended;
+		deps.startUndo.mockRejectedValueOnce(new TypeError());
+		expect(await other.undo()).toEqual({ failed: 1, unsure: false });
+	});
+
+	/** 3 mails of 6, the first page. */
+	async function firstPage(query: () => MailQuery = inbox) {
+		const all = setup();
+		all.deps.fetchPage.mockResolvedValueOnce(page([6, 5, 4], '4', 6));
+		await all.list.open(query);
+		return all;
+	}
+
+	it('counts a mail that came back since it was moved', async () => {
+		const { deps, list } = await firstPage();
+		await list.move([mail(6)], 'archive').ended;
+		deps.fetchPage.mockResolvedValueOnce(page([6, 5, 4], '4', 6));
+		await list.refresh();
+		deps.fetchPage.mockResolvedValueOnce(page([3, 2, 1], null, 6));
+		await list.more();
+		expect([list.items.length, list.total]).toEqual([6, 6]);
+	});
+
+	it('counts a mail that the filters still show where it went', async () => {
+		const { deps, list } = await firstPage(() => ({}));
+		await list.move([mail(6)], 'archive').ended;
+		deps.fetchPage.mockResolvedValueOnce(page([3, 2, 1], null, 6));
+		await list.more();
+		expect([list.items.length, list.total]).toEqual([6, 6]);
+	});
+
+	it('shows a mail of the next page that came back since it was moved', async () => {
+		const { deps, list, ids } = await firstPage();
+		await list.move([mail(3)], 'archive').ended;
+		deps.fetchPage.mockResolvedValueOnce(page([3, 2, 1], null, 6));
+		await list.more();
+		expect(ids()).toEqual([6, 5, 4, 3, 2, 1]);
+		expect(list.total).toBe(6);
+	});
+
+	it('takes the right count at the next change when a move ended before its page came', async () => {
+		const { deps, list } = await firstPage();
+		const slow = deferred<ReturnType<typeof page>>();
+		deps.fetchPage.mockReturnValueOnce(slow.promise);
+		const more = list.more();
+		await list.move([mail(6)], 'archive').ended;
+		slow.resolve(page([3, 2, 1], null, 5));
+		await more;
+		deps.fetchPage.mockResolvedValue(page([5, 4, 3], '3', 5));
+		await told(list);
+		expect([list.total, list.outdated]).toEqual([5, false]);
+	});
+
+	it('looks again when a move crossed its look at the list', async () => {
+		const { deps, list } = await twoPages();
+		const slow = deferred<ReturnType<typeof page>>();
+		deps.fetchPage.mockReturnValueOnce(slow.promise);
+		await told(list);
+		await list.move([mail(6)], 'archive').ended;
+		deps.fetchPage.mockResolvedValue(page([5, 4, 3], '3', 5));
+		slow.resolve(page([6, 5, 4], '4', 6));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(list.outdated).toBe(false);
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(list.outdated).toBe(false);
+		expect(deps.fetchPage).toHaveBeenCalledTimes(4);
+	});
+
+	it('does not count twice a mail that left by a move, then by its reading', async () => {
+		const { deps, list } = await firstPage(() => ({ location: ['inbox'], unread: true }));
+		await list.move([mail(6)], 'archive').ended;
+		deps.fetchPage.mockResolvedValueOnce(page([3, 2, 1], null, 5));
+		await list.more();
+		await list.mark([6], true);
+		expect([list.items.length, list.total]).toEqual([5, 5]);
+	});
+
+	it('says no more of a move under other filters, nor once undone', async () => {
+		const { deps, list } = await opened([2, 1], () => ({}));
+		const there = { ...page([]), items: [mail(2, { location: 'archive' }), mail(1)] };
+		const move = list.move([mail(2)], 'archive');
+		await move.ended;
+		await move.undo();
+		deps.fetchPage.mockResolvedValue(there);
+		await list.refresh();
+		expect(list.movedHere(list.items[0])).toBe(false);
+		await list.move([mail(2, { location: 'archive' })], 'inbox').ended;
+		deps.fetchPage.mockResolvedValue(page([2, 1]));
+		await list.open(() => ({}));
+		expect(list.movedHere(list.items[0])).toBe(false);
+	});
+
+	it('offers a mail undone after the list was read without it, further down', async () => {
+		const { deps, list, ids } = await opened([2, 1]);
+		const move = list.move([mail(2)], 'archive');
+		await move.ended;
+		deps.fetchPage.mockResolvedValue(page([1]));
+		await list.refresh();
+		deps.mayRefresh.mockReturnValue(false);
+		deps.fetchPage.mockResolvedValue(page([2, 1]));
+		await move.undo();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(ids()).toEqual([1]);
+		expect(list.outdated).toBe(true);
+	});
+
+	it('keeps the last place asked when an older move ends after it', async () => {
+		const { deps, list } = await opened([2, 1]);
+		const first = deferred<{ failed: number; skipped: number }>();
+		deps.moveEnd.mockReturnValueOnce(first.promise).mockReturnValueOnce(new Promise(() => {}));
+		const { ended } = list.move([mail(2)], 'archive');
+		void list.move([mail(2, { location: 'archive' })], 'trash');
+		first.resolve({ failed: 0, skipped: 0 });
+		await ended;
+		expect(list.place(2, list.stamp())).toMatchObject({ location: 'trash' });
+	});
+
+	it('goes on with a long move once the screen is left', async () => {
+		const many = Array.from({ length: MARK_MAX + 1 }, (_, at) => mail(at + 1));
+		const { deps, list } = await opened([2, 1]);
+		const { ended } = list.move(many, 'archive');
+		list.stop();
+		await ended;
+		expect(deps.startMove).toHaveBeenCalledTimes(2);
 	});
 });

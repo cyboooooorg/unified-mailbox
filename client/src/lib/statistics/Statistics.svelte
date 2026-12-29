@@ -7,6 +7,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { toSearch, type Filters } from '../inbox/filters';
 	import { Button, ErrorMessage } from '../ui';
+	import ArchiveAll from './ArchiveAll.svelte';
 	import Claude from './Claude.svelte';
 	import type { StatisticsData } from './load';
 	import { numbers } from './numbers';
@@ -25,7 +26,7 @@
 
 <!-- The links are fixed app paths: there is nothing to resolve against a base. -->
 <!-- eslint-disable svelte/no-navigation-without-resolve -->
-{#snippet row(name: string, count: number, filters: Filters, detail = '')}
+{#snippet row(name: string, count: number, filters: Filters, detail = '', archives = '')}
 	{#snippet said()}
 		<span class="grow">
 			<bdi>{name}</bdi>
@@ -42,6 +43,7 @@
 		{:else}
 			<p class="row none">{@render said()}</p>
 		{/if}
+		{#if archives}<ArchiveAll address={archives} />{/if}
 	</li>
 {/snippet}
 
@@ -87,7 +89,8 @@
 						<!-- A name proves nothing: the address is always there. -->
 						{@const shown = withoutBidi(name)}
 						{@const plain = withoutBidi(address)}
-						{@render row(shown || plain, count, numbers.from(address), shown ? plain : '')}
+						{@const detail = shown ? plain : ''}
+						{@render row(shown || plain, count, numbers.from(address), detail, address)}
 					{/each}
 				</ul>
 			{:else}
@@ -145,12 +148,19 @@
 		list-style: none;
 	}
 	section :global(li) {
+		display: flex;
+		align-items: center;
+		gap: 0.75rem;
 		border-bottom: 1px solid var(--line);
 	}
 	section :global(a),
 	a {
 		color: inherit;
 		text-decoration: none;
+	}
+	section :global(li > .row) {
+		flex: 1;
+		min-width: 0;
 	}
 	section :global(.row),
 	.row {

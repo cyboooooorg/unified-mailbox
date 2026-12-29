@@ -179,6 +179,16 @@ export async function serve(
 		status: 'succeeded',
 		finished_at: '2026-01-05T09:00:01Z'
 	};
+	/** The mails before each move, by the id of its job. */
+	const moved = new Map<number, typeof mails>();
+	const move = (ids: number[], to: Schemas['MoveTargetDto']): [number, unknown] => {
+		const job_id = 100 + moved.size;
+		moved.set(job_id, mails);
+		mails = mails.map((mail) => (ids.includes(mail.id) ? { ...mail, location: to } : mail));
+		return [202, { job_id }];
+	};
+	const archivable = (sender: string | null) =>
+		mails.filter((mail) => mail.sender === sender && mail.location === 'inbox' && !mail.locked);
 	/** The mail of each view, by its token; and the view of each mail, with its end. */
 	const views = new Map<string, number>();
 	const given = new Map<number, { token: string; until: number }>();
@@ -193,7 +203,22 @@ export async function serve(
 			mark(ids, read);
 			return [202, { job_id: markJob.id }];
 		},
-		'GET /api/v1/jobs/20': () => [200, markJob]
+		'GET /api/v1/jobs/20': () => [200, markJob],
+		'POST /api/v1/mails/move': (body) => {
+			const { ids, to } = body as Schemas['MoveMailsRequest'];
+			return move(ids, to);
+		},
+		'GET /api/v1/mails/archive-sender': (_, query) => [
+			200,
+			{ count: archivable(query.get('sender')).length }
+		],
+		'POST /api/v1/mails/archive-sender': (body) => {
+			const { sender } = body as Schemas['ArchiveSenderDto'];
+			return move(
+				archivable(sender).map(({ id }) => id),
+				'archive'
+			);
+		}
 	};
 	const server = createServer((request, response) => {
 		const { pathname: path, searchParams } = new URL(request.url ?? '/', 'http://localhost');
@@ -257,6 +282,16 @@ export async function serve(
 					views.set(one.token, shown.id);
 				}
 				json(response, 200, viewOf(shown, one.token, one.until));
+				return;
+			}
+			const undo = /^POST \/api\/v1\/mails\/moves\/(\d+)\/undo$/.exec(route);
+			if (undo) {
+				mails = moved.get(Number(undo[1])) ?? mails;
+				json(response, 202, { job_id: 100 });
+				return;
+			}
+			if (/^GET \/api\/v1\/jobs\/1\d\d$/.test(route)) {
+				json(response, 200, { ...markJob, id: Number(path.split('/').at(-1)), kind: 'mails_move' });
 				return;
 			}
 			const answer = inbox[route] ?? API[route];

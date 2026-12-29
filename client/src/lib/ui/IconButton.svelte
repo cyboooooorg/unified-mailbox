@@ -48,12 +48,13 @@
 		background: var(--sel);
 		box-shadow: inset 0 0 0 1px var(--line);
 	}
-	button:disabled {
+	button:disabled,
+	button[aria-disabled='true'] {
 		opacity: 0.4;
 		cursor: default;
 	}
 	@media (hover: hover) {
-		button:hover:not(:disabled) {
+		button:hover:not(:disabled, [aria-disabled='true']) {
 			background: var(--sel);
 		}
 	}
