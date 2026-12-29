@@ -157,6 +157,8 @@ async function reading(id: number, search = '?') {
 async function choose(name: string) {
 	await filed().click();
 	await tag(name).click();
+	// The click may be handled after it returns: an Undo sent now would be of the action before.
+	await expect.element(tag(name)).not.toBeInTheDocument();
 }
 
 describe('the tag', () => {
