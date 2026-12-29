@@ -26,6 +26,8 @@ export interface MailListDeps {
 	lockMany(ids: number[], locked: boolean): Promise<Locked | null>;
 	/** The conversation of the mail; `null` when the server refused. */
 	mute(id: number, muted: boolean): Promise<Muted | 'no_conversation' | null>;
+	/** The mails that changed; `null` when the server refused. */
+	confirmSpam(ids: number[], confirmed: boolean): Promise<number[] | null>;
 	/** The id of the job; `null` when it did not start. */
 	startMove(ids: number[], to: MoveTarget): Promise<number | null>;
 	startUndo(job: number): Promise<number | null>;
@@ -41,22 +43,48 @@ export interface Marked {
 	unsure: boolean;
 }
 
-/** What the user switches on a mail. */
-type Switch = 'is_read' | 'locked' | 'muted';
+/** What became of a confirmation of spam. */
+export interface Confirmed {
+	/** The mails that changed: the ones to undo. The others were left alone, or `failed`. */
+	changed: number[];
+	failed: number;
+}
+
+/** What the user chooses for a mail, its place aside. */
+const SWITCHES = [
+	'is_read',
+	'locked',
+	'muted',
+	'tag',
+	'sorted',
+	'is_phishing',
+	'spam_confirmed'
+] as const;
+export type Switch = (typeof SWITCHES)[number];
 export type Choice = Partial<Pick<Mail, Switch>>;
+type Value = Mail[Switch];
 interface Choices {
 	/** The last choice for each mail that waits for its answer: shown over `base`. */
-	sent: Map<number, { value: boolean; order: number }>;
+	sent: Map<number, { value: Value; order: number }>;
 	/** The last choice the server took for each mail, and when. */
-	taken: Map<number, { value: boolean; order: number; at: number }>;
+	taken: Map<number, { value: Value; order: number; at: number }>;
 }
-const SWITCHES: Switch[] = ['is_read', 'locked', 'muted'];
+const namesOf = (choice: Choice) => SWITCHES.filter((name) => Object.hasOwn(choice, name));
 
-/** Whether the filters show the mail, as far as its switches go. */
+/** Whether the filters show the mail, as far as its switches go: no stricter than the server. */
 const passes = (query: MailQuery, mail: Pick<Mail, Switch>): boolean =>
 	(!query.unread || mail.is_read === false) &&
 	(!query.locked || mail.locked) &&
-	(!query.muted || mail.muted);
+	(!query.muted || mail.muted) &&
+	(!(query.tag?.length || query.untagged) ||
+		(mail.tag === null ? query.untagged === true : (query.tag ?? []).includes(mail.tag))) &&
+	(!query.tagged || mail.tag !== null) &&
+	(!query.sort_failed || mail.tag === null) &&
+	(!query.phishing || mail.is_phishing) &&
+	(!query.hide_spam || (mail.tag !== 'spam' && !mail.is_phishing));
+
+/** What a move made here changes: sent to the junk by the user, a mail is confirmed spam. */
+const at = (place: Place) => ({ ...place, spam_confirmed: place.location === 'junk' });
 
 /** A move on its way. */
 export interface Move {
@@ -103,17 +131,15 @@ export function createMailList(deps: MailListDeps) {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	/** What the server said, without the choices it has not confirmed. */
 	let base: Mail[] = [];
-	const choices: Record<Switch, Choices> = {
-		is_read: { sent: new Map(), taken: new Map() },
-		locked: { sent: new Map(), taken: new Map() },
-		muted: { sent: new Map(), taken: new Map() }
-	};
+	const choices = Object.fromEntries(
+		SWITCHES.map((name): [Switch, Choices] => [name, { sent: new Map(), taken: new Map() }])
+	) as Record<Switch, Choices>;
 	/** What was chosen for a mail, by the switches `pick` finds a choice for. */
-	const choose = (pick: (of: Choices) => { value: boolean } | undefined): Choice => {
+	const choose = (pick: (of: Choices) => { value: Value } | undefined): Choice => {
 		const choice: Choice = {};
 		for (const name of SWITCHES) {
 			const found = pick(choices[name]);
-			if (found) choice[name] = found.value;
+			if (found) Object.assign(choice, { [name]: found.value });
 		}
 		return choice;
 	};
@@ -184,13 +210,15 @@ export function createMailList(deps: MailListDeps) {
 	/** The open mail, and its last version seen here: it stays while it is open. */
 	let held: number | null = null;
 	let kept: Mail | null = null;
+	/** What the open mail last said of itself: once out of the list, nothing else refreshes it. */
+	let learned: Choice = {};
 
 	const render = () => {
 		const chosen = (mail: Mail) => {
 			const choice = choose(({ sent }) => sent.get(mail.id));
 			const { place } = locate(mail);
 			if (!place && Object.keys(choice).length === 0) return mail;
-			return { ...mail, ...place, ...choice };
+			return { ...mail, ...(place && at(place)), ...choice };
 		};
 		const shown = base.filter((mail) => locate(mail).shown).map(chosen);
 		hidden = 0;
@@ -205,7 +233,7 @@ export function createMailList(deps: MailListDeps) {
 			const after = shown.findIndex(
 				(mail) => mail.received_at < at || (mail.received_at === at && mail.id < id)
 			);
-			shown.splice(after < 0 ? shown.length : after, 0, chosen(kept));
+			shown.splice(after < 0 ? shown.length : after, 0, chosen({ ...kept, ...learned }));
 		}
 		items = shown;
 	};
@@ -306,7 +334,10 @@ export function createMailList(deps: MailListDeps) {
 		if (clock !== from || pending()) return changed();
 		const ours = base
 			.filter((mail) => locate(mail).shown)
-			.map((mail) => ({ ...mail, ...locate(mail).place }));
+			.map((mail) => {
+				const { place } = locate(mail);
+				return place ? { ...mail, ...at(place) } : mail;
+			});
 		const theirs = page.items;
 		const shown = Math.min(ours.length, theirs.length);
 		const start = (mails: Mail[]) => JSON.stringify(mails.slice(0, shown));
@@ -318,30 +349,29 @@ export function createMailList(deps: MailListDeps) {
 	}
 
 	/** Settles a choice: `true` taken, `false` refused, `null` nobody can say. */
-	function settle(
-		name: Switch,
-		ids: number[],
-		value: boolean,
-		mine: number,
-		outcome: boolean | null
-	): void {
-		const { sent, taken } = choices[name];
-		for (const id of ids) if (sent.get(id)?.order === mine) sent.delete(id);
-		if (outcome !== false) {
-			if (outcome) clock++;
-			// An older choice may be answered after a newer one, which holds.
-			const won = new Set(ids.filter((id) => (taken.get(id)?.order ?? 0) < mine));
-			if (outcome) for (const id of won) taken.set(id, { value, order: mine, at: clock });
-			base = base.map((mail) => (won.has(mail.id) ? { ...mail, [name]: value } : mail));
-			if (outcome && kept && won.has(kept.id)) kept = { ...kept, [name]: value };
-			if (outcome) {
-				const left = base.filter(
-					(mail) => !won.has(mail.id) || sent.has(mail.id) || passes(query, mail)
-				);
-				const gone = base.filter((mail) => !left.includes(mail) && !uncounted.has(mail.id));
-				total = Math.max(0, total - gone.length);
-				base = left;
+	function settle(ids: number[], choice: Choice, mine: number, outcome: boolean | null): void {
+		if (outcome) clock++;
+		/** An older choice may be answered after a newer one, which holds. */
+		const won = new Map<number, Choice>();
+		for (const name of namesOf(choice)) {
+			const { sent, taken } = choices[name];
+			const value = choice[name]!;
+			for (const id of ids) {
+				if (sent.get(id)?.order === mine) sent.delete(id);
+				if (outcome === false || (taken.get(id)?.order ?? 0) >= mine) continue;
+				won.set(id, { ...won.get(id), [name]: value });
+				if (outcome) taken.set(id, { value, order: mine, at: clock });
 			}
+		}
+		base = base.map((mail) => (won.has(mail.id) ? { ...mail, ...won.get(mail.id) } : mail));
+		if (outcome) {
+			if (kept) kept = { ...kept, ...won.get(kept.id) };
+			if (held !== null) learned = { ...learned, ...won.get(held) };
+			const waits = ({ id }: Mail) => namesOf(choice).some((name) => choices[name].sent.has(id));
+			const left = base.filter((mail) => !won.has(mail.id) || waits(mail) || passes(query, mail));
+			const gone = base.filter((mail) => !left.includes(mail) && !uncounted.has(mail.id));
+			total = Math.max(0, total - gone.length);
+			base = left;
 		}
 		render();
 		compareLater();
@@ -353,35 +383,50 @@ export function createMailList(deps: MailListDeps) {
 	 * read again, or offered to be.
 	 */
 	async function change(
-		name: Switch,
 		ids: number[],
-		value: boolean,
+		choice: Choice,
 		ask: (part: number[]) => Promise<number | 'unknown' | null>
 	): Promise<Marked> {
-		const { sent } = choices[name];
+		const names = namesOf(choice);
 		const mine = ++order;
-		for (const id of ids) sent.set(id, { value, order: mine });
+		for (const name of names) {
+			for (const id of ids) choices[name].sent.set(id, { value: choice[name]!, order: mine });
+		}
+		const waits = (id: number) => names.some((name) => choices[name].sent.get(id)?.order === mine);
 		render();
 		const result: Marked = { failed: 0, unsure: false };
 		let again = false;
 		for (let at = 0; at < ids.length; at += MARK_MAX) {
 			// Undo came first: what was not sent yet has nothing left to say.
-			const part = ids.slice(at, at + MARK_MAX).filter((id) => sent.get(id)?.order === mine);
+			const part = ids.slice(at, at + MARK_MAX).filter(waits);
 			if (part.length === 0) continue;
 			const lost = await ask(part).catch(() => null);
 			if (lost === 'unknown') {
 				result.unsure = again = true;
-				settle(name, part, value, mine, null);
+				settle(part, choice, mine, null);
 				continue;
 			}
 			const failed = lost ?? part.length;
 			result.failed += failed;
 			const all = failed >= part.length;
 			if (failed > 0 && !all) again = true;
-			settle(name, part, value, mine, failed === 0 ? true : all ? false : null);
+			settle(part, choice, mine, failed === 0 ? true : all ? false : null);
 		}
 		if (again) await reread();
 		return result;
+	}
+
+	/** The last request about each mail, or about spam: an opposite one could overtake it. */
+	const queue = new Map<number | 'spam', Promise<unknown>>();
+	function inTurn<T>(of: number | 'spam', ask: () => Promise<T>): Promise<T> {
+		const last = queue.get(of);
+		const mine = last ? last.then(ask, ask) : ask();
+		queue.set(of, mine);
+		const leave = () => {
+			if (queue.get(of) === mine) queue.delete(of);
+		};
+		mine.then(leave, leave);
+		return mine;
 	}
 
 	/** `true`: they are there, `null`: some may not be, and the list is to be read again. */
@@ -459,6 +504,15 @@ export function createMailList(deps: MailListDeps) {
 			if (id === held) return;
 			held = id;
 			kept = null;
+			learned = {};
+			render();
+		},
+		/** What the server says of the open mail, asked for at `since`: for the row kept for it. */
+		learn(mail: Pick<Mail, 'id' | Switch>, since: number): void {
+			if (mail.id !== held) return;
+			const { is_read, locked, muted, tag, sorted, is_phishing, spam_confirmed } = mail;
+			learned = { is_read, locked, muted, tag, sorted, is_phishing, spam_confirmed };
+			Object.assign(learned, takenSince(mail.id, since));
 			render();
 		},
 		more,
@@ -482,13 +536,13 @@ export function createMailList(deps: MailListDeps) {
 			latest++;
 		},
 		mark: (ids: number[], read: boolean): Promise<Marked> =>
-			change('is_read', ids, read, async (part) => {
+			change(ids, { is_read: read }, async (part) => {
 				if (ids.length > 1) return deps.markMany(part, read);
 				return (await deps.markOne(part[0], read)) ? 0 : 1;
 			}),
 		async lock(ids: number[], locked: boolean): Promise<Locked> {
 			let [waiting, unsupported] = [0, 0];
-			const { failed } = await change('locked', ids, locked, async (part) => {
+			const { failed } = await change(ids, { locked }, async (part) => {
 				const end = await (ids.length > 1
 					? deps.lockMany(part, locked)
 					: deps.lockOne(part[0], locked));
@@ -510,13 +564,53 @@ export function createMailList(deps: MailListDeps) {
 		): Promise<Muted | 'no_conversation' | null> {
 			let answer: Muted | 'no_conversation' | null = null;
 			const mine = order + 1;
-			await change('muted', [id], muted, async () => {
+			await change([id], { muted }, async () => {
 				answer = await deps.mute(id, muted);
 				if (answer === null || answer === 'no_conversation') return null;
-				settle('muted', [...answer.archiving, ...others], muted, mine, true);
+				settle([...answer.archiving, ...others], { muted }, mine, true);
 				return 0;
 			});
 			return answer;
+		},
+		/**
+		 * Corrects a mail, at once on screen. Its corrections go one after the other: `ask`
+		 * sends this one, and gives what the server stored instead of `choice`, if anything.
+		 * `false` when it was refused.
+		 */
+		async correct(id: number, choice: Choice, ask: () => Promise<Choice | null>): Promise<boolean> {
+			const stored = { ...choice };
+			const { failed } = await change([id], stored, async () => {
+				const answer = await inTurn(id, ask);
+				Object.assign(stored, answer);
+				return answer && 0;
+			});
+			return failed === 0;
+		},
+		/**
+		 * Confirms that mails are spam, or takes it back, at once on screen; `among`: only
+		 * for those, known once an earlier request is answered.
+		 */
+		async confirm(
+			ids: number[],
+			confirmed: boolean,
+			among?: Promise<number[]>
+		): Promise<Confirmed> {
+			const changed: number[] = [];
+			let asked = 0;
+			const { failed } = await change(ids, { spam_confirmed: confirmed }, (part) =>
+				inTurn('spam', async () => {
+					const only = among && (await among);
+					const some = only ? part.filter((id) => only.includes(id)) : part;
+					const answer = some.length > 0 ? await deps.confirmSpam(some, confirmed) : [];
+					if (answer === null) return null;
+					asked += part.length;
+					changed.push(...answer);
+					return 0;
+				})
+			);
+			// Those left alone are not what the screen says.
+			if (changed.length < asked) await reread();
+			return { changed, failed };
 		},
 		/**
 		 * Moves mails, at once on screen: those the filters no longer show leave the list, and

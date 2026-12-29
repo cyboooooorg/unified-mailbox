@@ -222,6 +222,98 @@ for (const width of [360, 1100]) {
 	);
 }
 
+for (const width of [360, 1100]) {
+	eachBrowser(`changing the tag of a mail, then undoing it, at ${width} px`, (tools) =>
+		withServer(async (own) => {
+			const { page, expect, violations } = tools;
+			await open(page, '/inbox', width, own.url);
+			await page.getByRole('article').nth(1).click();
+			const filed = page.getByRole('button', { name: /: change the tag$/ });
+			await filed.click();
+			const current = page.getByRole('menuitemradio', { name: 'Personal' });
+			await current.waitFor();
+			expect(await current.getAttribute('aria-checked')).toBe('true');
+			await expectNothingWider(tools);
+			await page.getByRole('menuitemradio', { name: 'Work' }).click();
+			await page.getByText('Tag: Work.').waitFor();
+			// The facts are read again.
+			const corrected = page.getByText('Corrected by you. Claude had said: Personal.');
+			await corrected.waitFor();
+			await expectNothingWider(tools);
+			await page.getByRole('button', { name: 'Undo' }).click();
+			await page.getByText('Action undone.').waitFor();
+			await page.getByRole('button', { name: 'Personal: change the tag' }).waitFor();
+			await corrected.waitFor({ state: 'detached' });
+			expect(await violations()).toEqual([]);
+		})
+	);
+}
+
+eachBrowser('the tags open with their key, from far down a mail too', (tools) =>
+	withServer(async (own) => {
+		const { page, expect, violations } = tools;
+		await open(page, '/inbox', 1100, own.url);
+		await page.getByRole('article').first().click();
+		await page.getByRole('button', { name: 'Important: change the tag' }).waitFor();
+		await page.mouse.move(0, 0);
+		await page.locator('.reader').evaluate((pane) => pane.scrollTo(0, pane.scrollHeight));
+		await page.keyboard.press('l');
+		const one = page.getByRole('menuitemradio', { name: 'Important' });
+		await one.waitFor();
+		const box = (await one.boundingBox())!;
+		expect(box.y).toBeGreaterThan(0);
+		expect(box.y + box.height).toBeLessThan(740);
+		await page.keyboard.press('Escape');
+		await one.waitFor({ state: 'detached' });
+		// The keys of the list still work.
+		await page.keyboard.press('j');
+		await page.getByRole('button', { name: 'Personal: change the tag' }).waitFor();
+		expect(await violations()).toEqual([]);
+	})
+);
+
+eachBrowser('a mail that is not phishing shows again, and Undo hides it', (tools) =>
+	withServer(async (own) => {
+		const { page, expect, violations } = tools;
+		await open(page, '/inbox?spam=shown', 360, own.url);
+		await page.getByRole('article').nth(3).click();
+		const warning = page.getByText('This mail looks like phishing.');
+		await warning.waitFor();
+		await expectNothingWider(tools);
+		await page.getByRole('button', { name: 'Not phishing' }).click();
+		await page.getByText('No longer marked as phishing.').waitFor();
+		await warning.waitFor({ state: 'detached' });
+		await page.getByRole('button', { name: 'Undo' }).click();
+		await warning.waitFor();
+		expect(await violations()).toEqual([]);
+	})
+);
+
+for (const width of [360, 1100]) {
+	eachBrowser(`confirming a spam, from a selection and in the mail, at ${width} px`, (tools) =>
+		withServer(async (own) => {
+			const { page, expect, violations } = tools;
+			await open(page, '/inbox?in=junk', width, own.url);
+			await page.getByRole('button', { name: 'Select', exact: true }).click();
+			const row = page.getByRole('article').first();
+			await row.click({ position: { x: 150, y: 20 } });
+			await page.getByRole('button', { name: 'More actions' }).click();
+			await page.getByRole('menuitem', { name: 'Confirm spam' }).click();
+			await page.getByText('Spam confirmed. It stays in the junk.').waitFor();
+			await row.click();
+			const fact = page.getByText('Confirmed by you.');
+			await fact.waitFor();
+			await expectNothingWider(tools);
+			await page.getByRole('button', { name: 'Undo' }).click();
+			await fact.waitFor({ state: 'detached' });
+			await page.getByRole('button', { name: 'More actions' }).click();
+			await page.getByRole('menuitem', { name: 'Confirm spam' }).click();
+			await fact.waitFor();
+			expect(await violations()).toEqual([]);
+		})
+	);
+}
+
 eachBrowser('finding a muted conversation again, and unmuting it', (tools) =>
 	withServer(async (own) => {
 		const { page, expect, violations } = tools;

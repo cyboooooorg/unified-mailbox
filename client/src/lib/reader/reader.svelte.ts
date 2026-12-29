@@ -1,5 +1,7 @@
 /** The open mail: its facts, then its view. Late answers are dropped. */
 import type { components } from '../api/schema';
+import type { Choice } from '../inbox/list.svelte';
+import { placedAt, type Place } from '../moves/moves';
 
 type Schemas = components['schemas'];
 export type Facts = Schemas['MailDetailDto'];
@@ -51,6 +53,12 @@ export function createReader(deps: ReaderDeps) {
 		loadingImages = false;
 	}
 
+	/** Text only: a mail flagged here is not to be trusted, whatever an older answer allows. */
+	function hideDocument() {
+		if (facts?.formatted && facts.is_phishing) facts = { ...facts, formatted: false };
+		dropView();
+	}
+
 	async function fetchFacts(): Promise<void> {
 		const from = opening;
 		const asked = ++factsAsked;
@@ -72,7 +80,7 @@ export function createReader(deps: ReaderDeps) {
 		}
 		facts = answer;
 		// Flagged or moved to junk meanwhile: the document leaves at once.
-		if (!answer.formatted) dropView();
+		if (!answer.formatted || answer.is_phishing) hideDocument();
 		schedule();
 	}
 
@@ -194,8 +202,14 @@ export function createReader(deps: ReaderDeps) {
 			if (facts) facts = { ...facts, muted };
 		},
 		/** Moved here, before the server confirms it. */
-		setPlace(place: Pick<Facts, 'location' | 'folder_path'>): void {
-			if (facts) facts = { ...facts, ...place };
+		setPlace(place: Place): void {
+			if (facts) facts = placedAt(facts, place);
+		},
+		/** Corrected here, the same. */
+		correct(choice: Choice): void {
+			if (!facts) return;
+			facts = { ...facts, ...choice };
+			if (choice.is_phishing) hideDocument();
 		},
 		get id() {
 			return id;

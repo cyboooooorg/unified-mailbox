@@ -114,7 +114,10 @@ const contentOf = (mail: Mail): Content | null =>
 		? CONTENTS[mail.id]
 		: { remote: 0, links: [], html: () => `<p>${mail.subject}</p><p>${mail.preview}</p>` };
 
-export function factsOf(mail: Mail): Schemas['MailDetailDto'] {
+export function factsOf(
+	mail: Mail,
+	corrected: Schemas['MailDetailDto']['corrected'] = null
+): Schemas['MailDetailDto'] {
 	const { preview, ...rest } = mail;
 	return {
 		...rest,
@@ -128,7 +131,7 @@ export function factsOf(mail: Mail): Schemas['MailDetailDto'] {
 					'https://example.org/agence/visite?ref=lettre\n\nÀ bientôt,\nl’équipe',
 		text_truncated: false,
 		formatted: !mail.is_phishing && mail.tag !== 'spam',
-		corrected: null
+		corrected
 	};
 }
 

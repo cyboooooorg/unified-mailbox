@@ -26,11 +26,40 @@
 		toSearch,
 		type Filters
 	} from './filters';
-	import { createMailList, isUnread, type Mail, type Move } from './list.svelte';
+	import {
+		createMailList,
+		isUnread,
+		type Choice,
+		type Mail,
+		type Move,
+		type Switch
+	} from './list.svelte';
 	import MailRow from './MailRow.svelte';
-	import { chipName } from './names';
+	import { chipName, tagName } from './names';
 	import Shortcuts from './Shortcuts.svelte';
-	import { jobEnd, lockMany, lockOne, moveEnd, muteOne, startMove, startUndo } from '../moves/jobs';
+	import {
+		confirmedText,
+		confirmEndText,
+		confirmUndoText,
+		mayConfirm,
+		mayCorrect,
+		phishingText,
+		TAG_KEY,
+		taggedText,
+		type Correctable
+	} from '../moves/corrections';
+	import {
+		confirmSpam,
+		correctTag,
+		flagPhishing,
+		jobEnd,
+		lockMany,
+		lockOne,
+		moveEnd,
+		muteOne,
+		startMove,
+		startUndo
+	} from '../moves/jobs';
 	import {
 		LOCK_KEY,
 		lockChanges,
@@ -69,13 +98,28 @@
 		onmarked: (ids: number[], read: boolean) => void;
 		onlocked: (ids: number[], locked: boolean) => void;
 		onmuted: (ids: number[], muted: boolean) => void;
-		onrefused: () => void;
+		oncorrected: (ids: number[], choice: Choice) => void;
+		/** The key that opens the tags of the open mail. */
+		ontagkey: () => void;
+		/** The screen may no longer be what the server says: the open mail is to be read again. */
+		onstale: () => void;
 		/** Where a mail was sent, or put back. */
 		onplaced: (id: number, place: Place) => void;
 	}
 
-	let { openId, hidden, onopen, onclose, onmarked, onlocked, onmuted, onrefused, onplaced }: Props =
-		$props();
+	let {
+		openId,
+		hidden,
+		onopen,
+		onclose,
+		onmarked,
+		onlocked,
+		onmuted,
+		oncorrected,
+		ontagkey,
+		onstale,
+		onplaced
+	}: Props = $props();
 
 	type Schemas = components['schemas'];
 
@@ -120,6 +164,7 @@
 		lockOne,
 		lockMany,
 		mute: muteOne,
+		confirmSpam,
 		startMove,
 		startUndo,
 		moveEnd,
@@ -354,6 +399,12 @@
 			event.preventDefault();
 			return;
 		}
+		if (event.key === TAG_KEY) {
+			// A selection has no single tag to change.
+			if (!event.repeat && openId !== null && selection.length === 0) ontagkey();
+			event.preventDefault();
+			return;
+		}
 		const action = Object.hasOwn(keys, event.key) ? keys[event.key] : undefined;
 		if (!action) return;
 		event.preventDefault();
@@ -367,6 +418,7 @@
 		return { accounts: accounts.data?.accounts ?? [], tags: tags.data ?? [] };
 	}
 
+	export const learn = (mail: Pick<Mail, 'id' | Switch>, since: number) => list.learn(mail, since);
 	export const stamp = () => list.stamp();
 	export const choice = (id: number, since: number) => list.choice(id, since);
 	export const placeOf = (id: number, since: number) => list.place(id, since);
@@ -398,7 +450,7 @@
 		const { failed } = await list.mark([id], read);
 		if (failed > 0) {
 			messages.follow(m.inbox_mark_failed());
-			onrefused();
+			onstale();
 		}
 	}
 
@@ -419,7 +471,7 @@
 	async function mark(ids: number[], read: boolean, of?: number) {
 		onmarked(ids, read);
 		const { failed, unsure } = await list.mark(ids, read);
-		if (unsure || failed > 0) onrefused();
+		if (unsure || failed > 0) onstale();
 		if (unsure) messages.follow(m.inbox_mark_unsure(), { of });
 		else if (failed === 1) messages.follow(m.inbox_mark_failed(), { of });
 		else if (failed > 1) {
@@ -475,7 +527,7 @@
 	async function sendLock(ids: number[], locked: boolean) {
 		onlocked(ids, locked);
 		const end = await list.lock(ids, locked);
-		if (end.failed > 0) onrefused();
+		if (end.failed > 0) onstale();
 		return end;
 	}
 
@@ -532,12 +584,12 @@
 		const text = muteEndText(await move.ended);
 		if (text === null) return;
 		messages.follow(text, { of, undo });
-		onrefused();
+		onstale();
 	}
 	async function sendMute(id: number, muted: boolean, others: number[] = []) {
 		onmuted([id], muted);
 		const answer = await list.mute(id, muted, others);
-		if (answer === null || answer === 'no_conversation') onrefused();
+		if (answer === null || answer === 'no_conversation') onstale();
 		else onmuted([...answer.archiving, ...others], muted);
 		return answer;
 	}
@@ -551,6 +603,105 @@
 		const done = answer !== null && answer !== 'no_conversation';
 		const minor = done && !back.unsure && back.failed === 0;
 		messages.follow(muteUndoText(done, back), { minor });
+	}
+
+	/** Gives a mail, listed or not, another tag. It stays where it is. */
+	export function setTag(mail: Correctable, tag: string): void {
+		if (!mayCorrect(mail) || mail.tag === tag) return;
+		// As the server does: only spam is phishing.
+		const choice = { tag, sorted: true, ...(tag === 'spam' ? {} : { is_phishing: false }) };
+		correct(mail, choice, taggedText(mail, tag, tagName(tag, known.tags)), m.correct_tag_failed, {
+			send: () => correctTag(mail.id, { tag }),
+			takeBack: async (before) =>
+				(await correctTag(mail.id, before)) && {
+					...before,
+					...(before.tag === null ? {} : { sorted: true })
+				}
+		});
+	}
+
+	/** Flags a mail, listed or not, as phishing, or clears the flag. */
+	export function setPhishing(mail: Correctable, phishing: boolean): void {
+		if (!mayCorrect(mail) || mail.is_phishing === phishing) return;
+		const flag = async (on: boolean) => ((await flagPhishing(mail.id, on)) ? {} : null);
+		correct(
+			mail,
+			{ is_phishing: phishing },
+			phishingText(mail, phishing),
+			m.correct_phishing_failed,
+			{ send: () => flag(phishing), takeBack: () => flag(!phishing) }
+		);
+	}
+
+	/** Shows a correction at once, with Undo. `takeBack` is given what `send` answered. */
+	function correct<T extends object>(
+		mail: Correctable,
+		choice: Choice,
+		text: string,
+		refused: () => string,
+		{
+			send,
+			takeBack
+		}: { send: () => Promise<T | null>; takeBack: (sent: T) => Promise<Choice | null> }
+	): void {
+		const { tag, sorted, is_phishing } = mail;
+		const before: Choice = { tag, sorted, is_phishing };
+		let undone = false;
+		let sent: T | null = null;
+		const undo = () => {
+			undone = true;
+			// Refused, there is nothing to take back.
+			void sendCorrection(mail.id, before, async () => (sent ? takeBack(sent) : {})).then((done) =>
+				messages.follow(done ? m.move_undone() : refused(), { minor: done })
+			);
+		};
+		const of = messages.show(text, { undo });
+		void sendCorrection(mail.id, choice, async () => (sent = await send()) && {}).then((done) => {
+			// The undo speaks for both.
+			if (done || undone) return;
+			oncorrected([mail.id], { ...before, ...list.choice(mail.id, list.stamp()) });
+			messages.follow(refused(), { of });
+		});
+	}
+	async function sendCorrection(id: number, choice: Choice, ask: () => Promise<Choice | null>) {
+		oncorrected([id], choice);
+		const done = await list.correct(id, choice, ask);
+		onstale();
+		return done;
+	}
+
+	function confirmSelection() {
+		const asked = selection.filter(mayConfirm);
+		if (asked.length === 0) return;
+		leaveSelection();
+		confirm(asked);
+	}
+	/** Confirms that these mails of the junk, listed or not, are spam. They stay there. */
+	export function confirm(asked: Correctable[]): void {
+		const ids = asked.filter(mayConfirm).map((mail) => mail.id);
+		if (ids.length === 0) return;
+		let undone = false;
+		const sent = sendConfirm(ids, true);
+		const undo = () => {
+			undone = true;
+			const changed = sent.then((end) => end.changed);
+			void sendConfirm(ids, false, changed).then((end) =>
+				messages.follow(confirmUndoText(end), { minor: end.failed === 0 })
+			);
+		};
+		const of = messages.show(confirmedText(ids.length), { undo });
+		void sent.then((end) => {
+			const text = confirmEndText(ids.length, end);
+			if (undone || text === null) return;
+			messages.follow(text, { of, undo: end.changed.length > 0 ? undo : undefined });
+		});
+	}
+	async function sendConfirm(ids: number[], confirmed: boolean, among?: Promise<number[]>) {
+		oncorrected(ids, { spam_confirmed: confirmed });
+		const end = await list.confirm(ids, confirmed, among);
+		if (end.failed >= ids.length) oncorrected(ids, { spam_confirmed: !confirmed });
+		onstale();
+		return end;
 	}
 
 	/** Moves these mails, listed or not. */
@@ -588,7 +739,7 @@
 		if (text === null) return;
 		const some = end.unsure || end.failed < mails.length;
 		messages.follow(text, { of, undo: some ? undo : undefined });
-		onrefused();
+		onstale();
 	}
 
 	async function putBack(move: Move, mails: Movable[]) {
@@ -599,7 +750,7 @@
 		const ended = move.undo(after);
 		for (const { id, location, folder_path } of mails) onplaced(id, { location, folder_path });
 		const end = await ended;
-		if (end.unsure || end.failed > 0) onrefused();
+		if (end.unsure || end.failed > 0) onstale();
 		return end;
 	}
 
@@ -642,7 +793,12 @@
 					onclick={markSelection}
 				/>
 				<MoveButton to="trash" mails={selection} onmove={actSelection} />
-				<MoveMenu mails={selection} onmove={actSelection} onlock={lockSelection} />
+				<MoveMenu
+					mails={selection}
+					onmove={actSelection}
+					onlock={lockSelection}
+					onconfirm={confirmSelection}
+				/>
 				<IconButton label={m.inbox_select_done()} icon={X} onclick={leaveSelection} />
 			</div>
 		{:else}

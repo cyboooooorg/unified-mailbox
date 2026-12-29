@@ -205,6 +205,23 @@ export async function serve(
 		move(archiving, 'archive');
 		return { job_id, archiving };
 	};
+	/** The first tag of each mail corrected here. */
+	const firsts = new Map<number, string | null>();
+	const factsNow = (mail: (typeof mails)[number]) => {
+		const from = firsts.get(mail.id);
+		return factsOf(mail, from === undefined ? null : { from, by_claude: true });
+	};
+	const correct = (id: number, over: Schemas['CorrectTagRequest']): Schemas['TagCorrectedDto'] => {
+		const { tag: before, is_phishing } = byId(id)!;
+		const tag = over.tag ?? null;
+		if (!firsts.has(id)) firsts.set(id, before);
+		if (firsts.get(id) === tag) firsts.delete(id);
+		const flag = over.is_phishing ?? (tag === 'spam' && is_phishing);
+		mails = mails.map((mail) =>
+			mail.id === id ? { ...mail, tag, sorted: tag !== null, is_phishing: flag } : mail
+		);
+		return { before: { tag: before, is_phishing } };
+	};
 	const archivable = (sender: string | null) =>
 		mails.filter((mail) => mail.sender === sender && mail.location === 'inbox' && !mail.locked);
 	/** The mail of each view, by its token; and the view of each mail, with its end. */
@@ -225,6 +242,17 @@ export async function serve(
 			const { ids, locked } = body as Schemas['LockMailsRequest'];
 			lock(ids, locked);
 			return [202, { job_id: markJob.id }];
+		},
+		'POST /api/v1/mails/confirm-spam': (body) => {
+			const { ids, confirmed } = body as Schemas['ConfirmSpamRequest'];
+			const changed = mails
+				.filter((mail) => ids.includes(mail.id) && mail.location === 'junk')
+				.filter((mail) => mail.spam_confirmed !== confirmed)
+				.map((mail) => mail.id);
+			mails = mails.map((mail) =>
+				changed.includes(mail.id) ? { ...mail, spam_confirmed: confirmed } : mail
+			);
+			return [200, { changed } satisfies Schemas['SpamConfirmedDto']];
 		},
 		'GET /api/v1/jobs/20': () => [200, markJob],
 		'POST /api/v1/mails/move': (body) => {
@@ -296,10 +324,28 @@ export async function serve(
 				});
 				return;
 			}
+			const tagged = /^PUT \/api\/v1\/mails\/(\d+)\/tag$/.exec(route);
+			if (tagged) {
+				void text(request).then((body) => {
+					const asked = JSON.parse(body) as Schemas['CorrectTagRequest'];
+					json(response, 200, correct(Number(tagged[1]), asked));
+				});
+				return;
+			}
+			const flagged = /^PUT \/api\/v1\/mails\/(\d+)\/phishing$/.exec(route);
+			if (flagged) {
+				void text(request).then((body) => {
+					const { phishing } = JSON.parse(body) as Schemas['FlagPhishingRequest'];
+					const id = Number(flagged[1]);
+					mails = mails.map((one) => (one.id === id ? { ...one, is_phishing: phishing } : one));
+					response.writeHead(204).end();
+				});
+				return;
+			}
 			const mail = /^GET \/api\/v1\/mails\/(\d+)$/.exec(route);
 			const found = mail && byId(Number(mail[1]));
 			if (found) {
-				json(response, 200, factsOf(found));
+				json(response, 200, factsNow(found));
 				return;
 			}
 			const view = /^POST \/api\/v1\/mails\/(\d+)\/view$/.exec(route);

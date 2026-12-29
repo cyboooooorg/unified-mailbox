@@ -1,5 +1,6 @@
-/** The requests that move and lock mails and mute conversations, and their jobs, for every screen. */
+/** The requests that move, lock and correct mails and mute conversations, and their jobs. */
 import { api } from '../api/app';
+import type { components } from '../api/schema';
 import { session } from '../auth/session.svelte';
 import { events } from '../events/hub.svelte';
 import { followJob } from '../status/follow-job';
@@ -81,4 +82,31 @@ export async function muteOne(
 	});
 	if (data) return { job: data.job_id, archiving: data.archiving };
 	return error?.error.code === 'no_conversation' ? 'no_conversation' : null;
+}
+
+/**
+ * Gives the mail a tag, and answers what it had: sending that back undoes it. `null` when the
+ * server or the mailbox refused.
+ */
+export async function correctTag(
+	id: number,
+	body: components['schemas']['CorrectTagRequest']
+): Promise<components['schemas']['TagBeforeDto'] | null> {
+	const { data } = await api.PUT('/api/v1/mails/{id}/tag', { params: { path: { id } }, body });
+	return data?.before ?? null;
+}
+
+/** `false` when the server refused. */
+export async function flagPhishing(id: number, phishing: boolean): Promise<boolean> {
+	const { response } = await api.PUT('/api/v1/mails/{id}/phishing', {
+		params: { path: { id } },
+		body: { phishing }
+	});
+	return response.ok;
+}
+
+/** The mails that changed; `null` when the server refused. */
+export async function confirmSpam(ids: number[], confirmed: boolean): Promise<number[] | null> {
+	const { data } = await api.POST('/api/v1/mails/confirm-spam', { body: { ids, confirmed } });
+	return data?.changed ?? null;
 }

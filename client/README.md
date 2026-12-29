@@ -258,9 +258,20 @@ navigation.
   One request is sent at a time, and its message, which waits for the answer,
   leaves the Undo of a later action on screen and comes after it.
   The "Muted" filter, with the place "Everywhere", finds them again.
+- **Correcting.** In the open mail, "Filed under" is a button that opens the
+  tags, the current one ticked; so do the key `l` and "Change tag" in the "…"
+  menu, which also has "Report as phishing" or "Not phishing" and "Confirm spam".
+  The phishing warning has its own "Not phishing". A selection only has "Confirm
+  spam", for its mails of the junk that are not confirmed. No correction moves the
+  mail, and the message says so where one may expect it. `list.correct` sends the
+  corrections of a mail one after the other, so that the last one holds; Undo
+  sends back what the server says it replaced, or the opposite request for the
+  mails it says it changed. A mail that the filters no longer show leaves the
+  list, unless it is open: the row kept for it then follows what the reader reads
+  (`list.learn`).
 - **Keyboard.** `j`, `k`, the arrows, `Enter`, `o`, `x`, `u`, `e` (archive), `#`
   or `Delete` (trash), `!` (spam), `i` (inbox), `v` (lock), `m` (mute the
-  conversation), `z` (undo), `Escape` and `?` work while the focus is in the
+  conversation), `l` (the tags of the open mail), `z` (undo), `Escape` and `?` work while the focus is in the
   list, which has one stop for Tab. From the open mail, all but `Enter`, `o` and
   `x` work too; the arrows scroll it. They work as well once a press on the text
   of the mail has left the focus nowhere, but not from a field, a menu or a

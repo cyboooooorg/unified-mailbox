@@ -23,6 +23,19 @@ export const MOVE_KEYS: Record<string, MoveTarget> = {
 export const samePlace = (a: Place, b: Place): boolean =>
 	a.location === b.location && (a.folder_path ?? null) === (b.folder_path ?? null);
 
+/**
+ * The open mail once it is at this place. Whether it was confirmed as spam is only sure when
+ * it leaves the junk: the server says the rest.
+ */
+export const placedAt = <T extends Place & { spam_confirmed: boolean }>(
+	mail: T,
+	place: Place
+): T => ({
+	...mail,
+	...place,
+	spam_confirmed: mail.spam_confirmed && place.location === 'junk'
+});
+
 /** Whether the server would move the mail: it leaves the others where they are. */
 export function applies(to: MoveTarget, mail: Movable): boolean {
 	if (mail.gone || mail.sent || mail.location === 'sent' || mail.location === to) return false;
