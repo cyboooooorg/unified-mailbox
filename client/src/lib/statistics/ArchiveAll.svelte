@@ -2,6 +2,7 @@
 <script lang="ts">
 	import { m } from '#lib/paraglide/messages.js';
 	import { api } from '../api/app';
+	import { withoutBidi } from '../i18n/bidi';
 	import { formatNumber } from '../i18n/format';
 	import { locale } from '../i18n/locale.svelte';
 	import { moveEnd, startUndo } from '../moves/jobs';
@@ -10,17 +11,20 @@
 
 	interface Props {
 		address: string;
-		/** What the row calls the sender. */
-		name: string;
 	}
 
-	let { address, name }: Props = $props();
+	let { address }: Props = $props();
+
+	/** The address, not the name: anybody can take a name. */
+	const name = $derived(withoutBidi(address));
 
 	let open = $state(false);
 	let count = $state(0);
 	let busy = $state(false);
 
 	async function ask() {
+		// Not `disabled`, which would drop the focus the dialog gives back.
+		if (busy) return;
 		busy = true;
 		const query = { sender: address };
 		const answer = await api
@@ -50,18 +54,19 @@
 			const id = await startUndo(job).catch(() => null);
 			const end = id === null ? null : await moveEnd(id).catch(() => null);
 			const failed = id === null ? asked : end ? end.failed + end.skipped : 0;
-			messages.show(undoText({ failed, unsure: id !== null && !end }));
+			const unsure = id !== null && !end;
+			messages.follow(undoText({ failed, unsure }), { minor: failed === 0 && !unsure });
 		};
-		messages.show(movedText('archive', asked), { undo: () => void undo() });
+		const of = messages.show(movedText('archive', asked), { undo: () => void undo() });
 		const end = await moveEnd(job).catch(() => null);
 		if (undone) return;
 		const text = endText('archive', asked, { failed: end?.failed ?? 0, unsure: !end });
 		const some = !end || end.failed < asked;
-		if (text !== null) messages.show(text, some ? { undo: () => void undo() } : {});
+		if (text !== null) messages.follow(text, { of, undo: some ? () => void undo() : undefined });
 	}
 </script>
 
-<Button compact disabled={busy} aria-label={m.archive_all_of({ name })} onclick={ask}>
+<Button compact aria-disabled={busy} aria-label={m.archive_all_of({ name })} onclick={ask}>
 	{m.archive_all()}
 </Button>
 <Dialog

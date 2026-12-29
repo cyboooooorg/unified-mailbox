@@ -151,7 +151,9 @@ describe('from the list', () => {
 		await press('ei#');
 		rows()[1].focus();
 		await press('e');
-		await expect.element(row(0).getByRole('button', { name: 'Archive' })).toBeDisabled();
+		await expect
+			.element(row(0).getByRole('button', { name: 'Archive' }))
+			.toHaveAttribute('aria-disabled', 'true');
 		rows()[2].focus();
 		await press('i');
 		await press('{Control>}e{/Control}');
@@ -219,7 +221,7 @@ describe('a selection', () => {
 		await select(screen);
 		for (const name of ['Archive', 'Move to trash']) {
 			const button = screen.getByRole('toolbar').getByRole('button', { name });
-			await expect.element(button).toBeDisabled();
+			await expect.element(button).toHaveAttribute('aria-disabled', 'true');
 		}
 		await row(0).click();
 		await screen.getByRole('button', { name: 'More actions' }).click();
@@ -292,11 +294,15 @@ describe('from the open mail', () => {
 		await reading(1, '?in=everywhere');
 		held = true;
 		await reader().getByRole('button', { name: 'Archive' }).click();
-		await expect.element(reader().getByRole('button', { name: 'Archive' })).toBeDisabled();
+		await expect
+			.element(reader().getByRole('button', { name: 'Archive' }))
+			.toHaveAttribute('aria-disabled', 'true');
 		expect(openMail()).toBe('999');
 		await expect.element(row(1)).toMatchTextContent(/Moved: Archive/);
 		messages.undo();
-		await expect.element(reader().getByRole('button', { name: 'Archive' })).toBeEnabled();
+		await expect
+			.element(reader().getByRole('button', { name: 'Archive' }))
+			.toHaveAttribute('aria-disabled', 'false');
 		held = false;
 	});
 
@@ -327,4 +333,40 @@ describe('from the open mail', () => {
 		expect(moves()).toEqual([{ ids: [998], to: 'archive' }]);
 		expect(openMail()).toBe('1000');
 	});
+
+	it('acts on the open mail with its buttons, whatever is selected', async () => {
+		const screen = await reading(0);
+		await screen.getByRole('button', { name: 'Select' }).click();
+		await row(2).click();
+		await reader().getByRole('button', { name: 'Archive' }).click();
+		expect(moves()).toEqual([{ ids: [1000], to: 'archive' }]);
+		await expect.element(screen.getByRole('toolbar')).toBeVisible();
+	});
+
+	it('keeps the focus on a button that its own press disables', async () => {
+		await reading(1, '?in=everywhere');
+		const button = reader().getByRole('button', { name: 'Archive' });
+		(button.element() as HTMLElement).focus();
+		await press('{Enter}');
+		await expect.element(button).toHaveAttribute('aria-disabled', 'true');
+		await expect.element(button).toHaveFocus();
+		await press('{Enter}');
+		expect(moves()).toHaveLength(1);
+	});
+});
+
+it('keeps the Undo of the last action when an earlier one ends', async () => {
+	await open();
+	rows()[0].focus();
+	await press('e');
+	await vi.waitFor(() => expect(document.activeElement).toBe(rows()[0]));
+	held = true;
+	await press('z');
+	rows()[2].focus();
+	await press('#');
+	held = false;
+	await vi.waitFor(() => expect(undos()).toEqual([20]));
+	await new Promise((done) => setTimeout(done, 1500));
+	expect(said()).toBe('Mail moved to the trash.');
+	expect(messages.current?.undo).toBeDefined();
 });

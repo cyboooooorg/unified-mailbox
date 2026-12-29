@@ -378,6 +378,7 @@
 	"move_failed_one": "1 mail n'a pas pu être déplacé.",
 	"move_failed": "{count} mails n'ont pas pu être déplacés.",
 	"move_unsure": "Certains mails n'ont peut-être pas été déplacés.",
+	"move_undo_unsure": "Certains mails n'ont peut-être pas été remis à leur place.",
 	"move_undone": "Action annulée.",
 	"move_undo_failed_one": "1 mail n'a pas pu être remis à sa place.",
 	"move_undo_failed": "{count} mails n'ont pas pu être remis à leur place.",

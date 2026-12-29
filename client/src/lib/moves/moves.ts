@@ -62,7 +62,7 @@ export function endText(to: MoveTarget, count: number, { failed, unsure }: Moved
 }
 
 export function undoText({ failed, unsure }: Moved): string {
-	if (unsure) return m.move_unsure();
+	if (unsure) return m.move_undo_unsure();
 	if (failed === 0) return m.move_undone();
 	return failed === 1 ? m.move_undo_failed_one() : m.move_undo_failed({ count: number(failed) });
 }

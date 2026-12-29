@@ -63,7 +63,7 @@ describe('what is said', () => {
 		[{ failed: 0, unsure: false }, 'Action undone.'],
 		[{ failed: 1, unsure: false }, '1 mail could not be put back.'],
 		[{ failed: 2, unsure: false }, '2 mails could not be put back.'],
-		[{ failed: 0, unsure: true }, 'Some mails may not have been moved.']
+		[{ failed: 0, unsure: true }, 'Some mails may not have been put back.']
 	])('once an undo ended with %o', (end, text) => {
 		expect(undoText(end)).toBe(text);
 	});

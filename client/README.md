@@ -225,7 +225,9 @@ navigation.
   move at once: a mail leaves the list when the filters no longer show its new
   place, or else its row names it. It comes back when the mailbox refuses, and
   the list is read again when the server cannot say which mails failed. When the
-  open mail leaves, the next one takes its place, or the list in one pane. Undo
+  open mail leaves, the next one takes its place, or the list in one pane. The
+  keys move the selection if there is one; the buttons of the open mail are about
+  it alone. Undo
   stays for 8 seconds, and works while the job runs: the server knows where each
   mail was. More than 1,000 mails go in several jobs, undone together.
 - **Keyboard.** `j`, `k`, the arrows, `Enter`, `o`, `x`, `u`, `e` (archive), `#`

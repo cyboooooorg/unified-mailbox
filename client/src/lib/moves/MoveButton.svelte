@@ -1,4 +1,7 @@
-<!-- Archive or trash: disabled, never removed, when it applies to none of the mails. -->
+<!--
+	Archive or trash: disabled, never removed, when it applies to none of the mails. It keeps
+	the focus then, which `disabled` would drop: the press that disables it is its own.
+-->
 <script lang="ts">
 	import Archive from '@lucide/svelte/icons/archive';
 	import Trash from '@lucide/svelte/icons/trash-2';
@@ -14,12 +17,16 @@
 	}
 
 	let { to, mails, onmove, tabindex }: Props = $props();
+
+	const off = $derived(!mails.some((mail) => applies(to, mail)));
 </script>
 
 <IconButton
 	label={to === 'archive' ? m.move_archive() : m.move_to_trash()}
 	icon={to === 'archive' ? Archive : Trash}
-	disabled={!mails.some((mail) => applies(to, mail))}
+	aria-disabled={off}
 	{tabindex}
-	onclick={() => onmove(to)}
+	onclick={() => {
+		if (!off) onmove(to);
+	}}
 />

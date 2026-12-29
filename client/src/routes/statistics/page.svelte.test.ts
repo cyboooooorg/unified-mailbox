@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import { inventedMails, mailCounts, mailSenders, tags as defaultTags } from '../../../e2e/mails';
 import type { components } from '../../lib/api/schema';
@@ -427,14 +428,20 @@ describe('archive all', () => {
 	async function ask() {
 		mails = [mail({ received_at: at(29), sender: 'a@example.com', sender_name: 'Shop' })];
 		const screen = await render(Page);
-		await screen.getByRole('button', { name: 'Archive all: Shop' }).click();
+		// From the keyboard: a click gives no focus to a button in every browser.
+		const button = screen.getByRole('button', { name: 'Archive all: a@example.com' });
+		await expect.element(button).toBeVisible();
+		(button.element() as HTMLElement).focus();
+		await userEvent.keyboard('{Enter}');
 		return screen;
 	}
 	const text = () => messages.current?.text;
 
 	it('gives the number first, and nothing moves when cancelled', async () => {
 		const screen = await ask();
-		const dialog = screen.getByRole('dialog', { name: 'Archive all the mails from Shop?' });
+		const dialog = screen.getByRole('dialog', {
+			name: 'Archive all the mails from a@example.com?'
+		});
 		await expect
 			.element(dialog)
 			.toMatchTextContent(/3 mails in the inbox will be archived.*Locked mails stay/);
@@ -443,6 +450,7 @@ describe('archive all', () => {
 		});
 		await dialog.getByRole('button', { name: 'Cancel' }).click();
 		await expect.element(dialog).not.toBeInTheDocument();
+		await expect.element(screen.getByRole('button', { name: /^Archive all/ })).toHaveFocus();
 		expect(mocks.post).not.toHaveBeenCalled();
 	});
 
@@ -494,7 +502,7 @@ describe('archive all', () => {
 		failing = null;
 		messages.hide();
 		mocks.post.mockRejectedValue(new TypeError());
-		await screen.getByRole('button', { name: 'Archive all: Shop' }).click();
+		await screen.getByRole('button', { name: 'Archive all: a@example.com' }).click();
 		await screen.getByRole('dialog').getByRole('button', { name: 'Archive all' }).click();
 		await vi.waitFor(() => expect(text()).toMatch(/^The mails could not be archived/));
 	});

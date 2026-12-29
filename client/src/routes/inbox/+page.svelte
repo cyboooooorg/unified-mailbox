@@ -59,7 +59,8 @@
 		stamp(): number;
 		choice(id: number, since: number): boolean | undefined;
 		placeOf(id: number, since: number): Place | undefined;
-		act(to: MoveTarget, mail: Movable | undefined): void;
+		act(to: MoveTarget, mails: Movable[]): void;
+		actKey(to: MoveTarget, mail: Movable): void;
 		names(): { accounts: Schemas['AccountDto'][]; tags: Schemas['TagDto'][] };
 	}>();
 
@@ -150,12 +151,13 @@
 			if (!reader.gone) void list?.setRead(reader.facts.id, reader.facts.is_read === false);
 		} else if (Object.hasOwn(MOVE_KEYS, event.key)) {
 			event.preventDefault();
-			if (!event.repeat) move(MOVE_KEYS[event.key]);
+			if (!event.repeat) list?.actKey(MOVE_KEYS[event.key], { ...reader.facts, gone: reader.gone });
 		} else list?.readerKey(event);
 	}
 
+	/** The buttons of the open mail are about it alone, whatever is selected. */
 	function move(to: MoveTarget) {
-		if (reader.facts) list?.act(to, { ...reader.facts, gone: reader.gone });
+		if (reader.facts) list?.act(to, [{ ...reader.facts, gone: reader.gone }]);
 	}
 
 	onMount(() =>

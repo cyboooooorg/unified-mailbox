@@ -56,7 +56,7 @@ export function createMailList(deps: MailListDeps) {
 	let items = $state.raw<Mail[]>([]);
 	/** What the server said, the mails hidden here included. */
 	let total = $state(0);
-	/** The mails of `base` that a move takes out of the list. */
+	/** The mails that `total` counts and a move takes out, less those that an undo puts back. */
 	let hidden = $state(0);
 	let next = $state<string | null>(null);
 	let loading = $state(false);
@@ -93,6 +93,14 @@ export function createMailList(deps: MailListDeps) {
 	const placed = new Map<number, { place: Place; order: number; at: number }>();
 	/** The clock of the request that gave each mail of the list. */
 	const listed = new Map<number, number>();
+	/** The last move asked for each mail here: its row names the place. */
+	const labels = new Map<number, MoveTarget>();
+	/** The mails of `base` that had left when the server gave `total`. */
+	let uncounted = new Set<number>();
+	/** `total` came while mails were moving: it may count some of them or not. */
+	let uncertain = false;
+	/** The list, by its request, that waits for the moves to end before it is compared. */
+	let waiting = -1;
 
 	/** Where the mail is, when an answer to a request that left at `since` cannot know it. */
 	const placeSince = (id: number, since: number): Place | undefined => {
@@ -104,6 +112,21 @@ export function createMailList(deps: MailListDeps) {
 		const place = placeSince(mail.id, since);
 		const stays = !place || samePlace(place, mail);
 		return { place: stays ? null : place, shown: stays || covers(asked, place) };
+	};
+
+	/** The total of an answer to a request that left at `from`. */
+	const count = (answer: number, from: number) => {
+		total = answer;
+		uncertain = moving.size > 0 || clock !== from;
+		uncounted = new Set(
+			base
+				.filter((mail) => {
+					const known = placed.get(mail.id);
+					if (!known || known.at > from || known.at <= (listed.get(mail.id) ?? 0)) return false;
+					return !samePlace(known.place, mail) && !covers(query, known.place);
+				})
+				.map((mail) => mail.id)
+		);
 	};
 
 	/** The open mail, and its last version seen here: it stays while it is open. */
@@ -118,7 +141,10 @@ export function createMailList(deps: MailListDeps) {
 			return { ...mail, ...place, is_read: choice ? choice.read : mail.is_read };
 		};
 		const shown = base.filter((mail) => locate(mail).shown).map(chosen);
-		hidden = base.length - shown.length;
+		hidden = 0;
+		for (const mail of base) {
+			hidden += Number(!locate(mail).shown) - Number(uncounted.has(mail.id));
+		}
 		const found = base.find((mail) => mail.id === held);
 		if (found) kept = found;
 		else if (kept && locate(kept).shown) {
@@ -165,14 +191,41 @@ export function createMailList(deps: MailListDeps) {
 			listed.clear();
 			base = page.items;
 			for (const { id } of base) listed.set(id, from);
+			count(page.total, from);
 			render();
-			total = page.total;
 			next = page.next_before;
 			loaded = true;
 			moreFailed = false;
 			outdated = false;
+			fill();
 		}
 		if (missed) changed();
+	}
+
+	async function more(): Promise<void> {
+		if (next === null || loadingMore || loading) return;
+		const id = latest;
+		const from = clock;
+		loadingMore = true;
+		const page = await attempt({ ...query, before: next });
+		if (id !== latest) return;
+		loadingMore = false;
+		moreFailed = page === null;
+		if (!page) return;
+		const known = new Set(base.map((mail) => mail.id));
+		const added = page.items.filter((mail) => !known.has(mail.id));
+		for (const mail of added) listed.set(mail.id, from);
+		base = [...base, ...added];
+		count(page.total, from);
+		render();
+		next = page.next_before;
+		pages++;
+		fill();
+	}
+
+	/** Every mail loaded has left: those of the next page, if any, take their place. */
+	function fill(): void {
+		if (items.length === 0 && base.length > 0) void more();
 	}
 
 	/** `mails_changed`, or a stream that comes back and may have missed one. */
@@ -190,18 +243,29 @@ export function createMailList(deps: MailListDeps) {
 		}
 		if (outdated) return;
 		if (!loaded || (pages === 1 && deps.mayRefresh())) return load();
+		if (moving.size > 0) {
+			// The server moves them one by one: it is compared once they have all moved.
+			waiting = latest;
+			return;
+		}
 		const id = latest;
 		const mine = ++checks;
 		const from = clock;
 		const page = await attempt(query);
 		if (id !== latest || mine !== checks || !page) return;
-		// The mails moved here have left both, whether the server lists them still or not.
-		const theirs = page.items.filter((mail) => locate(mail, from).shown);
-		const ours = base.filter((mail) => locate(mail).shown);
+		// Something was chosen here meanwhile, that this answer may not know.
+		if (clock !== from || moving.size > 0) return changed();
+		const ours = base
+			.filter((mail) => locate(mail).shown)
+			.map((mail) => ({ ...mail, ...locate(mail).place }));
+		const theirs = page.items;
 		const shown = Math.min(ours.length, theirs.length);
 		const start = (mails: Mail[]) => JSON.stringify(mails.slice(0, shown));
-		const left = page.total - (page.items.length - theirs.length);
-		outdated = left !== total - hidden || start(theirs) !== start(ours);
+		if (start(theirs) !== start(ours)) outdated = true;
+		else if (uncertain) {
+			count(page.total, from);
+			render();
+		} else outdated = page.total !== total - hidden;
 	}
 
 	/** Settles a choice: `true` taken, `false` refused, `null` nobody can say. */
@@ -216,7 +280,8 @@ export function createMailList(deps: MailListDeps) {
 			if (outcome && kept && won.has(kept.id)) kept = { ...kept, is_read: read };
 			if (outcome && read && query.unread) {
 				const left = base.filter((mail) => !won.has(mail.id) || sent.has(mail.id));
-				total = Math.max(0, total - (base.length - left.length));
+				const gone = base.filter((mail) => !left.includes(mail) && !uncounted.has(mail.id));
+				total = Math.max(0, total - gone.length);
 				base = left;
 			}
 		}
@@ -237,6 +302,10 @@ export function createMailList(deps: MailListDeps) {
 			}
 		}
 		render();
+		if (moving.size === 0 && waiting === latest) {
+			waiting = -1;
+			changed();
+		}
 	}
 
 	/** Some mails are not where the screen says, and the server did not say which ones. */
@@ -282,6 +351,8 @@ export function createMailList(deps: MailListDeps) {
 			makeQuery = from;
 			base = [];
 			kept = null;
+			labels.clear();
+			uncounted.clear();
 			render();
 			total = 0;
 			next = null;
@@ -298,25 +369,7 @@ export function createMailList(deps: MailListDeps) {
 			kept = null;
 			render();
 		},
-		async more(): Promise<void> {
-			if (next === null || loadingMore || loading) return;
-			const id = latest;
-			const from = clock;
-			loadingMore = true;
-			const page = await attempt({ ...query, before: next });
-			if (id !== latest) return;
-			loadingMore = false;
-			moreFailed = page === null;
-			if (!page) return;
-			const known = new Set(base.map((mail) => mail.id));
-			const added = page.items.filter((mail) => !known.has(mail.id));
-			for (const mail of added) listed.set(mail.id, from);
-			base = [...base, ...added];
-			render();
-			total = page.total;
-			next = page.next_before;
-			pages++;
-		},
+		more,
 		changed,
 		/** To give `choice` when a request leaves. */
 		stamp: (): number => clock,
@@ -331,10 +384,7 @@ export function createMailList(deps: MailListDeps) {
 		/** The same for its place. */
 		place: placeSince,
 		/** Whether a move made here put it where it is. */
-		movedHere: (id: number): boolean => {
-			const mail = base.find((one) => one.id === id) ?? (kept?.id === id ? kept : null);
-			return mail !== null && locate(mail).place !== null;
-		},
+		movedHere: (mail: Mail): boolean => labels.get(mail.id) === mail.location,
 		stop(): void {
 			clearTimeout(timer);
 			latest++;
@@ -385,10 +435,12 @@ export function createMailList(deps: MailListDeps) {
 			const jobs: { id: number; count: number }[] = [];
 			let undone = false;
 			let starting: Promise<unknown> = Promise.resolve();
-			for (const { id } of mails) moving.set(id, { place: there, order: mine });
+			for (const { id } of mails) {
+				moving.set(id, { place: there, order: mine });
+				labels.set(id, to);
+			}
 			render();
-			// Every mail loaded has left: those of the next page, if any, take their place.
-			if (items.length === 0) void this.more();
+			fill();
 
 			const run = async (): Promise<Moved> => {
 				const result: Moved = { failed: 0, unsure: false };
@@ -434,7 +486,10 @@ export function createMailList(deps: MailListDeps) {
 					id,
 					place: { location, folder_path }
 				}));
-				for (const { id, place } of origins) moving.set(id, { place, order: back });
+				for (const { id, place } of origins) {
+					moving.set(id, { place, order: back });
+					labels.delete(id);
+				}
 				render();
 				// A job may be starting: it is to be undone too.
 				await starting;
@@ -453,6 +508,11 @@ export function createMailList(deps: MailListDeps) {
 				const all = !result.unsure && result.failed === 0;
 				settleMove(origins, back, all ? true : none ? false : null);
 				if (!all && !none) await reread();
+				else if (all && (loading || mails.some((mail) => !base.some(({ id }) => id === mail.id)))) {
+					// The list was read in between, or is being: it cannot show them again by itself.
+					if (pages === 1 && deps.mayRefresh()) await load();
+					else changed();
+				}
 				return result;
 			};
 			return { ended: run(), undo };

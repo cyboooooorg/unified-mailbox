@@ -322,7 +322,7 @@
 		const to = Object.hasOwn(MOVE_KEYS, event.key) ? MOVE_KEYS[event.key] : undefined;
 		if (to) {
 			// Held down, a key would send one mail after another.
-			if (!event.repeat) act(to, mail);
+			if (!event.repeat) actKey(to, mail);
 			event.preventDefault();
 			return;
 		}
@@ -369,7 +369,7 @@
 		onmarked([id], read);
 		const { failed } = await list.mark([id], read);
 		if (failed > 0) {
-			messages.show(m.inbox_mark_failed());
+			messages.follow(m.inbox_mark_failed());
 			onrefused();
 		}
 	}
@@ -380,29 +380,44 @@
 		leaveSelection();
 		if (ids.length === 0) return;
 		const count = formatNumber(ids.length, locale.current);
-		messages.show(read ? m.inbox_marked_read({ count }) : m.inbox_marked_unread({ count }), {
-			undo: () => void mark(ids, !read)
-		});
-		await mark(ids, read);
+		const of = messages.show(
+			read ? m.inbox_marked_read({ count }) : m.inbox_marked_unread({ count }),
+			{
+				undo: () => void mark(ids, !read)
+			}
+		);
+		await mark(ids, read, of);
 	}
-	async function mark(ids: number[], read: boolean) {
+	async function mark(ids: number[], read: boolean, of?: number) {
 		onmarked(ids, read);
 		const { failed, unsure } = await list.mark(ids, read);
 		if (unsure || failed > 0) onrefused();
-		if (unsure) messages.show(m.inbox_mark_unsure());
-		else if (failed === 1) messages.show(m.inbox_mark_failed());
+		if (unsure) messages.follow(m.inbox_mark_unsure(), { of });
+		else if (failed === 1) messages.follow(m.inbox_mark_failed(), { of });
 		else if (failed > 1) {
-			messages.show(m.inbox_mark_failed_many({ count: formatNumber(failed, locale.current) }));
+			messages.follow(m.inbox_mark_failed_many({ count: formatNumber(failed, locale.current) }), {
+				of
+			});
 		}
 	}
 
-	/** Moves the selected mails, otherwise this one, listed or not. */
-	export function act(to: MoveTarget, mail: Movable | undefined): void {
-		const asked = selection.length > 0 ? selection : mail ? [mail] : [];
+	/** What a key moves: the selected mails, otherwise this one. */
+	export function actKey(to: MoveTarget, mail: Movable | undefined): void {
+		if (selection.length > 0) actSelection(to);
+		else if (mail) act(to, [mail]);
+	}
+	function actSelection(to: MoveTarget) {
+		if (!selection.some((one) => applies(to, one))) return;
+		const asked = selection;
+		leaveSelection();
+		act(to, asked);
+	}
+
+	/** Moves these mails, listed or not. */
+	export function act(to: MoveTarget, asked: Movable[]): void {
 		const mails = asked.filter((one) => applies(to, one));
 		if (mails.length === 0) return;
 		const before = list.items;
-		leaveSelection();
 		const move = list.move(mails, to);
 		for (const { id } of mails) onplaced(id, { location: to, folder_path: null });
 		leaveOpenMail(before);
@@ -421,12 +436,12 @@
 
 	async function follow(move: Move, mails: Movable[], to: MoveTarget) {
 		const undo = () => void putBack(move, mails);
-		messages.show(movedText(to, mails.length), { undo });
+		const of = messages.show(movedText(to, mails.length), { undo });
 		const end = await move.ended;
 		const text = endText(to, mails.length, end);
 		if (text === null) return;
 		const some = end.unsure || end.failed < mails.length;
-		messages.show(text, some ? { undo } : {});
+		messages.follow(text, { of, undo: some ? undo : undefined });
 		onrefused();
 	}
 
@@ -434,8 +449,9 @@
 		const ended = move.undo();
 		for (const { id, location, folder_path } of mails) onplaced(id, { location, folder_path });
 		const end = await ended;
-		messages.show(undoText(end));
-		if (end.unsure || end.failed > 0) onrefused();
+		const minor = !end.unsure && end.failed === 0;
+		messages.follow(undoText(end), { minor });
+		if (!minor) onrefused();
 	}
 
 	async function refresh() {
@@ -469,19 +485,15 @@
 				<span class="title" role="status">
 					{m.inbox_selected({ count: formatNumber(selection.length, locale.current) })}
 				</span>
-				<MoveButton
-					to="archive"
-					mails={selection}
-					onmove={(to: MoveTarget) => act(to, undefined)}
-				/>
+				<MoveButton to="archive" mails={selection} onmove={actSelection} />
 				<IconButton
 					label={makesRead ? m.inbox_mark_read() : m.inbox_mark_unread()}
 					icon={makesRead ? MailOpen : MailIcon}
 					disabled={selection.length === 0}
 					onclick={markSelection}
 				/>
-				<MoveButton to="trash" mails={selection} onmove={(to: MoveTarget) => act(to, undefined)} />
-				<MoveMenu mails={selection} onmove={(to: MoveTarget) => act(to, undefined)} />
+				<MoveButton to="trash" mails={selection} onmove={actSelection} />
+				<MoveMenu mails={selection} onmove={actSelection} />
 				<IconButton label={m.inbox_select_done()} icon={X} onclick={leaveSelection} />
 			</div>
 		{:else}
@@ -575,7 +587,7 @@
 						tags={known.tags}
 						{now}
 						nameId="mail-{mail.id}"
-						moved={list.movedHere(mail.id)}
+						moved={list.movedHere(mail)}
 					/>
 					<!-- A finger cannot see it before pressing it: it goes through the selection. -->
 					{#if !selecting && !narrow.current && hovers.current}
@@ -584,7 +596,7 @@
 								to="archive"
 								mails={[mail]}
 								tabindex={index === active ? 0 : -1}
-								onmove={(to: MoveTarget) => act(to, mail)}
+								onmove={(to: MoveTarget) => act(to, [mail])}
 							/>
 							<IconButton
 								label={isUnread(mail) ? m.inbox_mark_read() : m.inbox_mark_unread()}

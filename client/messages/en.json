@@ -378,6 +378,7 @@
 	"move_failed_one": "1 mail could not be moved.",
 	"move_failed": "{count} mails could not be moved.",
 	"move_unsure": "Some mails may not have been moved.",
+	"move_undo_unsure": "Some mails may not have been put back.",
 	"move_undone": "Action undone.",
 	"move_undo_failed_one": "1 mail could not be put back.",
 	"move_undo_failed": "{count} mails could not be put back.",

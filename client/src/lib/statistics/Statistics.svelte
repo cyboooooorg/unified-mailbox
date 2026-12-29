@@ -43,7 +43,7 @@
 		{:else}
 			<p class="row none">{@render said()}</p>
 		{/if}
-		{#if archives}<ArchiveAll address={archives} {name} />{/if}
+		{#if archives}<ArchiveAll address={archives} />{/if}
 	</li>
 {/snippet}
 

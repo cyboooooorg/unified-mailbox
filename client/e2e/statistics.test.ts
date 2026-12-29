@@ -111,7 +111,7 @@ eachBrowser('"archive all" asks first, then empties the inbox of a sender', asyn
 		const { page, expect, violations } = tools;
 		await open(page, 360, '/statistics', own.url);
 		await expectNothingWider(tools);
-		await page.getByRole('button', { name: /^Archive all: Agence Lumière/ }).click();
+		await page.getByRole('button', { name: 'Archive all: sender@example.com' }).click();
 		const dialog = page.getByRole('dialog');
 		const said = (await dialog.innerText()).match(/(\d+) mails in the inbox/)!;
 		await dialog.getByRole('button', { name: 'Archive all' }).click();

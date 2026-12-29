@@ -153,3 +153,23 @@ it('can be undone while a dialog is open', async () => {
 	await page.getByRole('button', { name: 'Undo', includeHidden: true }).click();
 	expect(undo).toHaveBeenCalledOnce();
 });
+
+it('says how an action ended without taking the Undo of a later one', () => {
+	const undo = vi.fn();
+	const text = () => messages.current?.text;
+	const first = messages.show('Archived.', { undo });
+	messages.follow('One failed.', { of: first, undo });
+	expect(text()).toBe('One failed.');
+	expect(messages.current?.undo).toBe(undo);
+	messages.show('Moved.', { undo });
+	messages.follow('Two failed.', { of: first, undo });
+	messages.follow('Action undone.', { minor: true });
+	expect(text()).toBe('Moved.');
+	messages.hide();
+	expect(text()).toBe('Two failed.');
+	expect(messages.current?.undo).toBeUndefined();
+	messages.follow('Action undone.', { minor: true });
+	expect(text()).toBe('Action undone.');
+	messages.hide();
+	expect(messages.current).toBeNull();
+});
