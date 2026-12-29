@@ -29,7 +29,7 @@ fn fail(err: impl std::error::Error + Send + Sync + 'static) -> RepositoryError 
 }
 
 /// The stored category: a tag key, `unknown` for a refusal.
-fn category_code(category: &Category) -> &str {
+pub(crate) fn category_code(category: &Category) -> &str {
     match category {
         Category::Tag(key) => key.as_str(),
         Category::Unknown => TagKey::RESERVED,
@@ -951,7 +951,7 @@ impl MailRepository for Store {
     ) -> Result<bool, RepositoryError> {
         let mut tx = self.write().begin().await.map_err(fail)?;
         let changed = sqlx::query(
-            "UPDATE mails SET category = ?1, \
+            "UPDATE mails SET category = ?1, corrected_from = NULL, corrected_at = NULL, \
              ai_outcome = CASE WHEN ?2 IS NULL THEN 'adopted' ELSE ai_outcome END \
              WHERE id = ?3 AND category IS ?2",
         )
@@ -982,10 +982,11 @@ impl MailRepository for Store {
         let usage = answer.usage.as_ref();
         let mut tx = self.write().begin().await.map_err(fail)?;
         let changed = sqlx::query(
-            "UPDATE mails SET category = ?, priority = ?, needs_reply = ?, is_phishing = ?, \
+            "UPDATE mails SET category = ?, priority = ?, needs_reply = ?, \
+             is_phishing = is_phishing OR ?, \
              spam_confidence = ?, summary = ?, reason = ?, classified_at = ?, model = ?, \
              input_tokens = input_tokens + ?, output_tokens = output_tokens + ?, \
-             billing = ?, ai_outcome = ? \
+             billing = ?, ai_outcome = ?, corrected_from = NULL, corrected_at = NULL \
              WHERE id = ? AND category IS NULL",
         )
         .bind(category_code(&answer.category))

@@ -21,6 +21,8 @@
 //! - [`devices`]: [`DeviceRepository`], paired devices and pairing codes.
 //! - [`jobs`]: [`JobRepository`], long operations and their progress.
 //! - [`events`]: [`EventBus`], events pushed to the clients.
+//! - [`corrections`]: [`CorrectionRepository`], what the user corrects in the
+//!   sorting of a mail.
 //! - [`moves`]: [`MoveRepository`], the moves the user asked for, and what
 //!   undoing them needs.
 //! - [`remote_images`]: [`RemoteImages`], the images a mail points to on the
@@ -39,6 +41,7 @@ pub mod audit;
 pub mod classifier;
 pub mod classifier_spend;
 pub mod clock;
+pub mod corrections;
 pub mod devices;
 pub mod events;
 pub mod jobs;
@@ -62,6 +65,7 @@ pub use audit::*;
 pub use classifier::*;
 pub use classifier_spend::*;
 pub use clock::*;
+pub use corrections::*;
 pub use devices::*;
 pub use events::*;
 pub use jobs::*;

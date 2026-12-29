@@ -49,6 +49,10 @@ pub enum ErrorCode {
     MoveAlreadyUndone,
     /// The mail belongs to no known conversation.
     NoConversation,
+    /// The user sent the mail: it is never sorted.
+    MailSent,
+    /// No tag has that key; or none was asked for, and the mail had one.
+    UnknownTag,
     Internal,
 }
 
@@ -66,7 +70,8 @@ impl ErrorCode {
             | ErrorCode::ProviderNotConfigured
             | ErrorCode::ProviderUsesPassword
             | ErrorCode::LoginRefused
-            | ErrorCode::ServerUnsupported => StatusCode::UNPROCESSABLE_ENTITY,
+            | ErrorCode::ServerUnsupported
+            | ErrorCode::UnknownTag => StatusCode::UNPROCESSABLE_ENTITY,
             ErrorCode::ProviderUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::TagNameTaken
             | ErrorCode::TagProtected
@@ -78,7 +83,8 @@ impl ErrorCode {
             | ErrorCode::ConfirmationRequired
             | ErrorCode::MailMissing
             | ErrorCode::MoveAlreadyUndone
-            | ErrorCode::NoConversation => StatusCode::CONFLICT,
+            | ErrorCode::NoConversation
+            | ErrorCode::MailSent => StatusCode::CONFLICT,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -277,6 +283,26 @@ impl From<application::MuteError> for ApiError {
             E::NoConversation => ApiError::new(
                 ErrorCode::NoConversation,
                 "the mail belongs to no known conversation",
+            ),
+            E::Repository(e) => e.into(),
+        }
+    }
+}
+
+impl From<application::CorrectionError> for ApiError {
+    fn from(err: application::CorrectionError) -> ApiError {
+        use application::CorrectionError as E;
+        match err {
+            E::NotFound => ApiError::new(ErrorCode::NotFound, "mail not found"),
+            E::Sent => ApiError::new(ErrorCode::MailSent, "a sent mail is never sorted"),
+            E::UnknownTag => ApiError::new(ErrorCode::UnknownTag, "no such tag for this mail"),
+            E::Unavailable => ApiError::new(
+                ErrorCode::ProviderUnavailable,
+                "the mailbox cannot be reached or must be reconnected",
+            ),
+            E::Refused => ApiError::new(
+                ErrorCode::ProviderUnavailable,
+                "the mailbox did not take the change",
             ),
             E::Repository(e) => e.into(),
         }

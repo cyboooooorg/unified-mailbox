@@ -88,6 +88,8 @@
 	"error_mail_missing": "Ce mail n'est plus dans sa boîte.",
 	"error_move_already_undone": "Cette action a déjà été annulée.",
 	"error_no_conversation": "Ce mail n'appartient à aucune conversation connue.",
+	"error_mail_sent": "Un mail que vous avez envoyé n'est pas trié.",
+	"error_unknown_tag": "Cette étiquette n'existe plus.",
 	"action_cancel": "Annuler",
 	"job_kind_account_removal": "Retrait d'un compte",
 	"job_kind_mails_read": "Mails marqués lus ou non lus",

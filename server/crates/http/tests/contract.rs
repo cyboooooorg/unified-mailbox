@@ -69,6 +69,8 @@ fn error_codes_are_an_enum_in_the_contract() {
             "mail_missing",
             "move_already_undone",
             "no_conversation",
+            "mail_sent",
+            "unknown_tag",
             "internal"
         ])
     );
@@ -118,6 +120,7 @@ fn contract_is_user_facing() {
             r#"post /api/v1/accounts/{id}/reconnect/imap "reconnect_imap_account""#,
             r#"post /api/v1/devices/pairing-codes "create_pairing_code""#,
             r#"post /api/v1/mails/archive-sender "archive_sender""#,
+            r#"post /api/v1/mails/confirm-spam "confirm_spam""#,
             r#"post /api/v1/mails/lock "lock_mails""#,
             r#"post /api/v1/mails/move "move_mails""#,
             r#"post /api/v1/mails/moves/{job_id}/undo "undo_move""#,
@@ -131,7 +134,9 @@ fn contract_is_user_facing() {
             r#"put /api/v1/accounts/{id}/history "set_account_history""#,
             r#"put /api/v1/mails/{id}/lock "lock_mail""#,
             r#"put /api/v1/mails/{id}/mute "mute_mail""#,
+            r#"put /api/v1/mails/{id}/phishing "flag_phishing""#,
             r#"put /api/v1/mails/{id}/read "mark_mail_read""#,
+            r#"put /api/v1/mails/{id}/tag "correct_tag""#,
             r#"put /api/v1/settings/language "set_language""#,
             r#"put /api/v1/settings/mode "set_mode""#,
             r#"put /api/v1/sync/paused "set_sync_paused""#,

@@ -13,10 +13,11 @@ use crate::mail::MailConnectors;
 use crate::mails::MailViews;
 use crate::sync::SyncRuntime;
 use ports::{
-    AccountRepository, AuditLog, ClassifierSpendRepository, Clock, DeviceRepository, EventBus,
-    JobRepository, KnownSenders, MailQueries, MailRepository, MailSanitizer, MoveRepository,
-    RemoteImages, ResyncRepository, SecretGenerator, SettingsRepository, Sleeper,
-    SyncStateRepository, SyncWaker, TagRepository, TrustedSenderRepository,
+    AccountRepository, AuditLog, ClassifierSpendRepository, Clock, CorrectionRepository,
+    DeviceRepository, EventBus, JobRepository, KnownSenders, MailQueries, MailRepository,
+    MailSanitizer, MoveRepository, RemoteImages, ResyncRepository, SecretGenerator,
+    SettingsRepository, Sleeper, SyncStateRepository, SyncWaker, TagRepository,
+    TrustedSenderRepository,
 };
 
 /// What the use cases need, injected by `app`.
@@ -56,6 +57,8 @@ pub struct Deps {
     pub mails: Arc<dyn MailRepository>,
     /// The moves the user asked for, kept for Undo.
     pub moves: Arc<dyn MoveRepository>,
+    /// The corrections the user makes to the sorting of a mail.
+    pub corrections: Arc<dyn CorrectionRepository>,
     /// The mails and folders as the clients list them.
     pub mail_queries: Arc<dyn MailQueries>,
     /// Makes the HTML of a mail safe to show.

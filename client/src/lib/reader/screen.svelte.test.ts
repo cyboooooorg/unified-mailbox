@@ -30,6 +30,7 @@ const facts = (over: Partial<Facts> = {}): Facts => ({
 	locked: false,
 	muted: false,
 	gone: false,
+	spam_confirmed: false,
 	gone_since: null,
 	summary: 'An invented summary.',
 	reason: 'An invented reason.',
@@ -37,6 +38,7 @@ const facts = (over: Partial<Facts> = {}): Facts => ({
 	text: 'First line\nhttps://example.org/a',
 	text_truncated: false,
 	formatted: true,
+	corrected: null,
 	...over
 });
 

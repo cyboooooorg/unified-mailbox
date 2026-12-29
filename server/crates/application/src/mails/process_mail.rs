@@ -321,7 +321,9 @@ impl ProcessMail {
             Some(_) if origin == ActionOrigin::Mute && !row.muted => Some("pending_unmuted"),
             _ => None,
         };
-        let category = judgment.classification.as_ref().map(|c| &c.category);
+        // The one stored: the user may have corrected Claude's meanwhile.
+        let category = row.category.as_ref();
+        let category = category.filter(|_| judgment.classification.is_some());
         let category = category.filter(|_| mode.applies(ActionOrigin::ClaudeDecision));
 
         let mut applied = apply_action(
@@ -575,6 +577,7 @@ mod tests {
             sleeper: FakeSleeper::new(SleepMode::Never),
             mails: mails.clone(),
             moves: mails.clone(),
+            corrections: mails.clone(),
             mail_queries: crate::testing::InMemoryMailQueries::new(),
             sanitizer: std::sync::Arc::new(crate::testing::PlainSanitizer),
             remote_images: crate::testing::FakeRemoteImages::new(),
@@ -1152,6 +1155,63 @@ mod tests {
         f.deps.mails = Arc::new(crate::AnnouncedMails::new(f.mails.clone(), unmuter));
         assert_eq!(stored_of(&f.run().await).2, Some(ActionStatus::Failed));
         assert_eq!(f.provider.calls(), ["fetch m1"]);
+    }
+
+    /// The user files the mail under `news`, mailbox included, as soon as
+    /// it is stored.
+    struct CorrectWhenStored(Arc<InMemoryMails>, Arc<FakeMailProvider>);
+
+    impl ports::SyncWaker for CorrectWhenStored {
+        fn wake(&self) {
+            use futures_util::FutureExt;
+            use ports::{CorrectionRepository, MailProvider};
+            // Woken again once the planned move is recorded.
+            if !self.1.tags("m1").is_empty() {
+                return;
+            }
+            let (id, tag) = (self.0.rows()[0].0, key("news"));
+            let entry = AuditEntry::new(
+                t0(),
+                &Actor::system(SystemTask::Cli),
+                Resource::Mail,
+                AuditAction::Corrected,
+            );
+            let box_id = ProviderMailId::new("m1").unwrap();
+            let written = self.1.set_tag(&box_id, Some(&tag)).now_or_never();
+            written.unwrap().unwrap();
+            let stored = self.0.correct_tag(id, Some(&tag), None, t0(), entry);
+            stored.now_or_never().unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mail_corrected_as_it_was_stored_keeps_its_tag() {
+        // Claude's own move is dropped; the one of a mute is not.
+        for (by_mute, calls) in [
+            (false, vec!["fetch m1", "set_tag m1 Some(\"news\")"]),
+            (
+                true,
+                vec![
+                    "fetch m1",
+                    "set_tag m1 Some(\"news\")",
+                    "set_tag m1 Some(\"news\")",
+                    "move_to m1 Inbox Archive",
+                ],
+            ),
+        ] {
+            let mut mail = fetched("m1", Location::Inbox);
+            mail.meta.thread = Some(thread());
+            let mut f = fixture_for(mail, Mode::Active, Budget::Unlimited);
+            if by_mute {
+                f.mails.mute_before_insert(AccountId::new(1), "t1");
+            }
+            let user = Arc::new(CorrectWhenStored(f.mails.clone(), f.provider.clone()));
+            f.deps.mails = Arc::new(crate::AnnouncedMails::new(f.mails.clone(), user));
+            f.classifier.push(answer("spam", 99));
+            f.run().await;
+            assert_eq!(f.provider.calls(), calls, "by mute: {by_mute}");
+            assert_eq!(f.provider.tags("m1"), ["news"]);
+        }
     }
 
     /// Mutes the conversation as soon as a mail is stored.

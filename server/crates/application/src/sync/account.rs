@@ -1446,6 +1446,11 @@ pub(crate) mod tests {
         pub(crate) hold_locks: AtomicBool,
         /// Run once, right after the next `locate` answered.
         pub(crate) after_locate: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// Run once, right before the next `set_tag_many`, then right after.
+        pub(crate) before_tag_many: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        pub(crate) after_tag_many: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// Run once, right before the next `set_tag`.
+        pub(crate) before_tag: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     pub(crate) type FetchGate = Box<dyn Fn(&ProviderMailId) -> bool + Send>;
@@ -1469,6 +1474,9 @@ pub(crate) mod tests {
                 hold_moves: AtomicBool::new(false),
                 hold_locks: AtomicBool::new(false),
                 after_locate: Mutex::new(None),
+                before_tag_many: Mutex::new(None),
+                after_tag_many: Mutex::new(None),
+                before_tag: Mutex::new(None),
             })
         }
 
@@ -1548,6 +1556,10 @@ pub(crate) mod tests {
             id: &ProviderMailId,
             tag: Option<&TagKey>,
         ) -> Result<(), MailProviderError> {
+            let hook = self.before_tag.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
             self.inner.set_tag(id, tag).await
         }
 
@@ -1556,7 +1568,16 @@ pub(crate) mod tests {
             ids: &[ProviderMailId],
             tag: &TagKey,
         ) -> Result<(), MailProviderError> {
-            self.inner.set_tag_many(ids, tag).await
+            let hook = self.before_tag_many.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            let written = self.inner.set_tag_many(ids, tag).await;
+            let hook = self.after_tag_many.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            written
         }
 
         async fn set_locked(
@@ -1709,6 +1730,7 @@ pub(crate) mod tests {
             sleeper: FakeSleeper::new(SleepMode::Never),
             mails: mails.clone(),
             moves: mails.clone(),
+            corrections: mails.clone(),
             mail_queries: crate::testing::InMemoryMailQueries::new(),
             sanitizer: std::sync::Arc::new(crate::testing::PlainSanitizer),
             remote_images: crate::testing::FakeRemoteImages::new(),

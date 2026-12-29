@@ -8,6 +8,7 @@ mod audit;
 mod auth;
 mod classifier;
 mod client;
+mod corrections;
 mod devices;
 mod error;
 mod events;
@@ -142,6 +143,7 @@ fn api() -> OpenApiRouter<AppState> {
             .merge(mails::routes())
             .merge(moves::routes())
             .merge(locks::routes())
+            .merge(corrections::routes())
             .merge(mutes::routes())
             .merge(mail_views::routes())
             .merge(accounts::routes())

@@ -3,14 +3,14 @@ use std::time::Duration;
 
 use application::sync::{GetSyncStatus, RequestResync, RequestSync, SetSyncPaused};
 use application::{
-    AddTrustedSender, ArchiveSender, AuthenticateDevice, ClassifierStatus, ConnectWithPassword,
-    CountMails, CountSenders, CreatePairingCode, CreateTag, DeleteTag, Deps, DeviceIsActive,
-    EffectiveMode, FinishConnect, GetJob, GetLanguage, GetMail, ListAccounts, ListActiveJobs,
-    ListAudit, ListDevices, ListMailFolders, ListMails, ListTags, ListTrustedSenders, LockMail,
-    LockManyMails, MarkManyRead, MarkRead, MoveMails, MuteConversation, OpenMailView, PairDevice,
-    ReadMailImage, ReadMailView, ReconnectWithPassword, RemoveAccount, RemoveTrustedSender,
-    RevokeDevice, SetHistory, SetLanguage, SetMode, StartConnect, StartReconnect, SubscribeEvents,
-    UndoMove, UpdateTag,
+    AddTrustedSender, ArchiveSender, AuthenticateDevice, ClassifierStatus, ConfirmSpam,
+    ConnectWithPassword, CorrectTag, CountMails, CountSenders, CreatePairingCode, CreateTag,
+    DeleteTag, Deps, DeviceIsActive, EffectiveMode, FinishConnect, FlagPhishing, GetJob,
+    GetLanguage, GetMail, ListAccounts, ListActiveJobs, ListAudit, ListDevices, ListMailFolders,
+    ListMails, ListTags, ListTrustedSenders, LockMail, LockManyMails, MarkManyRead, MarkRead,
+    MoveMails, MuteConversation, OpenMailView, PairDevice, ReadMailImage, ReadMailView,
+    ReconnectWithPassword, RemoveAccount, RemoveTrustedSender, RevokeDevice, SetHistory,
+    SetLanguage, SetMode, StartConnect, StartReconnect, SubscribeEvents, UndoMove, UpdateTag,
 };
 
 /// The use cases the routes call, built once in `app`.
@@ -49,6 +49,9 @@ pub struct AppState {
     pub undo_move: Arc<UndoMove>,
     pub archive_sender: Arc<ArchiveSender>,
     pub mute_conversation: Arc<MuteConversation>,
+    pub correct_tag: Arc<CorrectTag>,
+    pub flag_phishing: Arc<FlagPhishing>,
+    pub confirm_spam: Arc<ConfirmSpam>,
     pub list_mail_folders: Arc<ListMailFolders>,
     pub list_trusted_senders: Arc<ListTrustedSenders>,
     pub add_trusted_sender: Arc<AddTrustedSender>,
@@ -108,6 +111,9 @@ impl AppState {
             undo_move: Arc::new(UndoMove::new(deps.clone())),
             archive_sender: Arc::new(ArchiveSender::new(deps.clone())),
             mute_conversation: Arc::new(MuteConversation::new(deps.clone())),
+            correct_tag: Arc::new(CorrectTag::new(deps.clone())),
+            flag_phishing: Arc::new(FlagPhishing::new(deps.clone())),
+            confirm_spam: Arc::new(ConfirmSpam::new(deps.clone())),
             list_mail_folders: Arc::new(ListMailFolders::new(deps.clone())),
             list_trusted_senders: Arc::new(ListTrustedSenders::new(deps.clone())),
             add_trusted_sender: Arc::new(AddTrustedSender::new(deps.clone())),

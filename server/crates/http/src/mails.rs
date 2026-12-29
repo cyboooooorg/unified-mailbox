@@ -106,6 +106,8 @@ pub struct MailDto {
     pub muted: bool,
     /// No longer found in its mailbox.
     pub gone: bool,
+    /// In the junk, and confirmed as spam by the user.
+    pub spam_confirmed: bool,
     /// The classifier's summary.
     #[schema(required = true)]
     pub summary: Option<String>,
@@ -140,6 +142,7 @@ impl From<MailSummary> for MailDto {
             locked: mail.locked,
             muted: mail.muted,
             gone: mail.gone,
+            spam_confirmed: mail.spam_confirmed,
             summary: mail.summary,
             preview: mail.preview,
         }
@@ -180,6 +183,8 @@ pub struct MailDetailDto {
     pub muted: bool,
     /// No longer found in its mailbox.
     pub gone: bool,
+    /// In the junk, and confirmed as spam by the user.
+    pub spam_confirmed: bool,
     /// The classifier's summary.
     #[schema(required = true)]
     pub summary: Option<String>,
@@ -199,6 +204,20 @@ pub struct MailDetailDto {
     pub text_truncated: bool,
     /// The mail may be shown as HTML.
     pub formatted: bool,
+    /// Null when the user did not correct its tag.
+    #[schema(required = true, nullable, inline)]
+    pub corrected: Option<CorrectedDto>,
+}
+
+/// What a corrected mail was sorted into before.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CorrectedDto {
+    /// The key of its first tag, which may be deleted since; null when it had
+    /// none.
+    #[schema(required = true)]
+    pub from: Option<String>,
+    /// Claude had chosen that tag; the mailbox held it otherwise.
+    pub by_claude: bool,
 }
 
 impl From<OpenedMail> for MailDetailDto {
@@ -223,6 +242,7 @@ impl From<OpenedMail> for MailDetailDto {
             locked: mail.locked,
             muted: mail.muted,
             gone: mail.gone,
+            spam_confirmed: mail.spam_confirmed,
             summary: mail.summary,
             authenticated: detail.authenticated,
             reason: detail.reason,
@@ -230,6 +250,10 @@ impl From<OpenedMail> for MailDetailDto {
             text: detail.text,
             text_truncated: opened.text_truncated,
             formatted: opened.formatted,
+            corrected: detail.corrected.map(|corrected| CorrectedDto {
+                from: corrected.from.map(|key| key.as_str().to_owned()),
+                by_claude: corrected.by_claude,
+            }),
         }
     }
 }

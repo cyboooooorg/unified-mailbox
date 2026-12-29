@@ -261,8 +261,9 @@ The month turns at 00:00 UTC.
   junk at or above `SPAM_THRESHOLD`, archive for `ARCHIVE_CATEGORIES`,
   and, while `PROTECT_KNOWN_SENDERS` is on, senders the mailbox already
   knows (and whose mail passed DMARC) are spared junk. A sender is known
-  when the user wrote to it, when one of its mails was rescued, or when
-  it has enough legitimate mail.
+  when the user wrote to it, when one of its mails was rescued or
+  [corrected away from spam](#mails-and-folders), or when it has enough
+  legitimate mail.
 - The decision is stored first, then applied (tag, then move), and the
   audit log records the classification and the move.
 - In dry-run mode the decision is stored as `simulated` and the mailbox
@@ -296,8 +297,9 @@ sync.
   first: a move already done is not done again, and a mail you moved,
   locked or relabelled meanwhile, or whose tag you deleted without
   refiling its mails, stays where you left it. So does a mail of a muted
-  conversation that you unmuted before it could be archived. An error that is
-  not transient is not retried.
+  conversation that you unmuted before it could be archived. Correcting a mail
+  by hand drops the move Claude had planned for it. An error that is not
+  transient is not retried.
 - Each pass finishes the actions a crash or such a failure left pending,
   once they are due, then reads the
   inbox and the junk folder and stores the mails it does not know yet,
@@ -999,6 +1001,7 @@ need the bearer token, except the two under `/mail-views`:
 | `text` | The stored text, `null` when the mail has no text stored |
 | `text_truncated` | The text reached the 50,000 characters kept |
 | `formatted` | The mail may be shown as HTML |
+| `corrected` | `null`, or `{"from": "spam", "by_claude": true}` once you corrected its tag: the first one (`null` for none), and whether Claude had chosen it rather than the mailbox |
 
 `formatted` is `false` for a mail in the junk folder or flagged as phishing.
 Otherwise it is `true` for a mail rescued from junk, and for any other mail
@@ -1145,6 +1148,37 @@ change is in the audit log (`muted`, `unmuted`):
 On IMAP, a conversation is read from the `References` and `In-Reply-To` headers:
 a reply sent without them starts a new one, which is not muted.
 
+Three routes correct what Claude said of a mail you received. None of them
+moves it: a mail tagged `spam` stays in the inbox, and one of the junk given
+another tag stays there. They apply in dry-run mode and to locked mails too,
+and drop the move Claude had planned and not applied yet. The archiving of a
+muted conversation is kept. A mail you sent answers `409` (`mail_sent`), one
+that no longer exists or is missing from its mailbox `404`. Each change is in
+the audit log (`corrected`, `phishing_flagged`, `phishing_cleared`,
+`spam_confirmed`, `spam_unconfirmed`):
+
+- `PUT /mails/{id}/tag` with `{"tag": "work"}` writes the tag in the mailbox,
+  then in the index. It answers `200` with what it replaced,
+  `{"before": {"tag": "spam", "is_phishing": true}}`: sending `before` back
+  undoes it. A tag other than `spam` clears the phishing flag, unless
+  `is_phishing` is given. `"tag": null` puts back no tag; it is refused on
+  a mail that has one and was never corrected. The answer is `422` (`unknown_tag`) for any other
+  key that is not one of the tags, `unknown` included, and `503`
+  (`provider_unavailable`) when the mailbox does not take the tag or its
+  answer is lost: nothing changed in the index then.
+- `PUT /mails/{id}/phishing` with `{"phishing": false}` clears the flag, or
+  sets it, and answers `204`. Nothing changes in the mailbox.
+- `POST /mails/confirm-spam` with `{"ids": [7, 8], "confirmed": true}`, 1 to
+  1,000 ids, says that mails of the junk are spam. They stay in the junk, and
+  nothing changes in the mailbox. It answers `200` with `{"changed": [7]}`; the
+  mails outside the junk or already confirmed are left alone. Moving a mail to
+  the junk confirms it too. In the lists, `spam_confirmed` says so.
+
+Once a mail is corrected away from `spam`, its sender is known: Claude no
+longer sends its mails to the junk, as long as they pass DMARC and
+`PROTECT_KNOWN_SENDERS` is on. This ends if that mail is tagged `spam` again,
+flagged as phishing or confirmed as spam.
+
 ```bash
 curl -s -X POST "$BASE_URL/api/v1/mails/move" \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
@@ -1256,7 +1290,9 @@ Every parameter is optional and they combine with AND:
 - `action` (`created`, `updated`, `deleted`, `added`, `removed`,
   `paired`, `revoked`, `purged`, `reconnected`, `disconnected`,
   `classified`, `moved`, `rescued`, `locked`, `unlocked`, `muted`,
-  `unmuted`, `pruned`, `classification_abandoned`) and `account_id`.
+  `unmuted`, `corrected`, `phishing_flagged`, `phishing_cleared`,
+  `spam_confirmed`, `spam_unconfirmed`, `pruned`,
+  `classification_abandoned`) and `account_id`.
 - `since` and `until`, RFC 3339 times, both inclusive.
 - `q`, a text searched in the actor and resource labels, the resource id
   and the values of the changes and details, never in their field names.

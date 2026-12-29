@@ -91,6 +91,13 @@ coded_enum! {
         /// A conversation, from one of its mails.
         Muted => "muted",
         Unmuted => "unmuted",
+        /// The user chose another tag for a mail.
+        Corrected => "corrected",
+        PhishingFlagged => "phishing_flagged",
+        PhishingCleared => "phishing_cleared",
+        /// The user said that a mail of the junk is spam.
+        SpamConfirmed => "spam_confirmed",
+        SpamUnconfirmed => "spam_unconfirmed",
         Pruned => "pruned",
         /// A resync's label check gave up on the classifier, refusing
         /// for good or unavailable too long: its mails stay unclassified.

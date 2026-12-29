@@ -127,7 +127,8 @@ export function factsOf(mail: Mail): Schemas['MailDetailDto'] {
 				'Bonjour,\n\nMerci de confirmer votre visite de mardi à 18 h avant ce soir.\n' +
 					'https://example.org/agence/visite?ref=lettre\n\nÀ bientôt,\nl’équipe',
 		text_truncated: false,
-		formatted: !mail.is_phishing && mail.tag !== 'spam'
+		formatted: !mail.is_phishing && mail.tag !== 'spam',
+		corrected: null
 	};
 }
 

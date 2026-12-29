@@ -145,6 +145,7 @@ async fn env() -> Env {
         sleeper: FakeSleeper::new(SleepMode::Never),
         mails: store.clone(),
         moves: store.clone(),
+        corrections: store.clone(),
         mail_queries: application::testing::InMemoryMailQueries::new(),
         sanitizer: std::sync::Arc::new(application::testing::PlainSanitizer),
         remote_images: application::testing::FakeRemoteImages::new(),

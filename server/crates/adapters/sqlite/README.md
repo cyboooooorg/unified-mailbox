@@ -178,11 +178,13 @@ environment variable.
   known when the user wrote to it (a mail of `source` `sent`, wherever it
   is now, whose `recipients` JSON array holds the address, compared
   without case), when one of its mails
-  was rescued, or when it has at least `KNOWN_MIN_MAILS` legitimate mails
+  was rescued, when one was corrected away from `spam` (`corrected_from` is
+  `spam`; its category no longer is, it is not flagged as phishing and not
+  confirmed as spam), or when it has at least `KNOWN_MIN_MAILS` legitimate mails
   (DMARC passed, classified, category neither `spam` nor `unknown`, not
   phishing, not in junk), on any account. `exclude` leaves out the mail
-  being judged, matched on account and provider id, from the rescued and
-  legitimate-mail checks (not from the sent one: the judged mail is never
+  being judged, matched on account and provider id, from the rescued,
+  corrected and legitimate-mail checks (not from the sent one: the judged mail is never
   a sent mail).
 
 ## Audit log
@@ -223,6 +225,14 @@ environment variable.
 - `insert_unless_muted` reads `muted_threads` in the transaction of the insert.
   Muting writes that row first, then lists the mails to archive: a mail is
   either in that list or refused by the insert.
+- `corrected_at` and `corrected_from` (0033) are set while the user's tag
+  replaces another: when, and the category before the first correction, NULL
+  when there was none. `impl CorrectionRepository for Store` reads the row and
+  writes it in one transaction, with its audit entry. It turns a pending
+  `claude_decision` into `none`, never a `mute`; a corrected tag also ends the
+  action (`applied`) and stamps `touched_at`, since the mailbox already holds
+  the tag. Deleting a tag ends the correction of the mails that find their
+  first category again; a new classification or adoption ends it too.
 - `lock_states` lists the account's mails outside the trash that are
   locked here or in the mailbox, or whose provider id is in the given
   list (queried in chunks of 500). `mirror_lock` is a compare-and-set on

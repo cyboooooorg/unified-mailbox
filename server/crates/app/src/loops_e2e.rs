@@ -234,6 +234,7 @@ async fn env(accounts: usize) -> Env {
         sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
         mails: store.clone(),
         moves: store.clone(),
+        corrections: store.clone(),
         mail_queries: store.clone(),
         sanitizer: std::sync::Arc::new(application::testing::PlainSanitizer),
         remote_images: application::testing::FakeRemoteImages::new(),

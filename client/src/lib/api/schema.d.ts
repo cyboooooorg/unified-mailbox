@@ -421,6 +421,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mails/confirm-spam": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirms that mails of the junk are spam, or takes it back.
+         * @description They stay in the junk, and nothing changes in their mailbox. A mail
+         *     outside the junk, unknown, missing from its mailbox, sent by the user or
+         *     already so is left alone.
+         */
+        post: operations["confirm_spam"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mails/counts": {
         parameters: {
             query?: never;
@@ -616,6 +638,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mails/{id}/phishing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Flags a mail as phishing, or clears the flag.
+         * @description Neither its mailbox nor its tag changes. The move Claude had planned for
+         *     it is dropped. A flagged mail may only be shown as text.
+         */
+        put: operations["flag_phishing"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mails/{id}/read": {
         parameters: {
             query?: never;
@@ -630,6 +673,29 @@ export interface paths {
          *     Applies in dry-run mode too.
          */
         put: operations["mark_mail_read"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mails/{id}/tag": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Changes the tag of a mail.
+         * @description In its mailbox, then here; the mail does not move, and the move Claude had
+         *     planned for it is dropped. A tag other than spam clears the phishing flag.
+         *     Once corrected away from spam, the later mails of its sender that pass
+         *     DMARC no longer go to the junk. Applies in dry-run mode too.
+         */
+        put: operations["correct_tag"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1017,7 +1083,7 @@ export interface components {
          * @description What was done.
          * @enum {string}
          */
-        AuditActionDto: "created" | "updated" | "deleted" | "added" | "removed" | "paired" | "revoked" | "purged" | "reconnected" | "disconnected" | "classified" | "moved" | "rescued" | "locked" | "unlocked" | "muted" | "unmuted" | "pruned" | "classification_abandoned";
+        AuditActionDto: "created" | "updated" | "deleted" | "added" | "removed" | "paired" | "revoked" | "purged" | "reconnected" | "disconnected" | "classified" | "moved" | "rescued" | "locked" | "unlocked" | "muted" | "unmuted" | "corrected" | "phishing_flagged" | "phishing_cleared" | "spam_confirmed" | "spam_unconfirmed" | "pruned" | "classification_abandoned";
         /** @description Who made a change, as it was when the change was made. */
         AuditActorDto: {
             /**
@@ -1137,6 +1203,12 @@ export interface components {
             /** @description The 80 % alert was raised this month. */
             warned: boolean;
         };
+        ConfirmSpamRequest: {
+            /** @description `false` takes the confirmation back. */
+            confirmed: boolean;
+            /** @description 1 to 1,000 mails. */
+            ids: number[];
+        };
         /** @description A new IMAP account. */
         ConnectImapRequest: components["schemas"]["ImapLoginDto"] & {
             /** @description The address of the mailbox. The server cannot verify it. */
@@ -1145,6 +1217,18 @@ export interface components {
         /** @description The provider to connect a new account of. */
         ConnectRequest: {
             provider: components["schemas"]["ProviderDto"];
+        };
+        CorrectTagRequest: {
+            /**
+             * @description To undo a correction: what the phishing flag was. Left out, a tag
+             *     other than spam clears it.
+             */
+            is_phishing?: boolean | null;
+            /**
+             * @description The key of the tag. Null puts back no tag: refused on a mail that has
+             *     one and was never corrected.
+             */
+            tag: string | null;
         };
         /** @description A paired device that is not revoked. */
         DeviceDto: {
@@ -1170,7 +1254,7 @@ export interface components {
          * @description Machine-readable error code, stable across versions.
          * @enum {string}
          */
-        ErrorCode: "invalid_pairing_code" | "unauthorized" | "not_found" | "method_not_allowed" | "payload_too_large" | "unsupported_media_type" | "invalid_request" | "tag_name_taken" | "tag_protected" | "tag_in_use" | "trusted_sender_exists" | "trusted_sender_from_config" | "provider_not_configured" | "provider_uses_password" | "login_refused" | "server_unsupported" | "provider_unavailable" | "account_exists" | "account_removing" | "confirmation_required" | "formatted_view_refused" | "mail_missing" | "move_already_undone" | "no_conversation" | "internal";
+        ErrorCode: "invalid_pairing_code" | "unauthorized" | "not_found" | "method_not_allowed" | "payload_too_large" | "unsupported_media_type" | "invalid_request" | "tag_name_taken" | "tag_protected" | "tag_in_use" | "trusted_sender_exists" | "trusted_sender_from_config" | "provider_not_configured" | "provider_uses_password" | "login_refused" | "server_unsupported" | "provider_unavailable" | "account_exists" | "account_removing" | "confirmation_required" | "formatted_view_refused" | "mail_missing" | "move_already_undone" | "no_conversation" | "mail_sent" | "unknown_tag" | "internal";
         ErrorDetail: {
             code: components["schemas"]["ErrorCode"];
             /** @description Human-readable, English; not meant to be parsed. */
@@ -1211,6 +1295,10 @@ export interface components {
         } | {
             /** @enum {string} */
             type: "resync";
+        };
+        FlagPhishingRequest: {
+            /** @description `false` clears the flag. */
+            phishing: boolean;
         };
         HealthDto: {
             status: components["schemas"]["HealthStatus"];
@@ -1427,6 +1515,16 @@ export interface components {
             account_id: number;
             /** @description The mail passed DMARC. */
             authenticated: boolean;
+            /** @description Null when the user did not correct its tag. */
+            corrected: null | {
+                /** @description Claude had chosen that tag; the mailbox held it otherwise. */
+                by_claude: boolean;
+                /**
+                 * @description The key of its first tag, which may be deleted since; null when it had
+                 *     none.
+                 */
+                from: string | null;
+            };
             /** @description The path of a user folder, levels separated by `/`. */
             folder_path: string | null;
             /** @description The mail may be shown as HTML. */
@@ -1459,6 +1557,8 @@ export interface components {
             sent: boolean;
             /** @description Whether it was sorted, even when no tag came out of it. */
             sorted: boolean;
+            /** @description In the junk, and confirmed as spam by the user. */
+            spam_confirmed: boolean;
             /** @description May be empty. */
             subject: string;
             /** @description The classifier's summary. */
@@ -1502,6 +1602,8 @@ export interface components {
             sent: boolean;
             /** @description Whether it was sorted, even when no tag came out of it. */
             sorted: boolean;
+            /** @description In the junk, and confirmed as spam by the user. */
+            spam_confirmed: boolean;
             /** @description May be empty. */
             subject: string;
             /** @description The classifier's summary. */
@@ -1752,6 +1854,10 @@ export interface components {
             /** @description The name on the newest of these mails; null when it has none. */
             name: string | null;
         };
+        SpamConfirmedDto: {
+            /** @description The mails that changed: the ones to undo. */
+            changed: number[];
+        };
         /** @description The pause to set. */
         SyncPausedDto: {
             paused: boolean;
@@ -1778,6 +1884,15 @@ export interface components {
              *     No list shows them. `sync_changed` says when it changes.
              */
             waiting: number;
+        };
+        /** @description What a correction replaced: the same body undoes it. */
+        TagBeforeDto: {
+            is_phishing: boolean;
+            /** @description Null when the mail had no tag. */
+            tag: string | null;
+        };
+        TagCorrectedDto: {
+            before: components["schemas"]["TagBeforeDto"];
         };
         /** @description The mails of one tag. */
         TagCountDto: {
@@ -3056,6 +3171,75 @@ export interface operations {
             };
         };
     };
+    confirm_spam: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmSpamRequest"];
+            };
+        };
+        responses: {
+            /** @description The mails that changed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpamConfirmedDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body is not JSON */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Malformed body, no mail, or more than 1,000 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     count_mails: {
         parameters: {
             query?: {
@@ -3738,6 +3922,94 @@ export interface operations {
             };
         };
     };
+    flag_phishing: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mail id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FlagPhishingRequest"];
+            };
+        };
+        responses: {
+            /** @description Flagged or cleared */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unknown mail, or missing from its mailbox */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The user sent the mail (`mail_sent`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body is not JSON */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Malformed body */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     mark_mail_read: {
         parameters: {
             query?: never;
@@ -3816,6 +4088,105 @@ export interface operations {
                 };
             };
             /** @description The mailbox cannot be reached, must be reconnected, or did not take the change (`provider_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    correct_tag: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mail id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CorrectTagRequest"];
+            };
+        };
+        responses: {
+            /** @description Changed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TagCorrectedDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unknown mail, or missing from its mailbox */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The user sent the mail (`mail_sent`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body is not JSON */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Malformed body, or no such tag for this mail (`unknown_tag`) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The mailbox did not take the tag, or its answer was lost: nothing changed here (`provider_unavailable`) */
             503: {
                 headers: {
                     [name: string]: unknown;

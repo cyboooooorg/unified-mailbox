@@ -2,10 +2,10 @@
 
 use std::collections::BTreeSet;
 
-use domain::{AccountId, EmailAddress, FolderPath, Location, MailId, Review, TagKey};
+use domain::{AccountId, Category, EmailAddress, FolderPath, Location, MailId, Review, TagKey};
 use ports::{
-    MailCounts, MailDetail, MailFolder, MailListPage, MailListQuery, MailPosition, MailQueries,
-    MailSummary, PREVIEW_MAX_CHARS, RepositoryError, SenderCount, TagCount, TagFilter,
+    Corrected, MailCounts, MailDetail, MailFolder, MailListPage, MailListQuery, MailPosition,
+    MailQueries, MailSummary, PREVIEW_MAX_CHARS, RepositoryError, SenderCount, TagCount, TagFilter,
 };
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
@@ -168,7 +168,8 @@ const COLUMNS: &str = "SELECT id, account_id, received_at, sender, sender_name, 
      subject, location, folder_path, source = 'sent' AS sent, category, is_phishing, is_read, \
      locked, EXISTS (SELECT 1 FROM muted_threads AS muted \
      WHERE muted.account_id = mails.account_id AND muted.thread_id = mails.thread_id) AS muted, \
-     gone_since IS NOT NULL AS gone, summary, substr(coalesce(body, ''), 1, ";
+     gone_since IS NOT NULL AS gone, \
+     (location = 'junk' AND review IS 'confirmed') AS spam_confirmed, summary, substr(coalesce(body, ''), 1, ";
 
 fn page_query<'a>(
     query: &MailListQuery,
@@ -268,6 +269,7 @@ struct Row {
     locked: bool,
     muted: bool,
     gone: bool,
+    spam_confirmed: bool,
     summary: Option<String>,
     preview: String,
 }
@@ -298,6 +300,7 @@ fn summary(row: Row) -> Result<MailSummary, RepositoryError> {
         locked: row.locked,
         muted: row.muted,
         gone: row.gone,
+        spam_confirmed: row.spam_confirmed,
         summary: row.summary,
         preview: row.preview,
     })
@@ -313,6 +316,9 @@ struct DetailRow {
     text: Option<String>,
     seen_in_junk: bool,
     review: Option<String>,
+    corrected: bool,
+    corrected_from: Option<String>,
+    by_claude: bool,
 }
 
 fn detail_query<'a>(id: MailId) -> QueryBuilder<'a, Sqlite> {
@@ -320,7 +326,9 @@ fn detail_query<'a>(id: MailId) -> QueryBuilder<'a, Sqlite> {
     sql.push_bind(PREVIEW_MAX_CHARS as i64)
         .push(
             ") AS preview, dmarc_passed AS authenticated, reason, gone_since, \
-             body AS text, source = 'junk' AS seen_in_junk, review FROM mails \
+             body AS text, source = 'junk' AS seen_in_junk, review, \
+             corrected_at IS NOT NULL AS corrected, corrected_from, \
+             ai_outcome IS 'classified' AS by_claude FROM mails \
              WHERE account_id IN (SELECT id FROM accounts WHERE removing_at IS NULL) \
              AND id = ",
         )
@@ -340,6 +348,15 @@ fn detail(row: DetailRow) -> Result<MailDetail, RepositoryError> {
                 .ok_or_else(|| RepositoryError("stored review is invalid".into()))
         })
         .transpose()?;
+    let from = row.corrected_from.as_deref().map(category_from_code);
+    let from = match from.transpose()? {
+        Some(Category::Tag(key)) => Some(key),
+        Some(Category::Unknown) | None => None,
+    };
+    let corrected = row.corrected.then(|| Corrected {
+        by_claude: from.is_some() && row.by_claude,
+        from,
+    });
     Ok(MailDetail {
         mail: summary(row.row)?,
         authenticated: row.authenticated,
@@ -348,6 +365,7 @@ fn detail(row: DetailRow) -> Result<MailDetail, RepositoryError> {
         text: row.text,
         seen_in_junk: row.seen_in_junk,
         review,
+        corrected,
     })
 }
 
@@ -467,12 +485,10 @@ impl MailQueries for Store {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{DateTime, TimeZone, Utc};
-    use domain::Category;
-
     use super::*;
     use crate::schema_tests::{account, mail};
     use crate::store::test_store;
+    use chrono::{DateTime, TimeZone, Utc};
 
     /// A store with one account, and its id.
     async fn one_account() -> (Store, tempfile::TempDir, i64) {
@@ -1335,6 +1351,7 @@ mod tests {
                 locked: true,
                 muted: false,
                 gone: true,
+                spam_confirmed: false,
                 summary: Some("A summary".into()),
                 preview: "é".repeat(200),
             }]
@@ -1610,6 +1627,7 @@ mod tests {
                     locked: true,
                     muted: false,
                     gone: false,
+                    spam_confirmed: false,
                     summary: Some("A summary".into()),
                     preview: "Hello Alice".into(),
                 },
@@ -1618,6 +1636,7 @@ mod tests {
                 gone_since: None,
                 text: Some("Hello Alice".into()),
                 seen_in_junk: false,
+                corrected: None,
                 review: None,
             }
         );

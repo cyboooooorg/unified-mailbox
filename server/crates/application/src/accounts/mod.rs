@@ -99,6 +99,7 @@ mod tests {
             sleeper: FakeSleeper::new(sleep),
             mails: crate::testing::InMemoryMails::new(),
             moves: crate::testing::InMemoryMails::new(),
+            corrections: crate::testing::InMemoryMails::new(),
             mail_queries: crate::testing::InMemoryMailQueries::new(),
             sanitizer: std::sync::Arc::new(crate::testing::PlainSanitizer),
             remote_images: crate::testing::FakeRemoteImages::new(),

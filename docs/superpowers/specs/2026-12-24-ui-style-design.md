@@ -373,8 +373,8 @@ theme.
 | Place | Actions |
 | --- | --- |
 | Icon buttons, in this order | Archive, read or unread, lock, snooze, trash |
-| "…" menu | Move to inbox, spam or not spam, confirm spam (moves to the trash), phishing or not, change tag, always accept the sender, mute the conversation, leave out of statistics |
-| Selection | Archive, read or unread, lock, trash, and in its "…" menu: move to inbox, spam, snooze |
+| "…" menu | Move to inbox, spam or not spam, confirm spam (the mail stays in the junk), phishing or not, change tag, always accept the sender, mute the conversation, leave out of statistics |
+| Selection | Archive, read or unread, lock, trash, and in its "…" menu: move to inbox, spam, confirm spam, snooze |
 
 - An action that can be undone applies at once and shows a message with
   Undo for 8 seconds (Mailbot's delay). One that cannot, asks first. The

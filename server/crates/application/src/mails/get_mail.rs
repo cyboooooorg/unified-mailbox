@@ -77,6 +77,7 @@ pub(crate) mod tests {
                 locked: false,
                 muted: false,
                 gone: false,
+                spam_confirmed: false,
                 summary: None,
                 preview: String::new(),
             },
@@ -85,6 +86,7 @@ pub(crate) mod tests {
             gone_since: None,
             text: None,
             seen_in_junk: false,
+            corrected: None,
             review: None,
         }
     }
