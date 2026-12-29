@@ -10,6 +10,7 @@ mod fts_tests;
 mod jobs;
 mod mail_queries;
 mod mails;
+mod moves;
 mod resync;
 #[cfg(test)]
 mod schema_tests;

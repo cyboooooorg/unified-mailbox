@@ -1081,6 +1081,29 @@ index, in dry-run mode too, and each change is in the audit log:
   answers `202` with the id of a `mails_read` job. A mail that fails, or that
   no longer exists, counts in `failed` and the others go on.
 
+Mails are moved the same way: in the mailbox first, in dry-run mode too, and
+each move is in the audit log. Nothing is ever deleted for good.
+
+- `POST /mails/move` with `{"ids": [7, 8], "to": "archive"}`, 1 to 1,000 ids,
+  answers `202` with the id of a `mails_move` job. `to` is `archive`, `inbox`,
+  `junk` or `trash`. The job counts `moved` and `skipped`: a mail already
+  there, one the user sent, or one in the trash, which it leaves for the inbox
+  only. The others are in `failed`, and are not tried again.
+- `POST /mails/moves/{job_id}/undo` puts back what that job moved, in a
+  `mails_move_undo` job, even while it runs. A mail moved since stays where it
+  is (`skipped`). It works once (`409`, `move_already_undone`), until the job
+  is forgotten, 30 days after it ended.
+- `GET /mails/archive-sender?sender=news@example.com` counts the mails of an
+  address in the inbox of every account, the locked ones aside, and
+  `POST /mails/archive-sender` with `{"sender": "news@example.com"}` archives
+  them in a `mails_move` job.
+
+```bash
+curl -s -X POST "$BASE_URL/api/v1/mails/move" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"ids": [7, 8], "to": "archive"}'
+```
+
 ### Tags
 
 Tags are the categories mail is sorted into. The server creates eight

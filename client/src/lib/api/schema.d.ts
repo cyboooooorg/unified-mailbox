@@ -396,6 +396,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mails/archive-sender": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Counts the mails of a sender that archiving them all would take.
+         * @description Those in the inbox of any account, whatever their age, but the locked
+         *     ones and those missing from their mailbox.
+         */
+        get: operations["count_sender_to_archive"];
+        put?: never;
+        /**
+         * Archives the mails of a sender that are in the inbox, in a `mails_move`
+         *     job that can be undone like any other.
+         */
+        post: operations["archive_sender"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mails/counts": {
         parameters: {
             query?: never;
@@ -410,6 +435,51 @@ export interface paths {
         get: operations["count_mails"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mails/move": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Moves mails, in a `mails_move` job.
+         * @description The job counts what became of them: `moved`, `skipped` (already there, in
+         *     the trash unless the inbox is asked for, or sent by the user) and
+         *     `failed` (refused, out of reach, or no longer stored; not tried again).
+         *     What Claude had planned for these mails is dropped. Applies in dry-run
+         *     mode and to locked mails too.
+         */
+        post: operations["move_mails"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mails/moves/{job_id}/undo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Puts back the mails a `mails_move` job moved, in a `mails_move_undo` job.
+         * @description Once per job, running or not: the mails it has not reached stay where
+         *     they are. A mail moved since is left alone (`skipped`).
+         */
+        post: operations["undo_move"];
         delete?: never;
         options?: never;
         head?: never;
@@ -866,6 +936,15 @@ export interface components {
          * @enum {string}
          */
         ActorKindDto: "device" | "system" | "claude" | "rule" | "mailbox";
+        /** @description The mails "archive all" would take now. */
+        ArchivableDto: {
+            /** Format: int64 */
+            count: number;
+        };
+        ArchiveSenderDto: {
+            /** @description One address, whatever its case. */
+            sender: string;
+        };
         /**
          * @description What was done.
          * @enum {string}
@@ -1023,7 +1102,7 @@ export interface components {
          * @description Machine-readable error code, stable across versions.
          * @enum {string}
          */
-        ErrorCode: "invalid_pairing_code" | "unauthorized" | "not_found" | "method_not_allowed" | "payload_too_large" | "unsupported_media_type" | "invalid_request" | "tag_name_taken" | "tag_protected" | "tag_in_use" | "trusted_sender_exists" | "trusted_sender_from_config" | "provider_not_configured" | "provider_uses_password" | "login_refused" | "server_unsupported" | "provider_unavailable" | "account_exists" | "account_removing" | "confirmation_required" | "formatted_view_refused" | "mail_missing" | "internal";
+        ErrorCode: "invalid_pairing_code" | "unauthorized" | "not_found" | "method_not_allowed" | "payload_too_large" | "unsupported_media_type" | "invalid_request" | "tag_name_taken" | "tag_protected" | "tag_in_use" | "trusted_sender_exists" | "trusted_sender_from_config" | "provider_not_configured" | "provider_uses_password" | "login_refused" | "server_unsupported" | "provider_unavailable" | "account_exists" | "account_removing" | "confirmation_required" | "formatted_view_refused" | "mail_missing" | "move_already_undone" | "internal";
         ErrorDetail: {
             code: components["schemas"]["ErrorCode"];
             /** @description Human-readable, English; not meant to be parsed. */
@@ -1451,6 +1530,16 @@ export interface components {
             confirm?: boolean;
             mode: components["schemas"]["ModeDto"];
         };
+        MoveMailsRequest: {
+            /** @description 1 to 1,000 mails. */
+            ids: number[];
+            to: components["schemas"]["MoveTargetDto"];
+        };
+        /**
+         * @description Where the user may send mails.
+         * @enum {string}
+         */
+        MoveTargetDto: "archive" | "inbox" | "junk" | "trash";
         /** @description A one-time pairing code, to show to the person pairing a new device. */
         PairingCodeDto: {
             /** @description `XXXX-XXXX`, Crockford base32. */
@@ -2741,6 +2830,125 @@ export interface operations {
             };
         };
     };
+    count_sender_to_archive: {
+        parameters: {
+            query: {
+                /** @description One address, whatever its case. */
+                sender: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The count */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArchivableDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Not an address */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    archive_sender: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ArchiveSenderDto"];
+            };
+        };
+        responses: {
+            /** @description Job started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobStartedDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body is not JSON */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Malformed body, or not an address */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     count_mails: {
         parameters: {
             query?: {
@@ -2813,6 +3021,143 @@ export interface operations {
                 };
             };
             /** @description As for `GET /mails` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    move_mails: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MoveMailsRequest"];
+            };
+        };
+        responses: {
+            /** @description Job started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobStartedDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body is not JSON */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Malformed body, no mail, or more than 1,000 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    undo_move: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The `mails_move` job */
+                job_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Job started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobStartedDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Not a job that moves mails, or one forgotten (30 days) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Already undone (`move_already_undone`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Malformed id */
             422: {
                 headers: {
                     [name: string]: unknown;

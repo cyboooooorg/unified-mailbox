@@ -1,17 +1,14 @@
 //! Marking mails read or unread, in the mailbox then in the index.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use domain::{
-    AccountId, Actor, AuditAction, AuditEntry, AuditValue, Changes, JobId, JobKind, JobStatus,
-    MailId, Resource,
-};
-use futures_util::future::{BoxFuture, try_join_all};
+use domain::{Actor, AuditAction, AuditEntry, AuditValue, Changes, JobKind, MailId, Resource};
 use ports::{MailProvider, MailProviderError, RepositoryError};
 use tracing::Instrument;
 
+use super::MailJob;
 use super::mailbox::{self, MailboxError};
 use crate::Deps;
 use crate::jobs::{JobError, Progress, StartJob};
@@ -19,11 +16,6 @@ use crate::sync::locate::locate_row;
 
 /// The job kind of [`MarkManyRead`].
 pub const MARK_READ_JOB: &str = "mails_read";
-
-/// Mails of one account that may find the mailbox out of reach, in a row,
-/// before a job leaves its other mails: one failure may be the mail's own,
-/// and each costs a timeout when the server is down.
-const UNREACHABLE_IN_A_ROW: u32 = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MarkReadError {
@@ -77,15 +69,9 @@ impl MarkRead {
         let target = deps.mails.read_targets(&[id]).await?.pop();
         let target = target.ok_or(MarkReadError::NotFound)?;
         let provider = mailbox::open(deps, target.account).await?;
-        mark(deps, provider.as_ref(), id, read, actor, asked_at).await
+        mark(deps, provider.as_ref(), id, read, actor, asked_at).await?;
+        Ok(())
     }
-}
-
-/// A job that is stored: `work` runs it to its end and must be spawned by
-/// the caller.
-pub struct MarkReadStarted {
-    pub job_id: JobId,
-    pub work: BoxFuture<'static, JobStatus>,
 }
 
 /// Marks several mails read or unread, in a [`MARK_READ_JOB`] job.
@@ -99,7 +85,7 @@ impl MarkManyRead {
     /// Each mail as [`MarkRead`] does, an id given twice once. A mail that
     /// fails, or that no longer exists, counts as failed and the others go
     /// on; once a mailbox must be reconnected, asks to wait or was out of
-    /// reach [`UNREACHABLE_IN_A_ROW`] times, its remaining mails fail
+    /// reach three times in a row, its remaining mails fail
     /// without a call. A mail the user marks again while the job runs is
     /// left as they last wanted it. A storage error fails the job.
     pub async fn execute(
@@ -107,7 +93,7 @@ impl MarkManyRead {
         ids: &[MailId],
         read: bool,
         actor: &Actor,
-    ) -> Result<MarkReadStarted, RepositoryError> {
+    ) -> Result<MailJob, RepositoryError> {
         let deps = self.0.clone();
         let asked_at = deps.clock.now();
         let mut seen = HashSet::new();
@@ -131,14 +117,14 @@ impl MarkManyRead {
                 .await
         }
         .instrument(tracing::info_span!("mails_read"));
-        Ok(MarkReadStarted {
+        Ok(MailJob {
             job_id,
             work: Box::pin(work),
         })
     }
 }
 
-/// The accounts side by side, the mails of one account in turn.
+/// A mail that is not stored any more counts as failed.
 async fn mark_many(
     deps: &Deps,
     ids: &[MailId],
@@ -151,48 +137,16 @@ async fn mark_many(
     for _ in targets.len()..ids.len() {
         progress.step(false).await;
     }
-    let mut accounts: BTreeMap<i64, Vec<MailId>> = BTreeMap::new();
-    for target in targets {
-        accounts
-            .entry(target.account.get())
-            .or_default()
-            .push(target.id);
-    }
-    try_join_all(accounts.into_iter().map(|(account, ids)| async move {
-        let mut provider = reachable(mailbox::open(deps, AccountId::new(account)).await)?;
-        let mut unreachable = 0;
-        for id in ids {
-            let Some(opened) = &provider else {
-                progress.step(false).await;
-                continue;
-            };
-            let marked = mark(deps, opened.as_ref(), id, read, actor, asked_at).await;
-            progress.step(marked.is_ok()).await;
-            match marked {
-                Err(MarkReadError::Unavailable { over }) => {
-                    unreachable += 1;
-                    if over || unreachable == UNREACHABLE_IN_A_ROW {
-                        provider = None;
-                    }
-                }
-                Err(MarkReadError::Repository(error)) => return Err(error),
-                Ok(()) | Err(MarkReadError::NotFound | MarkReadError::Refused) => unreachable = 0,
-            }
-        }
-        Ok(())
-    }))
-    .await?;
-    Ok(())
-}
-
-/// `None` for a mailbox that cannot be opened; only a storage error stops
-/// the job.
-fn reachable<T>(opened: Result<T, MailboxError>) -> Result<Option<T>, RepositoryError> {
-    match opened {
-        Ok(provider) => Ok(Some(provider)),
-        Err(MailboxError::Repository(error)) => Err(error),
-        Err(_) => Ok(None),
-    }
+    let mails = targets.into_iter().map(|t| (t.account, t.id)).collect();
+    mailbox::for_each(deps, mails, |provider, id| async move {
+        let marked = match provider {
+            Some(provider) => mark(deps, provider.as_ref(), id, read, actor, asked_at).await,
+            None => Err(MailboxError::Unavailable { over: true }),
+        };
+        progress.step(marked.is_ok()).await;
+        marked
+    })
+    .await
 }
 
 /// A state the user asked for after `asked_at` wins over this one: an older
@@ -204,13 +158,13 @@ async fn mark(
     read: bool,
     actor: &Actor,
     asked_at: DateTime<Utc>,
-) -> Result<(), MarkReadError> {
+) -> Result<(), MailboxError> {
     // Read right before the write: during a long job a pass may give the
     // mail another id, and the user may remove the account.
     let target = deps.mails.read_targets(&[id]).await?.pop();
-    let target = target.ok_or(MarkReadError::NotFound)?;
+    let target = target.ok_or(MailboxError::Gone)?;
     if deps.accounts.get(target.account).await?.is_none() {
-        return Err(MarkReadError::NotFound);
+        return Err(MailboxError::Gone);
     }
     if target.read_asked_at.is_some_and(|last| last > asked_at) {
         return Ok(());
@@ -226,7 +180,7 @@ async fn mark(
         };
     }
     if let Err(error) = sent {
-        return Err(mailbox::refusal(deps, target.account, error).await?.into());
+        return Err(mailbox::refusal(deps, target.account, error).await?);
     }
     // After the mailbox took it: a listing asked for before is older.
     let now = deps.clock.now();
@@ -244,7 +198,7 @@ async fn mark(
 
 #[cfg(test)]
 mod tests {
-    use domain::{DeviceId, DeviceName, Location, MessageKey};
+    use domain::{DeviceId, DeviceName, JobStatus, Location, MessageKey};
     use ports::{AccountRepository, JobRepository};
 
     use super::*;

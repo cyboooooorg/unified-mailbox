@@ -14,6 +14,11 @@ describe('jobKindLabel', () => {
 		expect(jobKindLabel('mails_read')).toBe('Marking mails read or unread');
 	});
 
+	it('labels_a_move_and_its_undo', () => {
+		expect(jobKindLabel('mails_move')).toBe('Moving mails');
+		expect(jobKindLabel('mails_move_undo')).toBe('Putting mails back');
+	});
+
 	it('unknown_kind_is_shown_raw', () => {
 		expect(jobKindLabel('labels_sync')).toBe('labels_sync');
 	});

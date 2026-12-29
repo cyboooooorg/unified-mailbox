@@ -16,6 +16,7 @@ mod health;
 mod jobs;
 mod mail_views;
 mod mails;
+mod moves;
 mod oauth;
 mod senders;
 mod settings;
@@ -137,6 +138,7 @@ fn api() -> OpenApiRouter<AppState> {
             .merge(senders::routes())
             .merge(audit::routes())
             .merge(mails::routes())
+            .merge(moves::routes())
             .merge(mail_views::routes())
             .merge(accounts::routes())
             .merge(sync::routes())

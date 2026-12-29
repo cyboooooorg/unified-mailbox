@@ -222,6 +222,9 @@ impl ProcessMail {
             action,
             action_status,
         };
+        if deps.sync.is_moving(meta.account, new.message_key.as_ref()) {
+            return Ok(Processed::AlreadyKnown);
+        }
         let stored = match deps
             .mails
             .insert(new, audit)
@@ -244,6 +247,26 @@ impl ProcessMail {
                 apply_error: None,
             });
         };
+
+        // The user may have moved the mail as soon as it was listed: what is
+        // left to do is then for the next pass.
+        let _held = deps.sync.mail(stored).await;
+        let planned = deps.mails.pending_mail(stored).await;
+        let planned = planned.map_err(ProcessError::Storage)?;
+        let as_stored = planned.is_some_and(|row| {
+            Some(row.action) == action
+                && row.location == fetched.meta.location
+                && row.provider_id == mail.id
+        });
+        if !as_stored {
+            return Ok(Processed::Stored {
+                mail: stored,
+                outcome: judgment.outcome,
+                action,
+                status: action_status,
+                apply_error: None,
+            });
+        }
 
         let mut applied = apply_action(
             deps,
@@ -485,6 +508,7 @@ mod tests {
             pending: Arc::new(crate::PendingAuthorizations::new()),
             sleeper: FakeSleeper::new(SleepMode::Never),
             mails: mails.clone(),
+            moves: mails.clone(),
             mail_queries: crate::testing::InMemoryMailQueries::new(),
             sanitizer: std::sync::Arc::new(crate::testing::PlainSanitizer),
             remote_images: crate::testing::FakeRemoteImages::new(),

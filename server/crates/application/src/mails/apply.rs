@@ -201,29 +201,37 @@ pub(crate) fn location_entry(
     after: &Location,
     review: Option<Review>,
 ) -> AuditEntry {
+    let action = if review == Some(Review::Rescued) {
+        AuditAction::Rescued
+    } else {
+        AuditAction::Moved
+    };
+    AuditEntry::new(at, actor, Resource::Mail, action)
+        .resource_id(stored.to_string())
+        .resource_label(subject.to_owned())
+        .account_id(account)
+        .changes(move_changes((before, None), (after, review)))
+}
+
+/// What a move changed: the place and the verdict.
+pub(crate) fn move_changes(
+    (from, review_before): (&Location, Option<Review>),
+    (to, review_after): (&Location, Option<Review>),
+) -> Changes {
     let path = |location: &Location| {
         location
             .folder_path()
             .map(|path| path.to_path_string())
             .map_or(AuditValue::Null, AuditValue::Text)
     };
-    let action = if review == Some(Review::Rescued) {
-        AuditAction::Rescued
-    } else {
-        AuditAction::Moved
-    };
-    let review = review.map_or(AuditValue::Null, |r| AuditValue::from(r.code()));
-    AuditEntry::new(at, actor, Resource::Mail, action)
-        .resource_id(stored.to_string())
-        .resource_label(subject.to_owned())
-        .account_id(account)
-        .changes(Changes::diff([
-            (
-                "location",
-                AuditValue::from(before.code()),
-                AuditValue::from(after.code()),
-            ),
-            ("folder_path", path(before), path(after)),
-            ("review", AuditValue::Null, review),
-        ]))
+    let code = |review: Option<Review>| review.map_or(AuditValue::Null, |r| r.code().into());
+    Changes::diff([
+        (
+            "location",
+            AuditValue::from(from.code()),
+            AuditValue::from(to.code()),
+        ),
+        ("folder_path", path(from), path(to)),
+        ("review", code(review_before), code(review_after)),
+    ])
 }

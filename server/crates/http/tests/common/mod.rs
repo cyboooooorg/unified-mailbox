@@ -246,6 +246,7 @@ fn harness_full(
             pending: std::sync::Arc::new(application::PendingAuthorizations::new()),
             sleeper: Arc::new(TokioSleeper),
             mails: mails.clone(),
+            moves: mails.clone(),
             mail_queries: mail_queries.clone(),
             sanitizer: Arc::new(mail_html::HtmlSanitizer::new()),
             remote_images: remote.clone(),

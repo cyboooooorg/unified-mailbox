@@ -75,6 +75,12 @@ impl IndexSentMail {
             action: None,
             action_status: None,
         };
+        if deps
+            .sync
+            .is_moving(new.meta.account, new.message_key.as_ref())
+        {
+            return Ok(Indexed::AlreadyKnown);
+        }
         Ok(
             match deps
                 .mails
@@ -183,6 +189,7 @@ mod tests {
             pending: Arc::new(crate::PendingAuthorizations::new()),
             sleeper: FakeSleeper::new(SleepMode::Never),
             mails: mails.clone(),
+            moves: mails.clone(),
             mail_queries: crate::testing::InMemoryMailQueries::new(),
             sanitizer: std::sync::Arc::new(crate::testing::PlainSanitizer),
             remote_images: crate::testing::FakeRemoteImages::new(),
@@ -260,6 +267,20 @@ mod tests {
         let rows = f.mails.rows();
         assert_eq!(rows[0].1.meta.location, label);
         assert_eq!(rows[0].1.source, Location::Sent);
+    }
+
+    #[tokio::test]
+    async fn a_mail_being_moved_is_not_stored_again() {
+        let key = domain::MessageKey::new("<m1@example.test>").unwrap();
+        let mut mail = sent("m1", Location::Sent);
+        mail.message_key = Some(key.clone());
+        let account = AccountId::new(1);
+        let f = fixture_for(mail);
+        let moving = f.deps.sync.moving(account, key);
+        assert_eq!(f.index().await.unwrap(), Indexed::AlreadyKnown);
+        assert!(f.mails.rows().is_empty());
+        drop(moving);
+        assert!(matches!(f.index().await.unwrap(), Indexed::Stored(_)));
     }
 
     #[tokio::test]
