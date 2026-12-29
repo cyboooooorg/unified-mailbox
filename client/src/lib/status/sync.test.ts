@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createReloadSync, createJobSync, type Loaded } from './sync';
 import type { components } from '../api/schema';
 
@@ -189,6 +189,21 @@ describe('createReloadSync', () => {
 		await Promise.resolve();
 		expect(ids(sync.state())).toEqual([1]);
 		expect(calls).toHaveLength(1);
+	});
+
+	it('loads again after a change received while only an older load is out', async () => {
+		const { fetcher, calls } = controlled<Device>();
+		const sync = createReloadSync(fetcher, () => {});
+		const first = sync.load();
+		const second = sync.load();
+		calls[1].resolve([device(2)]);
+		await second;
+		sync.changed();
+		calls[0].resolve([device(1)]);
+		await vi.waitFor(() => expect(calls).toHaveLength(3));
+		calls[2].resolve([device(3)]);
+		await first;
+		expect(ids(sync.state())).toEqual([3]);
 	});
 
 	it('drops a response older than the latest request', async () => {
