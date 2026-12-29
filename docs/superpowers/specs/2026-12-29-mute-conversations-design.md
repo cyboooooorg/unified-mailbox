@@ -105,7 +105,10 @@ is archived. Its tag is written in the mailbox too, unless dry-run.
 
 **Out of the junk.** When Claude's decision is to move a junk mail to the
 inbox and its conversation is muted, the target becomes the archive. This is
-read at the decision, and again at each later try.
+read at the decision, and again at each later try. The mail keeps the verdict
+`rescued` it would have in the inbox, so it can still be shown formatted. A
+mail already out of the junk, but not recorded so when the user mutes, goes on
+to the archive at the next try, unless it is locked.
 
 ### Later tries
 
@@ -124,8 +127,9 @@ read at the decision, and again at each later try.
 
 A full resync classifies the inbox mails that have no tag. It leaves out those
 of a muted conversation: neither asked, nor counted as unclassified. The check
-is made on the row read again just before the call. Once the conversation is
-unmuted, the next full resync can classify them.
+is made on the row read again just before the call. This includes the locked
+and junk mails whose sorting by Claude failed. Once the conversation is unmuted,
+the next full resync can classify them.
 
 ## Differences with Mailbot
 
@@ -147,6 +151,8 @@ unmuted, the next full resync can classify them.
   sync): those of a muted conversation wait in the inbox like the others, and
   are archived when the pass resumes.
 - A mail without a thread id cannot be muted.
+- A mail that Claude's decision is moving from the junk to the inbox at the very
+  moment the user mutes stays in the inbox: muting again archives it.
 
 ## API
 

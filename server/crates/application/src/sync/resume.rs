@@ -74,8 +74,8 @@ impl ResumePendingAction {
             .map_err(ResumeError::Storage)?;
         let applies = mode.applies(row.origin);
         let by_mute = row.origin == ActionOrigin::Mute;
-        let target = row.action.as_move();
-        let target = target.map(|to| unless_muted(to, row.muted));
+        let decided = row.action.as_move();
+        let target = decided.clone().map(|to| unless_muted(to, row.muted));
         // A try that failed may still have moved the mail.
         if !applies
             && row.attempts > 0
@@ -117,6 +117,14 @@ impl ResumePendingAction {
         };
 
         let current = fetched.meta.location;
+        // Already out of the junk when a crash came after the move, or when
+        // its failure was not one.
+        let came_out = current == Location::Inbox
+            && row.location == Location::Junk
+            && decided == Some(domain::Move::Inbox);
+        let locked = fetched.meta.locked || row.locked;
+        // Muted since, it goes on to the archive, unless it is locked.
+        let target = if came_out && locked { decided } else { target };
         let done = target.as_ref().is_some_and(|t| is_at(&current, t));
         let live = deps.tags.list().await.map_err(ResumeError::Storage)?;
         // Our own tag, or none the server knows: a live one is the user's.
@@ -136,19 +144,14 @@ impl ResumePendingAction {
             None
         } else if by_mute && !row.muted {
             Some("pending_unmuted")
-        } else if fetched.meta.locked || row.locked {
+        } else if locked {
             // Ours can be ahead of the mailbox's.
             Some("pending_locked")
-        } else if current != row.location {
+        } else if current != row.location && !came_out {
             Some("pending_moved")
         } else {
             None
         };
-        // Junk to inbox, already done when a crash came after the move.
-        let rescued_before = current == Location::Inbox
-            && target
-                .as_ref()
-                .is_some_and(|target| rescue(&row.location, target).is_some());
         let planned_move = target.is_some();
         let planned = target.filter(|_| blocked.is_none() && !done);
         let subject = Subject {
@@ -178,7 +181,7 @@ impl ResumePendingAction {
         }
         // The crash came after a rescue out of the junk folder: the move
         // is done, its review is still owed.
-        if rescued_before && applied.status == ActionStatus::Applied {
+        if came_out && applied.status == ActionStatus::Applied {
             applied.review = Some(Review::Rescued);
         }
 
@@ -545,7 +548,7 @@ mod tests {
         );
         let result = recorded(&f);
         assert_eq!(result.location, Location::Archive);
-        assert_eq!(result.review, None);
+        assert_eq!(result.review, Some(Review::Rescued));
     }
 
     /// A mail Claude read while its conversation was muted.
@@ -561,6 +564,24 @@ mod tests {
             assert_eq!(calls.iter().any(|c| c.starts_with("set_tag")), tagged);
             assert_eq!(calls.last().unwrap(), "move_to m1 Inbox Archive");
         }
+    }
+
+    #[tokio::test]
+    async fn a_muted_mail_the_user_tagged_is_archived_with_that_tag() {
+        let f = fixture(Location::Inbox);
+        let personal = TagKey::from_stored("personal").unwrap();
+        f.provider
+            .set_tag(&pid("m1"), Some(&personal))
+            .await
+            .unwrap();
+        let mut row = f.pending(Location::Inbox, PlannedAction::Archive);
+        (row.origin, row.muted) = (ActionOrigin::Mute, true);
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::Applied);
+        assert_eq!(f.provider.tags("m1"), ["personal"]);
+        assert_eq!(
+            f.provider.calls().last().unwrap(),
+            "move_to m1 Inbox Archive"
+        );
     }
 
     #[tokio::test]
@@ -660,6 +681,27 @@ mod tests {
         assert_eq!(result.review, Some(Review::Rescued));
         let entry = f.mails.recorded_entries().pop().unwrap().1.unwrap();
         assert_eq!(entry.action, AuditAction::Rescued);
+    }
+
+    /// The rescue was done but not recorded, and the user muted since: the
+    /// mute could not find the mail in the inbox.
+    #[tokio::test]
+    async fn a_rescue_not_recorded_goes_on_to_the_archive_when_muted_since() {
+        for (locked, place) in [(false, Location::Archive), (true, Location::Inbox)] {
+            let f = fixture(Location::Inbox);
+            let mut row = f.pending(Location::Junk, PlannedAction::Inbox);
+            (row.muted, row.locked) = (true, locked);
+            assert_eq!(f.resume(row).await.unwrap(), Resumed::Applied);
+            let moves = f.provider.calls();
+            let moves: Vec<_> = moves.iter().filter(|c| c.starts_with("move_to")).collect();
+            assert_eq!(moves.is_empty(), locked);
+            assert_eq!(f.provider.mail("m1").unwrap().meta.location, place);
+            let result = recorded(&f);
+            assert_eq!(result.location, place);
+            assert_eq!(result.review, Some(Review::Rescued));
+            let entry = f.mails.recorded_entries().pop().unwrap().1.unwrap();
+            assert_eq!(entry.action, AuditAction::Rescued);
+        }
     }
 
     #[tokio::test]

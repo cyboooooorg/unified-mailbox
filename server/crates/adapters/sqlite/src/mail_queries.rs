@@ -971,12 +971,17 @@ mod tests {
                 &[("gone_since", gone_at)],
                 &[("location", "'folder'"), ("folder_path", "'Clients/Acme'")],
                 &[("received_at", "'2026-12-08T10:00:00.000Z'")],
-                &[("location", "'archive'"), ("category", "'personal'")],
+                &[
+                    ("location", "'archive'"),
+                    ("category", "'personal'"),
+                    ("thread_id", "'t1'"),
+                ],
                 &[("sender", "'news@example.test'"), ("is_read", "0")],
                 &[("sender", "'news@example.test'"), ("location", "'junk'")],
             ],
         )
         .await;
+        mute(&store, a, "t1").await;
         // Before every mail: a page from there is empty, the count is not.
         let before = Some(MailPosition {
             received_at: DateTime::UNIX_EPOCH,
@@ -1008,6 +1013,10 @@ mod tests {
             },
             MailListQuery {
                 locked: true,
+                ..all()
+            },
+            MailListQuery {
+                muted: true,
                 ..all()
             },
             MailListQuery {
@@ -1495,7 +1504,11 @@ mod tests {
             hide_spam: true,
             ..all()
         };
-        for query in [inbox, all(), everything] {
+        let muted = MailListQuery {
+            muted: true,
+            ..everything.clone()
+        };
+        for query in [inbox, all(), everything, muted] {
             for (sql, is_page) in [
                 (count_query(&query, &folders), false),
                 (tag_counts_query(&query, &folders), false),
@@ -1511,12 +1524,22 @@ mod tests {
                 let reads: Vec<&str> = plan
                     .iter()
                     .map(|step| step.3.as_str())
-                    .filter(|step| step.contains(" mails"))
+                    .filter(|step| step.contains(" mails "))
                     .collect();
                 let (filtered, rows): (Vec<&str>, Vec<&str>) = reads
                     .iter()
                     .partition(|step| step.contains("USING COVERING INDEX mails_list"));
                 assert_eq!(filtered.len(), 1, "{plan:?}");
+                // The muted conversations are looked up in the index of the
+                // threads, alone.
+                let by_thread: Vec<&str> = plan
+                    .iter()
+                    .map(|step| step.3.as_str())
+                    .filter(|step| step.contains(" mail ") || step.ends_with(" mail"))
+                    .collect();
+                assert_eq!(by_thread.len(), usize::from(query.muted), "{plan:?}");
+                let covered = |step: &&str| step.contains("USING COVERING INDEX mails_thread");
+                assert!(by_thread.iter().all(covered), "{plan:?}");
                 let by_id = ["SEARCH mails USING INTEGER PRIMARY KEY (rowid=?)"];
                 assert_eq!(rows, if is_page { &by_id[..] } else { &[] }, "{plan:?}");
             }

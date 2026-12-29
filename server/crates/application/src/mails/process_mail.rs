@@ -1154,6 +1154,30 @@ mod tests {
         assert_eq!(f.provider.calls(), ["fetch m1"]);
     }
 
+    /// Mutes the conversation as soon as a mail is stored.
+    struct MuteWhenStored(Arc<InMemoryMails>);
+
+    impl ports::SyncWaker for MuteWhenStored {
+        fn wake(&self) {
+            self.0.mute(AccountId::new(1), "t1", true);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_junk_mail_muted_as_it_was_stored_comes_out_to_the_archive() {
+        let mut f = muted(Mode::Active, |mail| mail.meta.location = Location::Junk);
+        f.mails.mute(AccountId::new(1), "t1", false);
+        let muter = Arc::new(MuteWhenStored(f.mails.clone()));
+        f.deps.mails = Arc::new(crate::AnnouncedMails::new(f.mails.clone(), muter));
+        f.trusted.insert_raw("example.test", t0());
+        f.classifier.push(answer("work", 0));
+        assert_eq!(stored_of(&f.run().await).1, Some(PlannedAction::Inbox));
+        assert_eq!(
+            f.provider.calls().last().unwrap(),
+            "move_to m1 Junk Archive"
+        );
+    }
+
     #[tokio::test]
     async fn a_mail_claude_reads_while_its_conversation_is_muted_is_archived() {
         // Whatever Claude decided; its tag is written, unless dry-run.
@@ -1198,7 +1222,7 @@ mod tests {
             f.provider.calls().last().unwrap(),
             "move_to m1 Junk Archive"
         );
-        assert_eq!(f.mails.recorded()[0].1.review, None);
+        assert_eq!(f.mails.recorded()[0].1.review, Some(Review::Rescued));
         // It stays Claude's decision.
         let f = muted(Mode::DryRun, |mail| mail.meta.location = Location::Junk);
         f.trusted.insert_raw("example.test", t0());

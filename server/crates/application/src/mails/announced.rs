@@ -693,6 +693,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_insert_refused_by_a_mute_is_not_announced() {
+        let s = setup().await;
+        let mut mail = new_mail("m2");
+        mail.meta.thread = Some(ThreadId::new("t1").unwrap());
+        s.inner.mute(mail.meta.account, "t1", true);
+        let refused = s.mails.insert_unless_muted(mail, None).await.unwrap();
+        assert_eq!(refused, None);
+        assert_eq!(s.waker.wakes(), 0);
+    }
+
+    #[tokio::test]
     async fn a_conversation_muted_or_unmuted_wakes_once_each() {
         let waker = Arc::new(RecordingWaker::new());
         let mails = AnnouncedMails::new(InMemoryMails::new(), waker.clone());

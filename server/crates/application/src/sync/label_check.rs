@@ -856,7 +856,8 @@ impl<'a> Run<'a> {
     ) -> Result<Step, RepositoryError> {
         match step {
             LabelStep::Nothing => Ok(Step::Next),
-            // Its mails skip Claude: their missing tag is no gap.
+            // Its mails skip Claude: their missing tag is no gap. The few it
+            // was asked for (locked, junk) wait for the end of the mute.
             LabelStep::Unclassified | LabelStep::Classify if row.muted => Ok(Step::Next),
             LabelStep::Unclassified => {
                 self.counts.unclassified += 1;
