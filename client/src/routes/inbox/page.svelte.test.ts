@@ -150,6 +150,16 @@ describe('the list', () => {
 		await expect.element(phishing).not.toMatchTextContent(/Spam/);
 	});
 
+	it('fills only the chips the user added', async () => {
+		const screen = await open('?is=unread');
+		const background = (name: string) =>
+			getComputedStyle(screen.getByRole('button', { name: `Remove the filter ${name}` }).element())
+				.backgroundColor;
+		expect(background('Inbox')).toBe('rgba(0, 0, 0, 0)');
+		expect(background('Spam hidden')).toBe('rgba(0, 0, 0, 0)');
+		expect(background('Unread')).toBe('rgb(23, 23, 26)');
+	});
+
 	it('shows phishing in the danger colour, its icon included', async () => {
 		const screen = await open('?spam=shown');
 		const label = screen.getByRole('article').nth(3).getByText('Phishing');

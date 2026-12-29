@@ -20,6 +20,7 @@
 	import {
 		chipsOf,
 		isStart,
+		isStarting,
 		parseFilters,
 		START,
 		toQuery,
@@ -182,7 +183,11 @@
 		language: locale.current
 	});
 	const chips = $derived(
-		chipsOf(filters).map((chip) => ({ ...chip, name: chipName(chip, known) }))
+		chipsOf(filters).map((chip) => ({
+			...chip,
+			name: chipName(chip, known),
+			quiet: isStarting(chip)
+		}))
 	);
 
 	// By the text of the filters: a link that changes nothing reloads nothing.
@@ -860,10 +865,11 @@
 			</div>
 		{/if}
 		<ul class="chips" aria-label={m.filters_active()}>
-			{#each chips as { name, without }, index (index)}
+			{#each chips as { name, without, quiet }, index (index)}
 				<li>
 					<Chip
 						label={name}
+						{quiet}
 						removeLabel={m.filters_remove({ name })}
 						onremove={without ? () => show(without) : undefined}
 					/>

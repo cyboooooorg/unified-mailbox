@@ -147,7 +147,7 @@ never a literal colour.
 | --- | --- |
 | `--bg`, `--ink`, `--mute` | Page, main text, secondary text |
 | `--line` | Separators and quiet borders |
-| `--accent`, `--on-accent` | Main button, active filter, focus ring |
+| `--accent`, `--on-accent` | Main button, filter the user added, focus ring |
 | `--sel` | Selected or hovered row, search field |
 | `--hl`, `--on-hl` | The highlighter: at most the headline figure and the one-time code |
 | `--danger` | Phishing, and nothing else |
@@ -163,9 +163,10 @@ never a literal colour.
 
 Every text pair above reaches at least 5.4:1 (WCAG AA asks 4.5:1).
 `--line` and `--sel` are too faint to be the only sign of a control or
-of its state: checkbox and search field borders use `--mute`. The focus
-ring is `--accent`, and `--on-hl` on the highlighter, where `--accent`
-would not show in dark mode.
+of its state: the borders of checkboxes, of the search field and of the
+two starting chips use `--mute`. The focus ring is `--accent`, and
+`--on-hl` on the highlighter, where `--accent` would not show in dark
+mode.
 
 Three more variables have no colour of a palette: `--shadow`, `--scrim`
 (what dims the page behind a dialog or a sheet) and `--row-y`, the space
@@ -351,6 +352,9 @@ at `/` shows today.
     spam or flagged as phishing, which stay in the inbox in simulation
     mode, under the confidence threshold or from a known sender. It goes
     away when spam or the junk folder is asked for.
+- The fill of a chip says that the user chose it (#251). The two starting
+  chips are outlined in `--mute`, with their cross. "Everywhere", which
+  has no cross, is plain text in `--mute`.
 - Tags, accounts, folders and senders widen within their group (or);
   everything else narrows (and).
 - Selecting: a button shows checkboxes, and the top of the list becomes
@@ -458,6 +462,6 @@ Search operators (#38) and actions (#40 to #43) follow.
 The owner chose the direction, the components approach and approved the
 mockup. These were not discussed and can be changed: the preferences kept
 per device, the behaviour between 600 and 900 px, statistics on their own
-page, the sections of Settings, the two starting chips ("Inbox", "Spam
-hidden"), the white background of HTML mail in dark mode, and the 24
-hours of "sorted without you".
+page, the sections of Settings, which two chips are there from the start
+("Inbox", "Spam hidden"), the white background of HTML mail in dark
+mode, and the 24 hours of "sorted without you".

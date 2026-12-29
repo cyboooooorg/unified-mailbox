@@ -5,15 +5,17 @@
 		label: string;
 		/** The name of the button that removes it. */
 		removeLabel?: string;
-		/** Without it, the chip only says something: it has no cross. */
+		/** Without it, the chip only says something: plain text, with no cross. */
 		onremove?: () => void;
+		/** Outlined, for what the user did not choose. */
+		quiet?: boolean;
 	}
 
-	let { label, removeLabel, onremove }: Props = $props();
+	let { label, removeLabel, onremove, quiet = false }: Props = $props();
 </script>
 
 {#if onremove}
-	<button type="button" aria-label={removeLabel} onclick={onremove}>
+	<button type="button" class:quiet aria-label={removeLabel} onclick={onremove}>
 		<span>{label}</span>
 		<X size={15} aria-hidden="true" />
 	</button>
@@ -41,9 +43,16 @@
 		position: relative;
 		cursor: pointer;
 	}
-	.fixed {
+	.quiet {
+		border-color: var(--mute);
 		background: none;
 		color: var(--ink);
+	}
+	.fixed {
+		padding-inline: 0.25rem;
+		border-color: transparent;
+		background: none;
+		color: var(--mute);
 	}
 	span > span,
 	button > span {
