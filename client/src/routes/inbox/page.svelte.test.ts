@@ -150,6 +150,14 @@ describe('the list', () => {
 		await expect.element(phishing).not.toMatchTextContent(/Spam/);
 	});
 
+	it('shows phishing in the danger colour, its icon included', async () => {
+		const screen = await open('?spam=shown');
+		const label = screen.getByRole('article').nth(3).getByText('Phishing');
+		// Of the default palette, highlighter in light mode.
+		await expect.element(label).toHaveStyle({ color: 'rgb(155, 28, 28)' });
+		expect(getComputedStyle(label.element().querySelector('svg')!).color).toBe('rgb(155, 28, 28)');
+	});
+
 	it('falls back on the address, then says that there is none', async () => {
 		mails[0] = { ...mails[0], sender_name: null, sender: 'bob@example.net' };
 		mails[1] = { ...mails[1], sender_name: null, sender: '' };

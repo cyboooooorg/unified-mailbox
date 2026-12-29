@@ -71,7 +71,7 @@
 				</span>
 			{/if}
 			{#if mail.is_phishing}
-				<span class="mark strong">
+				<span class="mark strong danger">
 					<TriangleAlert size={15} aria-hidden="true" />{m.mail_phishing()}
 				</span>
 			{:else if mail.tag}
@@ -143,6 +143,9 @@
 	.strong {
 		color: var(--ink);
 		font-weight: 650;
+	}
+	.danger {
+		color: var(--danger);
 	}
 	p {
 		display: -webkit-box;

@@ -150,15 +150,16 @@ never a literal colour.
 | `--accent`, `--on-accent` | Main button, active filter, focus ring |
 | `--sel` | Selected or hovered row, search field |
 | `--hl`, `--on-hl` | The highlighter: at most the headline figure and the one-time code |
+| `--danger` | Phishing, and nothing else |
 
-| Palette, mode | `--bg` | `--ink` | `--mute` | `--line` | `--accent` | `--on-accent` | `--sel` | `--hl` | `--on-hl` |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Highlighter, light | `#ffffff` | `#17171a` | `#62626b` | `#e4e4e8` | `#17171a` | `#ffffff` | `#f2f2f5` | `#ffe14d` | `#17171a` |
-| Highlighter, dark | `#17171a` | `#f2f2f5` | `#a5a5af` | `#303036` | `#f2f2f5` | `#17171a` | `#26262b` | `#ffe14d` | `#17171a` |
-| Ledger, light | `#ffffff` | `#13201b` | `#52635b` | `#d3ddd8` | `#0a6a4c` | `#ffffff` | `#eaf4ef` | `#b9ead2` | `#0b2a1e` |
-| Ledger, dark | `#101614` | `#e6eeea` | `#9aaca3` | `#2a3631` | `#5fcba2` | `#08130f` | `#1b2c25` | `#7fdcb7` | `#08130f` |
-| Indigo, light | `#ffffff` | `#1a2140` | `#58607f` | `#d9deec` | `#3b4cc8` | `#ffffff` | `#eef0fc` | `#ccd3ff` | `#1a2140` |
-| Indigo, dark | `#14172c` | `#e8ebfa` | `#a2aac9` | `#2d3458` | `#a0acff` | `#12152a` | `#242a50` | `#b4bdff` | `#12152a` |
+| Palette, mode | `--bg` | `--ink` | `--mute` | `--line` | `--accent` | `--on-accent` | `--sel` | `--hl` | `--on-hl` | `--danger` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Highlighter, light | `#ffffff` | `#17171a` | `#62626b` | `#e4e4e8` | `#17171a` | `#ffffff` | `#f2f2f5` | `#ffe14d` | `#17171a` | `#9b1c1c` |
+| Highlighter, dark | `#17171a` | `#f2f2f5` | `#a5a5af` | `#303036` | `#f2f2f5` | `#17171a` | `#26262b` | `#ffe14d` | `#17171a` | `#ff7a70` |
+| Ledger, light | `#ffffff` | `#13201b` | `#52635b` | `#d3ddd8` | `#0a6a4c` | `#ffffff` | `#eaf4ef` | `#b9ead2` | `#0b2a1e` | `#9b1c1c` |
+| Ledger, dark | `#101614` | `#e6eeea` | `#9aaca3` | `#2a3631` | `#5fcba2` | `#08130f` | `#1b2c25` | `#7fdcb7` | `#08130f` | `#ff7a70` |
+| Indigo, light | `#ffffff` | `#1a2140` | `#58607f` | `#d9deec` | `#3b4cc8` | `#ffffff` | `#eef0fc` | `#ccd3ff` | `#1a2140` | `#9b1c1c` |
+| Indigo, dark | `#14172c` | `#e8ebfa` | `#a2aac9` | `#2d3458` | `#a0acff` | `#12152a` | `#242a50` | `#b4bdff` | `#12152a` | `#ff7a70` |
 
 Every text pair above reaches at least 5.4:1 (WCAG AA asks 4.5:1).
 `--line` and `--sel` are too faint to be the only sign of a control or
@@ -169,6 +170,16 @@ would not show in dark mode.
 Three more variables have no colour of a palette: `--shadow`, `--scrim`
 (what dims the page behind a dialog or a sheet) and `--row-y`, the space
 above and below a list row (`0.75rem` airy, `0.4375rem` compact).
+
+`--danger` (#252) marks phishing only: the border and the icon of the
+reader's warning, the icon and the label in a list row, and the icon
+alone of Home's phishing line, whose text stays in `--ink`. Errors and
+the other warnings keep their usual colour, so that a fraud stands out
+from an incident. The words and the icon stay: the colour is never the
+only sign. It has the hue of the default Spam dot (`#c92a2a`), but is
+darker in light mode and lighter in dark mode. A crimson and a rust were
+considered: the first drew near the default Promotions pink in dark
+mode, the second near the orange of Important.
 
 A tag's colour is chosen by the user, so it is never a text colour nor
 the only sign: it fills a dot, next to the tag's name in `--mute`. It is
@@ -277,7 +288,8 @@ From top to bottom:
 1. A one-time code just received, with a copy button (see Left to other
    issues).
 2. Warnings, only when there is something to say: sorting is paused or
-   behind ("3 mails not sorted yet"), and mails that look like phishing.
+   behind ("3 mails not sorted yet"), and mails that look like phishing,
+   the only ones whose icon is in `--danger`.
 3. The sentence: "2 mails need your attention.", or "Nothing needs your
    attention.". The second is never said while mails wait to be sorted:
    the sentence then says so.
@@ -310,9 +322,9 @@ at `/` shows today.
 - One list, all accounts, newest first. A row: sender, time, subject,
   tag, summary, and a lock when locked. On a computer, hovering or
   focusing a row shows archive, read and lock.
-- A mail flagged as phishing shows a "Phishing" label with a warning icon
-  instead of its tag. A mail not sorted yet shows "Not sorted" and the
-  start of its text instead of the summary.
+- A mail flagged as phishing shows a "Phishing" label with a warning icon,
+  both in `--danger`, instead of its tag. A mail not sorted yet shows
+  "Not sorted" and the start of its text instead of the summary.
 - One search field, and one Filters button that opens the panel: state
   (unread, locked, to reply, waiting for a reply, snoozed, muted, missing
   from the mailbox), tag (including none), account, date, folder. The
@@ -347,8 +359,8 @@ choice of another tag), Why (the classifier's reason), Summary. A Lock
 line is added when the mail is locked, saying what the lock does. A mail
 not sorted yet says so under Filed under, without Why and Summary.
 
-A mail flagged as phishing has a warning above the facts, with an action
-to remove the flag (#43).
+A mail flagged as phishing has a warning above the facts, its border and
+icon in `--danger`, with an action to remove the flag (#43).
 
 An open mail is marked as read after 1.5 s.
 

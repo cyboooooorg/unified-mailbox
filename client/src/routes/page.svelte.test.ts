@@ -6,6 +6,7 @@ import type { TokenStore } from '../lib/auth/token-store';
 import { GROUP_MS } from '../lib/status/grouped';
 import { locale } from '../lib/i18n/locale.svelte';
 import '../lib/ui/tokens.css';
+import '../lib/ui/base.css';
 import Page from './+page.svelte';
 
 type Schemas = components['schemas'];
@@ -186,6 +187,21 @@ it('links each other number to what it counted', async () => {
 	await expect
 		.element(screen.getByRole('link', { name: /to read/ }))
 		.toMatchTextContent(/Personal, Work, Purchases & invoices$/);
+});
+
+it('shows the icon of the phishing line alone in the danger colour', async () => {
+	const screen = await render(Page);
+	const phishing = screen.getByRole('link', { name: /look like phishing/ });
+	const failed = screen.getByRole('link', { name: /could not be sorted/ });
+	await expect.element(phishing).toBeVisible();
+	const colors = (link: typeof phishing) =>
+		[...link.element().children].map((part) => getComputedStyle(part).color);
+	const [icon, text, chevron] = colors(phishing);
+	const [otherIcon, otherText, otherChevron] = colors(failed);
+	// Of the default palette, highlighter in light mode.
+	expect(icon).toBe('rgb(155, 28, 28)');
+	expect(otherIcon).not.toBe(icon);
+	expect([text, chevron, otherText, otherChevron]).toEqual(Array(4).fill('rgb(23, 23, 26)'));
 });
 
 it('counts one mail in the singular', async () => {

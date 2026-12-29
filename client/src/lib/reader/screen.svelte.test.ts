@@ -8,6 +8,10 @@ import '../ui/base.css';
 import Reader from './Reader.svelte';
 import { createReader, type Facts, type View } from './reader.svelte';
 
+// Of the default palette, highlighter in light mode.
+const DANGER = 'rgb(155, 28, 28)';
+const INK = 'rgb(23, 23, 26)';
+
 const facts = (over: Partial<Facts> = {}): Facts => ({
 	id: 1,
 	account_id: 1,
@@ -333,6 +337,24 @@ describe('the facts', () => {
 			warning.element().compareDocumentPosition(document.querySelector('dl')!) &
 				Node.DOCUMENT_POSITION_FOLLOWING
 		).toBeTruthy();
+	});
+
+	it('show the phishing warning in the danger colour, its text in the main one', async () => {
+		await shown({ is_phishing: true, formatted: false, tag: 'spam' });
+		const warning = browser.getByRole('note').first();
+		await expect.element(warning).toHaveStyle({ borderTopColor: DANGER });
+		const colors = ['svg', 'p', 'strong'].map(
+			(part) => getComputedStyle(warning.element().querySelector(part)!).color
+		);
+		expect(colors).toEqual([DANGER, INK, INK]);
+	});
+
+	it('keep the danger colour out of the note on a missing mail', async () => {
+		await shown({ is_phishing: true, formatted: false, tag: 'spam', gone: true });
+		const note = browser.getByRole('note').nth(1);
+		await expect.element(note).toMatchTextContent(/Missing from the mailbox/);
+		// Of the default palette, --mute.
+		expect(getComputedStyle(note.element().querySelector('svg')!).color).toBe('rgb(98, 98, 107)');
 	});
 
 	it('name a mail without a subject', async () => {

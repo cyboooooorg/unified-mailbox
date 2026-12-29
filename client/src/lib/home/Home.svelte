@@ -122,7 +122,7 @@
 				{@const { text, href } = warn(warning, data)}
 				<li>
 					{#if href}
-						<a class="row" {href}>
+						<a class="row" class:phishing={warning.kind === 'phishing'} {href}>
 							<TriangleAlert size={17} aria-hidden="true" />
 							<span class="grow">{text}</span>
 							<ChevronRight size={17} aria-hidden="true" />
@@ -279,6 +279,10 @@
 		padding: 0.25rem 0.875rem;
 		border: 1px solid var(--line);
 		border-radius: var(--radius-large);
+	}
+	/* The icon only: a fraud then stands out from the other warnings. */
+	.phishing > :global(svg:first-child) {
+		color: var(--danger);
 	}
 	.warnings li + li {
 		border-top: 1px solid var(--line);

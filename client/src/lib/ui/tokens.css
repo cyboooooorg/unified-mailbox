@@ -17,6 +17,7 @@
 	--sel: #f2f2f5;
 	--hl: #ffe14d;
 	--on-hl: #17171a;
+	--danger: #9b1c1c;
 }
 
 [data-palette='highlighter'][data-mode='dark'] {
@@ -29,6 +30,7 @@
 	--sel: #26262b;
 	--hl: #ffe14d;
 	--on-hl: #17171a;
+	--danger: #ff7a70;
 }
 
 [data-palette='ledger'][data-mode='light'] {
@@ -41,6 +43,7 @@
 	--sel: #eaf4ef;
 	--hl: #b9ead2;
 	--on-hl: #0b2a1e;
+	--danger: #9b1c1c;
 }
 
 [data-palette='ledger'][data-mode='dark'] {
@@ -53,6 +56,7 @@
 	--sel: #1b2c25;
 	--hl: #7fdcb7;
 	--on-hl: #08130f;
+	--danger: #ff7a70;
 }
 
 [data-palette='indigo'][data-mode='light'] {
@@ -65,6 +69,7 @@
 	--sel: #eef0fc;
 	--hl: #ccd3ff;
 	--on-hl: #1a2140;
+	--danger: #9b1c1c;
 }
 
 [data-palette='indigo'][data-mode='dark'] {
@@ -77,6 +82,7 @@
 	--sel: #242a50;
 	--hl: #b4bdff;
 	--on-hl: #12152a;
+	--danger: #ff7a70;
 }
 
 /* What floats: a menu, a panel, a message, a dialog. */
