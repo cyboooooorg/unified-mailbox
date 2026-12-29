@@ -98,6 +98,7 @@ export function inventedMails(now: number): Mail[] {
 		muted: false,
 		gone: false,
 		spam_confirmed: false,
+		left_out: false,
 		summary: null,
 		preview: '',
 		...SAMPLES[at % SAMPLES.length]

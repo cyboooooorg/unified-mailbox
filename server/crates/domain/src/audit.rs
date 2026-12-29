@@ -98,6 +98,9 @@ coded_enum! {
         /// The user said that a mail of the junk is spam.
         SpamConfirmed => "spam_confirmed",
         SpamUnconfirmed => "spam_unconfirmed",
+        /// The user took a mail out of the statistics.
+        LeftOut => "left_out",
+        CountedAgain => "counted_again",
         Pruned => "pruned",
         /// A resync's label check gave up on the classifier, refusing
         /// for good or unavailable too long: its mails stay unclassified.
@@ -471,6 +474,8 @@ mod tests {
             "reconnected",
             "disconnected",
             "classification_abandoned",
+            "left_out",
+            "counted_again",
         ];
         for code in actions {
             assert_eq!(AuditAction::from_code(code).unwrap().code(), code);

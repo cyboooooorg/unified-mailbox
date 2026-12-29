@@ -33,6 +33,7 @@ fn summary() -> MailSummary {
         muted: true,
         gone: false,
         spam_confirmed: false,
+        left_out: false,
         summary: Some("A summary".into()),
         preview: "Hello Alice".into(),
     }
@@ -68,7 +69,7 @@ async fn every_parameter_reaches_the_query() {
     let query = received(
         "?location=inbox&location=trash&folder=2:Clients/Acme&folder=3:%C3%89t%C3%A9%3A%20100%25\
          &account_id=2&account_id=3&tag=work&tag=important&untagged=true&unread=true&locked=true&muted=true\
-         &gone=true&hide_spam=true&phishing=true&tagged=true&sort_failed=true&sender=News%2BA@Example.test&since=2026-12-08T09:00:00Z&until=2026-12-08T10:00:00%2B01:00\
+         &gone=true&hide_spam=true&phishing=true&tagged=true&sort_failed=true&left_out=true&sender=News%2BA@Example.test&since=2026-12-08T09:00:00Z&until=2026-12-08T10:00:00%2B01:00\
          &limit=200",
     )
     .await;
@@ -89,6 +90,7 @@ async fn every_parameter_reaches_the_query() {
             phishing: true,
             tagged: true,
             sort_failed: true,
+            left_out: Some(true),
             sender: Some(EmailAddress::parse("news+a@example.test").unwrap()),
             since: Some(at(0)),
             until: Some(at(0)),
@@ -158,6 +160,13 @@ async fn each_flag_sets_its_own_filter() {
                 ..none()
             },
         ),
+        (
+            "?left_out=false",
+            MailListQuery {
+                left_out: Some(false),
+                ..none()
+            },
+        ),
         ("?unread=false&untagged=false", none()),
     ] {
         assert_eq!(received(query).await, expected, "{query}");
@@ -168,13 +177,15 @@ async fn each_flag_sets_its_own_filter() {
 async fn counts_take_the_filters_of_the_list() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;
-    let filters = "location=inbox&unread=true&tag=work&tagged=true&since=2026-12-08T09:00:00Z";
+    let filters =
+        "location=inbox&unread=true&tag=work&tagged=true&left_out=true&since=2026-12-08T09:00:00Z";
     for uri in [MAILS, COUNTS, SENDERS] {
         let res = send_auth(&h.router, "GET", &format!("{uri}?{filters}"), &token).await;
         assert_eq!(res.status(), 200, "{uri}");
     }
     let queries = h.mail_queries.queries();
     assert!(queries[0].tagged);
+    assert_eq!(queries[0].left_out, Some(true));
     assert_eq!(queries[0], queries[1]);
     assert_eq!(queries[0], queries[2]);
 }
@@ -363,6 +374,7 @@ async fn a_mail_carries_every_field() {
     h.mail_queries.set_page(MailListPage {
         items: vec![MailSummary {
             spam_confirmed: true,
+            left_out: true,
             ..summary()
         }],
         total: 12,
@@ -391,6 +403,7 @@ async fn a_mail_carries_every_field() {
                 "muted": true,
                 "gone": false,
                 "spam_confirmed": true,
+                "left_out": true,
                 "summary": "A summary",
                 "preview": "Hello Alice"
             }],
@@ -417,7 +430,9 @@ fn mail_detail() -> MailDetail {
 async fn one_mail_is_read_with_its_facts_and_its_text() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;
-    h.mail_queries.add_detail(mail_detail());
+    let mut detail = mail_detail();
+    detail.mail.left_out = true;
+    h.mail_queries.add_detail(detail);
     let res = send_auth(&h.router, "GET", &format!("{MAILS}/7"), &token).await;
     assert_eq!(res.status(), 200);
     assert_eq!(
@@ -441,6 +456,7 @@ async fn one_mail_is_read_with_its_facts_and_its_text() {
             "muted": true,
             "gone": false,
             "spam_confirmed": false,
+            "left_out": true,
             "summary": "A summary",
             "authenticated": true,
             "reason": "A reason",
@@ -949,12 +965,38 @@ async fn confirming_spam_names_the_mails_that_changed() {
 }
 
 #[tokio::test]
+async fn leaving_out_names_the_mails_that_changed() {
+    let (h, provider, id, token) = one_mail().await;
+    let uri = format!("{MAILS}/leave-out");
+    let leave_out = async |ids: serde_json::Value, left_out: bool| {
+        let body = json!({"ids": ids, "left_out": left_out});
+        send_body(&h, "POST", &uri, &token, body).await
+    };
+    let id = id.get();
+    for left_out in [true, false] {
+        for changed in [json!([id]), json!([])] {
+            let res = leave_out(json!([id, 999]), left_out).await;
+            assert_eq!(res.status(), 200);
+            assert_eq!(json(res).await, json!({"changed": changed}));
+        }
+    }
+    assert_eq!(h.mails.audit()[0].actor.label.as_deref(), Some("Phone"));
+    assert!(provider.calls().is_empty());
+    let many: Vec<i64> = (1..=1_001).collect();
+    assert_eq!(leave_out(json!(many[..1_000]), true).await.status(), 200);
+    for ids in [json!([]), json!(many)] {
+        assert_eq!(leave_out(ids, true).await.status(), 422);
+    }
+}
+
+#[tokio::test]
 async fn corrections_need_a_token() {
     let h = harness();
     for (method, path) in [
         ("PUT", "1/tag"),
         ("PUT", "1/phishing"),
         ("POST", "confirm-spam"),
+        ("POST", "leave-out"),
     ] {
         let res = send(&h.router, method, &format!("{MAILS}/{path}")).await;
         assert_eq!(res.status(), 401, "{path}");

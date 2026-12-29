@@ -151,6 +151,9 @@ fn push_filters(
                  ('refused', 'truncated', 'over_budget', 'rejected', 'failed')",
             );
     }
+    if let Some(left_out) = query.left_out {
+        sql.push(" AND left_out = ").push_bind(left_out);
+    }
     if let Some(sender) = &query.sender {
         sql.push(" AND sender = ")
             .push_bind(sender.as_str().to_owned());
@@ -169,7 +172,8 @@ const COLUMNS: &str = "SELECT id, account_id, received_at, sender, sender_name, 
      locked, EXISTS (SELECT 1 FROM muted_threads AS muted \
      WHERE muted.account_id = mails.account_id AND muted.thread_id = mails.thread_id) AS muted, \
      gone_since IS NOT NULL AS gone, \
-     (location = 'junk' AND review IS 'confirmed') AS spam_confirmed, summary, substr(coalesce(body, ''), 1, ";
+     (location = 'junk' AND review IS 'confirmed') AS spam_confirmed, left_out, summary, \
+     substr(coalesce(body, ''), 1, ";
 
 fn page_query<'a>(
     query: &MailListQuery,
@@ -270,6 +274,7 @@ struct Row {
     muted: bool,
     gone: bool,
     spam_confirmed: bool,
+    left_out: bool,
     summary: Option<String>,
     preview: String,
 }
@@ -301,6 +306,7 @@ fn summary(row: Row) -> Result<MailSummary, RepositoryError> {
         muted: row.muted,
         gone: row.gone,
         spam_confirmed: row.spam_confirmed,
+        left_out: row.left_out,
         summary: row.summary,
         preview: row.preview,
     })
@@ -767,6 +773,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn left_out_keeps_the_marked_mails_the_others_or_both() {
+        let (store, _dir, a) = one_account().await;
+        let news = ("sender", "'news@example.test'");
+        let [marked, counted] = mails(&store, a, [&[("left_out", "1"), news], &[news]]).await;
+        for (left_out, expected) in [
+            (Some(true), vec![marked]),
+            (Some(false), vec![counted]),
+            (None, vec![marked, counted]),
+        ] {
+            let query = MailListQuery { left_out, ..all() };
+            let many = expected.len() as u64;
+            assert_eq!(counts(&store, &query).await.total, many);
+            assert_eq!(senders(&store, &query).await[0].count, many);
+            assert_eq!(found(&store, query).await, expected);
+        }
+        for (id, left_out) in [(marked, true), (counted, false)] {
+            let detail = store.detail(MailId::new(id)).await.unwrap().unwrap();
+            assert_eq!(detail.mail.left_out, left_out);
+        }
+    }
+
+    #[tokio::test]
     async fn hide_spam_drops_the_spam_tag_and_phishing_only() {
         let (store, _dir, a) = one_account().await;
         let [_, _, work, unsorted] = mails(
@@ -994,6 +1022,7 @@ mod tests {
                 ],
                 &[("sender", "'news@example.test'"), ("is_read", "0")],
                 &[("sender", "'news@example.test'"), ("location", "'junk'")],
+                &[("left_out", "1")],
             ],
         )
         .await;
@@ -1053,6 +1082,10 @@ mod tests {
             },
             MailListQuery {
                 sort_failed: true,
+                ..all()
+            },
+            MailListQuery {
+                left_out: Some(false),
                 ..all()
             },
             MailListQuery {
@@ -1352,6 +1385,7 @@ mod tests {
                 muted: false,
                 gone: true,
                 spam_confirmed: false,
+                left_out: false,
                 summary: Some("A summary".into()),
                 preview: "é".repeat(200),
             }]
@@ -1507,6 +1541,7 @@ mod tests {
             phishing: true,
             tagged: true,
             sort_failed: true,
+            left_out: Some(false),
             sender: Some(address("news@example.test")),
             since: Some(at(9)),
             until: Some(at(10)),
@@ -1628,6 +1663,7 @@ mod tests {
                     muted: false,
                     gone: false,
                     spam_confirmed: false,
+                    left_out: false,
                     summary: Some("A summary".into()),
                     preview: "Hello Alice".into(),
                 },

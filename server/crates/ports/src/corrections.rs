@@ -1,4 +1,5 @@
-//! What the user corrects in the sorting of a mail.
+//! What the user corrects in the sorting of a mail, and what they leave out
+//! of the statistics.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -33,8 +34,9 @@ pub enum TagCorrected {
     MailGone,
 }
 
-/// Every write drops, in the same transaction, the move Claude had planned
-/// for the mail and had not applied; the archiving of a mute stays.
+/// Every correction drops, in the same transaction, the move Claude had
+/// planned for the mail and had not applied; the archiving of a mute stays.
+/// Leaving a mail out of the statistics is not one: it drops nothing.
 #[async_trait]
 pub trait CorrectionRepository: Send + Sync {
     /// The mails among `ids` that are stored and still in their mailbox, by
@@ -77,5 +79,18 @@ pub trait CorrectionRepository: Send + Sync {
         mails: Vec<(MailId, AuditEntry)>,
         confirmed: bool,
         at: DateTime<Utc>,
+    ) -> Result<Vec<MailId>, RepositoryError>;
+
+    /// Leaves these mails out of the statistics, or counts them again. A mail
+    /// missing from its mailbox is marked too, since it still counts; one of the
+    /// sent folder, already so, unknown, or of an account being removed is left
+    /// alone. Returns the ones that changed, by id. `audit` is written once
+    /// for each, with its id, its subject and its account, in the same
+    /// transaction.
+    async fn leave_out(
+        &self,
+        ids: &[MailId],
+        left_out: bool,
+        audit: AuditEntry,
     ) -> Result<Vec<MailId>, RepositoryError>;
 }

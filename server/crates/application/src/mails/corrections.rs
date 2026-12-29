@@ -211,6 +211,35 @@ impl ConfirmSpam {
     }
 }
 
+/// Leaves mails out of the statistics, or counts them again. Nothing changes
+/// in their mailbox, so the dry-run mode has nothing to hold back.
+pub struct LeaveOut(Deps);
+
+impl LeaveOut {
+    pub fn new(deps: Deps) -> Self {
+        LeaveOut(deps)
+    }
+
+    /// Returns the mails that changed, by id: one of the sent folder,
+    /// unknown, or already so is left alone. Audited as `left_out` or `counted_again`,
+    /// one entry per mail.
+    pub async fn execute(
+        &self,
+        ids: &[MailId],
+        left_out: bool,
+        actor: &Actor,
+    ) -> Result<Vec<MailId>, RepositoryError> {
+        let deps = &self.0;
+        let action = if left_out {
+            AuditAction::LeftOut
+        } else {
+            AuditAction::CountedAgain
+        };
+        let entry = AuditEntry::new(deps.clock.now(), actor, Resource::Mail, action);
+        deps.corrections.leave_out(ids, left_out, entry).await
+    }
+}
+
 /// The mail to correct, one the user received.
 async fn received(deps: &Deps, id: MailId) -> Result<CorrectionSubject, CorrectionError> {
     let mail = deps.corrections.correction_subjects(&[id]).await?.pop();
@@ -538,6 +567,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_mail_left_out_changes_nothing_else() {
+        let f = fixture();
+        f.settings.store_mode(Mode::DryRun);
+        let one = planned(&f, "m1", ActionOrigin::ClaudeDecision).await;
+        let two = filed(&f, "m2", Location::Trash, "work").await;
+        let sent = filed(&f, "m3", Location::Sent, "work").await;
+        let before = (f.mails.sorting(one), row(&f, one));
+        let leave = LeaveOut::new(f.deps.clone());
+        let ask = async |left_out| {
+            let ids = [two, one, sent, MailId::new(404)];
+            leave.execute(&ids, left_out, &actor()).await.unwrap()
+        };
+        assert_eq!(ask(true).await, [one, two]);
+        assert!(ask(true).await.is_empty());
+        assert_eq!((f.mails.sorting(one), row(&f, one)), before);
+        assert_eq!(ask(false).await, [one, two]);
+        use AuditAction::{CountedAgain, LeftOut};
+        assert_eq!(actions(&f), [LeftOut, LeftOut, CountedAgain, CountedAgain]);
+        assert_eq!(f.mails.audit()[0].at, t0());
+        assert!(f.calls().is_empty());
+    }
+
+    #[tokio::test]
     async fn the_mails_that_changed_come_by_id_whatever_was_waited_for() {
         let f = fixture();
         let one = planned(&f, "m1", ActionOrigin::ClaudeDecision).await;
@@ -666,5 +718,10 @@ mod tests {
         f.mails.delete_tag_before_correction(personal);
         correct(&f, id, "personal").await.unwrap_err();
         assert_eq!(waker.wakes(), 3);
+        for wakes in [4, 4] {
+            let leave = LeaveOut::new(f.deps.clone());
+            leave.execute(&[id], true, &actor()).await.unwrap();
+            assert_eq!(waker.wakes(), wakes);
+        }
     }
 }

@@ -1325,6 +1325,15 @@
             }
           },
           {
+            "name": "left_out",
+            "in": "query",
+            "description": "`true` for only the mails left out of the statistics, `false` for\nonly the others; both when absent.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "sender",
             "in": "query",
             "description": "Only the mails of this address, whatever the case.",
@@ -1769,6 +1778,15 @@
             }
           },
           {
+            "name": "left_out",
+            "in": "query",
+            "description": "`true` for only the mails left out of the statistics, `false` for\nonly the others; both when absent.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "sender",
             "in": "query",
             "description": "Only the mails of this address, whatever the case.",
@@ -1842,6 +1860,85 @@
           },
           "422": {
             "description": "As for `GET /mails`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mails/leave-out": {
+      "post": {
+        "summary": "Leaves mails out of the statistics, or counts them again.",
+        "description": "The lists and the counts keep them, unless `left_out` filters them.\nNothing changes in their mailbox. A mail of the sent folder, which no\nnumber counts, unknown or already so is left alone.",
+        "operationId": "leave_out_mails",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LeaveOutRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The mails that changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LeftOutDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Body is not JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed body, no mail, or more than 1,000",
             "content": {
               "application/json": {
                 "schema": {
@@ -2310,6 +2407,15 @@
             "name": "sort_failed",
             "in": "query",
             "description": "Only the mails without a tag that could not be sorted: the\nclassifier refused or failed, or its budget was spent. A mail too\nold to be sorted is not one of them.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "left_out",
+            "in": "query",
+            "description": "`true` for only the mails left out of the statistics, `false` for\nonly the others; both when absent.",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -4368,6 +4474,8 @@
           "phishing_cleared",
           "spam_confirmed",
           "spam_unconfirmed",
+          "left_out",
+          "counted_again",
           "pruned",
           "classification_abandoned"
         ]
@@ -5379,6 +5487,43 @@
           }
         }
       },
+      "LeaveOutRequest": {
+        "type": "object",
+        "required": [
+          "ids",
+          "left_out"
+        ],
+        "properties": {
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "1 to 1,000 mails."
+          },
+          "left_out": {
+            "type": "boolean",
+            "description": "`false` counts them again."
+          }
+        }
+      },
+      "LeftOutDto": {
+        "type": "object",
+        "required": [
+          "changed"
+        ],
+        "properties": {
+          "changed": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "The mails that changed: the ones to undo."
+          }
+        }
+      },
       "LockInMailboxDto": {
         "type": "string",
         "description": "Where the mailbox stands on a lock.",
@@ -5467,6 +5612,7 @@
           "muted",
           "gone",
           "spam_confirmed",
+          "left_out",
           "summary",
           "authenticated",
           "reason",
@@ -5550,6 +5696,10 @@
               "null"
             ],
             "description": "Null when the server does not know: shown as read."
+          },
+          "left_out": {
+            "type": "boolean",
+            "description": "Left out of the statistics by the user."
           },
           "location": {
             "$ref": "#/components/schemas/MailLocationDto"
@@ -5656,6 +5806,7 @@
           "muted",
           "gone",
           "spam_confirmed",
+          "left_out",
           "summary",
           "preview"
         ],
@@ -5688,6 +5839,10 @@
               "null"
             ],
             "description": "Null when the server does not know: shown as read."
+          },
+          "left_out": {
+            "type": "boolean",
+            "description": "Left out of the statistics by the user."
           },
           "location": {
             "$ref": "#/components/schemas/MailLocationDto"

@@ -32,6 +32,7 @@ const facts = (over: Partial<Facts> = {}): Facts => ({
 	muted: false,
 	gone: false,
 	spam_confirmed: false,
+	left_out: false,
 	gone_since: null,
 	summary: 'An invented summary.',
 	reason: 'An invented reason.',
