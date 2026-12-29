@@ -1,5 +1,6 @@
 mod common;
 
+use application::testing::FakeMailProvider;
 use common::{Harness, at, harness, json, one_mail, pair, send, send_auth, send_with};
 use domain::{AccountId, Category, EmailAddress, FolderPath, Location, MailId, TagKey};
 use ports::{
@@ -7,6 +8,7 @@ use ports::{
     MailProviderError, MailSummary, SenderCount, TagCount, TagFilter,
 };
 use serde_json::json;
+use std::sync::Arc;
 
 const MAILS: &str = "/api/v1/mails";
 const COUNTS: &str = "/api/v1/mails/counts";
@@ -28,6 +30,7 @@ fn summary() -> MailSummary {
         is_phishing: false,
         is_read: Some(false),
         locked: true,
+        muted: true,
         gone: false,
         summary: Some("A summary".into()),
         preview: "Hello Alice".into(),
@@ -63,7 +66,7 @@ async fn without_parameters_filters_nothing_and_takes_fifty() {
 async fn every_parameter_reaches_the_query() {
     let query = received(
         "?location=inbox&location=trash&folder=2:Clients/Acme&folder=3:%C3%89t%C3%A9%3A%20100%25\
-         &account_id=2&account_id=3&tag=work&tag=important&untagged=true&unread=true&locked=true\
+         &account_id=2&account_id=3&tag=work&tag=important&untagged=true&unread=true&locked=true&muted=true\
          &gone=true&hide_spam=true&phishing=true&tagged=true&sort_failed=true&sender=News%2BA@Example.test&since=2026-12-08T09:00:00Z&until=2026-12-08T10:00:00%2B01:00\
          &limit=200",
     )
@@ -79,6 +82,7 @@ async fn every_parameter_reaches_the_query() {
             tags: vec![tag("work"), tag("important"), TagFilter::Untagged],
             unread: true,
             locked: true,
+            muted: true,
             gone: true,
             hide_spam: true,
             phishing: true,
@@ -129,6 +133,13 @@ async fn each_flag_sets_its_own_filter() {
             "?phishing=true",
             MailListQuery {
                 phishing: true,
+                ..none()
+            },
+        ),
+        (
+            "?muted=true",
+            MailListQuery {
+                muted: true,
                 ..none()
             },
         ),
@@ -373,6 +384,7 @@ async fn a_mail_carries_every_field() {
                 "is_phishing": false,
                 "is_read": false,
                 "locked": true,
+                "muted": true,
                 "gone": false,
                 "summary": "A summary",
                 "preview": "Hello Alice"
@@ -420,6 +432,7 @@ async fn one_mail_is_read_with_its_facts_and_its_text() {
             "is_phishing": false,
             "is_read": false,
             "locked": true,
+            "muted": true,
             "gone": false,
             "summary": "A summary",
             "authenticated": true,
@@ -710,6 +723,60 @@ async fn locking_requires_a_token() {
         let res = send(&h.router, method, &format!("{MAILS}{uri}")).await;
         assert_eq!(res.status(), 401, "{uri}");
     }
+}
+
+/// `m1` in the conversation `t1`.
+async fn one_mail_of_a_conversation() -> (Harness, Arc<FakeMailProvider>, MailId, String) {
+    let (h, provider, id, token) = one_mail().await;
+    h.mails.edit(id, |mail, _| {
+        mail.meta.thread = Some(domain::ThreadId::new("t1").unwrap());
+    });
+    (h, provider, id, token)
+}
+
+#[tokio::test]
+async fn muting_a_conversation_names_what_it_archives_and_the_job_to_undo() {
+    let (h, provider, id, token) = one_mail_of_a_conversation().await;
+    let uri = format!("{MAILS}/{}/mute", id.get());
+    let mute = async |muted: bool| {
+        let res = send_body(&h, "PUT", &uri, &token, json!({"muted": muted})).await;
+        assert_eq!(res.status(), 200);
+        json(res).await
+    };
+    let answer = mute(true).await;
+    assert_eq!(answer["archiving"], json!([id.get()]));
+    let job = answer["job_id"].as_i64().unwrap();
+    let ended_job = ended(&h, &token, job).await;
+    assert_eq!(ended_job["kind"], "mails_move");
+    assert_eq!(ended_job["counters"], json!({"moved": 1}));
+    assert_eq!(
+        provider.mail("m1").unwrap().meta.location,
+        Location::Archive
+    );
+    assert_eq!(h.mails.audit()[0].actor.label.as_deref(), Some("Phone"));
+
+    // Nothing is left to archive.
+    let nothing = json!({"job_id": null, "archiving": []});
+    assert_eq!(mute(true).await, nothing);
+    assert_eq!(mute(false).await, nothing);
+
+    let undo = format!("{MAILS}/moves/{job}/undo");
+    let undo = job_of(send_body(&h, "POST", &undo, &token, json!({})).await).await;
+    ended(&h, &token, undo).await;
+    assert_eq!(provider.mail("m1").unwrap().meta.location, Location::Inbox);
+}
+
+#[tokio::test]
+async fn muting_needs_a_mail_with_a_conversation() {
+    let (h, _, id, token) = one_mail().await;
+    for (id, status, code) in [(id.get(), 409, "no_conversation"), (999, 404, "not_found")] {
+        let uri = format!("{MAILS}/{id}/mute");
+        let res = send_body(&h, "PUT", &uri, &token, json!({"muted": true})).await;
+        assert_eq!(res.status(), status);
+        assert_eq!(json(res).await["error"]["code"], code);
+    }
+    let res = send(&h.router, "PUT", &format!("{MAILS}/1/mute")).await;
+    assert_eq!(res.status(), 401);
 }
 
 async fn job_of(res: axum::response::Response) -> i64 {

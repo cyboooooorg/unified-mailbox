@@ -856,6 +856,9 @@ impl<'a> Run<'a> {
     ) -> Result<Step, RepositoryError> {
         match step {
             LabelStep::Nothing => Ok(Step::Next),
+            // Its mails skip Claude: their missing tag is no gap. The few it
+            // was asked for (locked, junk) wait for the end of the mute.
+            LabelStep::Unclassified | LabelStep::Classify if row.muted => Ok(Step::Next),
             LabelStep::Unclassified => {
                 self.counts.unclassified += 1;
                 Ok(Step::Next)
@@ -1170,6 +1173,7 @@ impl<'a> Run<'a> {
         };
         if target.gone
             || target.pending
+            || target.muted
             || target.location == Location::Trash
             || target.category.is_some()
         {
@@ -1396,6 +1400,7 @@ pub(crate) mod tests {
             ai_tried_at: None,
             action: None,
             action_status: None,
+            action_origin: domain::ActionOrigin::ClaudeDecision,
         };
         let ports::Inserted::Stored(id) = f.mails.insert(new, None).await.unwrap() else {
             panic!("not stored");
@@ -3905,6 +3910,43 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_muted_mail_is_neither_asked_about_nor_counted() {
+        // Muted before the page was read, or since.
+        for before in [true, false] {
+            let f = checking().await;
+            let id = stored(&f, "m1", None, None).await;
+            f.mails.edit(id, |mail, _| {
+                mail.meta.thread = Some(domain::ThreadId::new("t1").unwrap());
+            });
+            let account = f.id();
+            if before {
+                f.mails.mute(account, "t1", true);
+            } else {
+                f.mails
+                    .after_label_rows(move |mails| mails.mute(account, "t1", true));
+            }
+            assert_eq!(done(&f, true).await, LabelCounts::default());
+            assert!(f.classifier.requests().is_empty());
+
+            f.mails.mute(account, "t1", false);
+            f.classifier.push(answer("work"));
+            assert_eq!(done(&f, true).await.classified, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_classification_a_muted_mail_is_not_counted_either() {
+        let f = checking().await;
+        let id = stored(&f, "m1", None, None).await;
+        f.mails.edit(id, |mail, _| {
+            mail.meta.thread = Some(domain::ThreadId::new("t1").unwrap());
+        });
+        assert_eq!(done(&f, false).await.unclassified, 1);
+        f.mails.mute(f.id(), "t1", true);
+        assert_eq!(done(&f, false).await.unclassified, 0);
+    }
+
+    #[tokio::test]
     async fn a_skipped_label_leaves_the_relabel_cap_untouched() {
         let f = checking().await;
         let skipped = stored(&f, "m0", tagged("work"), None).await;
@@ -3972,6 +4014,7 @@ pub(crate) mod tests {
                     ai_tried_at: None,
                     action: None,
                     action_status: None,
+                    action_origin: domain::ActionOrigin::ClaudeDecision,
                 };
                 futures_util::FutureExt::now_or_never(mails.insert(new, None))
                     .expect("the in-memory repository answers at once")

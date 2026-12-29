@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use domain::{AccountId, AuditEntry, EmailAddress, JobId, MailId, UserMove};
+use domain::{AccountId, AuditEntry, EmailAddress, JobId, MailId, ThreadId, UserMove};
 use ports::{
     MoveDone, MoveMissed, MoveOrigin, MoveRepository, MoveSubject, RepositoryError, SyncWaker,
     UndoOpened,
@@ -36,6 +36,14 @@ impl MoveRepository for AnnouncedMoves {
 
     async fn archivable_from(&self, sender: &EmailAddress) -> Result<Vec<MailId>, RepositoryError> {
         self.inner.archivable_from(sender).await
+    }
+
+    async fn archivable_in(
+        &self,
+        account: AccountId,
+        thread: &ThreadId,
+    ) -> Result<Vec<MailId>, RepositoryError> {
+        self.inner.archivable_in(account, thread).await
     }
 
     async fn begin(

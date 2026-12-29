@@ -140,9 +140,21 @@ pub(crate) fn ends_pass(error: &MailProviderError) -> bool {
     )
 }
 
-/// The review of a move out of the junk folder to the inbox.
+/// The review of a move out of the junk folder: to the inbox, or to the
+/// archive when its conversation is muted.
 pub(crate) fn rescue(from: &Location, target: &Move) -> Option<Review> {
-    (*target == Move::Inbox && *from == Location::Junk).then_some(Review::Rescued)
+    (matches!(target, Move::Inbox | Move::Archive) && *from == Location::Junk)
+        .then_some(Review::Rescued)
+}
+
+/// Where Claude's move goes: what leaves the junk does not come to the inbox
+/// when its conversation is muted.
+pub(crate) fn unless_muted(target: Move, muted: bool) -> Move {
+    if muted && target == Move::Inbox {
+        Move::Archive
+    } else {
+        target
+    }
 }
 
 /// Whether the mail already sits where the move would put it.

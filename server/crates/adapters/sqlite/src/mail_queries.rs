@@ -122,6 +122,14 @@ fn push_filters(
     if query.locked {
         sql.push(" AND locked = 1");
     }
+    if query.muted {
+        // Not a condition on `thread_id`: the list's index does not hold it,
+        // and every mail would be read from the table.
+        sql.push(
+            " AND id IN (SELECT mail.id FROM muted_threads AS muted JOIN mails AS mail \
+             ON mail.account_id = muted.account_id AND mail.thread_id = muted.thread_id)",
+        );
+    }
     if query.gone {
         sql.push(" AND gone_since IS NOT NULL");
     }
@@ -158,7 +166,9 @@ fn push_filters(
 /// The columns of a [`Row`]; the preview's length is bound after them.
 const COLUMNS: &str = "SELECT id, account_id, received_at, sender, sender_name, recipients, \
      subject, location, folder_path, source = 'sent' AS sent, category, is_phishing, is_read, \
-     locked, gone_since IS NOT NULL AS gone, summary, substr(coalesce(body, ''), 1, ";
+     locked, EXISTS (SELECT 1 FROM muted_threads AS muted \
+     WHERE muted.account_id = mails.account_id AND muted.thread_id = mails.thread_id) AS muted, \
+     gone_since IS NOT NULL AS gone, summary, substr(coalesce(body, ''), 1, ";
 
 fn page_query<'a>(
     query: &MailListQuery,
@@ -256,6 +266,7 @@ struct Row {
     is_phishing: bool,
     is_read: Option<bool>,
     locked: bool,
+    muted: bool,
     gone: bool,
     summary: Option<String>,
     preview: String,
@@ -285,6 +296,7 @@ fn summary(row: Row) -> Result<MailSummary, RepositoryError> {
         is_phishing: row.is_phishing,
         is_read: row.is_read,
         locked: row.locked,
+        muted: row.muted,
         gone: row.gone,
         summary: row.summary,
         preview: row.preview,
@@ -691,6 +703,53 @@ mod tests {
         assert_eq!(found(&store, query(true, true)).await, [both]);
     }
 
+    async fn mute(store: &Store, account: i64, thread: &str) {
+        sqlx::query("INSERT INTO muted_threads VALUES (?, ?, '2026-12-08T09:00:00.000Z')")
+            .bind(account)
+            .bind(thread)
+            .execute(store.write())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn muted_keeps_the_mails_of_the_muted_conversations() {
+        let (store, _dir, a) = one_account().await;
+        let b = account(store.write(), "gmail", "bob@example.test");
+        let b = b.await.unwrap();
+        let [first, archived, _, _, _] = mails(
+            &store,
+            a,
+            [
+                &[("thread_id", "'t1'")],
+                &[("thread_id", "'t1'"), ("location", "'archive'")],
+                &[("thread_id", "'t1'"), ("location", "'trash'")],
+                &[("thread_id", "'t2'")],
+                &[],
+            ],
+        )
+        .await;
+        mails(&store, b, [&[("thread_id", "'t1'")]]).await;
+        let query = MailListQuery {
+            muted: true,
+            ..all()
+        };
+        assert!(found(&store, query.clone()).await.is_empty());
+        mute(&store, a, "t1").await;
+        assert_eq!(found(&store, query).await, [first, archived]);
+
+        let shown = page(&store, all()).await.items;
+        let muted: Vec<i64> = shown
+            .iter()
+            .filter(|m| m.muted)
+            .map(|m| m.id.get())
+            .collect();
+        assert_eq!(muted.len(), 2);
+        assert!(muted.contains(&first) && muted.contains(&archived));
+        let detail = store.detail(MailId::new(first)).await.unwrap().unwrap();
+        assert!(detail.mail.muted);
+    }
+
     #[tokio::test]
     async fn hide_spam_drops_the_spam_tag_and_phishing_only() {
         let (store, _dir, a) = one_account().await;
@@ -912,12 +971,17 @@ mod tests {
                 &[("gone_since", gone_at)],
                 &[("location", "'folder'"), ("folder_path", "'Clients/Acme'")],
                 &[("received_at", "'2026-12-08T10:00:00.000Z'")],
-                &[("location", "'archive'"), ("category", "'personal'")],
+                &[
+                    ("location", "'archive'"),
+                    ("category", "'personal'"),
+                    ("thread_id", "'t1'"),
+                ],
                 &[("sender", "'news@example.test'"), ("is_read", "0")],
                 &[("sender", "'news@example.test'"), ("location", "'junk'")],
             ],
         )
         .await;
+        mute(&store, a, "t1").await;
         // Before every mail: a page from there is empty, the count is not.
         let before = Some(MailPosition {
             received_at: DateTime::UNIX_EPOCH,
@@ -949,6 +1013,10 @@ mod tests {
             },
             MailListQuery {
                 locked: true,
+                ..all()
+            },
+            MailListQuery {
+                muted: true,
                 ..all()
             },
             MailListQuery {
@@ -1265,6 +1333,7 @@ mod tests {
                 is_phishing: true,
                 is_read: Some(false),
                 locked: true,
+                muted: false,
                 gone: true,
                 summary: Some("A summary".into()),
                 preview: "é".repeat(200),
@@ -1415,6 +1484,7 @@ mod tests {
             tags: vec![tag("work"), TagFilter::Untagged],
             unread: true,
             locked: true,
+            muted: false,
             gone: true,
             hide_spam: true,
             phishing: true,
@@ -1434,7 +1504,11 @@ mod tests {
             hide_spam: true,
             ..all()
         };
-        for query in [inbox, all(), everything] {
+        let muted = MailListQuery {
+            muted: true,
+            ..everything.clone()
+        };
+        for query in [inbox, all(), everything, muted] {
             for (sql, is_page) in [
                 (count_query(&query, &folders), false),
                 (tag_counts_query(&query, &folders), false),
@@ -1450,12 +1524,22 @@ mod tests {
                 let reads: Vec<&str> = plan
                     .iter()
                     .map(|step| step.3.as_str())
-                    .filter(|step| step.contains(" mails"))
+                    .filter(|step| step.contains(" mails "))
                     .collect();
                 let (filtered, rows): (Vec<&str>, Vec<&str>) = reads
                     .iter()
                     .partition(|step| step.contains("USING COVERING INDEX mails_list"));
                 assert_eq!(filtered.len(), 1, "{plan:?}");
+                // The muted conversations are looked up in the index of the
+                // threads, alone.
+                let by_thread: Vec<&str> = plan
+                    .iter()
+                    .map(|step| step.3.as_str())
+                    .filter(|step| step.contains(" mail ") || step.ends_with(" mail"))
+                    .collect();
+                assert_eq!(by_thread.len(), usize::from(query.muted), "{plan:?}");
+                let covered = |step: &&str| step.contains("USING COVERING INDEX mails_thread");
+                assert!(by_thread.iter().all(covered), "{plan:?}");
                 let by_id = ["SEARCH mails USING INTEGER PRIMARY KEY (rowid=?)"];
                 assert_eq!(rows, if is_page { &by_id[..] } else { &[] }, "{plan:?}");
             }
@@ -1524,6 +1608,7 @@ mod tests {
                     is_phishing: true,
                     is_read: Some(false),
                     locked: true,
+                    muted: false,
                     gone: false,
                     summary: Some("A summary".into()),
                     preview: "Hello Alice".into(),

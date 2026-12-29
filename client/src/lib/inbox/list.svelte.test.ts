@@ -18,6 +18,7 @@ const mail = (id: number, over: Partial<Mail> = {}): Mail => ({
 	is_phishing: false,
 	is_read: false,
 	locked: false,
+	muted: false,
 	gone: false,
 	summary: null,
 	preview: '',

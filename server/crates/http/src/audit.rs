@@ -121,6 +121,8 @@ pub enum AuditActionDto {
     Rescued,
     Locked,
     Unlocked,
+    Muted,
+    Unmuted,
     Pruned,
     ClassificationAbandoned,
 }
@@ -143,6 +145,8 @@ impl From<AuditActionDto> for AuditAction {
             AuditActionDto::Rescued => AuditAction::Rescued,
             AuditActionDto::Locked => AuditAction::Locked,
             AuditActionDto::Unlocked => AuditAction::Unlocked,
+            AuditActionDto::Muted => AuditAction::Muted,
+            AuditActionDto::Unmuted => AuditAction::Unmuted,
             AuditActionDto::Pruned => AuditAction::Pruned,
             AuditActionDto::ClassificationAbandoned => AuditAction::ClassificationAbandoned,
         }
@@ -167,6 +171,8 @@ impl From<AuditAction> for AuditActionDto {
             AuditAction::Rescued => AuditActionDto::Rescued,
             AuditAction::Locked => AuditActionDto::Locked,
             AuditAction::Unlocked => AuditActionDto::Unlocked,
+            AuditAction::Muted => AuditActionDto::Muted,
+            AuditAction::Unmuted => AuditActionDto::Unmuted,
             AuditAction::Pruned => AuditActionDto::Pruned,
             AuditAction::ClassificationAbandoned => AuditActionDto::ClassificationAbandoned,
         }

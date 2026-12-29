@@ -593,6 +593,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mails/{id}/mute": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Mutes or unmutes the conversation of a mail.
+         * @description Muting archives what the conversation left in the inbox, but the locked
+         *     mails; what comes next in it is archived without Claude. Unmuting moves
+         *     nothing: to take a mute back, unmute, then undo its job. Applies in
+         *     dry-run mode too.
+         */
+        put: operations["mute_mail"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mails/{id}/read": {
         parameters: {
             query?: never;
@@ -994,7 +1017,7 @@ export interface components {
          * @description What was done.
          * @enum {string}
          */
-        AuditActionDto: "created" | "updated" | "deleted" | "added" | "removed" | "paired" | "revoked" | "purged" | "reconnected" | "disconnected" | "classified" | "moved" | "rescued" | "locked" | "unlocked" | "pruned" | "classification_abandoned";
+        AuditActionDto: "created" | "updated" | "deleted" | "added" | "removed" | "paired" | "revoked" | "purged" | "reconnected" | "disconnected" | "classified" | "moved" | "rescued" | "locked" | "unlocked" | "muted" | "unmuted" | "pruned" | "classification_abandoned";
         /** @description Who made a change, as it was when the change was made. */
         AuditActorDto: {
             /**
@@ -1147,7 +1170,7 @@ export interface components {
          * @description Machine-readable error code, stable across versions.
          * @enum {string}
          */
-        ErrorCode: "invalid_pairing_code" | "unauthorized" | "not_found" | "method_not_allowed" | "payload_too_large" | "unsupported_media_type" | "invalid_request" | "tag_name_taken" | "tag_protected" | "tag_in_use" | "trusted_sender_exists" | "trusted_sender_from_config" | "provider_not_configured" | "provider_uses_password" | "login_refused" | "server_unsupported" | "provider_unavailable" | "account_exists" | "account_removing" | "confirmation_required" | "formatted_view_refused" | "mail_missing" | "move_already_undone" | "internal";
+        ErrorCode: "invalid_pairing_code" | "unauthorized" | "not_found" | "method_not_allowed" | "payload_too_large" | "unsupported_media_type" | "invalid_request" | "tag_name_taken" | "tag_protected" | "tag_in_use" | "trusted_sender_exists" | "trusted_sender_from_config" | "provider_not_configured" | "provider_uses_password" | "login_refused" | "server_unsupported" | "provider_unavailable" | "account_exists" | "account_removing" | "confirmation_required" | "formatted_view_refused" | "mail_missing" | "move_already_undone" | "no_conversation" | "internal";
         ErrorDetail: {
             code: components["schemas"]["ErrorCode"];
             /** @description Human-readable, English; not meant to be parsed. */
@@ -1422,6 +1445,8 @@ export interface components {
             is_read: boolean | null;
             location: components["schemas"]["MailLocationDto"];
             locked: boolean;
+            /** @description Its conversation is muted: what arrives in it is archived. */
+            muted: boolean;
             /** @description The classifier's reason; null when the classifier gave none. */
             reason: string | null;
             /** Format: date-time */
@@ -1463,6 +1488,8 @@ export interface components {
             is_read: boolean | null;
             location: components["schemas"]["MailLocationDto"];
             locked: boolean;
+            /** @description Its conversation is muted: what arrives in it is archived. */
+            muted: boolean;
             /** @description The start of the text, at most 200 characters. */
             preview: string;
             /** Format: date-time */
@@ -1513,6 +1540,17 @@ export interface components {
         MailLocationDto: "inbox" | "archive" | "junk" | "sent" | "trash" | "folder";
         MailLockDto: {
             mailbox: components["schemas"]["LockInMailboxDto"];
+        };
+        /** @description What muting a conversation archives. */
+        MailMuteDto: {
+            /** @description The mails it archives. */
+            archiving: number[];
+            /**
+             * Format: int64
+             * @description The `mails_move` job that archives them, to undo it; null when there
+             *     is nothing to archive.
+             */
+            job_id: number | null;
         };
         /** @description A page of the list, newest first. */
         MailPageDto: {
@@ -1603,6 +1641,10 @@ export interface components {
          * @enum {string}
          */
         MoveTargetDto: "archive" | "inbox" | "junk" | "trash";
+        MuteMailRequest: {
+            /** @description `false` unmutes the conversation. */
+            muted: boolean;
+        };
         /** @description A one-time pairing code, to show to the person pairing a new device. */
         PairingCodeDto: {
             /** @description `XXXX-XXXX`, Crockford base32. */
@@ -2824,6 +2866,8 @@ export interface operations {
                 unread?: boolean;
                 /** @description Only the locked mails. */
                 locked?: boolean;
+                /** @description Only the mails of the muted conversations. */
+                muted?: boolean;
                 /** @description Only the mails no longer found in their mailbox. */
                 gone?: boolean;
                 /** @description Leaves out the mails tagged `spam` or flagged as phishing. */
@@ -3034,6 +3078,8 @@ export interface operations {
                 unread?: boolean;
                 /** @description Only the locked mails. */
                 locked?: boolean;
+                /** @description Only the mails of the muted conversations. */
+                muted?: boolean;
                 /** @description Only the mails no longer found in their mailbox. */
                 gone?: boolean;
                 /** @description Leaves out the mails tagged `spam` or flagged as phishing. */
@@ -3400,6 +3446,8 @@ export interface operations {
                 unread?: boolean;
                 /** @description Only the locked mails. */
                 locked?: boolean;
+                /** @description Only the mails of the muted conversations. */
+                muted?: boolean;
                 /** @description Only the mails no longer found in their mailbox. */
                 gone?: boolean;
                 /** @description Leaves out the mails tagged `spam` or flagged as phishing. */
@@ -3555,6 +3603,96 @@ export interface operations {
             };
             /** @description Unknown mail, or one missing from its mailbox */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body is not JSON */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Malformed body */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    mute_mail: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mail id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MuteMailRequest"];
+            };
+        };
+        responses: {
+            /** @description Muted or unmuted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailMuteDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unknown mail */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The mail belongs to no known conversation (`no_conversation`) */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

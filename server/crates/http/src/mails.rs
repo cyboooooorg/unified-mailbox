@@ -102,6 +102,8 @@ pub struct MailDto {
     #[schema(required = true)]
     pub is_read: Option<bool>,
     pub locked: bool,
+    /// Its conversation is muted: what arrives in it is archived.
+    pub muted: bool,
     /// No longer found in its mailbox.
     pub gone: bool,
     /// The classifier's summary.
@@ -136,6 +138,7 @@ impl From<MailSummary> for MailDto {
             is_phishing: mail.is_phishing,
             is_read: mail.is_read,
             locked: mail.locked,
+            muted: mail.muted,
             gone: mail.gone,
             summary: mail.summary,
             preview: mail.preview,
@@ -173,6 +176,8 @@ pub struct MailDetailDto {
     #[schema(required = true)]
     pub is_read: Option<bool>,
     pub locked: bool,
+    /// Its conversation is muted: what arrives in it is archived.
+    pub muted: bool,
     /// No longer found in its mailbox.
     pub gone: bool,
     /// The classifier's summary.
@@ -216,6 +221,7 @@ impl From<OpenedMail> for MailDetailDto {
             is_phishing: mail.is_phishing,
             is_read: mail.is_read,
             locked: mail.locked,
+            muted: mail.muted,
             gone: mail.gone,
             summary: mail.summary,
             authenticated: detail.authenticated,
@@ -368,6 +374,9 @@ pub struct MailQueryDto {
     /// Only the locked mails.
     #[serde(default)]
     pub locked: bool,
+    /// Only the mails of the muted conversations.
+    #[serde(default)]
+    pub muted: bool,
     /// Only the mails no longer found in their mailbox.
     #[serde(default)]
     pub gone: bool,
@@ -428,6 +437,7 @@ impl MailQueryDto {
             tags,
             unread: self.unread,
             locked: self.locked,
+            muted: self.muted,
             gone: self.gone,
             hide_spam: self.hide_spam,
             phishing: self.phishing,

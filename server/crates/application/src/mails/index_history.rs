@@ -106,6 +106,7 @@ impl IndexHistoryMail {
             ai_tried_at: None,
             action: None,
             action_status: None,
+            action_origin: domain::ActionOrigin::ClaudeDecision,
         };
         if deps
             .sync
@@ -349,6 +350,23 @@ mod tests {
         let new = &f.mails.rows()[0].1;
         assert_eq!(new.meta.location, Location::Inbox);
         assert_eq!(new.source, Location::Inbox);
+    }
+
+    /// Muting archives what the server knows; history moves nothing.
+    #[tokio::test]
+    async fn an_old_inbox_mail_of_a_muted_conversation_stays() {
+        let window = crate::testing::sync_policy().window(domain::SyncFolder::Inbox);
+        let mut m = mail("m1", Location::Inbox);
+        m.meta.received_at = t0() - window - TimeDelta::days(1);
+        m.meta.thread = Some(domain::ThreadId::new("t1").unwrap());
+        let f = fixture_for(m);
+        f.mails.mute(AccountId::new(1), "t1", true);
+        assert!(stored(f.index().await.unwrap()));
+        let new = &f.mails.rows()[0].1;
+        assert_eq!(new.meta.location, Location::Inbox);
+        assert_eq!(new.action, None);
+        let calls = f.provider.calls();
+        assert!(calls.iter().all(|call| !call.starts_with("move_to")));
     }
 
     #[tokio::test]

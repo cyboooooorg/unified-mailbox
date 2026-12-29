@@ -7,11 +7,12 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
     AccountId, AiOutcome, AuditEntry, Category, MailId, MailUpdate, ProviderMailId, Stored, TagKey,
+    ThreadId,
 };
 use ports::{
-    ActionResult, Inserted, LabelRow, LabelTarget, LockState, MailRepository, NewMail, PendingMail,
-    ReadTarget, ReconcileRow, RecordError, RepositoryError, StoredClassification, StoredUsage,
-    SyncWaker,
+    ActionResult, Inserted, LabelRow, LabelTarget, LockState, MailConversation, MailRepository,
+    NewMail, PendingMail, ReadTarget, ReconcileRow, RecordError, RepositoryError,
+    StoredClassification, StoredUsage, SyncWaker,
 };
 
 /// Passes every call on to a repository, and wakes `waker` after each write
@@ -66,6 +67,48 @@ impl MailRepository for AnnouncedMails {
     ) -> Result<Inserted, RepositoryError> {
         let result = self.inner.insert(mail, audit).await;
         if matches!(result, Ok(Inserted::Stored(_))) {
+            self.waker.wake();
+        }
+        result
+    }
+
+    async fn insert_unless_muted(
+        &self,
+        mail: NewMail,
+        audit: Option<AuditEntry>,
+    ) -> Result<Option<Inserted>, RepositoryError> {
+        let result = self.inner.insert_unless_muted(mail, audit).await;
+        if matches!(result, Ok(Some(Inserted::Stored(_)))) {
+            self.waker.wake();
+        }
+        result
+    }
+
+    async fn conversation(&self, id: MailId) -> Result<Option<MailConversation>, RepositoryError> {
+        self.inner.conversation(id).await
+    }
+
+    async fn is_muted(
+        &self,
+        account: AccountId,
+        thread: &ThreadId,
+    ) -> Result<bool, RepositoryError> {
+        self.inner.is_muted(account, thread).await
+    }
+
+    async fn set_muted(
+        &self,
+        account: AccountId,
+        thread: &ThreadId,
+        muted: bool,
+        at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
+        let result = self
+            .inner
+            .set_muted(account, thread, muted, at, audit)
+            .await;
+        if matches!(result, Ok(true)) {
             self.waker.wake();
         }
         result
@@ -355,6 +398,7 @@ mod tests {
             ai_tried_at: None,
             action: None,
             action_status: None,
+            action_origin: domain::ActionOrigin::ClaudeDecision,
         }
     }
 
@@ -646,5 +690,31 @@ mod tests {
         s.inner.fail_next(RepositoryError("storage down".into()));
         assert!(s.mails.insert(new_mail("m2"), None).await.is_err());
         assert_eq!(s.waker.wakes(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_insert_refused_by_a_mute_is_not_announced() {
+        let s = setup().await;
+        let mut mail = new_mail("m2");
+        mail.meta.thread = Some(ThreadId::new("t1").unwrap());
+        s.inner.mute(mail.meta.account, "t1", true);
+        let refused = s.mails.insert_unless_muted(mail, None).await.unwrap();
+        assert_eq!(refused, None);
+        assert_eq!(s.waker.wakes(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_conversation_muted_or_unmuted_wakes_once_each() {
+        let waker = Arc::new(RecordingWaker::new());
+        let mails = AnnouncedMails::new(InMemoryMails::new(), waker.clone());
+        let thread = ThreadId::new("t1").unwrap();
+        for (muted, wakes) in [(true, 1), (true, 1), (false, 2), (false, 2)] {
+            let actor = domain::Actor::system(domain::SystemTask::Sync);
+            let entry = AuditEntry::new(at(9), &actor, Resource::Mail, AuditAction::Muted);
+            let account = AccountId::new(1);
+            let set = mails.set_muted(account, &thread, muted, at(9), entry);
+            set.await.unwrap();
+            assert_eq!(waker.wakes(), wakes);
+        }
     }
 }

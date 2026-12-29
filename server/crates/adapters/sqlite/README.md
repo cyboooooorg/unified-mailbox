@@ -92,6 +92,8 @@ environment variable.
 - 0030 adds `mails.moved_at`, `move_jobs` and `mail_moves` (see Moves), the
   first tables that reference `mails` and `jobs`: a migration that rebuilds
   one of those keeps its ids.
+- 0032 adds `mails.action_origin` (see Processed mails), `claude_decision` for
+  the actions already stored, and rebuilds `audit` for two action codes.
 - `build.rs` makes cargo rebuild the crate when a migration file is
   added, since `sqlx::migrate!` does not watch the directory on stable.
 
@@ -212,6 +214,15 @@ environment variable.
   them, only while the row is pending (else `RecordError::NotFound`), and
   changes nothing else; `pending` leaves out the rows whose time has not
   come; `record_action` clears `action_retry_at`.
+- `action_origin` (0032) says who asked for the action: `claude_decision`, or
+  `mute`, which dry-run does not hold back. It is NULL without an action.
+- `muted_threads` holds the muted conversations: an account and a thread id. A
+  row outlives the mails of its conversation, so that a late reply is still
+  archived. `set_muted` writes its audit entry in the same transaction, and
+  neither when nothing changes.
+- `insert_unless_muted` reads `muted_threads` in the transaction of the insert.
+  Muting writes that row first, then lists the mails to archive: a mail is
+  either in that list or refused by the insert.
 - `lock_states` lists the account's mails outside the trash that are
   locked here or in the mailbox, or whose provider id is in the given
   list (queried in chunks of 500). `mirror_lock` is a compare-and-set on

@@ -1379,3 +1379,46 @@ async fn migration_0024_keeps_a_run_in_progress_unblocked() {
     assert_eq!(tries, 0);
     store.close().await;
 }
+
+#[tokio::test]
+async fn migration_0032_gives_the_actions_to_claude_and_keeps_the_audit() {
+    let dir = tempfile::TempDir::new().unwrap();
+    database_at_version(&dir, 31).await;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(crate::store::config(&dir).database)
+        .foreign_keys(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let a = account(&pool, "gmail", "bob@example.test").await.unwrap();
+    let acted = [("action", "'archive'"), ("action_status", "'applied'")];
+    mail(&pool, a, &acted).await.unwrap();
+    mail(&pool, a, &[("provider_id", "'m2'")]).await.unwrap();
+    let audit = |action: &str| {
+        format!(
+            "INSERT INTO audit (at, actor, resource, resource_id, action) \
+             VALUES ('2026-12-29T09:00:00.000Z', 'system', 'mail', '1', '{action}')"
+        )
+    };
+    exec(&pool, &audit("locked")).await.unwrap();
+    assert!(exec(&pool, &audit("muted")).await.is_err());
+    pool.close().await;
+
+    let store = crate::store::Store::open(crate::store::config(&dir))
+        .await
+        .unwrap();
+    let origins: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT action_origin FROM mails ORDER BY id")
+            .fetch_all(store.read())
+            .await
+            .unwrap();
+    // The first one came with the database.
+    assert_eq!(origins, [None, Some("claude_decision".to_owned()), None]);
+    for action in ["muted", "unmuted"] {
+        exec(store.write(), &audit(action)).await.unwrap();
+    }
+    assert_eq!(count(store.read(), "audit").await, 3);
+    store.close().await;
+}

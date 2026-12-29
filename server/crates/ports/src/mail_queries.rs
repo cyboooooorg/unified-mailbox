@@ -44,6 +44,8 @@ pub struct MailListQuery {
     /// Only the mails known to be unread.
     pub unread: bool,
     pub locked: bool,
+    /// Only the mails of the muted conversations.
+    pub muted: bool,
     /// Only the mails missing from their mailbox.
     pub gone: bool,
     /// Leaves out the `spam` tag and what is flagged as phishing.
@@ -75,6 +77,7 @@ impl Default for MailListQuery {
             tags: Vec::new(),
             unread: false,
             locked: false,
+            muted: false,
             gone: false,
             hide_spam: false,
             phishing: false,
@@ -108,6 +111,8 @@ pub struct MailSummary {
     /// `None` when the server does not know.
     pub is_read: Option<bool>,
     pub locked: bool,
+    /// Its conversation is muted.
+    pub muted: bool,
     pub gone: bool,
     pub summary: Option<String>,
     /// The start of the text, at most [`PREVIEW_MAX_CHARS`] characters.

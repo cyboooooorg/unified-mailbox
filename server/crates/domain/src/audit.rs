@@ -88,6 +88,9 @@ coded_enum! {
         Rescued => "rescued",
         Locked => "locked",
         Unlocked => "unlocked",
+        /// A conversation, from one of its mails.
+        Muted => "muted",
+        Unmuted => "unmuted",
         Pruned => "pruned",
         /// A resync's label check gave up on the classifier, refusing
         /// for good or unavailable too long: its mails stay unclassified.
@@ -104,6 +107,8 @@ pub enum SystemTask {
     Sync,
     /// The removal of gone mails from the index.
     Prune,
+    /// The archiving of what arrives in a muted conversation.
+    Mute,
 }
 
 impl SystemTask {
@@ -113,6 +118,7 @@ impl SystemTask {
             Self::AuditRetention => "audit_retention",
             Self::Sync => "sync",
             Self::Prune => "prune",
+            Self::Mute => "mute",
         }
     }
 }

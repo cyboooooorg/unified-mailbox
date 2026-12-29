@@ -305,8 +305,8 @@ mod tests {
         .unwrap();
         // Forget the last migration so the next open runs it again: the
         // check only follows a start that applied a migration. Undo what
-        // 0031 adds first: it cannot run twice.
-        sqlx::query("ALTER TABLE mails DROP COLUMN lock_changed_at")
+        // 0032 adds first: it cannot run twice.
+        sqlx::query("ALTER TABLE mails DROP COLUMN action_origin")
             .execute(&mut *conn)
             .await
             .unwrap();

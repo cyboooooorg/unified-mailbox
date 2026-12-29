@@ -24,6 +24,7 @@ const facts = (over: Partial<Facts> = {}): Facts => ({
 	is_phishing: false,
 	is_read: true,
 	locked: false,
+	muted: false,
 	gone: false,
 	gone_since: null,
 	summary: 'An invented summary.',

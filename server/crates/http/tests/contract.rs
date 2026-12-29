@@ -68,6 +68,7 @@ fn error_codes_are_an_enum_in_the_contract() {
             "formatted_view_refused",
             "mail_missing",
             "move_already_undone",
+            "no_conversation",
             "internal"
         ])
     );
@@ -129,6 +130,7 @@ fn contract_is_user_facing() {
             r#"post /api/v1/trusted-senders "add_trusted_sender""#,
             r#"put /api/v1/accounts/{id}/history "set_account_history""#,
             r#"put /api/v1/mails/{id}/lock "lock_mail""#,
+            r#"put /api/v1/mails/{id}/mute "mute_mail""#,
             r#"put /api/v1/mails/{id}/read "mark_mail_read""#,
             r#"put /api/v1/settings/language "set_language""#,
             r#"put /api/v1/settings/mode "set_mode""#,

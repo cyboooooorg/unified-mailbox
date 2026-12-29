@@ -463,6 +463,7 @@ pub async fn one_mail() -> (Harness, Arc<FakeMailProvider>, MailId, String) {
         ai_tried_at: None,
         action: None,
         action_status: None,
+        action_origin: domain::ActionOrigin::ClaudeDecision,
     };
     let Inserted::Stored(id) = h.mails.insert(new, None).await.unwrap() else {
         panic!("not stored");
@@ -500,6 +501,7 @@ pub async fn html_mailbox() -> HtmlMailbox {
             is_phishing: false,
             is_read: None,
             locked: false,
+            muted: false,
             gone: false,
             summary: None,
             preview: String::new(),
