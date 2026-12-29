@@ -360,7 +360,10 @@ describe('marking', () => {
 		deps.fetchPage.mockResolvedValue(page(all));
 		await list.open(() => ({}));
 		await list.mark(all, true);
-		expect(deps.markMany.mock.calls.map(([ids]) => ids.length)).toEqual([MARK_MAX, 1]);
+		expect(deps.markMany.mock.calls.map(([ids]) => (ids as number[]).length)).toEqual([
+			MARK_MAX,
+			1
+		]);
 		expect(deps.markOne).not.toHaveBeenCalled();
 	});
 
@@ -869,7 +872,7 @@ describe('correcting', () => {
 		const sent = list.correct(1, { tag: 'personal', is_phishing: false }, () => answer.promise);
 		expect(list.items[0].tag).toBe('personal');
 		answer.resolve(null);
-		expect(await sent).toBe(false);
+		expect(await sent).toBeNull();
 		expect(list.items[0].tag).toBe('work');
 	});
 
@@ -895,7 +898,7 @@ describe('correcting', () => {
 		expect(other).toHaveBeenCalled();
 		expect(second).not.toHaveBeenCalled();
 		first.resolve(null);
-		expect([await one, await two]).toEqual([false, true]);
+		expect([await one, await two]).toEqual([null, { tag: 'newsletter' }]);
 		expect(second).toHaveBeenCalledTimes(1);
 		expect(list.items.map((one) => one.tag)).toEqual(['personal', 'newsletter']);
 	});
@@ -906,8 +909,48 @@ describe('correcting', () => {
 		await list.open(() => ({}));
 		const broken = list.correct(1, { tag: 'personal' }, () => Promise.reject(new TypeError()));
 		const next = list.correct(1, { tag: 'newsletter' }, done);
-		expect([await broken, await next]).toEqual([false, true]);
+		expect([await broken, await next]).toEqual([null, { tag: 'newsletter' }]);
 		expect(list.items[0].tag).toBe('newsletter');
+	});
+
+	it('holds back the third too while the second is on its way', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([1]));
+		await list.open(() => ({}));
+		const [first, second] = [deferred<object>(), deferred<object>()];
+		const one = list.correct(1, { tag: 'personal' }, () => first.promise);
+		const two = list.correct(1, { tag: 'newsletter' }, () => second.promise);
+		first.resolve({});
+		await one;
+		const third = vi.fn(done);
+		const three = list.correct(1, { tag: 'important' }, third);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(third).not.toHaveBeenCalled();
+		second.resolve({});
+		await Promise.all([two, three]);
+		expect(list.items[0].tag).toBe('important');
+	});
+
+	it('goes back to what the server has when there was nothing to send', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([1]));
+		await list.open(() => ({ tag: ['work'] }));
+		const end = await list.correct(1, { tag: 'personal' }, () => Promise.resolve('nothing'));
+		expect(end).toBe('nothing');
+		expect(ids()).toEqual([1]);
+		expect(list.items[0].tag).toBe('work');
+		expect(list.choice(1, -1)).toEqual({});
+	});
+
+	it('takes the mail out of its filter when only the second of two is refused', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([2, 1]));
+		await list.open(() => ({ tag: ['work'] }));
+		const one = list.correct(1, { tag: 'personal' }, done);
+		const two = list.correct(1, { tag: 'newsletter' }, () => Promise.resolve(null));
+		await Promise.all([one, two]);
+		expect(ids()).toEqual([2]);
+		expect(list.total).toBe(1);
 	});
 
 	it.each<[string, MailQuery, Partial<Mail>, Partial<Mail>]>([
@@ -944,14 +987,17 @@ describe('correcting', () => {
 		expect(ids()).toEqual([]);
 	});
 
-	it.each<[MailQuery, Partial<Mail>]>([
-		[{ tag: ['work', 'personal'] }, { tag: 'personal' }],
-		[{ tag: ['work'], untagged: true }, { tag: null }],
-		[{ tagged: true }, { tag: 'spam' }],
-		[{}, { tag: 'spam', is_phishing: true }]
-	])('keeps it where it still matches: %o', async (query, choice) => {
+	it.each<[MailQuery, Partial<Mail>, Partial<Mail>]>([
+		[{ tag: ['work', 'personal'] }, {}, { tag: 'personal' }],
+		[{ tag: ['work'], untagged: true }, {}, { tag: null }],
+		[{ tagged: true }, {}, { tag: 'spam' }],
+		[{ hide_spam: true }, {}, { tag: 'personal' }],
+		[{ phishing: true }, { is_phishing: true }, { tag: 'personal' }],
+		[{ sort_failed: true }, { tag: null, sorted: false }, { is_phishing: true }],
+		[{}, {}, { tag: 'spam', is_phishing: true }]
+	])('keeps it where it still matches: %o, %o', async (query, was, choice) => {
 		const { deps, list, ids } = setup();
-		deps.fetchPage.mockResolvedValueOnce(page([1]));
+		deps.fetchPage.mockResolvedValueOnce(listOf(byDate(1, was)));
 		await list.open(() => query);
 		await list.correct(1, choice, done);
 		expect(ids()).toEqual([1]);
@@ -980,7 +1026,7 @@ describe('correcting', () => {
 		await list.open(() => ({}));
 		const end = await list.confirm(all, true);
 		expect(deps.confirmSpam.mock.calls.map(([ids]) => ids.length)).toEqual([MARK_MAX, 2]);
-		expect(end).toEqual({ changed: [1, 2], failed: 2 });
+		expect(end).toEqual({ changed: [1, 2], failed: 2, lost: [] });
 	});
 
 	it('takes a confirmation back only where it changed something, once it is known', async () => {
@@ -999,7 +1045,7 @@ describe('correcting', () => {
 		expect(list.items.map((one) => one.spam_confirmed)).toEqual([false, false, false]);
 		expect(deps.confirmSpam).toHaveBeenCalledTimes(1);
 		answer.resolve([2]);
-		expect(await back).toEqual({ changed: [2], failed: 0 });
+		expect(await back).toEqual({ changed: [2], failed: 0, lost: [] });
 		expect(deps.confirmSpam.mock.calls[1]).toEqual([[2], false]);
 	});
 
@@ -1009,6 +1055,15 @@ describe('correcting', () => {
 		await list.open(() => ({}));
 		await list.confirm([1], false, Promise.resolve([]));
 		expect(deps.confirmSpam).not.toHaveBeenCalled();
+	});
+
+	it('says whose confirmation may have been taken, when no answer came', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValue(page([1]));
+		deps.confirmSpam.mockRejectedValueOnce(new TypeError());
+		await list.open(() => ({}));
+		expect(await list.confirm([1], true)).toEqual({ changed: [], failed: 1, lost: [1] });
+		expect(list.items[0].spam_confirmed).toBe(false);
 	});
 
 	it('reads the list again when some mails were left alone', async () => {
@@ -1038,6 +1093,21 @@ describe('correcting', () => {
 		await vi.advanceTimersByTimeAsync(CHANGES_MS);
 		expect(list.outdated).toBe(false);
 	});
+});
+
+it('puts a mail back in the junk as it was, confirmed or not', async () => {
+	const { deps, list } = setup();
+	const there = (over: Partial<Mail>) => ({ ...page([1]), items: [mail(1, over)] });
+	deps.fetchPage
+		.mockResolvedValueOnce(there({ location: 'junk' }))
+		.mockResolvedValueOnce(there({ location: 'inbox' }));
+	await list.open(() => ({ location: ['inbox', 'junk'] }));
+	const move = list.move([list.items[0]], 'inbox');
+	await move.ended;
+	await list.refresh();
+	deps.mayRefresh.mockReturnValue(false);
+	await move.undo();
+	expect(list.items[0]).toMatchObject({ location: 'junk', spam_confirmed: false });
 });
 
 describe('what the open mail tells', () => {
@@ -1292,7 +1362,10 @@ describe('moving', () => {
 			'archive'
 		);
 		await move.ended;
-		expect(deps.startMove.mock.calls.map(([ids]) => ids.length)).toEqual([MARK_MAX, 1]);
+		expect(deps.startMove.mock.calls.map(([ids]) => (ids as number[]).length)).toEqual([
+			MARK_MAX,
+			1
+		]);
 		await move.undo();
 		expect(deps.startUndo.mock.calls).toEqual([[30], [31]]);
 		expect(list.items).toHaveLength(MARK_MAX + 1);

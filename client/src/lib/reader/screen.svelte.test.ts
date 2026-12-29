@@ -666,6 +666,44 @@ describe('correcting', () => {
 		await expect.element(text(said)).toBeVisible();
 	});
 
+	it('does not call deleted a tag it does not know yet', async () => {
+		answer.facts = facts({ corrected: { from: 'spam', by_claude: true } });
+		await read();
+		await expect.element(text('Corrected by you. Claude had said: Spam.')).toBeVisible();
+	});
+
+	it('shows two tags of the same name', async () => {
+		const [first] = tags;
+		await read(undefined, [...tags, { ...first, key: 'twin', name: 'Work' }]);
+		await filed().click();
+		await vi.waitFor(() => expect(choice('Work').elements()).toHaveLength(2));
+	});
+
+	it('leaves plain text once the mailbox says that the mail is missing', async () => {
+		answer.view = 'missing';
+		await read(undefined, tags);
+		await expect.element(text('Missing from the mailbox.')).toBeVisible();
+		await expect.element(filed()).not.toBeInTheDocument();
+	});
+
+	it('closes the tags when the mail changes or goes', async () => {
+		const { reader } = await read(undefined, tags);
+		await filed().click();
+		await expect.element(choice('Work')).toBeVisible();
+		reader.open(2);
+		await expect.element(filed()).toBeInTheDocument();
+		await expect.element(choice('Work')).not.toBeInTheDocument();
+		await filed().click();
+		await expect.element(choice('Work')).toBeVisible();
+		answer.facts = facts({ gone: true });
+		reader.reload();
+		await expect.element(choice('Work')).not.toBeInTheDocument();
+		answer.facts = facts();
+		reader.reload();
+		await expect.element(filed()).toBeVisible();
+		await expect.element(choice('Work')).not.toBeInTheDocument();
+	});
+
 	it('says no more that it was corrected once its first tag is back', async () => {
 		answer.facts = facts({ corrected: { from: 'spam', by_claude: true } });
 		const { reader } = await read(undefined, tags);
@@ -717,6 +755,7 @@ describe('correcting', () => {
 		await more();
 		await expect.element(item('Confirm spam')).toHaveAttribute('aria-disabled', 'true');
 		reader.correct({ spam_confirmed: false });
+		await expect.element(item('Confirm spam')).not.toHaveAttribute('aria-disabled', 'true');
 		reader.setPlace({ location: 'inbox', folder_path: null });
 		await expect.element(item('Confirm spam')).toHaveAttribute('aria-disabled', 'true');
 	});

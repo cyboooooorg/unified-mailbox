@@ -42,6 +42,10 @@ let mails: Mail[];
 let back: ReturnType<typeof vi.spyOn>;
 /** The server refuses every correction. */
 let refused: boolean;
+/** The corrections get no answer; `applied`: the server made them all the same. */
+let broken: 'before' | 'applied' | null;
+/** What the server says of a mail beside its row. */
+let detail: Partial<Schemas['MailDetailDto']>;
 /** Each correction asked for, in order. */
 let sent: unknown[];
 /** The corrections wait here while it is an array. */
@@ -52,7 +56,17 @@ const change = (ids: number[], over: Partial<Mail>) => {
 	mails = mails.map((mail) => (ids.includes(mail.id) ? { ...mail, ...over } : mail));
 };
 
-async function correct(path: string, { params, body = {} }: Asked) {
+async function correct(path: string, asked: Asked) {
+	const lost = broken;
+	if (lost === 'before') {
+		if (held) await new Promise<void>((done) => held!.push(done));
+		throw new TypeError('invented');
+	}
+	const given = await apply(path, asked);
+	if (lost) throw new TypeError('invented');
+	return given;
+}
+async function apply(path: string, { params, body = {} }: Asked) {
 	const id = params?.path.id ?? 0;
 	sent.push([path.split('/').at(-1), ...(id ? [id] : []), body]);
 	if (held) await new Promise<void>((done) => held!.push(done));
@@ -80,6 +94,8 @@ async function correct(path: string, { params, body = {} }: Asked) {
 beforeEach(async () => {
 	mails = inventedMails(Date.now());
 	refused = false;
+	broken = null;
+	detail = {};
 	sent = [];
 	held = null;
 	mocks.goto.mockReset().mockImplementation(app.navigate);
@@ -101,7 +117,7 @@ beforeEach(async () => {
 			if (path === '/api/v1/folders') return folders;
 			if (path === '/api/v1/mails/{id}') {
 				const mail = mails.find((one) => one.id === options!.params!.path.id);
-				return { ...mail, text: 'Invented', formatted: false, corrected: null };
+				return { ...mail, text: 'Invented', formatted: false, corrected: null, ...detail };
 			}
 			const query = new URLSearchParams();
 			for (const [key, value] of Object.entries(options?.params?.query ?? {}))
@@ -277,6 +293,120 @@ describe('the tag', () => {
 		await expect.element(filed()).toHaveAccessibleName('Work: change the tag');
 	});
 
+	it('two refused, the second undone: the mail is what it was, in its row too', async () => {
+		await reading(1000, '?tag=important');
+		held = [];
+		refused = true;
+		// Not even its facts can be read.
+		const read = mocks.get.getMockImplementation()!;
+		mocks.get.mockImplementation((path: string, asked: Asked) =>
+			path === '/api/v1/mails/{id}'
+				? Promise.resolve(answer(undefined, 503))
+				: (read(path, asked) as unknown)
+		);
+		await choose('Work');
+		await choose('Personal');
+		await vi.waitFor(() => expect(held).toHaveLength(1));
+		messages.undo();
+		held[0]();
+		await vi.waitFor(() => expect(held).toHaveLength(2));
+		// The first is refused, and the screen keeps the last choice.
+		await expect.element(filed()).toHaveAccessibleName('Work: change the tag');
+		held[1]();
+		await vi.waitFor(() => expect(said()).toBe('Action undone.'));
+		expect(sent).toHaveLength(2);
+		await expect.element(filed()).toHaveAccessibleName('Important: change the tag');
+		await expect.element(row(0)).toMatchTextContent(/Important/);
+	});
+
+	it('keeps the second of two choices on screen when the first is refused', async () => {
+		await reading(1000);
+		held = [];
+		refused = true;
+		await choose('Work');
+		await choose('Personal');
+		await vi.waitFor(() => expect(held).toHaveLength(1));
+		held[0]();
+		await vi.waitFor(() => expect(held).toHaveLength(2));
+		await expect.element(filed()).toHaveAccessibleName('Personal: change the tag');
+		refused = false;
+		held[1]();
+		await vi.waitFor(() => expect(mails[0].tag).toBe('personal'));
+		await expect.element(filed()).toHaveAccessibleName('Personal: change the tag');
+	});
+
+	it('refused once another mail is open, changes nothing in that one', async () => {
+		await reading(1000);
+		held = [];
+		refused = true;
+		await choose('Work');
+		await vi.waitFor(() => expect(held).toHaveLength(1));
+		await row(1).click();
+		await expect.element(filed()).toHaveAccessibleName('Personal: change the tag');
+		mocks.get.mockResolvedValue(answer(undefined, 503));
+		held[0]();
+		await vi.waitFor(() => expect(said()).toBe('The tag could not be changed.'));
+		await expect.element(filed()).toHaveAccessibleName('Personal: change the tag');
+	});
+
+	it('undone when its answer was lost, is taken back all the same', async () => {
+		await reading(1000);
+		held = [];
+		broken = 'applied';
+		await choose('Work');
+		await vi.waitFor(() => expect(held).toHaveLength(1));
+		broken = null;
+		messages.undo();
+		held[0]();
+		held = null;
+		await vi.waitFor(() => expect(said()).toBe('Action undone.'));
+		expect(sent[1]).toEqual(['tag', 1000, { tag: 'important', is_phishing: false }]);
+		expect(mails[0].tag).toBe('important');
+	});
+
+	it('does not claim an Undo that never left', async () => {
+		await reading(1000);
+		broken = 'before';
+		held = [];
+		await choose('Work');
+		await vi.waitFor(() => expect(held).toHaveLength(1));
+		messages.undo();
+		held[0]();
+		held = null;
+		await vi.waitFor(() => expect(said()).toBe('The tag could not be changed.'));
+		await expect.element(filed()).toHaveAccessibleName('Important: change the tag');
+	});
+
+	it('shows the stored tag again when its Undo fails and nothing can be read', async () => {
+		await reading(1000);
+		await choose('Work');
+		await vi.waitFor(() => expect(mails[0].tag).toBe('work'));
+		await expect.element(filed()).toHaveAccessibleName('Work: change the tag');
+		refused = true;
+		mocks.get.mockResolvedValue(answer(undefined, 503));
+		messages.undo();
+		await vi.waitFor(() => expect(said()).toBe('The tag could not be changed.'));
+		await expect.element(filed()).toHaveAccessibleName('Work: change the tag');
+	});
+
+	it('leaves the phishing flag when it says spam', async () => {
+		mails[0] = { ...mails[0], is_phishing: true };
+		await reading(1000, '?spam=shown');
+		held = [];
+		await choose('Spam');
+		expect(said()).toBe('Tag: Spam. The mail was not moved.');
+		await expect.element(reader().getByRole('note')).toBeVisible();
+	});
+
+	it('reads the mail again, which says what it was', async () => {
+		await reading(1000);
+		detail = { corrected: { from: 'important', by_claude: true } };
+		await choose('Work');
+		await expect
+			.element(reader().getByText('Corrected by you. Claude had said: Important.'))
+			.toBeVisible();
+	});
+
 	it('leaves its Undo to a later action when it is refused', async () => {
 		await reading(1000);
 		held = [];
@@ -335,6 +465,30 @@ describe('the key of the tags', () => {
 		await expect.element(tag('Important')).toBeVisible();
 		await press('{Home}{ArrowDown}{Enter}');
 		await vi.waitFor(() => expect(sent).toHaveLength(1));
+	});
+
+	it('does nothing while it is held, nor before the tags are loaded', async () => {
+		const read = mocks.get.getMockImplementation()!;
+		let load = (): void => {};
+		mocks.get.mockImplementation((path: string, asked: Asked) => {
+			if (path !== '/api/v1/tags') return read(path, asked) as unknown;
+			return new Promise((done) => (load = () => done(answer(tags))));
+		});
+		app.arrive('?mail=1000');
+		await render(Page);
+		await expect.element(reader().getByRole('button', { name: 'More actions' })).toBeVisible();
+		rows()[0].focus();
+		await press('l');
+		await more(reader());
+		await item('Change tag').click();
+		load();
+		await expect.element(filed()).toBeVisible();
+		rows()[0].focus();
+		rows()[0].dispatchEvent(
+			new KeyboardEvent('keydown', { key: 'l', repeat: true, bubbles: true, cancelable: true })
+		);
+		await new Promise((done) => setTimeout(done, 100));
+		expect(browser.getByRole('menuitemradio').elements()).toHaveLength(0);
 	});
 
 	it('does nothing without an open mail, or with a selection', async () => {
@@ -400,6 +554,7 @@ describe('phishing', () => {
 		await more(reader());
 		await item('Report as phishing').click();
 		await vi.waitFor(() => expect(mails[0].is_phishing).toBe(true));
+		expect(said()).toBe('Marked as phishing.');
 		await expect.element(reader().getByRole('note')).toBeVisible();
 		expect(ids()[0]).toBe(1000);
 		await reader().getByRole('button', { name: 'More actions' }).click();
@@ -408,6 +563,20 @@ describe('phishing', () => {
 		await press('{Escape}');
 		await vi.waitFor(() => expect(ids()[0]).toBe(999));
 	});
+});
+
+it('undone for phishing, leaves the tag given meanwhile', async () => {
+	await reading(1000);
+	await more(reader());
+	await item('Report as phishing').click();
+	await vi.waitFor(() => expect(mails[0].is_phishing).toBe(true));
+	change([1000], { tag: 'work' });
+	announce();
+	await expect.element(filed()).toHaveAccessibleName('Work: change the tag');
+	mocks.get.mockResolvedValue(answer(undefined, 503));
+	messages.undo();
+	await vi.waitFor(() => expect(said()).toBe('Action undone.'));
+	await expect.element(filed()).toHaveAccessibleName('Work: change the tag');
 });
 
 describe('confirming spam', () => {
@@ -433,6 +602,62 @@ describe('confirming spam', () => {
 				['confirm-spam', { ids: [500], confirmed: false }]
 			])
 		);
+		await vi.waitFor(() => expect(said()).toBe('Action undone.'));
+	});
+
+	it('says that Undo was refused', async () => {
+		await reading(500, '?in=junk');
+		await more(reader());
+		await item('Confirm spam').click();
+		await vi.waitFor(() => expect(mails.find(({ id }) => id === 500)?.spam_confirmed).toBe(true));
+		refused = true;
+		mocks.get.mockResolvedValue(answer(undefined, 503));
+		messages.undo();
+		await vi.waitFor(() => expect(said()).toBe('The confirmation could not be taken back.'));
+		await expect.element(reader().getByText('Confirmed by you.')).toBeVisible();
+	});
+
+	it('undone before the answer, says nothing more of it', async () => {
+		await reading(500, '?in=junk');
+		change([500], { spam_confirmed: true });
+		held = [];
+		await more(reader());
+		await item('Confirm spam').click();
+		await vi.waitFor(() => expect(held).toHaveLength(1));
+		messages.undo();
+		held[0]();
+		await vi.waitFor(() => expect(said()).toBe('Action undone.'));
+		// It changed nothing: there is nothing to take back.
+		expect(sent).toHaveLength(1);
+	});
+
+	it('says that there was nothing to confirm, without Undo', async () => {
+		await reading(500, '?in=junk');
+		change([500], { spam_confirmed: true });
+		await more(reader());
+		await item('Confirm spam').click();
+		await vi.waitFor(() =>
+			expect(said()).toBe('Nothing to confirm: already done, or no longer in the junk.')
+		);
+		expect(messages.current?.undo).toBeUndefined();
+	});
+
+	it('leaves its Undo to a later action when it is refused', async () => {
+		await reading(500, '?in=junk');
+		held = [];
+		refused = true;
+		await more(reader());
+		await item('Confirm spam').click();
+		await vi.waitFor(() => expect(held).toHaveLength(1));
+		(browser.getByRole('heading', { level: 1 }).last().element() as HTMLElement).focus();
+		await press('v');
+		const locked = said();
+		expect(locked).toMatch(/^Mail (un)?locked/);
+		held[0]();
+		await expect.element(reader().getByText('Confirmed by you.')).not.toBeInTheDocument();
+		expect(said()).toBe(locked);
+		messages.hide();
+		expect(said()).toBe('1 mail could not be confirmed as spam.');
 	});
 
 	it('takes those of a selection not confirmed yet, and undoes the changed ones', async () => {
@@ -469,8 +694,9 @@ describe('confirming spam', () => {
 	});
 
 	it('comes back when the server refuses, without Undo', async () => {
-		refused = true;
 		await reading(500, '?in=junk');
+		refused = true;
+		mocks.get.mockResolvedValue(answer(undefined, 503));
 		await more(reader());
 		await item('Confirm spam').click();
 		await vi.waitFor(() => expect(said()).toBe('1 mail could not be confirmed as spam.'));
@@ -487,4 +713,28 @@ it('shows in the row of the open mail what was changed elsewhere, once it left t
 	await vi.waitFor(() => expect(row(0).element().textContent).toMatch(/Work/), 3000);
 	expect(ids()[0]).toBe(1000);
 	expect(row(0).element().textContent).not.toMatch(/Unread|Locked/);
+});
+
+it('believes the latest facts, not the last to answer, for the row of the open mail', async () => {
+	await reading(1000, '?is=unread');
+	change([1000], { is_read: true });
+	announce();
+	await vi.waitFor(() => expect(row(0).element().textContent).not.toMatch(/Unread/), 3000);
+	const read = mocks.get.getMockImplementation()!;
+	const late: (() => void)[] = [];
+	mocks.get.mockImplementation((path: string, asked: Asked) => {
+		const given = read(path, asked) as unknown;
+		if (path !== '/api/v1/mails/{id}') return given;
+		return new Promise((done) => late.push(() => done(given)));
+	});
+	change([1000], { tag: 'work' });
+	announce();
+	change([1000], { tag: 'personal' });
+	announce();
+	await vi.waitFor(() => expect(late).toHaveLength(2));
+	late[1]();
+	await expect.element(filed()).toHaveAccessibleName('Personal: change the tag');
+	late[0]();
+	await new Promise((done) => setTimeout(done, 50));
+	await expect.element(row(0)).toMatchTextContent(/Personal/);
 });

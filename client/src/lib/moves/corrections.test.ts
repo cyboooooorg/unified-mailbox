@@ -67,7 +67,7 @@ describe('what a correction says', () => {
 			'2 spam mails confirmed. They stay in the junk. 1 mail could not be confirmed as spam.'
 		]
 	])('once answered, of %i: %o changed, %i failed', (asked, changed, failed, text) => {
-		expect(confirmEndText(asked, { changed, failed })).toBe(text);
+		expect(confirmEndText(asked, { changed, failed, lost: [] })).toBe(text);
 	});
 
 	it.each([
@@ -75,6 +75,6 @@ describe('what a correction says', () => {
 		[1, 'The confirmation could not be taken back.'],
 		[2, 'The confirmation of 2 mails could not be taken back.']
 	])('once taken back, %i failed', (failed, text) => {
-		expect(confirmUndoText({ changed: [], failed })).toBe(text);
+		expect(confirmUndoText({ changed: [], failed, lost: [] })).toBe(text);
 	});
 });

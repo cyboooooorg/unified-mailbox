@@ -272,7 +272,7 @@ eachBrowser('the tags open with their key, from far down a mail too', (tools) =>
 	})
 );
 
-eachBrowser('a mail that is not phishing shows again, and Undo hides it', (tools) =>
+eachBrowser('clearing the phishing flag of a mail, then undoing it, on a phone', (tools) =>
 	withServer(async (own) => {
 		const { page, expect, violations } = tools;
 		await open(page, '/inbox?spam=shown', 360, own.url);

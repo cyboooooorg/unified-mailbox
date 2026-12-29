@@ -610,12 +610,17 @@
 		if (!mayCorrect(mail) || mail.tag === tag) return;
 		// As the server does: only spam is phishing.
 		const choice = { tag, sorted: true, ...(tag === 'spam' ? {} : { is_phishing: false }) };
-		correct(mail, choice, taggedText(mail, tag, tagName(tag, known.tags)), m.correct_tag_failed, {
+		const { is_phishing } = mail;
+		correct(mail.id, choice, {
+			before: { tag: mail.tag, sorted: mail.sorted, is_phishing },
+			text: taggedText(mail, tag, tagName(tag, known.tags)),
+			refused: m.correct_tag_failed,
 			send: () => correctTag(mail.id, { tag }),
-			takeBack: async (before) =>
-				(await correctTag(mail.id, before)) && {
-					...before,
-					...(before.tag === null ? {} : { sorted: true })
+			lost: { tag: mail.tag, is_phishing },
+			takeBack: async (was) =>
+				(await correctTag(mail.id, was)) && {
+					...was,
+					...(was.tag === null ? {} : { sorted: true })
 				}
 		});
 	}
@@ -625,49 +630,79 @@
 		if (!mayCorrect(mail) || mail.is_phishing === phishing) return;
 		const flag = async (on: boolean) => ((await flagPhishing(mail.id, on)) ? {} : null);
 		correct(
-			mail,
+			mail.id,
 			{ is_phishing: phishing },
-			phishingText(mail, phishing),
-			m.correct_phishing_failed,
-			{ send: () => flag(phishing), takeBack: () => flag(!phishing) }
+			{
+				before: { is_phishing: !phishing },
+				text: phishingText(mail, phishing),
+				refused: m.correct_phishing_failed,
+				send: () => flag(phishing),
+				lost: {},
+				takeBack: () => flag(!phishing)
+			}
 		);
 	}
 
-	/** Shows a correction at once, with Undo. `takeBack` is given what `send` answered. */
+	interface Correction<T> {
+		/** What the screen showed, for what the correction changes. */
+		before: Choice;
+		text: string;
+		refused: () => string;
+		send: () => Promise<T | null>;
+		/** Given what `send` answered, or `lost` when no answer came: it may have applied. */
+		takeBack: (was: T) => Promise<Choice | null>;
+		lost: T;
+	}
+	/** Shows a correction at once, with Undo. */
 	function correct<T extends object>(
-		mail: Correctable,
+		id: number,
 		choice: Choice,
-		text: string,
-		refused: () => string,
-		{
-			send,
-			takeBack
-		}: { send: () => Promise<T | null>; takeBack: (sent: T) => Promise<Choice | null> }
+		{ before, text, refused, send, takeBack, lost }: Correction<T>
 	): void {
-		const { tag, sorted, is_phishing } = mail;
-		const before: Choice = { tag, sorted, is_phishing };
 		let undone = false;
-		let sent: T | null = null;
+		let sent: T | null = lost;
 		const undo = () => {
 			undone = true;
-			// Refused, there is nothing to take back.
-			void sendCorrection(mail.id, before, async () => (sent ? takeBack(sent) : {})).then((done) =>
+			const back = async () => (sent ? takeBack(sent) : ('nothing' as const));
+			void sendCorrection(id, { ...before, ...choice }, before, back).then((done) =>
 				messages.follow(done ? m.move_undone() : refused(), { minor: done })
 			);
 		};
 		const of = messages.show(text, { undo });
-		void sendCorrection(mail.id, choice, async () => (sent = await send()) && {}).then((done) => {
+		const ask = async () => (sent = await send()) && {};
+		void sendCorrection(id, before, choice, ask).then((done) => {
 			// The undo speaks for both.
-			if (done || undone) return;
-			oncorrected([mail.id], { ...before, ...list.choice(mail.id, list.stamp()) });
-			messages.follow(refused(), { of });
+			if (!done && !undone) messages.follow(refused(), { of });
 		});
 	}
-	async function sendCorrection(id: number, choice: Choice, ask: () => Promise<Choice | null>) {
+	/** What the server has of the mails whose corrections wait for their answer. */
+	const correcting = new Map<number, { stored: Choice; waiting: number }>();
+	/** `was`: what the server has, as far as the screen knows. `false` when it refused. */
+	async function sendCorrection(
+		id: number,
+		was: Choice,
+		choice: Choice,
+		ask: () => Promise<Choice | 'nothing' | null>
+	): Promise<boolean> {
+		const mail = correcting.get(id) ?? { stored: {}, waiting: 0 };
+		correcting.set(id, mail);
+		// Said by the first correction that touches it: the next ones were shown a guess.
+		mail.stored = { ...was, ...mail.stored };
+		mail.waiting++;
 		oncorrected([id], choice);
 		const done = await list.correct(id, choice, ask);
+		if (done !== null && done !== 'nothing') Object.assign(mail.stored, done);
+		else {
+			const { stored } = mail;
+			const back = Object.keys(choice).map((name) => [name, stored[name as keyof Choice]]);
+			oncorrected([id], {
+				...(Object.fromEntries(back) as Choice),
+				...list.choice(id, list.stamp())
+			});
+		}
+		if (--mail.waiting === 0) correcting.delete(id);
 		onstale();
-		return done;
+		return done !== null;
 	}
 
 	function confirmSelection() {
@@ -684,7 +719,7 @@
 		const sent = sendConfirm(ids, true);
 		const undo = () => {
 			undone = true;
-			const changed = sent.then((end) => end.changed);
+			const changed = sent.then((end) => [...end.changed, ...end.lost]);
 			void sendConfirm(ids, false, changed).then((end) =>
 				messages.follow(confirmUndoText(end), { minor: end.failed === 0 })
 			);

@@ -48,6 +48,8 @@ export interface Confirmed {
 	/** The mails that changed: the ones to undo. The others were left alone, or `failed`. */
 	changed: number[];
 	failed: number;
+	/** Of the failed ones, those whose answer never came: they may have changed. */
+	lost: number[];
 }
 
 /** What the user chooses for a mail, its place aside. */
@@ -84,7 +86,10 @@ const passes = (query: MailQuery, mail: Pick<Mail, Switch>): boolean =>
 	(!query.hide_spam || (mail.tag !== 'spam' && !mail.is_phishing));
 
 /** What a move made here changes: sent to the junk by the user, a mail is confirmed spam. */
-const at = (place: Place) => ({ ...place, spam_confirmed: place.location === 'junk' });
+const at = (place: Place) => ({
+	...place,
+	spam_confirmed: place.location === 'junk' && (place.spam_confirmed ?? true)
+});
 
 /** A move on its way. */
 export interface Move {
@@ -367,8 +372,12 @@ export function createMailList(deps: MailListDeps) {
 		if (outcome) {
 			if (kept) kept = { ...kept, ...won.get(kept.id) };
 			if (held !== null) learned = { ...learned, ...won.get(held) };
+		}
+		if (outcome !== null) {
+			// Refused, a choice may have been all that kept its mail after an earlier one.
+			const about = new Set(ids);
 			const waits = ({ id }: Mail) => namesOf(choice).some((name) => choices[name].sent.has(id));
-			const left = base.filter((mail) => !won.has(mail.id) || waits(mail) || passes(query, mail));
+			const left = base.filter((mail) => !about.has(mail.id) || waits(mail) || passes(query, mail));
 			const gone = base.filter((mail) => !left.includes(mail) && !uncounted.has(mail.id));
 			total = Math.max(0, total - gone.length);
 			base = left;
@@ -378,14 +387,15 @@ export function createMailList(deps: MailListDeps) {
 	}
 
 	/**
-	 * Switches mails, at once on screen. `ask` says how many of a part failed, as `markMany`.
+	 * Switches mails, at once on screen. `ask` says how many of a part failed, as `markMany`;
+	 * `nothing`: there was nothing to ask, and the mails are as the server has them.
 	 * A mail refused is put back; when the server does not say which ones were, the list is
 	 * read again, or offered to be.
 	 */
 	async function change(
 		ids: number[],
 		choice: Choice,
-		ask: (part: number[]) => Promise<number | 'unknown' | null>
+		ask: (part: number[]) => Promise<number | 'unknown' | 'nothing' | null>
 	): Promise<Marked> {
 		const names = namesOf(choice);
 		const mine = ++order;
@@ -401,6 +411,10 @@ export function createMailList(deps: MailListDeps) {
 			const part = ids.slice(at, at + MARK_MAX).filter(waits);
 			if (part.length === 0) continue;
 			const lost = await ask(part).catch(() => null);
+			if (lost === 'nothing') {
+				settle(part, choice, mine, false);
+				continue;
+			}
 			if (lost === 'unknown') {
 				result.unsure = again = true;
 				settle(part, choice, mine, null);
@@ -574,17 +588,25 @@ export function createMailList(deps: MailListDeps) {
 		},
 		/**
 		 * Corrects a mail, at once on screen. Its corrections go one after the other: `ask`
-		 * sends this one, and gives what the server stored instead of `choice`, if anything.
-		 * `false` when it was refused.
+		 * sends this one, and says where the server stored something else than `choice`. Gives
+		 * what the server stored, `null` when it refused.
 		 */
-		async correct(id: number, choice: Choice, ask: () => Promise<Choice | null>): Promise<boolean> {
+		async correct(
+			id: number,
+			choice: Choice,
+			ask: () => Promise<Choice | 'nothing' | null>
+		): Promise<Choice | 'nothing' | null> {
 			const stored = { ...choice };
+			let nothing = false;
 			const { failed } = await change([id], stored, async () => {
 				const answer = await inTurn(id, ask);
+				nothing = answer === 'nothing';
+				if (answer === 'nothing' || answer === null) return answer;
 				Object.assign(stored, answer);
-				return answer && 0;
+				return 0;
 			});
-			return failed === 0;
+			if (nothing) return 'nothing';
+			return failed === 0 ? stored : null;
 		},
 		/**
 		 * Confirms that mails are spam, or takes it back, at once on screen; `among`: only
@@ -596,12 +618,17 @@ export function createMailList(deps: MailListDeps) {
 			among?: Promise<number[]>
 		): Promise<Confirmed> {
 			const changed: number[] = [];
+			const lost: number[] = [];
 			let asked = 0;
 			const { failed } = await change(ids, { spam_confirmed: confirmed }, (part) =>
 				inTurn('spam', async () => {
 					const only = among && (await among);
 					const some = only ? part.filter((id) => only.includes(id)) : part;
-					const answer = some.length > 0 ? await deps.confirmSpam(some, confirmed) : [];
+					if (some.length === 0) return 'nothing';
+					const answer = await deps.confirmSpam(some, confirmed).catch(() => {
+						lost.push(...some);
+						return null;
+					});
 					if (answer === null) return null;
 					asked += part.length;
 					changed.push(...answer);
@@ -610,7 +637,7 @@ export function createMailList(deps: MailListDeps) {
 			);
 			// Those left alone are not what the screen says.
 			if (changed.length < asked) await reread();
-			return { changed, failed };
+			return { changed, failed, lost };
 		},
 		/**
 		 * Moves mails, at once on screen: those the filters no longer show leave the list, and
@@ -668,9 +695,9 @@ export function createMailList(deps: MailListDeps) {
 			const undo = async (after?: Promise<unknown>): Promise<Moved> => {
 				undone = true;
 				const back = ++order;
-				const origins = mails.map(({ id, location, folder_path }) => ({
+				const origins = mails.map(({ id, location, folder_path, spam_confirmed }) => ({
 					id,
-					place: { location, folder_path }
+					place: { location, folder_path, spam_confirmed }
 				}));
 				for (const { id, place } of origins) {
 					moving.set(id, { place, order: back });
