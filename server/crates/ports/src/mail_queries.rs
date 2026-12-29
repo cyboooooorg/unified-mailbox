@@ -57,6 +57,9 @@ pub struct MailListQuery {
     /// Only the mails without a tag that the classifier was asked about,
     /// or would have been within its budget.
     pub sort_failed: bool,
+    /// Only the mails left out of the statistics, or only the others;
+    /// `None` for both.
+    pub left_out: Option<bool>,
     /// Only the mails of this address.
     pub sender: Option<EmailAddress>,
     /// Received at or after.
@@ -83,6 +86,7 @@ impl Default for MailListQuery {
             phishing: false,
             tagged: false,
             sort_failed: false,
+            left_out: None,
             sender: None,
             since: None,
             until: None,
@@ -116,6 +120,8 @@ pub struct MailSummary {
     pub gone: bool,
     /// In the junk, and the user said that it is spam.
     pub spam_confirmed: bool,
+    /// The user left it out of the statistics.
+    pub left_out: bool,
     pub summary: Option<String>,
     /// The start of the text, at most [`PREVIEW_MAX_CHARS`] characters.
     pub preview: String,

@@ -505,6 +505,7 @@ pub async fn html_mailbox() -> HtmlMailbox {
             muted: false,
             gone: false,
             spam_confirmed: false,
+            left_out: false,
             summary: None,
             preview: String::new(),
         },

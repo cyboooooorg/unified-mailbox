@@ -233,6 +233,10 @@ environment variable.
   action (`applied`) and stamps `touched_at`, since the mailbox already holds
   the tag. Deleting a tag ends the correction of the mails that find their
   first category again; a new classification or adoption ends it too.
+- `left_out` (0034) is set on the mails the user took out of the statistics, and
+  is the last column of `mails_list`, since the list filters on it. `leave_out`
+  marks them with one `UPDATE … RETURNING`, which also gives the audit entries.
+  No other write changes it: it goes with the row.
 - `lock_states` lists the account's mails outside the trash that are
   locked here or in the mailbox, or whose provider id is in the given
   list (queried in chunks of 500). `mirror_lock` is a compare-and-set on

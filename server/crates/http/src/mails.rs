@@ -108,6 +108,8 @@ pub struct MailDto {
     pub gone: bool,
     /// In the junk, and confirmed as spam by the user.
     pub spam_confirmed: bool,
+    /// Left out of the statistics by the user.
+    pub left_out: bool,
     /// The classifier's summary.
     #[schema(required = true)]
     pub summary: Option<String>,
@@ -143,6 +145,7 @@ impl From<MailSummary> for MailDto {
             muted: mail.muted,
             gone: mail.gone,
             spam_confirmed: mail.spam_confirmed,
+            left_out: mail.left_out,
             summary: mail.summary,
             preview: mail.preview,
         }
@@ -185,6 +188,8 @@ pub struct MailDetailDto {
     pub gone: bool,
     /// In the junk, and confirmed as spam by the user.
     pub spam_confirmed: bool,
+    /// Left out of the statistics by the user.
+    pub left_out: bool,
     /// The classifier's summary.
     #[schema(required = true)]
     pub summary: Option<String>,
@@ -243,6 +248,7 @@ impl From<OpenedMail> for MailDetailDto {
             muted: mail.muted,
             gone: mail.gone,
             spam_confirmed: mail.spam_confirmed,
+            left_out: mail.left_out,
             summary: mail.summary,
             authenticated: detail.authenticated,
             reason: detail.reason,
@@ -418,6 +424,9 @@ pub struct MailQueryDto {
     /// old to be sorted is not one of them.
     #[serde(default)]
     pub sort_failed: bool,
+    /// `true` for only the mails left out of the statistics, `false` for
+    /// only the others; both when absent.
+    pub left_out: Option<bool>,
     /// Only the mails of this address, whatever the case.
     pub sender: Option<String>,
     /// Received at or after this time (RFC 3339).
@@ -467,6 +476,7 @@ impl MailQueryDto {
             phishing: self.phishing,
             tagged: self.tagged,
             sort_failed: self.sort_failed,
+            left_out: self.left_out,
             sender: self
                 .sender
                 .map(|raw| {

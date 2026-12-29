@@ -1074,6 +1074,7 @@ hover. How the HTML is sanitized is described in the [README of
 | `phishing=true` | Only suspected phishing |
 | `tagged=true` | Only the mails with a tag |
 | `sort_failed=true` | Only the mails that could not be sorted: Claude refused or failed, or the budget was spent |
+| `left_out` | `true`: only the mails left out of the statistics; `false`: only the others |
 | `sender` | The mails of this exact address, whatever the case |
 | `since`, `until` | Received from `since`, and before `until` (RFC 3339) |
 
@@ -1178,6 +1179,15 @@ Once a mail is corrected away from `spam`, its sender is known: Claude no
 longer sends its mails to the junk, as long as they pass DMARC and
 `PROTECT_KNOWN_SENDERS` is on. This ends if that mail is tagged `spam` again,
 flagged as phishing or confirmed as spam.
+
+`POST /mails/leave-out` with `{"ids": [7, 8], "left_out": true}`, 1 to 1,000
+ids, leaves mails out of the statistics; `false` counts them again. The mark is
+kept by the server only: nothing changes in the mailbox, and the action Claude
+had planned stays. The lists and the counts still have these mails, unless they
+are asked with `left_out=false`. The answer is `200` with `{"changed": [7]}`: a
+mail you sent, or already so, is left alone. A mail missing from its mailbox is
+marked too, since it still counts. In the lists, `left_out` says so. The audit
+log has one entry for each mail changed (`left_out`, `counted_again`).
 
 ```bash
 curl -s -X POST "$BASE_URL/api/v1/mails/move" \

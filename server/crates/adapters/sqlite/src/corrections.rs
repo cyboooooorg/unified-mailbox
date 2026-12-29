@@ -1,5 +1,5 @@
 //! `CorrectionRepository` over SQLite: what the user corrects in the sorting
-//! of a mail.
+//! of a mail, and what they leave out of the statistics.
 
 use chrono::{DateTime, Utc};
 use domain::{
@@ -202,6 +202,42 @@ impl CorrectionRepository for Store {
                 insert_entry(&mut tx, &entry).await.map_err(fail)?;
                 changed.push(id);
             }
+        }
+        tx.commit().await.map_err(fail)?;
+        Ok(changed)
+    }
+
+    async fn leave_out(
+        &self,
+        ids: &[MailId],
+        left_out: bool,
+        audit: AuditEntry,
+    ) -> Result<Vec<MailId>, RepositoryError> {
+        let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
+        let mut tx = self.write().begin().await.map_err(fail)?;
+        let mut rows: Vec<(i64, i64, String)> = sqlx::query_as(
+            "UPDATE mails SET left_out = ?1 \
+             WHERE id IN (SELECT value FROM json_each(?2)) AND left_out <> ?1 \
+             AND source <> 'sent' \
+             AND account_id NOT IN (SELECT id FROM accounts WHERE removing_at IS NOT NULL) \
+             RETURNING id, account_id, subject",
+        )
+        .bind(left_out)
+        .bind(serde_json::json!(ids).to_string())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(fail)?;
+        // `RETURNING` promises no order.
+        rows.sort_unstable_by_key(|row| row.0);
+        let mut changed = Vec::with_capacity(rows.len());
+        for (id, account, subject) in rows {
+            let entry = audit
+                .clone()
+                .resource_id(id.to_string())
+                .resource_label(subject)
+                .account_id(AccountId::new(account));
+            insert_entry(&mut tx, &entry).await.map_err(fail)?;
+            changed.push(MailId::new(id));
         }
         tx.commit().await.map_err(fail)?;
         Ok(changed)
@@ -567,6 +603,143 @@ mod tests {
         assert_eq!(text(&store, junk, "review_at").await, None);
         let names: Vec<String> = actions(&store).await.into_iter().map(|a| a.0).collect();
         assert_eq!(names, ["spam_confirmed", "spam_unconfirmed"]);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn received_mails_are_left_out_wherever_they_are() {
+        let (store, _dir) = open().await;
+        let inbox = insert(&store, new_mail("inbox", tag("news"), Location::Inbox)).await;
+        let trash = insert(&store, new_mail("trash", None, Location::Trash)).await;
+        let gone = insert(&store, new_mail("gone", None, Location::Inbox)).await;
+        let mut sent = new_mail("sent", None, Location::Sent);
+        sent.source = Location::Sent;
+        let sent = insert(&store, sent).await;
+        let removed = insert(&store, new_mail("removed", None, Location::Inbox)).await;
+        let run = async |sql: &str, id: MailId| {
+            let query = sqlx::query(sql).bind(id.get());
+            query.execute(store.write()).await.unwrap();
+        };
+        let at = "'2026-12-29T10:00:00.000Z'";
+        run(
+            &format!("UPDATE mails SET gone_since = {at} WHERE id = ?"),
+            gone,
+        )
+        .await;
+        sqlx::query(&format!(
+            "INSERT INTO accounts (id, provider, email, created_at, removing_at) \
+             VALUES (2, 'gmail', 'b@example.test', {at}, {at})"
+        ))
+        .execute(store.write())
+        .await
+        .unwrap();
+        run("UPDATE mails SET account_id = 2 WHERE id = ?", removed).await;
+        let ask = async |ids: &[MailId], left_out: bool| {
+            let action = if left_out {
+                AuditAction::LeftOut
+            } else {
+                AuditAction::CountedAgain
+            };
+            let actor = Actor::device(DeviceId::new(7), &DeviceName::new("Test phone").unwrap());
+            let entry = AuditEntry::new(t0(), &actor, Resource::Mail, action);
+            store.leave_out(ids, left_out, entry).await.unwrap()
+        };
+        assert_eq!(ask(&[trash], true).await, [trash]);
+        let all = [gone, sent, removed, trash, inbox, inbox, MailId::new(99)];
+        assert_eq!(ask(&all, true).await, [inbox, gone]);
+        assert!(ask(&all, true).await.is_empty());
+        assert_eq!(ask(&[inbox], false).await, [inbox]);
+        // It is no correction: what was planned stays.
+        assert_eq!(text(&store, inbox, "action").await.as_deref(), Some("junk"));
+
+        type Entry = (String, String, Option<String>, Option<i64>);
+        let audit: Vec<Entry> = sqlx::query_as(
+            "SELECT action, resource_id, resource_label, account_id FROM audit ORDER BY id",
+        )
+        .fetch_all(store.read())
+        .await
+        .unwrap();
+        let entry = |action: &str, id: MailId| {
+            let subject = Some("Invented subject".to_owned());
+            (action.to_owned(), id.to_string(), subject, Some(1))
+        };
+        assert_eq!(
+            audit,
+            [
+                entry("left_out", trash),
+                entry("left_out", inbox),
+                entry("left_out", gone),
+                entry("counted_again", inbox),
+            ]
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_mail_left_out_stays_so_whatever_happens_to_it() {
+        let (store, _dir) = open().await;
+        let mut mail = new_mail("m1", tag("news"), Location::Inbox);
+        (mail.action, mail.action_status) = (None, None);
+        let id = insert(&store, mail).await;
+        let left_out = async || {
+            let detail = MailQueries::detail(&store, id).await.unwrap().unwrap();
+            (detail.mail.left_out, detail.mail.location)
+        };
+        let marked = entry(id, AuditAction::LeftOut);
+        assert_eq!(store.leave_out(&[id], true, marked).await.unwrap(), [id]);
+        correct(&store, id, Some("work")).await;
+        assert_eq!(left_out().await, (true, Location::Inbox));
+
+        // A resync finds it elsewhere, under a new id, then lists it again.
+        let stored = domain::Stored {
+            provider_id: ProviderMailId::new("m1").unwrap(),
+            message_key: None,
+            location: Location::Inbox,
+            is_read: Some(false),
+            received_at: t0(),
+            gone_since: None,
+        };
+        let update = domain::MailUpdate {
+            location: Some(Location::Archive),
+            provider_id: Some(ProviderMailId::new("m2").unwrap()),
+            ..Default::default()
+        };
+        let from = t0() + TimeDelta::hours(1);
+        let written = store.reconcile(id, &stored, &update, from, from, None);
+        assert!(written.await.unwrap());
+        let again = new_mail("m2", None, Location::Archive);
+        let again = MailRepository::insert(&store, again, None).await.unwrap();
+        assert!(!matches!(again, Inserted::Stored(_)));
+        assert_eq!(left_out().await, (true, Location::Archive));
+
+        // The user moves it.
+        let new = ports::NewJob {
+            kind: domain::JobKind::new("mails_move").unwrap(),
+            total: None,
+            created_at: t0(),
+        };
+        let job = ports::JobRepository::create(&store, new).await.unwrap().id;
+        let to = domain::UserMove::Trash;
+        ports::MoveRepository::create(&store, job, to, &[id])
+            .await
+            .unwrap();
+        ports::MoveRepository::begin(&store, job, id, from)
+            .await
+            .unwrap();
+        let origin = ports::MoveOrigin {
+            location: Location::Archive,
+            review: None,
+        };
+        let done = ports::MoveDone {
+            location: Location::Trash,
+            provider_id: ProviderMailId::new("m3").unwrap(),
+            review: None,
+            at: from,
+        };
+        ports::MoveRepository::moved(&store, job, id, origin, done, entry(id, AuditAction::Moved))
+            .await
+            .unwrap();
+        assert_eq!(left_out().await, (true, Location::Trash));
         store.close().await;
     }
 

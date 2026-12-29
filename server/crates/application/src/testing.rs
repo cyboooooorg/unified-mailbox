@@ -3333,6 +3333,7 @@ struct MailsState {
     corrections: std::collections::HashMap<MailId, domain::Correction>,
     /// The phishing flags the user set or cleared.
     phishing: std::collections::HashMap<MailId, bool>,
+    left_out: std::collections::BTreeSet<MailId>,
     /// Tags deleted while the mailbox answers.
     deleted_tags: std::collections::HashSet<domain::TagKey>,
     /// Mutes a conversation right before the next insert, once.
@@ -3874,6 +3875,39 @@ impl ports::CorrectionRepository for InMemoryMails {
             state.drop_claude_action(id, false);
             state.audit.push(entry);
             changed.push(id);
+        }
+        Ok(changed)
+    }
+
+    async fn leave_out(
+        &self,
+        ids: &[MailId],
+        left_out: bool,
+        audit: AuditEntry,
+    ) -> Result<Vec<MailId>, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let asked = state
+            .by_account(ids.iter().map(|id| id.get()))
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut changed = Vec::new();
+        for id in asked {
+            let row = state.rows.iter().find(|(row, _, _)| *row == id);
+            let sent = row.is_some_and(|(_, mail, _)| mail.source == Location::Sent);
+            let written = !sent
+                && if left_out {
+                    state.left_out.insert(id)
+                } else {
+                    state.left_out.remove(&id)
+                };
+            if written {
+                state.audit.push(audit.clone().resource_id(id.to_string()));
+                changed.push(id);
+            }
         }
         Ok(changed)
     }

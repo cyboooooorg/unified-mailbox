@@ -70,4 +70,17 @@ impl CorrectionRepository for AnnouncedCorrections {
         }
         result
     }
+
+    async fn leave_out(
+        &self,
+        ids: &[MailId],
+        left_out: bool,
+        audit: AuditEntry,
+    ) -> Result<Vec<MailId>, RepositoryError> {
+        let result = self.inner.leave_out(ids, left_out, audit).await;
+        if matches!(&result, Ok(changed) if !changed.is_empty()) {
+            self.waker.wake();
+        }
+        result
+    }
 }

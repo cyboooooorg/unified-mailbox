@@ -1,4 +1,5 @@
-//! Correcting what Claude said of a mail.
+//! Correcting what Claude said of a mail, and leaving mails out of the
+//! statistics.
 
 use application::tag_of;
 use axum::Json;
@@ -15,8 +16,8 @@ use crate::error::{ApiError, ErrorBody, ErrorCode};
 use crate::extract::{ApiJson, ApiPath};
 use crate::state::AppState;
 
-/// The most mails one request confirms.
-const CONFIRM_MAX: usize = 1000;
+/// The most mails one request confirms, or leaves out of the statistics.
+const MANY_MAX: usize = 1000;
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CorrectTagRequest {
@@ -64,6 +65,28 @@ pub struct ConfirmSpamRequest {
 pub struct SpamConfirmedDto {
     /// The mails that changed: the ones to undo.
     pub changed: Vec<i64>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct LeaveOutRequest {
+    /// 1 to 1,000 mails.
+    pub ids: Vec<i64>,
+    /// `false` counts them again.
+    pub left_out: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LeftOutDto {
+    /// The mails that changed: the ones to undo.
+    pub changed: Vec<i64>,
+}
+
+fn many(ids: Vec<i64>) -> Result<Vec<MailId>, ApiError> {
+    if ids.is_empty() || ids.len() > MANY_MAX {
+        let message = format!("ids must hold 1 to {MANY_MAX} mails");
+        return Err(ApiError::new(ErrorCode::InvalidRequest, message));
+    }
+    Ok(ids.into_iter().map(MailId::new).collect())
 }
 
 /// Changes the tag of a mail.
@@ -161,11 +184,7 @@ async fn confirm_spam(
     State(state): State<AppState>,
     ApiJson(body): ApiJson<ConfirmSpamRequest>,
 ) -> Result<Json<SpamConfirmedDto>, ApiError> {
-    if body.ids.is_empty() || body.ids.len() > CONFIRM_MAX {
-        let message = format!("ids must hold 1 to {CONFIRM_MAX} mails");
-        return Err(ApiError::new(ErrorCode::InvalidRequest, message));
-    }
-    let ids: Vec<MailId> = body.ids.into_iter().map(MailId::new).collect();
+    let ids = many(body.ids)?;
     let confirm = &state.confirm_spam;
     let changed = confirm
         .execute(&ids, body.confirmed, &device.actor())
@@ -175,9 +194,40 @@ async fn confirm_spam(
     }))
 }
 
+/// Leaves mails out of the statistics, or counts them again.
+///
+/// The lists and the counts keep them, unless `left_out` filters them.
+/// Nothing changes in their mailbox. A mail sent by the user, unknown or
+/// already so is left alone.
+#[utoipa::path(post, path = "/mails/leave-out", operation_id = "leave_out_mails",
+    request_body = LeaveOutRequest,
+    responses(
+        (status = 200, description = "The mails that changed", body = LeftOutDto),
+        (status = 401, description = "Missing or invalid token", body = ErrorBody),
+        (status = 413, description = "Body too large", body = ErrorBody),
+        (status = 415, description = "Body is not JSON", body = ErrorBody),
+        (status = 422, description = "Malformed body, no mail, or more than 1,000", body = ErrorBody),
+        (status = 500, description = "Internal error", body = ErrorBody),
+    ))]
+async fn leave_out_mails(
+    device: CurrentDevice,
+    State(state): State<AppState>,
+    ApiJson(body): ApiJson<LeaveOutRequest>,
+) -> Result<Json<LeftOutDto>, ApiError> {
+    let ids = many(body.ids)?;
+    let leave_out = &state.leave_out;
+    let changed = leave_out
+        .execute(&ids, body.left_out, &device.actor())
+        .await?;
+    Ok(Json(LeftOutDto {
+        changed: changed.into_iter().map(|id| id.get()).collect(),
+    }))
+}
+
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(correct_tag))
         .routes(routes!(flag_phishing))
         .routes(routes!(confirm_spam))
+        .routes(routes!(leave_out_mails))
 }

@@ -128,6 +128,8 @@ pub enum AuditActionDto {
     PhishingCleared,
     SpamConfirmed,
     SpamUnconfirmed,
+    LeftOut,
+    CountedAgain,
     Pruned,
     ClassificationAbandoned,
 }
@@ -157,6 +159,8 @@ impl From<AuditActionDto> for AuditAction {
             AuditActionDto::PhishingCleared => AuditAction::PhishingCleared,
             AuditActionDto::SpamConfirmed => AuditAction::SpamConfirmed,
             AuditActionDto::SpamUnconfirmed => AuditAction::SpamUnconfirmed,
+            AuditActionDto::LeftOut => AuditAction::LeftOut,
+            AuditActionDto::CountedAgain => AuditAction::CountedAgain,
             AuditActionDto::Pruned => AuditAction::Pruned,
             AuditActionDto::ClassificationAbandoned => AuditAction::ClassificationAbandoned,
         }
@@ -188,6 +192,8 @@ impl From<AuditAction> for AuditActionDto {
             AuditAction::PhishingCleared => AuditActionDto::PhishingCleared,
             AuditAction::SpamConfirmed => AuditActionDto::SpamConfirmed,
             AuditAction::SpamUnconfirmed => AuditActionDto::SpamUnconfirmed,
+            AuditAction::LeftOut => AuditActionDto::LeftOut,
+            AuditAction::CountedAgain => AuditActionDto::CountedAgain,
             AuditAction::Pruned => AuditActionDto::Pruned,
             AuditAction::ClassificationAbandoned => AuditActionDto::ClassificationAbandoned,
         }

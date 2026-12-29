@@ -121,6 +121,7 @@ fn contract_is_user_facing() {
             r#"post /api/v1/devices/pairing-codes "create_pairing_code""#,
             r#"post /api/v1/mails/archive-sender "archive_sender""#,
             r#"post /api/v1/mails/confirm-spam "confirm_spam""#,
+            r#"post /api/v1/mails/leave-out "leave_out_mails""#,
             r#"post /api/v1/mails/lock "lock_mails""#,
             r#"post /api/v1/mails/move "move_mails""#,
             r#"post /api/v1/mails/moves/{job_id}/undo "undo_move""#,

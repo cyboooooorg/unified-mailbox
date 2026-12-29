@@ -463,6 +463,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mails/leave-out": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Leaves mails out of the statistics, or counts them again.
+         * @description The lists and the counts keep them, unless `left_out` filters them.
+         *     Nothing changes in their mailbox. A mail sent by the user, unknown or
+         *     already so is left alone.
+         */
+        post: operations["leave_out_mails"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mails/lock": {
         parameters: {
             query?: never;
@@ -1083,7 +1105,7 @@ export interface components {
          * @description What was done.
          * @enum {string}
          */
-        AuditActionDto: "created" | "updated" | "deleted" | "added" | "removed" | "paired" | "revoked" | "purged" | "reconnected" | "disconnected" | "classified" | "moved" | "rescued" | "locked" | "unlocked" | "muted" | "unmuted" | "corrected" | "phishing_flagged" | "phishing_cleared" | "spam_confirmed" | "spam_unconfirmed" | "pruned" | "classification_abandoned";
+        AuditActionDto: "created" | "updated" | "deleted" | "added" | "removed" | "paired" | "revoked" | "purged" | "reconnected" | "disconnected" | "classified" | "moved" | "rescued" | "locked" | "unlocked" | "muted" | "unmuted" | "corrected" | "phishing_flagged" | "phishing_cleared" | "spam_confirmed" | "spam_unconfirmed" | "left_out" | "counted_again" | "pruned" | "classification_abandoned";
         /** @description Who made a change, as it was when the change was made. */
         AuditActorDto: {
             /**
@@ -1487,6 +1509,16 @@ export interface components {
         LanguageUpdateDto: {
             language: components["schemas"]["LanguageDto"];
         };
+        LeaveOutRequest: {
+            /** @description 1 to 1,000 mails. */
+            ids: number[];
+            /** @description `false` counts them again. */
+            left_out: boolean;
+        };
+        LeftOutDto: {
+            /** @description The mails that changed: the ones to undo. */
+            changed: number[];
+        };
         /**
          * @description Where the mailbox stands on a lock.
          * @enum {string}
@@ -1541,6 +1573,8 @@ export interface components {
             is_phishing: boolean;
             /** @description Null when the server does not know: shown as read. */
             is_read: boolean | null;
+            /** @description Left out of the statistics by the user. */
+            left_out: boolean;
             location: components["schemas"]["MailLocationDto"];
             locked: boolean;
             /** @description Its conversation is muted: what arrives in it is archived. */
@@ -1586,6 +1620,8 @@ export interface components {
             is_phishing: boolean;
             /** @description Null when the server does not know: shown as read. */
             is_read: boolean | null;
+            /** @description Left out of the statistics by the user. */
+            left_out: boolean;
             location: components["schemas"]["MailLocationDto"];
             locked: boolean;
             /** @description Its conversation is muted: what arrives in it is archived. */
@@ -2997,6 +3033,11 @@ export interface operations {
                  *     old to be sorted is not one of them.
                  */
                 sort_failed?: boolean;
+                /**
+                 * @description `true` for only the mails left out of the statistics, `false` for
+                 *     only the others; both when absent.
+                 */
+                left_out?: boolean;
                 /** @description Only the mails of this address, whatever the case. */
                 sender?: string;
                 /** @description Received at or after this time (RFC 3339). */
@@ -3278,6 +3319,11 @@ export interface operations {
                  *     old to be sorted is not one of them.
                  */
                 sort_failed?: boolean;
+                /**
+                 * @description `true` for only the mails left out of the statistics, `false` for
+                 *     only the others; both when absent.
+                 */
+                left_out?: boolean;
                 /** @description Only the mails of this address, whatever the case. */
                 sender?: string;
                 /** @description Received at or after this time (RFC 3339). */
@@ -3314,6 +3360,75 @@ export interface operations {
                 };
             };
             /** @description As for `GET /mails` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    leave_out_mails: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LeaveOutRequest"];
+            };
+        };
+        responses: {
+            /** @description The mails that changed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LeftOutDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body is not JSON */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Malformed body, no mail, or more than 1,000 */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -3646,6 +3761,11 @@ export interface operations {
                  *     old to be sorted is not one of them.
                  */
                 sort_failed?: boolean;
+                /**
+                 * @description `true` for only the mails left out of the statistics, `false` for
+                 *     only the others; both when absent.
+                 */
+                left_out?: boolean;
                 /** @description Only the mails of this address, whatever the case. */
                 sender?: string;
                 /** @description Received at or after this time (RFC 3339). */

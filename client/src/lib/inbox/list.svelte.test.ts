@@ -21,6 +21,7 @@ const mail = (id: number, over: Partial<Mail> = {}): Mail => ({
 	muted: false,
 	gone: false,
 	spam_confirmed: false,
+	left_out: false,
 	summary: null,
 	preview: '',
 	...over
