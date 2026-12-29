@@ -67,6 +67,7 @@ fn error_codes_are_an_enum_in_the_contract() {
             "confirmation_required",
             "formatted_view_refused",
             "mail_missing",
+            "move_already_undone",
             "internal"
         ])
     );
@@ -101,6 +102,7 @@ fn contract_is_user_facing() {
             r#"get /api/v1/mail-views/document "get_mail_document""#,
             r#"get /api/v1/mail-views/image "get_mail_image""#,
             r#"get /api/v1/mails "list_mails""#,
+            r#"get /api/v1/mails/archive-sender "count_sender_to_archive""#,
             r#"get /api/v1/mails/counts "count_mails""#,
             r#"get /api/v1/mails/senders "count_senders""#,
             r#"get /api/v1/mails/{id} "get_mail""#,
@@ -114,6 +116,9 @@ fn contract_is_user_facing() {
             r#"post /api/v1/accounts/{id}/reconnect "reconnect_account""#,
             r#"post /api/v1/accounts/{id}/reconnect/imap "reconnect_imap_account""#,
             r#"post /api/v1/devices/pairing-codes "create_pairing_code""#,
+            r#"post /api/v1/mails/archive-sender "archive_sender""#,
+            r#"post /api/v1/mails/move "move_mails""#,
+            r#"post /api/v1/mails/moves/{job_id}/undo "undo_move""#,
             r#"post /api/v1/mails/read "mark_mails_read""#,
             r#"post /api/v1/mails/{id}/view "open_mail_view""#,
             r#"post /api/v1/pairing "pair_device""#,

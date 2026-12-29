@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use async_lock::{MutexGuardArc, Semaphore};
 use chrono::{DateTime, Utc};
-use domain::{AccountId, JobId};
+use domain::{AccountId, JobId, MailId, MessageKey};
 
 use crate::jobs::{JobHandle, RunningJob};
 
@@ -48,6 +48,34 @@ pub struct SyncRuntime {
     /// mirror or pass record of another pass on one account. The map
     /// itself is never held across an `.await`.
     accounts: Mutex<HashMap<AccountId, Arc<async_lock::Mutex<()>>>>,
+    /// One lock per mail being moved: a pass and the user never move the
+    /// same mail at the same time.
+    mails: Mutex<HashMap<MailId, Arc<async_lock::Mutex<()>>>>,
+    /// The mails the user is moving. On a provider where a move changes the
+    /// id, a pass can list the new one before it is stored.
+    moving: Arc<Mutex<Vec<(AccountId, MessageKey)>>>,
+}
+
+/// The lock of one mail, held until dropped.
+#[derive(Debug)]
+pub struct MailGuard {
+    _held: MutexGuardArc<()>,
+}
+
+/// Announces a mail as being moved, until dropped.
+#[derive(Debug)]
+pub struct Moving {
+    mail: (AccountId, MessageKey),
+    all: Arc<Mutex<Vec<(AccountId, MessageKey)>>>,
+}
+
+impl Drop for Moving {
+    fn drop(&mut self) {
+        let mut all = self.all.lock().unwrap();
+        if let Some(at) = all.iter().position(|one| *one == self.mail) {
+            all.swap_remove(at);
+        }
+    }
 }
 
 /// An account's pass lock, held until dropped. Owned: it can be held
@@ -121,6 +149,36 @@ impl SyncRuntime {
         }
     }
 
+    /// The lock of the mail, once whoever moves it is done. Held around the
+    /// move and its record; what was read of the mail before is read again.
+    pub async fn mail(&self, id: MailId) -> MailGuard {
+        let lock = {
+            let mut mails = self.mails.lock().unwrap();
+            mails.retain(|_, lock| Arc::strong_count(lock) > 1);
+            mails.entry(id).or_default().clone()
+        };
+        MailGuard {
+            _held: lock.lock_arc().await,
+        }
+    }
+
+    /// Announces that the user is moving the mail of that key.
+    pub fn moving(&self, account: AccountId, key: MessageKey) -> Moving {
+        let mail = (account, key);
+        self.moving.lock().unwrap().push(mail.clone());
+        Moving {
+            mail,
+            all: self.moving.clone(),
+        }
+    }
+
+    /// Whether the user is moving the mail of that key: what a pass takes
+    /// for a new mail is then the same one, under its next id.
+    pub fn is_moving(&self, account: AccountId, key: Option<&MessageKey>) -> bool {
+        let moving = self.moving.lock().unwrap();
+        key.is_some_and(|key| moving.iter().any(|(of, one)| *of == account && one == key))
+    }
+
     fn lock_of(&self, id: AccountId) -> Arc<async_lock::Mutex<()>> {
         self.accounts.lock().unwrap().entry(id).or_default().clone()
     }
@@ -138,6 +196,8 @@ impl Default for SyncRuntime {
             resync_jobs: Mutex::new(Vec::new()),
             history: Mutex::new(HashMap::new()),
             accounts: Mutex::new(HashMap::new()),
+            mails: Mutex::default(),
+            moving: Arc::default(),
         }
     }
 }

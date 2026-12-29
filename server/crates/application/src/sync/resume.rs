@@ -60,6 +60,12 @@ impl ResumePendingAction {
         row: PendingMail,
     ) -> Result<Resumed, ResumeError> {
         let deps = &self.0;
+        let _held = deps.sync.mail(row.id).await;
+        // The user may have moved the mail since the rows were read.
+        let row = deps.mails.pending_mail(row.id).await;
+        let Some(row) = row.map_err(ResumeError::Storage)? else {
+            return Ok(Resumed::Failed);
+        };
         let mode = EffectiveMode::new(deps.clone())
             .execute()
             .await
@@ -315,6 +321,7 @@ fn result_of(
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt;
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
@@ -420,6 +427,7 @@ mod tests {
             pending: Arc::new(crate::PendingAuthorizations::new()),
             sleeper: FakeSleeper::new(SleepMode::Never),
             mails: mails.clone(),
+            moves: mails.clone(),
             mail_queries: crate::testing::InMemoryMailQueries::new(),
             sanitizer: std::sync::Arc::new(crate::testing::PlainSanitizer),
             remote_images: crate::testing::FakeRemoteImages::new(),
@@ -466,6 +474,8 @@ mod tests {
         }
 
         async fn resume(&self, row: PendingMail) -> Result<Resumed, ResumeError> {
+            // Read again by the use case.
+            self.mails.set_pending(row.clone());
             ResumePendingAction::new(self.deps.clone())
                 .execute(self.provider.as_ref(), AccountId::new(1), row)
                 .await
@@ -1102,5 +1112,39 @@ mod tests {
         let row = f.pending(Location::Inbox, PlannedAction::Archive);
         f.mails.vanish_on_record();
         assert_eq!(f.resume(row).await.unwrap(), Resumed::Applied);
+    }
+
+    #[tokio::test]
+    async fn a_mail_the_user_moved_since_the_rows_were_read_is_left_to_them() {
+        let f = fixture(Location::Inbox);
+        let row = f.pending(Location::Inbox, PlannedAction::Archive);
+        f.mails.set_pending(PendingMail {
+            action: PlannedAction::None,
+            ..row.clone()
+        });
+        let resume = ResumePendingAction::new(f.deps.clone());
+        let resumed = resume.execute(f.provider.as_ref(), AccountId::new(1), row.clone());
+        assert_eq!(resumed.await.unwrap(), Resumed::Applied);
+        // Its tag is still written.
+        assert_eq!(
+            f.provider.calls(),
+            ["fetch m1", "set_tag m1 Some(\"work\")"]
+        );
+        // Not pending any more: nothing at all.
+        let resumed = resume.execute(f.provider.as_ref(), AccountId::new(1), row);
+        assert_eq!(resumed.await.unwrap(), Resumed::Failed);
+        assert_eq!(f.provider.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn waits_for_the_user_to_be_done_with_the_mail() {
+        let f = fixture(Location::Inbox);
+        let row = f.pending(Location::Inbox, PlannedAction::Archive);
+        let held = f.deps.sync.mail(row.id).await;
+        let mut resume = Box::pin(f.resume(row));
+        assert!((&mut resume).now_or_never().is_none());
+        assert!(f.provider.calls().is_empty());
+        drop(held);
+        assert_eq!(resume.await.unwrap(), Resumed::Applied);
     }
 }

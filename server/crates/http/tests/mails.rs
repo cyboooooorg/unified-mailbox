@@ -576,6 +576,20 @@ async fn marking_a_mail_tells_an_unknown_one_from_a_mailbox_out_of_reach() {
     assert_eq!(h.mails.now(id).unwrap().is_read, Some(false));
 }
 
+/// The job, once it is not running any more.
+async fn ended(h: &Harness, token: &str, job: i64) -> serde_json::Value {
+    let mut answer = json!(null);
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+        let res = send_auth(&h.router, "GET", &format!("/api/v1/jobs/{job}"), token).await;
+        answer = json(res).await;
+        if answer["status"] != "running" {
+            break;
+        }
+    }
+    answer
+}
+
 #[tokio::test]
 async fn marking_several_mails_answers_with_a_job_that_runs() {
     let (h, provider, id, token) = one_mail().await;
@@ -584,15 +598,7 @@ async fn marking_several_mails_answers_with_a_job_that_runs() {
     let res = send_body(&h, "POST", &format!("{MAILS}/read"), &token, body).await;
     assert_eq!(res.status(), 202);
     let job = json(res).await["job_id"].as_i64().unwrap();
-    let mut answer = json!(null);
-    for _ in 0..100 {
-        tokio::task::yield_now().await;
-        let res = send_auth(&h.router, "GET", &format!("/api/v1/jobs/{job}"), &token).await;
-        answer = json(res).await;
-        if answer["status"] != "running" {
-            break;
-        }
-    }
+    let answer = ended(&h, &token, job).await;
     assert_eq!(answer["kind"], "mails_read");
     assert_eq!([&answer["done"], &answer["failed"]], [2, 1]);
     assert_eq!(provider.calls(), ["set_read m1 false"]);
@@ -617,6 +623,128 @@ async fn marking_several_mails_takes_one_to_a_thousand() {
 async fn marking_requires_a_token() {
     let h = harness();
     for (method, uri) in [("PUT", "/7/read"), ("POST", "/read")] {
+        let res = send(&h.router, method, &format!("{MAILS}{uri}")).await;
+        assert_eq!(res.status(), 401, "{uri}");
+    }
+}
+
+async fn job_of(res: axum::response::Response) -> i64 {
+    assert_eq!(res.status(), 202);
+    json(res).await["job_id"].as_i64().unwrap()
+}
+
+#[tokio::test]
+async fn moving_mails_answers_with_a_job_that_is_undone_once() {
+    let (h, provider, id, token) = one_mail().await;
+    let body = json!({"ids": [id.get(), 999], "to": "trash"});
+    let moved = job_of(send_body(&h, "POST", &format!("{MAILS}/move"), &token, body).await).await;
+    let answer = ended(&h, &token, moved).await;
+    assert_eq!(answer["kind"], "mails_move");
+    assert_eq!([&answer["done"], &answer["failed"]], [2, 1]);
+    assert_eq!(answer["counters"], json!({"moved": 1}));
+    assert_eq!(h.mails.now(id).unwrap().location, Location::Trash);
+    assert_eq!(h.mails.audit()[0].actor.label.as_deref(), Some("Phone"));
+
+    let undo = format!("{MAILS}/moves/{moved}/undo");
+    let job = job_of(send_auth(&h.router, "POST", &undo, &token).await).await;
+    let answer = ended(&h, &token, job).await;
+    assert_eq!(answer["kind"], "mails_move_undo");
+    assert_eq!(answer["counters"], json!({"moved": 1}));
+    assert_eq!(h.mails.now(id).unwrap().location, Location::Inbox);
+    assert_eq!(
+        provider.calls(),
+        [
+            "move_to m1 Inbox Trash",
+            "locate m1",
+            "move_to m1 Trash Inbox"
+        ]
+    );
+
+    let again = send_auth(&h.router, "POST", &undo, &token).await;
+    assert_eq!(again.status(), 409);
+    assert_eq!(json(again).await["error"]["code"], "move_already_undone");
+    // An undo is not a move to undo.
+    for job in [job, 999] {
+        let undo = format!("{MAILS}/moves/{job}/undo");
+        let res = send_auth(&h.router, "POST", &undo, &token).await;
+        assert_eq!(res.status(), 404);
+        assert_eq!(json(res).await["error"]["code"], "not_found");
+    }
+}
+
+#[tokio::test]
+async fn each_target_has_its_name_and_no_other() {
+    for (to, location, status) in [
+        ("archive", Location::Archive, 202),
+        ("junk", Location::Junk, 202),
+        ("trash", Location::Trash, 202),
+        // Already there.
+        ("inbox", Location::Inbox, 202),
+        ("sent", Location::Inbox, 422),
+        ("folder", Location::Inbox, 422),
+        ("delete", Location::Inbox, 422),
+    ] {
+        let (h, _, id, token) = one_mail().await;
+        let body = json!({"ids": [id.get()], "to": to});
+        let res = send_body(&h, "POST", &format!("{MAILS}/move"), &token, body).await;
+        assert_eq!(res.status(), status, "{to}");
+        if status == 202 {
+            let job = job_of(res).await;
+            ended(&h, &token, job).await;
+        }
+        assert_eq!(h.mails.now(id).unwrap().location, location, "{to}");
+    }
+}
+
+#[tokio::test]
+async fn moving_takes_one_to_a_thousand_mails() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    for (count, status) in [(0, 422), (1, 202), (1000, 202), (1001, 422)] {
+        let ids: Vec<i64> = (1..=count).collect();
+        let body = json!({"ids": ids, "to": "archive"});
+        let res = send_body(&h, "POST", &format!("{MAILS}/move"), &token, body).await;
+        assert_eq!(res.status(), status, "{count}");
+    }
+}
+
+#[tokio::test]
+async fn archiving_a_sender_says_how_many_then_does_it() {
+    let (h, _, id, token) = one_mail().await;
+    let sender = EmailAddress::parse("news@example.test").unwrap();
+    h.mails
+        .edit(id, |mail, _| mail.meta.sender = Some(sender.clone()));
+    let uri = format!("{MAILS}/archive-sender");
+    let count = async || {
+        let uri = format!("{uri}?sender={}", sender.as_str());
+        json(send_auth(&h.router, "GET", &uri, &token).await).await
+    };
+    assert_eq!(count().await, json!({"count": 1}));
+    let body = json!({"sender": sender.as_str()});
+    let job = job_of(send_body(&h, "POST", &uri, &token, body).await).await;
+    let answer = ended(&h, &token, job).await;
+    assert_eq!(answer["kind"], "mails_move");
+    assert_eq!(answer["counters"], json!({"moved": 1}));
+    assert_eq!(h.mails.now(id).unwrap().location, Location::Archive);
+    assert_eq!(count().await, json!({"count": 0}));
+
+    for bad in ["", "nobody"] {
+        let res = send_auth(&h.router, "GET", &format!("{uri}?sender={bad}"), &token).await;
+        assert_eq!(res.status(), 422, "{bad}");
+        let res = send_body(&h, "POST", &uri, &token, json!({"sender": bad})).await;
+        assert_eq!(res.status(), 422, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn moving_requires_a_token() {
+    let h = harness();
+    for (method, uri) in [
+        ("POST", "/move"),
+        ("POST", "/moves/1/undo"),
+        ("GET", "/archive-sender?sender=a@example.test"),
+        ("POST", "/archive-sender"),
+    ] {
         let res = send(&h.router, method, &format!("{MAILS}{uri}")).await;
         assert_eq!(res.status(), 401, "{uri}");
     }

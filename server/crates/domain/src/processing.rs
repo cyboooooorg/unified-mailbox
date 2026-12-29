@@ -54,6 +54,8 @@ coded_enum! {
         CategoryChange => "category_change",
         /// The user marked mails read or unread.
         MarkRead => "mark_read",
+        /// The user moved mails, or took it back.
+        Move => "move",
     }
 }
 
@@ -76,7 +78,8 @@ impl ActionOrigin {
             | ActionOrigin::LabelSync
             | ActionOrigin::LockPush
             | ActionOrigin::CategoryChange
-            | ActionOrigin::MarkRead => true,
+            | ActionOrigin::MarkRead
+            | ActionOrigin::Move => true,
         }
     }
 }

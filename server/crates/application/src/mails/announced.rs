@@ -55,6 +55,10 @@ impl MailRepository for AnnouncedMails {
         self.inner.pending(account, now).await
     }
 
+    async fn pending_mail(&self, id: MailId) -> Result<Option<PendingMail>, RepositoryError> {
+        self.inner.pending_mail(id).await
+    }
+
     async fn insert(
         &self,
         mail: NewMail,

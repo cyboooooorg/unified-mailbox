@@ -1410,6 +1410,142 @@
         }
       }
     },
+    "/api/v1/mails/archive-sender": {
+      "get": {
+        "summary": "Counts the mails of a sender that archiving them all would take.",
+        "description": "Those in the inbox of any account, whatever their age, but the locked\nones and those missing from their mailbox.",
+        "operationId": "count_sender_to_archive",
+        "parameters": [
+          {
+            "name": "sender",
+            "in": "query",
+            "description": "One address, whatever its case.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The count",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArchivableDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Not an address",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Archives the mails of a sender that are in the inbox, in a `mails_move`\njob that can be undone like any other.",
+        "operationId": "archive_sender",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ArchiveSenderDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Job started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobStartedDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Body is not JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed body, or not an address",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/mails/counts": {
       "get": {
         "summary": "Counts the mails that `GET /mails` lists for the same filters, on every\npage (`before` and `limit` change nothing), and by tag.",
@@ -1609,6 +1745,166 @@
           },
           "422": {
             "description": "As for `GET /mails`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mails/move": {
+      "post": {
+        "summary": "Moves mails, in a `mails_move` job.",
+        "description": "The job counts what became of them: `moved`, `skipped` (already there, in\nthe trash unless the inbox is asked for, or sent by the user) and\n`failed` (refused, out of reach, or no longer stored; not tried again).\nWhat Claude had planned for these mails is dropped. Applies in dry-run\nmode and to locked mails too.",
+        "operationId": "move_mails",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveMailsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Job started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobStartedDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Body is not JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed body, no mail, or more than 1,000",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mails/moves/{job_id}/undo": {
+      "post": {
+        "summary": "Puts back the mails a `mails_move` job moved, in a `mails_move_undo` job.",
+        "description": "Once per job, running or not: the mails it has not reached stay where\nthey are. A mail moved since is left alone (`skipped`).",
+        "operationId": "undo_move",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "description": "The `mails_move` job",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Job started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobStartedDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not a job that moves mails, or one forgotten (30 days)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Already undone (`move_already_undone`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed id",
             "content": {
               "application/json": {
                 "schema": {
@@ -3398,6 +3694,32 @@
           "mailbox"
         ]
       },
+      "ArchivableDto": {
+        "type": "object",
+        "description": "The mails \"archive all\" would take now.",
+        "required": [
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ArchiveSenderDto": {
+        "type": "object",
+        "required": [
+          "sender"
+        ],
+        "properties": {
+          "sender": {
+            "type": "string",
+            "description": "One address, whatever its case."
+          }
+        }
+      },
       "AuditActionDto": {
         "type": "string",
         "description": "What was done.",
@@ -3800,6 +4122,7 @@
           "confirmation_required",
           "formatted_view_refused",
           "mail_missing",
+          "move_already_undone",
           "internal"
         ]
       },
@@ -4912,6 +5235,38 @@
             "$ref": "#/components/schemas/ModeDto"
           }
         }
+      },
+      "MoveMailsRequest": {
+        "type": "object",
+        "required": [
+          "ids",
+          "to"
+        ],
+        "properties": {
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "1 to 1,000 mails.",
+            "maxItems": 1000,
+            "minItems": 1
+          },
+          "to": {
+            "$ref": "#/components/schemas/MoveTargetDto"
+          }
+        }
+      },
+      "MoveTargetDto": {
+        "type": "string",
+        "description": "Where the user may send mails.",
+        "enum": [
+          "archive",
+          "inbox",
+          "junk",
+          "trash"
+        ]
       },
       "PairingCodeDto": {
         "type": "object",

@@ -305,11 +305,13 @@ mod tests {
         .unwrap();
         // Forget the last migration so the next open runs it again: the
         // check only follows a start that applied a migration. Undo what
-        // 0028 adds first: it cannot run twice.
-        sqlx::query("DROP TABLE waiting_mails")
-            .execute(&mut *conn)
-            .await
-            .unwrap();
+        // 0030 adds first: it cannot run twice.
+        for table in ["mail_moves", "move_jobs"] {
+            sqlx::query(&format!("DROP TABLE {table}"))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
         sqlx::query(
             "DELETE FROM _sqlx_migrations WHERE version = (SELECT max(version) FROM _sqlx_migrations)",
         )

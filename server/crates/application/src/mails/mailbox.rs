@@ -1,8 +1,10 @@
 //! Reaching the mailbox of an account for something the user asked.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use domain::AccountId;
+use domain::{AccountId, MailId};
+use futures_util::future::try_join_all;
 use ports::{CredentialsError, MailProvider, MailProviderError, Refused, RepositoryError};
 
 use super::apply::ends_pass;
@@ -30,6 +32,55 @@ impl From<RepositoryError> for MailboxError {
     fn from(error: RepositoryError) -> Self {
         MailboxError::Repository(error)
     }
+}
+
+/// Mails of one account that may find the mailbox out of reach, in a row,
+/// before a job leaves its other mails: one failure may be the mail's own,
+/// and each costs a timeout when the server is down.
+pub(crate) const UNREACHABLE_IN_A_ROW: u32 = 3;
+
+/// Runs `step` on each mail, the accounts side by side and the mails of one
+/// account in turn. A mailbox that cannot be opened, must be reconnected,
+/// asks to wait or was out of reach [`UNREACHABLE_IN_A_ROW`] times is not
+/// called any more: `step` gets `None` for its mails left. Only a storage
+/// error stops the run.
+pub(crate) async fn for_each<F, Fut>(
+    deps: &Deps,
+    mails: Vec<(AccountId, MailId)>,
+    step: F,
+) -> Result<(), RepositoryError>
+where
+    F: Fn(Option<Arc<dyn MailProvider>>, MailId) -> Fut + Sync,
+    Fut: Future<Output = Result<(), MailboxError>> + Send,
+{
+    let mut accounts: BTreeMap<i64, Vec<MailId>> = BTreeMap::new();
+    for (account, id) in mails {
+        accounts.entry(account.get()).or_default().push(id);
+    }
+    let step = &step;
+    try_join_all(accounts.into_iter().map(|(account, ids)| async move {
+        let mut provider = match open(deps, AccountId::new(account)).await {
+            Ok(provider) => Some(provider),
+            Err(MailboxError::Repository(error)) => return Err(error),
+            Err(_) => None,
+        };
+        let mut unreachable = 0;
+        for id in ids {
+            match step(provider.clone(), id).await {
+                Err(MailboxError::Unavailable { over }) => {
+                    unreachable += 1;
+                    if over || unreachable == UNREACHABLE_IN_A_ROW {
+                        provider = None;
+                    }
+                }
+                Err(MailboxError::Repository(error)) => return Err(error),
+                Ok(()) | Err(_) => unreachable = 0,
+            }
+        }
+        Ok(())
+    }))
+    .await?;
+    Ok(())
 }
 
 /// Opens the mailbox of `account`.

@@ -89,6 +89,9 @@ environment variable.
 - 0024 adds `resync.label_blocked_mail`, `resync.label_blocked_passes`
   (see Resync state) and `mails.lock_tries` (#191). No backfill: no
   mail counts as refused.
+- 0030 adds `move_jobs` and `mail_moves` (see Moves), the first tables that
+  reference `mails` and `jobs`: a migration that rebuilds one of those keeps
+  its ids.
 - `build.rs` makes cargo rebuild the crate when a migration file is
   added, since `sqlx::migrate!` does not watch the directory on stable.
 
@@ -268,6 +271,20 @@ environment variable.
   locked_remote)` still hold the expected pair; no audit entry.
 - The audit entry's `actor.detail` is stored in `actor_detail` as a JSON
   object and read back (keys come back sorted).
+
+## Moves
+
+- `impl MoveRepository for Store`: what the user moved by hand, for Undo.
+  `move_jobs` has a row per job (target, `undone_at`), `mail_moves` one per
+  mail (state, and where it was with its former review). They are deleted
+  with their job or their mail.
+- States: `waiting`, `moving`, then `moved`, `skipped` or `failed`; an undo
+  turns `moved` into `undone` and `waiting` into `dropped`. A row still
+  `moving` after a restart is a move nobody recorded: Undo leaves it.
+- `begin` and `begin_undo` set the planned `action` of a pending mail to
+  `none` and write `touched_at`, before the mailbox is called. The tag still
+  to write stays pending.
+- The new place, the row and the audit entry are written in one transaction.
 
 ## Search
 

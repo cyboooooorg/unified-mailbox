@@ -3305,6 +3305,15 @@ struct MailsState {
     after_label_rows: Option<MailsHook>,
     /// Fails the next `remember_rejection` only, once.
     fail_next_remember: Option<RepositoryError>,
+    /// The moves the user asked for, by job.
+    move_jobs: std::collections::HashMap<domain::JobId, MoveJobRow>,
+}
+
+#[derive(Debug)]
+struct MoveJobRow {
+    to: domain::UserMove,
+    undone: bool,
+    mails: std::collections::BTreeMap<i64, (&'static str, Option<ports::MoveOrigin>)>,
 }
 
 /// A change made to [`InMemoryMails`] by a hook, as a concurrent writer
@@ -3326,8 +3335,9 @@ pub struct MailNow {
     pub provider_id: ProviderMailId,
     pub message_key: Option<domain::MessageKey>,
     pub review: Option<domain::Review>,
+    pub review_at: Option<DateTime<Utc>>,
     pub gone_since: Option<DateTime<Utc>>,
-    /// Set by `record_action`, never by `reconcile`.
+    /// Set by `record_action` and by a move, never by `reconcile`.
     pub touched_at: Option<DateTime<Utc>>,
     /// Set by `set_read`.
     pub read_set_at: Option<DateTime<Utc>>,
@@ -3573,6 +3583,213 @@ impl InMemoryMails {
     }
 }
 
+impl MailsState {
+    /// As the SQLite adapter's: drops the planned move, stamps the mail.
+    fn take(&mut self, id: MailId, at: DateTime<Utc>) -> Option<ports::MoveSubject> {
+        for row in &mut self.pending {
+            if row.id == id {
+                row.action = domain::PlannedAction::None;
+            }
+        }
+        let (_, mail, result) = self.rows.iter_mut().find(|(row, _, _)| *row == id)?;
+        if result.is_none() && mail.action_status == Some(domain::ActionStatus::Pending) {
+            mail.action = Some(domain::PlannedAction::None);
+        }
+        let now = self.current.get_mut(&id)?;
+        now.touched_at = Some(at);
+        Some(ports::MoveSubject {
+            id,
+            account: mail.meta.account,
+            provider_id: now.provider_id.clone(),
+            message_key: now.message_key.clone(),
+            subject: mail.meta.subject.clone(),
+            location: now.location.clone(),
+            sent: mail.source == Location::Sent,
+            review: now.review.zip(now.review_at),
+        })
+    }
+
+    fn place(&mut self, id: MailId, done: ports::MoveDone, audit: AuditEntry) {
+        if let Some(now) = self.current.get_mut(&id) {
+            now.location = done.location;
+            now.provider_id = done.provider_id;
+            (now.review, now.review_at) = done.review.unzip();
+            now.touched_at = Some(done.at);
+            now.gone_since = None;
+        }
+        self.audit.push(audit);
+    }
+
+    fn by_account(&self, ids: impl Iterator<Item = i64>) -> Vec<(AccountId, MailId)> {
+        let mut mails: Vec<_> = ids
+            .filter_map(|id| {
+                let row = self.rows.iter().find(|(row, _, _)| row.get() == id)?;
+                Some((row.1.meta.account, row.0))
+            })
+            .collect();
+        mails.sort_by_key(|(account, id)| (account.get(), id.get()));
+        mails
+    }
+}
+
+#[async_trait]
+impl ports::MoveRepository for InMemoryMails {
+    async fn create(
+        &self,
+        job: domain::JobId,
+        to: domain::UserMove,
+        mails: &[MailId],
+    ) -> Result<Vec<(AccountId, MailId)>, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let stored = state.by_account(mails.iter().map(|id| id.get()));
+        let row = MoveJobRow {
+            to,
+            undone: false,
+            mails: stored
+                .iter()
+                .map(|(_, id)| (id.get(), ("waiting", None)))
+                .collect(),
+        };
+        state.move_jobs.insert(job, row);
+        Ok(stored)
+    }
+
+    async fn archivable_from(
+        &self,
+        sender: &domain::EmailAddress,
+    ) -> Result<Vec<MailId>, RepositoryError> {
+        let state = self.0.lock().unwrap();
+        let rows = state.rows.iter().filter(|(id, mail, _)| {
+            let now = &state.current[id];
+            mail.meta
+                .sender
+                .as_ref()
+                .is_some_and(|from| from.as_str().eq_ignore_ascii_case(sender.as_str()))
+                && now.location == Location::Inbox
+                && now.gone_since.is_none()
+                && mail.source != Location::Sent
+                && !state.lock_of(*id, mail).0
+        });
+        Ok(rows.map(|(id, _, _)| *id).collect())
+    }
+
+    async fn begin(
+        &self,
+        job: domain::JobId,
+        id: MailId,
+        at: DateTime<Utc>,
+    ) -> Result<Option<ports::MoveSubject>, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let row = state.move_jobs.get_mut(&job);
+        match row.and_then(|row| row.mails.get_mut(&id.get())) {
+            Some((mail, _)) if *mail == "waiting" => *mail = "moving",
+            _ => return Ok(None),
+        }
+        Ok(state.take(id, at))
+    }
+
+    async fn missed(
+        &self,
+        job: domain::JobId,
+        id: MailId,
+        how: ports::MoveMissed,
+    ) -> Result<(), RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(row) = state.move_jobs.get_mut(&job) {
+            let how = match how {
+                ports::MoveMissed::Skipped => "skipped",
+                ports::MoveMissed::Failed => "failed",
+            };
+            row.mails.insert(id.get(), (how, None));
+        }
+        Ok(())
+    }
+
+    async fn moved(
+        &self,
+        job: domain::JobId,
+        id: MailId,
+        origin: ports::MoveOrigin,
+        done: ports::MoveDone,
+        audit: AuditEntry,
+    ) -> Result<(), RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        state.check_unique(id, &done.provider_id)?;
+        if let Some(row) = state.move_jobs.get_mut(&job) {
+            row.mails.insert(id.get(), ("moved", Some(origin)));
+        }
+        state.place(id, done, audit);
+        Ok(())
+    }
+
+    async fn open_undo(
+        &self,
+        job: domain::JobId,
+        _at: DateTime<Utc>,
+    ) -> Result<ports::UndoOpened, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        let Some(row) = state.move_jobs.get_mut(&job) else {
+            return Ok(ports::UndoOpened::Unknown);
+        };
+        if std::mem::replace(&mut row.undone, true) {
+            return Ok(ports::UndoOpened::AlreadyUndone);
+        }
+        let mut taken = Vec::new();
+        for (id, (mail, _)) in &mut row.mails {
+            match *mail {
+                "waiting" => *mail = "dropped",
+                "moving" | "moved" => taken.push(*id),
+                _ => {}
+            }
+        }
+        Ok(ports::UndoOpened::Opened(
+            state.by_account(taken.into_iter()),
+        ))
+    }
+
+    async fn begin_undo(
+        &self,
+        job: domain::JobId,
+        id: MailId,
+        at: DateTime<Utc>,
+    ) -> Result<Option<(ports::MoveSubject, domain::UserMove, ports::MoveOrigin)>, RepositoryError>
+    {
+        let mut state = self.0.lock().unwrap();
+        let Some(row) = state.move_jobs.get(&job) else {
+            return Ok(None);
+        };
+        let to = row.to;
+        let Some(("moved", Some(origin))) = row.mails.get(&id.get()).cloned() else {
+            return Ok(None);
+        };
+        Ok(state.take(id, at).map(|subject| (subject, to, origin)))
+    }
+
+    async fn undone(
+        &self,
+        job: domain::JobId,
+        id: MailId,
+        done: ports::MoveDone,
+        audit: AuditEntry,
+    ) -> Result<(), RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        state.check_unique(id, &done.provider_id)?;
+        if let Some(row) = state.move_jobs.get_mut(&job)
+            && let Some((mail, _)) = row.mails.get_mut(&id.get())
+        {
+            *mail = "undone";
+        }
+        state.place(id, done, audit);
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl MailRepository for InMemoryMails {
     async fn exists(
@@ -3662,6 +3879,21 @@ impl MailRepository for InMemoryMails {
         Ok(pending)
     }
 
+    async fn pending_mail(&self, id: MailId) -> Result<Option<PendingMail>, RepositoryError> {
+        let account = {
+            let state = self.0.lock().unwrap();
+            let row = state.rows.iter().find(|(row, _, _)| *row == id);
+            row.map(|(_, mail, _)| mail.meta.account)
+        };
+        let all = self
+            .pending(
+                account.unwrap_or(AccountId::new(0)),
+                DateTime::<Utc>::MAX_UTC,
+            )
+            .await?;
+        Ok(all.into_iter().find(|mail| mail.id == id))
+    }
+
     async fn defer_action(
         &self,
         id: MailId,
@@ -3719,6 +3951,7 @@ impl MailRepository for InMemoryMails {
                 provider_id: mail.meta.provider_id.clone(),
                 message_key: mail.message_key.clone(),
                 review: None,
+                review_at: None,
                 gone_since: None,
                 touched_at: None,
                 read_set_at: None,
@@ -3755,7 +3988,9 @@ impl MailRepository for InMemoryMails {
         if let Some(now) = state.current.get_mut(&id) {
             now.location = result.location.clone();
             now.provider_id = result.provider_id.clone();
-            now.review = result.review.or(now.review);
+            if result.review.is_some() {
+                (now.review, now.review_at) = (result.review, Some(result.at));
+            }
             now.touched_at = Some(result.at);
         }
         state.recorded.push((id, result, audit.clone()));

@@ -97,6 +97,45 @@ fn reconcile_row(
     })
 }
 
+/// A pending `mails` row.
+type PendingSqlRow = (
+    i64,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    u32,
+);
+
+/// The columns of [`PendingSqlRow`]; callers append their own conditions.
+const PENDING_COLUMNS: &str = "SELECT id, provider_id, location, folder_path, category, action, \
+     subject, model, message_key, action_attempts FROM mails WHERE action_status = 'pending'";
+
+fn pending_row(
+    (id, provider_id, location, path, category, action, subject, model, key, attempts): PendingSqlRow,
+) -> Result<PendingMail, RepositoryError> {
+    Ok(PendingMail {
+        id: MailId::new(id),
+        provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
+        message_key: key.map(MessageKey::new).transpose().map_err(fail)?,
+        location: Location::from_stored(&location, path.as_deref()).map_err(fail)?,
+        category: category
+            .as_deref()
+            .and_then(|c| TagKey::from_stored(c).ok()),
+        action: action
+            .as_deref()
+            .and_then(PlannedAction::from_code)
+            .ok_or_else(|| RepositoryError("stored pending mail is invalid".into()))?,
+        subject,
+        model,
+        attempts,
+    })
+}
+
 #[async_trait::async_trait]
 impl MailRepository for Store {
     async fn exists(
@@ -141,65 +180,28 @@ impl MailRepository for Store {
         account: AccountId,
         now: DateTime<Utc>,
     ) -> Result<Vec<PendingMail>, RepositoryError> {
-        type Row = (
-            i64,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            String,
-            Option<String>,
-            Option<String>,
-            u32,
-        );
         // Both sides are `to_db` text: the comparison orders instants.
-        let rows: Vec<Row> = sqlx::query_as(
-            "SELECT id, provider_id, location, folder_path, category, action, subject, model, \
-             message_key, action_attempts FROM mails \
-             WHERE account_id = ? AND action_status = 'pending' \
-             AND (action_retry_at IS NULL OR action_retry_at <= ?) ORDER BY id",
-        )
-        .bind(account.get())
-        .bind(to_db(now))
-        .fetch_all(self.read())
-        .await
-        .map_err(fail)?;
-        rows.into_iter()
-            .map(
-                |(
-                    id,
-                    provider_id,
-                    location,
-                    path,
-                    category,
-                    action,
-                    subject,
-                    model,
-                    key,
-                    attempts,
-                )| {
-                    let corrupt = || RepositoryError("stored pending mail is invalid".into());
-                    Ok(PendingMail {
-                        id: MailId::new(id),
-                        provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
-                        message_key: key.map(MessageKey::new).transpose().map_err(fail)?,
-                        location: Location::from_stored(&location, path.as_deref())
-                            .map_err(fail)?,
-                        category: category
-                            .as_deref()
-                            .and_then(|c| TagKey::from_stored(c).ok()),
-                        action: action
-                            .as_deref()
-                            .and_then(PlannedAction::from_code)
-                            .ok_or_else(corrupt)?,
-                        subject,
-                        model,
-                        attempts,
-                    })
-                },
-            )
-            .collect()
+        let sql = format!(
+            "{PENDING_COLUMNS} AND account_id = ? \
+             AND (action_retry_at IS NULL OR action_retry_at <= ?) ORDER BY id"
+        );
+        let rows: Vec<PendingSqlRow> = sqlx::query_as(&sql)
+            .bind(account.get())
+            .bind(to_db(now))
+            .fetch_all(self.read())
+            .await
+            .map_err(fail)?;
+        rows.into_iter().map(pending_row).collect()
+    }
+
+    async fn pending_mail(&self, id: MailId) -> Result<Option<PendingMail>, RepositoryError> {
+        let sql = format!("{PENDING_COLUMNS} AND id = ?");
+        let row: Option<PendingSqlRow> = sqlx::query_as(&sql)
+            .bind(id.get())
+            .fetch_optional(self.read())
+            .await
+            .map_err(fail)?;
+        row.map(pending_row).transpose()
     }
 
     async fn defer_action(

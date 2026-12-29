@@ -3,13 +3,13 @@ use std::time::Duration;
 
 use application::sync::{GetSyncStatus, RequestResync, RequestSync, SetSyncPaused};
 use application::{
-    AddTrustedSender, AuthenticateDevice, ClassifierStatus, ConnectWithPassword, CountMails,
-    CountSenders, CreatePairingCode, CreateTag, DeleteTag, Deps, DeviceIsActive, EffectiveMode,
-    FinishConnect, GetJob, GetLanguage, GetMail, ListAccounts, ListActiveJobs, ListAudit,
-    ListDevices, ListMailFolders, ListMails, ListTags, ListTrustedSenders, MarkManyRead, MarkRead,
-    OpenMailView, PairDevice, ReadMailImage, ReadMailView, ReconnectWithPassword, RemoveAccount,
-    RemoveTrustedSender, RevokeDevice, SetHistory, SetLanguage, SetMode, StartConnect,
-    StartReconnect, SubscribeEvents, UpdateTag,
+    AddTrustedSender, ArchiveSender, AuthenticateDevice, ClassifierStatus, ConnectWithPassword,
+    CountMails, CountSenders, CreatePairingCode, CreateTag, DeleteTag, Deps, DeviceIsActive,
+    EffectiveMode, FinishConnect, GetJob, GetLanguage, GetMail, ListAccounts, ListActiveJobs,
+    ListAudit, ListDevices, ListMailFolders, ListMails, ListTags, ListTrustedSenders, MarkManyRead,
+    MarkRead, MoveMails, OpenMailView, PairDevice, ReadMailImage, ReadMailView,
+    ReconnectWithPassword, RemoveAccount, RemoveTrustedSender, RevokeDevice, SetHistory,
+    SetLanguage, SetMode, StartConnect, StartReconnect, SubscribeEvents, UndoMove, UpdateTag,
 };
 
 /// The use cases the routes call, built once in `app`.
@@ -42,6 +42,9 @@ pub struct AppState {
     pub read_mail_image: Arc<ReadMailImage>,
     pub mark_read: Arc<MarkRead>,
     pub mark_many_read: Arc<MarkManyRead>,
+    pub move_mails: Arc<MoveMails>,
+    pub undo_move: Arc<UndoMove>,
+    pub archive_sender: Arc<ArchiveSender>,
     pub list_mail_folders: Arc<ListMailFolders>,
     pub list_trusted_senders: Arc<ListTrustedSenders>,
     pub add_trusted_sender: Arc<AddTrustedSender>,
@@ -95,6 +98,9 @@ impl AppState {
             read_mail_image: Arc::new(ReadMailImage::new(deps.clone())),
             mark_read: Arc::new(MarkRead::new(deps.clone())),
             mark_many_read: Arc::new(MarkManyRead::new(deps.clone())),
+            move_mails: Arc::new(MoveMails::new(deps.clone())),
+            undo_move: Arc::new(UndoMove::new(deps.clone())),
+            archive_sender: Arc::new(ArchiveSender::new(deps.clone())),
             list_mail_folders: Arc::new(ListMailFolders::new(deps.clone())),
             list_trusted_senders: Arc::new(ListTrustedSenders::new(deps.clone())),
             add_trusted_sender: Arc::new(AddTrustedSender::new(deps.clone())),

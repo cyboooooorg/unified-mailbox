@@ -86,6 +86,10 @@ move whose answer was lost is looked up at once. A mail moved under another
 id is found by its key. **No later try**: the user has been told, and may
 have changed their mind by then.
 
+A pass can list a mail under its new id (Outlook, IMAP) just before the move
+is stored. While a mail is being moved, one with the same `Message-ID` is not
+taken for a new mail.
+
 ## Undo
 
 - It takes back a whole job, once. There is no undo of an undo.
@@ -93,8 +97,9 @@ have changed their mind by then.
 - A mail moved goes back to its place, folder or label included, even from
   the trash. Its former review comes back with its date. **Undoing "spam"
   does not make the sender known**, as it does in Mailbot.
-- A mail that moved since, in the index or in the mailbox, is skipped. The
-  mailbox is asked first where the mail is (`locate`).
+- A mail that moved since is skipped. The mailbox is asked where the mail is
+  (`locate`), not the index, which may be late. An archived Gmail mail reads
+  as being in one of its other labels: that is no move.
 - An undo that fails for some mails says how many. Mailbot always says that
   the action was undone.
 - A folder deleted meanwhile is created again, as in Mailbot. The mailbox is
@@ -128,8 +133,8 @@ afterwards all the same. With no mail to archive, it says so.
 | `POST /api/v1/mails/moves/{job_id}/undo` | | 202 `{job_id}` of the undo |
 
 - One route for one mail or many: Undo needs a job in both cases.
-- Undo answers `not_found` for a job that moved nothing or is unknown, and
-  `conflict` when it was already undone.
+- Undo answers `not_found` for an unknown job or one of another kind, and
+  `move_already_undone` (409) the second time.
 - Job kinds: `mails_move`, `mails_move_undo`. `done`, `failed` and `total` as
   for the other jobs, and the counters `moved` and `skipped`.
 - No new event: `mails_changed` and `job` already say it.
@@ -138,8 +143,8 @@ afterwards all the same. With no mail to archive, it says so.
 
 Table `mail_moves`, one row per mail of a job: the job, the mail, where it
 was (location, folder), its former review and date, the target, and a state:
-`waiting`, `moved`, `skipped`, `failed`, `undone`, `dropped`. All the rows are
-written when the job is created. A row goes with its mail or its job.
+`waiting`, `moving`, `moved`, `skipped`, `failed`, `undone`, `dropped`. All
+the rows are written when the job is created. A row goes with its mail or its job.
 
 ## The screens
 

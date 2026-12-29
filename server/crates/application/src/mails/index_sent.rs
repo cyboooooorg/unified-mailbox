@@ -75,6 +75,12 @@ impl IndexSentMail {
             action: None,
             action_status: None,
         };
+        if deps
+            .sync
+            .is_moving(new.meta.account, new.message_key.as_ref())
+        {
+            return Ok(Indexed::AlreadyKnown);
+        }
         Ok(
             match deps
                 .mails
@@ -183,6 +189,7 @@ mod tests {
             pending: Arc::new(crate::PendingAuthorizations::new()),
             sleeper: FakeSleeper::new(SleepMode::Never),
             mails: mails.clone(),
+            moves: mails.clone(),
             mail_queries: crate::testing::InMemoryMailQueries::new(),
             sanitizer: std::sync::Arc::new(crate::testing::PlainSanitizer),
             remote_images: crate::testing::FakeRemoteImages::new(),

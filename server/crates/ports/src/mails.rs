@@ -222,6 +222,11 @@ pub trait MailRepository: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<Vec<PendingMail>, RepositoryError>;
 
+    /// The mail as [`pending`](Self::pending) gives it, deferred or not;
+    /// `None` when it is not pending any more. Read again once the lock of
+    /// the mail is held: the user may have moved it since.
+    async fn pending_mail(&self, id: MailId) -> Result<Option<PendingMail>, RepositoryError>;
+
     /// Stores the mail and, in the same transaction, `audit`, whose
     /// `resource_id` the adapter sets to the new id.
     async fn insert(

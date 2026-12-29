@@ -27,6 +27,7 @@ const MESSAGES: Record<ErrorCode, () => string> = {
 	confirmation_required: () => m.error_confirmation_required(),
 	formatted_view_refused: () => m.error_formatted_view_refused(),
 	mail_missing: () => m.error_mail_missing(),
+	move_already_undone: () => m.error_move_already_undone(),
 	internal: () => m.error_internal()
 };
 

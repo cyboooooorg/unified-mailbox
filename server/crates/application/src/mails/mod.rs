@@ -2,6 +2,7 @@
 //! what the user does with the others.
 
 mod announced;
+mod announced_moves;
 pub(crate) mod apply;
 mod count_mails;
 mod count_senders;
@@ -13,12 +14,14 @@ mod list_mail_folders;
 mod list_mails;
 mod mailbox;
 mod mark_read;
+mod move_mails;
 mod open_view;
 mod process_mail;
 mod remote_loads;
 mod views;
 
 pub use announced::*;
+pub use announced_moves::*;
 pub use count_mails::*;
 pub use count_senders::*;
 pub use get_mail::*;
@@ -27,6 +30,17 @@ pub use index_sent::*;
 pub use list_mail_folders::*;
 pub use list_mails::*;
 pub use mark_read::*;
+pub use move_mails::*;
 pub use open_view::*;
 pub use process_mail::*;
 pub use views::*;
+
+use domain::{JobId, JobStatus};
+use futures_util::future::BoxFuture;
+
+/// A job on mails, stored: `work` runs it to its end and must be spawned
+/// by the caller.
+pub struct MailJob {
+    pub job_id: JobId,
+    pub work: BoxFuture<'static, JobStatus>,
+}

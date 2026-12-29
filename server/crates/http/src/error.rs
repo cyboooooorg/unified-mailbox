@@ -45,6 +45,8 @@ pub enum ErrorCode {
     FormattedViewRefused,
     /// The mailbox no longer has the mail; its text is still here.
     MailMissing,
+    /// The move was undone before.
+    MoveAlreadyUndone,
     Internal,
 }
 
@@ -72,7 +74,8 @@ impl ErrorCode {
             | ErrorCode::AccountExists
             | ErrorCode::AccountRemoving
             | ErrorCode::ConfirmationRequired
-            | ErrorCode::MailMissing => StatusCode::CONFLICT,
+            | ErrorCode::MailMissing
+            | ErrorCode::MoveAlreadyUndone => StatusCode::CONFLICT,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -248,6 +251,19 @@ impl From<application::MarkReadError> for ApiError {
                 ErrorCode::ProviderUnavailable,
                 "the mailbox did not take the change",
             ),
+            E::Repository(e) => e.into(),
+        }
+    }
+}
+
+impl From<application::UndoMoveError> for ApiError {
+    fn from(err: application::UndoMoveError) -> ApiError {
+        use application::UndoMoveError as E;
+        match err {
+            E::NotFound => ApiError::new(ErrorCode::NotFound, "no such move"),
+            E::AlreadyUndone => {
+                ApiError::new(ErrorCode::MoveAlreadyUndone, "the move was already undone")
+            }
             E::Repository(e) => e.into(),
         }
     }
