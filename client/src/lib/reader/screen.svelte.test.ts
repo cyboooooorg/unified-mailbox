@@ -202,6 +202,35 @@ describe('the states', () => {
 		await expect.element(text('This mail has no text.')).toBeVisible();
 	});
 
+	// At 700 px, the way back alone makes the bar.
+	for (const width of [1100, 700]) {
+		it(`keep the title at the same height in ${width} px`, async () => {
+			await browser.viewport(width, 800);
+			/** From the top of the reader to the title. */
+			const height = async (title: string) => {
+				await expect.element(heading()).toHaveTextContent(title);
+				const top = heading().element().getBoundingClientRect().top;
+				return top - document.querySelector('section')!.getBoundingClientRect().top;
+			};
+			const { screen } = await read('facts');
+			const loading = await height('Loading the mail…');
+			await screen.unmount();
+			answer.facts = 'missing';
+			const { screen: missing } = await read();
+			const gone = await height('This mail no longer exists');
+			await missing.unmount();
+			answer.facts = null;
+			const { screen: broken } = await read();
+			const failed = await height('Mail not loaded');
+			await broken.unmount();
+			answer.facts = facts({ subject: 'An invented subject' });
+			await read();
+			await expect.element(button('Archive')).toBeVisible();
+			const ready = await height('An invented subject');
+			expect([loading, gone, failed]).toEqual([ready, ready, ready]);
+		});
+	}
+
 	it('says that a mail no longer exists, with the way back', async () => {
 		answer.facts = 'missing';
 		await read();
