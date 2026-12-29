@@ -287,9 +287,11 @@ describe('the warnings', () => {
 		);
 		expect(shown).toEqual([
 			'ann@example.com must be connected again.',
-			expect.stringMatching(/look(s)? like phishing\.$/),
+			'8 mails look like phishing.',
 			`2 accounts out of reach, sync paused, 1 mail waiting, ${failed} mails not sorted`
 		]);
+		const icons = [...all.element().children].map((line) => line.querySelector('svg')!.classList);
+		expect(icons.map((names) => names.contains('lucide-info'))).toEqual([false, false, true]);
 		const inside = screen.getByRole('link', { name: `${failed} mails could not be sorted.` });
 		expect(inside.elements()).toHaveLength(0);
 		await screen.getByText(/^2 accounts out of reach/).click();
@@ -317,7 +319,9 @@ describe('the warnings', () => {
 		paused = true;
 		waiting = 2;
 		const screen = await render(Page);
-		await screen.getByText(/^sync paused, 2 mails waiting/).click();
+		const line = screen.getByText(/^sync paused, 2 mails waiting/);
+		await line.click();
+		expect(getComputedStyle(line.element(), '::first-letter').textTransform).toBe('uppercase');
 		waiting = 5;
 		tell('sync_changed');
 		await expect.element(screen.getByText('5 mails are waiting to be sorted.')).toBeVisible();
@@ -326,12 +330,19 @@ describe('the warnings', () => {
 
 it('gives the hour of a pause that ends today, until it is over', async () => {
 	fakeClock(new Date(2026, 11, 27, 13, 50));
+	only((mail) => mail.sorted);
 	waiting = 3;
 	pausedUntil = new Date(2026, 11, 27, 14, 0).toISOString();
 	const screen = await render(Page);
 	await expect
 		.element(screen.getByText(/Claude is paused/))
 		.toHaveTextContent('3 mails are waiting to be sorted. Claude is paused until 02:00 PM.');
+	await expect.element(screen.getByText(/Claude is paused/)).toBeVisible();
+	const icon = screen
+		.getByText(/Claude is paused/)
+		.element()
+		.parentElement!.querySelector('svg')!;
+	expect(icon.classList.contains('lucide-info')).toBe(true);
 	vi.advanceTimersByTime(10 * 60_000);
 	await expect.element(screen.getByText(/Claude is paused/)).not.toBeInTheDocument();
 	expect(loads()).toBe(1);

@@ -143,6 +143,11 @@ describe('the warnings', () => {
 		expect(warningsOf(data, now, 'waiting').toKnow).toEqual([{ kind: 'failed', count: 2 }]);
 	});
 
+	it('say nothing under that sentence of a pause that is over', () => {
+		const data = home({ sync: sync({ waiting: 3 }), pausedUntil: '2026-12-28T09:59:00Z' });
+		expect(warningsOf(data, now, 'waiting').toKnow).toEqual([]);
+	});
+
 	it('still say until when Claude is paused under that sentence', () => {
 		const until = '2026-12-28T10:30:00Z';
 		const data = home({ sync: sync({ waiting: 3 }), pausedUntil: until });

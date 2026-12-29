@@ -123,7 +123,10 @@
 					return m.home_warn_short_claude_paused();
 				case 'failed':
 					return one ? m.home_warn_short_failed_one() : m.home_warn_short_failed({ count });
-				default:
+				// Counted above, or never gathered: a new kind does not compile without its words.
+				case 'out_of_reach':
+				case 'reconnect':
+				case 'phishing':
 					return [];
 			}
 		});
