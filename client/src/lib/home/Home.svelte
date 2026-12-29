@@ -225,10 +225,12 @@
 		</section>
 	{/if}
 
-	<a class="row end" href="/statistics">
-		<span class="grow">{m.statistics_title()}</span>
-		<ChevronRight size={17} aria-hidden="true" />
-	</a>
+	{#if data.accounts.length > 0}
+		<a class="row end" href="/statistics">
+			<span class="grow">{m.statistics_title()}</span>
+			<ChevronRight size={17} aria-hidden="true" />
+		</a>
+	{/if}
 {:else if !failed}
 	<p class="mute" role="status">{m.home_loading()}</p>
 {/if}
