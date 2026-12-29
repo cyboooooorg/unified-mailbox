@@ -676,6 +676,7 @@
 		});
 	}
 	/** What the server has of the mails whose corrections wait for their answer. */
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- never read by the template
 	const correcting = new Map<number, { stored: Choice; waiting: number }>();
 	/** `was`: what the server has, as far as the screen knows. `false` when it refused. */
 	async function sendCorrection(

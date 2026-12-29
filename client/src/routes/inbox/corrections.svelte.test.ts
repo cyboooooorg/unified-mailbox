@@ -491,6 +491,21 @@ describe('the key of the tags', () => {
 		expect(browser.getByRole('menuitemradio').elements()).toHaveLength(0);
 	});
 
+	it('does not open them again on the next mail after Back on a phone', async () => {
+		await browser.viewport(390, 800);
+		app.arrive('');
+		await render(Page);
+		await row(0).click();
+		await filed().click();
+		await expect.element(tag('Important')).toBeVisible();
+		app.back();
+		await expect.element(tag('Important')).not.toBeInTheDocument();
+		await row(1).click();
+		await expect.element(filed()).toHaveAccessibleName('Personal: change the tag');
+		await new Promise((done) => setTimeout(done, 100));
+		expect(browser.getByRole('menuitemradio').elements()).toHaveLength(0);
+	});
+
 	it('does nothing without an open mail, or with a selection', async () => {
 		app.arrive('');
 		const screen = await render(Page);

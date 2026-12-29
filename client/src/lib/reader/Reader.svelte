@@ -77,11 +77,9 @@
 	const cut = $derived(reader.body === 'document' ? reader.view?.truncated : facts?.text_truncated);
 
 	const correctable = $derived(facts !== null && mayCorrect({ ...facts, gone: reader.gone }));
-	// It belongs to the mail that was open, and to a button that may have left.
+	// Its button leaves with the mail, or when it can no longer be corrected.
 	$effect(() => {
-		void reader.id;
 		if (!correctable) tagOpen = false;
-		return () => (tagOpen = false);
 	});
 
 	let heading = $state<HTMLElement>();
