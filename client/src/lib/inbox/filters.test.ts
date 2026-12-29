@@ -3,6 +3,7 @@ import {
 	chipsOf,
 	folderTree,
 	hidesSpam,
+	isStarting,
 	parseFilters,
 	START,
 	startOfDay,
@@ -194,6 +195,21 @@ describe('the chips', () => {
 		const shown = chip(START, 'spam_hidden').without!;
 		expect(kinds(shown)).toEqual(['place']);
 		expect(hidesSpam({ ...shown, tags: [] })).toBe(false);
+	});
+
+	it('tell those that are there from the start from those the user added', () => {
+		const all = filters({
+			places: ['inbox', 'archive'],
+			folders: [{ account: 3, path: 'Clients' }],
+			states: ['unread'],
+			tags: ['work'],
+			untagged: true,
+			accounts: [2],
+			sender: 'news@example.com',
+			period: { last: '7d' }
+		});
+		const starting = chipsOf(all).filter(isStarting);
+		expect(starting).toMatchObject([{ kind: 'place', place: 'inbox' }, { kind: 'spam_hidden' }]);
 	});
 
 	it('each remove what they say, and nothing else', () => {

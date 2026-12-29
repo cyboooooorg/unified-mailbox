@@ -226,6 +226,10 @@ export type Chip = { without: Filters | null } & (
 	| { kind: 'period'; period: Period }
 );
 
+/** Whether a chip is there from the start: the inbox, and the spam hidden. */
+export const isStarting = (chip: Chip): boolean =>
+	chip.kind === 'spam_hidden' || (chip.kind === 'place' && chip.place === 'inbox');
+
 const drop = <T>(list: T[], item: T): T[] => list.filter((other) => other !== item);
 
 /** Everything that decides the list, always in the same order. */

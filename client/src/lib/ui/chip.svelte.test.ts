@@ -11,10 +11,34 @@ it('is removed by a press anywhere on it', async () => {
 	expect(onremove).toHaveBeenCalledTimes(1);
 });
 
-it('is no button when it cannot be removed', async () => {
+it('is outlined when it is quiet, and still removed by a press', async () => {
+	const onremove = vi.fn();
+	const chip = { removeLabel: 'Remove', onremove };
+	const added = await render(Chip, { ...chip, label: 'Unread' });
+	const filled = getComputedStyle(added.getByRole('button').element());
+	expect(filled.backgroundColor).toBe('rgb(23, 23, 26)');
+	await added.unmount();
+
+	const screen = await render(Chip, { ...chip, label: 'Inbox', quiet: true });
+	const button = screen.getByRole('button');
+	const outlined = getComputedStyle(button.element());
+	expect(outlined.backgroundColor).toBe('rgba(0, 0, 0, 0)');
+	expect(outlined.borderTopColor).toBe('rgb(98, 98, 107)');
+	expect(outlined.color).toBe('rgb(23, 23, 26)');
+	// The cross says that it can go.
+	expect(button.element().querySelector('svg')).not.toBeNull();
+	await button.click();
+	expect(onremove).toHaveBeenCalledOnce();
+});
+
+it('is plain text, not a button, when it cannot be removed', async () => {
 	const screen = await render(Chip, { label: 'Everywhere' });
 	await expect.element(screen.getByText('Everywhere')).toBeVisible();
 	expect(screen.getByRole('button').query()).toBeNull();
+	const text = getComputedStyle(screen.getByText('Everywhere').element().parentElement!);
+	expect(text.backgroundColor).toBe('rgba(0, 0, 0, 0)');
+	expect(text.borderTopColor).toBe('rgba(0, 0, 0, 0)');
+	expect(text.color).toBe('rgb(98, 98, 107)');
 });
 
 it('keeps the name of a checkbox whose label is hidden', async () => {

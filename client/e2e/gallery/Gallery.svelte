@@ -110,6 +110,7 @@
 		<Checkbox label="Work" color="#2f6fd0" checked={false} />
 		<Checkbox label="Select a mail" hideLabel checked={false} />
 		<Chip label="Unread" removeLabel="Remove the filter Unread" onremove={() => {}} />
+		<Chip label="Inbox" removeLabel="Remove the filter Inbox" quiet onremove={() => {}} />
 		<Chip label="Everywhere" />
 	</section>
 

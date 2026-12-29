@@ -199,7 +199,9 @@ navigation.
   `src/lib/inbox/filters.ts` reads it (`parseFilters`), writes it (`toSearch`)
   and makes the query of `GET /api/v1/mails` (`toQuery`). `/inbox` alone is the
   inbox with spam hidden; asking for junk, the spam tag or phishing shows it. A part that cannot be read is ignored, and
-  `date` wins over `from` and `to`.
+  `date` wins over `from` and `to`. A chip shows each filter: outlined for the
+  two that are there from the start (`isStarting`), filled for those the user
+  added, and plain text for "Everywhere", which cannot be removed.
 
   | Parameter                  | Values                                                                          |
   | -------------------------- | ------------------------------------------------------------------------------- |
