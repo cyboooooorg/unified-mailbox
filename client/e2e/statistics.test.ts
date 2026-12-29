@@ -78,6 +78,54 @@ eachBrowser('a day is chosen with the keyboard', async ({ page, expect }) => {
 	expect(await today.getAttribute('aria-pressed')).toBe('false');
 });
 
+eachBrowser('the numbers stay in one column, "archive all" or not', async ({ page, expect }) => {
+	await open(page, 1100);
+	const ends = (section: string) =>
+		page
+			.locator(`section[aria-labelledby="statistics-${section}"] .row b`)
+			.evaluateAll((all) => all.map((one) => Math.round(one.getBoundingClientRect().right)));
+	const [senders, unread] = [await ends('senders'), await ends('unread')];
+	expect(senders.length).toBeGreaterThan(1);
+	expect(unread.length).toBeGreaterThan(0);
+	expect(new Set([...senders, ...unread]).size).toBe(1);
+	// The button is on the line of its number, before it.
+	const row = page.locator('section[aria-labelledby="statistics-senders"] li').first();
+	const button = (await row.getByRole('button').boundingBox())!;
+	const number = (await row.locator('b').boundingBox())!;
+	expect(button.x + button.width).toBeLessThanOrEqual(number.x);
+	expect(Math.abs(button.y + button.height / 2 - number.y - number.height / 2)).toBeLessThan(4);
+});
+
+eachBrowser('a sender keeps room for its name with large text', async ({ page, expect }) => {
+	await open(page, 320);
+	await page.evaluate(() => {
+		document.documentElement.style.fontSize = '200%';
+	});
+	const widths = await page
+		.locator('section[aria-labelledby="statistics-senders"] .grow')
+		.evaluateAll((all) => all.map((one) => one.getBoundingClientRect().width));
+	expect(widths.length).toBeGreaterThan(1);
+	expect(Math.min(...widths)).toBeGreaterThan(100);
+});
+
+for (const width of [360, 1100]) {
+	eachBrowser(`every title is 8 px above its section in ${width} px`, async ({ page, expect }) => {
+		await open(page, width);
+		const gaps = await page.locator('main h2').evaluateAll((all) =>
+			all.map((title) => {
+				const next = title.nextElementSibling!;
+				// What draws the content of the week is the chart, not what holds it.
+				const content = next.querySelector('[role="group"]') ?? next;
+				return Math.round(
+					content.getBoundingClientRect().top - title.getBoundingClientRect().bottom
+				);
+			})
+		);
+		expect(gaps.length).toBeGreaterThan(5);
+		expect(new Set(gaps)).toEqual(new Set([8]));
+	});
+}
+
 for (const width of [320, 1100]) {
 	eachBrowser(`Statistics fits in ${width} px, and twice as large`, async (tools) => {
 		await open(tools.page, width);

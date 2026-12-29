@@ -9,6 +9,14 @@ const CHROME_WINDOWS =
 	'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
 describe('suggestDeviceName', () => {
+	beforeEach(() => locale.set('en'));
+
+	it('answers in the language of the app', () => {
+		locale.set('fr');
+		expect(suggestDeviceName(FIREFOX_LINUX)).toBe('Firefox sur Linux');
+		expect(suggestDeviceName('')).toBe('Navigateur web');
+	});
+
 	it('names Firefox on Linux', () => {
 		expect(suggestDeviceName(FIREFOX_LINUX)).toBe('Firefox on Linux');
 	});
@@ -19,6 +27,10 @@ describe('suggestDeviceName', () => {
 
 	it('names Chrome on Windows, not Safari', () => {
 		expect(suggestDeviceName(CHROME_WINDOWS)).toBe('Chrome on Windows');
+	});
+
+	it('names the browser alone on an unknown system', () => {
+		expect(suggestDeviceName('Firefox/130.0')).toBe('Firefox');
 	});
 
 	it('falls back for an empty or unknown user agent', () => {

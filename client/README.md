@@ -7,7 +7,8 @@ generated from `api/openapi.json`, and the Rust server serves its build (see
 
 Its screens:
 
-- `/pair`: pairing code and device name, the name suggested from the browser.
+- `/pair`: pairing code and device name, the name suggested from the browser, in
+  the language of the app.
 - `/`: Home: what needs attention, what is to be read, what was sorted alone;
   see [Home](#home).
 - `/inbox`: the mails of every account in one list, newest first, with filters,
@@ -170,7 +171,8 @@ navigation.
 - **Senders.** Their address is always shown: a name proves nothing.
 - **Claude.** What the month cost in dollars, or how much of the subscription is
   used, which the server knows only once a mail was sorted since its start.
-- **Archive all**, beside each of the top senders (`ArchiveAll.svelte`): it asks
+- **Archive all**, beside each of the top senders (`ArchiveAll.svelte`), before the
+  number, which stays in the column of the other sections: it asks
   the server for the number of mails in the inbox, then for a confirmation. The
   locked mails stay. It can be undone as any other move.
 - **Freshness.** `createLiveScreen` (`src/lib/status/live.svelte.ts`), shared with

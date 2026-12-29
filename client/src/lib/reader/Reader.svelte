@@ -135,18 +135,17 @@
 {/snippet}
 
 <section aria-labelledby="open-subject">
-	{#if !twoPanes.current || (!narrow.current && facts)}
-		<div class="bar">
-			{#if !twoPanes.current}
-				<Button compact onclick={onclose}>
-					<span class="icon"><ChevronLeft size={19} aria-hidden="true" />{m.reader_back()}</span>
-				</Button>
-			{/if}
-			{#if !narrow.current}
-				<div class="actions">{@render actions()}</div>
-			{/if}
-		</div>
-	{/if}
+	<!-- There before the facts too: the title must not move when they come. -->
+	<div class="bar">
+		{#if !twoPanes.current}
+			<Button compact onclick={onclose}>
+				<span class="icon"><ChevronLeft size={19} aria-hidden="true" />{m.reader_back()}</span>
+			</Button>
+		{/if}
+		{#if !narrow.current}
+			<div class="actions">{@render actions()}</div>
+		{/if}
+	</div>
 
 	<p class="hidden" role="status">{loading ? m.reader_loading() : ''}</p>
 	<h1 id="open-subject" tabindex="-1" bind:this={heading}><bdi>{title}</bdi></h1>
@@ -304,6 +303,10 @@
 		white-space: nowrap;
 	}
 	@media (min-width: 600px) {
+		/* As tall without its buttons. */
+		.bar {
+			min-height: calc(var(--control) + 1rem + 1px);
+		}
 		.tools {
 			position: sticky;
 			z-index: 3;

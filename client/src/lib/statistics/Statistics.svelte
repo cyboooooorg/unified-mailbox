@@ -81,10 +81,10 @@
 				{@render row(m.statistics_phishing(), data.phishing, numbers.phishing)}
 			</ul>
 		</section>
-		<section aria-labelledby="statistics-senders">
+		<section class="narrows" aria-labelledby="statistics-senders">
 			<h2 id="statistics-senders">{m.statistics_senders()}</h2>
 			{#if data.senders.length > 0}
-				<ul>
+				<ul class="senders">
 					{#each data.senders as { address, name, count } (address)}
 						<!-- A name proves nothing: the address is always there. -->
 						{@const shown = withoutBidi(name)}
@@ -132,6 +132,9 @@
 		.wide {
 			grid-column: 1 / -1;
 		}
+	}
+	h2 {
+		margin-bottom: 0.5rem;
 	}
 	.failed {
 		display: flex;
@@ -188,6 +191,45 @@
 	.none,
 	.detail {
 		color: var(--mute);
+	}
+	/* "Archive all" stands before the number, which stays in the column of the other sections. */
+	.senders {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) repeat(3, auto);
+		column-gap: 0.625rem;
+	}
+	.senders > li,
+	.senders .row {
+		display: grid;
+		grid-column: 1 / -1;
+		grid-template-columns: subgrid;
+		column-gap: 0.625rem;
+	}
+	.senders .row {
+		grid-row: 1;
+	}
+	.senders b {
+		grid-column: 3;
+		text-align: right;
+	}
+	.senders > li > :global(button) {
+		grid-row: 1;
+		grid-column: 2;
+	}
+	.narrows {
+		container-type: inline-size;
+	}
+	/* With large text on a phone, the button beside the name would leave it no width. */
+	@container (max-width: 16rem) {
+		.senders > li {
+			row-gap: 0.375rem;
+			padding-bottom: 0.75rem;
+		}
+		.senders > li > :global(button) {
+			grid-row: 2;
+			grid-column: 1 / -1;
+			justify-self: start;
+		}
 	}
 	/* The numbers stay in one column, with or without the arrow of a link. */
 	.none {

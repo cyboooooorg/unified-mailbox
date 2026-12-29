@@ -111,7 +111,6 @@
 	.chart {
 		display: flex;
 		gap: 0.125rem;
-		margin-top: 0.75rem;
 	}
 	@media (min-width: 900px) {
 		.beside {
@@ -191,6 +190,12 @@
 		gap: 0 1rem;
 		min-height: 2.75rem;
 		margin-top: 0.75rem;
+	}
+	/* Beside the chart, not under it. */
+	@media (min-width: 900px) {
+		.shown {
+			margin-top: 0;
+		}
 	}
 	.shown a {
 		display: inline-flex;
