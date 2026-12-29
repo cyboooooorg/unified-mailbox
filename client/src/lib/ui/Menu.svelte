@@ -58,8 +58,12 @@
 			{#snippet child({ props })}
 				{@const one = item.checked === undefined ? {} : { role: 'menuitemradio' }}
 				<div {...props} {...one} aria-checked={item.checked} class="item">
-					{#if item.color}<Tag name={item.label} color={item.color} />{:else}{item.label}{/if}
-					{#if item.checked}<span class="check"><Check size={19} aria-hidden="true" /></span>{/if}
+					{#if item.color}<Tag
+							name={item.label}
+							color={item.color}
+						/>{:else}{item.label}{/if}{#if item.checked}<span class="check">
+							<Check size={19} aria-hidden="true" />
+						</span>{/if}
 				</div>
 			{/snippet}
 		</DropdownMenu.Item>
