@@ -1,10 +1,11 @@
-/** The requests that move and lock mails, and their jobs, for every screen. */
+/** The requests that move and lock mails and mute conversations, and their jobs, for every screen. */
 import { api } from '../api/app';
 import { session } from '../auth/session.svelte';
 import { events } from '../events/hub.svelte';
 import { followJob } from '../status/follow-job';
 import type { Locked } from './locks';
 import type { MoveTarget } from './moves';
+import type { Muted } from './mutes';
 
 async function fetchJob(id: number) {
 	// Nobody left to tell, and a request without a token would undo a new pairing.
@@ -67,4 +68,17 @@ export async function lockMany(ids: number[], locked: boolean): Promise<Locked |
 		waiting: job?.counters?.waiting ?? 0,
 		unsupported: job?.counters?.unsupported ?? 0
 	};
+}
+
+/** Mutes or unmutes the conversation of a mail; `null` when the server refused. */
+export async function muteOne(
+	id: number,
+	muted: boolean
+): Promise<Muted | 'no_conversation' | null> {
+	const { data, error } = await api.PUT('/api/v1/mails/{id}/mute', {
+		params: { path: { id } },
+		body: { muted }
+	});
+	if (data) return { job: data.job_id, archiving: data.archiving };
+	return error?.error.code === 'no_conversation' ? 'no_conversation' : null;
 }

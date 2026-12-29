@@ -94,6 +94,12 @@
 			<dd>{m.reader_lock_text()}</dd>
 		</div>
 	{/if}
+	{#if facts.muted}
+		<div>
+			<dt>{m.reader_conversation()}</dt>
+			<dd>{m.reader_muted_text()}</dd>
+		</div>
+	{/if}
 </dl>
 
 <style>

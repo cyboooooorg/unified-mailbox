@@ -106,6 +106,7 @@ async function read(pending?: 'facts' | 'view') {
 		onclose,
 		onmark,
 		onlock: vi.fn(),
+		onmute: vi.fn(),
 		onmove: () => {},
 		onkey
 	});
@@ -237,8 +238,16 @@ describe('the facts', () => {
 	}
 
 	it('are always in the same order', async () => {
-		await shown({ locked: true });
-		expect(labels()).toEqual(['From', 'Received', 'Filed under', 'Why', 'Summary', 'Lock']);
+		await shown({ locked: true, muted: true });
+		expect(labels()).toEqual([
+			'From',
+			'Received',
+			'Filed under',
+			'Why',
+			'Summary',
+			'Lock',
+			'Conversation'
+		]);
 		expect(fact('From')).toContain('Ann Invented');
 		expect(fact('From')).toContain('ann@example.com');
 		expect(fact('From')).toContain('Verified sender');
@@ -247,6 +256,9 @@ describe('the facts', () => {
 		expect(fact('Why')).toBe('An invented reason.');
 		expect(fact('Summary')).toBe('An invented summary.');
 		expect(fact('Lock')).toBe('No automatic action moves this mail.');
+		expect(fact('Conversation')).toBe(
+			'Muted: its next mails go straight to the archive, without Claude.'
+		);
 		await expect.element(button('Work')).not.toBeInTheDocument();
 	});
 

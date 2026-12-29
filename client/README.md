@@ -197,7 +197,7 @@ navigation.
   | -------------------------- | ------------------------------------------------------------------------------- |
   | `in`                       | `inbox`, `archive`, `junk`, `sent`, `trash`; `everywhere` or `folders` for none |
   | `folder`                   | `<account id>:<path>`, its subfolders included                                  |
-  | `is`                       | `unread`, `locked`, `gone`, `phishing`, `tagged`, `sort_failed`                 |
+  | `is`                       | `unread`, `locked`, `muted`, `gone`, `phishing`, `tagged`, `sort_failed`        |
   | `tag`, `untagged`          | the key of a tag; `1` for mails without a tag                                   |
   | `account`                  | an account id                                                                   |
   | `sender`                   | one exact address                                                               |
@@ -238,9 +238,19 @@ navigation.
   the mailbox answers: a message says when the mailbox does not have it yet, or
   cannot store it. The padlock comes back as it was only when the server refuses.
   Under the "Locked" filter an unlocked mail leaves, unless it is open.
+- **Muting.** "Mute the conversation" or "Unmute the conversation" is in the "…"
+  menu of the open mail only: a selection has no conversation, and the key does
+  nothing with one. The server archives what the conversation has in the inbox
+  and answers with those mails and their job, which `list.move` then follows as
+  a move of its own. The bell shows at once on the mail, and on the others once
+  the server has answered; the client does not know which mails make a
+  conversation, so those that were not archived follow at the next refresh. Undo
+  unmutes first, then puts the mails back, and says which of the two failed.
+  Unmuting has no Undo: muting again would archive mails put back in the inbox.
+  The "Muted" filter, with the place "Everywhere", finds them again.
 - **Keyboard.** `j`, `k`, the arrows, `Enter`, `o`, `x`, `u`, `e` (archive), `#`
-  or `Delete` (trash), `!` (spam), `i` (inbox), `v` (lock), `z` (undo), `Escape` and `?`
-  work while the focus is in the list, which has one stop for Tab. From the open
+  or `Delete` (trash), `!` (spam), `i` (inbox), `v` (lock), `m`
+  (mute the conversation), `z` (undo), `Escape` and `?` work while the focus is in the list, which has one stop for Tab. From the open
   mail, all but `Enter`, `o` and `x` work too; the arrows scroll it. They
   work as well once a press on the text of the mail has left the focus nowhere,
   but not from a field, a menu or a panel. `j` from a mail that the list does not

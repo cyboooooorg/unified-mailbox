@@ -7,7 +7,15 @@ export type MailQuery = NonNullable<operations['list_mails']['parameters']['quer
 export const PLACES = ['inbox', 'archive', 'junk', 'sent', 'trash'] as const;
 export type Place = (typeof PLACES)[number];
 
-export const STATES = ['unread', 'locked', 'gone', 'phishing', 'tagged', 'sort_failed'] as const;
+export const STATES = [
+	'unread',
+	'locked',
+	'muted',
+	'gone',
+	'phishing',
+	'tagged',
+	'sort_failed'
+] as const;
 export type MailState = (typeof STATES)[number];
 
 /** Whole days of the device, today included. */

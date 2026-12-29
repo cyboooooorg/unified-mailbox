@@ -409,5 +409,20 @@
 	"lock_still_there": "Your mailbox cannot remove its lock: only the app is unlocked.",
 	"lock_failed_one": "The lock could not be changed: the mail is as it was.",
 	"lock_failed": "{count} mails could not be locked or unlocked.",
-	"shortcuts_lock": "Lock or unlock"
+	"shortcuts_lock": "Lock or unlock",
+	"mail_muted": "Muted",
+	"filters_muted": "Muted",
+	"reader_conversation": "Conversation",
+	"reader_muted_text": "Muted: its next mails go straight to the archive, without Claude.",
+	"mute_mute": "Mute the conversation",
+	"mute_unmute": "Unmute the conversation",
+	"mute_done_none": "Conversation muted. Its next mails will be archived.",
+	"mute_done_one": "Conversation muted. 1 mail archived.",
+	"mute_done": "Conversation muted. {count} mails archived.",
+	"mute_failed_one": "1 mail could not be archived. The conversation is still muted.",
+	"mute_failed": "{count} mails could not be archived. The conversation is still muted.",
+	"mute_unmuted": "Conversation unmuted. Its next mails will be sorted as usual.",
+	"mute_refused": "The conversation could not be muted.",
+	"mute_undo_refused": "The conversation could not be unmuted.",
+	"shortcuts_mute": "Mute or unmute the conversation"
 }
