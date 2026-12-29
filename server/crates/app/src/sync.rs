@@ -448,6 +448,7 @@ pub(crate) mod tests {
             sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
             mails: application::testing::InMemoryMails::new(),
             moves: application::testing::InMemoryMails::new(),
+            corrections: application::testing::InMemoryMails::new(),
             mail_queries: application::testing::InMemoryMailQueries::new(),
             sanitizer: std::sync::Arc::new(application::testing::PlainSanitizer),
             remote_images: application::testing::FakeRemoteImages::new(),

@@ -3330,6 +3330,11 @@ struct MailsState {
     /// The moves the user asked for, by job.
     move_jobs: std::collections::HashMap<domain::JobId, MoveJobRow>,
     muted: std::collections::HashSet<(AccountId, domain::ThreadId)>,
+    corrections: std::collections::HashMap<MailId, domain::Correction>,
+    /// The phishing flags the user set or cleared.
+    phishing: std::collections::HashMap<MailId, bool>,
+    /// Tags deleted while the mailbox answers.
+    deleted_tags: std::collections::HashSet<domain::TagKey>,
     /// Mutes a conversation right before the next insert, once.
     mute_before_insert: Option<(AccountId, domain::ThreadId)>,
 }
@@ -3596,6 +3601,19 @@ impl InMemoryMails {
         self.0.lock().unwrap().mute_before_insert = Some((account, thread));
     }
 
+    /// Deletes a tag for the next `correct_tag`, as a user doing so while
+    /// the mailbox answers.
+    pub fn delete_tag_before_correction(&self, tag: domain::TagKey) {
+        self.0.lock().unwrap().deleted_tags.insert(tag);
+    }
+
+    /// What a stored mail is sorted into now.
+    pub fn sorting(&self, id: MailId) -> domain::Sorting {
+        let state = self.0.lock().unwrap();
+        let row = state.rows.iter().find(|(row, _, _)| *row == id);
+        state.sorting_of(id, &row.expect("stored").1)
+    }
+
     /// Changes a stored row in place: its insert and its current state.
     pub fn edit(&self, id: MailId, edit: impl FnOnce(&mut NewMail, &mut MailNow)) {
         let mut state = self.0.lock().unwrap();
@@ -3652,6 +3670,40 @@ impl InMemoryMails {
 }
 
 impl MailsState {
+    fn sorting_of(&self, id: MailId, mail: &NewMail) -> domain::Sorting {
+        let classified = mail.classification.as_ref().is_some_and(|c| c.is_phishing);
+        domain::Sorting {
+            category: mail.category.clone(),
+            is_phishing: self.phishing.get(&id).copied().unwrap_or(classified),
+            correction: self.corrections.get(&id).cloned(),
+        }
+    }
+
+    /// As the SQLite adapter's: drops the move Claude planned, not the one of
+    /// a mute. With `labelled`, its tag is written too.
+    fn drop_claude_action(&mut self, id: MailId, labelled: bool) {
+        use domain::{ActionOrigin::ClaudeDecision, ActionStatus, PlannedAction};
+        let ours = |row: &PendingMail| row.id == id && row.origin == ClaudeDecision;
+        if labelled {
+            self.pending.retain(|row| !ours(row));
+        }
+        for row in self.pending.iter_mut().filter(|row| ours(row)) {
+            row.action = PlannedAction::None;
+        }
+        for (row, mail, result) in &mut self.rows {
+            if *row == id
+                && result.is_none()
+                && mail.action_status == Some(ActionStatus::Pending)
+                && mail.action_origin == ClaudeDecision
+            {
+                mail.action = Some(PlannedAction::None);
+                if labelled {
+                    mail.action_status = Some(ActionStatus::Applied);
+                }
+            }
+        }
+    }
+
     /// As the SQLite adapter's: drops the planned move, stamps the mail.
     fn take(&mut self, id: MailId, at: DateTime<Utc>) -> Option<ports::MoveSubject> {
         for row in &mut self.pending {
@@ -3697,6 +3749,133 @@ impl MailsState {
             .collect();
         mails.sort_by_key(|(account, id)| (account.get(), id.get()));
         mails
+    }
+}
+
+#[async_trait]
+impl ports::CorrectionRepository for InMemoryMails {
+    async fn correction_subjects(
+        &self,
+        ids: &[MailId],
+    ) -> Result<Vec<ports::CorrectionSubject>, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let rows = state
+            .rows
+            .iter()
+            .filter(|(id, _, _)| ids.contains(id) && state.current[id].gone_since.is_none());
+        Ok(rows
+            .map(|(id, mail, result)| {
+                let now = &state.current[id];
+                ports::CorrectionSubject {
+                    id: *id,
+                    account: mail.meta.account,
+                    provider_id: now.provider_id.clone(),
+                    message_key: now.message_key.clone(),
+                    subject: mail.meta.subject.clone(),
+                    sent: mail.source == Location::Sent,
+                    sorting: state.sorting_of(*id, mail),
+                    pending: result.is_none()
+                        && mail.action_status == Some(domain::ActionStatus::Pending),
+                }
+            })
+            .collect())
+    }
+
+    async fn correct_tag(
+        &self,
+        id: MailId,
+        tag: Option<&domain::TagKey>,
+        is_phishing: Option<bool>,
+        at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<ports::TagCorrected, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let Some((_, mail, _)) = state.rows.iter().find(|(row, _, _)| *row == id) else {
+            return Ok(ports::TagCorrected::MailGone);
+        };
+        if tag.is_some_and(|tag| state.deleted_tags.contains(tag)) {
+            return Ok(ports::TagCorrected::TagRefused);
+        }
+        let before = state.sorting_of(id, mail);
+        let Some(after) = before.choose(tag, is_phishing, at) else {
+            return Ok(ports::TagCorrected::TagRefused);
+        };
+        state.drop_claude_action(id, true);
+        for (row, mail, _) in &mut state.rows {
+            if *row == id {
+                mail.category = after.category.clone();
+            }
+        }
+        state.phishing.insert(id, after.is_phishing);
+        match &after.correction {
+            Some(correction) => state.corrections.insert(id, correction.clone()),
+            None => state.corrections.remove(&id),
+        };
+        state.current.get_mut(&id).expect("stored").touched_at = Some(at);
+        let changes = before.changes(&after);
+        if !changes.is_empty() {
+            state.audit.push(audit.changes(changes));
+        }
+        Ok(ports::TagCorrected::Over(before))
+    }
+
+    async fn flag_phishing(
+        &self,
+        id: MailId,
+        phishing: bool,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let row = state.rows.iter().find(|(row, _, _)| *row == id);
+        if row.is_none_or(|(_, mail, _)| state.sorting_of(id, mail).is_phishing == phishing) {
+            return Ok(false);
+        }
+        state.phishing.insert(id, phishing);
+        state.drop_claude_action(id, false);
+        state.audit.push(audit);
+        Ok(true)
+    }
+
+    async fn confirm_spam(
+        &self,
+        mails: Vec<(MailId, AuditEntry)>,
+        confirmed: bool,
+        at: DateTime<Utc>,
+    ) -> Result<Vec<MailId>, RepositoryError> {
+        use domain::Review::Confirmed;
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let mut changed = Vec::new();
+        for (id, entry) in mails {
+            let row = state.rows.iter().find(|(row, _, _)| *row == id);
+            let Some(sent) = row.map(|(_, mail, _)| mail.source == Location::Sent) else {
+                continue;
+            };
+            let now = state.current.get_mut(&id).expect("stored");
+            if now.location != Location::Junk
+                || now.gone_since.is_some()
+                || sent
+                || (now.review == Some(Confirmed)) == confirmed
+            {
+                continue;
+            }
+            (now.review, now.review_at) = confirmed.then_some((Confirmed, at)).unzip();
+            state.drop_claude_action(id, false);
+            state.audit.push(entry);
+            changed.push(id);
+        }
+        Ok(changed)
     }
 }
 

@@ -220,6 +220,10 @@ async fn main() -> ExitCode {
             store.clone(),
             Arc::new(system::NotifyWaker(mails_changed.clone())),
         )),
+        corrections: Arc::new(application::AnnouncedCorrections::new(
+            store.clone(),
+            Arc::new(system::NotifyWaker(mails_changed.clone())),
+        )),
         mail_queries: store.clone(),
         sanitizer: Arc::new(mail_html::HtmlSanitizer::new()),
         remote_images,
@@ -726,6 +730,7 @@ mod tests {
             sleeper: application::testing::FakeSleeper::new(application::testing::SleepMode::Never),
             mails: application::testing::InMemoryMails::new(),
             moves: application::testing::InMemoryMails::new(),
+            corrections: application::testing::InMemoryMails::new(),
             mail_queries: application::testing::InMemoryMailQueries::new(),
             sanitizer: std::sync::Arc::new(application::testing::PlainSanitizer),
             remote_images: application::testing::FakeRemoteImages::new(),

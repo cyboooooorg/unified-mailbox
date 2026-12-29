@@ -1422,3 +1422,51 @@ async fn migration_0032_gives_the_actions_to_claude_and_keeps_the_audit() {
     assert_eq!(count(store.read(), "audit").await, 3);
     store.close().await;
 }
+
+#[tokio::test]
+async fn migration_0033_corrects_no_mail_and_keeps_the_audit() {
+    let dir = tempfile::TempDir::new().unwrap();
+    database_at_version(&dir, 32).await;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(crate::store::config(&dir).database)
+        .foreign_keys(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let a = account(&pool, "gmail", "bob@example.test").await.unwrap();
+    mail(&pool, a, &[("category", "'work'")]).await.unwrap();
+    let audit = |action: &str| {
+        format!(
+            "INSERT INTO audit (at, actor, resource, resource_id, action) \
+             VALUES ('2026-12-29T09:00:00.000Z', 'system', 'mail', '1', '{action}')"
+        )
+    };
+    exec(&pool, &audit("locked")).await.unwrap();
+    assert!(exec(&pool, &audit("corrected")).await.is_err());
+    pool.close().await;
+
+    let store = crate::store::Store::open(crate::store::config(&dir))
+        .await
+        .unwrap();
+    let corrected = "SELECT COUNT(*) FROM mails \
+                     WHERE corrected_at IS NOT NULL OR corrected_from IS NOT NULL";
+    let corrected: i64 = sqlx::query_scalar(corrected)
+        .fetch_one(store.read())
+        .await
+        .unwrap();
+    assert_eq!(corrected, 0);
+    let actions = [
+        "corrected",
+        "phishing_flagged",
+        "phishing_cleared",
+        "spam_confirmed",
+        "spam_unconfirmed",
+    ];
+    for action in actions {
+        exec(store.write(), &audit(action)).await.unwrap();
+    }
+    assert_eq!(count(store.read(), "audit").await, 6);
+    store.close().await;
+}

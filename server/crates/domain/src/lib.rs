@@ -10,6 +10,7 @@
 //! - [`mail`]: mail metadata and where a mail sits ([`Location`]).
 //! - [`tag`]: tags with a stable key derived once from the name.
 //! - [`classification`]: what the classifier says about a mail.
+//! - [`correction`]: [`Sorting`], what the user's own choice of a tag stores.
 //! - [`device`]: paired devices, device names and pairing codes.
 //! - [`job`]: jobs, their kind, status and progress.
 //! - [`event`]: [`Event`], what the server pushes to the clients.
@@ -56,6 +57,7 @@ pub mod budget;
 pub mod classification;
 pub mod connect;
 pub mod content_id;
+pub mod correction;
 pub mod decision;
 pub mod device;
 pub mod dmarc;
@@ -86,6 +88,7 @@ pub use budget::*;
 pub use classification::*;
 pub use connect::*;
 pub use content_id::*;
+pub use correction::*;
 pub use decision::*;
 pub use device::*;
 pub use event::*;

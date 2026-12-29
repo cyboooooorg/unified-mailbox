@@ -188,13 +188,20 @@ impl TagRepository for Store {
                 return Ok(TagDeleted::MoveToMissing);
             }
         }
-        let refiled = sqlx::query("UPDATE mails SET category = ? WHERE category = ?")
-            .bind(move_to.map(TagKey::as_str))
-            .bind(key.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(fail)?
-            .rows_affected();
+        let refiled = sqlx::query(
+            // A mail that finds its first category again is no longer
+            // corrected.
+            "UPDATE mails SET category = ?1, \
+             corrected_at = CASE WHEN corrected_from IS ?1 THEN NULL ELSE corrected_at END, \
+             corrected_from = CASE WHEN corrected_from IS ?1 THEN NULL ELSE corrected_from END \
+             WHERE category = ?2",
+        )
+        .bind(move_to.map(TagKey::as_str))
+        .bind(key.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(fail)?
+        .rows_affected();
         let details = Details::new()
             .with("move_to", move_to.map(TagKey::as_str))
             .with("mails_refiled", refiled);

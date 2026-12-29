@@ -305,11 +305,13 @@ mod tests {
         .unwrap();
         // Forget the last migration so the next open runs it again: the
         // check only follows a start that applied a migration. Undo what
-        // 0032 adds first: it cannot run twice.
-        sqlx::query("ALTER TABLE mails DROP COLUMN action_origin")
-            .execute(&mut *conn)
-            .await
-            .unwrap();
+        // 0033 adds first: it cannot run twice.
+        for column in ["corrected_from", "corrected_at"] {
+            sqlx::query(&format!("ALTER TABLE mails DROP COLUMN {column}"))
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
         sqlx::query(
             "DELETE FROM _sqlx_migrations WHERE version = (SELECT max(version) FROM _sqlx_migrations)",
         )

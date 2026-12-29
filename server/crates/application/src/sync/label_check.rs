@@ -1007,7 +1007,12 @@ impl<'a> Run<'a> {
             }
             let provider_ids: Vec<ProviderMailId> =
                 group.iter().map(|(_, id, _)| id.clone()).collect();
-            match self.provider.set_tag_many(&provider_ids, key).await {
+            let written = self.provider.set_tag_many(&provider_ids, key).await;
+            // Even after an error: part of the group may be written.
+            for (id, _, _) in &group {
+                self.follow_correction(*id, key).await?;
+            }
+            match written {
                 Ok(()) => {
                     for (_, _, replace) in &group {
                         self.count_written(*replace);
@@ -1041,6 +1046,7 @@ impl<'a> Run<'a> {
                     return Ok(Step::Cut);
                 }
                 // The retry can last minutes: read the row again.
+                let _held = self.deps.sync.mail(*id).await;
                 let Some(target) = self.deps.mails.label_target(*id).await? else {
                     continue;
                 };
@@ -1060,6 +1066,30 @@ impl<'a> Run<'a> {
         }
         self.buffer.remove(key);
         Ok(Step::Next)
+    }
+
+    /// Writes the tag of the mail `id` again when the user corrected it while
+    /// its group took the label of `key`: the mailbox may have written `key`
+    /// last. The locks of the whole group are not held during that call,
+    /// which can last minutes: the user would wait. A failure is left to the
+    /// next synchronisation of the labels.
+    async fn follow_correction(&self, id: MailId, key: &TagKey) -> Result<(), RepositoryError> {
+        let _held = self.deps.sync.mail(id).await;
+        let Some(target) = self.deps.mails.label_target(id).await? else {
+            return Ok(());
+        };
+        let tag = match &target.category {
+            Some(Category::Tag(tag)) => Some(tag),
+            Some(Category::Unknown) | None => None,
+        };
+        let touched = target.touched_at.is_some_and(|at| at >= self.listed_at);
+        if target.gone || !touched || tag == Some(key) {
+            return Ok(());
+        }
+        if let Err(error) = self.provider.set_tag(&target.provider_id, tag).await {
+            warn!(mail = %id, %error, "sync: a corrected tag was not written again");
+        }
+        Ok(())
     }
 
     /// Whether the last blocked pass stopped at the mail `id`.
@@ -1114,6 +1144,7 @@ impl<'a> Run<'a> {
     /// says so; the check stored the category itself, so no listing bound
     /// applies.
     async fn label(&mut self, id: MailId, key: &TagKey) -> Result<Step, RepositoryError> {
+        let _held = self.deps.sync.mail(id).await;
         let Some(target) = self.deps.mails.label_target(id).await? else {
             return Ok(Step::Next);
         };
@@ -3514,6 +3545,86 @@ pub(crate) mod tests {
                 ..LabelCounts::default()
             }
         );
+    }
+
+    /// The user files the mail `id` under `perso`: what became of it, `None`
+    /// when it waits for the lock of the mail.
+    fn correct(deps: &crate::Deps, id: MailId) -> Option<bool> {
+        use futures_util::FutureExt;
+        let correct = crate::CorrectTag::new(deps.clone());
+        let actor = Actor::system(domain::SystemTask::Cli);
+        let asked = correct.execute(id, Some("perso"), None, &actor);
+        asked.now_or_never().map(|answer| answer.is_ok())
+    }
+
+    #[tokio::test]
+    async fn a_tag_corrected_while_its_group_is_written_stays() {
+        // Before the mailbox writes the group, then after; the group
+        // refused, too.
+        for (before, refused) in [(true, false), (false, false), (true, true), (false, true)] {
+            let f = checking().await;
+            let one = stored(&f, "m1", tagged("work"), None).await;
+            stored(&f, "m2", tagged("work"), None).await;
+            if refused {
+                f.provider.fail_on("set_tag_many", failed());
+            }
+            let deps = f.deps.clone();
+            let hook = Box::new(move || assert_eq!(correct(&deps, one), Some(true)));
+            if before {
+                *f.hooked.before_tag_many.lock().unwrap() = Some(hook);
+            } else {
+                *f.hooked.after_tag_many.lock().unwrap() = Some(hook);
+            }
+            done(&f, false).await;
+            let case = format!("before {before}, refused {refused}");
+            assert_eq!(category(&f, one), tagged("perso"), "{case}");
+            assert_eq!(box_label(&f, "m1").as_deref(), Some("perso"), "{case}");
+            assert_eq!(box_label(&f, "m2").as_deref(), Some("work"), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_group_the_user_left_alone_is_written_once() {
+        let f = checking().await;
+        stored(&f, "m1", tagged("work"), None).await;
+        done(&f, false).await;
+        assert_eq!(batches(&f), ["set_tag_many work m1"]);
+        assert!(singles(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_correction_waits_for_the_tag_of_its_mail_alone() {
+        // In the retry of a refused group, and after a classification.
+        for classified in [false, true] {
+            let f = checking().await;
+            let sorted = if classified { None } else { tagged("work") };
+            let id = stored(&f, "m1", sorted, None).await;
+            if classified {
+                f.classifier.push(answer("work"));
+            } else {
+                f.provider.fail_on("set_tag_many", failed());
+            }
+            let deps = f.deps.clone();
+            *f.hooked.before_tag.lock().unwrap() =
+                Some(Box::new(move || assert_eq!(correct(&deps, id), None)));
+            done(&f, classified).await;
+            assert!(f.hooked.before_tag.lock().unwrap().is_none());
+            assert_eq!(box_label(&f, "m1").as_deref(), Some("work"));
+            assert_eq!(correct(&f.deps, id), Some(true));
+            assert_eq!(box_label(&f, "m1").as_deref(), Some("perso"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listing_older_than_the_correction_does_not_replace_its_tag() {
+        let f = checking().await;
+        let id = stored(&f, "m1", tagged("work"), Some("news")).await;
+        let deps = f.deps.clone();
+        *f.hooked.after_tagged.lock().unwrap() =
+            Some(Box::new(move || assert_eq!(correct(&deps, id), Some(true))));
+        done_sync(&f, false).await;
+        assert_eq!(category(&f, id), tagged("perso"));
+        assert_eq!(box_label(&f, "m1").as_deref(), Some("perso"));
     }
 
     #[tokio::test]

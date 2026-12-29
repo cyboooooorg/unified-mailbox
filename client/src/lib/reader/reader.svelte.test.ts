@@ -19,6 +19,7 @@ const facts = (over: Partial<Facts> = {}): Facts => ({
 	locked: false,
 	muted: false,
 	gone: false,
+	spam_confirmed: false,
 	gone_since: null,
 	summary: null,
 	reason: null,
@@ -26,6 +27,7 @@ const facts = (over: Partial<Facts> = {}): Facts => ({
 	text: 'Invented text',
 	text_truncated: false,
 	formatted: true,
+	corrected: null,
 	...over
 });
 

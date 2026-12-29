@@ -4,6 +4,7 @@
 mod accounts;
 mod audit;
 mod classifier_spend;
+mod corrections;
 mod devices;
 #[cfg(test)]
 mod fts_tests;

@@ -157,6 +157,9 @@ Its mails take another tag, or none, as today. The correction stays, with the
 first tag as it was. When the new tag is that first one, the correction ends.
 A first tag deleted since is shown as "a deleted tag".
 
+A mail left without a tag this way can be sorted again by a full resync, by
+Claude or from the mailbox. It is then no longer corrected, as in Mailbot.
+
 ## Differences with Mailbot
 
 | Case | Mailbot | Here |

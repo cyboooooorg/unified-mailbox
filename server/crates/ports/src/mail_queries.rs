@@ -114,6 +114,8 @@ pub struct MailSummary {
     /// Its conversation is muted.
     pub muted: bool,
     pub gone: bool,
+    /// In the junk, and the user said that it is spam.
+    pub spam_confirmed: bool,
     pub summary: Option<String>,
     /// The start of the text, at most [`PREVIEW_MAX_CHARS`] characters.
     pub preview: String,
@@ -134,6 +136,17 @@ pub struct MailDetail {
     /// First seen in the junk folder.
     pub seen_in_junk: bool,
     pub review: Option<Review>,
+    /// `None` when the user did not correct its tag.
+    pub corrected: Option<Corrected>,
+}
+
+/// What a corrected mail was sorted into before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Corrected {
+    /// `None` when it had no tag.
+    pub from: Option<TagKey>,
+    /// Claude had chosen that tag; the mailbox held it otherwise.
+    pub by_claude: bool,
 }
 
 /// A page of the list: newest first, then the highest id.

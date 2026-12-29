@@ -118,6 +118,11 @@ const IS_KNOWN: &str = "SELECT EXISTS (
     SELECT 1 FROM mails WHERE sender = ?1 COLLATE NOCASE AND review = 'rescued'
       AND NOT (account_id IS ?2 AND provider_id IS ?3)
       AND account_id NOT IN (SELECT id FROM accounts WHERE removing_at IS NOT NULL))
+  OR EXISTS (
+    SELECT 1 FROM mails WHERE sender = ?1 COLLATE NOCASE AND corrected_from = 'spam'
+      AND category IS NOT 'spam' AND is_phishing = 0 AND review IS NOT 'confirmed'
+      AND NOT (account_id IS ?2 AND provider_id IS ?3)
+      AND account_id NOT IN (SELECT id FROM accounts WHERE removing_at IS NOT NULL))
   OR (SELECT count(*) FROM mails WHERE sender = ?1 COLLATE NOCASE
       AND dmarc_passed = 1 AND category IS NOT NULL
       AND category NOT IN ('spam', 'unknown') AND is_phishing = 0

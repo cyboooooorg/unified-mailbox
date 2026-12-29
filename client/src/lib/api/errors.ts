@@ -29,6 +29,8 @@ const MESSAGES: Record<ErrorCode, () => string> = {
 	mail_missing: () => m.error_mail_missing(),
 	move_already_undone: () => m.error_move_already_undone(),
 	no_conversation: () => m.error_no_conversation(),
+	mail_sent: () => m.error_mail_sent(),
+	unknown_tag: () => m.error_unknown_tag(),
 	internal: () => m.error_internal()
 };
 

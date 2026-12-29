@@ -232,6 +232,7 @@ mod tests {
             sleeper: FakeSleeper::new(SleepMode::Never),
             mails: mails.clone(),
             moves: mails.clone(),
+            corrections: mails.clone(),
             mail_queries: crate::testing::InMemoryMailQueries::new(),
             sanitizer: std::sync::Arc::new(crate::testing::PlainSanitizer),
             remote_images: crate::testing::FakeRemoteImages::new(),

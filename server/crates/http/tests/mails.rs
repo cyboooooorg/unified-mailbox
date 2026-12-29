@@ -32,6 +32,7 @@ fn summary() -> MailSummary {
         locked: true,
         muted: true,
         gone: false,
+        spam_confirmed: false,
         summary: Some("A summary".into()),
         preview: "Hello Alice".into(),
     }
@@ -386,6 +387,7 @@ async fn a_mail_carries_every_field() {
                 "locked": true,
                 "muted": true,
                 "gone": false,
+                "spam_confirmed": false,
                 "summary": "A summary",
                 "preview": "Hello Alice"
             }],
@@ -403,6 +405,7 @@ fn mail_detail() -> MailDetail {
         gone_since: Some(at(0)),
         text: Some("Hello Alice".into()),
         seen_in_junk: false,
+        corrected: None,
         review: None,
     }
 }
@@ -434,13 +437,15 @@ async fn one_mail_is_read_with_its_facts_and_its_text() {
             "locked": true,
             "muted": true,
             "gone": false,
+            "spam_confirmed": false,
             "summary": "A summary",
             "authenticated": true,
             "reason": "A reason",
             "gone_since": "2026-12-08T09:00:00Z",
             "text": "Hello Alice",
             "text_truncated": false,
-            "formatted": true
+            "formatted": true,
+            "corrected": null
         })
     );
 }
@@ -777,6 +782,157 @@ async fn muting_needs_a_mail_with_a_conversation() {
     }
     let res = send(&h.router, "PUT", &format!("{MAILS}/1/mute")).await;
     assert_eq!(res.status(), 401);
+}
+
+#[tokio::test]
+async fn a_corrected_and_confirmed_mail_says_so() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let spam = TagKey::from_stored("spam").unwrap();
+    for (id, from, by_claude, expected) in [
+        (
+            7,
+            Some(spam),
+            true,
+            json!({"from": "spam", "by_claude": true}),
+        ),
+        (8, None, false, json!({"from": null, "by_claude": false})),
+    ] {
+        h.mail_queries.add_detail(MailDetail {
+            mail: MailSummary {
+                id: MailId::new(id),
+                spam_confirmed: true,
+                ..summary()
+            },
+            corrected: Some(ports::Corrected { from, by_claude }),
+            ..mail_detail()
+        });
+        let uri = format!("{MAILS}/{id}");
+        let body = json(send_auth(&h.router, "GET", &uri, &token).await).await;
+        assert_eq!(body["corrected"], expected);
+        assert_eq!(body["spam_confirmed"], true);
+    }
+}
+
+#[tokio::test]
+async fn correcting_a_tag_answers_with_what_undoes_it() {
+    let (h, provider, id, token) = one_mail().await;
+    let uri = format!("{MAILS}/{}/tag", id.get());
+    let first = h.mails.sorting(id);
+    let tag = application::tag_of(&first).map(|key| key.as_str().to_owned());
+    let before = json!({"tag": tag, "is_phishing": first.is_phishing});
+    let res = send_body(&h, "PUT", &uri, &token, json!({"tag": "spam"})).await;
+    assert_eq!(res.status(), 200);
+    let answer = json(res).await;
+    assert_eq!(answer, json!({"before": before}));
+    assert_eq!(provider.tags("m1"), ["spam"]);
+    assert_eq!(h.mails.audit()[0].actor.label.as_deref(), Some("Phone"));
+
+    let undo = answer["before"].clone();
+    let res = send_body(&h, "PUT", &uri, &token, undo).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(h.mails.sorting(id), first);
+}
+
+#[tokio::test]
+async fn a_refused_correction_says_why() {
+    let (h, provider, id, token) = one_mail().await;
+    let tag = async |id: i64, body: serde_json::Value| {
+        let uri = format!("{MAILS}/{id}/tag");
+        let res = send_body(&h, "PUT", &uri, &token, body).await;
+        (
+            res.status().as_u16(),
+            json(res).await["error"]["code"].clone(),
+        )
+    };
+    let id = id.get();
+    // Without `tag`, nothing says that no tag is asked for.
+    for body in [json!({}), json!({"is_phishing": true}), json!({"tag": 1})] {
+        assert_eq!(tag(id, body).await, (422, json!("invalid_request")));
+    }
+    for name in ["unknown", "", "deleted"] {
+        let refused = tag(id, json!({"tag": name})).await;
+        assert_eq!(refused, (422, json!("unknown_tag")), "{name}");
+    }
+    assert_eq!(
+        tag(999, json!({"tag": "spam"})).await,
+        (404, json!("not_found"))
+    );
+    for error in [
+        ports::MailProviderError::Rejected {
+            detail: "invented".to_owned(),
+        },
+        ports::MailProviderError::Unavailable {
+            detail: "invented".to_owned(),
+            retry_at: None,
+        },
+    ] {
+        provider.fail_on("set_tag", error);
+        let refused = tag(id, json!({"tag": "spam"})).await;
+        assert_eq!(refused, (503, json!("provider_unavailable")));
+    }
+    let mail = MailId::new(id);
+    h.mails.edit(mail, |mail, _| mail.source = Location::Sent);
+    assert_eq!(
+        tag(id, json!({"tag": "spam"})).await,
+        (409, json!("mail_sent"))
+    );
+    assert!(h.mails.audit().is_empty());
+}
+
+#[tokio::test]
+async fn phishing_is_flagged_then_cleared() {
+    let (h, provider, id, token) = one_mail().await;
+    let flag = async |id: i64, phishing: bool| {
+        let uri = format!("{MAILS}/{id}/phishing");
+        let body = json!({"phishing": phishing});
+        send_body(&h, "PUT", &uri, &token, body).await.status()
+    };
+    for phishing in [true, false] {
+        assert_eq!(flag(id.get(), phishing).await, 204);
+        assert_eq!(h.mails.sorting(id).is_phishing, phishing);
+    }
+    assert_eq!(flag(999, true).await, 404);
+    assert!(provider.calls().is_empty());
+}
+
+#[tokio::test]
+async fn confirming_spam_names_the_mails_that_changed() {
+    let (h, _, id, token) = one_mail().await;
+    let uri = format!("{MAILS}/confirm-spam");
+    let confirm = async |ids: serde_json::Value, confirmed: bool| {
+        let body = json!({"ids": ids, "confirmed": confirmed});
+        send_body(&h, "POST", &uri, &token, body).await
+    };
+    let id = id.get();
+    // In the inbox: left alone.
+    let none = json!({"changed": []});
+    assert_eq!(json(confirm(json!([id]), true).await).await, none);
+    h.mails
+        .edit(MailId::new(id), |_, now| now.location = Location::Junk);
+    for confirmed in [true, false] {
+        let res = confirm(json!([id, 999]), confirmed).await;
+        assert_eq!(res.status(), 200);
+        assert_eq!(json(res).await, json!({"changed": [id]}));
+    }
+    let many: Vec<i64> = (1..=1_001).collect();
+    assert_eq!(confirm(json!(many[..1_000]), true).await.status(), 200);
+    for ids in [json!([]), json!(many)] {
+        assert_eq!(confirm(ids, true).await.status(), 422);
+    }
+}
+
+#[tokio::test]
+async fn corrections_need_a_token() {
+    let h = harness();
+    for (method, path) in [
+        ("PUT", "1/tag"),
+        ("PUT", "1/phishing"),
+        ("POST", "confirm-spam"),
+    ] {
+        let res = send(&h.router, method, &format!("{MAILS}/{path}")).await;
+        assert_eq!(res.status(), 401, "{path}");
+    }
 }
 
 async fn job_of(res: axum::response::Response) -> i64 {

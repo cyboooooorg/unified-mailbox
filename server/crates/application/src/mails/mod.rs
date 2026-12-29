@@ -2,8 +2,10 @@
 //! what the user does with the others.
 
 mod announced;
+mod announced_corrections;
 mod announced_moves;
 pub(crate) mod apply;
+mod corrections;
 mod count_mails;
 mod count_senders;
 mod get_mail;
@@ -23,7 +25,9 @@ mod remote_loads;
 mod views;
 
 pub use announced::*;
+pub use announced_corrections::*;
 pub use announced_moves::*;
+pub use corrections::*;
 pub use count_mails::*;
 pub use count_senders::*;
 pub use get_mail::*;

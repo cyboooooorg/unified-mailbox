@@ -247,6 +247,7 @@ fn harness_full(
             sleeper: Arc::new(TokioSleeper),
             mails: mails.clone(),
             moves: mails.clone(),
+            corrections: mails.clone(),
             mail_queries: mail_queries.clone(),
             sanitizer: Arc::new(mail_html::HtmlSanitizer::new()),
             remote_images: remote.clone(),
@@ -503,6 +504,7 @@ pub async fn html_mailbox() -> HtmlMailbox {
             locked: false,
             muted: false,
             gone: false,
+            spam_confirmed: false,
             summary: None,
             preview: String::new(),
         },
@@ -511,6 +513,7 @@ pub async fn html_mailbox() -> HtmlMailbox {
         gone_since: None,
         text: None,
         seen_in_junk: false,
+        corrected: None,
         review: None,
     });
     HtmlMailbox {

@@ -1555,6 +1555,85 @@
         }
       }
     },
+    "/api/v1/mails/confirm-spam": {
+      "post": {
+        "summary": "Confirms that mails of the junk are spam, or takes it back.",
+        "description": "They stay in the junk, and nothing changes in their mailbox. A mail\noutside the junk, unknown, missing from its mailbox, sent by the user or\nalready so is left alone.",
+        "operationId": "confirm_spam",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmSpamRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The mails that changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpamConfirmedDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Body is not JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed body, no mail, or more than 1,000",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/mails/counts": {
       "get": {
         "summary": "Counts the mails that `GET /mails` lists for the same filters, on every\npage (`before` and `limit` change nothing), and by tag.",
@@ -2604,6 +2683,110 @@
         }
       }
     },
+    "/api/v1/mails/{id}/phishing": {
+      "put": {
+        "summary": "Flags a mail as phishing, or clears the flag.",
+        "description": "Neither its mailbox nor its tag changes. The move Claude had planned for\nit is dropped. A flagged mail may only be shown as text.",
+        "operationId": "flag_phishing",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Mail id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FlagPhishingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Flagged or cleared"
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown mail, or missing from its mailbox",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The user sent the mail (`mail_sent`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Body is not JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/mails/{id}/read": {
       "put": {
         "summary": "Marks a mail read or unread, in its mailbox then here.",
@@ -2697,6 +2880,127 @@
           },
           "503": {
             "description": "The mailbox cannot be reached, must be reconnected, or did not take the change (`provider_unavailable`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mails/{id}/tag": {
+      "put": {
+        "summary": "Changes the tag of a mail.",
+        "description": "In its mailbox, then here; the mail does not move, and the move Claude had\nplanned for it is dropped. A tag other than spam clears the phishing flag.\nOnce corrected away from spam, the later mails of its sender that pass\nDMARC no longer go to the junk. Applies in dry-run mode too.",
+        "operationId": "correct_tag",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Mail id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CorrectTagRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagCorrectedDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown mail, or missing from its mailbox",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The user sent the mail (`mail_sent`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Body is not JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed body, or no such tag for this mail (`unknown_tag`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The mailbox did not take the tag: nothing changed (`provider_unavailable`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -4059,6 +4363,11 @@
           "unlocked",
           "muted",
           "unmuted",
+          "corrected",
+          "phishing_flagged",
+          "phishing_cleared",
+          "spam_confirmed",
+          "spam_unconfirmed",
           "pruned",
           "classification_abandoned"
         ]
@@ -4336,6 +4645,27 @@
           }
         }
       },
+      "ConfirmSpamRequest": {
+        "type": "object",
+        "required": [
+          "ids",
+          "confirmed"
+        ],
+        "properties": {
+          "confirmed": {
+            "type": "boolean",
+            "description": "`false` takes the confirmation back."
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "1 to 1,000 mails."
+          }
+        }
+      },
       "ConnectImapRequest": {
         "allOf": [
           {
@@ -4365,6 +4695,28 @@
         "properties": {
           "provider": {
             "$ref": "#/components/schemas/ProviderDto"
+          }
+        }
+      },
+      "CorrectTagRequest": {
+        "type": "object",
+        "required": [
+          "tag"
+        ],
+        "properties": {
+          "is_phishing": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "To undo a correction: what the phishing flag was. Left out, a tag\nother than spam clears it."
+          },
+          "tag": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The key of the tag. Null puts back no tag, on a mail that had none\nbefore its correction."
           }
         }
       },
@@ -4444,6 +4796,8 @@
           "mail_missing",
           "move_already_undone",
           "no_conversation",
+          "mail_sent",
+          "unknown_tag",
           "internal"
         ]
       },
@@ -4632,6 +4986,18 @@
         "description": "One event of the stream, the JSON of a `data:` line, tagged by `type`.",
         "discriminator": {
           "propertyName": "type"
+        }
+      },
+      "FlagPhishingRequest": {
+        "type": "object",
+        "required": [
+          "phishing"
+        ],
+        "properties": {
+          "phishing": {
+            "type": "boolean",
+            "description": "`false` clears the flag."
+          }
         }
       },
       "HealthDto": {
@@ -5100,13 +5466,15 @@
           "locked",
           "muted",
           "gone",
+          "spam_confirmed",
           "summary",
           "authenticated",
           "reason",
           "gone_since",
           "text",
           "text_truncated",
-          "formatted"
+          "formatted",
+          "corrected"
         ],
         "properties": {
           "account_id": {
@@ -5116,6 +5484,35 @@
           "authenticated": {
             "type": "boolean",
             "description": "The mail passed DMARC."
+          },
+          "corrected": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "description": "What a corrected mail was sorted into before.",
+                "required": [
+                  "from",
+                  "by_claude"
+                ],
+                "properties": {
+                  "by_claude": {
+                    "type": "boolean",
+                    "description": "Claude had chosen that tag; the mailbox held it otherwise."
+                  },
+                  "from": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "The key of its first tag, which may be deleted since; null when it had\nnone."
+                  }
+                }
+              }
+            ],
+            "description": "Null when the user did not correct its tag."
           },
           "folder_path": {
             "type": [
@@ -5202,6 +5599,10 @@
             "type": "boolean",
             "description": "Whether it was sorted, even when no tag came out of it."
           },
+          "spam_confirmed": {
+            "type": "boolean",
+            "description": "In the junk, and confirmed as spam by the user."
+          },
           "subject": {
             "type": "string",
             "description": "May be empty."
@@ -5254,6 +5655,7 @@
           "locked",
           "muted",
           "gone",
+          "spam_confirmed",
           "summary",
           "preview"
         ],
@@ -5331,6 +5733,10 @@
           "sorted": {
             "type": "boolean",
             "description": "Whether it was sorted, even when no tag came out of it."
+          },
+          "spam_confirmed": {
+            "type": "boolean",
+            "description": "In the junk, and confirmed as spam by the user."
           },
           "subject": {
             "type": "string",
@@ -5881,6 +6287,22 @@
           }
         }
       },
+      "SpamConfirmedDto": {
+        "type": "object",
+        "required": [
+          "changed"
+        ],
+        "properties": {
+          "changed": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "The mails that changed: the ones to undo."
+          }
+        }
+      },
       "SyncPausedDto": {
         "type": "object",
         "description": "The pause to set.",
@@ -5924,6 +6346,37 @@
             "format": "int64",
             "description": "The inbox mails found in the mailboxes that are not in the index\nyet, because the classifier is paused or the sync is catching up.\nNo list shows them. `sync_changed` says when it changes.",
             "minimum": 0
+          }
+        }
+      },
+      "TagBeforeDto": {
+        "type": "object",
+        "description": "What a correction replaced: the same body undoes it.",
+        "required": [
+          "tag",
+          "is_phishing"
+        ],
+        "properties": {
+          "is_phishing": {
+            "type": "boolean"
+          },
+          "tag": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Null when the mail had no tag."
+          }
+        }
+      },
+      "TagCorrectedDto": {
+        "type": "object",
+        "required": [
+          "before"
+        ],
+        "properties": {
+          "before": {
+            "$ref": "#/components/schemas/TagBeforeDto"
           }
         }
       },
