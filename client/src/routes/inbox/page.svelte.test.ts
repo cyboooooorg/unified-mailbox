@@ -795,7 +795,9 @@ describe('opening a mail', () => {
 
 	it('leaves Enter to a button of the row', async () => {
 		await reading();
-		const button = document.querySelector('article button') as HTMLButtonElement;
+		const button = document.querySelector<HTMLButtonElement>(
+			'article button[aria-label="Mark as read"]'
+		)!;
 		button.focus();
 		await userEvent.keyboard('{Enter}');
 		expect(address()).toBe('');

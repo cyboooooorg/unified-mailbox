@@ -69,6 +69,7 @@ Run from `client/`:
 - `src/lib/inbox/`: the filters and their address, the list and how it follows
   the server, the row of a mail, the Filters panel, the separator of the two
   panes and the width it keeps.
+- `src/lib/moves/`: the moves of mails: their rules, their jobs, their buttons.
 - `src/lib/reader/`: the open mail: its address, what loads it, its screen.
 - `src/lib/settings/`: one component per section of Settings.
 - `src/lib/api/`: the typed client, the error messages, the generated types.
@@ -169,6 +170,9 @@ navigation.
 - **Senders.** Their address is always shown: a name proves nothing.
 - **Claude.** What the month cost in dollars, or how much of the subscription is
   used, which the server knows only once a mail was sorted since its start.
+- **Archive all**, beside each of the top senders (`ArchiveAll.svelte`): it asks
+  the server for the number of mails in the inbox, then for a confirmation. The
+  locked mails stay. It can be undone as any other move.
 - **Freshness.** `createLiveScreen` (`src/lib/status/live.svelte.ts`), shared with
   Home.
 
@@ -213,9 +217,21 @@ navigation.
 - **Read and unread.** Shown at once, and put back when the mailbox refuses. One
   mail uses `PUT /mails/{id}/read`; a selection is a job, and can be undone for 8
   seconds.
-- **Keyboard.** `j`, `k`, the arrows, `Enter`, `o`, `x`, `u`, `Escape` and `?`
+- **Moving mails.** Archive, trash, junk or back to the inbox: from the row
+  (archive only, on hover or focus), the open mail and a selection.
+  `src/lib/moves/moves.ts` holds the keys, what is said, and which moves apply
+  to a mail (`applies`, the same rule as the server's `UserMove::skips`); a
+  button that applies to none is disabled, never removed. `list.move` shows the
+  move at once: a mail leaves the list when the filters no longer show its new
+  place, or else its row names it. It comes back when the mailbox refuses, and
+  the list is read again when the server cannot say which mails failed. When the
+  open mail leaves, the next one takes its place, or the list in one pane. Undo
+  stays for 8 seconds, and works while the job runs: the server knows where each
+  mail was. More than 1,000 mails go in several jobs, undone together.
+- **Keyboard.** `j`, `k`, the arrows, `Enter`, `o`, `x`, `u`, `e` (archive), `#`
+  or `Delete` (trash), `!` (spam), `i` (inbox), `z` (undo), `Escape` and `?`
   work while the focus is in the list, which has one stop for Tab. From the open
-  mail, `j`, `k`, `u`, `Escape` and `?` work too; the arrows scroll it. They
+  mail, all but `Enter`, `o` and `x` work too; the arrows scroll it. They
   work as well once a press on the text of the mail has left the focus nowhere,
   but not from a field, a menu or a panel. `j` from a mail that the list does not
   show opens its first one. Closing a mail gives the focus to its row, scrolled

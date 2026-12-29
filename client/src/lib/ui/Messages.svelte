@@ -15,12 +15,6 @@
 		const timer = setTimeout(() => messages.hide(), MESSAGE_MS);
 		return () => clearTimeout(timer);
 	});
-
-	function undo() {
-		const action = message?.undo;
-		messages.hide();
-		action?.();
-	}
 </script>
 
 <div role="status">
@@ -43,7 +37,9 @@
 					onfocusout={() => (focused = false)}
 					{@attach () => () => (focused = false)}
 				>
-					<button type="button" onclick={undo}><Undo size={19} />{m.action_undo()}</button>
+					<button type="button" onclick={() => messages.undo()}>
+						<Undo size={19} />{m.action_undo()}
+					</button>
 				</div>
 			{/if}
 		</div>

@@ -11,9 +11,11 @@
 	import MailList from '../../lib/inbox/MailList.svelte';
 	import type { Mail } from '../../lib/inbox/list.svelte';
 	import Splitter from '../../lib/inbox/Splitter.svelte';
+	import { MOVE_KEYS, type Movable, type MoveTarget, type Place } from '../../lib/moves/moves';
 	import { openMail, withMail } from '../../lib/reader/address';
 	import Reader from '../../lib/reader/Reader.svelte';
 	import { createReader } from '../../lib/reader/reader.svelte';
+	import { messages } from '../../lib/ui';
 	import { twoPanes } from '../../lib/ui/width.svelte';
 
 	type Schemas = components['schemas'];
@@ -37,7 +39,8 @@
 			if (!data) return response.status === 404 ? 'missing' : null;
 			// The list knows the choices the server does not have yet.
 			const read = list?.choice(id, since);
-			return read === undefined ? data : { ...data, is_read: read };
+			const known = { ...data, ...list?.placeOf(id, since) };
+			return read === undefined ? known : { ...known, is_read: read };
 		},
 		openView: async (id) => {
 			const { data, response } = await api.POST('/api/v1/mails/{id}/view', {
@@ -55,6 +58,8 @@
 		setRead(id: number, read: boolean): Promise<void>;
 		stamp(): number;
 		choice(id: number, since: number): boolean | undefined;
+		placeOf(id: number, since: number): Place | undefined;
+		act(to: MoveTarget, mail: Movable | undefined): void;
 		names(): { accounts: Schemas['AccountDto'][]; tags: Schemas['TagDto'][] };
 	}>();
 
@@ -92,19 +97,29 @@
 		});
 	});
 
+	const plain = (event: KeyboardEvent) => !(event.ctrlKey || event.metaKey || event.altKey);
+
 	/** After a press on the facts or the text of a mail, the focus is on nothing. */
 	function windowKey(event: KeyboardEvent) {
 		const nowhere = event.target === document.body || event.target === document.documentElement;
-		if (openId !== null && nowhere && !event.defaultPrevented) readerKey(event);
+		if (!nowhere || event.defaultPrevented) return;
+		if (openId !== null) readerKey(event);
+		// The last mail of the list took the focus with it.
+		else if (event.key === 'z' && plain(event) && messages.current?.undo) {
+			event.preventDefault();
+			messages.undo();
+		}
 	}
 
 	/** By the address, so that a link and Back restore it. */
-	function open(mail: Mail, how: 'click' | 'key' | 'move') {
+	function open(mail: Mail, how: 'click' | 'key' | 'move' | 'next') {
 		if (mail.id === openId) {
 			if (how === 'key') focus = true;
 			return;
 		}
-		byKey = how === 'key';
+		// The button pressed leaves with its mail.
+		const inside = pane?.contains(document.activeElement) ?? false;
+		byKey = how === 'key' || (how === 'next' && inside);
 		const first = openId === null;
 		// A fixed app path: there is nothing to resolve against a base.
 		// eslint-disable-next-line svelte/no-navigation-without-resolve
@@ -127,13 +142,20 @@
 		}
 	}
 
-	/** A key from the open mail: `u` acts on it, even when the list does not show it. */
+	/** A key from the open mail: `u` and the moves act on it, even when the list does not show it. */
 	function readerKey(event: KeyboardEvent) {
-		const plain = !(event.ctrlKey || event.metaKey || event.altKey);
-		if (plain && event.key === 'u' && reader.facts) {
+		if (!plain(event) || !reader.facts) return list?.readerKey(event);
+		if (event.key === 'u') {
 			event.preventDefault();
 			if (!reader.gone) void list?.setRead(reader.facts.id, reader.facts.is_read === false);
+		} else if (Object.hasOwn(MOVE_KEYS, event.key)) {
+			event.preventDefault();
+			if (!event.repeat) move(MOVE_KEYS[event.key]);
 		} else list?.readerKey(event);
+	}
+
+	function move(to: MoveTarget) {
+		if (reader.facts) list?.act(to, { ...reader.facts, gone: reader.gone });
 	}
 
 	onMount(() =>
@@ -161,6 +183,9 @@
 			if (openId !== null && ids.includes(openId)) reader.setRead(read);
 		}}
 		onrefused={() => reader.reload()}
+		onplaced={(id: number, place: Place) => {
+			if (id === openId) reader.setPlace(place);
+		}}
 	/>
 	{#if twoPanes.current}
 		<Splitter
@@ -183,6 +208,7 @@
 					tags={names?.tags ?? []}
 					onclose={close}
 					onmark={(read: boolean) => void list?.setRead(openId, read)}
+					onmove={move}
 					onkey={readerKey}
 				/>
 			{:else}

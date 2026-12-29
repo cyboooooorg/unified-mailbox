@@ -22,6 +22,12 @@ function createMessages() {
 		},
 		hide(): void {
 			current = null;
+		},
+		/** Undoes what the message on screen says, as its button. */
+		undo(): void {
+			const action = current?.undo;
+			current = null;
+			action?.();
 		}
 	};
 }

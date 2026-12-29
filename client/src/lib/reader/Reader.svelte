@@ -10,6 +10,9 @@
 	import type { components } from '../api/schema';
 	import { formatDate, formatNumber } from '../i18n/format';
 	import { locale } from '../i18n/locale.svelte';
+	import MoveButton from '../moves/MoveButton.svelte';
+	import MoveMenu from '../moves/MoveMenu.svelte';
+	import type { MoveTarget } from '../moves/moves';
 	import { Button, ErrorMessage, IconButton, messages } from '../ui';
 	import { narrow, twoPanes } from '../ui/width.svelte';
 	import Facts from './Facts.svelte';
@@ -29,11 +32,12 @@
 		onclose: () => void;
 		/** Read or unread: by the button, or after 1.5 s. */
 		onmark: (read: boolean) => void;
+		onmove: (to: MoveTarget) => void;
 		/** A key pressed inside the mail. */
 		onkey: (event: KeyboardEvent) => void;
 	}
 
-	let { reader, focus, onfocused, account, tags, onclose, onmark, onkey }: Props = $props();
+	let { reader, focus, onfocused, account, tags, onclose, onmark, onmove, onkey }: Props = $props();
 
 	const facts = $derived(reader.facts);
 	const title = $derived.by(() => {
@@ -103,12 +107,16 @@
 
 {#snippet actions()}
 	{#if facts}
+		{@const mails = [{ ...facts, gone: reader.gone }]}
+		<MoveButton to="archive" {mails} {onmove} />
 		<IconButton
 			label={unread ? m.inbox_mark_read() : m.inbox_mark_unread()}
 			icon={unread ? MailOpen : MailIcon}
 			disabled={reader.gone}
 			onclick={() => onmark(unread)}
 		/>
+		<MoveButton to="trash" {mails} {onmove} />
+		<MoveMenu {mails} {onmove} />
 	{/if}
 {/snippet}
 

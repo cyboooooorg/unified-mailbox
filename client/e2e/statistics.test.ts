@@ -10,12 +10,12 @@ beforeAll(async () => {
 });
 afterAll(() => app.close());
 
-async function open(page: Page, width: number, path = '/statistics') {
+async function open(page: Page, width: number, path = '/statistics', url = app.url) {
 	await page.addInitScript(() => {
 		localStorage.setItem('unified-mailbox.token', 'invented-token');
 	});
 	await page.setViewportSize({ width, height: 740 });
-	await page.goto(app.url + path);
+	await page.goto(url + path);
 	await page.getByRole('heading', { level: 1 }).waitFor();
 	if (path === '/statistics') await page.getByRole('heading', { level: 2 }).first().waitFor();
 }
@@ -94,10 +94,35 @@ eachBrowser('everything takes 44 px to a finger', async ({ page, expect }) => {
 	const low = await page.locator('main a, main button').evaluateAll((all) =>
 		all
 			.map((one) => {
-				const { width, height } = one.getBoundingClientRect();
+				const { width, height: seen } = one.getBoundingClientRect();
+				// A compact button catches more than what shows.
+				const caught = parseFloat(getComputedStyle(one, '::after').height) || 0;
+				const height = Math.max(seen, caught);
 				return height >= 44 && width >= 44 ? '' : `${one.textContent.trim()} ${width}×${height}`;
 			})
 			.filter(Boolean)
 	);
 	expect(low).toEqual([]);
+});
+
+eachBrowser('"archive all" asks first, then empties the inbox of a sender', async (tools) => {
+	const own = await serve('build');
+	try {
+		const { page, expect, violations } = tools;
+		await open(page, 360, '/statistics', own.url);
+		await expectNothingWider(tools);
+		await page.getByRole('button', { name: /^Archive all: Agence Lumière/ }).click();
+		const dialog = page.getByRole('dialog');
+		const said = (await dialog.innerText()).match(/(\d+) mails in the inbox/)!;
+		await dialog.getByRole('button', { name: 'Archive all' }).click();
+		await page.getByText(`${said[1]} mails archived.`).waitFor();
+		await page.goto(`${own.url}/inbox?in=inbox&spam=shown&sender=sender@example.com`);
+		const left = page.getByRole('article');
+		await left.first().waitFor();
+		// The locked mails stay.
+		expect(await left.count()).toBe(await left.filter({ hasText: 'Locked' }).count());
+		expect(await violations()).toEqual([]);
+	} finally {
+		await own.close();
+	}
 });

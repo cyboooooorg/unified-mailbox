@@ -11,7 +11,6 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { api } from '../api/app';
 	import type { components } from '../api/schema';
-	import { session } from '../auth/session.svelte';
 	import { events } from '../events/hub.svelte';
 	import { formatNumber } from '../i18n/format';
 	import { locale } from '../i18n/locale.svelte';
@@ -25,11 +24,23 @@
 		toSearch,
 		type Filters
 	} from './filters';
-	import { createMailList, isUnread, type Mail } from './list.svelte';
+	import { createMailList, isUnread, type Mail, type Move } from './list.svelte';
 	import MailRow from './MailRow.svelte';
 	import { chipName } from './names';
 	import Shortcuts from './Shortcuts.svelte';
-	import { followJob } from '../status/follow-job';
+	import { jobEnd, moveEnd, startMove, startUndo } from '../moves/jobs';
+	import MoveButton from '../moves/MoveButton.svelte';
+	import MoveMenu from '../moves/MoveMenu.svelte';
+	import {
+		applies,
+		endText,
+		MOVE_KEYS,
+		movedText,
+		undoText,
+		type Movable,
+		type MoveTarget,
+		type Place
+	} from '../moves/moves';
 	import { createReloadSync, type Loaded } from '../status/sync';
 	import { Button, Checkbox, Chip, ErrorMessage, IconButton, messages } from '../ui';
 	import { hovers, narrow, twoPanes } from '../ui/width.svelte';
@@ -40,15 +51,17 @@
 		openId: number | null;
 		/** Out of sight, while a mail takes its place. */
 		hidden: boolean;
-		/** `move`: from the open mail to the next one. */
-		onopen: (mail: Mail, how: 'click' | 'key' | 'move') => void;
+		/** `move`: from the open mail to the next one; `next`: in place of one that left. */
+		onopen: (mail: Mail, how: 'click' | 'key' | 'move' | 'next') => void;
 		onclose: () => void;
 		/** A choice of read or unread, and that the mailbox did not take all of it. */
 		onmarked: (ids: number[], read: boolean) => void;
 		onrefused: () => void;
+		/** Where a mail was sent, or put back. */
+		onplaced: (id: number, place: Place) => void;
 	}
 
-	let { openId, hidden, onopen, onclose, onmarked, onrefused }: Props = $props();
+	let { openId, hidden, onopen, onclose, onmarked, onrefused, onplaced }: Props = $props();
 
 	type Schemas = components['schemas'];
 
@@ -67,13 +80,6 @@
 		async () => (await api.GET('/api/v1/folders')).data ?? null,
 		(state) => (folders = state)
 	);
-
-	async function fetchJob(id: number) {
-		// Nobody left to tell, and a request without a token would undo a new pairing.
-		if (!session.signedIn) return 'gone';
-		const { data, response } = await api.GET('/api/v1/jobs/{id}', { params: { path: { id } } });
-		return data ?? ([401, 404].includes(response.status) ? 'gone' : null);
-	}
 
 	/** What scrolls the list from 900 px; below, the window does. */
 	let pane = $state<HTMLElement>();
@@ -94,9 +100,12 @@
 		markMany: async (ids, read) => {
 			const { data } = await api.POST('/api/v1/mails/read', { body: { ids, read } });
 			if (!data) return null;
-			const job = await followJob(data.job_id, events, fetchJob);
+			const job = await jobEnd(data.job_id);
 			return job?.status === 'succeeded' ? job.failed : 'unknown';
 		},
+		startMove,
+		startUndo,
+		moveEnd,
 		mayRefresh: () => !selecting && atTop()
 	});
 
@@ -306,9 +315,17 @@
 						}
 					: undefined,
 			u: mail ? () => void (selected.size > 0 ? markSelection() : markOne(mail)) : undefined,
+			z: messages.current?.undo ? () => messages.undo() : undefined,
 			Escape: selecting ? leaveSelection : openId !== null ? onclose : undefined,
 			'?': () => (shortcuts = true)
 		};
+		const to = Object.hasOwn(MOVE_KEYS, event.key) ? MOVE_KEYS[event.key] : undefined;
+		if (to) {
+			// Held down, a key would send one mail after another.
+			if (!event.repeat) act(to, mail);
+			event.preventDefault();
+			return;
+		}
 		const action = Object.hasOwn(keys, event.key) ? keys[event.key] : undefined;
 		if (!action) return;
 		event.preventDefault();
@@ -324,6 +341,7 @@
 
 	export const stamp = () => list.stamp();
 	export const choice = (id: number, since: number) => list.choice(id, since);
+	export const placeOf = (id: number, since: number) => list.place(id, since);
 
 	/** A key pressed in the open mail. */
 	export function readerKey(event: KeyboardEvent): void {
@@ -378,6 +396,48 @@
 		}
 	}
 
+	/** Moves the selected mails, otherwise this one, listed or not. */
+	export function act(to: MoveTarget, mail: Movable | undefined): void {
+		const asked = selection.length > 0 ? selection : mail ? [mail] : [];
+		const mails = asked.filter((one) => applies(to, one));
+		if (mails.length === 0) return;
+		const before = list.items;
+		leaveSelection();
+		const move = list.move(mails, to);
+		for (const { id } of mails) onplaced(id, { location: to, folder_path: null });
+		leaveOpenMail(before);
+		void follow(move, mails, to);
+	}
+
+	/** The open mail left the list: the next one takes its place, or the list on a phone. */
+	function leaveOpenMail(before: Mail[]) {
+		const at = before.findIndex((mail) => mail.id === openId);
+		if (at < 0 || indexOf(openId) >= 0) return;
+		const stays = (mail: Mail) => indexOf(mail.id) >= 0;
+		const next = before.slice(at + 1).find(stays) ?? before.slice(0, at).findLast(stays);
+		if (next && twoPanes.current) onopen(next, 'next');
+		else onclose();
+	}
+
+	async function follow(move: Move, mails: Movable[], to: MoveTarget) {
+		const undo = () => void putBack(move, mails);
+		messages.show(movedText(to, mails.length), { undo });
+		const end = await move.ended;
+		const text = endText(to, mails.length, end);
+		if (text === null) return;
+		const some = end.unsure || end.failed < mails.length;
+		messages.show(text, some ? { undo } : {});
+		onrefused();
+	}
+
+	async function putBack(move: Move, mails: Movable[]) {
+		const ended = move.undo();
+		for (const { id, location, folder_path } of mails) onplaced(id, { location, folder_path });
+		const end = await ended;
+		messages.show(undoText(end));
+		if (end.unsure || end.failed > 0) onrefused();
+	}
+
 	async function refresh() {
 		leaveSelection();
 		pane?.scrollTo(0, 0);
@@ -396,7 +456,7 @@
 <div class="list" id="mail-list" bind:this={pane} {hidden} {onfocusin} {onfocusout}>
 	<div class="top">
 		{#if selecting}
-			<div class="bar" role="toolbar" aria-label={m.inbox_select()}>
+			<div class="bar tight" role="toolbar" aria-label={m.inbox_select()}>
 				<Checkbox
 					label={allSelected ? m.inbox_unselect_all() : m.inbox_select_all()}
 					hideLabel
@@ -409,12 +469,19 @@
 				<span class="title" role="status">
 					{m.inbox_selected({ count: formatNumber(selection.length, locale.current) })}
 				</span>
+				<MoveButton
+					to="archive"
+					mails={selection}
+					onmove={(to: MoveTarget) => act(to, undefined)}
+				/>
 				<IconButton
 					label={makesRead ? m.inbox_mark_read() : m.inbox_mark_unread()}
 					icon={makesRead ? MailOpen : MailIcon}
 					disabled={selection.length === 0}
 					onclick={markSelection}
 				/>
+				<MoveButton to="trash" mails={selection} onmove={(to: MoveTarget) => act(to, undefined)} />
+				<MoveMenu mails={selection} onmove={(to: MoveTarget) => act(to, undefined)} />
 				<IconButton label={m.inbox_select_done()} icon={X} onclick={leaveSelection} />
 			</div>
 		{:else}
@@ -503,10 +570,22 @@
 							onchange={() => toggle(mail.id)}
 						/>
 					{/if}
-					<MailRow {mail} tags={known.tags} {now} nameId="mail-{mail.id}" />
+					<MailRow
+						{mail}
+						tags={known.tags}
+						{now}
+						nameId="mail-{mail.id}"
+						moved={list.movedHere(mail.id)}
+					/>
 					<!-- A finger cannot see it before pressing it: it goes through the selection. -->
 					{#if !selecting && !narrow.current && hovers.current}
 						<span class="actions">
+							<MoveButton
+								to="archive"
+								mails={[mail]}
+								tabindex={index === active ? 0 : -1}
+								onmove={(to: MoveTarget) => act(to, mail)}
+							/>
 							<IconButton
 								label={isUnread(mail) ? m.inbox_mark_read() : m.inbox_mark_unread()}
 								icon={isUnread(mail) ? MailOpen : MailIcon}
@@ -528,7 +607,7 @@
 				</Button>
 			</div>
 		{/if}
-	{:else if list.loading}
+	{:else if list.loading || list.loadingMore}
 		<p class="empty" role="status">{m.inbox_loading()}</p>
 	{:else if list.loaded && noAccount}
 		<div class="empty">
@@ -683,6 +762,10 @@
 		padding: 1.25rem 0;
 	}
 	@media (max-width: 599.98px) {
+		/* Room for the number, beside six controls. */
+		.tight {
+			gap: 0;
+		}
 		.list {
 			padding-inline: 0.875rem;
 		}

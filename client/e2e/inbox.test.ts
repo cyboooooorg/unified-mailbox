@@ -95,6 +95,46 @@ eachBrowser('marking a selection read, then undoing it', ({ page, expect, violat
 	})
 );
 
+for (const width of [360, 1100]) {
+	eachBrowser(`archiving a mail, then undoing it, at ${width} px`, (tools) =>
+		withServer(async (own) => {
+			const { page, expect, violations } = tools;
+			await open(page, '/inbox', width, own.url);
+			await page.getByRole('article').nth(1).click();
+			await page.getByRole('heading', { name: 'Photos du week-end' }).waitFor();
+			await expectNothingWider(tools);
+			await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+			const next = page.getByRole('heading', { name: /^Votre commande/ });
+			if (width === 360) await page.getByRole('feed').waitFor();
+			else await next.waitFor();
+			await page.getByText('51 mails').waitFor();
+			await page.getByText('Mail archived.').waitFor();
+			await page.getByRole('button', { name: 'Undo' }).click();
+			await page.getByText('Action undone.').waitFor();
+			await page.getByText('52 mails').waitFor();
+			await page.reload();
+			await page.getByText('Photos du week-end').first().waitFor({ state: 'attached' });
+			expect(await violations()).toEqual([]);
+		})
+	);
+}
+
+eachBrowser('the bar of a selection fits a small phone, and its menu works', (tools) =>
+	withServer(async (own) => {
+		const { page, expect, violations } = tools;
+		await open(page, '/inbox', 360, own.url);
+		await page.getByRole('button', { name: 'Select', exact: true }).click();
+		await page.getByRole('article').nth(0).click();
+		await page.getByRole('article').nth(1).click();
+		await expectNothingWider(tools);
+		await page.getByRole('button', { name: 'More actions' }).click();
+		await page.getByRole('menuitem', { name: 'Spam' }).click();
+		await page.getByText('2 mails moved to junk.').waitFor();
+		await page.getByText('50 mails').waitFor();
+		expect(await violations()).toEqual([]);
+	})
+);
+
 eachBrowser('a failure can be tried again', ({ page, expect }) =>
 	withServer(async (own) => {
 		// Without the event stream: once connected, the list loads again by itself.
