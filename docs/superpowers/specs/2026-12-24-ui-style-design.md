@@ -287,9 +287,18 @@ From top to bottom:
 
 1. A one-time code just received, with a copy button (see Left to other
    issues).
-2. Warnings, only when there is something to say: sorting is paused or
-   behind ("3 mails not sorted yet"), and mails that look like phishing,
-   the only ones whose icon is in `--danger`.
+2. Warnings, only when there is something to say, in one frame (#250):
+   - First, one line each, those that ask for an action: an account to
+     connect again, and mails that look like phishing, the only ones
+     whose icon is in `--danger`.
+   - Then one line, with an information icon, that gathers the others:
+     "1 account out of reach, sync paused, 12 mails waiting, 3 mails not
+     sorted". It opens in place on the full sentence of each, with its
+     link. A single one is written in full, with nothing to open.
+   - The mails that the sentence already says are waiting are not told
+     again: only the end of Claude's pause is.
+   - The sync pause is among the others as long as the client cannot end
+     it (#259).
 3. The sentence: "2 mails need your attention.", or "Nothing needs your
    attention.". The second is never said while mails wait to be sorted:
    the sentence then says so.
@@ -450,5 +459,5 @@ The owner chose the direction, the components approach and approved the
 mockup. These were not discussed and can be changed: the preferences kept
 per device, the behaviour between 600 and 900 px, statistics on their own
 page, the sections of Settings, the two starting chips ("Inbox", "Spam
-hidden"), the warnings on Home, the white background of HTML mail in dark
-mode, and the 24 hours of "sorted without you".
+hidden"), the white background of HTML mail in dark mode, and the 24
+hours of "sorted without you".

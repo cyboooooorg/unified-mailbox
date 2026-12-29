@@ -39,23 +39,36 @@ export type Warning =
 	| { kind: 'reconnect' | 'out_of_reach'; email: string }
 	| { kind: 'paused' }
 	| { kind: 'waiting'; count: number; until: string | null }
+	| { kind: 'claude_paused'; until: string }
 	| { kind: 'failed' | 'phishing'; count: number };
 
-/** What the user should know before trusting the rest, in the order it is shown. */
-export function warningsOf(data: HomeData, now: Date): Warning[] {
+export interface Warnings {
+	/** Only the user can settle them: one line each. */
+	toDo: Warning[];
+	/** What the numbers leave out: gathered in one line. */
+	toKnow: Warning[];
+}
+
+/**
+ * What the user should know before trusting the rest, in the order it is shown. `said` is
+ * the sentence under it: the mails it already says are waiting are not told twice.
+ */
+export function warningsOf(data: HomeData, now: Date, said: Sentence['kind']): Warnings {
 	const { sync, pausedUntil } = data;
-	const warnings: Warning[] = [];
+	const toDo: Warning[] = [];
+	const toKnow: Warning[] = [];
 	for (const account of data.accounts) {
 		const { email } = account;
-		if (mustReconnect(account)) warnings.push({ kind: 'reconnect', email });
-		else if (outOfReach(account)) warnings.push({ kind: 'out_of_reach', email });
+		if (mustReconnect(account)) toDo.push({ kind: 'reconnect', email });
+		else if (outOfReach(account)) toKnow.push({ kind: 'out_of_reach', email });
 	}
-	if (sync.paused) warnings.push({ kind: 'paused' });
+	if (data.phishing > 0) toDo.push({ kind: 'phishing', count: data.phishing });
+	if (sync.paused) toKnow.push({ kind: 'paused' });
 	if (sync.waiting > 0) {
 		const until = pausedUntil && new Date(pausedUntil) > now ? pausedUntil : null;
-		warnings.push({ kind: 'waiting', count: sync.waiting, until });
+		if (said !== 'waiting') toKnow.push({ kind: 'waiting', count: sync.waiting, until });
+		else if (until) toKnow.push({ kind: 'claude_paused', until });
 	}
-	if (data.failed > 0) warnings.push({ kind: 'failed', count: data.failed });
-	if (data.phishing > 0) warnings.push({ kind: 'phishing', count: data.phishing });
-	return warnings;
+	if (data.failed > 0) toKnow.push({ kind: 'failed', count: data.failed });
+	return { toDo, toKnow };
 }

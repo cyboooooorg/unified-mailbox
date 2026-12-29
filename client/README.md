@@ -148,6 +148,12 @@ of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
   be, an account is out of reach, the sync is paused, the last load failed (15
   seconds without an answer count as a failure), or the event stream has been
   down for 5 seconds: nobody would say that a mail arrived.
+- **The warnings.** `warningsOf`, in the same file, sets apart what asks for an
+  action (an account to connect again, phishing), one line each, from what is
+  only good to know (an account out of reach, a paused sync, mails that wait or
+  could not be sorted), gathered in one line that opens in place. A new warning
+  goes in one of the two, and one to know also needs its few words
+  (`home_warn_short_…`).
 - **Freshness.** Home loads whole or not at all: half of it could say that nothing
   is left. It loads again on `mails_changed`, `tags_changed`, `accounts_changed`
   and `sync_changed` (once for the changes of the same 800 ms), on a new
