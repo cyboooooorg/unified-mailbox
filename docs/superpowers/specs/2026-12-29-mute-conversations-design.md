@@ -206,13 +206,15 @@ No confirmation: Undo takes it back.
 
 ### After the action
 
-- The icon and the menu of the mail change at once. The other rows of the
-  conversation follow when the server has answered.
+- The icon and the menu of the mail change at once. The archived ones
+  follow when the server has answered, the others of the conversation at the
+  next refresh: the server does not name them.
 - The mails in `archiving` move on screen as for "Archive": they leave the
   inbox, and the next mail opens on a computer.
 - A message once the server has answered, with Undo for 8 seconds (`z`):
   "Conversation muted. 3 mails archived.", with one mail "1 mail archived.",
-  with none "Conversation muted. Its next mails will be archived."
+  with none "Conversation muted. Its next mails will be archived." When another
+  action was done before the answer, its Undo stays first.
 - When the job ends with failures: "2 mails could not be archived. The
   conversation is still muted.", still with Undo.
 - After unmuting: "Conversation unmuted. Its next mails will be sorted as

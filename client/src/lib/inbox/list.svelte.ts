@@ -2,6 +2,7 @@
 import type { components } from '../api/schema';
 import type { MoveEnd } from '../moves/jobs';
 import type { Locked } from '../moves/locks';
+import type { Muted } from '../moves/mutes';
 import { samePlace, type Movable, type Moved, type MoveTarget, type Place } from '../moves/moves';
 import type { MailQuery } from './filters';
 
@@ -23,6 +24,8 @@ export interface MailListDeps {
 	/** `null` when the server refused: it holds the lock whatever the mailbox says. */
 	lockOne(id: number, locked: boolean): Promise<Locked | null>;
 	lockMany(ids: number[], locked: boolean): Promise<Locked | null>;
+	/** The conversation of the mail; `null` when the server refused. */
+	mute(id: number, muted: boolean): Promise<Muted | 'no_conversation' | null>;
 	/** The id of the job; `null` when it did not start. */
 	startMove(ids: number[], to: MoveTarget): Promise<number | null>;
 	startUndo(job: number): Promise<number | null>;
@@ -39,7 +42,7 @@ export interface Marked {
 }
 
 /** What the user switches on a mail. */
-type Switch = 'is_read' | 'locked';
+type Switch = 'is_read' | 'locked' | 'muted';
 export type Choice = Partial<Pick<Mail, Switch>>;
 interface Choices {
 	/** The last choice for each mail that waits for its answer: shown over `base`. */
@@ -47,18 +50,20 @@ interface Choices {
 	/** The last choice the server took for each mail, and when. */
 	taken: Map<number, { value: boolean; order: number; at: number }>;
 }
-const SWITCHES: Switch[] = ['is_read', 'locked'];
+const SWITCHES: Switch[] = ['is_read', 'locked', 'muted'];
 
 /** Whether the filters show the mail, as far as its switches go. */
 const passes = (query: MailQuery, mail: Pick<Mail, Switch>): boolean =>
-	(!query.unread || mail.is_read === false) && (!query.locked || mail.locked);
+	(!query.unread || mail.is_read === false) &&
+	(!query.locked || mail.locked) &&
+	(!query.muted || mail.muted);
 
 /** A move on its way. */
 export interface Move {
 	/** Once every job has ended; nothing failed when it was undone meanwhile. */
 	ended: Promise<Moved>;
-	/** Once. The mails are back on screen at once. */
-	undo(): Promise<Moved>;
+	/** Once. The mails are back on screen at once; the server is asked once `after` has settled. */
+	undo(after?: Promise<unknown>): Promise<Moved>;
 }
 
 /** Whether the filters show the mails of this place, one where a mail can be sent. */
@@ -100,7 +105,8 @@ export function createMailList(deps: MailListDeps) {
 	let base: Mail[] = [];
 	const choices: Record<Switch, Choices> = {
 		is_read: { sent: new Map(), taken: new Map() },
-		locked: { sent: new Map(), taken: new Map() }
+		locked: { sent: new Map(), taken: new Map() },
+		muted: { sent: new Map(), taken: new Map() }
 	};
 	/** What was chosen for a mail, by the switches `pick` finds a choice for. */
 	const choose = (pick: (of: Choices) => { value: boolean } | undefined): Choice => {
@@ -493,10 +499,31 @@ export function createMailList(deps: MailListDeps) {
 			return { failed, waiting, unsupported };
 		},
 		/**
-		 * Moves mails, at once on screen: those the filters no longer show leave the list, and
-		 * come back when the mailbox did not take them.
+		 * Mutes or unmutes the conversation of a mail, which shows it at once. The mails the
+		 * server archives, and the `others` known to be of the same conversation, follow once
+		 * it has answered.
 		 */
-		move(mails: Movable[], to: MoveTarget): Move {
+		async mute(
+			id: number,
+			muted: boolean,
+			others: number[] = []
+		): Promise<Muted | 'no_conversation' | null> {
+			let answer: Muted | 'no_conversation' | null = null;
+			const mine = order + 1;
+			await change('muted', [id], muted, async () => {
+				answer = await deps.mute(id, muted);
+				if (answer === null || answer === 'no_conversation') return null;
+				settle('muted', [...answer.archiving, ...others], muted, mine, true);
+				return 0;
+			});
+			return answer;
+		},
+		/**
+		 * Moves mails, at once on screen: those the filters no longer show leave the list, and
+		 * come back when the mailbox did not take them. `started` is the job of a move the
+		 * server began by itself.
+		 */
+		move(mails: Movable[], to: MoveTarget, started?: number): Move {
 			const mine = ++order;
 			const there: Place = { location: to, folder_path: null };
 			const jobs: { id: number; count: number }[] = [];
@@ -512,13 +539,11 @@ export function createMailList(deps: MailListDeps) {
 			const run = async (): Promise<Moved> => {
 				const result: Moved = { failed: 0, unsure: false };
 				let again = false;
-				for (let at = 0; at < mails.length && !undone; at += MARK_MAX) {
-					const part = mails.slice(at, at + MARK_MAX).map(({ id }) => ({ id, place: there }));
-					const start = deps
-						.startMove(
-							part.map(({ id }) => id),
-							to
-						)
+				const size = started === undefined ? MARK_MAX : mails.length;
+				for (let at = 0; at < mails.length && !undone; at += size) {
+					const part = mails.slice(at, at + size).map(({ id }) => ({ id, place: there }));
+					const ids = part.map(({ id }) => id);
+					const start = (started === undefined ? deps.startMove(ids, to) : Promise.resolve(started))
 						.catch(() => null)
 						.then((id) => {
 							if (id !== null) jobs.push({ id, count: part.length });
@@ -546,7 +571,7 @@ export function createMailList(deps: MailListDeps) {
 				return result;
 			};
 
-			const undo = async (): Promise<Moved> => {
+			const undo = async (after?: Promise<unknown>): Promise<Moved> => {
 				undone = true;
 				const back = ++order;
 				const origins = mails.map(({ id, location, folder_path }) => ({
@@ -559,7 +584,7 @@ export function createMailList(deps: MailListDeps) {
 				}
 				render();
 				// A job may be starting: it is to be undone too.
-				await starting;
+				await Promise.allSettled([starting, after]);
 				const result: Moved = { failed: 0, unsure: false };
 				await Promise.all(
 					jobs.map(async ({ id, count }) => {

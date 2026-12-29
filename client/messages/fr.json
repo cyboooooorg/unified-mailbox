@@ -409,5 +409,20 @@
 	"lock_still_there": "Votre boîte mail ne peut pas retirer son verrou : seule l'application est déverrouillée.",
 	"lock_failed_one": "Le verrou n'a pas pu être changé : le mail est comme avant.",
 	"lock_failed": "Mails qui n'ont pas pu être verrouillés ou déverrouillés : {count}.",
-	"shortcuts_lock": "Verrouiller ou déverrouiller"
+	"shortcuts_lock": "Verrouiller ou déverrouiller",
+	"mail_muted": "En sourdine",
+	"filters_muted": "En sourdine",
+	"reader_conversation": "Conversation",
+	"reader_muted_text": "En sourdine : ses prochains mails vont droit aux archives, sans Claude.",
+	"mute_mute": "Mettre la conversation en sourdine",
+	"mute_unmute": "Retirer la sourdine de la conversation",
+	"mute_done_none": "Conversation en sourdine. Ses prochains mails seront archivés.",
+	"mute_done_one": "Conversation en sourdine. 1 mail archivé.",
+	"mute_done": "Conversation en sourdine. {count} mails archivés.",
+	"mute_failed_one": "1 mail n'a pas pu être archivé. La conversation reste en sourdine.",
+	"mute_failed": "{count} mails n'ont pas pu être archivés. La conversation reste en sourdine.",
+	"mute_unmuted": "Sourdine retirée. Les prochains mails de la conversation seront triés comme d'habitude.",
+	"mute_refused": "La conversation n'a pas pu être mise en sourdine.",
+	"mute_undo_refused": "La sourdine n'a pas pu être retirée.",
+	"shortcuts_mute": "Mettre la conversation en sourdine, ou la retirer"
 }

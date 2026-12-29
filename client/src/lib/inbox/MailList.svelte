@@ -30,7 +30,7 @@
 	import MailRow from './MailRow.svelte';
 	import { chipName } from './names';
 	import Shortcuts from './Shortcuts.svelte';
-	import { jobEnd, lockMany, lockOne, moveEnd, startMove, startUndo } from '../moves/jobs';
+	import { jobEnd, lockMany, lockOne, moveEnd, muteOne, startMove, startUndo } from '../moves/jobs';
 	import {
 		LOCK_KEY,
 		lockChanges,
@@ -39,6 +39,7 @@
 		makesLocked,
 		type Lockable
 	} from '../moves/locks';
+	import { MUTE_KEY, mutedText, muteEndText, muteUndoText } from '../moves/mutes';
 	import MoveButton from '../moves/MoveButton.svelte';
 	import MoveMenu from '../moves/MoveMenu.svelte';
 	import {
@@ -67,12 +68,13 @@
 		/** A choice of read or unread, and that the mailbox did not take all of it. */
 		onmarked: (ids: number[], read: boolean) => void;
 		onlocked: (ids: number[], locked: boolean) => void;
+		onmuted: (ids: number[], muted: boolean) => void;
 		onrefused: () => void;
 		/** Where a mail was sent, or put back. */
 		onplaced: (id: number, place: Place) => void;
 	}
 
-	let { openId, hidden, onopen, onclose, onmarked, onlocked, onrefused, onplaced }: Props =
+	let { openId, hidden, onopen, onclose, onmarked, onlocked, onmuted, onrefused, onplaced }: Props =
 		$props();
 
 	type Schemas = components['schemas'];
@@ -117,6 +119,7 @@
 		},
 		lockOne,
 		lockMany,
+		mute: muteOne,
 		startMove,
 		startUndo,
 		moveEnd,
@@ -177,6 +180,7 @@
 			}
 		});
 		return () => {
+			destroyed = true;
 			clearInterval(clock);
 			leave();
 			list.stop();
@@ -345,6 +349,11 @@
 			event.preventDefault();
 			return;
 		}
+		if (event.key === MUTE_KEY) {
+			if (!event.repeat) muteKey(mail);
+			event.preventDefault();
+			return;
+		}
 		const action = Object.hasOwn(keys, event.key) ? keys[event.key] : undefined;
 		if (!action) return;
 		event.preventDefault();
@@ -470,19 +479,99 @@
 		return end;
 	}
 
+	/** What the key mutes: the conversation of this mail, never those of a selection. */
+	export function muteKey(mail: Pick<Mail, 'id' | 'muted'> | undefined): void {
+		if (selection.length === 0 && mail) void mute(mail.id, !mail.muted);
+	}
+
+	/** The mails whose request waits or is on its way: an opposite one could overtake it. */
+	const muting = new SvelteSet<number>();
+	/** Ends with the last request. */
+	let turn: Promise<unknown> = Promise.resolve();
+	/** The screen was left: an answer that comes late opens and closes no mail. */
+	let destroyed = false;
+
+	/**
+	 * Mutes or unmutes the conversation of a mail, listed or not. One at a time: the answer
+	 * tells which mails are of the same conversation, and have nothing left to ask.
+	 */
+	export async function mute(id: number, muted: boolean): Promise<void> {
+		if (muting.has(id)) return;
+		muting.add(id);
+		const asked = messages.stamp();
+		const since = list.stamp();
+		const sent = turn.then(async () =>
+			list.choice(id, since).muted === muted ? ('done' as const) : await sendMute(id, muted)
+		);
+		turn = sent;
+		const answer = await sent;
+		muting.delete(id);
+		if (answer === 'done') return;
+		if (answer === null || answer === 'no_conversation') {
+			const refused = muted ? m.mute_refused() : m.mute_undo_refused();
+			messages.follow(answer === null ? refused : m.error_no_conversation());
+			return;
+		}
+		if (!muted) {
+			// No Undo: muting again would archive the mails put back in the inbox.
+			messages.show(m.mute_unmuted(), { asked });
+			return;
+		}
+		// The server archives those of the inbox only.
+		const mails = answer.archiving.map((one) => ({
+			id: one,
+			location: 'inbox' as const,
+			folder_path: null,
+			sent: false,
+			gone: false
+		}));
+		const move = answer.job === null ? null : showMove(mails, 'archive', answer.job);
+		const undo = () => void unmute(id, move, mails);
+		const of = messages.show(mutedText(mails.length), { undo, asked });
+		if (!move) return;
+		const text = muteEndText(await move.ended);
+		if (text === null) return;
+		messages.follow(text, { of, undo });
+		onrefused();
+	}
+	async function sendMute(id: number, muted: boolean, others: number[] = []) {
+		onmuted([id], muted);
+		const answer = await list.mute(id, muted, others);
+		if (answer === null || answer === 'no_conversation') onrefused();
+		else onmuted([...answer.archiving, ...others], muted);
+		return answer;
+	}
+	/** Unmutes first: a mail put back in a muted conversation is one the user wants there. */
+	async function unmute(id: number, move: Move | null, mails: Movable[]) {
+		const others = mails.map((mail) => mail.id);
+		muting.add(id);
+		const unmuted = sendMute(id, false, others).finally(() => muting.delete(id));
+		const back = move ? await takeBack(move, mails, unmuted) : { failed: 0, unsure: false };
+		const answer = await unmuted;
+		const done = answer !== null && answer !== 'no_conversation';
+		const minor = done && !back.unsure && back.failed === 0;
+		messages.follow(muteUndoText(done, back), { minor });
+	}
+
 	/** Moves these mails, listed or not. */
 	export function act(to: MoveTarget, asked: Movable[]): void {
 		const mails = asked.filter((one) => applies(to, one));
 		if (mails.length === 0) return;
+		void follow(showMove(mails, to), mails, to);
+	}
+
+	/** Shows a move at once; `started` is its job when the server began it by itself. */
+	function showMove(mails: Movable[], to: MoveTarget, started?: number): Move {
 		const before = list.items;
-		const move = list.move(mails, to);
+		const move = list.move(mails, to, started);
 		for (const { id } of mails) onplaced(id, { location: to, folder_path: null });
 		leaveOpenMail(before);
-		void follow(move, mails, to);
+		return move;
 	}
 
 	/** The open mail left the list: the next one takes its place, or the list on a phone. */
 	function leaveOpenMail(before: Mail[]) {
+		if (destroyed) return;
 		const at = before.findIndex((mail) => mail.id === openId);
 		if (at < 0 || indexOf(openId) >= 0) return;
 		const stays = (mail: Mail) => indexOf(mail.id) >= 0;
@@ -503,12 +592,15 @@
 	}
 
 	async function putBack(move: Move, mails: Movable[]) {
-		const ended = move.undo();
+		const end = await takeBack(move, mails);
+		messages.follow(undoText(end), { minor: !end.unsure && end.failed === 0 });
+	}
+	async function takeBack(move: Move, mails: Movable[], after?: Promise<unknown>) {
+		const ended = move.undo(after);
 		for (const { id, location, folder_path } of mails) onplaced(id, { location, folder_path });
 		const end = await ended;
-		const minor = !end.unsure && end.failed === 0;
-		messages.follow(undoText(end), { minor });
-		if (!minor) onrefused();
+		if (end.unsure || end.failed > 0) onrefused();
+		return end;
 	}
 
 	async function refresh() {

@@ -34,12 +34,24 @@
 		onmark: (read: boolean) => void;
 		onmove: (to: MoveTarget) => void;
 		onlock: (locked: boolean) => void;
+		onmute: (muted: boolean) => void;
 		/** A key pressed inside the mail. */
 		onkey: (event: KeyboardEvent) => void;
 	}
 
-	let { reader, focus, onfocused, account, tags, onclose, onmark, onmove, onlock, onkey }: Props =
-		$props();
+	let {
+		reader,
+		focus,
+		onfocused,
+		account,
+		tags,
+		onclose,
+		onmark,
+		onmove,
+		onlock,
+		onmute,
+		onkey
+	}: Props = $props();
 
 	const facts = $derived(reader.facts);
 	const title = $derived.by(() => {
@@ -118,7 +130,7 @@
 			onclick={() => onmark(unread)}
 		/>
 		<MoveButton to="trash" {mails} {onmove} />
-		<MoveMenu {mails} {onmove} {onlock} />
+		<MoveMenu {mails} {onmove} {onlock} {onmute} />
 	{/if}
 {/snippet}
 

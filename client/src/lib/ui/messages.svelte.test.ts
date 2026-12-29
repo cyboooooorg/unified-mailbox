@@ -1,5 +1,5 @@
 import { flushSync } from 'svelte';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import './tokens.css';
@@ -172,4 +172,36 @@ it('says how an action ended without taking the Undo of a later one', () => {
 	expect(text()).toBe('Action undone.');
 	messages.hide();
 	expect(messages.current).toBeNull();
+});
+
+describe('an answer that comes late', () => {
+	beforeEach(() => {
+		while (messages.current) messages.hide();
+	});
+
+	it('waits, with its Undo, for the end of a later one', () => {
+		const asked = messages.stamp();
+		messages.show('Later', { undo: () => {} });
+		const undo = vi.fn();
+		const of = messages.show('Late', { undo, asked });
+		expect(messages.current?.text).toBe('Later');
+		// How it ended takes its place in the queue.
+		messages.follow('Late, in part', { of, undo });
+		messages.hide();
+		expect(messages.current?.text).toBe('Late, in part');
+		messages.undo();
+		expect(undo).toHaveBeenCalledOnce();
+		messages.hide();
+		expect(messages.current).toBeNull();
+	});
+
+	it('takes the place of what was there before it, or has no Undo', () => {
+		messages.show('Earlier', { undo: () => {} });
+		const asked = messages.stamp();
+		messages.show('Late', { asked });
+		expect(messages.current?.text).toBe('Late');
+		messages.show('Later');
+		messages.show('Late again', { asked });
+		expect(messages.current?.text).toBe('Late again');
+	});
 });

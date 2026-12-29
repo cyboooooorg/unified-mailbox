@@ -44,6 +44,7 @@ function setup() {
 		markMany: vi.fn().mockResolvedValue(0),
 		lockOne: vi.fn().mockResolvedValue({ failed: 0, waiting: 0, unsupported: 0 }),
 		lockMany: vi.fn().mockResolvedValue({ failed: 0, waiting: 0, unsupported: 0 }),
+		mute: vi.fn().mockResolvedValue({ job: null, archiving: [] }),
 		startMove: vi.fn().mockResolvedValue(20),
 		startUndo: vi.fn().mockResolvedValue(21),
 		moveEnd: vi.fn().mockResolvedValue({ failed: 0, skipped: 0 }),
@@ -767,6 +768,91 @@ describe('locking', () => {
 		// Which one failed is not known: nothing is taken for granted.
 		expect(list.choice(1, since)).toEqual({});
 		expect(deps.fetchPage).toHaveBeenCalledTimes(2);
+	});
+});
+
+describe('muting', () => {
+	const muted = (list: ReturnType<typeof setup>['list']) => list.items.map((one) => one.muted);
+
+	it('shows at once on the mail, and on the others once the server has answered', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([3, 2, 1]));
+		await list.open(() => ({}));
+		const put = deferred<{ job: number; archiving: number[] }>();
+		deps.mute.mockReturnValueOnce(put.promise);
+		const since = list.stamp();
+		const answered = list.mute(3, true);
+		expect(muted(list)).toEqual([true, false, false]);
+		expect(list.choice(3, since)).toEqual({ muted: true });
+		put.resolve({ job: 20, archiving: [3, 1] });
+		expect(await answered).toEqual({ job: 20, archiving: [3, 1] });
+		expect(muted(list)).toEqual([true, false, true]);
+		expect(list.choice(1, since)).toEqual({ muted: true });
+		expect(deps.mute).toHaveBeenCalledExactlyOnceWith(3, true);
+	});
+
+	it('unmutes the others it is told of', async () => {
+		const { deps, list } = setup();
+		const all = [3, 2, 1].map((id) => mail(id, { muted: true }));
+		deps.fetchPage.mockResolvedValueOnce({ ...page([3, 2, 1]), items: all });
+		await list.open(() => ({}));
+		await list.mute(3, false, [3, 1]);
+		expect(muted(list)).toEqual([false, true, false]);
+		expect(deps.mute).toHaveBeenCalledExactlyOnceWith(3, false);
+	});
+
+	it('puts back what the server refused, and says why', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([1]));
+		await list.open(() => ({}));
+		deps.mute.mockResolvedValueOnce('no_conversation');
+		expect(await list.mute(1, true)).toBe('no_conversation');
+		expect(muted(list)).toEqual([false]);
+		deps.mute.mockRejectedValueOnce(new TypeError());
+		expect(await list.mute(1, true)).toBeNull();
+		expect(muted(list)).toEqual([false]);
+	});
+
+	it('takes an unmuted mail out of the muted ones, but the open one', async () => {
+		const { deps, list, ids } = setup();
+		const all = [3, 2, 1].map((id) => mail(id, { muted: true }));
+		deps.fetchPage.mockResolvedValueOnce({ ...page([3, 2, 1]), items: all });
+		await list.open(() => ({ muted: true }));
+		list.hold(3);
+		await list.mute(3, false, [2]);
+		expect(ids()).toEqual([3, 1]);
+		expect(muted(list)).toEqual([false, true]);
+		expect(list.total).toBe(1);
+		list.hold(null);
+		expect(ids()).toEqual([1]);
+	});
+
+	it('follows the job the server started, whatever its size, and starts none', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValue(page([2, 1]));
+		await list.open(() => ({ location: ['inbox'] }));
+		const many = Array.from({ length: MARK_MAX + 1 }, (_, at) => mail(at + 2));
+		const { ended } = list.move(many, 'archive', 40);
+		expect(ids()).toEqual([1]);
+		expect(await ended).toEqual({ failed: 0, unsure: false });
+		expect(deps.startMove).not.toHaveBeenCalled();
+		expect(deps.moveEnd).toHaveBeenCalledExactlyOnceWith(40);
+	});
+
+	it('puts the mails back on screen at once, and asks for it only after the other request', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValue(page([2, 1]));
+		await list.open(() => ({ location: ['inbox'] }));
+		const move = list.move([mail(2)], 'archive', 40);
+		await move.ended;
+		const unmuted = deferred<void>();
+		const undone = move.undo(unmuted.promise);
+		expect(ids()).toEqual([2, 1]);
+		await vi.advanceTimersByTimeAsync(10);
+		expect(deps.startUndo).not.toHaveBeenCalled();
+		unmuted.resolve();
+		expect(await undone).toEqual({ failed: 0, unsure: false });
+		expect(deps.startUndo).toHaveBeenCalledExactlyOnceWith(40);
 	});
 });
 

@@ -190,6 +190,21 @@ export async function serve(
 		mails = mails.map((mail) => (ids.includes(mail.id) ? { ...mail, location: to } : mail));
 		return [202, { job_id }];
 	};
+	/** One conversation: the mails of the same name and subject. */
+	const mute = (id: number, muted: boolean): Schemas['MailMuteDto'] => {
+		const one = byId(id)!;
+		const conversation = mails.filter(
+			({ sender_name, subject }) => sender_name === one.sender_name && subject === one.subject
+		);
+		const archiving = conversation
+			.filter((mail) => muted && mail.location === 'inbox' && !mail.locked && !mail.gone)
+			.map((mail) => mail.id);
+		mails = mails.map((mail) => (conversation.includes(mail) ? { ...mail, muted } : mail));
+		if (archiving.length === 0) return { job_id: null, archiving };
+		const job_id = 100 + moved.size;
+		move(archiving, 'archive');
+		return { job_id, archiving };
+	};
 	const archivable = (sender: string | null) =>
 		mails.filter((mail) => mail.sender === sender && mail.location === 'inbox' && !mail.locked);
 	/** The mail of each view, by its token; and the view of each mail, with its end. */
@@ -273,6 +288,14 @@ export async function serve(
 				});
 				return;
 			}
+			const silent = /^PUT \/api\/v1\/mails\/(\d+)\/mute$/.exec(route);
+			if (silent) {
+				void text(request).then((body) => {
+					const { muted } = JSON.parse(body) as Schemas['MuteMailRequest'];
+					json(response, 200, mute(Number(silent[1]), muted));
+				});
+				return;
+			}
 			const mail = /^GET \/api\/v1\/mails\/(\d+)$/.exec(route);
 			const found = mail && byId(Number(mail[1]));
 			if (found) {
@@ -302,7 +325,9 @@ export async function serve(
 			}
 			const undo = /^POST \/api\/v1\/mails\/moves\/(\d+)\/undo$/.exec(route);
 			if (undo) {
-				mails = moved.get(Number(undo[1])) ?? mails;
+				// The places only: what was switched since stays.
+				const places = new Map(moved.get(Number(undo[1]))?.map((mail) => [mail.id, mail.location]));
+				mails = mails.map((mail) => ({ ...mail, location: places.get(mail.id) ?? mail.location }));
 				json(response, 202, { job_id: 100 });
 				return;
 			}

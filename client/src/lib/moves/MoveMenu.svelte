@@ -7,12 +7,14 @@
 	import { applies, type Movable, type MoveTarget } from './moves';
 
 	interface Props {
-		mails: (Movable & Lockable)[];
+		mails: (Movable & Lockable & { muted: boolean })[];
 		onmove: (to: MoveTarget) => void;
 		onlock: (locked: boolean) => void;
+		/** For the open mail only: a selection has no conversation. */
+		onmute?: (muted: boolean) => void;
 	}
 
-	let { mails, onmove, onlock }: Props = $props();
+	let { mails, onmove, onlock, onmute }: Props = $props();
 
 	const item = (to: MoveTarget, label: string) => ({
 		label,
@@ -20,6 +22,7 @@
 		onselect: () => onmove(to)
 	});
 	const locks = $derived(makesLocked(mails));
+	const muted = $derived(mails.some((mail) => mail.muted));
 	const junk = $derived(mails.length > 0 && mails.every((mail) => mail.location === 'junk'));
 </script>
 
@@ -33,6 +36,9 @@
 			label: locks ? m.lock_lock() : m.lock_unlock(),
 			disabled: lockChanges(mails, locks).length === 0,
 			onselect: () => onlock(locks)
-		}
+		},
+		...(onmute
+			? [{ label: muted ? m.mute_unmute() : m.mute_mute(), onselect: () => onmute(!muted) }]
+			: [])
 	]}
 />

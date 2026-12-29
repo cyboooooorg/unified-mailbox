@@ -12,6 +12,7 @@
 	import type { Choice, Mail } from '../../lib/inbox/list.svelte';
 	import Splitter from '../../lib/inbox/Splitter.svelte';
 	import { LOCK_KEY, type Lockable } from '../../lib/moves/locks';
+	import { MUTE_KEY } from '../../lib/moves/mutes';
 	import { MOVE_KEYS, type Movable, type MoveTarget, type Place } from '../../lib/moves/moves';
 	import { openMail, withMail } from '../../lib/reader/address';
 	import Reader from '../../lib/reader/Reader.svelte';
@@ -62,6 +63,8 @@
 		actKey(to: MoveTarget, mail: Movable): void;
 		lock(locked: boolean, mails: Lockable[]): void;
 		lockKey(mail: Lockable): void;
+		mute(id: number, muted: boolean): Promise<void>;
+		muteKey(mail: Pick<Mail, 'id' | 'muted'>): void;
 		names(): { accounts: Schemas['AccountDto'][]; tags: Schemas['TagDto'][] };
 	}>();
 
@@ -144,7 +147,7 @@
 		}
 	}
 
-	/** A key from the open mail: `u`, `v` and the moves act on it, even when the list does not show it. */
+	/** A key from the open mail: `u`, `v`, `m` and the moves act on it, even when the list does not show it. */
 	function readerKey(event: KeyboardEvent) {
 		if (!plain(event) || !reader.facts) return list?.readerKey(event);
 		if (event.key === 'u') {
@@ -156,6 +159,9 @@
 		} else if (event.key === LOCK_KEY) {
 			event.preventDefault();
 			if (!event.repeat) list?.lockKey({ ...reader.facts, gone: reader.gone });
+		} else if (event.key === MUTE_KEY) {
+			event.preventDefault();
+			if (!event.repeat) list?.muteKey(reader.facts);
 		} else list?.readerKey(event);
 	}
 
@@ -195,6 +201,9 @@
 		onlocked={(ids: number[], locked: boolean) => {
 			if (openId !== null && ids.includes(openId)) reader.setLocked(locked);
 		}}
+		onmuted={(ids: number[], muted: boolean) => {
+			if (openId !== null && ids.includes(openId)) reader.setMuted(muted);
+		}}
 		onrefused={() => reader.reload()}
 		onplaced={(id: number, place: Place) => {
 			if (id === openId) reader.setPlace(place);
@@ -223,6 +232,7 @@
 					onmark={(read: boolean) => void list?.setRead(openId, read)}
 					onmove={move}
 					onlock={lock}
+					onmute={(muted: boolean) => void list?.mute(openId, muted)}
 					onkey={readerKey}
 				/>
 			{:else}

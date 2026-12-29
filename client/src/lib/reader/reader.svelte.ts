@@ -190,6 +190,9 @@ export function createReader(deps: ReaderDeps) {
 		setLocked(locked: boolean): void {
 			if (facts) facts = { ...facts, locked };
 		},
+		setMuted(muted: boolean): void {
+			if (facts) facts = { ...facts, muted };
+		},
 		/** Moved here, before the server confirms it. */
 		setPlace(place: Pick<Facts, 'location' | 'folder_path'>): void {
 			if (facts) facts = { ...facts, ...place };

@@ -1,5 +1,6 @@
 <!-- What a mail shows in the list. The text of a mail is never rendered as HTML. -->
 <script lang="ts">
+	import BellOff from '@lucide/svelte/icons/bell-off';
 	import Lock from '@lucide/svelte/icons/lock';
 	import TriangleAlert from '@lucide/svelte/icons/triangle-alert';
 	import Unlink from '@lucide/svelte/icons/unlink';
@@ -45,8 +46,12 @@
 			<bdi class="who">{who}</bdi>
 		{/if}
 		{#if mail.locked}
-			<span class="lock"><Lock size={15} aria-hidden="true" /></span>
+			<span class="icon"><Lock size={15} aria-hidden="true" /></span>
 			<span class="hidden">{m.mail_locked()}</span>
+		{/if}
+		{#if mail.muted}
+			<span class="icon"><BellOff size={15} aria-hidden="true" /></span>
+			<span class="hidden">{m.mail_muted()}</span>
 		{/if}
 		<time datetime={mail.received_at} title={formatDateTime(mail.received_at, locale.current)}>
 			{formatMailTime(mail.received_at, now, locale.current)}
@@ -71,7 +76,7 @@
 				</span>
 			{:else if mail.tag}
 				<Tag name={tagName(mail.tag, tags)} color={tag?.color ?? 'var(--mute)'} />
-			{:else if !mail.sent && !mail.sorted}
+			{:else if !mail.sent && !mail.sorted && !mail.muted}
 				<span class="mark">{m.mail_unsorted()}</span>
 			{/if}
 		</span>
@@ -115,7 +120,7 @@
 		color: var(--mute);
 		font-size: var(--small);
 	}
-	.lock {
+	.icon {
 		align-self: center;
 		flex: none;
 		height: 0.9375rem;

@@ -194,6 +194,66 @@ eachBrowser('locking a mail from its row, and with the key, on a computer', (too
 	})
 );
 
+for (const width of [360, 1100]) {
+	eachBrowser(`muting a conversation, then undoing it, at ${width} px`, (tools) =>
+		withServer(async (own) => {
+			const { page, expect, violations } = tools;
+			await open(page, '/inbox', width, own.url);
+			await page.getByRole('article').nth(1).click();
+			const subject = page.getByRole('heading', { name: 'Photos du week-end' });
+			await subject.waitFor();
+			await page.getByRole('button', { name: 'More actions' }).click();
+			await page.getByRole('menuitem', { name: 'Mute the conversation' }).waitFor();
+			await expectNothingWider(tools);
+			await page.getByRole('menuitem', { name: 'Mute the conversation' }).click();
+			await page.getByText('Conversation muted. 8 mails archived.').waitFor();
+			if (width === 360) await page.getByRole('feed').waitFor();
+			else await page.getByRole('heading', { name: /^Votre commande/ }).waitFor();
+			// One of them is on the next page: the server says that the list changed.
+			own.publish({ type: 'mails_changed' });
+			await page.getByText('44 mails').waitFor();
+			// Beside the list, the next mail is open: a wide one scrolls in its own frame.
+			if (width === 360) await expectNothingWider(tools);
+			await page.getByRole('button', { name: 'Undo' }).click();
+			await page.getByText('Action undone.').waitFor();
+			await page.getByText('52 mails').waitFor();
+			expect(await violations()).toEqual([]);
+		})
+	);
+}
+
+eachBrowser('finding a muted conversation again, and unmuting it', (tools) =>
+	withServer(async (own) => {
+		const { page, expect, violations } = tools;
+		await open(page, '/inbox', 1100, own.url);
+		await page.locator('article:focus').waitFor();
+		await page.keyboard.press('j');
+		await page.keyboard.press('m');
+		await page.getByText('Conversation muted. 8 mails archived.').waitFor();
+		await page.goto(`${own.url}/inbox?in=everywhere&is=muted`);
+		await page.getByText('8 mails', { exact: true }).waitFor();
+		await page.getByRole('button', { name: 'Remove the filter Muted' }).waitFor();
+		const row = page.getByRole('article').first();
+		await row.getByText('Muted', { exact: true }).waitFor({ state: 'attached' });
+		await row.click();
+		const fact = page.getByText(
+			'Muted: its next mails go straight to the archive, without Claude.'
+		);
+		await fact.waitFor();
+		await page.keyboard.press('m');
+		await page.getByText('Conversation unmuted. Its next mails will be sorted as usual.').waitFor();
+		await fact.waitFor({ state: 'detached' });
+		expect(await page.getByRole('button', { name: 'Undo' }).count()).toBe(0);
+		own.publish({ type: 'mails_changed' });
+		await page.getByText('0 mails', { exact: true }).waitFor();
+		// The open one stays until it is closed.
+		expect(await page.getByRole('article').count()).toBe(1);
+		await page.keyboard.press('Escape');
+		await row.waitFor({ state: 'detached' });
+		expect(await violations()).toEqual([]);
+	})
+);
+
 eachBrowser('the bar of a selection fits a small phone, and its menu works', (tools) =>
 	withServer(async (own) => {
 		const { page, expect, violations } = tools;
