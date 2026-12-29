@@ -49,7 +49,7 @@
 </script>
 
 {#if highest === 0}
-	<p class="mute">{m.statistics_none()}</p>
+	<p class="mute">{only ? m.statistics_none_counted() : m.statistics_none()}</p>
 {:else}
 	<div class="beside">
 		<div class="chart" role="group" aria-label={m.statistics_days()}>

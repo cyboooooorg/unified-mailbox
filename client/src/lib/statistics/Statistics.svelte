@@ -109,7 +109,9 @@
 					{/each}
 				</ul>
 			{:else}
-				<p class="mute">{m.statistics_no_senders()}</p>
+				<p class="mute">
+					{data.only ? m.statistics_no_senders_counted() : m.statistics_no_senders()}
+				</p>
 			{/if}
 		</section>
 		<div class="pile">

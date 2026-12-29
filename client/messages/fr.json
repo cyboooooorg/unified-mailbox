@@ -476,8 +476,10 @@
 	"reader_left_out": "Laissé hors des statistiques.",
 	"filters_statistics": "Statistiques",
 	"filters_statistics_all": "Tous les mails",
-	"filters_statistics_counted": "Compté dans les statistiques",
+	"filters_statistics_counted": "Comptés dans les statistiques",
 	"filters_statistics_left_out": "Hors des statistiques",
 	"statistics_include_one": "Inclure le mail laissé de côté",
-	"statistics_include": "Inclure les {count} mails laissés de côté"
+	"statistics_include": "Inclure les {count} mails laissés de côté",
+	"statistics_none_counted": "Aucun mail compté ces 7 derniers jours.",
+	"statistics_no_senders_counted": "Aucun mail compté ces 30 derniers jours."
 }

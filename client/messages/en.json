@@ -479,5 +479,7 @@
 	"filters_statistics_counted": "Counted in statistics",
 	"filters_statistics_left_out": "Left out of statistics",
 	"statistics_include_one": "Include the mail left out",
-	"statistics_include": "Include the {count} mails left out"
+	"statistics_include": "Include the {count} mails left out",
+	"statistics_none_counted": "No mail counted in the last 7 days.",
+	"statistics_no_senders_counted": "No mail counted in the last 30 days."
 }

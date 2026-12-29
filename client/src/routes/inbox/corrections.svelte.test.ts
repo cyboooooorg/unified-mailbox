@@ -823,6 +823,44 @@ describe('the statistics', () => {
 		await expect.element(fact()).not.toBeInTheDocument();
 	});
 
+	it('stay left out when the server refuses to count again', async () => {
+		change([1000], { left_out: true });
+		await reading(1000);
+		refused = true;
+		mocks.get.mockResolvedValue(answer(undefined, 503));
+		await pick(COUNT);
+		await vi.waitFor(() => expect(said()).toBe(failed));
+		await expect.element(fact()).toBeVisible();
+	});
+
+	it('say that Undo was refused', async () => {
+		await reading(1000);
+		await pick(LEAVE);
+		await vi.waitFor(() => expect(mails[0].left_out).toBe(true));
+		refused = true;
+		mocks.get.mockResolvedValue(answer(undefined, 503));
+		messages.undo();
+		await vi.waitFor(() => expect(said()).toBe(failed));
+		await expect.element(fact()).toBeVisible();
+	});
+
+	it('are as the server has them once two quick choices are refused', async () => {
+		await reading(1000);
+		mocks.get.mockResolvedValue(answer(undefined, 503));
+		held = [];
+		refused = true;
+		await pick(LEAVE);
+		await vi.waitFor(() => expect(held).toHaveLength(1));
+		await pick(COUNT);
+		held[0]();
+		await vi.waitFor(() => expect(held).toHaveLength(2));
+		held[1]();
+		await vi.waitFor(() => expect(said()).toBe(failed));
+		await more(reader());
+		await expect.element(item(LEAVE)).toBeVisible();
+		await expect.element(fact()).not.toBeInTheDocument();
+	});
+
 	it('keep the second of two quick choices when the first is refused', async () => {
 		await reading(1000);
 		mocks.get.mockResolvedValue(answer(undefined, 503));
@@ -864,7 +902,7 @@ describe('the statistics', () => {
 		expect(back).not.toHaveBeenCalled();
 	});
 
-	it('are a filter of the panel, with its chip', async () => {
+	it('are a filter of the panel', async () => {
 		change([999], { left_out: true });
 		app.arrive('');
 		const screen = await render(Page);
@@ -876,18 +914,21 @@ describe('the statistics', () => {
 		expect(mocks.goto.mock.lastCall?.[0]).toBe('/inbox?statistics=left-out');
 		await vi.waitFor(() => expect(ids()).toEqual([999]));
 		await userEvent.selectOptions(select, 'counted');
-		await vi.waitFor(() => expect(ids()).not.toContain(999));
+		await vi.waitFor(() => expect(ids()).toContain(1000));
+		expect(ids()).not.toContain(999);
 		await userEvent.selectOptions(select, 'all');
 		expect(mocks.goto.mock.lastCall?.[0]).toBe('/inbox');
 	});
 
 	it.each([
-		['counted', 'Counted in statistics'],
-		['left-out', 'Left out of statistics']
-	])('narrow the list from the address: %s', async (statistics, name) => {
+		['counted', 'Counted in statistics', 1000],
+		['left-out', 'Left out of statistics', 999]
+	])('narrow the list from the address: %s', async (statistics, name, first) => {
 		app.arrive(`?statistics=${statistics}`);
 		change([999], { left_out: true });
 		const screen = await render(Page);
+		await vi.waitFor(() => expect(ids()[0]).toBe(first));
+		expect(ids().includes(999)).toBe(first === 999);
 		await screen.getByRole('button', { name: `Remove the filter ${name}` }).click();
 		expect(mocks.goto.mock.lastCall?.[0]).toBe('/inbox');
 	});

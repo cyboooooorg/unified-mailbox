@@ -22,15 +22,12 @@ for (const width of [360, 1100]) {
 
 			await page.goto(`${own.url}/inbox?mail=1000`);
 			await page.getByRole('button', { name: 'More actions' }).click();
+			// Leaving the page before the answer would drop the request.
+			const answered = page.waitForResponse('**/api/v1/mails/leave-out');
 			await page.getByRole('menuitem', { name: 'Leave out of statistics' }).click();
 			await page.getByRole('definition').getByText('Left out of the statistics.').waitFor();
 			await expectNothingWider(tools);
-			// Only after the answer: leaving the page would drop the request.
-			await page.waitForFunction(async () => {
-				const init = { headers: { authorization: 'Bearer invented-token' } };
-				const answer = await fetch('/api/v1/mails?left_out=true', init);
-				return ((await answer.json()) as { total: number }).total === 1;
-			});
+			await answered;
 
 			await page.goto(`${own.url}/statistics`);
 			const include = page.getByRole('checkbox', { name: 'Include the mail left out' });

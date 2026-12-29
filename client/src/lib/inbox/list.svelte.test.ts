@@ -1051,6 +1051,15 @@ describe('correcting', () => {
 		expect(deps.confirmSpam.mock.calls[1]).toEqual([[2], false]);
 	});
 
+	it('counts as failed only the mails it had to take back', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValue(page([3, 2, 1]));
+		await list.open(() => ({}));
+		deps.leaveOut.mockResolvedValueOnce(null);
+		const end = await list.leaveOut([3, 2, 1], false, Promise.resolve([2]));
+		expect(end).toEqual({ changed: [], failed: 1, lost: [] });
+	});
+
 	it('asks nothing to take back a confirmation that changed nothing', async () => {
 		const { deps, list } = setup();
 		deps.fetchPage.mockResolvedValue(page([1]));
@@ -1098,7 +1107,7 @@ describe('correcting', () => {
 		]);
 	});
 
-	it('shows under the filter only those left out, or only those counted', async () => {
+	it('takes a mail counted again from a list of those left out', async () => {
 		const { deps, list, ids } = setup();
 		const some = {
 			...page([2, 1]),

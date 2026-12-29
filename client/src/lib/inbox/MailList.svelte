@@ -693,30 +693,42 @@
 	/** What the server has of the mails whose corrections wait for their answer. */
 	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- never read by the template
 	const correcting = new Map<number, { stored: Choice; waiting: number }>();
-	/** `was`: what the server has, as far as the screen knows. `false` when it refused. */
+	/**
+	 * Shows a choice in the open mail. To call once answered, with what the server stored;
+	 * `null`: nothing, and the mail is again as the server has it. `was`: what it has, as
+	 * far as the screen knows.
+	 */
+	function showChoice(id: number, was: Choice, choice: Choice): (stored: Choice | null) => void {
+		const mail = correcting.get(id) ?? { stored: {}, waiting: 0 };
+		correcting.set(id, mail);
+		// Said by the first choice that touches it: the next ones were shown a guess.
+		mail.stored = { ...was, ...mail.stored };
+		mail.waiting++;
+		oncorrected([id], choice);
+		return (done) => {
+			if (done !== null) Object.assign(mail.stored, done);
+			else {
+				const { stored } = mail;
+				const back = Object.keys(choice).map((name) => [name, stored[name as keyof Choice]]);
+				// A later choice still on its way stays on screen.
+				oncorrected([id], {
+					...(Object.fromEntries(back) as Choice),
+					...list.choice(id, list.stamp())
+				});
+			}
+			if (--mail.waiting === 0) correcting.delete(id);
+		};
+	}
+	/** `was`: as for `showChoice`. `false` when the server refused. */
 	async function sendCorrection(
 		id: number,
 		was: Choice,
 		choice: Choice,
 		ask: () => Promise<Choice | 'nothing' | null>
 	): Promise<boolean> {
-		const mail = correcting.get(id) ?? { stored: {}, waiting: 0 };
-		correcting.set(id, mail);
-		// Said by the first correction that touches it: the next ones were shown a guess.
-		mail.stored = { ...was, ...mail.stored };
-		mail.waiting++;
-		oncorrected([id], choice);
+		const answered = showChoice(id, was, choice);
 		const done = await list.correct(id, choice, ask);
-		if (done !== null && done !== 'nothing') Object.assign(mail.stored, done);
-		else {
-			const { stored } = mail;
-			const back = Object.keys(choice).map((name) => [name, stored[name as keyof Choice]]);
-			oncorrected([id], {
-				...(Object.fromEntries(back) as Choice),
-				...list.choice(id, list.stamp())
-			});
-		}
-		if (--mail.waiting === 0) correcting.delete(id);
+		answered(done === 'nothing' ? null : done);
 		onstale();
 		return done !== null;
 	}
@@ -789,12 +801,10 @@
 		});
 	}
 	async function settleSome(ids: number[], choice: Choice, before: Choice, asked: Promise<Some>) {
-		oncorrected(ids, choice);
+		const answered = ids.map((id) => showChoice(id, before, choice));
 		const end = await asked;
-		// A later choice still on its way stays on screen.
-		if (end.failed >= ids.length) {
-			for (const id of ids) oncorrected([id], { ...before, ...list.choice(id, list.stamp()) });
-		}
+		const refused = end.failed > 0 && end.changed.length === 0;
+		for (const answer of answered) answer(refused ? null : choice);
 		onstale();
 		return end;
 	}

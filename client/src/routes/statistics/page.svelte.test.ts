@@ -336,6 +336,25 @@ describe('the mails left out', () => {
 		await expect.element(total(3)).toBeVisible();
 	});
 
+	it('do not say that nothing came when all of it was left out', async () => {
+		mails = [mail({ received_at: at(29), left_out: true })];
+		const screen = await render(Page);
+		await expect.element(screen.getByText('No mail counted in the last 7 days.')).toBeVisible();
+		await expect.element(screen.getByText('No mail counted in the last 30 days.')).toBeVisible();
+		await include(screen).click();
+		await expect.element(screen.getByRole('link', { name: '1 mail' })).toBeVisible();
+	});
+
+	it('that cannot be counted show no number, rather than no switch', async () => {
+		const read = mocks.get.getMockImplementation()!;
+		mocks.get.mockImplementation((path: string, init?: { params: { query: Query } }) =>
+			init?.params.query.left_out === true ? Promise.resolve({}) : (read(path, init) as unknown)
+		);
+		const screen = await render(Page);
+		await expect.element(screen.getByText('The statistics could not be loaded.')).toBeVisible();
+		expect(screen.getByRole('region').elements()).toHaveLength(0);
+	});
+
 	it('have no switch when there are none', async () => {
 		const screen = await render(Page);
 		await expect.element(screen.getByRole('region', { name: WEEK })).toBeVisible();
@@ -364,10 +383,11 @@ describe('the mails left out', () => {
 			const screen = await render(Page);
 			await include(screen).click();
 			await expect.element(screen.getByRole('link', { name: '4 mails' })).toBeVisible();
+			mails.push(mail({ received_at: at(28) }));
 			mocks.stream.onEvent({ type: 'mails_changed' });
 			await vi.advanceTimersByTimeAsync(GROUP_MS);
+			await expect.element(screen.getByRole('link', { name: '5 mails' })).toBeVisible();
 			await expect.element(include(screen)).toBeChecked();
-			await expect.element(screen.getByRole('link', { name: '4 mails' })).toBeVisible();
 		} finally {
 			refuse.mockRestore();
 		}

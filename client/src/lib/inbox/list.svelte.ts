@@ -460,7 +460,9 @@ export function createMailList(deps: MailListDeps) {
 		const changed: number[] = [];
 		const lost: number[] = [];
 		let asked = 0;
-		const { failed } = await change(ids, choice, (part) =>
+		// Of those asked for: the others of a part were not concerned.
+		let failed = 0;
+		await change(ids, choice, (part) =>
 			inTurn(of, async () => {
 				const only = among && (await among);
 				const some = only ? part.filter((id) => only.includes(id)) : part;
@@ -469,7 +471,10 @@ export function createMailList(deps: MailListDeps) {
 					lost.push(...some);
 					return null;
 				});
-				if (answer === null) return null;
+				if (answer === null) {
+					failed += some.length;
+					return null;
+				}
 				asked += part.length;
 				changed.push(...answer);
 				return 0;
