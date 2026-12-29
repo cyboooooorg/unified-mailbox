@@ -41,6 +41,8 @@ function setup() {
 		fetchPage: vi.fn(),
 		markOne: vi.fn().mockResolvedValue(true),
 		markMany: vi.fn().mockResolvedValue(0),
+		lockOne: vi.fn().mockResolvedValue({ failed: 0, waiting: 0, unsupported: 0 }),
+		lockMany: vi.fn().mockResolvedValue({ failed: 0, waiting: 0, unsupported: 0 }),
 		startMove: vi.fn().mockResolvedValue(20),
 		startUndo: vi.fn().mockResolvedValue(21),
 		moveEnd: vi.fn().mockResolvedValue({ failed: 0, skipped: 0 }),
@@ -574,16 +576,16 @@ describe('the choices made here', () => {
 		const put = deferred<boolean>();
 		deps.markOne.mockReturnValueOnce(put.promise);
 		const since = list.stamp();
-		expect(list.choice(7, since)).toBeUndefined();
+		expect(list.choice(7, since)).toEqual({});
 		// A mail the list does not show counts too.
 		const marked = list.mark([7], true);
-		expect(list.choice(7, since)).toBe(true);
-		expect(list.choice(7, list.stamp())).toBe(true);
+		expect(list.choice(7, since)).toEqual({ is_read: true });
+		expect(list.choice(7, list.stamp())).toEqual({ is_read: true });
 		put.resolve(true);
 		await marked;
-		expect(list.choice(7, since)).toBe(true);
+		expect(list.choice(7, since)).toEqual({ is_read: true });
 		// Asked after the mailbox took it: the server knows.
-		expect(list.choice(7, list.stamp())).toBeUndefined();
+		expect(list.choice(7, list.stamp())).toEqual({});
 	});
 
 	it('forget what the mailbox refused', async () => {
@@ -591,7 +593,179 @@ describe('the choices made here', () => {
 		deps.markOne.mockResolvedValueOnce(false);
 		const since = list.stamp();
 		await list.mark([7], true);
-		expect(list.choice(7, since)).toBeUndefined();
+		expect(list.choice(7, since)).toEqual({});
+	});
+});
+
+describe('locking', () => {
+	const done = { failed: 0, waiting: 0, unsupported: 0 };
+	const locks = (list: ReturnType<typeof setup>['list']) => list.items.map((one) => one.locked);
+
+	it('shows at once, and says where the mailbox stands', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([2, 1]));
+		await list.open(() => ({}));
+		const put = deferred<typeof done>();
+		deps.lockOne.mockReturnValueOnce(put.promise);
+		const since = list.stamp();
+		const locked = list.lock([2], true);
+		expect(locks(list)).toEqual([true, false]);
+		expect(list.choice(2, since)).toEqual({ locked: true });
+		put.resolve({ ...done, waiting: 1 });
+		expect(await locked).toEqual({ ...done, waiting: 1 });
+		expect(locks(list)).toEqual([true, false]);
+		expect(list.choice(2, since)).toEqual({ locked: true });
+		expect(deps.lockOne).toHaveBeenCalledWith(2, true);
+	});
+
+	it.each([[[2]], [[2, 1]]])('puts back what the server refused: %o', async (ids) => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([2, 1]));
+		await list.open(() => ({}));
+		deps.lockOne.mockResolvedValueOnce(null);
+		deps.lockMany.mockRejectedValueOnce(new TypeError());
+		expect(await list.lock(ids, true)).toEqual({ ...done, failed: ids.length });
+		expect(locks(list)).toEqual([false, false]);
+	});
+
+	it('leaves the choice of read or unread alone, and the reverse', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([1]));
+		await list.open(() => ({}));
+		const put = deferred<boolean>();
+		deps.markOne.mockReturnValueOnce(put.promise);
+		const marked = list.mark([1], true);
+		await list.lock([1], true);
+		expect(list.items[0]).toMatchObject({ is_read: true, locked: true });
+		put.resolve(false);
+		await marked;
+		expect(list.items[0]).toMatchObject({ is_read: false, locked: true });
+	});
+
+	it('takes an unlocked mail out of the locked ones, but the open one', async () => {
+		const { deps, list, ids } = setup();
+		const both = { ...page([2, 1]), items: [2, 1].map((id) => mail(id, { locked: true })) };
+		deps.fetchPage.mockResolvedValueOnce(both);
+		await list.open(() => ({ locked: true }));
+		list.hold(2);
+		expect(await list.lock([2, 1], false)).toEqual(done);
+		expect(ids()).toEqual([2]);
+		expect(locks(list)).toEqual([false]);
+		expect(list.total).toBe(0);
+		list.hold(null);
+		expect(ids()).toEqual([]);
+	});
+
+	it('corrects a page asked for before the server took it', async () => {
+		const { deps, list, ids } = setup();
+		const late = deferred<ReturnType<typeof page>>();
+		deps.fetchPage.mockReturnValueOnce(late.promise);
+		const opened = list.open(() => ({ locked: true }));
+		await list.lock([2], false);
+		late.resolve({ ...page([2, 1]), items: [2, 1].map((id) => mail(id, { locked: true })) });
+		await opened;
+		expect(ids()).toEqual([1]);
+		expect(list.total).toBe(1);
+	});
+
+	it('goes in several requests, adds up their answers and skips those undone', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValue(page([1]));
+		await list.open(() => ({}));
+		const many = Array.from({ length: MARK_MAX + 1 }, (_, at) => at + 1);
+		deps.lockMany.mockResolvedValue({ ...done, waiting: 1, unsupported: 1 });
+		expect(await list.lock(many, true)).toEqual({ failed: 0, waiting: 2, unsupported: 2 });
+		expect(deps.lockMany.mock.calls.map(([part]) => (part as number[]).length)).toEqual([
+			MARK_MAX,
+			1
+		]);
+		deps.lockMany.mockClear();
+		const first = list.lock(many, false);
+		await Promise.all([first, list.lock(many, true)]);
+		expect(deps.lockMany.mock.calls.filter(([, locked]) => !locked)).toHaveLength(1);
+		expect(locks(list)).toEqual([true]);
+	});
+
+	it('keeps the last of two opposite choices, whichever is answered first', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValue({ ...page([1]), items: [mail(1, { locked: true })] });
+		await list.open(() => ({ locked: true }));
+		const since = list.stamp();
+		const [off, on] = [deferred<typeof done>(), deferred<typeof done>()];
+		deps.lockOne.mockReturnValueOnce(off.promise).mockReturnValueOnce(on.promise);
+		const first = list.lock([1], false);
+		const second = list.lock([1], true);
+		off.resolve(done);
+		await first;
+		expect(ids()).toEqual([1]);
+		expect(locks(list)).toEqual([true]);
+		expect(list.choice(1, since)).toEqual({ locked: true });
+		on.resolve(done);
+		await second;
+		expect(locks(list)).toEqual([true]);
+	});
+
+	it('waits for the answer before it says that the list changed', async () => {
+		const { deps, list } = setup();
+		deps.mayRefresh.mockReturnValue(false);
+		deps.fetchPage.mockResolvedValueOnce(page([2, 1]));
+		await list.open(() => ({}));
+		const put = deferred<typeof done>();
+		deps.lockOne.mockReturnValueOnce(put.promise);
+		const locked = list.lock([2], true);
+		// The server holds the lock and announces it; the mailbox is slow.
+		deps.fetchPage.mockResolvedValue({
+			...page([2, 1]),
+			items: [mail(2, { locked: true }), mail(1)]
+		});
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS * 3);
+		expect(list.outdated).toBe(false);
+		put.resolve(done);
+		await locked;
+		expect(deps.fetchPage).toHaveBeenCalledTimes(1);
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(deps.fetchPage).toHaveBeenCalledTimes(2);
+		expect(list.outdated).toBe(false);
+	});
+
+	it('counts right after a page that came before the answer', async () => {
+		const { deps, list, ids } = setup();
+		deps.mayRefresh.mockReturnValue(false);
+		const all = (of: number[], next: string | null, total: number) => ({
+			items: of.map((id) => mail(id, { locked: true })),
+			total,
+			next_before: next
+		});
+		deps.fetchPage.mockResolvedValueOnce(all([4, 3], 'b', 4));
+		await list.open(() => ({ locked: true }));
+		const put = deferred<typeof done>();
+		deps.lockOne.mockReturnValueOnce(put.promise);
+		const unlocked = list.lock([4], false);
+		// The server no longer counts it.
+		deps.fetchPage.mockResolvedValueOnce(all([2, 1], null, 3));
+		await list.more();
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		deps.fetchPage.mockResolvedValue(all([3, 2], 'c', 3));
+		put.resolve(done);
+		await unlocked;
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(ids()).toEqual([3, 2, 1]);
+		expect(list.total).toBe(3);
+		expect(list.outdated).toBe(false);
+	});
+
+	it('reads the list again when some of the mails failed', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValue(page([2, 1]));
+		await list.open(() => ({}));
+		deps.lockMany.mockResolvedValueOnce({ ...done, failed: 1 });
+		const since = list.stamp();
+		expect((await list.lock([2, 1], true)).failed).toBe(1);
+		// Which one failed is not known: nothing is taken for granted.
+		expect(list.choice(1, since)).toEqual({});
+		expect(deps.fetchPage).toHaveBeenCalledTimes(2);
 	});
 });
 

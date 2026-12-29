@@ -172,6 +172,9 @@ export async function serve(
 	const mark = (ids: number[], read: boolean) => {
 		mails = mails.map((mail) => (ids.includes(mail.id) ? { ...mail, is_read: read } : mail));
 	};
+	const lock = (ids: number[], locked: boolean) => {
+		mails = mails.map((mail) => (ids.includes(mail.id) ? { ...mail, locked } : mail));
+	};
 	const markJob: Schemas['JobDto'] = {
 		...removal,
 		id: 20,
@@ -201,6 +204,11 @@ export async function serve(
 		'POST /api/v1/mails/read': (body) => {
 			const { ids, read } = body as Schemas['MarkManyReadRequest'];
 			mark(ids, read);
+			return [202, { job_id: markJob.id }];
+		},
+		'POST /api/v1/mails/lock': (body) => {
+			const { ids, locked } = body as Schemas['LockMailsRequest'];
+			lock(ids, locked);
 			return [202, { job_id: markJob.id }];
 		},
 		'GET /api/v1/jobs/20': () => [200, markJob],
@@ -254,6 +262,14 @@ export async function serve(
 				void text(request).then((body) => {
 					mark([Number(one[1])], (JSON.parse(body) as Schemas['MarkReadRequest']).read);
 					response.writeHead(204).end();
+				});
+				return;
+			}
+			const held = /^PUT \/api\/v1\/mails\/(\d+)\/lock$/.exec(route);
+			if (held) {
+				void text(request).then((body) => {
+					lock([Number(held[1])], (JSON.parse(body) as Schemas['LockMailRequest']).locked);
+					json(response, 200, { mailbox: 'written' } satisfies Schemas['MailLockDto']);
 				});
 				return;
 			}

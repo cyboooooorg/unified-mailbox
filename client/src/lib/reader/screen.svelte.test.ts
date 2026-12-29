@@ -104,6 +104,7 @@ async function read(pending?: 'facts' | 'view') {
 		tags: [],
 		onclose,
 		onmark,
+		onlock: vi.fn(),
 		onmove: () => {},
 		onkey
 	});
@@ -244,7 +245,7 @@ describe('the facts', () => {
 		expect(fact('Filed under')).toBe('Work');
 		expect(fact('Why')).toBe('An invented reason.');
 		expect(fact('Summary')).toBe('An invented summary.');
-		expect(fact('Lock')).toBe('No automatic action touches this mail.');
+		expect(fact('Lock')).toBe('No automatic action moves this mail.');
 		await expect.element(button('Work')).not.toBeInTheDocument();
 	});
 

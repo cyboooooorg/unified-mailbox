@@ -293,7 +293,7 @@
 	"reader_why": "Pourquoi",
 	"reader_summary": "Résumé",
 	"reader_lock": "Verrou",
-	"reader_lock_text": "Aucune action automatique ne touche ce mail.",
+	"reader_lock_text": "Aucune action automatique ne déplace ce mail.",
 	"reader_verified": "Expéditeur vérifié",
 	"reader_unverified": "Expéditeur non vérifié",
 	"reader_no_address": "(sans adresse)",
@@ -396,5 +396,17 @@
 	"archive_all_many": "{count} mails de la boîte de réception seront archivés, quel que soit leur âge.",
 	"archive_all_locked": "Les mails verrouillés restent en boîte de réception.",
 	"archive_all_none": "Aucun mail de cet expéditeur en boîte de réception, ou seulement des mails verrouillés.",
-	"archive_all_failed": "Les mails n'ont pas pu être archivés. Réessayez."
+	"archive_all_failed": "Les mails n'ont pas pu être archivés. Réessayez.",
+	"lock_lock": "Verrouiller",
+	"lock_unlock": "Déverrouiller",
+	"lock_locked_one": "Mail verrouillé. Le tri automatique ne le déplacera pas.",
+	"lock_locked": "{count} mails verrouillés. Le tri automatique ne les déplacera pas.",
+	"lock_unlocked_one": "Mail déverrouillé. Le tri automatique peut le déplacer.",
+	"lock_unlocked": "{count} mails déverrouillés. Le tri automatique peut les déplacer.",
+	"lock_waiting": "Pas encore dans votre boîte mail : le serveur réessaiera.",
+	"lock_unsupported": "Votre boîte mail ne peut pas le garder : il reste dans l'application.",
+	"lock_still_there": "Votre boîte mail ne peut pas retirer son verrou : seule l'application est déverrouillée.",
+	"lock_failed_one": "Le verrou n'a pas pu être changé : le mail est comme avant.",
+	"lock_failed": "Mails qui n'ont pas pu être verrouillés ou déverrouillés : {count}.",
+	"shortcuts_lock": "Verrouiller ou déverrouiller"
 }

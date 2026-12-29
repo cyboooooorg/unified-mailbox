@@ -3,6 +3,8 @@
 	import { onMount, tick, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import ListChecks from '@lucide/svelte/icons/list-checks';
+	import Lock from '@lucide/svelte/icons/lock';
+	import LockOpen from '@lucide/svelte/icons/lock-open';
 	import MailIcon from '@lucide/svelte/icons/mail';
 	import MailOpen from '@lucide/svelte/icons/mail-open';
 	import X from '@lucide/svelte/icons/x';
@@ -28,7 +30,15 @@
 	import MailRow from './MailRow.svelte';
 	import { chipName } from './names';
 	import Shortcuts from './Shortcuts.svelte';
-	import { jobEnd, moveEnd, startMove, startUndo } from '../moves/jobs';
+	import { jobEnd, lockMany, lockOne, moveEnd, startMove, startUndo } from '../moves/jobs';
+	import {
+		LOCK_KEY,
+		lockChanges,
+		lockedText,
+		lockEndText,
+		makesLocked,
+		type Lockable
+	} from '../moves/locks';
 	import MoveButton from '../moves/MoveButton.svelte';
 	import MoveMenu from '../moves/MoveMenu.svelte';
 	import {
@@ -56,12 +66,14 @@
 		onclose: () => void;
 		/** A choice of read or unread, and that the mailbox did not take all of it. */
 		onmarked: (ids: number[], read: boolean) => void;
+		onlocked: (ids: number[], locked: boolean) => void;
 		onrefused: () => void;
 		/** Where a mail was sent, or put back. */
 		onplaced: (id: number, place: Place) => void;
 	}
 
-	let { openId, hidden, onopen, onclose, onmarked, onrefused, onplaced }: Props = $props();
+	let { openId, hidden, onopen, onclose, onmarked, onlocked, onrefused, onplaced }: Props =
+		$props();
 
 	type Schemas = components['schemas'];
 
@@ -103,6 +115,8 @@
 			const job = await jobEnd(data.job_id);
 			return job?.status === 'succeeded' ? job.failed : 'unknown';
 		},
+		lockOne,
+		lockMany,
 		startMove,
 		startUndo,
 		moveEnd,
@@ -326,6 +340,11 @@
 			event.preventDefault();
 			return;
 		}
+		if (event.key === LOCK_KEY) {
+			if (!event.repeat) lockKey(mail);
+			event.preventDefault();
+			return;
+		}
 		const action = Object.hasOwn(keys, event.key) ? keys[event.key] : undefined;
 		if (!action) return;
 		event.preventDefault();
@@ -413,6 +432,44 @@
 		act(to, asked);
 	}
 
+	/** What the key locks or unlocks: the selected mails, otherwise this one. */
+	export function lockKey(mail: Lockable | undefined): void {
+		if (selection.length > 0) lockSelection(makesLocked(selection));
+		else if (mail) lock(makesLocked([mail]), [mail]);
+	}
+	function lockSelection(locked: boolean) {
+		const asked = lockChanges(selection, locked);
+		if (asked.length === 0) return;
+		leaveSelection();
+		lock(locked, asked);
+	}
+
+	/** Locks or unlocks these mails, listed or not. */
+	export function lock(locked: boolean, asked: Lockable[]): void {
+		const ids = lockChanges(asked, locked).map((mail) => mail.id);
+		if (ids.length === 0) return;
+		let undone = false;
+		const undo = () => {
+			undone = true;
+			void sendLock(ids, !locked).then((end) => {
+				messages.follow(lockEndText(!locked, end) ?? m.move_undone(), { minor: end.failed === 0 });
+			});
+		};
+		const of = messages.show(lockedText(locked, ids.length), { undo });
+		void sendLock(ids, locked).then((end) => {
+			const text = lockEndText(locked, end);
+			// The undo speaks for both.
+			if (undone || text === null) return;
+			messages.follow(text, { of, undo: end.failed < ids.length ? undo : undefined });
+		});
+	}
+	async function sendLock(ids: number[], locked: boolean) {
+		onlocked(ids, locked);
+		const end = await list.lock(ids, locked);
+		if (end.failed > 0) onrefused();
+		return end;
+	}
+
 	/** Moves these mails, listed or not. */
 	export function act(to: MoveTarget, asked: Movable[]): void {
 		const mails = asked.filter((one) => applies(to, one));
@@ -493,7 +550,7 @@
 					onclick={markSelection}
 				/>
 				<MoveButton to="trash" mails={selection} onmove={actSelection} />
-				<MoveMenu mails={selection} onmove={actSelection} />
+				<MoveMenu mails={selection} onmove={actSelection} onlock={lockSelection} />
 				<IconButton label={m.inbox_select_done()} icon={X} onclick={leaveSelection} />
 			</div>
 		{:else}
@@ -603,6 +660,13 @@
 								icon={isUnread(mail) ? MailOpen : MailIcon}
 								tabindex={index === active ? 0 : -1}
 								onclick={() => void markOne(mail)}
+							/>
+							<IconButton
+								label={mail.locked ? m.lock_unlock() : m.lock_lock()}
+								icon={mail.locked ? LockOpen : Lock}
+								aria-disabled={mail.gone}
+								tabindex={index === active ? 0 : -1}
+								onclick={() => lock(!mail.locked, [mail])}
 							/>
 						</span>
 					{/if}
@@ -719,6 +783,7 @@
 		flex: 1;
 	}
 	article {
+		background: var(--bg);
 		cursor: pointer;
 	}
 	/* The box at the height of the first line, on a target as tall as a control. */
@@ -729,14 +794,20 @@
 	article[aria-current] {
 		background: var(--sel);
 	}
-	/* Its place is kept: showing it moves nothing and hides nothing. */
+	/* Over the end of the row: hidden, it takes no width from the text; shown, it moves nothing. */
 	.actions {
-		flex: none;
-		align-self: center;
-		margin-block: -0.5rem;
+		position: absolute;
+		/* The whole height, so that no line of text is cut in two; the focus ring stays. */
+		inset: 2px 2px 2px auto;
+		display: flex;
+		align-items: center;
+		padding: 0 0.375rem 0 1.5rem;
+		background: inherit;
+		mask-image: linear-gradient(to right, transparent, black 1.5rem);
 		opacity: 0;
 	}
-	article:focus-within .actions {
+	/* Not with the row alone: the current one would keep its text covered. */
+	.actions:focus-within {
 		opacity: 1;
 	}
 	@media (hover: hover) {

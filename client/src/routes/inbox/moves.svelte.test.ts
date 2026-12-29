@@ -13,8 +13,13 @@ type Schemas = components['schemas'];
 type Mail = Schemas['MailDto'];
 type Query = Record<string, string | number | boolean | (string | number)[]>;
 interface Asked {
-	body?: { ids: number[]; to: Mail['location'] };
+	body?: { ids: number[]; to: Mail['location']; locked?: boolean };
 	params?: { path: { job_id: number } };
+}
+
+interface LockAsked {
+	body: { ids?: number[]; locked: boolean };
+	params?: { path: { id: number } };
 }
 
 const mocks = vi.hoisted(() => ({ goto: vi.fn(), get: vi.fn(), put: vi.fn(), post: vi.fn() }));
@@ -35,8 +40,12 @@ vi.mock('../../lib/events/hub.svelte', () => ({
 }));
 
 let mails: Mail[];
+/** What the mailbox answers to a lock; `null`: the server refuses. */
+let mailbox: 'written' | 'waiting' | 'unsupported' | null;
 /** What the next jobs count as failed. */
 let failed: number;
+/** How the next jobs end. */
+let ended: Schemas['JobStatusDto'];
 /** The jobs still run while `held`, but those `released`. */
 let held: boolean;
 const released = new Set<number>();
@@ -55,6 +64,14 @@ const moves = () =>
 	mocks.post.mock.calls
 		.filter(([path]) => path === '/api/v1/mails/move')
 		.map(([, asked]) => (asked as Asked).body!);
+/** Each request about a lock: the mails, and whether it locks them. */
+const locks = () =>
+	[...mocks.put.mock.calls, ...mocks.post.mock.calls]
+		.filter(([path]) => String(path).endsWith('/lock'))
+		.map(([, asked]) => {
+			const { body, params } = asked as LockAsked;
+			return [body.ids ?? [params?.path.id], body.locked];
+		});
 const undos = () =>
 	mocks.post.mock.calls
 		.filter(([path]) => path === '/api/v1/mails/moves/{job_id}/undo')
@@ -62,6 +79,8 @@ const undos = () =>
 
 beforeEach(async () => {
 	mails = inventedMails(Date.now());
+	mailbox = 'written';
+	ended = 'succeeded';
 	failed = 0;
 	held = false;
 	released.clear();
@@ -71,12 +90,22 @@ beforeEach(async () => {
 	mocks.goto.mockReset().mockImplementation(app.navigate);
 	vi.spyOn(history, 'back').mockImplementation(app.back);
 	app.arrive('');
-	mocks.put.mockReset().mockImplementation(() => answer(undefined, 204));
+	const lock = (ids: number[], locked: boolean) =>
+		(mails = mails.map((mail) => (ids.includes(mail.id) ? { ...mail, locked } : mail)));
+	mocks.put.mockReset().mockImplementation((path: string, asked: LockAsked) => {
+		if (!path.endsWith('/lock')) return answer(undefined, 204);
+		if (mailbox === null) return answer(undefined, 409);
+		lock([asked.params!.path.id], asked.body.locked);
+		return answer({ mailbox });
+	});
 	mocks.post.mockReset().mockImplementation((path: string, asked: Asked) => {
 		if (path === '/api/v1/mails/{id}/view')
 			return answer(undefined, missing.length > 0 ? 404 : 500);
 		const job_id = jobs++;
-		if (asked.body) {
+		if (path === '/api/v1/mails/lock') {
+			if (mailbox === null) return answer(undefined, 503);
+			lock(asked.body!.ids, asked.body!.locked!);
+		} else if (asked.body) {
 			before.set(job_id, mails);
 			const { ids, to } = asked.body;
 			if (failed === 0) {
@@ -98,9 +127,9 @@ beforeEach(async () => {
 				if (path === '/api/v1/jobs/{id}') {
 					return answer({
 						id,
-						status: held && !released.has(id!) ? 'running' : 'succeeded',
+						status: held && !released.has(id!) ? 'running' : ended,
 						failed,
-						counters: {}
+						counters: mailbox === null ? {} : { [mailbox]: 1 }
 					});
 				}
 				if (path === '/api/v1/mails/{id}') {
@@ -522,6 +551,246 @@ describe('several actions', () => {
 		expect(said()).toBe(trashed);
 		messages.hide();
 		expect(said()).toMatch(/did not take the change/);
+	});
+});
+
+describe('locking', () => {
+	const LOCKED = 'Mail locked. Automatic sorting will not move it.';
+	const UNLOCKED = 'Mail unlocked. Automatic sorting can move it.';
+	const padlock = (at: number) => row(at).getByText('Locked', { exact: true });
+	const fact = () => reader().getByText('No automatic action moves this mail.');
+	async function select(screen: Awaited<ReturnType<typeof open>>, ...at: number[]) {
+		await screen.getByRole('button', { name: 'Select' }).click();
+		for (const one of at) await row(one).click();
+	}
+	const more = (within: { getByRole: typeof browser.getByRole } = browser) =>
+		within.getByRole('button', { name: 'More actions' }).click();
+	const item = (name: string) => browser.getByRole('menuitem', { name, exact: true });
+
+	it('locks a mail from its row, and undoes it', async () => {
+		await open();
+		await row(1).hover();
+		await row(1).getByRole('button', { name: 'Lock', exact: true }).click();
+		await expect.element(padlock(1)).toBeInTheDocument();
+		expect(said()).toBe(LOCKED);
+		await expect.element(row(1).getByRole('button', { name: 'Unlock' })).toBeInTheDocument();
+		await userEvent.unhover(document.body);
+		messages.undo();
+		await expect.element(padlock(1)).not.toBeInTheDocument();
+		await vi.waitFor(() => expect(said()).toBe('Action undone.'));
+		expect(locks()).toEqual([
+			[[999], true],
+			[[999], false]
+		]);
+	});
+
+	it('unlocks the current mail with v, once while the key is held', async () => {
+		await open();
+		rows()[0].focus();
+		await press('v');
+		expect(said()).toBe(UNLOCKED);
+		rows()[0].dispatchEvent(
+			new KeyboardEvent('keydown', { key: 'v', repeat: true, bubbles: true, cancelable: true })
+		);
+		await press('{Control>}v{/Control}');
+		expect(locks()).toEqual([[[1000], false]]);
+		await press('z');
+		await expect.element(padlock(0)).toBeInTheDocument();
+	});
+
+	it('locks those of a selection that are not, and Undo leaves the others', async () => {
+		const screen = await open();
+		await select(screen, 0, 1, 2);
+		await more();
+		await item('Lock').click();
+		await vi.waitFor(() =>
+			expect(said()).toBe('2 mails locked. Automatic sorting will not move them.')
+		);
+		await expect.element(screen.getByRole('toolbar')).not.toBeInTheDocument();
+		messages.undo();
+		await vi.waitFor(() => expect(said()).toBe('Action undone.'));
+		expect(locks()).toEqual([
+			[[999, 998], true],
+			[[999, 998], false]
+		]);
+		await expect.element(padlock(0)).toBeInTheDocument();
+	});
+
+	it('unlocks a selection whose mails are all locked, with the key', async () => {
+		mails[1] = { ...mails[1], locked: true };
+		const screen = await open();
+		await select(screen, 0, 1);
+		await more();
+		await expect.element(item('Unlock')).toBeVisible();
+		await press('{Escape}');
+		await expect.element(item('Unlock')).not.toBeInTheDocument();
+		// The keys are those of the list.
+		rows()[0].focus();
+		await press('v');
+		expect(locks()).toEqual([[[1000, 999], false]]);
+	});
+
+	it('does nothing for a mail that is missing', async () => {
+		mails[1] = { ...mails[1], gone: true };
+		const screen = await open();
+		rows()[1].focus();
+		await press('v');
+		const button = row(1).getByRole('button', { name: 'Lock', exact: true });
+		await expect.element(button).toHaveAttribute('aria-disabled', 'true');
+		await select(screen, 1);
+		await press('v');
+		await expect.element(screen.getByRole('toolbar')).toBeVisible();
+		await more();
+		await expect.element(item('Lock')).toHaveAttribute('aria-disabled', 'true');
+		expect(locks()).toEqual([]);
+	});
+
+	it.each([
+		['waiting', 'Not in your mailbox yet: the server will try again.'],
+		['unsupported', 'Your mailbox cannot store it: it stays in the app.']
+	] as const)('says that the mailbox does not have it: %s', async (state, text) => {
+		mailbox = state;
+		const screen = await open();
+		rows()[1].focus();
+		await press('v');
+		await vi.waitFor(() => expect(said()).toBe(text));
+		await expect.element(padlock(1)).toBeInTheDocument();
+		await press('z');
+		await expect.element(padlock(1)).not.toBeInTheDocument();
+		await vi.waitFor(() => expect(messages.current?.undo).toBeUndefined());
+		expect(said()).toBe(
+			state === 'waiting' ? text : 'Your mailbox cannot remove its lock: only the app is unlocked.'
+		);
+		await select(screen, 1, 2);
+		await press('v');
+		await vi.waitFor(() => expect(said()).toBe(text));
+		expect(messages.current?.undo).toBeDefined();
+	});
+
+	it('puts the padlock back when the server refuses', async () => {
+		mailbox = null;
+		const screen = await open();
+		rows()[1].focus();
+		await press('v');
+		await vi.waitFor(() =>
+			expect(said()).toBe('The lock could not be changed: the mail is as it was.')
+		);
+		expect(messages.current?.undo).toBeUndefined();
+		await expect.element(padlock(1)).not.toBeInTheDocument();
+		await select(screen, 1, 2);
+		await press('v');
+		await vi.waitFor(() => expect(said()).toBe('2 mails could not be locked or unlocked.'));
+	});
+
+	it.each(['failed', 'interrupted'] as const)('waits for the next sync: %s', async (status) => {
+		ended = status;
+		const screen = await open();
+		await select(screen, 1, 2);
+		await press('v');
+		await vi.waitFor(() =>
+			expect(said()).toBe('Not in your mailbox yet: the server will try again.')
+		);
+		await expect.element(padlock(1)).toBeInTheDocument();
+	});
+
+	it('says which part of a selection failed, and still undoes the rest', async () => {
+		failed = 1;
+		const screen = await open();
+		await select(screen, 1, 2);
+		await press('v');
+		await vi.waitFor(() =>
+			expect(said()).toBe('The lock could not be changed: the mail is as it was.')
+		);
+		expect(messages.current?.undo).toBeDefined();
+	});
+
+	it('puts the open mail back too when the server refuses', async () => {
+		await open('?mail=1000');
+		await expect.element(fact()).toBeVisible();
+		mailbox = null;
+		(subject().element() as HTMLElement).focus();
+		await press('v');
+		await vi.waitFor(() =>
+			expect(said()).toBe('The lock could not be changed: the mail is as it was.')
+		);
+		await expect.element(fact()).toBeVisible();
+	});
+
+	it('says nothing more of a lock undone before the mailbox answered', async () => {
+		held = true;
+		mailbox = 'waiting';
+		const screen = await open();
+		await select(screen, 1, 2);
+		await press('v');
+		messages.undo();
+		mailbox = 'written';
+		release();
+		await vi.waitFor(() => expect(said()).toBe('Action undone.'));
+		await expect.element(padlock(1)).not.toBeInTheDocument();
+	});
+
+	it('acts on the open mail from its menu, whatever is selected', async () => {
+		const screen = await open('?mail=1000');
+		await expect.element(fact()).toBeVisible();
+		await select(screen, 2);
+		await more(reader());
+		await item('Unlock').click();
+		await expect.element(fact()).not.toBeInTheDocument();
+		await expect.element(padlock(0)).not.toBeInTheDocument();
+		expect(locks()).toEqual([[[1000], false]]);
+		await expect.element(screen.getByRole('toolbar')).toBeVisible();
+		// The key moves the selection first.
+		(subject().element() as HTMLElement).focus();
+		await press('v');
+		expect(locks()).toContainEqual([[998], true]);
+		await expect.element(padlock(2)).toBeInTheDocument();
+		await expect.element(fact()).not.toBeInTheDocument();
+	});
+
+	it('locks with v an open mail the list does not show', async () => {
+		mails[1] = { ...mails[1], location: 'archive' };
+		await open('?mail=999');
+		await expect.element(subject()).toBeVisible();
+		await expect.element(reader().getByRole('button', { name: 'Archive' })).toBeVisible();
+		(subject().element() as HTMLElement).focus();
+		subject()
+			.element()
+			.dispatchEvent(
+				new KeyboardEvent('keydown', { key: 'v', repeat: true, bubbles: true, cancelable: true })
+			);
+		await press('v');
+		await expect.element(fact()).toBeVisible();
+		expect(locks()).toEqual([[[999], true]]);
+		await press('v');
+		await expect.element(fact()).not.toBeInTheDocument();
+	});
+
+	it('locks nothing once the mailbox no longer has the open mail', async () => {
+		missing = [999];
+		await open('?mail=999');
+		await expect
+			.element(reader().getByRole('button', { name: 'Archive' }))
+			.toHaveAttribute('aria-disabled', 'true');
+		(subject().element() as HTMLElement).focus();
+		await press('v');
+		await more(reader());
+		await expect.element(item('Lock')).toHaveAttribute('aria-disabled', 'true');
+		expect(locks()).toEqual([]);
+	});
+
+	it('takes an unlocked mail out of the locked ones, once closed when it is open', async () => {
+		mails = mails.slice(0, 2).map((mail) => ({ ...mail, locked: true }));
+		await open('?is=locked&mail=1000');
+		await vi.waitFor(() => expect(ids()).toEqual([1000, 999]));
+		rows()[1].focus();
+		await press('v');
+		await vi.waitFor(() => expect(ids()).toEqual([1000]));
+		await press('v');
+		await vi.waitFor(() => expect(locks()).toHaveLength(2));
+		await expect.element(padlock(0)).not.toBeInTheDocument();
+		expect(ids()).toEqual([1000]);
+		await press('{Escape}');
+		await vi.waitFor(() => expect(ids()).toEqual([]));
 	});
 });
 

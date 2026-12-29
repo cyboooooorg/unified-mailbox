@@ -152,6 +152,7 @@ function matching(mails: Mail[], query: URLSearchParams): Mail[] {
 			(sender === null || mail.sender === sender) &&
 			(!asks('hide_spam') || (mail.tag !== 'spam' && !mail.is_phishing)) &&
 			(!asks('unread') || mail.is_read === false) &&
+			(!asks('locked') || mail.locked) &&
 			(!asks('phishing') || mail.is_phishing) &&
 			(!asks('tagged') || mail.tag !== null) &&
 			(!asks('sort_failed') || (!mail.sorted && !mail.sent)) &&

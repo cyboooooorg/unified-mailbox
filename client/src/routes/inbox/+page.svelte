@@ -9,8 +9,9 @@
 	import { events } from '../../lib/events/hub.svelte';
 	import { clampWidth, loadWidth, saveWidth } from '../../lib/inbox/list-width';
 	import MailList from '../../lib/inbox/MailList.svelte';
-	import type { Mail } from '../../lib/inbox/list.svelte';
+	import type { Choice, Mail } from '../../lib/inbox/list.svelte';
 	import Splitter from '../../lib/inbox/Splitter.svelte';
+	import { LOCK_KEY, type Lockable } from '../../lib/moves/locks';
 	import { MOVE_KEYS, type Movable, type MoveTarget, type Place } from '../../lib/moves/moves';
 	import { openMail, withMail } from '../../lib/reader/address';
 	import Reader from '../../lib/reader/Reader.svelte';
@@ -38,9 +39,7 @@
 			const { data, response } = await api.GET('/api/v1/mails/{id}', { params: { path: { id } } });
 			if (!data) return response.status === 404 ? 'missing' : null;
 			// The list knows the choices the server does not have yet.
-			const read = list?.choice(id, since);
-			const known = { ...data, ...list?.placeOf(id, since) };
-			return read === undefined ? known : { ...known, is_read: read };
+			return { ...data, ...list?.placeOf(id, since), ...list?.choice(id, since) };
 		},
 		openView: async (id) => {
 			const { data, response } = await api.POST('/api/v1/mails/{id}/view', {
@@ -57,10 +56,12 @@
 		readerKey(event: KeyboardEvent): void;
 		setRead(id: number, read: boolean): Promise<void>;
 		stamp(): number;
-		choice(id: number, since: number): boolean | undefined;
+		choice(id: number, since: number): Choice;
 		placeOf(id: number, since: number): Place | undefined;
 		act(to: MoveTarget, mails: Movable[]): void;
 		actKey(to: MoveTarget, mail: Movable): void;
+		lock(locked: boolean, mails: Lockable[]): void;
+		lockKey(mail: Lockable): void;
 		names(): { accounts: Schemas['AccountDto'][]; tags: Schemas['TagDto'][] };
 	}>();
 
@@ -143,7 +144,7 @@
 		}
 	}
 
-	/** A key from the open mail: `u` and the moves act on it, even when the list does not show it. */
+	/** A key from the open mail: `u`, `v` and the moves act on it, even when the list does not show it. */
 	function readerKey(event: KeyboardEvent) {
 		if (!plain(event) || !reader.facts) return list?.readerKey(event);
 		if (event.key === 'u') {
@@ -152,12 +153,19 @@
 		} else if (Object.hasOwn(MOVE_KEYS, event.key)) {
 			event.preventDefault();
 			if (!event.repeat) list?.actKey(MOVE_KEYS[event.key], { ...reader.facts, gone: reader.gone });
+		} else if (event.key === LOCK_KEY) {
+			event.preventDefault();
+			if (!event.repeat) list?.lockKey({ ...reader.facts, gone: reader.gone });
 		} else list?.readerKey(event);
 	}
 
 	/** The buttons of the open mail are about it alone, whatever is selected. */
 	function move(to: MoveTarget) {
 		if (reader.facts) list?.act(to, [{ ...reader.facts, gone: reader.gone }]);
+	}
+
+	function lock(locked: boolean) {
+		if (reader.facts) list?.lock(locked, [{ ...reader.facts, gone: reader.gone }]);
 	}
 
 	onMount(() =>
@@ -183,6 +191,9 @@
 		onclose={close}
 		onmarked={(ids: number[], read: boolean) => {
 			if (openId !== null && ids.includes(openId)) reader.setRead(read);
+		}}
+		onlocked={(ids: number[], locked: boolean) => {
+			if (openId !== null && ids.includes(openId)) reader.setLocked(locked);
 		}}
 		onrefused={() => reader.reload()}
 		onplaced={(id: number, place: Place) => {
@@ -211,6 +222,7 @@
 					onclose={close}
 					onmark={(read: boolean) => void list?.setRead(openId, read)}
 					onmove={move}
+					onlock={lock}
 					onkey={readerKey}
 				/>
 			{:else}
