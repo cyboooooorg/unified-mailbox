@@ -3000,7 +3000,7 @@
             }
           },
           "503": {
-            "description": "The mailbox did not take the tag: nothing changed (`provider_unavailable`)",
+            "description": "The mailbox did not take the tag, or its answer was lost: nothing changed here (`provider_unavailable`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -4716,7 +4716,7 @@
               "string",
               "null"
             ],
-            "description": "The key of the tag. Null puts back no tag, on a mail that had none\nbefore its correction."
+            "description": "The key of the tag. Null puts back no tag: refused on a mail that has\none and was never corrected."
           }
         }
       },

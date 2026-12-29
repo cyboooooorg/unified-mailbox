@@ -1161,11 +1161,11 @@ the audit log (`corrected`, `phishing_flagged`, `phishing_cleared`,
   then in the index. It answers `200` with what it replaced,
   `{"before": {"tag": "spam", "is_phishing": true}}`: sending `before` back
   undoes it. A tag other than `spam` clears the phishing flag, unless
-  `is_phishing` is given. `"tag": null` puts back no tag, on a mail that had
-  none before its correction. The answer is `422` (`unknown_tag`) for any other
+  `is_phishing` is given. `"tag": null` puts back no tag; it is refused on
+  a mail that has one and was never corrected. The answer is `422` (`unknown_tag`) for any other
   key that is not one of the tags, `unknown` included, and `503`
-  (`provider_unavailable`) when the mailbox does not take the tag: nothing
-  changed then.
+  (`provider_unavailable`) when the mailbox does not take the tag or its
+  answer is lost: nothing changed in the index then.
 - `PUT /mails/{id}/phishing` with `{"phishing": false}` clears the flag, or
   sets it, and answers `204`. Nothing changes in the mailbox.
 - `POST /mails/confirm-spam` with `{"ids": [7, 8], "confirmed": true}`, 1 to

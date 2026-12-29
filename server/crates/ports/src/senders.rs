@@ -51,8 +51,9 @@ pub trait TrustedSenderRepository: Send + Sync {
 /// Whether the mailbox itself vouches for a sender.
 #[async_trait::async_trait]
 pub trait KnownSenders: Send + Sync {
-    /// True when the user wrote to `sender`, rescued one of its mails, or
-    /// it has at least `KNOWN_MIN_MAILS` legitimate mails (DMARC passed,
+    /// True when the user wrote to `sender`, rescued one of its mails or
+    /// corrected one away from spam (not flagged as phishing nor confirmed
+    /// as spam since), or it has at least `KNOWN_MIN_MAILS` legitimate mails (DMARC passed,
     /// classified, neither spam nor unknown nor phishing, not in junk).
     /// `exclude` leaves out the mail being judged: the mail's own
     /// `(account, provider id)`.

@@ -3601,7 +3601,7 @@ impl InMemoryMails {
         self.0.lock().unwrap().mute_before_insert = Some((account, thread));
     }
 
-    /// Deletes a tag for the next `correct_tag`, as a user doing so while
+    /// Deletes a tag for `correct_tag` only, as a user doing so while
     /// the mailbox answers.
     pub fn delete_tag_before_correction(&self, tag: domain::TagKey) {
         self.0.lock().unwrap().deleted_tags.insert(tag);
@@ -4701,6 +4701,7 @@ impl MailRepository for InMemoryMails {
             mail.ai_outcome = domain::AiOutcome::Adopted;
         }
         mail.category = Some(domain::Category::Tag(key));
+        state.corrections.remove(&id);
         if let Some(entry) = audit {
             state.audit.push(entry);
         }
@@ -4716,6 +4717,11 @@ impl MailRepository for InMemoryMails {
         let mut state = self.0.lock().unwrap();
         if let Some(error) = state.fail_next.take() {
             return Err(error);
+        }
+        let row = state.rows.iter().find(|(row_id, _, _)| *row_id == id);
+        let flagged = row.is_some_and(|(_, mail, _)| state.sorting_of(id, mail).is_phishing);
+        if flagged {
+            state.phishing.insert(id, true);
         }
         let Some((_, mail, _)) = state.rows.iter_mut().find(|(row_id, _, _)| *row_id == id) else {
             return Ok(false);
@@ -4736,6 +4742,11 @@ impl MailRepository for InMemoryMails {
             usage
         });
         mail.ai_outcome = answer.ai_outcome;
+        state.corrections.remove(&id);
+        // As the SQLite adapter's: a flag already set stays.
+        if !flagged {
+            state.phishing.remove(&id);
+        }
         if let Some(entry) = audit {
             state.audit.push(entry);
         }
@@ -6414,6 +6425,44 @@ mod label_fakes_tests {
         assert_eq!((usage.input_tokens, usage.output_tokens), (107, 23));
         assert!(!repo.store_classification(id, answer, None).await.unwrap());
         assert_eq!(repo.rows()[0].1.usage.as_ref().unwrap().input_tokens, 107);
+    }
+
+    #[tokio::test]
+    async fn a_new_answer_or_an_adopted_tag_ends_a_correction() {
+        use ports::CorrectionRepository;
+        for adopted in [false, true] {
+            let repo = InMemoryMails::new();
+            let id = store(&repo, "m1", Location::Inbox).await;
+            let entry = || {
+                let actor = domain::Actor::system(domain::SystemTask::Cli);
+                let action = domain::AuditAction::Corrected;
+                AuditEntry::new(t0(), &actor, domain::Resource::Mail, action)
+            };
+            let work = tag("work");
+            repo.correct_tag(id, Some(&work), None, t0(), entry())
+                .await
+                .unwrap();
+            repo.flag_phishing(id, true, entry()).await.unwrap();
+            assert!(repo.sorting(id).correction.is_some());
+            // Its tag is deleted.
+            repo.edit(id, |mail, _| mail.category = None);
+            if adopted {
+                let written = repo.adopt_category(id, None, tag("work"), None).await;
+                assert!(written.unwrap());
+            } else {
+                let answer = StoredClassification {
+                    category: Category::Unknown,
+                    classification: None,
+                    classified_at: t0(),
+                    usage: None,
+                    ai_outcome: AiOutcome::Refused,
+                };
+                assert!(repo.store_classification(id, answer, None).await.unwrap());
+            }
+            assert_eq!(repo.sorting(id).correction, None);
+            // Neither clears a flag the user may have set.
+            assert!(repo.sorting(id).is_phishing);
+        }
     }
 
     fn rejection_usage() -> Option<StoredUsage> {

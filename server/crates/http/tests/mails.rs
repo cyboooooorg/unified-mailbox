@@ -361,7 +361,10 @@ async fn a_mail_carries_every_field() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;
     h.mail_queries.set_page(MailListPage {
-        items: vec![summary()],
+        items: vec![MailSummary {
+            spam_confirmed: true,
+            ..summary()
+        }],
         total: 12,
         next: None,
     });
@@ -387,7 +390,7 @@ async fn a_mail_carries_every_field() {
                 "locked": true,
                 "muted": true,
                 "gone": false,
-                "spam_confirmed": false,
+                "spam_confirmed": true,
                 "summary": "A summary",
                 "preview": "Hello Alice"
             }],
@@ -817,21 +820,44 @@ async fn a_corrected_and_confirmed_mail_says_so() {
 #[tokio::test]
 async fn correcting_a_tag_answers_with_what_undoes_it() {
     let (h, provider, id, token) = one_mail().await;
+    let flag = format!("{MAILS}/{}/phishing", id.get());
+    let res = send_body(&h, "PUT", &flag, &token, json!({"phishing": true})).await;
+    assert_eq!(res.status(), 204);
     let uri = format!("{MAILS}/{}/tag", id.get());
     let first = h.mails.sorting(id);
     let tag = application::tag_of(&first).map(|key| key.as_str().to_owned());
-    let before = json!({"tag": tag, "is_phishing": first.is_phishing});
-    let res = send_body(&h, "PUT", &uri, &token, json!({"tag": "spam"})).await;
+    let before = json!({"tag": tag, "is_phishing": true});
+    let res = send_body(&h, "PUT", &uri, &token, json!({"tag": "work"})).await;
     assert_eq!(res.status(), 200);
     let answer = json(res).await;
     assert_eq!(answer, json!({"before": before}));
-    assert_eq!(provider.tags("m1"), ["spam"]);
+    assert_eq!(provider.tags("m1"), ["work"]);
+    assert!(!h.mails.sorting(id).is_phishing);
     assert_eq!(h.mails.audit()[0].actor.label.as_deref(), Some("Phone"));
 
     let undo = answer["before"].clone();
     let res = send_body(&h, "PUT", &uri, &token, undo).await;
     assert_eq!(res.status(), 200);
     assert_eq!(h.mails.sorting(id), first);
+}
+
+#[tokio::test]
+async fn a_correction_goes_on_once_the_client_has_left() {
+    let (h, provider, id, token) = one_mail().await;
+    let held = h.sync.mail(id).await;
+    let uri = format!("{MAILS}/{}/tag", id.get());
+    {
+        let asked = send_body(&h, "PUT", &uri, &token, json!({"tag": "work"}));
+        let left = tokio::time::timeout(std::time::Duration::from_millis(50), asked).await;
+        assert!(left.is_err());
+    }
+    assert!(provider.tags("m1").is_empty());
+    drop(held);
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(provider.tags("m1"), ["work"]);
+    assert!(h.mails.sorting(id).correction.is_some());
 }
 
 #[tokio::test]

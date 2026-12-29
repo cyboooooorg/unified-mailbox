@@ -447,7 +447,34 @@ mod tests {
             assert_eq!(read(ids[0]).await, status, "{name}");
             assert_eq!(read(ids[1]).await, "pending", "{name}");
             assert_eq!(read(ids[2]).await, "pending", "{name}");
+            let retry = text(&store, ids[0], "action_retry_at").await;
+            assert_eq!(retry.is_some(), origin == ActionOrigin::Mute, "{name}");
         }
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn taking_a_confirmation_back_drops_the_move_of_claude_too() {
+        let (store, _dir) = open().await;
+        let one = insert(&store, new_mail("m1", tag("spam"), Location::Junk)).await;
+        let gone = insert(&store, new_mail("m2", tag("spam"), Location::Junk)).await;
+        sqlx::query("UPDATE mails SET review = 'confirmed', review_at = ?1")
+            .bind(to_db(t0()))
+            .execute(store.write())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE mails SET gone_since = ?1 WHERE id = ?2")
+            .bind(to_db(t0()))
+            .bind(gone.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        assert_eq!(text(&store, one, "action").await.as_deref(), Some("junk"));
+        let mails = [one, gone].map(|id| (id, entry(id, AuditAction::SpamUnconfirmed)));
+        let changed = store.confirm_spam(mails.into(), false, t0()).await.unwrap();
+        assert_eq!(changed, [one]);
+        assert_eq!(text(&store, one, "action").await.as_deref(), Some("none"));
+        assert_eq!(text(&store, gone, "action").await.as_deref(), Some("junk"));
         store.close().await;
     }
 
@@ -671,6 +698,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_answer_that_sees_no_phishing_leaves_the_flag() {
+        let (store, _dir) = open().await;
+        for flagged in [true, false] {
+            let id = insert(
+                &store,
+                new_mail(&format!("m-{flagged}"), None, Location::Inbox),
+            )
+            .await;
+            let audit = entry(id, AuditAction::PhishingFlagged);
+            store.flag_phishing(id, flagged, audit).await.unwrap();
+            let answer = StoredClassification {
+                category: Category::Unknown,
+                classification: None,
+                classified_at: t0(),
+                usage: None,
+                ai_outcome: AiOutcome::Refused,
+            };
+            assert!(store.store_classification(id, answer, None).await.unwrap());
+            assert_eq!(sorting_of(&store, id).await.is_phishing, flagged);
+        }
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn the_open_mail_says_what_it_was_and_who_said_so() {
         let (store, _dir) = open().await;
         for (raw, first, outcome, expected) in [
@@ -688,6 +739,8 @@ mod tests {
                 (None, false),
             ),
             ("m4", None, AiOutcome::NotAsked, (None, false)),
+            // Its tag was deleted after the answer.
+            ("m5", None, AiOutcome::Classified, (None, false)),
         ] {
             let mut mail = new_mail(raw, first, Location::Inbox);
             mail.ai_outcome = outcome;

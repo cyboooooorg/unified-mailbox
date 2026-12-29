@@ -1,7 +1,8 @@
 //! Correcting what Claude said of a mail: its tag, its phishing flag, and the
 //! verdict on a mail of the junk. No correction moves a mail.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use chrono::{DateTime, Utc};
 use domain::{
@@ -23,8 +24,8 @@ pub enum CorrectionError {
     /// The user sent the mail: it is never sorted.
     #[error("mail_sent")]
     Sent,
-    /// No tag of the user has that key, or none was asked for and the mail
-    /// had one.
+    /// No tag of the user has that key, or none was asked for and the mail,
+    /// never corrected, has one.
     #[error("unknown_tag")]
     UnknownTag,
     /// The mailbox cannot be reached, or its account must be reconnected.
@@ -179,15 +180,14 @@ impl ConfirmSpam {
         };
         let now = deps.clock.now();
         let mut live = HashMap::new();
-        let mut seen = HashSet::new();
         let (mut settled, mut pending) = (Vec::new(), Vec::new());
         for mail in deps.corrections.correction_subjects(ids).await? {
-            if !live.contains_key(&mail.account) {
+            if let Entry::Vacant(unseen) = live.entry(mail.account) {
                 // An account being removed is gone for the user.
                 let account = deps.accounts.get(mail.account).await?;
-                live.insert(mail.account, account.is_some());
+                unseen.insert(account.is_some());
             }
-            if !live[&mail.account] || !seen.insert(mail.id) {
+            if !live[&mail.account] {
                 continue;
             }
             let entry = entry(now, actor, &mail, action);
@@ -368,9 +368,7 @@ mod tests {
             let correct = CorrectTag::new(f.deps.clone());
             correct.execute(id, None, Some(false), &actor()).await
         };
-        for id in [untagged, filed] {
-            correct(&f, id, "work").await.unwrap();
-        }
+        correct(&f, untagged, "work").await.unwrap();
         assert_eq!(
             tag_of(&none(untagged).await.unwrap()).unwrap().as_str(),
             "work"
@@ -380,7 +378,7 @@ mod tests {
 
         let refused = none(filed).await.unwrap_err();
         assert!(matches!(refused, CorrectionError::UnknownTag));
-        assert_eq!(f.provider.tags("m2"), ["work"]);
+        assert_eq!(f.provider.tags("m2"), ["newsletter"]);
     }
 
     #[tokio::test]
@@ -540,6 +538,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_mails_that_changed_come_by_id_whatever_was_waited_for() {
+        let f = fixture();
+        let one = planned(&f, "m1", ActionOrigin::ClaudeDecision).await;
+        f.mails.edit(one, |_, now| now.location = Location::Junk);
+        let two = filed(&f, "m2", Location::Junk, "spam").await;
+        assert_eq!(confirm(&f, &[two, one], true).await, [one, two]);
+    }
+
+    #[tokio::test]
     async fn the_next_pass_leaves_a_corrected_mail_where_it_is() {
         let f = reconciling().await;
         let tag = planned(&f, "m1", ActionOrigin::ClaudeDecision).await;
@@ -653,6 +660,11 @@ mod tests {
         confirm(&f, &[id], true).await;
         assert_eq!(waker.wakes(), 3);
         confirm(&f, &[id], true).await;
+        assert_eq!(waker.wakes(), 3);
+        // Refused by the index, once the mailbox answered.
+        let personal = TagKey::from_stored("personal").unwrap();
+        f.mails.delete_tag_before_correction(personal);
+        correct(&f, id, "personal").await.unwrap_err();
         assert_eq!(waker.wakes(), 3);
     }
 }

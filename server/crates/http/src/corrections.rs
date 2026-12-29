@@ -20,8 +20,8 @@ const CONFIRM_MAX: usize = 1000;
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CorrectTagRequest {
-    /// The key of the tag. Null puts back no tag, on a mail that had none
-    /// before its correction.
+    /// The key of the tag. Null puts back no tag: refused on a mail that has
+    /// one and was never corrected.
     #[schema(required = true)]
     // Required: a body without it would otherwise read as null.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -84,7 +84,7 @@ pub struct SpamConfirmedDto {
         (status = 415, description = "Body is not JSON", body = ErrorBody),
         (status = 422, description = "Malformed body, or no such tag for this mail (`unknown_tag`)", body = ErrorBody),
         (status = 500, description = "Internal error", body = ErrorBody),
-        (status = 503, description = "The mailbox did not take the tag: nothing changed (`provider_unavailable`)", body = ErrorBody),
+        (status = 503, description = "The mailbox did not take the tag, or its answer was lost: nothing changed here (`provider_unavailable`)", body = ErrorBody),
     ))]
 async fn correct_tag(
     device: CurrentDevice,
@@ -92,11 +92,18 @@ async fn correct_tag(
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<CorrectTagRequest>,
 ) -> Result<Json<TagCorrectedDto>, ApiError> {
-    let (tag, actor) = (body.tag.as_deref(), device.actor());
-    let correct = &state.correct_tag;
-    let before = correct
-        .execute(MailId::new(id), tag, body.is_phishing, &actor)
-        .await?;
+    // On its own: a client that leaves meanwhile must not stop it between the
+    // mailbox and the index.
+    let correction = tokio::spawn(async move {
+        let (tag, actor) = (body.tag.as_deref(), device.actor());
+        let correct = &state.correct_tag;
+        correct
+            .execute(MailId::new(id), tag, body.is_phishing, &actor)
+            .await
+    });
+    let before = correction
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::Internal, "the correction stopped"))??;
     Ok(Json(TagCorrectedDto {
         before: TagBeforeDto {
             tag: tag_of(&before).map(TagKey::as_str).map(str::to_owned),

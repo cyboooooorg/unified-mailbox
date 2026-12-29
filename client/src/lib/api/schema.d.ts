@@ -1225,8 +1225,8 @@ export interface components {
              */
             is_phishing?: boolean | null;
             /**
-             * @description The key of the tag. Null puts back no tag, on a mail that had none
-             *     before its correction.
+             * @description The key of the tag. Null puts back no tag: refused on a mail that has
+             *     one and was never corrected.
              */
             tag: string | null;
         };
@@ -4186,7 +4186,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
-            /** @description The mailbox did not take the tag: nothing changed (`provider_unavailable`) */
+            /** @description The mailbox did not take the tag, or its answer was lost: nothing changed here (`provider_unavailable`) */
             503: {
                 headers: {
                     [name: string]: unknown;

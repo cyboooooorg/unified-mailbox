@@ -131,7 +131,8 @@ Two places write a tag read before the correction:
   again. A tag written for one mail alone is read and written under that lock.
   Holding all the locks during the grouped call would be simpler, but a
   correction, or a move, could then wait for minutes. A tag correction also
-  writes `touched_at`: a listing asked for before it cannot replace the tag.
+  writes `touched_at`: a listing asked for before it cannot replace the tag,
+  nor bring back one that was taken off.
 
 Nothing else writes over a correction: reconciliation does not read tags, and
 the label check never replaces a stored tag by that of the mailbox.
@@ -159,6 +160,8 @@ A first tag deleted since is shown as "a deleted tag".
 
 A mail left without a tag this way can be sorted again by a full resync, by
 Claude or from the mailbox. It is then no longer corrected, as in Mailbot.
+Claude's answer never clears a phishing flag that is set, since the user may
+have set it; it can flag again a mail whose flag the user cleared.
 
 ## Differences with Mailbot
 
@@ -184,9 +187,12 @@ Claude or from the mailbox. It is then no longer corrected, as in Mailbot.
 
 - `before` is what Undo sends back to the same route. `is_phishing` is for it:
   given, it is stored as such; left out, rule 3 applies.
-- `tag: null` puts back "no tag". It is accepted only for a mail that had none
-  before its correction: it then finds again exactly what it had, `unknown`
-  included. Otherwise 422.
+- `tag: null` puts back "no tag". A mail that had none before its correction
+  finds again exactly what it had, `unknown` included. A mail that had one,
+  whose corrected tag was deleted since, is left without a tag, still
+  corrected. On a mail that has a tag and was never corrected: 422. Known
+  limit: such a mail without a tag, given its very first tag again, is no
+  longer corrected, so Undo answers 422.
 - 404 `not_found`: unknown mail, one missing from its mailbox, or one of an
   account being removed. The third route leaves such ids out.
 - 409 `mail_sent`, new: the mail was sent by the user.

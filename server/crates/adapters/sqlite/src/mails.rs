@@ -982,7 +982,8 @@ impl MailRepository for Store {
         let usage = answer.usage.as_ref();
         let mut tx = self.write().begin().await.map_err(fail)?;
         let changed = sqlx::query(
-            "UPDATE mails SET category = ?, priority = ?, needs_reply = ?, is_phishing = ?, \
+            "UPDATE mails SET category = ?, priority = ?, needs_reply = ?, \
+             is_phishing = is_phishing OR ?, \
              spam_confidence = ?, summary = ?, reason = ?, classified_at = ?, model = ?, \
              input_tokens = input_tokens + ?, output_tokens = output_tokens + ?, \
              billing = ?, ai_outcome = ?, corrected_from = NULL, corrected_at = NULL \

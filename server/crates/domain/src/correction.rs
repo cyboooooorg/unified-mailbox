@@ -31,8 +31,10 @@ impl Sorting {
     /// it is chosen again. A tag other than spam clears the phishing flag,
     /// unless `is_phishing` says what it becomes.
     ///
-    /// `None` when no tag is asked for, and the mail had one before its
-    /// correction: only what had no tag goes back to none.
+    /// No tag at all gives back what the mail had before its correction,
+    /// when that was no tag. Otherwise it leaves the mail corrected, with
+    /// none: what the deletion of its tag had made of it. `None` when the
+    /// user never corrected that mail and it has a tag.
     pub fn choose(
         &self,
         tag: Option<&TagKey>,
@@ -45,7 +47,10 @@ impl Sorting {
         };
         let category = match tag {
             Some(tag) => Some(Category::Tag(tag.clone())),
-            None if matches!(first, Some(Category::Tag(_))) => return None,
+            None if matches!(first, Some(Category::Tag(_))) => {
+                self.correction.as_ref()?;
+                None
+            }
             None => first.clone(),
         };
         let correction = if category == *first {
@@ -153,7 +158,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_mail_that_had_no_tag_goes_back_to_none() {
+    fn no_tag_is_given_back_to_a_mail_that_had_none() {
         for first in [Some(Category::Unknown), None] {
             let plain = sorted(first, false);
             let once = plain.choose(Some(&key("work")), None, at(1)).unwrap();
@@ -162,8 +167,21 @@ mod tests {
         }
         let had_one = sorted(tag("news"), false);
         assert_eq!(had_one.choose(None, None, at(1)), None);
-        let once = had_one.choose(Some(&key("work")), None, at(1)).unwrap();
-        assert_eq!(once.choose(None, None, at(2)), None);
+    }
+
+    #[test]
+    fn a_corrected_mail_whose_tag_was_deleted_goes_back_to_none() {
+        let deleted = Sorting {
+            category: None,
+            is_phishing: false,
+            correction: from(tag("spam"), 1),
+        };
+        let again = deleted.choose(Some(&key("news")), None, at(2)).unwrap();
+        assert_eq!(again.correction, from(tag("spam"), 2));
+        let undone = again.choose(None, Some(false), at(3)).unwrap();
+        assert_eq!(undone.category, None);
+        assert_eq!(undone.correction, from(tag("spam"), 3));
+        assert_eq!(undone.choose(None, None, at(4)), Some(undone.clone()));
     }
 
     #[test]
