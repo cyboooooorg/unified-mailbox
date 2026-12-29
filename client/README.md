@@ -218,7 +218,7 @@ navigation.
   mail uses `PUT /mails/{id}/read`; a selection is a job, and can be undone for 8
   seconds.
 - **Moving mails.** Archive, trash, junk or back to the inbox: from the row
-  (archive only, on hover or focus), the open mail and a selection.
+  (archive only), the open mail and a selection.
   `src/lib/moves/moves.ts` holds the keys, what is said, and which moves apply
   to a mail (`applies`, the same rule as the server's `UserMove::skips`); a
   button that applies to none is disabled, never removed. `list.move` shows the
@@ -230,8 +230,16 @@ navigation.
   it alone. Undo
   stays for 8 seconds, and works while the job runs: the server knows where each
   mail was. More than 1,000 mails go in several jobs, undone together.
+- **Locking.** "Lock" or "Unlock" is in the "…" menu of the open mail and of the
+  selection, and on the row (on hover, or once Tab reaches it: the buttons of a
+  row lie over its end, and take no width from its text). A selection locks as long as one
+  of its mails is not locked; `src/lib/moves/locks.ts` leaves out the mails already
+  in that state, which Undo then leaves alone. The server holds the lock whatever
+  the mailbox answers: a message says when the mailbox does not have it yet, or
+  cannot store it. The padlock comes back as it was only when the server refuses.
+  Under the "Locked" filter an unlocked mail leaves, unless it is open.
 - **Keyboard.** `j`, `k`, the arrows, `Enter`, `o`, `x`, `u`, `e` (archive), `#`
-  or `Delete` (trash), `!` (spam), `i` (inbox), `z` (undo), `Escape` and `?`
+  or `Delete` (trash), `!` (spam), `i` (inbox), `v` (lock), `z` (undo), `Escape` and `?`
   work while the focus is in the list, which has one stop for Tab. From the open
   mail, all but `Enter`, `o` and `x` work too; the arrows scroll it. They
   work as well once a press on the text of the mail has left the focus nowhere,

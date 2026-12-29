@@ -186,6 +186,10 @@ export function createReader(deps: ReaderDeps) {
 		setRead(read: boolean): void {
 			if (facts) facts = { ...facts, is_read: read };
 		},
+		/** Locked or not, the same. */
+		setLocked(locked: boolean): void {
+			if (facts) facts = { ...facts, locked };
+		},
 		/** Moved here, before the server confirms it. */
 		setPlace(place: Pick<Facts, 'location' | 'folder_path'>): void {
 			if (facts) facts = { ...facts, ...place };

@@ -293,7 +293,7 @@
 	"reader_why": "Why",
 	"reader_summary": "Summary",
 	"reader_lock": "Lock",
-	"reader_lock_text": "No automatic action touches this mail.",
+	"reader_lock_text": "No automatic action moves this mail.",
 	"reader_verified": "Verified sender",
 	"reader_unverified": "Sender not verified",
 	"reader_no_address": "(no address)",
@@ -396,5 +396,17 @@
 	"archive_all_many": "{count} mails in the inbox will be archived, whatever their age.",
 	"archive_all_locked": "Locked mails stay in the inbox.",
 	"archive_all_none": "No mail from this sender in the inbox, or only locked ones.",
-	"archive_all_failed": "The mails could not be archived. Try again."
+	"archive_all_failed": "The mails could not be archived. Try again.",
+	"lock_lock": "Lock",
+	"lock_unlock": "Unlock",
+	"lock_locked_one": "Mail locked. Automatic sorting will not move it.",
+	"lock_locked": "{count} mails locked. Automatic sorting will not move them.",
+	"lock_unlocked_one": "Mail unlocked. Automatic sorting can move it.",
+	"lock_unlocked": "{count} mails unlocked. Automatic sorting can move them.",
+	"lock_waiting": "Not in your mailbox yet: the server will try again.",
+	"lock_unsupported": "Your mailbox cannot store it: it stays in the app.",
+	"lock_still_there": "Your mailbox cannot remove its lock: only the app is unlocked.",
+	"lock_failed_one": "The lock could not be changed: the mail is as it was.",
+	"lock_failed": "{count} mails could not be locked or unlocked.",
+	"shortcuts_lock": "Lock or unlock"
 }

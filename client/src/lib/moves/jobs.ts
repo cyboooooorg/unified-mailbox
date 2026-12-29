@@ -1,8 +1,9 @@
-/** The jobs that move mails, for every screen. */
+/** The requests that move and lock mails, and their jobs, for every screen. */
 import { api } from '../api/app';
 import { session } from '../auth/session.svelte';
 import { events } from '../events/hub.svelte';
 import { followJob } from '../status/follow-job';
+import type { Locked } from './locks';
 import type { MoveTarget } from './moves';
 
 async function fetchJob(id: number) {
@@ -38,4 +39,32 @@ export async function moveEnd(id: number): Promise<MoveEnd | null> {
 	const job = await jobEnd(id);
 	if (job?.status !== 'succeeded') return null;
 	return { failed: job.failed, skipped: job.counters?.skipped ?? 0 };
+}
+
+/** `null` when the server refused. */
+export async function lockOne(id: number, locked: boolean): Promise<Locked | null> {
+	const { data } = await api.PUT('/api/v1/mails/{id}/lock', {
+		params: { path: { id } },
+		body: { locked }
+	});
+	if (!data) return null;
+	return {
+		failed: 0,
+		waiting: Number(data.mailbox === 'waiting'),
+		unsupported: Number(data.mailbox === 'unsupported')
+	};
+}
+
+/** The same for several: the server holds every lock before it gives the id of the job. */
+export async function lockMany(ids: number[], locked: boolean): Promise<Locked | null> {
+	const { data } = await api.POST('/api/v1/mails/lock', { body: { ids, locked } });
+	if (!data) return null;
+	const job = await jobEnd(data.job_id);
+	// A job that stopped leaves the rest to the next sync.
+	if (job && job.status !== 'succeeded') return { failed: 0, waiting: ids.length, unsupported: 0 };
+	return {
+		failed: job?.failed ?? 0,
+		waiting: job?.counters?.waiting ?? 0,
+		unsupported: job?.counters?.unsupported ?? 0
+	};
 }

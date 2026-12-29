@@ -149,8 +149,9 @@ made from the app before.
 
 ### Places
 
-- **Row, on a computer:** a third button after archive and read or unread, on
-  hover and focus.
+- **Row, on a computer:** a third button after archive and read or unread. The
+  three lie over the end of the row, on hover or once Tab reaches one of them:
+  hidden, they take no width from the text.
 - **"…" menu** of the open mail and of the selection: "Lock" or "Unlock", on
   a computer as on a phone. The bar of a phone has no room left, and one
   place is easier to remember than two.
@@ -173,7 +174,8 @@ made from the app before.
   the number for several.
 - When the mailbox did not take it, once this is known, still with Undo:
   - `waiting`: "Not in your mailbox yet: the server will try again."
-  - `unsupported`: "Your mailbox cannot store it: it stays in the app."
+  - `unsupported`: "Your mailbox cannot store it: it stays in the app."; after
+    an unlock, "Your mailbox cannot remove its lock: only the app is unlocked."
 - A request the server refused puts the padlock back, and says so.
 - Undo changes back only the mails the action changed. Mailbot unlocks them
   all, the ones locked before included.

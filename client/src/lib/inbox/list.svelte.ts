@@ -1,6 +1,7 @@
 /* eslint-disable svelte/prefer-svelte-reactivity -- the maps and sets here are never read by a template */
 import type { components } from '../api/schema';
 import type { MoveEnd } from '../moves/jobs';
+import type { Locked } from '../moves/locks';
 import { samePlace, type Movable, type Moved, type MoveTarget, type Place } from '../moves/moves';
 import type { MailQuery } from './filters';
 
@@ -9,7 +10,7 @@ type MailPage = components['schemas']['MailPageDto'];
 
 /** The changes the server announces within this time make one refresh. */
 export const CHANGES_MS = 800;
-/** The most mails one request may mark, or move. */
+/** The most mails one request may mark, lock or move. */
 export const MARK_MAX = 1000;
 
 export interface MailListDeps {
@@ -19,6 +20,9 @@ export interface MailListDeps {
 	markOne(id: number, read: boolean): Promise<boolean>;
 	/** How many mails failed once the job has ended; `null` when it never started. */
 	markMany(ids: number[], read: boolean): Promise<number | 'unknown' | null>;
+	/** `null` when the server refused: it holds the lock whatever the mailbox says. */
+	lockOne(id: number, locked: boolean): Promise<Locked | null>;
+	lockMany(ids: number[], locked: boolean): Promise<Locked | null>;
 	/** The id of the job; `null` when it did not start. */
 	startMove(ids: number[], to: MoveTarget): Promise<number | null>;
 	startUndo(job: number): Promise<number | null>;
@@ -33,6 +37,21 @@ export interface Marked {
 	failed: number;
 	unsure: boolean;
 }
+
+/** What the user switches on a mail. */
+type Switch = 'is_read' | 'locked';
+export type Choice = Partial<Pick<Mail, Switch>>;
+interface Choices {
+	/** The last choice for each mail that waits for its answer: shown over `base`. */
+	sent: Map<number, { value: boolean; order: number }>;
+	/** The last choice the server took for each mail, and when. */
+	taken: Map<number, { value: boolean; order: number; at: number }>;
+}
+const SWITCHES: Switch[] = ['is_read', 'locked'];
+
+/** Whether the filters show the mail, as far as its switches go. */
+const passes = (query: MailQuery, mail: Pick<Mail, Switch>): boolean =>
+	(!query.unread || mail.is_read === false) && (!query.locked || mail.locked);
 
 /** A move on its way. */
 export interface Move {
@@ -79,10 +98,25 @@ export function createMailList(deps: MailListDeps) {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	/** What the server said, without the choices it has not confirmed. */
 	let base: Mail[] = [];
-	/** The last choice for each mail that waits for its answer: shown over `base`. */
-	const sent = new Map<number, { read: boolean; order: number }>();
-	/** The last choice the server took for each mail, and when. */
-	const taken = new Map<number, { read: boolean; order: number; at: number }>();
+	const choices: Record<Switch, Choices> = {
+		is_read: { sent: new Map(), taken: new Map() },
+		locked: { sent: new Map(), taken: new Map() }
+	};
+	/** What was chosen for a mail, by the switches `pick` finds a choice for. */
+	const choose = (pick: (of: Choices) => { value: boolean } | undefined): Choice => {
+		const choice: Choice = {};
+		for (const name of SWITCHES) {
+			const found = pick(choices[name]);
+			if (found) choice[name] = found.value;
+		}
+		return choice;
+	};
+	/** Those the server took after `since`. */
+	const takenSince = (id: number, since: number) =>
+		choose(({ taken }) => {
+			const choice = taken.get(id);
+			return choice && choice.at > since ? choice : undefined;
+		});
 	let order = 0;
 	/** Counts the choices taken: a page asked for before one may not know it. */
 	let clock = 0;
@@ -97,10 +131,22 @@ export function createMailList(deps: MailListDeps) {
 	const labels = new Map<number, MoveTarget>();
 	/** The mails of `base` that had left when the server gave `total`. */
 	let uncounted = new Set<number>();
-	/** `total` came while mails were moving: it may count some of them or not. */
+	/** `total` came while something was pending: it may count some of those mails or not. */
 	let uncertain = false;
-	/** The list, by its request, that waits for the moves to end before it is compared. */
+	/** The list, by its request, that waits for the answers before it is compared. */
 	let waiting = -1;
+
+	/**
+	 * Something chosen here waits for its answer: the server may already list it, or not. It
+	 * holds a lock, and announces it, before the mailbox answers.
+	 */
+	const pending = () => moving.size > 0 || SWITCHES.some((name) => choices[name].sent.size > 0);
+	/** Once nothing is pending, the list that waited for it is compared. */
+	const compareLater = () => {
+		if (pending() || waiting !== latest) return;
+		waiting = -1;
+		changed();
+	};
 
 	/** Where the mail is, when an answer to a request that left at `since` cannot know it. */
 	const placeSince = (id: number, since: number): Place | undefined => {
@@ -117,7 +163,7 @@ export function createMailList(deps: MailListDeps) {
 	/** The total of an answer to a request that left at `from`. */
 	const count = (answer: number, from: number) => {
 		total = answer;
-		uncertain = moving.size > 0 || clock !== from;
+		uncertain = pending() || clock !== from;
 		uncounted = new Set(
 			base
 				.filter((mail) => {
@@ -135,10 +181,10 @@ export function createMailList(deps: MailListDeps) {
 
 	const render = () => {
 		const chosen = (mail: Mail) => {
-			const choice = sent.get(mail.id);
+			const choice = choose(({ sent }) => sent.get(mail.id));
 			const { place } = locate(mail);
-			if (!choice && !place) return mail;
-			return { ...mail, ...place, is_read: choice ? choice.read : mail.is_read };
+			if (!place && Object.keys(choice).length === 0) return mail;
+			return { ...mail, ...place, ...choice };
 		};
 		const shown = base.filter((mail) => locate(mail).shown).map(chosen);
 		hidden = 0;
@@ -164,11 +210,8 @@ export function createMailList(deps: MailListDeps) {
 		const page = await deps.fetchPage(asked).catch(() => null);
 		if (!page) return null;
 		const mails = page.items
-			.map((mail) => {
-				const choice = taken.get(mail.id);
-				return choice && choice.at > from ? { ...mail, is_read: choice.read } : mail;
-			})
-			.filter((mail) => !asked.unread || mail.is_read === false);
+			.map((mail) => ({ ...mail, ...takenSince(mail.id, from) }))
+			.filter((mail) => passes(asked, mail));
 		return { ...page, items: mails, total: page.total - (page.items.length - mails.length) };
 	}
 
@@ -243,8 +286,8 @@ export function createMailList(deps: MailListDeps) {
 		}
 		if (outdated) return;
 		if (!loaded || (pages === 1 && deps.mayRefresh())) return load();
-		if (moving.size > 0) {
-			// The server moves them one by one: it is compared once they have all moved.
+		if (pending()) {
+			// The server takes them one by one: it is compared once it has them all.
 			waiting = latest;
 			return;
 		}
@@ -254,7 +297,7 @@ export function createMailList(deps: MailListDeps) {
 		const page = await attempt(query);
 		if (id !== latest || mine !== checks || !page) return;
 		// Something was chosen here meanwhile, that this answer may not know.
-		if (clock !== from || moving.size > 0) return changed();
+		if (clock !== from || pending()) return changed();
 		const ours = base
 			.filter((mail) => locate(mail).shown)
 			.map((mail) => ({ ...mail, ...locate(mail).place }));
@@ -269,23 +312,70 @@ export function createMailList(deps: MailListDeps) {
 	}
 
 	/** Settles a choice: `true` taken, `false` refused, `null` nobody can say. */
-	function settle(ids: number[], read: boolean, mine: number, outcome: boolean | null): void {
+	function settle(
+		name: Switch,
+		ids: number[],
+		value: boolean,
+		mine: number,
+		outcome: boolean | null
+	): void {
+		const { sent, taken } = choices[name];
 		for (const id of ids) if (sent.get(id)?.order === mine) sent.delete(id);
 		if (outcome !== false) {
 			if (outcome) clock++;
 			// An older choice may be answered after a newer one, which holds.
 			const won = new Set(ids.filter((id) => (taken.get(id)?.order ?? 0) < mine));
-			if (outcome) for (const id of won) taken.set(id, { read, order: mine, at: clock });
-			base = base.map((mail) => (won.has(mail.id) ? { ...mail, is_read: read } : mail));
-			if (outcome && kept && won.has(kept.id)) kept = { ...kept, is_read: read };
-			if (outcome && read && query.unread) {
-				const left = base.filter((mail) => !won.has(mail.id) || sent.has(mail.id));
+			if (outcome) for (const id of won) taken.set(id, { value, order: mine, at: clock });
+			base = base.map((mail) => (won.has(mail.id) ? { ...mail, [name]: value } : mail));
+			if (outcome && kept && won.has(kept.id)) kept = { ...kept, [name]: value };
+			if (outcome) {
+				const left = base.filter(
+					(mail) => !won.has(mail.id) || sent.has(mail.id) || passes(query, mail)
+				);
 				const gone = base.filter((mail) => !left.includes(mail) && !uncounted.has(mail.id));
 				total = Math.max(0, total - gone.length);
 				base = left;
 			}
 		}
 		render();
+		compareLater();
+	}
+
+	/**
+	 * Switches mails, at once on screen. `ask` says how many of a part failed, as `markMany`.
+	 * A mail refused is put back; when the server does not say which ones were, the list is
+	 * read again, or offered to be.
+	 */
+	async function change(
+		name: Switch,
+		ids: number[],
+		value: boolean,
+		ask: (part: number[]) => Promise<number | 'unknown' | null>
+	): Promise<Marked> {
+		const { sent } = choices[name];
+		const mine = ++order;
+		for (const id of ids) sent.set(id, { value, order: mine });
+		render();
+		const result: Marked = { failed: 0, unsure: false };
+		let again = false;
+		for (let at = 0; at < ids.length; at += MARK_MAX) {
+			// Undo came first: what was not sent yet has nothing left to say.
+			const part = ids.slice(at, at + MARK_MAX).filter((id) => sent.get(id)?.order === mine);
+			if (part.length === 0) continue;
+			const lost = await ask(part).catch(() => null);
+			if (lost === 'unknown') {
+				result.unsure = again = true;
+				settle(name, part, value, mine, null);
+				continue;
+			}
+			const failed = lost ?? part.length;
+			result.failed += failed;
+			const all = failed >= part.length;
+			if (failed > 0 && !all) again = true;
+			settle(name, part, value, mine, failed === 0 ? true : all ? false : null);
+		}
+		if (again) await reread();
+		return result;
 	}
 
 	/** `true`: they are there, `null`: some may not be, and the list is to be read again. */
@@ -302,10 +392,7 @@ export function createMailList(deps: MailListDeps) {
 			}
 		}
 		render();
-		if (moving.size === 0 && waiting === latest) {
-			waiting = -1;
-			changed();
-		}
+		compareLater();
 	}
 
 	/** Some mails are not where the screen says, and the server did not say which ones. */
@@ -373,13 +460,13 @@ export function createMailList(deps: MailListDeps) {
 		/** To give `choice` when a request leaves. */
 		stamp: (): number => clock,
 		/**
-		 * Read or unread, as chosen here, when a request that left at `since` cannot know it:
-		 * the mailbox has not answered yet, or took it since.
+		 * What was chosen here for a mail, when a request that left at `since` cannot know it:
+		 * the server has not answered yet, or took it since.
 		 */
-		choice(id: number, since: number): boolean | undefined {
-			const settled = taken.get(id);
-			return sent.get(id)?.read ?? (settled && settled.at > since ? settled.read : undefined);
-		},
+		choice: (id: number, since: number): Choice => ({
+			...takenSince(id, since),
+			...choose(({ sent }) => sent.get(id))
+		}),
 		/** The same for its place. */
 		place: placeSince,
 		/** Whether a move made here put it where it is. */
@@ -388,41 +475,22 @@ export function createMailList(deps: MailListDeps) {
 			clearTimeout(timer);
 			latest++;
 		},
-		/**
-		 * Marks mails, at once on screen. A mail refused is put back; when the server does
-		 * not say which ones were, the list is read again, or offered to be.
-		 */
-		async mark(ids: number[], read: boolean): Promise<Marked> {
-			const mine = ++order;
-			for (const id of ids) sent.set(id, { read, order: mine });
-			render();
-			if (ids.length === 1) {
-				const ok = await deps.markOne(ids[0], read).catch(() => false);
-				settle(ids, read, mine, ok);
-				return { failed: ok ? 0 : 1, unsure: false };
-			}
-			const result: Marked = { failed: 0, unsure: false };
-			let again = false;
-			for (let at = 0; at < ids.length; at += MARK_MAX) {
-				// Undo came first: what was not sent yet has nothing left to say.
-				const part = ids.slice(at, at + MARK_MAX).filter((id) => sent.get(id)?.order === mine);
-				if (part.length === 0) continue;
-				const lost = await deps.markMany(part, read).catch(() => null);
-				if (lost === null) {
-					result.failed += part.length;
-					settle(part, read, mine, false);
-				} else if (lost === 'unknown') {
-					result.unsure = again = true;
-					settle(part, read, mine, null);
-				} else {
-					result.failed += lost;
-					const all = lost >= part.length;
-					if (lost > 0 && !all) again = true;
-					settle(part, read, mine, lost === 0 ? true : all ? false : null);
-				}
-			}
-			if (again) await reread();
-			return result;
+		mark: (ids: number[], read: boolean): Promise<Marked> =>
+			change('is_read', ids, read, async (part) => {
+				if (ids.length > 1) return deps.markMany(part, read);
+				return (await deps.markOne(part[0], read)) ? 0 : 1;
+			}),
+		async lock(ids: number[], locked: boolean): Promise<Locked> {
+			let [waiting, unsupported] = [0, 0];
+			const { failed } = await change('locked', ids, locked, async (part) => {
+				const end = await (ids.length > 1
+					? deps.lockMany(part, locked)
+					: deps.lockOne(part[0], locked));
+				waiting += end?.waiting ?? 0;
+				unsupported += end?.unsupported ?? 0;
+				return end && end.failed;
+			});
+			return { failed, waiting, unsupported };
 		},
 		/**
 		 * Moves mails, at once on screen: those the filters no longer show leave the list, and

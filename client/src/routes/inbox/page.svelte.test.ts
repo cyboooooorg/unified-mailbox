@@ -573,6 +573,7 @@ describe('the keyboard', () => {
 		expect(focused()).toBe(1);
 		await userEvent.keyboard('?');
 		await expect.element(screen.getByRole('dialog', { name: 'Keyboard shortcuts' })).toBeVisible();
+		await expect.element(screen.getByText('Lock or unlock')).toBeVisible();
 	});
 
 	it('stays in the list when its mail leaves it', async () => {

@@ -119,6 +119,81 @@ for (const width of [360, 1100]) {
 	);
 }
 
+eachBrowser('the buttons of a row take no width from its text', (tools) =>
+	withServer(async (own) => {
+		const { page, expect } = tools;
+		await open(page, '/inbox', 1100, own.url);
+		const row = page.getByRole('article').nth(1);
+		const [whole, text] = [(await row.boundingBox())!, (await row.locator('.mail').boundingBox())!];
+		// Its own padding, 8 px, is all that is left.
+		expect(whole.x + whole.width - text.x - text.width).toBeLessThan(10);
+		const shown = () => row.locator('.actions').evaluate((one) => getComputedStyle(one).opacity);
+		await row.focus();
+		expect(await shown()).toBe('0');
+		await page.keyboard.press('Tab');
+		expect(await shown()).toBe('1');
+		await page.getByRole('heading', { level: 1 }).first().click();
+		await row.hover();
+		expect(await shown()).toBe('1');
+		expect(await row.locator('.mail').boundingBox()).toEqual(text);
+	})
+);
+
+eachBrowser('locking the open mail on a phone, then undoing it', (tools) =>
+	withServer(async (own) => {
+		const { page, expect, violations } = tools;
+		await open(page, '/inbox', 360, own.url);
+		await page.getByRole('article').nth(1).click();
+		await page.getByRole('heading', { name: 'Photos du week-end' }).waitFor();
+		await page.getByRole('button', { name: 'More actions' }).click();
+		await page.getByRole('menuitem', { name: 'Lock', exact: true }).click();
+		await page.getByText('Mail locked. Automatic sorting will not move it.').waitFor();
+		const fact = page.getByText('No automatic action moves this mail.');
+		await fact.waitFor();
+		await expectNothingWider(tools);
+		await page.getByRole('button', { name: 'Undo' }).click();
+		await page.getByText('Action undone.').waitFor();
+		await fact.waitFor({ state: 'detached' });
+		expect(await violations()).toEqual([]);
+	})
+);
+
+eachBrowser('locking a mail from its row, and with the key, on a computer', (tools) =>
+	withServer(async (own) => {
+		const { page, expect, violations } = tools;
+		await open(page, '/inbox', 1100, own.url);
+		const row = page.getByRole('article').nth(1);
+		await row.hover();
+		await row.getByRole('button', { name: 'Lock', exact: true }).click();
+		const padlock = row.getByText('Locked', { exact: true });
+		await padlock.waitFor({ state: 'attached' });
+		await page.mouse.move(0, 0);
+		await expectNothingWider(tools);
+		await page.keyboard.press('z');
+		await padlock.waitFor({ state: 'detached' });
+		await page.getByText('Action undone.').waitFor();
+		await page.keyboard.press('v');
+		await padlock.waitFor({ state: 'attached' });
+		await page.getByRole('button', { name: 'Select', exact: true }).click();
+		await row.click({ position: { x: 150, y: 20 } });
+		await page
+			.getByRole('article')
+			.nth(2)
+			.click({ position: { x: 150, y: 20 } });
+		await page.getByRole('button', { name: 'More actions' }).click();
+		await page.getByRole('menuitem', { name: 'Lock', exact: true }).click();
+		await page.getByText('Mail locked. Automatic sorting will not move it.').waitFor();
+		await page.reload();
+		await padlock.waitFor({ state: 'attached' });
+		await page
+			.getByRole('article')
+			.nth(2)
+			.getByText('Locked', { exact: true })
+			.waitFor({ state: 'attached' });
+		expect(await violations()).toEqual([]);
+	})
+);
+
 eachBrowser('the bar of a selection fits a small phone, and its menu works', (tools) =>
 	withServer(async (own) => {
 		const { page, expect, violations } = tools;
