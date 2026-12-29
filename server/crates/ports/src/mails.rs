@@ -11,8 +11,9 @@ use std::collections::HashSet;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, ActionStatus, AiOutcome, AuditEntry, Category, Classification, Location, MailId,
-    MailMeta, MailUpdate, MessageKey, PlannedAction, ProviderMailId, Review, Stored, TagKey,
+    AccountId, ActionOrigin, ActionStatus, AiOutcome, AuditEntry, Category, Classification,
+    Location, MailId, MailMeta, MailUpdate, MessageKey, PlannedAction, ProviderMailId, Review,
+    Stored, TagKey, ThreadId,
 };
 
 use crate::classifier::Billing;
@@ -51,6 +52,8 @@ pub struct NewMail {
     pub ai_tried_at: Option<DateTime<Utc>>,
     pub action: Option<PlannedAction>,
     pub action_status: Option<ActionStatus>,
+    /// Who asked for `action`; says nothing without one.
+    pub action_origin: ActionOrigin,
 }
 
 /// The outcome of [`MailRepository::insert`].
@@ -62,6 +65,15 @@ pub enum Inserted {
     AlreadyKnown,
     /// The account was deleted meanwhile: nothing was written.
     AccountGone,
+}
+
+/// The conversation of a stored mail, to mute it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailConversation {
+    pub account: AccountId,
+    /// `None` when the provider gave none.
+    pub thread: Option<ThreadId>,
+    pub subject: String,
 }
 
 /// A stored mail whose planned move was not applied yet.
@@ -84,6 +96,10 @@ pub struct PendingMail {
     pub attempts: u32,
     /// The lock the server holds: it can be ahead of the mailbox's.
     pub locked: bool,
+    /// Who asked for `action`.
+    pub origin: ActionOrigin,
+    /// The conversation of the mail is muted now.
+    pub muted: bool,
 }
 
 /// How a planned move ended, to record on the stored mail.
@@ -149,6 +165,8 @@ pub struct LabelRow {
     pub ai_tried_at: Option<DateTime<Utc>>,
     /// When the mail was received.
     pub received_at: DateTime<Utc>,
+    /// The conversation of the mail is muted.
+    pub muted: bool,
 }
 
 /// A stored mail as the label check re-reads it just before it fetches a
@@ -165,6 +183,8 @@ pub struct LabelTarget {
     pub gone: bool,
     /// An action on the mail is still pending.
     pub pending: bool,
+    /// The conversation of the mail is muted.
+    pub muted: bool,
     /// When the server last recorded an action on the mail
     /// (`record_action`, never reconciliation); `None` when it never did.
     pub touched_at: Option<DateTime<Utc>>,
@@ -243,6 +263,38 @@ pub trait MailRepository: Send + Sync {
         mail: NewMail,
         audit: Option<AuditEntry>,
     ) -> Result<Inserted, RepositoryError>;
+
+    /// As [`insert`](Self::insert), for a mail decided on as if its
+    /// conversation were not muted: `None`, and nothing written, when it
+    /// is, read in the same transaction. A mail stored before the mute is then always seen by
+    /// [`MoveRepository::archivable_in`](crate::MoveRepository::archivable_in),
+    /// and one stored after never escapes it.
+    async fn insert_unless_muted(
+        &self,
+        mail: NewMail,
+        audit: Option<AuditEntry>,
+    ) -> Result<Option<Inserted>, RepositoryError>;
+
+    /// `None` when the mail is not stored.
+    async fn conversation(&self, id: MailId) -> Result<Option<MailConversation>, RepositoryError>;
+
+    async fn is_muted(
+        &self,
+        account: AccountId,
+        thread: &ThreadId,
+    ) -> Result<bool, RepositoryError>;
+
+    /// Mutes or unmutes the conversation, with `audit` in the same
+    /// transaction. `false`, and nothing written, when it already was so or
+    /// the account is gone.
+    async fn set_muted(
+        &self,
+        account: AccountId,
+        thread: &ThreadId,
+        muted: bool,
+        at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError>;
 
     /// Records how the planned move ended, with `audit` in the same
     /// transaction.

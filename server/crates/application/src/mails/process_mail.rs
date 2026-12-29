@@ -3,14 +3,14 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use domain::{
     AccountId, ActionOrigin, ActionStatus, Actor, AiOutcome, Category, DecisionInput, Location,
-    MailId, PlannedAction, ProviderMailId, Tag, TagKey, decide,
+    MailId, PlannedAction, ProviderMailId, SystemTask, Tag, TagKey, decide, muted_thread_move,
 };
 use ports::{
     ActionResult, Inserted, MailProvider, MailProviderError, NewMail, RecordError, RepositoryError,
 };
 use tracing::warn;
 
-use super::apply::{Subject, apply_action, location_entry, postpone};
+use super::apply::{Subject, apply_action, location_entry, postpone, unless_muted};
 use super::judge::{Judged, Judgment, classified_entry, classify_request, judge, stored_usage};
 use crate::Deps;
 use crate::senders::{SenderStanding, Standing};
@@ -90,6 +90,9 @@ pub enum ProcessError {
 /// between the two leaves a `pending` row to resume rather than a move
 /// that nobody recorded. The model never triggers an action: it answers,
 /// and `decide` picks the move.
+///
+/// A mail that comes in the inbox in a muted conversation is archived
+/// instead, without Claude, in dry-run mode too.
 pub struct ProcessMail(Deps);
 
 impl ProcessMail {
@@ -126,7 +129,18 @@ impl ProcessMail {
         let body: String = fetched.body.chars().take(BODY_MAX_CHARS).collect();
         let meta = &fetched.meta;
 
+        let mut muted = match &meta.thread {
+            Some(thread) => deps
+                .mails
+                .is_muted(meta.account, thread)
+                .await
+                .map_err(ProcessError::Storage)?,
+            None => false,
+        };
         let judgment = match adopted(fetched.tag.as_deref(), &tags) {
+            _ if muted_thread_move(&meta.location, meta.locked, muted).is_some() => {
+                Judgment::without_ai(AiOutcome::NotAsked)
+            }
             Some(key) => Judgment {
                 category: Some(Category::Tag(key)),
                 outcome: AiOutcome::Adopted,
@@ -144,8 +158,8 @@ impl ProcessMail {
         };
 
         let now = deps.clock.now();
-        let mut action = None;
-        let mut action_status = None;
+        // What Claude's answer asks for, and whether it may be done.
+        let mut decided = None;
         if let Some(classification) = &judgment.classification {
             let standing = match &meta.sender {
                 Some(sender) => SenderStanding::new(deps.clone())
@@ -158,7 +172,7 @@ impl ProcessMail {
                     known: false,
                 },
             };
-            let planned = decide(
+            decided = Some(decide(
                 &DecisionInput {
                     classification,
                     location: &meta.location,
@@ -168,14 +182,26 @@ impl ProcessMail {
                     known_sender: standing.known,
                 },
                 &deps.spam_policy,
-            );
-            action = Some(PlannedAction::from_move(planned.as_ref()));
-            action_status = Some(if mode.applies(ActionOrigin::ClaudeDecision) {
+            ));
+        }
+        let plan = |muted: bool| {
+            let archived = muted_thread_move(&meta.location, meta.locked, muted);
+            let (planned, origin) = match (archived, &decided) {
+                (Some(archive), _) => (Some(archive), ActionOrigin::Mute),
+                (None, Some(decided)) => (
+                    decided.clone().map(|to| unless_muted(to, muted)),
+                    ActionOrigin::ClaudeDecision,
+                ),
+                (None, None) => return (None, None, ActionOrigin::ClaudeDecision),
+            };
+            let status = if mode.applies(origin) {
                 ActionStatus::Pending
             } else {
                 ActionStatus::Simulated
-            });
-        }
+            };
+            let action = PlannedAction::from_move(planned.as_ref());
+            (Some(action), Some(status), origin)
+        };
 
         let served_model = judgment
             .usage
@@ -194,7 +220,8 @@ impl ProcessMail {
             }
             _ => None,
         };
-        let new = NewMail {
+        let (mut action, mut action_status, mut origin) = plan(muted);
+        let mut new = NewMail {
             meta: fetched.meta.clone(),
             message_key: fetched.message_key.clone(),
             body,
@@ -221,24 +248,42 @@ impl ProcessMail {
                 .then_some(now),
             action,
             action_status,
+            action_origin: origin,
         };
         if deps.sync.is_moving(meta.account, new.message_key.as_ref()) {
             return Ok(Processed::AlreadyKnown);
         }
-        let stored = match deps
-            .mails
-            .insert(new, audit)
-            .await
-            .map_err(ProcessError::Storage)?
-        {
+        let mut inserted = None;
+        if !muted {
+            inserted = deps
+                .mails
+                .insert_unless_muted(new.clone(), audit.clone())
+                .await
+                .map_err(ProcessError::Storage)?;
+            if inserted.is_none() {
+                // Muted while Claude was reading the mail.
+                muted = true;
+                (action, action_status, origin) = plan(muted);
+                new.action = action;
+                new.action_status = action_status;
+                new.action_origin = origin;
+            }
+        }
+        let inserted = match inserted {
+            Some(inserted) => inserted,
+            None => deps
+                .mails
+                .insert(new, audit)
+                .await
+                .map_err(ProcessError::Storage)?,
+        };
+        let stored = match inserted {
             Inserted::Stored(id) => id,
             Inserted::AlreadyKnown => return Ok(Processed::AlreadyKnown),
             Inserted::AccountGone => return Ok(Processed::AccountGone),
         };
 
-        let (Some(classification), Some(ActionStatus::Pending)) =
-            (&judgment.classification, action_status)
-        else {
+        if action_status != Some(ActionStatus::Pending) {
             return Ok(Processed::Stored {
                 mail: stored,
                 outcome: judgment.outcome,
@@ -246,7 +291,7 @@ impl ProcessMail {
                 status: action_status,
                 apply_error: None,
             });
-        };
+        }
 
         // The user may have moved the mail as soon as it was listed: what is
         // left to do is then for the next pass.
@@ -267,9 +312,17 @@ impl ProcessMail {
                 apply_error: None,
             });
         };
-        // Locked since it was stored: tagged all the same, but it stays.
+        // Locked or unmuted since it was stored: tagged all the same, but it
+        // stays.
         let target = action.and_then(PlannedAction::as_move);
-        let blocked = row.locked && target.is_some();
+        let target = target.map(|to| unless_muted(to, row.muted));
+        let blocked = match &target {
+            Some(_) if row.locked => Some("pending_locked"),
+            Some(_) if origin == ActionOrigin::Mute && !row.muted => Some("pending_unmuted"),
+            _ => None,
+        };
+        let category = judgment.classification.as_ref().map(|c| &c.category);
+        let category = category.filter(|_| mode.applies(ActionOrigin::ClaudeDecision));
 
         let mut applied = apply_action(
             deps,
@@ -280,8 +333,8 @@ impl ProcessMail {
                 key: fetched.message_key.as_ref(),
                 from: &fetched.meta.location,
             },
-            Some(&classification.category),
-            target.filter(|_| !blocked),
+            category,
+            target.filter(|_| blocked.is_none()),
         )
         .await;
         if applied.status == ActionStatus::Pending
@@ -301,15 +354,21 @@ impl ProcessMail {
             }
             applied.status = ActionStatus::Failed;
         }
-        if blocked && applied.status == ActionStatus::Applied {
-            warn!(mail = %stored, code = "pending_locked", "pending action not applied");
+        if let Some(code) = blocked
+            && applied.status == ActionStatus::Applied
+        {
+            warn!(mail = %stored, code, "pending action not applied");
             applied.status = ActionStatus::Failed;
         }
         let moved = applied.status == ActionStatus::Applied && applied.location != meta.location;
+        let mover = match origin {
+            ActionOrigin::Mute => Actor::system(SystemTask::Mute),
+            _ => actor,
+        };
         let entry = moved.then(|| {
             location_entry(
                 deps.clock.now(),
-                &actor,
+                &mover,
                 stored,
                 meta.account,
                 &meta.subject,
@@ -656,6 +715,7 @@ mod tests {
                         ai_tried_at: None,
                         action: None,
                         action_status: None,
+                        action_origin: domain::ActionOrigin::ClaudeDecision,
                     },
                     None
                 )
@@ -980,6 +1040,178 @@ mod tests {
             let pending = f.mails.pending_mail(MailId::new(1)).await.unwrap();
             assert_eq!(pending, None);
         }
+    }
+
+    fn thread() -> domain::ThreadId {
+        domain::ThreadId::new("t1").unwrap()
+    }
+
+    /// `m1`, of a conversation muted before it came.
+    fn muted(mode: Mode, edit: impl FnOnce(&mut FetchedMail)) -> Fixture {
+        let mut mail = fetched("m1", Location::Inbox);
+        mail.meta.thread = Some(thread());
+        edit(&mut mail);
+        let f = fixture_for(mail, mode, Budget::Unlimited);
+        f.mails.mute(AccountId::new(1), "t1", true);
+        f
+    }
+
+    #[tokio::test]
+    async fn a_mail_of_a_muted_conversation_is_archived_without_claude() {
+        // The tag it carries is not looked at either.
+        for (mode, tag) in [
+            (Mode::Active, None),
+            (Mode::DryRun, None),
+            (Mode::Active, Some("work")),
+        ] {
+            let f = muted(mode, |mail| {
+                mail.tag = tag.map(str::to_owned);
+                mail.meta.is_read = Some(false);
+            });
+            let processed = f.run().await;
+            assert_eq!(
+                stored_of(&processed),
+                (
+                    AiOutcome::NotAsked,
+                    Some(PlannedAction::Archive),
+                    Some(ActionStatus::Applied)
+                )
+            );
+            assert!(f.classifier.requests().is_empty());
+            assert_eq!(f.provider.calls(), ["fetch m1", "move_to m1 Inbox Archive"]);
+            let rows = f.mails.rows();
+            assert_eq!(rows[0].1.category, None);
+            assert_eq!(rows[0].1.action_origin, ActionOrigin::Mute);
+            let now = f.mails.now(rows[0].0).unwrap();
+            assert_eq!(now.location, Location::Archive);
+            assert_eq!(now.is_read, Some(false));
+
+            let audit = f.mails.audit();
+            assert_eq!(audit.len(), 1);
+            assert_eq!(audit[0].action, AuditAction::Moved);
+            assert_eq!(audit[0].actor, Actor::system(domain::SystemTask::Mute));
+            assert_eq!(
+                changes_of(&audit[0]),
+                vec![change("location", text("inbox"), text("archive"))]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn another_conversation_and_a_mail_without_one_are_sorted_as_usual() {
+        for other in [Some("t2"), None] {
+            let f = muted(Mode::Active, |mail| {
+                mail.meta.thread = other.map(|raw| domain::ThreadId::new(raw).unwrap());
+            });
+            f.classifier.push(answer("work", 0));
+            assert_eq!(stored_of(&f.run().await).0, AiOutcome::Classified);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mail_locked_in_the_webmail_is_sorted_although_muted() {
+        let f = muted(Mode::Active, |mail| mail.meta.locked = true);
+        f.classifier.push(answer("newsletter", 0));
+        assert_eq!(
+            stored_of(&f.run().await),
+            (
+                AiOutcome::Classified,
+                Some(PlannedAction::None),
+                Some(ActionStatus::Applied)
+            )
+        );
+        assert_eq!(
+            f.provider.calls(),
+            ["fetch m1", "set_tag m1 Some(\"newsletter\")"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_muted_mail_locked_as_it_was_stored_stays() {
+        let mut f = muted(Mode::Active, |_| {});
+        let locker = Arc::new(LockWhenStored(f.mails.clone()));
+        f.deps.mails = Arc::new(crate::AnnouncedMails::new(f.mails.clone(), locker));
+        assert_eq!(stored_of(&f.run().await).2, Some(ActionStatus::Failed));
+        assert_eq!(f.provider.calls(), ["fetch m1"]);
+        assert_eq!(f.mails.recorded()[0].1.location, Location::Inbox);
+    }
+
+    /// Unmutes the conversation as soon as a mail is stored.
+    struct UnmuteWhenStored(Arc<InMemoryMails>);
+
+    impl ports::SyncWaker for UnmuteWhenStored {
+        fn wake(&self) {
+            self.0.mute(AccountId::new(1), "t1", false);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mail_whose_conversation_is_unmuted_as_it_was_stored_stays() {
+        let mut f = muted(Mode::Active, |_| {});
+        let unmuter = Arc::new(UnmuteWhenStored(f.mails.clone()));
+        f.deps.mails = Arc::new(crate::AnnouncedMails::new(f.mails.clone(), unmuter));
+        assert_eq!(stored_of(&f.run().await).2, Some(ActionStatus::Failed));
+        assert_eq!(f.provider.calls(), ["fetch m1"]);
+    }
+
+    #[tokio::test]
+    async fn a_mail_claude_reads_while_its_conversation_is_muted_is_archived() {
+        // Whatever Claude decided; its tag is written, unless dry-run.
+        for (mode, tag, spam) in [
+            (Mode::Active, "work", 0),
+            (Mode::Active, "spam", 99),
+            (Mode::DryRun, "work", 0),
+        ] {
+            let mut mail = fetched("m1", Location::Inbox);
+            mail.meta.thread = Some(thread());
+            let f = fixture_for(mail, mode, Budget::Unlimited);
+            f.mails.mute_before_insert(AccountId::new(1), "t1");
+            f.classifier.push(answer(tag, spam));
+            assert_eq!(
+                stored_of(&f.run().await),
+                (
+                    AiOutcome::Classified,
+                    Some(PlannedAction::Archive),
+                    Some(ActionStatus::Applied)
+                )
+            );
+            let mut calls = vec!["fetch m1".to_owned()];
+            if mode == Mode::Active {
+                calls.push(format!("set_tag m1 Some(\"{tag}\")"));
+            }
+            calls.push("move_to m1 Inbox Archive".to_owned());
+            assert_eq!(f.provider.calls(), calls);
+            assert_eq!(f.classifier.requests().len(), 1);
+            let rows = f.mails.rows();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1.category, Some(Category::Tag(key(tag))));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_junk_mail_taken_out_goes_to_the_archive_when_muted() {
+        let f = muted(Mode::Active, |mail| mail.meta.location = Location::Junk);
+        f.trusted.insert_raw("example.test", t0());
+        f.classifier.push(answer("work", 0));
+        assert_eq!(stored_of(&f.run().await).1, Some(PlannedAction::Archive));
+        assert_eq!(
+            f.provider.calls().last().unwrap(),
+            "move_to m1 Junk Archive"
+        );
+        assert_eq!(f.mails.recorded()[0].1.review, None);
+        // It stays Claude's decision.
+        let f = muted(Mode::DryRun, |mail| mail.meta.location = Location::Junk);
+        f.trusted.insert_raw("example.test", t0());
+        f.classifier.push(answer("work", 0));
+        assert_eq!(stored_of(&f.run().await).2, Some(ActionStatus::Simulated));
+        assert_eq!(f.provider.calls(), ["fetch m1"]);
+    }
+
+    #[tokio::test]
+    async fn a_junk_mail_of_a_muted_conversation_stays_in_the_junk() {
+        let f = muted(Mode::Active, |mail| mail.meta.location = Location::Junk);
+        f.classifier.push(answer("work", 0));
+        assert_eq!(stored_of(&f.run().await).1, Some(PlannedAction::None));
     }
 
     #[tokio::test]

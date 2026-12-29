@@ -95,6 +95,7 @@ export function inventedMails(now: number): Mail[] {
 		is_phishing: false,
 		is_read: true,
 		locked: false,
+		muted: false,
 		gone: false,
 		summary: null,
 		preview: '',

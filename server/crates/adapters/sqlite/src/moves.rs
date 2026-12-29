@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use domain::{
     AccountId, AuditEntry, EmailAddress, JobId, Location, MailId, MessageKey, ProviderMailId,
-    Review, Reviewed, UserMove,
+    Review, Reviewed, ThreadId, UserMove,
 };
 use ports::{
     MoveDone, MoveMissed, MoveOrigin, MoveRepository, MoveSubject, RepositoryError, UndoOpened,
@@ -161,6 +161,23 @@ impl MoveRepository for Store {
              AND locked = 0 AND gone_since IS NULL AND source <> 'sent' ORDER BY id",
         )
         .bind(sender.as_str())
+        .fetch_all(self.read())
+        .await
+        .map_err(fail)?;
+        Ok(ids.into_iter().map(MailId::new).collect())
+    }
+
+    async fn archivable_in(
+        &self,
+        account: AccountId,
+        thread: &ThreadId,
+    ) -> Result<Vec<MailId>, RepositoryError> {
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM mails WHERE account_id = ? AND thread_id = ? AND location = 'inbox' \
+             AND locked = 0 AND gone_since IS NULL AND source <> 'sent' ORDER BY id",
+        )
+        .bind(account.get())
+        .bind(thread.as_str())
         .fetch_all(self.read())
         .await
         .map_err(fail)?;
@@ -384,6 +401,7 @@ mod tests {
             ai_tried_at: None,
             action: Some(PlannedAction::Archive),
             action_status: Some(ActionStatus::Pending),
+            action_origin: domain::ActionOrigin::ClaudeDecision,
         }
     }
 
@@ -699,5 +717,40 @@ mod tests {
         assert_eq!(deleted.unwrap(), 1);
         assert_eq!(count().await, 0);
         store.close().await;
+    }
+
+    #[tokio::test]
+    async fn muting_archives_the_inbox_mails_of_the_conversation_only() {
+        let (store, _dir) = open().await;
+        let thread = |raw: &str| ThreadId::new(raw).unwrap();
+        let of = |account, id, location, raw: Option<&str>| {
+            let mut mail = new_mail(account, id, location);
+            mail.meta.thread = raw.map(thread);
+            mail
+        };
+        let one = insert(&store, of(1, "m1", Location::Inbox, Some("t1"))).await;
+        let two = insert(&store, of(1, "m2", Location::Inbox, Some("t1"))).await;
+        for (id, location) in [("m3", Location::Archive), ("m4", Location::Junk)] {
+            insert(&store, of(1, id, location, Some("t1"))).await;
+        }
+        insert(&store, of(1, "m5", Location::Inbox, Some("t2"))).await;
+        insert(&store, of(1, "m6", Location::Inbox, None)).await;
+        insert(&store, of(2, "m7", Location::Inbox, Some("t1"))).await;
+        let mut locked = of(1, "m8", Location::Inbox, Some("t1"));
+        locked.meta.locked = true;
+        insert(&store, locked).await;
+        let mut sent = of(1, "m9", Location::Inbox, Some("t1"));
+        sent.source = Location::Sent;
+        insert(&store, sent).await;
+        let gone = insert(&store, of(1, "m10", Location::Inbox, Some("t1"))).await;
+        sqlx::query("UPDATE mails SET gone_since = ? WHERE id = ?")
+            .bind(to_db(t0()))
+            .bind(gone.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        let account = AccountId::new(1);
+        let found = store.archivable_in(account, &thread("t1")).await.unwrap();
+        assert_eq!(found, [one, two]);
     }
 }

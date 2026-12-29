@@ -269,6 +269,13 @@ The month turns at 00:00 UTC.
   is not touched. `DRY_RUN=true` (the default) gives the mode until one
   is stored; see [Mode](#mode) to switch it at runtime.
 
+- A mail that arrives in the inbox in a
+  [muted conversation](#mails-and-folders) is archived instead, unread and
+  without a call to Claude, in dry-run mode too. One already locked in the
+  mailbox is sorted as usual. In the junk, a mail of a muted conversation is
+  sorted as usual too, but Claude's decision to take it out sends it to the
+  archive.
+
 ### Sync
 
 The server polls every connected account on its own, every
@@ -288,8 +295,9 @@ sync.
   credentials waits for the reconnection. Each retry reads the mail
   first: a move already done is not done again, and a mail you moved,
   locked or relabelled meanwhile, or whose tag you deleted without
-  refiling its mails, stays where you left it. An error that is not
-  transient is not retried.
+  refiling its mails, stays where you left it. So does a mail of a muted
+  conversation that you unmuted before it could be archived. An error that is
+  not transient is not retried.
 - Each pass finishes the actions a crash or such a failure left pending,
   once they are due, then reads the
   inbox and the junk folder and stores the mails it does not know yet,
@@ -470,7 +478,8 @@ sync.
     daily one. The daily run would otherwise send every mail indexed
     without Claude (older than `BACKFILL_DAYS`) to the classifier,
     unasked. The mail is fetched to be classified. A refusal is stored
-    as `Unknown`, so the mail is not billed again at the next check.
+    as `Unknown`, so the mail is not billed again at the next check. A
+    mail of a muted conversation is neither classified nor counted.
   Labels are written only where [Mode](#mode) allows: in dry-run mode a
   lost label is counted `simulated` instead of written, and a
   classification is stored but its label is not.
@@ -954,9 +963,9 @@ through the API replaces it, for every device. Two routes, under
 The stored mode wins over `DRY_RUN`: at startup the server logs a warning
 when the two differ. Simulated decisions are not replayed when the mode
 goes active (see [#109](https://github.com/cyboooooorg/unified-mailbox/issues/109)).
-In dry-run, rules, the confirmed-spam purge, muted threads and the user's
-own actions still apply as their features land: they are actions the user
-asked for.
+In dry-run, muted conversations and the user's own actions still apply, and
+so will the rules and the confirmed-spam purge as they land: they are actions
+the user asked for.
 
 ### Mails and folders
 
@@ -1057,6 +1066,7 @@ hover. How the HTML is sanitized is described in the [README of
 | `account_id` | The mails of the account |
 | `tag`, `untagged=true` | The mails with the tag, or with none |
 | `unread`, `locked`, `gone` (`=true`) | Only those mails |
+| `muted=true` | Only the mails of the muted conversations |
 | `hide_spam=true` | All but the `spam` tag and suspected phishing |
 | `phishing=true` | Only suspected phishing |
 | `tagged=true` | Only the mails with a tag |
@@ -1117,6 +1127,23 @@ log (`locked`, `unlocked`):
 - `POST /mails/lock` with `{"ids": [7, 8], "locked": false}`, 1 to 1,000 ids,
   answers `202` with the id of a `mails_lock` job. The job counts `waiting`
   and `unsupported`; only the mails not found are in `failed`.
+
+One route mutes the conversation of a mail: what it left in the inbox is
+archived, but the locked mails, and what comes next in it is archived as it
+arrives, without Claude, in dry-run mode too. Replying does not unmute it. Each
+change is in the audit log (`muted`, `unmuted`):
+
+- `PUT /mails/{id}/mute` with `{"muted": true}` answers `200` with
+  `{"job_id": 12, "archiving": [7, 8]}`: the `mails_move` job and the mails it
+  archives, `null` and `[]` when there is none. A mail its mailbox refuses to
+  archive stays in the inbox and counts in `failed`. The answer is `404` for a
+  mail that no longer exists, `409` (`no_conversation`) for one whose mailbox
+  gives it no conversation.
+- `{"muted": false}` unmutes it and moves nothing. To take a mute back, unmute,
+  then undo the job with `POST /mails/moves/{job_id}/undo`.
+
+On IMAP, a conversation is read from the `References` and `In-Reply-To` headers:
+a reply sent without them starts a new one, which is not muted.
 
 ```bash
 curl -s -X POST "$BASE_URL/api/v1/mails/move" \

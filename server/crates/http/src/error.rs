@@ -47,6 +47,8 @@ pub enum ErrorCode {
     MailMissing,
     /// The move was undone before.
     MoveAlreadyUndone,
+    /// The mail belongs to no known conversation.
+    NoConversation,
     Internal,
 }
 
@@ -75,7 +77,8 @@ impl ErrorCode {
             | ErrorCode::AccountRemoving
             | ErrorCode::ConfirmationRequired
             | ErrorCode::MailMissing
-            | ErrorCode::MoveAlreadyUndone => StatusCode::CONFLICT,
+            | ErrorCode::MoveAlreadyUndone
+            | ErrorCode::NoConversation => StatusCode::CONFLICT,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -260,6 +263,20 @@ impl From<application::MarkReadError> for ApiError {
             E::Refused => ApiError::new(
                 ErrorCode::ProviderUnavailable,
                 "the mailbox did not take the change",
+            ),
+            E::Repository(e) => e.into(),
+        }
+    }
+}
+
+impl From<application::MuteError> for ApiError {
+    fn from(err: application::MuteError) -> ApiError {
+        use application::MuteError as E;
+        match err {
+            E::NotFound => ApiError::new(ErrorCode::NotFound, "mail not found"),
+            E::NoConversation => ApiError::new(
+                ErrorCode::NoConversation,
+                "the mail belongs to no known conversation",
             ),
             E::Repository(e) => e.into(),
         }

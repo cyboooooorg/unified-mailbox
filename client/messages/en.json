@@ -85,6 +85,7 @@
 	"error_formatted_view_refused": "This mail is only shown as text, for your safety.",
 	"error_mail_missing": "This mail is no longer in its mailbox.",
 	"error_move_already_undone": "This action was already undone.",
+	"error_no_conversation": "This mail belongs to no known conversation.",
 	"action_cancel": "Cancel",
 	"job_kind_account_removal": "Account removal",
 	"job_kind_mails_read": "Marking mails read or unread",

@@ -251,6 +251,7 @@ impl Env {
             ai_tried_at: None,
             action: None,
             action_status: None,
+            action_origin: domain::ActionOrigin::ClaudeDecision,
         };
         let Inserted::Stored(_) = self.store.insert(new, None).await.unwrap() else {
             panic!("not stored");

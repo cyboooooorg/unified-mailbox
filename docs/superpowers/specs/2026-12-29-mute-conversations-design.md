@@ -99,7 +99,7 @@ mail moves: only Undo, right after muting, brings mails back.
 
 **Muted while Claude reads the mail.** The insert checks `muted_threads` in
 its own transaction. When the caller believed the conversation was not muted
-and it is, nothing is written and the insert says so (`Inserted::Muted`). The
+and it is, nothing is written and the insert says so. The
 caller, `ProcessMail` only, decides again: the mail keeps Claude's answer, and
 is archived. Its tag is written in the mailbox too, unless dry-run.
 

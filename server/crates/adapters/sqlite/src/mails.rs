@@ -7,12 +7,13 @@ use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, AiOutcome, AuditEntry, Category, Location, MailId, MailUpdate, MessageKey,
-    PlannedAction, ProviderMailId, Stored, TagKey,
+    AccountId, ActionOrigin, AiOutcome, AuditEntry, Category, Location, MailId, MailUpdate,
+    MessageKey, PlannedAction, ProviderMailId, Stored, TagKey, ThreadId,
 };
 use ports::{
-    ActionResult, Inserted, LabelRow, LabelTarget, LockState, MailRepository, NewMail, PendingMail,
-    ReadTarget, ReconcileRow, RecordError, RepositoryError, StoredClassification, StoredUsage,
+    ActionResult, Inserted, LabelRow, LabelTarget, LockState, MailConversation, MailRepository,
+    NewMail, PendingMail, ReadTarget, ReconcileRow, RecordError, RepositoryError,
+    StoredClassification, StoredUsage,
 };
 use sqlx::SqliteConnection;
 
@@ -110,14 +111,33 @@ type PendingSqlRow = (
     Option<String>,
     u32,
     bool,
+    Option<String>,
+    bool,
 );
 
 /// The columns of [`PendingSqlRow`]; callers append their own conditions.
 const PENDING_COLUMNS: &str = "SELECT id, provider_id, location, folder_path, category, action, \
-     subject, model, message_key, action_attempts, locked FROM mails WHERE action_status = 'pending'";
+     subject, model, message_key, action_attempts, locked, action_origin, \
+     EXISTS (SELECT 1 FROM muted_threads AS muted WHERE muted.account_id = mails.account_id \
+     AND muted.thread_id = mails.thread_id) \
+     FROM mails WHERE action_status = 'pending'";
 
 fn pending_row(
-    (id, provider_id, location, path, category, action, subject, model, key, attempts, locked): PendingSqlRow,
+    (
+        id,
+        provider_id,
+        location,
+        path,
+        category,
+        action,
+        subject,
+        model,
+        key,
+        attempts,
+        locked,
+        origin,
+        muted,
+    ): PendingSqlRow,
 ) -> Result<PendingMail, RepositoryError> {
     Ok(PendingMail {
         id: MailId::new(id),
@@ -135,6 +155,12 @@ fn pending_row(
         model,
         attempts,
         locked,
+        origin: match origin.as_deref() {
+            None => ActionOrigin::ClaudeDecision,
+            Some(code) => ActionOrigin::from_code(code)
+                .ok_or_else(|| RepositoryError("stored action origin is invalid".into()))?,
+        },
+        muted,
     })
 }
 
@@ -174,6 +200,119 @@ fn lock_row(
         lock_changed_at: time(changed_at)?,
         moved_at: time(moved_at)?,
     })
+}
+
+/// Whether the conversation is muted.
+async fn thread_is_muted(
+    executor: impl sqlx::SqliteExecutor<'_>,
+    account: AccountId,
+    thread: &ThreadId,
+) -> Result<bool, RepositoryError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM muted_threads WHERE account_id = ? AND thread_id = ?)",
+    )
+    .bind(account.get())
+    .bind(thread.as_str())
+    .fetch_one(executor)
+    .await
+    .map_err(fail)
+}
+
+impl Store {
+    /// Stores the mail; with `unless_muted`, only when its conversation is
+    /// not muted, read in the same transaction.
+    async fn insert_mail(
+        &self,
+        mail: NewMail,
+        audit: Option<AuditEntry>,
+        unless_muted: bool,
+    ) -> Result<Option<Inserted>, RepositoryError> {
+        // The pairing rule is not a CHECK (see migration 0009).
+        if mail.action.is_some() != mail.action_status.is_some() {
+            return Err(RepositoryError(
+                "mail action and action status must be set together".into(),
+            ));
+        }
+        let meta = &mail.meta;
+        let recipients = serde_json::to_string(
+            &meta
+                .recipients
+                .iter()
+                .map(|r| r.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(fail)?;
+        let classification = mail.classification.as_ref();
+        let usage = mail.usage.as_ref();
+
+        let mut tx = self.write().begin().await.map_err(fail)?;
+        if !account_is_live(&mut tx, meta.account).await.map_err(fail)? {
+            return Ok(Some(Inserted::AccountGone));
+        }
+        if unless_muted
+            && let Some(thread) = &meta.thread
+            && thread_is_muted(&mut *tx, meta.account, thread).await?
+        {
+            return Ok(None);
+        }
+        let id: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO mails (account_id, provider_id, message_key, thread_id, received_at, \
+             sender, sender_name, recipients, subject, dmarc_passed, body, location, \
+             folder_path, source, is_read, locked, locked_remote, category, priority, \
+             needs_reply, is_phishing, spam_confidence, summary, reason, classified_at, \
+             model, input_tokens, output_tokens, billing, ai_outcome, ai_tried_at, action, \
+             action_status, action_origin) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (account_id, provider_id) DO NOTHING RETURNING id",
+        )
+        .bind(meta.account.get())
+        .bind(meta.provider_id.as_str())
+        .bind(mail.message_key.as_ref().map(|k| k.as_str()))
+        .bind(meta.thread.as_ref().map(|t| t.as_str()))
+        .bind(to_db(meta.received_at))
+        .bind(meta.sender.as_ref().map(|s| s.as_str()))
+        .bind(&meta.sender_name)
+        .bind(recipients)
+        .bind(&meta.subject)
+        .bind(meta.dmarc_passed)
+        .bind(&mail.body)
+        .bind(meta.location.code())
+        .bind(meta.location.folder_path().map(|p| p.to_path_string()))
+        .bind(mail.source.code())
+        .bind(meta.is_read)
+        .bind(meta.locked)
+        .bind(meta.locked)
+        .bind(mail.category.as_ref().map(category_code))
+        .bind(classification.map(|c| c.priority.as_code()))
+        .bind(classification.is_some_and(|c| c.needs_reply))
+        .bind(classification.is_some_and(|c| c.is_phishing))
+        .bind(classification.map(|c| i64::from(c.spam_confidence.get())))
+        .bind(classification.map(|c| c.summary.as_str()))
+        .bind(classification.map(|c| c.reason.as_str()))
+        .bind(mail.classified_at.map(to_db))
+        .bind(usage.and_then(|u| u.model.as_deref()))
+        .bind(usage.map_or(0, |u| u.input_tokens as i64))
+        .bind(usage.map_or(0, |u| u.output_tokens as i64))
+        .bind(usage.map(|u| u.billing.as_code()))
+        .bind(mail.ai_outcome.code())
+        .bind(mail.ai_tried_at.map(to_db))
+        .bind(mail.action.map(|a| a.code()))
+        .bind(mail.action_status.map(|s| s.code()))
+        .bind(mail.action.map(|_| mail.action_origin.code()))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(fail)?;
+        let Some(id) = id else {
+            return Ok(Some(Inserted::AlreadyKnown));
+        };
+        if let Some(mut entry) = audit {
+            entry.resource_id = Some(id.to_string());
+            insert_entry(&mut tx, &entry).await.map_err(fail)?;
+        }
+        tx.commit().await.map_err(fail)?;
+        Ok(Some(Inserted::Stored(MailId::new(id))))
+    }
 }
 
 #[async_trait::async_trait]
@@ -272,84 +411,78 @@ impl MailRepository for Store {
         mail: NewMail,
         audit: Option<AuditEntry>,
     ) -> Result<Inserted, RepositoryError> {
-        // The pairing rule is not a CHECK (see migration 0009).
-        if mail.action.is_some() != mail.action_status.is_some() {
-            return Err(RepositoryError(
-                "mail action and action status must be set together".into(),
-            ));
-        }
-        let meta = &mail.meta;
-        let recipients = serde_json::to_string(
-            &meta
-                .recipients
-                .iter()
-                .map(|r| r.as_str())
-                .collect::<Vec<_>>(),
-        )
-        .map_err(fail)?;
-        let classification = mail.classification.as_ref();
-        let usage = mail.usage.as_ref();
+        let inserted = self.insert_mail(mail, audit, false).await?;
+        inserted.ok_or_else(|| RepositoryError("a mail was not stored".into()))
+    }
 
+    async fn insert_unless_muted(
+        &self,
+        mail: NewMail,
+        audit: Option<AuditEntry>,
+    ) -> Result<Option<Inserted>, RepositoryError> {
+        self.insert_mail(mail, audit, true).await
+    }
+
+    async fn conversation(&self, id: MailId) -> Result<Option<MailConversation>, RepositoryError> {
+        let row: Option<(i64, Option<String>, String)> =
+            sqlx::query_as("SELECT account_id, thread_id, subject FROM mails WHERE id = ?")
+                .bind(id.get())
+                .fetch_optional(self.read())
+                .await
+                .map_err(fail)?;
+        row.map(|(account, thread, subject)| {
+            Ok(MailConversation {
+                account: AccountId::new(account),
+                thread: thread.map(ThreadId::new).transpose().map_err(fail)?,
+                subject,
+            })
+        })
+        .transpose()
+    }
+
+    async fn is_muted(
+        &self,
+        account: AccountId,
+        thread: &ThreadId,
+    ) -> Result<bool, RepositoryError> {
+        thread_is_muted(self.read(), account, thread).await
+    }
+
+    async fn set_muted(
+        &self,
+        account: AccountId,
+        thread: &ThreadId,
+        muted: bool,
+        at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
         let mut tx = self.write().begin().await.map_err(fail)?;
-        if !account_is_live(&mut tx, meta.account).await.map_err(fail)? {
-            return Ok(Inserted::AccountGone);
+        if !account_is_live(&mut tx, account).await.map_err(fail)? {
+            return Ok(false);
         }
-        let id: Option<i64> = sqlx::query_scalar(
-            "INSERT INTO mails (account_id, provider_id, message_key, thread_id, received_at, \
-             sender, sender_name, recipients, subject, dmarc_passed, body, location, \
-             folder_path, source, is_read, locked, locked_remote, category, priority, \
-             needs_reply, is_phishing, spam_confidence, summary, reason, classified_at, \
-             model, input_tokens, output_tokens, billing, ai_outcome, ai_tried_at, action, \
-             action_status) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-             ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT (account_id, provider_id) DO NOTHING RETURNING id",
-        )
-        .bind(meta.account.get())
-        .bind(meta.provider_id.as_str())
-        .bind(mail.message_key.as_ref().map(|k| k.as_str()))
-        .bind(meta.thread.as_ref().map(|t| t.as_str()))
-        .bind(to_db(meta.received_at))
-        .bind(meta.sender.as_ref().map(|s| s.as_str()))
-        .bind(&meta.sender_name)
-        .bind(recipients)
-        .bind(&meta.subject)
-        .bind(meta.dmarc_passed)
-        .bind(&mail.body)
-        .bind(meta.location.code())
-        .bind(meta.location.folder_path().map(|p| p.to_path_string()))
-        .bind(mail.source.code())
-        .bind(meta.is_read)
-        .bind(meta.locked)
-        .bind(meta.locked)
-        .bind(mail.category.as_ref().map(category_code))
-        .bind(classification.map(|c| c.priority.as_code()))
-        .bind(classification.is_some_and(|c| c.needs_reply))
-        .bind(classification.is_some_and(|c| c.is_phishing))
-        .bind(classification.map(|c| i64::from(c.spam_confidence.get())))
-        .bind(classification.map(|c| c.summary.as_str()))
-        .bind(classification.map(|c| c.reason.as_str()))
-        .bind(mail.classified_at.map(to_db))
-        .bind(usage.and_then(|u| u.model.as_deref()))
-        .bind(usage.map_or(0, |u| u.input_tokens as i64))
-        .bind(usage.map_or(0, |u| u.output_tokens as i64))
-        .bind(usage.map(|u| u.billing.as_code()))
-        .bind(mail.ai_outcome.code())
-        .bind(mail.ai_tried_at.map(to_db))
-        .bind(mail.action.map(|a| a.code()))
-        .bind(mail.action_status.map(|s| s.code()))
-        .fetch_optional(&mut *tx)
+        let changed = if muted {
+            sqlx::query(
+                "INSERT INTO muted_threads (account_id, thread_id, created_at) VALUES (?, ?, ?) \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(account.get())
+            .bind(thread.as_str())
+            .bind(to_db(at))
+        } else {
+            sqlx::query("DELETE FROM muted_threads WHERE account_id = ? AND thread_id = ?")
+                .bind(account.get())
+                .bind(thread.as_str())
+        }
+        .execute(&mut *tx)
         .await
-        .map_err(fail)?;
-        let Some(id) = id else {
-            return Ok(Inserted::AlreadyKnown);
-        };
-        if let Some(mut entry) = audit {
-            entry.resource_id = Some(id.to_string());
-            insert_entry(&mut tx, &entry).await.map_err(fail)?;
+        .map_err(fail)?
+        .rows_affected();
+        if changed == 0 {
+            return Ok(false);
         }
+        insert_entry(&mut tx, &audit).await.map_err(fail)?;
         tx.commit().await.map_err(fail)?;
-        Ok(Inserted::Stored(MailId::new(id)))
+        Ok(true)
     }
 
     async fn record_action(
@@ -613,11 +746,14 @@ impl MailRepository for Store {
             Option<String>,
             Option<String>,
             String,
+            bool,
         );
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT id, provider_id, message_key, location, folder_path, category, subject, \
-             ai_outcome, ai_tried_at, received_at \
+             ai_outcome, ai_tried_at, received_at, \
+             EXISTS (SELECT 1 FROM muted_threads AS muted \
+             WHERE muted.account_id = mails.account_id AND muted.thread_id = mails.thread_id) \
              FROM mails WHERE account_id = ?1 AND (?2 IS NULL OR received_at >= ?2) \
              AND location <> 'trash' AND source <> 'sent' AND gone_since IS NULL \
              AND action_status IS NOT 'pending' AND id > ?3 AND id <= ?4 \
@@ -644,6 +780,7 @@ impl MailRepository for Store {
                     outcome,
                     tried_at,
                     received_at,
+                    muted,
                 )| {
                     Ok(LabelRow {
                         id: MailId::new(id),
@@ -670,6 +807,7 @@ impl MailRepository for Store {
                             .transpose()?,
                         received_at: from_db(&received_at)
                             .ok_or_else(|| RepositoryError("stored time is invalid".into()))?,
+                        muted,
                     })
                 },
             )
@@ -769,23 +907,28 @@ impl MailRepository for Store {
             bool,
             bool,
             Option<String>,
+            bool,
         );
         let row: Option<Row> = sqlx::query_as(
             "SELECT provider_id, location, folder_path, category, gone_since IS NOT NULL, \
-             action_status IS 'pending', touched_at FROM mails WHERE id = ?",
+             action_status IS 'pending', touched_at, \
+             EXISTS (SELECT 1 FROM muted_threads AS muted \
+             WHERE muted.account_id = mails.account_id AND muted.thread_id = mails.thread_id) \
+             FROM mails WHERE id = ?",
         )
         .bind(id.get())
         .fetch_optional(self.read())
         .await
         .map_err(fail)?;
         row.map(
-            |(provider_id, location, path, category, gone, pending, touched)| {
+            |(provider_id, location, path, category, gone, pending, touched, muted)| {
                 Ok(LabelTarget {
                     provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
                     location: Location::from_stored(&location, path.as_deref()).map_err(fail)?,
                     category: category.as_deref().map(category_from_code).transpose()?,
                     gone,
                     pending,
+                    muted,
                     touched_at: touched
                         .as_deref()
                         .map(|raw| {
@@ -1130,6 +1273,7 @@ mod tests {
             ai_tried_at: None,
             action: Some(PlannedAction::Junk),
             action_status: Some(ActionStatus::Pending),
+            action_origin: domain::ActionOrigin::ClaudeDecision,
         }
     }
 
@@ -1934,6 +2078,8 @@ mod tests {
                 model: Some("model-a".into()),
                 attempts: 0,
                 locked: false,
+                origin: ActionOrigin::ClaudeDecision,
+                muted: false,
             }]
         );
         store.close().await;
@@ -2118,6 +2264,7 @@ mod tests {
             ai_outcome: AiOutcome::NotAsked,
             action: None,
             action_status: None,
+            action_origin: domain::ActionOrigin::ClaudeDecision,
             ..classified(account, id)
         }
     }
@@ -2370,6 +2517,7 @@ mod tests {
                 category: Some(tag("work")),
                 gone: false,
                 pending: false,
+                muted: false,
                 touched_at: None,
             }
         );
@@ -3563,5 +3711,132 @@ mod tests {
             .unwrap();
         assert!(!changed);
         store.close().await;
+    }
+
+    fn thread(raw: &str) -> ThreadId {
+        ThreadId::new(raw).unwrap()
+    }
+
+    fn mute_entry() -> AuditEntry {
+        let actor = Actor::system(domain::SystemTask::Sync);
+        AuditEntry::new(t0(), &actor, Resource::Mail, AuditAction::Muted)
+    }
+
+    async fn mute(store: &Store, account: AccountId, raw: &str, muted: bool) -> bool {
+        store
+            .set_muted(account, &thread(raw), muted, t0(), mute_entry())
+            .await
+            .unwrap()
+    }
+
+    /// An unclassified mail of the conversation `raw`.
+    fn in_thread(account: AccountId, id: &str, raw: Option<&str>) -> NewMail {
+        let mut mail = unclassified(account, id);
+        mail.meta.thread = raw.map(thread);
+        mail
+    }
+
+    #[tokio::test]
+    async fn a_conversation_is_muted_for_its_account_and_audited_once() {
+        let (store, _dir, a) = store_with_account().await;
+        let b = account(store.write(), "gmail", "bob@example.test").await;
+        let b = AccountId::new(b.unwrap());
+        assert!(!mute(&store, a, "t1", false).await);
+        assert!(mute(&store, a, "t1", true).await);
+        assert!(!mute(&store, a, "t1", true).await);
+        assert!(store.is_muted(a, &thread("t1")).await.unwrap());
+        assert!(!store.is_muted(b, &thread("t1")).await.unwrap());
+        assert!(!store.is_muted(a, &thread("t2")).await.unwrap());
+        assert!(mute(&store, a, "t1", false).await);
+        assert!(!store.is_muted(a, &thread("t1")).await.unwrap());
+        let entries: i64 = sqlx::query_scalar("SELECT count(*) FROM audit")
+            .fetch_one(store.read())
+            .await
+            .unwrap();
+        assert_eq!(entries, 2);
+        // Removed meanwhile.
+        assert!(!mute(&store, AccountId::new(99), "t1", true).await);
+    }
+
+    #[tokio::test]
+    async fn a_mute_whose_audit_fails_is_not_written() {
+        let (store, _dir, a) = store_with_account().await;
+        fail_audit(&store).await;
+        let t1 = thread("t1");
+        let muted = store.set_muted(a, &t1, true, t0(), mute_entry()).await;
+        assert!(muted.is_err());
+        assert!(!store.is_muted(a, &thread("t1")).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_conversation_of_a_mail() {
+        let (store, _dir, a) = store_with_account().await;
+        for raw in [Some("t1"), None] {
+            let mail = in_thread(a, raw.unwrap_or("none"), raw);
+            let subject = mail.meta.subject.clone();
+            let Inserted::Stored(id) = store.insert(mail, None).await.unwrap() else {
+                panic!("not stored");
+            };
+            let expected = MailConversation {
+                account: a,
+                thread: raw.map(thread),
+                subject,
+            };
+            assert_eq!(store.conversation(id).await.unwrap(), Some(expected));
+        }
+        assert_eq!(store.conversation(MailId::new(99)).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_insert_that_finds_its_conversation_muted_writes_nothing() {
+        let (store, _dir, a) = store_with_account().await;
+        mute(&store, a, "t1", true).await;
+        let audited = || Some(mute_entry());
+        let mail = in_thread(a, "m1", Some("t1"));
+        let refused = store.insert_unless_muted(mail.clone(), audited()).await;
+        assert_eq!(refused.unwrap(), None);
+        assert!(!store.exists(a, &mail.meta.provider_id).await.unwrap());
+        for (id, raw) in [("m2", Some("t2")), ("m3", None)] {
+            let stored = store.insert_unless_muted(in_thread(a, id, raw), None).await;
+            assert!(matches!(stored.unwrap(), Some(Inserted::Stored(_))), "{id}");
+        }
+        // The write pool holds no transaction, and the caller may insist.
+        let stored = store.insert(mail, audited()).await.unwrap();
+        assert!(matches!(stored, Inserted::Stored(_)));
+    }
+
+    #[tokio::test]
+    async fn a_pending_mail_says_who_asked_and_whether_it_is_muted_now() {
+        let (store, _dir, a) = store_with_account().await;
+        let mut mail = in_thread(a, "m1", Some("t1"));
+        mail.action = Some(PlannedAction::Archive);
+        mail.action_status = Some(ActionStatus::Pending);
+        mail.action_origin = ActionOrigin::Mute;
+        let Inserted::Stored(id) = store.insert(mail, None).await.unwrap() else {
+            panic!("not stored");
+        };
+        for muted in [true, false] {
+            mute(&store, a, "t1", muted).await;
+            let row = store.pending_mail(id).await.unwrap().unwrap();
+            assert_eq!((row.origin, row.muted), (ActionOrigin::Mute, muted));
+            assert_eq!(row.category, None);
+            let target = store.label_target(id).await.unwrap().unwrap();
+            assert_eq!(target.muted, muted);
+        }
+        let origin = column(&store, id, "action_origin").await;
+        assert_eq!(origin.as_deref(), Some("mute"));
+    }
+
+    #[tokio::test]
+    async fn the_label_check_sees_the_muted_mails_and_no_action_has_no_origin() {
+        let (store, _dir, a) = store_with_account().await;
+        for (id, raw) in [("m1", Some("t1")), ("m2", Some("t2")), ("m3", None)] {
+            store.insert(in_thread(a, id, raw), None).await.unwrap();
+        }
+        mute(&store, a, "t1", true).await;
+        let rows = store.label_rows(a, None, None, MailId::new(9), 10).await;
+        let muted: Vec<bool> = rows.unwrap().iter().map(|row| row.muted).collect();
+        assert_eq!(muted, [true, false, false]);
+        assert_eq!(column(&store, MailId::new(1), "action_origin").await, None);
     }
 }

@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
     AccountId, AuditEntry, EmailAddress, JobId, Location, MailId, MessageKey, ProviderMailId,
-    Reviewed, UserMove,
+    Reviewed, ThreadId, UserMove,
 };
 
 use crate::RepositoryError;
@@ -74,6 +74,14 @@ pub trait MoveRepository: Send + Sync {
     /// The mails of `sender` that "archive all" takes: in the inbox of any
     /// account, still in their mailbox, not locked, not sent by the user.
     async fn archivable_from(&self, sender: &EmailAddress) -> Result<Vec<MailId>, RepositoryError>;
+
+    /// The mails of a conversation that muting it archives: those of
+    /// [`archivable_from`](Self::archivable_from), by conversation.
+    async fn archivable_in(
+        &self,
+        account: AccountId,
+        thread: &ThreadId,
+    ) -> Result<Vec<MailId>, RepositoryError>;
 
     /// Takes a waiting mail to move it. In the same write, the move
     /// planned for it is dropped (its tag, still to write, is not) and the

@@ -1,6 +1,8 @@
 //! Finishing the actions a crash or a transient failure left `pending`.
 
-use domain::{AccountId, ActionOrigin, ActionStatus, Actor, Location, ProviderMailId, Review};
+use domain::{
+    AccountId, ActionOrigin, ActionStatus, Actor, Location, ProviderMailId, Review, SystemTask,
+};
 use ports::{
     ActionResult, FetchedMail, MailProvider, MailProviderError, PendingMail, RecordError,
     RepositoryError,
@@ -10,7 +12,7 @@ use tracing::warn;
 use crate::Deps;
 use crate::mails::adopted;
 use crate::mails::apply::{
-    Subject, apply_action, ends_pass, is_at, location_entry, postpone, rescue,
+    Subject, apply_action, ends_pass, is_at, location_entry, postpone, rescue, unless_muted,
 };
 use crate::settings::EffectiveMode;
 use crate::sync::locate::locate_row;
@@ -70,8 +72,10 @@ impl ResumePendingAction {
             .execute()
             .await
             .map_err(ResumeError::Storage)?;
-        let applies = mode.applies(ActionOrigin::ClaudeDecision);
+        let applies = mode.applies(row.origin);
+        let by_mute = row.origin == ActionOrigin::Mute;
         let target = row.action.as_move();
+        let target = target.map(|to| unless_muted(to, row.muted));
         // A try that failed may still have moved the mail.
         if !applies
             && row.attempts > 0
@@ -118,17 +122,20 @@ impl ResumePendingAction {
         // Our own tag, or none the server knows: a live one is the user's.
         let relabelled = adopted(fetched.tag.as_deref(), &live)
             .is_some_and(|key| Some(&key) != row.category.as_ref());
-        let category = row.category.as_ref().filter(|_| !relabelled);
+        let tags = mode.applies(ActionOrigin::ClaudeDecision);
+        let category = row.category.as_ref().filter(|_| !relabelled && tags);
         // What the user did since wins over Claude's earlier decision: the
         // mail stays, with its tag when that is still wanted.
         let blocked = if done {
             None
-        } else if relabelled {
+        } else if relabelled && !by_mute {
             Some("pending_relabelled")
-        } else if category.is_none() {
+        } else if category.is_none() && !by_mute {
             Some("pending_untagged")
         } else if target.is_none() {
             None
+        } else if by_mute && !row.muted {
+            Some("pending_unmuted")
         } else if fetched.meta.locked || row.locked {
             // Ours can be ahead of the mailbox's.
             Some("pending_locked")
@@ -236,7 +243,7 @@ impl ResumePendingAction {
             .map_err(ResumeError::Storage)
     }
 
-    /// The entry of the row's move to `location`, decided by Claude.
+    /// The entry of the row's move to `location`, by who asked for it.
     fn moved_entry(
         &self,
         row: &PendingMail,
@@ -244,9 +251,13 @@ impl ResumePendingAction {
         location: &Location,
         review: Option<Review>,
     ) -> domain::AuditEntry {
+        let actor = match row.origin {
+            ActionOrigin::Mute => Actor::system(SystemTask::Mute),
+            _ => Actor::claude(&self.0.classifier_identity, row.model.as_deref()),
+        };
         location_entry(
             self.0.clock.now(),
-            &Actor::claude(&self.0.classifier_identity, row.model.as_deref()),
+            &actor,
             row.id,
             account,
             &row.subject,
@@ -470,6 +481,8 @@ mod tests {
                 model: Some("served-model".to_owned()),
                 attempts: 0,
                 locked: false,
+                origin: domain::ActionOrigin::ClaudeDecision,
+                muted: false,
             };
             self.mails.set_pending(row.clone());
             row
@@ -518,6 +531,36 @@ mod tests {
         assert_eq!(result.location, Location::Inbox);
         assert_eq!(result.provider_id, pid("m1"));
         assert!(f.mails.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rescue_goes_to_the_archive_once_the_conversation_is_muted() {
+        let f = fixture(Location::Junk);
+        let mut row = f.pending(Location::Junk, PlannedAction::Inbox);
+        row.muted = true;
+        assert_eq!(f.resume(row).await.unwrap(), Resumed::Applied);
+        assert_eq!(
+            f.provider.calls().last().unwrap(),
+            "move_to m1 Junk Archive"
+        );
+        let result = recorded(&f);
+        assert_eq!(result.location, Location::Archive);
+        assert_eq!(result.review, None);
+    }
+
+    /// A mail Claude read while its conversation was muted.
+    #[tokio::test]
+    async fn the_tag_of_a_muted_mail_is_written_unless_dry_run() {
+        for (mode, tagged) in [(Mode::Active, true), (Mode::DryRun, false)] {
+            let f = fixture(Location::Inbox);
+            f.settings.store_mode(mode);
+            let mut row = f.pending(Location::Inbox, PlannedAction::Archive);
+            (row.origin, row.muted) = (ActionOrigin::Mute, true);
+            assert_eq!(f.resume(row).await.unwrap(), Resumed::Applied);
+            let calls = f.provider.calls();
+            assert_eq!(calls.iter().any(|c| c.starts_with("set_tag")), tagged);
+            assert_eq!(calls.last().unwrap(), "move_to m1 Inbox Archive");
+        }
     }
 
     #[tokio::test]
@@ -744,6 +787,7 @@ mod tests {
                     ai_tried_at: None,
                     action: None,
                     action_status: None,
+                    action_origin: domain::ActionOrigin::ClaudeDecision,
                 },
                 None,
             )

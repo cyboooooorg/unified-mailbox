@@ -75,6 +75,7 @@ pub(crate) mod tests {
                 is_phishing: false,
                 is_read: None,
                 locked: false,
+                muted: false,
                 gone: false,
                 summary: None,
                 preview: String::new(),

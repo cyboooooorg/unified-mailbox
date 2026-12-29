@@ -106,6 +106,7 @@ impl IndexHistoryMail {
             ai_tried_at: None,
             action: None,
             action_status: None,
+            action_origin: domain::ActionOrigin::ClaudeDecision,
         };
         if deps
             .sync

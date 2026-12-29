@@ -57,7 +57,7 @@ impl MoveMails {
     }
 
     /// `spare_locked`: a mail locked by the time its turn comes stays.
-    async fn run(
+    pub(super) async fn run(
         &self,
         ids: &[MailId],
         to: UserMove,

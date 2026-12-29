@@ -2922,6 +2922,8 @@ pub(crate) mod tests {
             model: None,
             attempts: 0,
             locked: false,
+            origin: domain::ActionOrigin::ClaudeDecision,
+            muted: false,
         });
         f.pass().await;
         let calls = f.calls();
@@ -3075,6 +3077,62 @@ pub(crate) mod tests {
         assert_eq!(f.provider.mail("m1").unwrap().meta.location, Location::Junk);
     }
 
+    /// A new mail of a muted conversation, whose archiving failed once.
+    async fn failing_mute() -> (Fixture, MailId) {
+        let f = fixture();
+        let mut new = mail("m1", Location::Inbox, t0() - days(1));
+        new.meta.thread = Some(domain::ThreadId::new("t1").unwrap());
+        f.provider.insert(new);
+        f.mails.mute(f.id(), "t1", true);
+        f.provider.fail_on("move_to", unavailable(None));
+        let report = f.pass().await;
+        assert_eq!((report.processed, report.failed), (1, 1));
+        let id = f.mails.rows()[0].0;
+        assert_eq!(row(&f, id).location, Location::Inbox);
+        f.clock.advance(TimeDelta::minutes(5));
+        (f, id)
+    }
+
+    #[tokio::test]
+    async fn a_muted_mail_not_archived_at_first_is_at_a_later_pass() {
+        for mode in [Mode::Active, Mode::DryRun] {
+            let (f, id) = failing_mute().await;
+            f.settings.store_mode(mode);
+            f.pass().await;
+            assert_eq!(moves_sent(&f), 2, "{mode:?}");
+            assert_eq!(row(&f, id).location, Location::Archive);
+            let moved = moves(&f);
+            assert_eq!(moved.len(), 1);
+            assert_eq!(moved[0].actor, Actor::system(SystemTask::Mute));
+            assert!(f.classifier.requests().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn it_is_given_up_once_unmuted_locked_or_moved() {
+        type Change = fn(&Fixture, MailId);
+        let changes: [(&str, Change); 4] = [
+            ("unmuted", |f, _| f.mails.mute(f.id(), "t1", false)),
+            ("locked here", |f, id| f.mails.set_lock(id, true, false)),
+            ("locked there", |f, _| f.provider.set_box_lock("m1", true)),
+            ("moved there", |f, _| {
+                f.provider.set_box_location("m1", Location::Trash)
+            }),
+        ];
+        for (name, change) in changes {
+            let (f, id) = failing_mute().await;
+            change(&f, id);
+            let before = f.provider.mail("m1").unwrap().meta.location;
+            f.pass().await;
+            f.clock.advance(days(1));
+            f.pass().await;
+            assert_eq!(moves_sent(&f), 1, "{name}");
+            assert_eq!(f.provider.mail("m1").unwrap().meta.location, before);
+            assert_eq!(f.mails.pending_mail(id).await.unwrap(), None, "{name}");
+            assert!(f.classifier.requests().is_empty(), "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn reconnect_while_resuming_ends_the_pass() {
         let f = fixture();
@@ -3090,6 +3148,8 @@ pub(crate) mod tests {
             model: None,
             attempts: 0,
             locked: false,
+            origin: domain::ActionOrigin::ClaudeDecision,
+            muted: false,
         });
         f.provider.fail_on("fetch p1", reconnect());
         f.pass().await;
@@ -3112,6 +3172,8 @@ pub(crate) mod tests {
             model: None,
             attempts: 0,
             locked: false,
+            origin: domain::ActionOrigin::ClaudeDecision,
+            muted: false,
         });
         let mails = f.mails.clone();
         // The next repository call after the fetch records the result.
@@ -3858,6 +3920,7 @@ pub(crate) mod tests {
             ai_tried_at: None,
             action: status.map(|_| PlannedAction::Archive),
             action_status: status,
+            action_origin: domain::ActionOrigin::ClaudeDecision,
         };
         let ports::Inserted::Stored(id) = f.mails.insert(new, None).await.unwrap() else {
             panic!("not stored");

@@ -28,6 +28,7 @@ const MESSAGES: Record<ErrorCode, () => string> = {
 	formatted_view_refused: () => m.error_formatted_view_refused(),
 	mail_missing: () => m.error_mail_missing(),
 	move_already_undone: () => m.error_move_already_undone(),
+	no_conversation: () => m.error_no_conversation(),
 	internal: () => m.error_internal()
 };
 

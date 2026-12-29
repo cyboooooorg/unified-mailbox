@@ -2222,6 +2222,7 @@ mod tests {
             ai_tried_at: None,
             action: None,
             action_status: None,
+            action_origin: domain::ActionOrigin::ClaudeDecision,
         }
     }
 
@@ -2259,6 +2260,7 @@ mod tests {
                 category: Some(domain::Category::Tag(key("work"))),
                 action: Some(domain::PlannedAction::Archive),
                 action_status: Some(domain::ActionStatus::Pending),
+                action_origin: domain::ActionOrigin::ClaudeDecision,
                 ..new_mail("m1")
             },
         )
@@ -2363,6 +2365,7 @@ mod tests {
                 ai_tried_at: None,
                 action: status.map(|_| domain::PlannedAction::Archive),
                 action_status: status,
+                action_origin: domain::ActionOrigin::ClaudeDecision,
             }
         };
         let mut ids = Vec::new();
@@ -3326,6 +3329,9 @@ struct MailsState {
     fail_next_remember: Option<RepositoryError>,
     /// The moves the user asked for, by job.
     move_jobs: std::collections::HashMap<domain::JobId, MoveJobRow>,
+    muted: std::collections::HashSet<(AccountId, domain::ThreadId)>,
+    /// Mutes a conversation right before the next insert, once.
+    mute_before_insert: Option<(AccountId, domain::ThreadId)>,
 }
 
 #[derive(Debug)]
@@ -3366,6 +3372,11 @@ pub struct MailNow {
 }
 
 impl MailsState {
+    fn is_muted(&self, mail: &NewMail) -> bool {
+        let thread = mail.meta.thread.clone();
+        thread.is_some_and(|thread| self.muted.contains(&(mail.meta.account, thread)))
+    }
+
     /// The lock columns of a row: the stored ones, else the insert's.
     fn lock_of(&self, id: MailId, mail: &NewMail) -> (bool, bool) {
         self.locks
@@ -3567,6 +3578,24 @@ impl InMemoryMails {
         });
     }
 
+    /// Mutes or unmutes a conversation, without an audit entry.
+    pub fn mute(&self, account: AccountId, thread: &str, muted: bool) {
+        let key = (account, domain::ThreadId::new(thread).unwrap());
+        let mut state = self.0.lock().unwrap();
+        if muted {
+            state.muted.insert(key);
+        } else {
+            state.muted.remove(&key);
+        }
+    }
+
+    /// Mutes a conversation right before the next `insert_unless_muted`, as
+    /// a user doing so while Claude reads the mail.
+    pub fn mute_before_insert(&self, account: AccountId, thread: &str) {
+        let thread = domain::ThreadId::new(thread).unwrap();
+        self.0.lock().unwrap().mute_before_insert = Some((account, thread));
+    }
+
     /// Changes a stored row in place: its insert and its current state.
     pub fn edit(&self, id: MailId, edit: impl FnOnce(&mut NewMail, &mut MailNow)) {
         let mut state = self.0.lock().unwrap();
@@ -3707,6 +3736,24 @@ impl ports::MoveRepository for InMemoryMails {
                 .sender
                 .as_ref()
                 .is_some_and(|from| from.as_str().eq_ignore_ascii_case(sender.as_str()))
+                && now.location == Location::Inbox
+                && now.gone_since.is_none()
+                && mail.source != Location::Sent
+                && !state.lock_of(*id, mail).0
+        });
+        Ok(rows.map(|(id, _, _)| *id).collect())
+    }
+
+    async fn archivable_in(
+        &self,
+        account: AccountId,
+        thread: &domain::ThreadId,
+    ) -> Result<Vec<MailId>, RepositoryError> {
+        let state = self.0.lock().unwrap();
+        let rows = state.rows.iter().filter(|(id, mail, _)| {
+            let now = &state.current[id];
+            mail.meta.account == account
+                && mail.meta.thread.as_ref() == Some(thread)
                 && now.location == Location::Inbox
                 && now.gone_since.is_none()
                 && mail.source != Location::Sent
@@ -3880,23 +3927,26 @@ impl MailRepository for InMemoryMails {
             {
                 continue;
             }
-            let (Some(domain::Category::Tag(category)), Some(action)) =
-                (&mail.category, mail.action)
-            else {
-                continue;
+            let category = match &mail.category {
+                Some(domain::Category::Tag(category)) => Some(category.clone()),
+                _ if mail.action_origin == domain::ActionOrigin::Mute => None,
+                _ => continue,
             };
+            let Some(action) = mail.action else { continue };
             let row = &state.current[id];
             pending.push(PendingMail {
                 id: *id,
                 provider_id: row.provider_id.clone(),
                 message_key: row.message_key.clone(),
                 location: row.location.clone(),
-                category: Some(category.clone()),
+                category,
                 action,
                 subject: mail.meta.subject.clone(),
                 model: mail.usage.as_ref().and_then(|u| u.model.clone()),
                 attempts: 0,
                 locked: state.lock_of(*id, mail).0,
+                origin: mail.action_origin,
+                muted: state.is_muted(mail),
             });
         }
         for set in &state.pending {
@@ -4001,6 +4051,69 @@ impl MailRepository for InMemoryMails {
         );
         state.rows.push((id, mail, None));
         Ok(Inserted::Stored(id))
+    }
+
+    async fn insert_unless_muted(
+        &self,
+        mail: NewMail,
+        audit: Option<AuditEntry>,
+    ) -> Result<Option<Inserted>, RepositoryError> {
+        {
+            let mut state = self.0.lock().unwrap();
+            if let Some(muted) = state.mute_before_insert.take() {
+                state.muted.insert(muted);
+            }
+            if state.is_muted(&mail) {
+                return Ok(None);
+            }
+        }
+        self.insert(mail, audit).await.map(Some)
+    }
+
+    async fn conversation(
+        &self,
+        id: MailId,
+    ) -> Result<Option<ports::MailConversation>, RepositoryError> {
+        let state = self.0.lock().unwrap();
+        let row = state.rows.iter().find(|(row, _, _)| *row == id);
+        Ok(row.map(|(_, mail, _)| ports::MailConversation {
+            account: mail.meta.account,
+            thread: mail.meta.thread.clone(),
+            subject: mail.meta.subject.clone(),
+        }))
+    }
+
+    async fn is_muted(
+        &self,
+        account: AccountId,
+        thread: &domain::ThreadId,
+    ) -> Result<bool, RepositoryError> {
+        let state = self.0.lock().unwrap();
+        Ok(state.muted.contains(&(account, thread.clone())))
+    }
+
+    async fn set_muted(
+        &self,
+        account: AccountId,
+        thread: &domain::ThreadId,
+        muted: bool,
+        _at: DateTime<Utc>,
+        audit: AuditEntry,
+    ) -> Result<bool, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let key = (account, thread.clone());
+        let changed = if muted {
+            state.muted.insert(key)
+        } else {
+            state.muted.remove(&key)
+        };
+        if changed {
+            state.audit.push(audit);
+        }
+        Ok(changed)
     }
 
     async fn record_action(
@@ -4289,6 +4402,7 @@ impl MailRepository for InMemoryMails {
                 ai_outcome: Some(mail.ai_outcome),
                 ai_tried_at: mail.ai_tried_at,
                 received_at: mail.meta.received_at,
+                muted: state.is_muted(mail),
             });
         }
         rows.sort_by_key(|r| r.id.get());
@@ -4382,6 +4496,7 @@ impl MailRepository for InMemoryMails {
             category: mail.category.clone(),
             gone: now.gone_since.is_some(),
             pending: result.is_none() && mail.action_status == Some(domain::ActionStatus::Pending),
+            muted: state.is_muted(mail),
             touched_at: now.touched_at,
         }))
     }
@@ -5880,6 +5995,7 @@ mod label_fakes_tests {
             ai_tried_at: None,
             action: None,
             action_status: None::<ActionStatus>,
+            action_origin: domain::ActionOrigin::ClaudeDecision,
         }
     }
 
@@ -6048,6 +6164,7 @@ mod label_fakes_tests {
         let pending = NewMail {
             action: Some(domain::PlannedAction::Junk),
             action_status: Some(ActionStatus::Pending),
+            action_origin: domain::ActionOrigin::ClaudeDecision,
             ..new_mail("m3", Location::Inbox)
         };
         let Inserted::Stored(pending) = repo.insert(pending, None).await.unwrap() else {
@@ -6305,6 +6422,7 @@ mod label_fakes_tests {
         let pending = NewMail {
             action: Some(domain::PlannedAction::Junk),
             action_status: Some(ActionStatus::Pending),
+            action_origin: domain::ActionOrigin::ClaudeDecision,
             ..new_mail("m3", Location::Inbox)
         };
         let Inserted::Stored(pending) = repo.insert(pending, None).await.unwrap() else {
