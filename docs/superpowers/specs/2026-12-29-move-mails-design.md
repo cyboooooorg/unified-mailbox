@@ -79,7 +79,8 @@ A mail can wait up to a day for a move that failed (#182).
   choice too. The row stays pending when its tag is still to be written.
 - The pass takes the same lock of the mail around its own move, and reads
   the row again once it has it.
-- `touched_at` is written before the mailbox is called, then again after. A
+- `mails.moved_at` is written before the mailbox is called, then again after
+  (not `touched_at`, which also tells the label check that a tag was written). A
   listing started before either one cannot undo the move, nor say that the
   mail is gone because its id changed.
 
