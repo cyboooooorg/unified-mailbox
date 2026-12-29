@@ -19,6 +19,10 @@ describe('jobKindLabel', () => {
 		expect(jobKindLabel('mails_move_undo')).toBe('Putting mails back');
 	});
 
+	it('labels_a_lock_job', () => {
+		expect(jobKindLabel('mails_lock')).toBe('Updating locks');
+	});
+
 	it('unknown_kind_is_shown_raw', () => {
 		expect(jobKindLabel('labels_sync')).toBe('labels_sync');
 	});

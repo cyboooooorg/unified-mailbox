@@ -441,6 +441,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mails/lock": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Locks or unlocks mails, in a `mails_lock` job.
+         * @description The server holds every lock before it answers; the job writes them to
+         *     the mailboxes. It counts `waiting` (the server tries again at each pass)
+         *     and `unsupported` (the mailbox cannot hold it). A mail that no longer
+         *     exists, or is missing from its mailbox, counts in `failed`. Applies in
+         *     dry-run mode too.
+         */
+        post: operations["lock_mails"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mails/move": {
         parameters: {
             query?: never;
@@ -541,6 +565,27 @@ export interface paths {
          */
         get: operations["get_mail"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mails/{id}/lock": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Locks or unlocks a mail: Claude does not move a locked mail.
+         * @description The server holds the lock at once, whatever the mailbox answers;
+         *     `mailbox` says whether it is there too. Applies in dry-run mode too.
+         */
+        put: operations["lock_mail"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1331,6 +1376,21 @@ export interface components {
         LanguageUpdateDto: {
             language: components["schemas"]["LanguageDto"];
         };
+        /**
+         * @description Where the mailbox stands on a lock.
+         * @enum {string}
+         */
+        LockInMailboxDto: "written" | "waiting" | "unsupported";
+        LockMailRequest: {
+            /** @description `false` unlocks the mail. */
+            locked: boolean;
+        };
+        LockMailsRequest: {
+            /** @description 1 to 1,000 mails. */
+            ids: number[];
+            /** @description `false` unlocks the mails. */
+            locked: boolean;
+        };
         /** @description How many mails match. */
         MailCountsDto: {
             /** @description The tags that have a mail, most mails first; they add up to `total`. */
@@ -1451,6 +1511,9 @@ export interface components {
          * @enum {string}
          */
         MailLocationDto: "inbox" | "archive" | "junk" | "sent" | "trash" | "folder";
+        MailLockDto: {
+            mailbox: components["schemas"]["LockInMailboxDto"];
+        };
         /** @description A page of the list, newest first. */
         MailPageDto: {
             items: components["schemas"]["MailDto"][];
@@ -3040,6 +3103,75 @@ export interface operations {
             };
         };
     };
+    lock_mails: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LockMailsRequest"];
+            };
+        };
+        responses: {
+            /** @description Job started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobStartedDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body is not JSON */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Malformed body, no mail, or more than 1,000 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     move_mails: {
         parameters: {
             query?: never;
@@ -3369,6 +3501,87 @@ export interface operations {
             };
             /** @description Unknown mail, or one whose account is being removed; an id that is not a number */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    lock_mail: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mail id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LockMailRequest"];
+            };
+        };
+        responses: {
+            /** @description Locked or unlocked */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailLockDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unknown mail, or one missing from its mailbox */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body is not JSON */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Malformed body */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -628,6 +628,90 @@ async fn marking_requires_a_token() {
     }
 }
 
+#[tokio::test]
+async fn locking_a_mail_says_where_its_mailbox_stands() {
+    let (h, provider, id, token) = one_mail().await;
+    let uri = format!("{MAILS}/{}/lock", id.get());
+    let lock = async |locked: bool| {
+        let res = send_body(&h, "PUT", &uri, &token, json!({"locked": locked})).await;
+        assert_eq!(res.status(), 200);
+        json(res).await
+    };
+    assert_eq!(lock(true).await, json!({"mailbox": "written"}));
+    assert_eq!(provider.calls(), ["set_locked m1 true"]);
+    assert_eq!(h.mails.lock(id), (true, true));
+    assert_eq!(h.mails.audit()[0].actor.label.as_deref(), Some("Phone"));
+
+    // Out of reach: the server holds it all the same.
+    provider.fail_next(MailProviderError::Unavailable {
+        detail: "invented".to_owned(),
+        retry_at: None,
+    });
+    assert_eq!(lock(false).await, json!({"mailbox": "waiting"}));
+    assert_eq!(h.mails.lock(id), (false, true));
+    assert_eq!(lock(false).await, json!({"mailbox": "written"}));
+
+    provider.refuse_locks("m1", true);
+    assert_eq!(lock(true).await, json!({"mailbox": "unsupported"}));
+    assert_eq!(h.mails.lock(id), (true, false));
+}
+
+#[tokio::test]
+async fn locking_an_unknown_mail_or_one_missing_from_its_mailbox_is_not_found() {
+    let (h, provider, id, token) = one_mail().await;
+    h.mails.edit(id, |_, now| now.gone_since = Some(at(9)));
+    for unknown in [999, id.get()] {
+        let uri = format!("{MAILS}/{unknown}/lock");
+        let res = send_body(&h, "PUT", &uri, &token, json!({"locked": true})).await;
+        assert_eq!(res.status(), 404, "{unknown}");
+        assert_eq!(json(res).await["error"]["code"], "not_found");
+    }
+    assert_eq!(h.mails.lock(id), (false, false));
+    assert!(provider.calls().is_empty());
+}
+
+#[tokio::test]
+async fn locking_several_mails_answers_with_a_job_that_runs() {
+    let (h, provider, id, token) = one_mail().await;
+    let body = |locked| json!({"ids": [id.get(), 999], "locked": locked});
+    let uri = format!("{MAILS}/lock");
+    let job = job_of(send_body(&h, "POST", &uri, &token, body(true)).await).await;
+    let answer = ended(&h, &token, job).await;
+    assert_eq!(answer["kind"], "mails_lock");
+    assert_eq!([&answer["done"], &answer["failed"]], [2, 1]);
+    assert_eq!(answer["counters"], json!(null));
+    assert_eq!(provider.calls(), ["set_locked m1 true"]);
+    assert_eq!(h.mails.lock(id), (true, true));
+    assert_eq!(h.mails.audit()[0].actor.label.as_deref(), Some("Phone"));
+
+    provider.refuse_locks("m1", true);
+    let job = job_of(send_body(&h, "POST", &uri, &token, body(false)).await).await;
+    let answer = ended(&h, &token, job).await;
+    assert_eq!(answer["counters"], json!({"unsupported": 1}));
+    assert_eq!(h.mails.lock(id), (false, true));
+}
+
+#[tokio::test]
+async fn locking_several_mails_takes_one_to_a_thousand() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    for (count, status) in [(0, 422), (1, 202), (1000, 202), (1001, 422)] {
+        let ids: Vec<i64> = (1..=count).collect();
+        let body = json!({"ids": ids, "locked": true});
+        let res = send_body(&h, "POST", &format!("{MAILS}/lock"), &token, body).await;
+        assert_eq!(res.status(), status, "{count}");
+    }
+}
+
+#[tokio::test]
+async fn locking_requires_a_token() {
+    let h = harness();
+    for (method, uri) in [("PUT", "/7/lock"), ("POST", "/lock")] {
+        let res = send(&h.router, method, &format!("{MAILS}{uri}")).await;
+        assert_eq!(res.status(), 401, "{uri}");
+    }
+}
+
 async fn job_of(res: axum::response::Response) -> i64 {
     assert_eq!(res.status(), 202);
     json(res).await["job_id"].as_i64().unwrap()

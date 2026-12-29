@@ -1766,6 +1766,85 @@
         }
       }
     },
+    "/api/v1/mails/lock": {
+      "post": {
+        "summary": "Locks or unlocks mails, in a `mails_lock` job.",
+        "description": "The server holds every lock before it answers; the job writes them to\nthe mailboxes. It counts `waiting` (the server tries again at each pass)\nand `unsupported` (the mailbox cannot hold it). A mail that no longer\nexists, or is missing from its mailbox, counts in `failed`. Applies in\ndry-run mode too.",
+        "operationId": "lock_mails",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LockMailsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Job started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobStartedDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Body is not JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed body, no mail, or more than 1,000",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/mails/move": {
       "post": {
         "summary": "Moves mails, in a `mails_move` job.",
@@ -2265,6 +2344,107 @@
           },
           "404": {
             "description": "Unknown mail, or one whose account is being removed; an id that is not a number",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mails/{id}/lock": {
+      "put": {
+        "summary": "Locks or unlocks a mail: Claude does not move a locked mail.",
+        "description": "The server holds the lock at once, whatever the mailbox answers;\n`mailbox` says whether it is there too. Applies in dry-run mode too.",
+        "operationId": "lock_mail",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Mail id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LockMailRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Locked or unlocked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailLockDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown mail, or one missing from its mailbox",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Body is not JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed body",
             "content": {
               "application/json": {
                 "schema": {
@@ -4692,6 +4872,50 @@
           }
         }
       },
+      "LockInMailboxDto": {
+        "type": "string",
+        "description": "Where the mailbox stands on a lock.",
+        "enum": [
+          "written",
+          "waiting",
+          "unsupported"
+        ]
+      },
+      "LockMailRequest": {
+        "type": "object",
+        "required": [
+          "locked"
+        ],
+        "properties": {
+          "locked": {
+            "type": "boolean",
+            "description": "`false` unlocks the mail."
+          }
+        }
+      },
+      "LockMailsRequest": {
+        "type": "object",
+        "required": [
+          "ids",
+          "locked"
+        ],
+        "properties": {
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "1 to 1,000 mails.",
+            "maxItems": 1000,
+            "minItems": 1
+          },
+          "locked": {
+            "type": "boolean",
+            "description": "`false` unlocks the mails."
+          }
+        }
+      },
       "MailCountsDto": {
         "type": "object",
         "description": "How many mails match.",
@@ -5039,6 +5263,17 @@
           "trash",
           "folder"
         ]
+      },
+      "MailLockDto": {
+        "type": "object",
+        "required": [
+          "mailbox"
+        ],
+        "properties": {
+          "mailbox": {
+            "$ref": "#/components/schemas/LockInMailboxDto"
+          }
+        }
       },
       "MailPageDto": {
         "type": "object",

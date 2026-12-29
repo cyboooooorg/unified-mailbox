@@ -1442,6 +1442,10 @@ pub(crate) mod tests {
         /// Makes `move_to` wait, yielding, as long as it is set (at most
         /// 1,000 yields).
         pub(crate) hold_moves: AtomicBool,
+        /// Makes `set_locked` wait the same way.
+        pub(crate) hold_locks: AtomicBool,
+        /// Run once, right after the next `locate` answered.
+        pub(crate) after_locate: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     pub(crate) type FetchGate = Box<dyn Fn(&ProviderMailId) -> bool + Send>;
@@ -1463,6 +1467,8 @@ pub(crate) mod tests {
                 after_set_read: Mutex::new(None),
                 fetch_gate: Mutex::new(None),
                 hold_moves: AtomicBool::new(false),
+                hold_locks: AtomicBool::new(false),
+                after_locate: Mutex::new(None),
             })
         }
 
@@ -1557,7 +1563,13 @@ pub(crate) mod tests {
             &self,
             id: &ProviderMailId,
             locked: bool,
-        ) -> Result<(), MailProviderError> {
+        ) -> Result<ports::LockWritten, MailProviderError> {
+            for _ in 0..1_000 {
+                if !self.hold_locks.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
             self.inner.set_locked(id, locked).await
         }
 
@@ -1584,7 +1596,12 @@ pub(crate) mod tests {
             id: &ProviderMailId,
             key: Option<&domain::MessageKey>,
         ) -> Result<domain::Located, MailProviderError> {
-            self.inner.locate(id, key).await
+            let located = self.inner.locate(id, key).await;
+            let hook = self.after_locate.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            located
         }
 
         async fn locked_ids(&self) -> Result<ports::LockedIds, MailProviderError> {
@@ -2904,6 +2921,7 @@ pub(crate) mod tests {
             subject: "Invented subject".to_owned(),
             model: None,
             attempts: 0,
+            locked: false,
         });
         f.pass().await;
         let calls = f.calls();
@@ -3071,6 +3089,7 @@ pub(crate) mod tests {
             subject: "Invented subject".to_owned(),
             model: None,
             attempts: 0,
+            locked: false,
         });
         f.provider.fail_on("fetch p1", reconnect());
         f.pass().await;
@@ -3092,6 +3111,7 @@ pub(crate) mod tests {
             subject: "Invented subject".to_owned(),
             model: None,
             attempts: 0,
+            locked: false,
         });
         let mails = f.mails.clone();
         // The next repository call after the fetch records the result.
@@ -3300,15 +3320,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn dry_run_skips_the_push_then_active_pushes_it() {
+    async fn dry_run_does_not_hold_the_push_back() {
         let f = with_stored(&["m1"]).await;
         let id = mail_id(&f, "m1");
         f.mails.set_lock(id, true, false);
         f.settings.store_mode(Mode::DryRun);
-        f.pass().await;
-        assert!(pushes(&f).is_empty());
-        assert_eq!(f.mails.lock(id), (true, false));
-        f.settings.store_mode(Mode::Active);
         f.pass().await;
         assert_eq!(pushes(&f), ["set_locked m1 true"]);
         assert_eq!(f.mails.lock(id), (true, true));
@@ -3333,12 +3349,25 @@ pub(crate) mod tests {
         f.provider.set_box_lock("m2", true);
         f.provider.cut_locked_ids();
         f.pass().await;
-        // Absent from the cut listing: untouched.
+        // Absent from the cut listing: untouched, unlike what is to be sent.
         assert_eq!(f.mails.lock(m1), (true, true));
         // Listed: still handled.
         assert_eq!(f.mails.lock(m2), (true, true));
         assert_eq!(lock_entries(&f).len(), 1);
         assert!(pushes(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cut_listing_does_not_hold_back_what_is_to_be_sent() {
+        for ours in [true, false] {
+            let f = with_stored(&["m1"]).await;
+            let id = mail_id(&f, "m1");
+            f.mails.set_lock(id, ours, !ours);
+            f.provider.cut_locked_ids();
+            f.pass().await;
+            assert_eq!(pushes(&f), [format!("set_locked m1 {ours}")]);
+            assert_eq!(f.mails.lock(id), (ours, ours));
+        }
     }
 
     // Lock mirror: a locked mail absent from the lock listing is located
@@ -3623,7 +3652,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn lost_compare_and_set_writes_nothing() {
+    async fn a_row_changed_after_it_was_read_is_left_to_the_next_pass() {
         let f = with_stored(&["m1"]).await;
         let id = mail_id(&f, "m1");
         f.provider.set_box_lock("m1", true);
@@ -3639,20 +3668,20 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn lost_compare_and_set_on_push_keeps_the_row() {
+    async fn a_row_changed_before_its_push_is_left_to_the_next_pass() {
         let f = with_stored(&["m1"]).await;
         let id = mail_id(&f, "m1");
         f.mails.set_lock(id, true, false);
         // The user unlocks the mail after the mirror read the row.
         f.mails.change_lock_after_read(id, false, false);
         f.pass().await;
-        assert_eq!(pushes(&f), ["set_locked m1 true"]);
+        assert!(pushes(&f).is_empty());
         assert_eq!(f.mails.lock(id), (false, false));
         assert!(lock_entries(&f).is_empty());
     }
 
     #[tokio::test]
-    async fn trash_row_is_ignored() {
+    async fn a_trash_row_whose_two_locks_agree_is_ignored() {
         let f = with_stored(&["m1"]).await;
         let id = mail_id(&f, "m1");
         f.mails

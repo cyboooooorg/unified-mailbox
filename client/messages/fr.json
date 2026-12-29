@@ -88,6 +88,7 @@
 	"action_cancel": "Annuler",
 	"job_kind_account_removal": "Retrait d'un compte",
 	"job_kind_mails_read": "Mails marqués lus ou non lus",
+	"job_kind_mails_lock": "Mise à jour des verrous",
 	"job_kind_mails_move": "Déplacement de mails",
 	"job_kind_mails_move_undo": "Remise en place de mails",
 	"accounts_title": "Comptes",

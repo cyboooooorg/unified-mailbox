@@ -88,6 +88,7 @@
 	"action_cancel": "Cancel",
 	"job_kind_account_removal": "Account removal",
 	"job_kind_mails_read": "Marking mails read or unread",
+	"job_kind_mails_lock": "Updating locks",
 	"job_kind_mails_move": "Moving mails",
 	"job_kind_mails_move_undo": "Putting mails back",
 	"accounts_title": "Accounts",

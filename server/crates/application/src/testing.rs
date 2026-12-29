@@ -1486,7 +1486,7 @@ mod tests {
             &self,
             id: &ProviderMailId,
             locked: bool,
-        ) -> Result<(), ports::MailProviderError> {
+        ) -> Result<ports::LockWritten, ports::MailProviderError> {
             self.0.set_locked(id, locked).await
         }
         async fn set_read(
@@ -2533,6 +2533,8 @@ struct MailState {
     /// The next `locked_ids` answers `complete: false`.
     cut_locked: bool,
     cut_tagged: bool,
+    /// Provider ids of the mails in a folder that takes no lock.
+    keywordless: std::collections::HashSet<String>,
     /// `tagged` ignores its keys and lists every tag carried.
     lists_every_tag: bool,
     /// Tags a mail carries besides its main one, by provider id.
@@ -2648,6 +2650,16 @@ impl FakeMailProvider {
     /// The next `locked_ids` answers `complete: false`, ids as stored.
     pub fn cut_locked_ids(&self) {
         self.0.lock().unwrap().cut_locked = true;
+    }
+
+    /// From now on the folder of the mail takes no lock, or takes them.
+    pub fn refuse_locks(&self, id: &str, refuse: bool) {
+        let mut state = self.0.lock().unwrap();
+        if refuse {
+            state.keywordless.insert(id.to_owned());
+        } else {
+            state.keywordless.remove(id);
+        }
     }
 
     /// From now on `tagged` lists every tag the mails carry, whatever the
@@ -3024,11 +3036,16 @@ impl ports::MailProvider for FakeMailProvider {
         &self,
         id: &ProviderMailId,
         locked: bool,
-    ) -> Result<(), ports::MailProviderError> {
+    ) -> Result<ports::LockWritten, ports::MailProviderError> {
         let mut state = self.0.lock().unwrap();
         state.enter(format!("set_locked {} {locked}", id.as_str()))?;
-        state.find(id)?.meta.locked = locked;
-        Ok(())
+        let refuses = state.keywordless.contains(id.as_str());
+        let mail = state.find(id)?;
+        if refuses && mail.meta.locked != locked {
+            return Ok(ports::LockWritten::Unsupported);
+        }
+        mail.meta.locked = locked;
+        Ok(ports::LockWritten::Yes)
     }
 
     async fn set_read(
@@ -3290,9 +3307,11 @@ struct MailsState {
     recorded: Vec<(MailId, ActionResult, Option<AuditEntry>)>,
     /// Locks set with `set_lock` or `mirror_lock`: (locked, locked_remote).
     locks: std::collections::HashMap<MailId, (bool, bool)>,
+    /// When a lock was last written with `set_locks` or `lock_sent`.
+    lock_changed: std::collections::HashMap<MailId, DateTime<Utc>>,
     /// The passes that refused a mail to the lock mirror.
     lock_tries: std::collections::HashMap<MailId, u32>,
-    /// Applied right after the next `lock_states` returns.
+    /// Applied right after the next `lock_states` or `lock_targets` returns.
     change_after_read: Option<(MailId, bool, bool)>,
     /// The current state of each row, written by `insert`, `record_action`
     /// and `reconcile`: a later write of either kind wins.
@@ -3353,6 +3372,24 @@ impl MailsState {
             .get(&id)
             .copied()
             .unwrap_or((mail.meta.locked, mail.meta.locked))
+    }
+
+    /// The lock of a row that is not gone.
+    fn lock_state(&self, id: MailId, mail: &NewMail) -> Option<ports::LockState> {
+        let now = &self.current[&id];
+        let (locked, locked_remote) = self.lock_of(id, mail);
+        now.gone_since.is_none().then(|| ports::LockState {
+            id,
+            account: mail.meta.account,
+            provider_id: now.provider_id.clone(),
+            message_key: now.message_key.clone(),
+            subject: mail.meta.subject.clone(),
+            locked,
+            locked_remote,
+            lock_tries: self.lock_tries.get(&id).copied().unwrap_or(0),
+            lock_changed_at: self.lock_changed.get(&id).copied(),
+            moved_at: now.moved_at,
+        })
     }
 
     /// The row of `account` that holds `provider_id` now: a move or a
@@ -3480,8 +3517,8 @@ impl InMemoryMails {
             .unwrap_or_default()
     }
 
-    /// Sets the row's lock right after the next `lock_states` returns, as
-    /// a user lock racing the mirror.
+    /// Sets the row's lock right after the next `lock_states` or
+    /// `lock_targets` returns, as another writer racing the caller.
     pub fn change_lock_after_read(&self, id: MailId, locked: bool, locked_remote: bool) {
         self.0.lock().unwrap().change_after_read = Some((id, locked, locked_remote));
     }
@@ -3859,6 +3896,7 @@ impl MailRepository for InMemoryMails {
                 subject: mail.meta.subject.clone(),
                 model: mail.usage.as_ref().and_then(|u| u.model.clone()),
                 attempts: 0,
+                locked: state.lock_of(*id, mail).0,
             });
         }
         for set in &state.pending {
@@ -4017,29 +4055,79 @@ impl MailRepository for InMemoryMails {
             if mail.meta.account != account {
                 continue;
             }
-            let now = &state.current[id];
-            let (location, provider_id) = (&now.location, &now.provider_id);
-            let (locked, locked_remote) = state.lock_of(*id, mail);
-            if now.gone_since.is_some()
-                || *location == domain::Location::Trash
-                || !(locked || locked_remote || box_ids.contains(provider_id))
-            {
+            let Some(row) = state.lock_state(*id, mail) else {
                 continue;
+            };
+            let trash = state.current[id].location == domain::Location::Trash;
+            let listed = row.locked || row.locked_remote || box_ids.contains(&row.provider_id);
+            if row.locked != row.locked_remote || (listed && !trash) {
+                states.push(row);
             }
-            states.push(ports::LockState {
-                id: *id,
-                provider_id: provider_id.clone(),
-                message_key: now.message_key.clone(),
-                subject: mail.meta.subject.clone(),
-                locked,
-                locked_remote,
-                lock_tries: state.lock_tries.get(id).copied().unwrap_or(0),
-            });
         }
         if let Some((id, locked, locked_remote)) = state.change_after_read.take() {
             state.locks.insert(id, (locked, locked_remote));
         }
         Ok(states)
+    }
+
+    async fn lock_targets(&self, ids: &[MailId]) -> Result<Vec<ports::LockState>, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let rows = state.rows.iter().filter(|(id, _, _)| ids.contains(id));
+        let found = rows
+            .filter_map(|(id, mail, _)| state.lock_state(*id, mail))
+            .collect();
+        if let Some((id, locked, locked_remote)) = state.change_after_read.take() {
+            state.locks.insert(id, (locked, locked_remote));
+        }
+        Ok(found)
+    }
+
+    async fn set_locks(
+        &self,
+        mails: Vec<(MailId, AuditEntry)>,
+        locked: bool,
+        at: DateTime<Utc>,
+    ) -> Result<u64, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let mut changed = 0;
+        for (id, entry) in mails {
+            let row = state.rows.iter().find(|(row_id, _, _)| *row_id == id);
+            let row = row.and_then(|(_, mail, _)| state.lock_state(id, mail));
+            if row.is_none_or(|row| row.locked == locked) {
+                continue;
+            }
+            state.locks.insert(id, (locked, !locked));
+            state.lock_changed.insert(id, at);
+            state.lock_tries.remove(&id);
+            state.audit.push(entry);
+            changed += 1;
+        }
+        Ok(changed)
+    }
+
+    async fn lock_sent(
+        &self,
+        id: MailId,
+        locked: bool,
+        at: DateTime<Utc>,
+    ) -> Result<(), RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let row = state.rows.iter().find(|(row_id, _, _)| *row_id == id);
+        if let Some(ours) = row.map(|(_, mail, _)| state.lock_of(id, mail).0) {
+            state.locks.insert(id, (ours, locked));
+            state.lock_changed.insert(id, at);
+            state.lock_tries.remove(&id);
+        }
+        Ok(())
     }
 
     async fn mirror_lock(

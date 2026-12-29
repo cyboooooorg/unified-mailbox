@@ -10,8 +10,9 @@ use domain::{
     ProviderMailId, TagKey,
 };
 use ports::{
-    CredentialsSink, FetchedMail, InlineImages, Inventory, ListScope, Listed, Listing, LockedIds,
-    MailConnector, MailHtml, MailProvider, MailProviderError, ProviderCredentials, Tagged,
+    CredentialsSink, FetchedMail, InlineImages, Inventory, ListScope, Listed, Listing, LockWritten,
+    LockedIds, MailConnector, MailHtml, MailProvider, MailProviderError, ProviderCredentials,
+    Tagged,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -494,8 +495,14 @@ impl MailProvider for OutlookProvider {
         self.recategorize(id, |held| with_tag(held, tag)).await
     }
 
-    async fn set_locked(&self, id: &ProviderMailId, locked: bool) -> Result<(), MailProviderError> {
-        self.recategorize(id, |held| with_lock(held, locked)).await
+    async fn set_locked(
+        &self,
+        id: &ProviderMailId,
+        locked: bool,
+    ) -> Result<LockWritten, MailProviderError> {
+        self.recategorize(id, |held| with_lock(held, locked))
+            .await?;
+        Ok(LockWritten::Yes)
     }
 
     async fn set_read(&self, id: &ProviderMailId, read: bool) -> Result<(), MailProviderError> {

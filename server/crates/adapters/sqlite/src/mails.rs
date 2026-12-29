@@ -109,14 +109,15 @@ type PendingSqlRow = (
     Option<String>,
     Option<String>,
     u32,
+    bool,
 );
 
 /// The columns of [`PendingSqlRow`]; callers append their own conditions.
 const PENDING_COLUMNS: &str = "SELECT id, provider_id, location, folder_path, category, action, \
-     subject, model, message_key, action_attempts FROM mails WHERE action_status = 'pending'";
+     subject, model, message_key, action_attempts, locked FROM mails WHERE action_status = 'pending'";
 
 fn pending_row(
-    (id, provider_id, location, path, category, action, subject, model, key, attempts): PendingSqlRow,
+    (id, provider_id, location, path, category, action, subject, model, key, attempts, locked): PendingSqlRow,
 ) -> Result<PendingMail, RepositoryError> {
     Ok(PendingMail {
         id: MailId::new(id),
@@ -133,6 +134,45 @@ fn pending_row(
         subject,
         model,
         attempts,
+        locked,
+    })
+}
+
+type LockSqlRow = (
+    i64,
+    i64,
+    String,
+    Option<String>,
+    String,
+    bool,
+    bool,
+    u32,
+    Option<String>,
+    Option<String>,
+);
+
+/// The columns of [`LockSqlRow`]; callers append their own conditions.
+const LOCK_COLUMNS: &str = "SELECT id, account_id, provider_id, message_key, subject, locked, \
+     locked_remote, lock_tries, lock_changed_at, moved_at FROM mails WHERE gone_since IS NULL";
+
+fn lock_row(
+    (id, account, provider_id, key, subject, locked, locked_remote, tries, changed_at, moved_at): LockSqlRow,
+) -> Result<LockState, RepositoryError> {
+    let time = |raw: Option<String>| {
+        raw.map(|raw| from_db(&raw).ok_or_else(|| RepositoryError("stored time is invalid".into())))
+            .transpose()
+    };
+    Ok(LockState {
+        id: MailId::new(id),
+        account: AccountId::new(account),
+        provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
+        message_key: key.map(MessageKey::new).transpose().map_err(fail)?,
+        subject,
+        locked,
+        locked_remote,
+        lock_tries: tries,
+        lock_changed_at: time(changed_at)?,
+        moved_at: time(moved_at)?,
     })
 }
 
@@ -356,15 +396,12 @@ impl MailRepository for Store {
         account: AccountId,
         box_ids: &[ProviderMailId],
     ) -> Result<Vec<LockState>, RepositoryError> {
-        type Row = (i64, String, Option<String>, String, bool, bool, u32);
-        let mut found: BTreeMap<i64, Row> = BTreeMap::new();
+        let mut found: BTreeMap<i64, LockSqlRow> = BTreeMap::new();
         // The rows locked on either side, once, whatever the box says.
-        let flagged = sqlx::query_as::<_, Row>(
-            "SELECT id, provider_id, message_key, subject, locked, locked_remote, \
-             lock_tries FROM mails \
-             WHERE account_id = ? AND location <> 'trash' AND gone_since IS NULL \
-             AND (locked = 1 OR locked_remote = 1)",
-        )
+        let flagged = sqlx::query_as::<_, LockSqlRow>(&format!(
+            "{LOCK_COLUMNS} AND account_id = ? \
+             AND (locked <> locked_remote OR (locked = 1 AND location <> 'trash'))"
+        ))
         .bind(account.get())
         .fetch_all(self.read())
         .await
@@ -373,13 +410,11 @@ impl MailRepository for Store {
         // The rows the box lists, by chunk.
         for chunk in box_ids.chunks(KNOWN_CHUNK) {
             let sql = format!(
-                "SELECT id, provider_id, message_key, subject, locked, locked_remote, \
-             lock_tries FROM mails \
-                 WHERE account_id = ? AND location <> 'trash' AND gone_since IS NULL \
+                "{LOCK_COLUMNS} AND account_id = ? AND location <> 'trash' \
                  AND provider_id IN ({})",
                 vec!["?"; chunk.len()].join(", ")
             );
-            let mut query = sqlx::query_as::<_, Row>(&sql).bind(account.get());
+            let mut query = sqlx::query_as::<_, LockSqlRow>(&sql).bind(account.get());
             for id in chunk {
                 query = query.bind(id.as_str());
             }
@@ -387,22 +422,72 @@ impl MailRepository for Store {
                 found.insert(row.0, row);
             }
         }
-        found
-            .into_values()
-            .map(
-                |(id, provider_id, key, subject, locked, locked_remote, lock_tries)| {
-                    Ok(LockState {
-                        id: MailId::new(id),
-                        provider_id: ProviderMailId::new(provider_id).map_err(fail)?,
-                        message_key: key.map(MessageKey::new).transpose().map_err(fail)?,
-                        subject,
-                        locked,
-                        locked_remote,
-                        lock_tries,
-                    })
-                },
+        found.into_values().map(lock_row).collect()
+    }
+
+    async fn lock_targets(&self, ids: &[MailId]) -> Result<Vec<LockState>, RepositoryError> {
+        let mut found: BTreeMap<i64, LockSqlRow> = BTreeMap::new();
+        for chunk in ids.chunks(KNOWN_CHUNK) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let sql = format!("{LOCK_COLUMNS} AND id IN ({marks})");
+            let mut query = sqlx::query_as::<_, LockSqlRow>(&sql);
+            for id in chunk {
+                query = query.bind(id.get());
+            }
+            for row in query.fetch_all(self.read()).await.map_err(fail)? {
+                found.insert(row.0, row);
+            }
+        }
+        found.into_values().map(lock_row).collect()
+    }
+
+    async fn set_locks(
+        &self,
+        mails: Vec<(MailId, AuditEntry)>,
+        locked: bool,
+        at: DateTime<Utc>,
+    ) -> Result<u64, RepositoryError> {
+        let mut tx = self.write().begin().await.map_err(fail)?;
+        let mut changed = 0;
+        for (id, entry) in mails {
+            let written = sqlx::query(
+                "UPDATE mails SET locked = ?1, locked_remote = 1 - ?1, lock_changed_at = ?2, \
+                 lock_tries = 0 \
+                 WHERE id = ?3 AND locked <> ?1 AND gone_since IS NULL",
             )
-            .collect()
+            .bind(locked)
+            .bind(to_db(at))
+            .bind(id.get())
+            .execute(&mut *tx)
+            .await
+            .map_err(fail)?
+            .rows_affected();
+            if written > 0 {
+                changed += written;
+                insert_entry(&mut tx, &entry).await.map_err(fail)?;
+            }
+        }
+        tx.commit().await.map_err(fail)?;
+        Ok(changed)
+    }
+
+    async fn lock_sent(
+        &self,
+        id: MailId,
+        locked: bool,
+        at: DateTime<Utc>,
+    ) -> Result<(), RepositoryError> {
+        sqlx::query(
+            "UPDATE mails SET locked_remote = ?, lock_changed_at = ?, lock_tries = 0 \
+             WHERE id = ?",
+        )
+        .bind(locked)
+        .bind(to_db(at))
+        .bind(id.get())
+        .execute(self.write())
+        .await
+        .map_err(fail)?;
+        Ok(())
     }
 
     async fn mirror_lock(
@@ -1468,6 +1553,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lock_states_reads_the_trash_when_the_two_locks_differ() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        store
+            .record_action(id, result(Location::Trash, None), None)
+            .await
+            .unwrap();
+        for (locked, remote) in [(true, false), (false, true)] {
+            set_lock(&store, id, locked, remote).await;
+            let states = store.lock_states(a, &[]).await.unwrap();
+            assert_eq!(states.len(), 1, "{locked} {remote}");
+        }
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn set_locks_writes_and_audits_only_what_changes() {
+        let (store, _dir, a) = store_with_account().await;
+        let mut ids = Vec::new();
+        for id in ["m1", "m2", "m3"] {
+            ids.push(stored(&store, a, id).await);
+        }
+        set_lock(&store, ids[1], true, true).await;
+        assert!(store.mark_gone(ids[2], t0(), (false, false)).await.unwrap());
+        store.lock_refused(ids[0], 2).await.unwrap();
+        let asked = |ids: &[MailId]| ids.iter().map(|id| (*id, lock_entry())).collect();
+        assert_eq!(store.set_locks(asked(&ids), true, t0()).await.unwrap(), 1);
+        assert_eq!(lock_columns(&store, ids[0]).await, (true, false));
+        assert_eq!(lock_columns(&store, ids[1]).await, (true, true));
+        assert_eq!(lock_columns(&store, ids[2]).await, (false, false));
+        assert_eq!(audit_count(&store).await, 1);
+        // In id order, without the gone one.
+        let rows = store.lock_targets(&[ids[2], ids[1], ids[0]]).await.unwrap();
+        let read: Vec<_> = rows
+            .iter()
+            .map(|r| (r.id, r.account, r.lock_tries, r.lock_changed_at))
+            .collect();
+        assert_eq!(read, [(ids[0], a, 0, Some(t0())), (ids[1], a, 0, None)]);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn set_locks_writes_nothing_when_an_entry_fails() {
+        let (store, _dir, a) = store_with_account().await;
+        let first = stored(&store, a, "m1").await;
+        let second = stored(&store, a, "m2").await;
+        sqlx::query(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit \
+             WHEN (SELECT COUNT(*) FROM audit) = 1 BEGIN SELECT RAISE(ABORT, 'x'); END",
+        )
+        .execute(store.write())
+        .await
+        .unwrap();
+        let asked = vec![(first, lock_entry()), (second, lock_entry())];
+        assert!(store.set_locks(asked, true, t0()).await.is_err());
+        assert_eq!(lock_columns(&store, first).await, (false, false));
+        assert_eq!(audit_count(&store).await, 0);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn lock_targets_spans_more_than_one_chunk() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        let mut ids: Vec<_> = (1_000..1_999).map(MailId::new).collect();
+        ids.push(id);
+        let rows = store.lock_targets(&ids).await.unwrap();
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [id]);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn lock_sent_leaves_our_lock_and_starts_the_refusals_again() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        store.lock_refused(id, 2).await.unwrap();
+        // Unlocked here while the mailbox took the lock.
+        store.lock_sent(id, true, t0()).await.unwrap();
+        let row = store.lock_targets(&[id]).await.unwrap().remove(0);
+        assert_eq!((row.locked, row.locked_remote), (false, true));
+        assert_eq!((row.lock_tries, row.lock_changed_at), (0, Some(t0())));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_lock_set_back_before_it_was_sent_is_still_to_be_sent() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        set_lock(&store, id, true, true).await;
+        for locked in [false, true] {
+            let asked = vec![(id, lock_entry())];
+            assert_eq!(store.set_locks(asked, locked, t0()).await.unwrap(), 1);
+            assert_eq!(lock_columns(&store, id).await, (locked, !locked));
+        }
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_pending_mail_carries_our_lock() {
+        let (store, _dir, a) = store_with_account().await;
+        let id = stored(&store, a, "m1").await;
+        for locked in [false, true] {
+            set_lock(&store, id, locked, false).await;
+            let row = store.pending_mail(id).await.unwrap().unwrap();
+            assert_eq!(row.locked, locked);
+        }
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn lock_states_skips_rows_with_nothing_to_do() {
         let (store, _dir, a) = store_with_account().await;
         stored(&store, a, "m1").await;
@@ -1738,6 +1933,7 @@ mod tests {
                 subject: "Hello".into(),
                 model: Some("model-a".into()),
                 attempts: 0,
+                locked: false,
             }]
         );
         store.close().await;

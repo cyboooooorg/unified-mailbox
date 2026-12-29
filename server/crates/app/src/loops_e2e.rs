@@ -114,7 +114,11 @@ impl MailProvider for Gated {
     ) -> Result<(), MailProviderError> {
         self.inner.set_tag_many(ids, tag).await
     }
-    async fn set_locked(&self, id: &ProviderMailId, locked: bool) -> Result<(), MailProviderError> {
+    async fn set_locked(
+        &self,
+        id: &ProviderMailId,
+        locked: bool,
+    ) -> Result<ports::LockWritten, MailProviderError> {
         self.inner.set_locked(id, locked).await
     }
     async fn set_read(&self, id: &ProviderMailId, read: bool) -> Result<(), MailProviderError> {

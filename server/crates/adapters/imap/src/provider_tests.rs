@@ -10,9 +10,9 @@ use domain::{
     AccountId, FolderPath, ImageKind, Location, MessageKey, Move, ProviderMailId, TagKey,
 };
 use ports::{
-    Clock, ConnectFailure, CredentialsSink, InlineImage, ListScope, MailConnector, MailHtml,
-    MailProvider, MailProviderError, PasswordConnector, PasswordLogin, ProviderCredentials,
-    RepositoryError, Secret, ServerTls,
+    Clock, ConnectFailure, CredentialsSink, InlineImage, ListScope, LockWritten, MailConnector,
+    MailHtml, MailProvider, MailProviderError, PasswordConnector, PasswordLogin,
+    ProviderCredentials, RepositoryError, Secret, ServerTls,
 };
 
 use crate::fake::{FakeFolder, FakeServer, Fault, State};
@@ -993,7 +993,7 @@ async fn a_session_sees_at_once_what_another_wrote() {
     let one = id("100:1:INBOX");
     assert_eq!(b.fetch(&one).await.unwrap().tag, None);
     a.set_tag(&one, Some(&tag("work"))).await.unwrap();
-    a.set_locked(&one, true).await.unwrap();
+    assert_eq!(a.set_locked(&one, true).await, Ok(LockWritten::Yes));
     // Not from the folder and the labels it read before.
     let examined = env.server.commands("EXAMINE \"INBOX\"");
     let mail = b.fetch(&one).await.unwrap();
@@ -1112,11 +1112,11 @@ async fn keywords_are_replaced_and_leave_the_others() {
     };
     provider.set_tag(&one, Some(&tag("work"))).await.unwrap();
     assert_eq!(state().await, (Some("work".into()), true, true));
-    provider.set_locked(&one, false).await.unwrap();
+    assert_eq!(provider.set_locked(&one, false).await, Ok(LockWritten::Yes));
     provider.set_read(&one, false).await.unwrap();
     assert_eq!(state().await, (Some("work".into()), false, false));
     provider.set_tag(&one, None).await.unwrap();
-    provider.set_locked(&one, true).await.unwrap();
+    assert_eq!(provider.set_locked(&one, true).await, Ok(LockWritten::Yes));
     provider.set_read(&one, true).await.unwrap();
     assert_eq!(state().await, (None, true, true));
     let flags = env
@@ -1134,7 +1134,11 @@ async fn a_server_without_keywords_lets_the_sorting_go_on() {
     let provider = env.open().await;
     let one = id("100:1:INBOX");
     assert_eq!(provider.set_tag(&one, Some(&tag("work"))).await, Ok(()));
-    assert_eq!(provider.set_locked(&one, true).await, Ok(()));
+    let locked = provider.set_locked(&one, true).await;
+    assert_eq!(locked, Ok(LockWritten::Unsupported));
+    // It holds none, as asked.
+    let unlocked = provider.set_locked(&one, false).await;
+    assert_eq!(unlocked, Ok(LockWritten::Yes));
     assert_eq!(env.server.commands("UID STORE"), 0);
 }
 
@@ -1147,7 +1151,20 @@ async fn a_folder_without_keywords_does_not_stop_the_sorting() {
     let provider = env.open().await;
     let one = id("900:1:Shared");
     assert_eq!(provider.set_tag(&one, Some(&tag("work"))).await, Ok(()));
+    let locked = provider.set_locked(&one, true).await;
+    assert_eq!(locked, Ok(LockWritten::Unsupported));
     assert_eq!(env.server.commands("UID STORE"), 0);
+    // Neither can a lock it holds be taken off.
+    env.server
+        .add("Shared", &["MailbotLocked"], TODAY, &mail(3));
+    let unlocked = provider.set_locked(&id("900:2:Shared"), false).await;
+    assert_eq!(unlocked, Ok(LockWritten::Unsupported));
+    assert_eq!(env.server.commands("UID STORE"), 0);
+    // In the inbox of the same mailbox, it is taken.
+    env.server.add("INBOX", &[], TODAY, &mail(2));
+    let locked = provider.set_locked(&id("100:1:INBOX"), true).await;
+    assert_eq!(locked, Ok(LockWritten::Yes));
+    assert_eq!(env.server.commands("UID STORE"), 1);
 }
 
 #[tokio::test]
@@ -1179,7 +1196,8 @@ async fn a_mail_gone_takes_no_write() {
         let gone = id("100:1:INBOX");
         let missing = Err(MailProviderError::NotFound);
         assert_eq!(provider.set_tag(&gone, Some(&tag("work"))).await, missing);
-        assert_eq!(provider.set_locked(&gone, true).await, missing);
+        let locked = provider.set_locked(&gone, true).await;
+        assert_eq!(locked.map(|_| ()), missing);
         assert_eq!(provider.set_read(&gone, true).await, missing);
         assert_eq!(env.server.commands("UID STORE"), 0);
         assert_eq!(env.server.commands("UID COPY"), 0);
@@ -1198,7 +1216,7 @@ async fn bridge_labels_a_mail_and_leaves_it_where_it_is() {
     };
     assert_eq!(state().await, (None, false));
     provider.set_tag(&one, Some(&tag("work"))).await.unwrap();
-    provider.set_locked(&one, true).await.unwrap();
+    assert_eq!(provider.set_locked(&one, true).await, Ok(LockWritten::Yes));
     assert_eq!(state().await, (Some("work".into()), true));
     // Already so: nothing to do.
     provider.set_tag(&one, Some(&tag("work"))).await.unwrap();
@@ -1213,7 +1231,7 @@ async fn bridge_labels_a_mail_and_leaves_it_where_it_is() {
 
     provider.set_tag(&one, None).await.unwrap();
     assert_eq!(state().await, (None, true));
-    provider.set_locked(&one, false).await.unwrap();
+    assert_eq!(provider.set_locked(&one, false).await, Ok(LockWritten::Yes));
     assert_eq!(state().await, (None, false));
     assert_eq!(uids(&env, "INBOX"), [1]);
 }
@@ -1236,7 +1254,7 @@ async fn bridge_expunges_from_the_tools_labels_only() {
     let one = id("100:3:INBOX");
     provider.set_tag(&one, Some(&tag("new"))).await.unwrap();
     provider.set_tag(&one, None).await.unwrap();
-    provider.set_locked(&one, false).await.unwrap();
+    assert_eq!(provider.set_locked(&one, false).await, Ok(LockWritten::Yes));
     provider.set_read(&one, true).await.unwrap();
     provider
         .move_to(&one, &Location::Inbox, &Move::Trash)
@@ -1334,7 +1352,7 @@ async fn a_tag_or_a_lock_set_again_stays() {
     let provider = env.open().await;
     let one = id("100:1:INBOX");
     provider.set_tag(&one, Some(&tag("work"))).await.unwrap();
-    provider.set_locked(&one, true).await.unwrap();
+    assert_eq!(provider.set_locked(&one, true).await, Ok(LockWritten::Yes));
     provider.set_read(&one, true).await.unwrap();
     assert_eq!(env.server.commands("UID STORE"), 0);
     let mail = provider.fetch(&one).await.unwrap();
@@ -1385,7 +1403,7 @@ async fn a_label_wanted_again_after_a_cut_removal_is_kept() {
     let provider = env.open().await;
     let one = id("100:1:INBOX");
     provider.set_tag(&one, Some(&tag("work"))).await.unwrap();
-    provider.set_locked(&one, true).await.unwrap();
+    assert_eq!(provider.set_locked(&one, true).await, Ok(LockWritten::Yes));
     let mail = provider.fetch(&one).await.unwrap();
     assert_eq!(
         (mail.tag.as_deref(), mail.meta.locked),

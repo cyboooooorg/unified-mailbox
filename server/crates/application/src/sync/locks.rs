@@ -3,16 +3,16 @@
 
 use std::collections::HashSet;
 
+use chrono::{DateTime, Utc};
 use domain::{
-    Account, ActionOrigin, Actor, AuditAction, AuditEntry, AuditValue, BLOCKED_PASSES, Changes,
-    LockStep, Resource, lock_step,
+    Account, Actor, AuditAction, AuditEntry, AuditValue, BLOCKED_PASSES, Changes, LockStep,
+    Resource, lock_step,
 };
-use ports::{LockState, MailProvider, MailProviderError, RepositoryError, StopSignal};
+use ports::{LockState, LockWritten, MailProvider, MailProviderError, RepositoryError, StopSignal};
 use tracing::{info, warn};
 
 use super::locate::locate_row;
 use crate::Deps;
-use crate::settings::EffectiveMode;
 
 /// Most mails located in one pass to tell a gone mail from an unlock.
 const LOCATE_PER_PASS: usize = 50;
@@ -33,15 +33,21 @@ pub(crate) enum LockOutcome {
 /// lock columns (`locked`, the server's; `locked_remote`, the last value
 /// both sides agreed on) through [`lock_step`]. A change made in the
 /// mailbox is taken into the database with a `mailbox` audit entry; a
-/// change made on the server is pushed to the mailbox, unless the mode
-/// is dry-run. A cut listing never unlocks a mail. A locked mail absent
+/// change made on the server is pushed to the mailbox, in dry-run mode too:
+/// only the user can have made it (`ActionOrigin::LockPush`). A cut listing
+/// never unlocks a mail. A locked mail absent
 /// from a complete listing is located first: an unlock is taken only
 /// when the mailbox still has the mail; when it does not, the row is
 /// marked gone and keeps its lock. A mail found under a new id that the
 /// listing holds is still locked; the new id is not written here. At most [`LOCATE_PER_PASS`] mails
-/// are located per pass, the others wait for the next one. Rows are read once: a
-/// lock changed meanwhile fails the compare-and-set and wins, and the
-/// mirror catches up on the next pass. A push or a lookup the mailbox
+/// are located per pass, the others wait for the next one.
+///
+/// What the user does here meanwhile wins. A mail they locked, unlocked or
+/// moved since the listing started is left to the next pass, and so is one
+/// whose row changed once the mirror holds the lock of the mail, which it
+/// does for as long as it handles it; a lock changed after that fails the
+/// compare-and-set. A mail in a folder that takes no lock keeps the
+/// server's, which is tried again at each pass. A push or a lookup the mailbox
 /// refuses for now ends the pass, until [`BLOCKED_PASSES`]: from then on it
 /// is still tried, but the locks after it are mirrored too. Logs carry codes, never a mail id
 /// or an address.
@@ -59,11 +65,7 @@ impl MirrorLocks {
         stop: &dyn StopSignal,
     ) -> Result<LockOutcome, RepositoryError> {
         let deps = &self.0;
-        let push = EffectiveMode::new(deps.clone())
-            .execute()
-            .await?
-            .applies(ActionOrigin::LockMirror);
-
+        let listed_at = deps.clock.now();
         let listed = match provider.locked_ids().await {
             Ok(listed) => listed,
             Err(
@@ -89,7 +91,7 @@ impl MirrorLocks {
         let in_box: HashSet<_> = listed.ids.iter().collect();
         let rows = deps.mails.lock_states(account.id, &listed.ids).await?;
 
-        let (mut to_db, mut to_box, mut simulated) = (0u64, 0u64, 0u64);
+        let (mut to_db, mut to_box, mut unsupported) = (0u64, 0u64, 0u64);
         let mut failed = false;
         let mut located = 0usize;
         for row in rows {
@@ -103,11 +105,25 @@ impl MirrorLocks {
             } else {
                 None
             };
-            match lock_step(seen, row.locked, row.locked_remote) {
+            let step = lock_step(seen, row.locked, row.locked_remote);
+            if step == LockStep::Nothing || changed_since(&row, listed_at) {
+                continue;
+            }
+            let _held = deps.sync.mail(row.id).await;
+            if deps.mails.lock_targets(&[row.id]).await?.pop().as_ref() != Some(&row) {
+                continue;
+            }
+            match step {
                 LockStep::Nothing => {}
                 LockStep::Refresh(value) => {
                     deps.mails
-                        .mirror_lock(row.id, state(&row), row.locked, value, None)
+                        .mirror_lock(
+                            row.id,
+                            (row.locked, row.locked_remote),
+                            row.locked,
+                            value,
+                            None,
+                        )
                         .await?;
                 }
                 LockStep::TakeFromBox(value) => {
@@ -137,7 +153,11 @@ impl MirrorLocks {
                             Err(MailProviderError::NotFound) => {
                                 if deps
                                     .mails
-                                    .mark_gone(row.id, deps.clock.now(), state(&row))
+                                    .mark_gone(
+                                        row.id,
+                                        deps.clock.now(),
+                                        (row.locked, row.locked_remote),
+                                    )
                                     .await?
                                 {
                                     info!(
@@ -170,48 +190,32 @@ impl MirrorLocks {
                             }
                         }
                     }
-                    let action = if value {
-                        AuditAction::Locked
-                    } else {
-                        AuditAction::Unlocked
-                    };
-                    let entry = AuditEntry::new(
-                        deps.clock.now(),
-                        &Actor::mailbox(account.id, &account.email),
-                        Resource::Mail,
-                        action,
-                    )
-                    .resource_id(row.id.to_string())
-                    .resource_label(row.subject.clone())
-                    .account_id(account.id)
-                    .changes(Changes::diff([(
-                        "locked",
-                        AuditValue::Bool(row.locked),
-                        AuditValue::Bool(value),
-                    )]));
+                    let actor = Actor::mailbox(account.id, &account.email);
+                    let entry = lock_entry(deps.clock.now(), &actor, &row, value);
                     let written = deps
                         .mails
-                        .mirror_lock(row.id, state(&row), value, value, Some(entry))
+                        .mirror_lock(
+                            row.id,
+                            (row.locked, row.locked_remote),
+                            value,
+                            value,
+                            Some(entry),
+                        )
                         .await?;
                     if written {
                         to_db += 1;
                     }
                 }
                 LockStep::PushToBox(value) => {
-                    if !push {
-                        simulated += 1;
-                        continue;
-                    }
                     match provider.set_locked(&row.provider_id, value).await {
-                        Ok(()) => {
-                            let written = deps
-                                .mails
-                                .mirror_lock(row.id, state(&row), row.locked, value, None)
-                                .await?;
-                            if written {
-                                to_box += 1;
-                            }
+                        // Whatever the user asked meanwhile: that is what
+                        // the mailbox holds, and what they asked differs.
+                        Ok(LockWritten::Yes) => {
+                            let now = deps.clock.now();
+                            deps.mails.lock_sent(row.id, value, now).await?;
+                            to_box += 1;
                         }
+                        Ok(LockWritten::Unsupported) => unsupported += 1,
                         Err(error @ MailProviderError::Unavailable { retry_at: None, .. }) => {
                             if !gives_up(deps, account, &row).await? {
                                 return Ok(LockOutcome::Ended(error));
@@ -243,10 +247,10 @@ impl MirrorLocks {
                 }
             }
         }
-        if to_db + to_box + simulated > 0 {
+        if to_db + to_box + unsupported > 0 {
             info!(
                 account = account.id.get(),
-                to_db, to_box, simulated, "sync: locks mirrored"
+                to_db, to_box, unsupported, "sync: locks mirrored"
             );
         }
         Ok(LockOutcome::Done { failed })
@@ -276,14 +280,45 @@ async fn gives_up(
     Ok(true)
 }
 
-/// The two lock columns as read.
-fn state(row: &LockState) -> (bool, bool) {
-    (row.locked, row.locked_remote)
+/// Whether the user locked, unlocked or moved the mail at `from` or after:
+/// what was read of the mailbox from then on may be older. To the
+/// millisecond, as the dates are stored.
+fn changed_since(row: &LockState, from: DateTime<Utc>) -> bool {
+    let last = row.lock_changed_at.max(row.moved_at);
+    last.is_some_and(|last| last.timestamp_millis() >= from.timestamp_millis())
+}
+
+/// The entry of a lock that becomes `locked`.
+pub(crate) fn lock_entry(
+    at: DateTime<Utc>,
+    actor: &Actor,
+    row: &LockState,
+    locked: bool,
+) -> AuditEntry {
+    let action = if locked {
+        AuditAction::Locked
+    } else {
+        AuditAction::Unlocked
+    };
+    AuditEntry::new(at, actor, Resource::Mail, action)
+        .resource_id(row.id.to_string())
+        .resource_label(row.subject.clone())
+        .account_id(row.account)
+        .changes(Changes::diff([(
+            "locked",
+            AuditValue::Bool(!locked),
+            AuditValue::Bool(locked),
+        )]))
 }
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeDelta;
     use domain::{AuditAction, Location, MailId, MessageKey};
+    use std::sync::atomic::Ordering;
+
+    use futures_util::FutureExt;
+    use ports::{Clock, MailRepository};
 
     use super::*;
     use crate::sync::account::tests::{Fixture, hours, row, seed_keyed, t0, unavailable};
@@ -314,6 +349,131 @@ mod tests {
             .execute(&f.account, f.provider.as_ref(), &StopFlag::new())
             .await
             .unwrap();
+    }
+
+    /// The mirror, with the hooks of `f.hooked`.
+    async fn mirror_hooked(f: &Fixture) {
+        MirrorLocks::new(f.deps.clone())
+            .execute(&f.account, f.hooked.as_ref(), &StopFlag::new())
+            .await
+            .unwrap();
+    }
+
+    /// What the user asks for from a phone, written in the index only.
+    fn ask(f: &Fixture, id: MailId, locked: bool) -> impl FnOnce() + Send + 'static {
+        let (mails, clock) = (f.mails.clone(), f.clock.clone());
+        move || {
+            clock.advance(TimeDelta::milliseconds(1));
+            let entry = AuditEntry::new(
+                clock.now(),
+                &Actor::system(domain::SystemTask::Sync),
+                Resource::Mail,
+                AuditAction::Updated,
+            );
+            let set = mails.set_locks(vec![(id, entry)], locked, clock.now());
+            assert_eq!(set.now_or_never().unwrap().unwrap(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listing_older_than_the_choice_says_nothing() {
+        // Locked in the mailbox and here, then unlocked here; and the
+        // opposite. Both sides agree by the time the rows are read.
+        for locked in [true, false] {
+            let (f, [id, _]) = two_to_push().await;
+            f.mails.set_lock(id, !locked, !locked);
+            f.provider.set_box_lock("m1", !locked);
+            let (choose, mails, clock) = (ask(&f, id, locked), f.mails.clone(), f.clock.clone());
+            let provider = f.provider.clone();
+            *f.hooked.after_locked.lock().unwrap() = Some(Box::new(move || {
+                choose();
+                provider.set_box_lock("m1", locked);
+                let sent = mails.lock_sent(id, locked, clock.now());
+                sent.now_or_never().unwrap().unwrap();
+            }));
+            mirror_hooked(&f).await;
+            assert_eq!(f.mails.lock(id), (locked, locked));
+            assert_eq!(lock_actions(&f), []);
+            assert!(!f.calls().contains(&"locate m1".to_owned()));
+            // A choice made in the webmail afterwards is still taken.
+            f.clock.advance(hours(1));
+            f.provider.set_box_lock("m1", !locked);
+            mirror(&f).await;
+            assert_eq!(f.mails.lock(id), (!locked, !locked));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mail_moved_here_since_the_listing_is_not_taken_for_an_unlocked_one() {
+        // Its new id is not in the listing.
+        let (f, id) = renamed(true).await;
+        f.mails.edit(id, |_, now| {
+            now.provider_id = ports_id("m2");
+            now.moved_at = Some(t0());
+        });
+        f.provider.set_box_lock("m2", false);
+        mirror(&f).await;
+        assert_eq!(f.mails.lock(id), (true, true));
+        assert_eq!(f.calls(), ["locked_ids"]);
+        f.clock.advance(hours(1));
+        mirror(&f).await;
+        assert_eq!(f.mails.lock(id), (false, false));
+    }
+
+    #[tokio::test]
+    async fn a_lock_set_again_during_the_lookup_is_kept() {
+        let (f, id) = renamed(false).await;
+        let (unlock, lock) = (ask(&f, id, false), ask(&f, id, true));
+        *f.hooked.after_locate.lock().unwrap() = Some(Box::new(move || {
+            unlock();
+            lock();
+        }));
+        mirror_hooked(&f).await;
+        assert_eq!(f.mails.lock(id), (true, false));
+        assert_eq!(lock_actions(&f), []);
+    }
+
+    #[tokio::test]
+    async fn a_choice_made_while_the_mirror_writes_the_former_one_is_sent() {
+        for locked in [true, false] {
+            let (f, [id, _]) = two_to_push().await;
+            f.mails.set_lock(id, locked, !locked);
+            f.provider.set_box_lock("m1", !locked);
+            f.hooked.hold_locks.store(true, Ordering::SeqCst);
+            let mut mirroring = Box::pin(mirror_hooked(&f));
+            assert!((&mut mirroring).now_or_never().is_none());
+            ask(&f, id, !locked)();
+            f.hooked.hold_locks.store(false, Ordering::SeqCst);
+            mirroring.await;
+            assert_eq!(f.provider.mail("m1").unwrap().meta.locked, locked);
+            assert_eq!(f.mails.lock(id), (!locked, locked));
+            // The next pass sends it, and does not take the former one back.
+            f.clock.advance(hours(1));
+            mirror(&f).await;
+            assert_eq!(f.provider.mail("m1").unwrap().meta.locked, !locked);
+            assert_eq!(f.mails.lock(id), (!locked, !locked));
+            assert_eq!(lock_actions(&f), []);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_mirror_waits_for_whoever_holds_the_mail_and_reads_it_again() {
+        let (f, [first, second]) = two_to_push().await;
+        let held = f.deps.sync.mail(first).await;
+        let mut mirroring = Box::pin(mirror(&f));
+        assert!((&mut mirroring).now_or_never().is_none());
+        assert_eq!(f.calls(), ["locked_ids"]);
+        // Its holder has written the mailbox meanwhile.
+        let sent = f.mails.lock_sent(first, true, t0());
+        sent.await.unwrap();
+        drop(held);
+        mirroring.await;
+        assert_eq!(f.calls(), ["locked_ids", "set_locked m2 true"]);
+        assert_eq!(f.mails.lock(second), (true, true));
+    }
+
+    fn ports_id(id: &str) -> domain::ProviderMailId {
+        domain::ProviderMailId::new(id).unwrap()
     }
 
     fn lock_actions(f: &Fixture) -> Vec<AuditAction> {

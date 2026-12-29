@@ -82,6 +82,8 @@ pub struct PendingMail {
     /// The tries that failed so far; 0 for a move never tried, or cut by a
     /// crash.
     pub attempts: u32,
+    /// The lock the server holds: it can be ahead of the mailbox's.
+    pub locked: bool,
 }
 
 /// How a planned move ended, to record on the stored mail.
@@ -96,20 +98,27 @@ pub struct ActionResult {
     pub at: DateTime<Utc>,
 }
 
-/// A stored mail's lock, as the mirror reads it.
+/// A stored mail's lock.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LockState {
     pub id: MailId,
+    pub account: AccountId,
     pub provider_id: ProviderMailId,
     pub message_key: Option<MessageKey>,
     pub subject: String,
     /// The lock the server holds.
     pub locked: bool,
-    /// The lock last seen in the mailbox.
+    /// The lock last seen in the mailbox; the opposite of `locked` as long
+    /// as a change made here is to be sent, whatever the mailbox holds.
     pub locked_remote: bool,
     /// The passes in which the mailbox refused, for now, to find the mail
     /// or to take its lock.
     pub lock_tries: u32,
+    /// When the lock was last changed from here, or that change last taken
+    /// by the mailbox; `None` when it never was.
+    pub lock_changed_at: Option<DateTime<Utc>>,
+    /// When the user last moved the mail from here.
+    pub moved_at: Option<DateTime<Utc>>,
 }
 
 /// A stored mail as reconciliation reads it.
@@ -256,17 +265,44 @@ pub trait MailRepository: Send + Sync {
     ) -> Result<(), RecordError>;
 
     /// The account's mails outside the trash that are locked here or in
-    /// the mailbox, or whose provider id is in `box_ids`.
+    /// the mailbox, or whose provider id is in `box_ids`; and those of the
+    /// trash whose two locks differ. Without the gone ones.
     async fn lock_states(
         &self,
         account: AccountId,
         box_ids: &[ProviderMailId],
     ) -> Result<Vec<LockState>, RepositoryError>;
 
+    /// The mails of `ids` that are stored and not gone, in id order.
+    async fn lock_targets(&self, ids: &[MailId]) -> Result<Vec<LockState>, RepositoryError>;
+
+    /// Locks or unlocks the mails, as the user asked at `at`, all in one
+    /// transaction. A mail already in that state, or gone, does not change
+    /// and its entry is not written. Returns how many changed; those start
+    /// with no refused pass, and with a `locked_remote` that differs: the
+    /// mailbox may be taking an earlier request, or have taken one whose
+    /// answer was lost, so the change is always to be sent.
+    async fn set_locks(
+        &self,
+        mails: Vec<(MailId, AuditEntry)>,
+        locked: bool,
+        at: DateTime<Utc>,
+    ) -> Result<u64, RepositoryError>;
+
+    /// Records that the mailbox took `locked` at `at`, whatever the server's
+    /// own lock has become. The row starts with no refused pass. Nothing
+    /// happens when it no longer exists.
+    async fn lock_sent(
+        &self,
+        id: MailId,
+        locked: bool,
+        at: DateTime<Utc>,
+    ) -> Result<(), RepositoryError>;
+
     /// Sets both lock columns when they still read `expected` (locked,
-    /// locked in the mailbox), and then writes `audit` in the same
-    /// transaction. Returns whether the row changed: a lock set meanwhile
-    /// leaves it alone. A row changed starts with no refused pass.
+    /// locked in the mailbox), and then writes `audit` in the same transaction. Returns whether the row
+    /// changed: a lock set meanwhile leaves it alone. A row changed starts
+    /// with no refused pass.
     async fn mirror_lock(
         &self,
         id: MailId,

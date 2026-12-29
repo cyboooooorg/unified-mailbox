@@ -6,10 +6,11 @@ use application::{
     AddTrustedSender, ArchiveSender, AuthenticateDevice, ClassifierStatus, ConnectWithPassword,
     CountMails, CountSenders, CreatePairingCode, CreateTag, DeleteTag, Deps, DeviceIsActive,
     EffectiveMode, FinishConnect, GetJob, GetLanguage, GetMail, ListAccounts, ListActiveJobs,
-    ListAudit, ListDevices, ListMailFolders, ListMails, ListTags, ListTrustedSenders, MarkManyRead,
-    MarkRead, MoveMails, OpenMailView, PairDevice, ReadMailImage, ReadMailView,
-    ReconnectWithPassword, RemoveAccount, RemoveTrustedSender, RevokeDevice, SetHistory,
-    SetLanguage, SetMode, StartConnect, StartReconnect, SubscribeEvents, UndoMove, UpdateTag,
+    ListAudit, ListDevices, ListMailFolders, ListMails, ListTags, ListTrustedSenders, LockMail,
+    LockManyMails, MarkManyRead, MarkRead, MoveMails, OpenMailView, PairDevice, ReadMailImage,
+    ReadMailView, ReconnectWithPassword, RemoveAccount, RemoveTrustedSender, RevokeDevice,
+    SetHistory, SetLanguage, SetMode, StartConnect, StartReconnect, SubscribeEvents, UndoMove,
+    UpdateTag,
 };
 
 /// The use cases the routes call, built once in `app`.
@@ -42,6 +43,8 @@ pub struct AppState {
     pub read_mail_image: Arc<ReadMailImage>,
     pub mark_read: Arc<MarkRead>,
     pub mark_many_read: Arc<MarkManyRead>,
+    pub lock_mail: Arc<LockMail>,
+    pub lock_many_mails: Arc<LockManyMails>,
     pub move_mails: Arc<MoveMails>,
     pub undo_move: Arc<UndoMove>,
     pub archive_sender: Arc<ArchiveSender>,
@@ -98,6 +101,8 @@ impl AppState {
             read_mail_image: Arc::new(ReadMailImage::new(deps.clone())),
             mark_read: Arc::new(MarkRead::new(deps.clone())),
             mark_many_read: Arc::new(MarkManyRead::new(deps.clone())),
+            lock_mail: Arc::new(LockMail::new(deps.clone())),
+            lock_many_mails: Arc::new(LockManyMails::new(deps.clone())),
             move_mails: Arc::new(MoveMails::new(deps.clone())),
             undo_move: Arc::new(UndoMove::new(deps.clone())),
             archive_sender: Arc::new(ArchiveSender::new(deps.clone())),
