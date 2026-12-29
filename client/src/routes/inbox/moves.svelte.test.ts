@@ -281,6 +281,10 @@ describe('from the list', () => {
 		await press('i');
 		expect(moves()).toEqual([{ ids: [1000], to: 'inbox' }]);
 		await expect.element(row(0)).toMatchTextContent(/Moved: Inbox/);
+		// Strong, but not a danger: the main text colour.
+		await expect
+			.element(row(0).getByText('Moved: Inbox'))
+			.toHaveStyle({ color: 'rgb(23, 23, 26)' });
 		messages.undo();
 		await expect.element(row(0)).not.toMatchTextContent(/Moved/);
 	});

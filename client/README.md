@@ -86,7 +86,7 @@ Run from `client/`:
 
 - **Tokens.** `src/lib/ui/tokens.css` holds the colours of the three palettes,
   light and dark, and the density. A component uses these variables only, never
-  a literal colour.
+  a literal colour. `--danger` is for phishing only, not for errors.
 - **Appearance.** `static/theme.js` alone reads, applies and stores it
   (`localStorage`, key `unified-mailbox.appearance`, per device). `app.html`
   loads it before the first paint: the CSP allows no unhashed inline script. It

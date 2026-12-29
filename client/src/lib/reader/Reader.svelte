@@ -272,12 +272,15 @@
 	}
 	.warning {
 		padding: 0.75rem;
-		border: 2px solid var(--ink);
+		border: 2px solid var(--danger);
 		border-radius: var(--radius);
 	}
 	.warning > :global(svg),
 	.note > :global(svg) {
 		flex: none;
+	}
+	.warning > :global(svg) {
+		color: var(--danger);
 	}
 	.note,
 	.quiet {
