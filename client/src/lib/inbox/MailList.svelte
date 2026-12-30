@@ -390,7 +390,10 @@
 		if (index < 0 || index >= list.items.length) return;
 		const mail = list.items[index];
 		current = mail.id;
-		rowOf(index)?.focus();
+		const row = rowOf(index);
+		// The scroll of the focus alone leaves, in Firefox, a row half under the bar.
+		row?.focus({ preventScroll: true });
+		row?.scrollIntoView({ block: 'nearest' });
 		if (openId !== null && twoPanes.current) onopen(mail, 'move');
 	}
 

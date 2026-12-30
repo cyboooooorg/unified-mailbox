@@ -89,13 +89,16 @@ eachBrowser('going up the list, no mail stops under the bar', async ({ page, exp
 	await open(page, '/inbox?spam=shown&is=unread&date=30d&account=1&account=2', 1100);
 	const rows = page.getByRole('article');
 	await rows.nth(15).focus();
-	for (let up = 0; up < 13; up++) await page.keyboard.press('k');
-	const [bar, row] = await page.evaluate(() => [
-		document.querySelector('.top')!.getBoundingClientRect().bottom,
-		document.activeElement!.getBoundingClientRect().top
-	]);
-	expect(await rows.nth(2).evaluate((one) => one === document.activeElement)).toBe(true);
-	expect(row).toBeGreaterThanOrEqual(bar);
+	for (let at = 14; at >= 2; at--) {
+		await page.keyboard.press('k');
+		const [bar, row, focused] = await page.evaluate(() => [
+			document.querySelector('.top')!.getBoundingClientRect().bottom,
+			document.activeElement!.getBoundingClientRect().top,
+			document.activeElement!.getAttribute('aria-posinset')
+		]);
+		expect(focused).toBe(String(at + 1));
+		expect(row, `mail ${at + 1}`).toBeGreaterThanOrEqual(bar);
+	}
 });
 
 eachBrowser('nothing is cut on a small phone, with large text too', async (tools) => {
