@@ -151,9 +151,9 @@ describe('the seven days', () => {
 		const labels = [...document.querySelectorAll('button .day')].map((one) => one.textContent);
 		expect(labels).toEqual(['Wed', 'Thu', 'Fri', 'Sat', 'Sun', 'Mon', 'Today']);
 		expect(rows(screen, WEEK)).toEqual([
-			['Work 2', '/inbox?in=everywhere&tag=work&date=7d'],
-			['gone-tag 1', '/inbox?in=everywhere&tag=gone-tag&date=7d'],
-			['Not sorted 1', '/inbox?in=everywhere&untagged=1&date=7d']
+			['Work 50% 2', '/inbox?in=everywhere&tag=work&date=7d'],
+			['gone-tag 25% 1', '/inbox?in=everywhere&tag=gone-tag&date=7d'],
+			['Not sorted 25% 1', '/inbox?in=everywhere&untagged=1&date=7d']
 		]);
 		await expect
 			.element(screen.getByRole('link', { name: '4 mails' }))
@@ -167,8 +167,8 @@ describe('the seven days', () => {
 		await expect.element(sunday).toHaveAttribute('aria-pressed', 'true');
 		const only = 'from=2026-12-27&to=2026-12-27';
 		expect(rows(screen, WEEK)).toEqual([
-			['Work 1', `/inbox?in=everywhere&tag=work&${only}`],
-			['Not sorted 1', `/inbox?in=everywhere&untagged=1&${only}`]
+			['Work 50% 1', `/inbox?in=everywhere&tag=work&${only}`],
+			['Not sorted 50% 1', `/inbox?in=everywhere&untagged=1&${only}`]
 		]);
 		await expect
 			.element(screen.getByRole('link', { name: '2 mails' }))
@@ -200,34 +200,80 @@ describe('the seven days', () => {
 			.toHaveAccessibleName('Today, Wednesday, December 30, 0 mails');
 	});
 
-	it('draw each column to scale, its tags in their order from the bottom', async () => {
+	it('draw each column to scale, all in one colour', async () => {
 		mails = [
 			mail({ received_at: at(29), tag: null }),
-			mail({ received_at: at(29), tag: 'gone-tag' }),
+			mail({ received_at: at(29), tag: 'important' }),
 			mail({ received_at: at(29), tag: 'newsletter' }),
 			mail({ received_at: at(29), tag: 'work' }),
 			mail({ received_at: at(28), tag: 'work' }),
 			mail({ received_at: at(28), tag: 'work' })
 		];
 		const screen = await render(Page);
-		const today = screen.getByRole('button', { name: /Tuesday/ });
-		await expect.element(today).toBeInTheDocument();
-		const column = (button: typeof today) =>
-			button.element().querySelector<HTMLElement>('.column')!;
-		const high = column(today).getBoundingClientRect().height;
-		const half = column(screen.getByRole('button', { name: /Monday/ })).getBoundingClientRect();
-		expect(half.height / high).toBeCloseTo(0.5, 1);
-		const parts = [...column(today).children] as HTMLElement[];
-		const mute = 'var(--mute)';
+		await expect.element(screen.getByRole('button', { name: /Tuesday/ })).toBeInTheDocument();
+		const column = (name: RegExp) =>
+			screen.getByRole('button', { name }).element().querySelector<HTMLElement>('.column')!;
+		const both = [column(/Tuesday/), column(/Monday/)];
+		const [high, half] = both.map((one) => one.getBoundingClientRect().height);
+		expect(half / high).toBeCloseTo(0.5, 1);
+		for (const one of both) {
+			expect(one.children).toHaveLength(0);
+			expect(getComputedStyle(one).backgroundColor).toBe('rgb(98, 98, 107)');
+		}
+	});
+
+	it('draw a bar for each tag, in its colour, to the scale of the longest', async () => {
+		mails = [
+			...[29, 29, 28, 27].map((day) => mail({ received_at: at(day), tag: 'work' })),
+			mail({ received_at: at(29), tag: 'gone-tag' }),
+			mail({ received_at: at(29), tag: 'newsletter' }),
+			mail({ received_at: at(28), tag: 'newsletter' }),
+			mail({ received_at: at(28), tag: null })
+		];
+		const screen = await render(Page);
+		await expect.element(screen.getByRole('link', { name: '8 mails' })).toBeVisible();
+		const bars = () =>
+			screen
+				.getByRole('region', { name: WEEK })
+				.getByRole('listitem')
+				.elements()
+				.map((row) => {
+					const bar = row.querySelector<HTMLElement>('.bar')!;
+					const full = row.querySelector('.row')!.getBoundingClientRect().width;
+					const part = Math.round((bar.getBoundingClientRect().width / full) * 100);
+					return [part, bar.style.getPropertyValue('--tag')];
+				});
 		const color = (key: string) => defaultTags.find((tag) => tag.key === key)!.color;
-		expect(parts.map((part) => part.style.getPropertyValue('--tag'))).toEqual([
-			color('work'),
-			color('newsletter'),
-			mute,
-			mute
+		expect(bars()).toEqual([
+			[100, color('work')],
+			[50, color('newsletter')],
+			[25, 'var(--mute)'],
+			[25, 'var(--mute)']
 		]);
-		const [first, second] = parts.map((part) => part.getBoundingClientRect());
-		expect(first.top).toBeGreaterThan(second.bottom);
+		const painted = [...document.querySelectorAll('.bar')].map(
+			(bar) => getComputedStyle(bar).backgroundColor
+		);
+		expect(new Set(painted).size).toBe(3);
+		expect(painted.slice(2)).toEqual(['rgb(98, 98, 107)', 'rgb(98, 98, 107)']);
+		// The scale is that of the day chosen.
+		await screen.getByRole('button', { name: /Monday/ }).click();
+		await expect.element(screen.getByRole('status')).toMatchTextContent(/^Monday/);
+		expect(bars()).toEqual([
+			[100, color('newsletter')],
+			[100, color('work')],
+			[100, 'var(--mute)']
+		]);
+	});
+
+	it('show a bar for a tag with one mail among very many', async () => {
+		mails = [
+			...Array.from({ length: 2000 }, () => mail({ received_at: at(29), tag: 'work' })),
+			mail({ received_at: at(29), tag: 'newsletter' })
+		];
+		const screen = await render(Page);
+		await expect.element(screen.getByRole('link', { name: '2,001 mails' })).toBeVisible();
+		const bars = [...document.querySelectorAll('.bar')];
+		expect(bars.map((bar) => bar.getBoundingClientRect().width)[1]).toBe(2);
 	});
 
 	it('say it when no mail came', async () => {
@@ -301,7 +347,7 @@ describe('the mails left out', () => {
 			.toHaveAttribute('href', '/inbox?in=everywhere&statistics=counted&date=7d');
 		await expect.element(today).toHaveAccessibleName(/1 mail$/);
 		expect(rows(screen, WEEK)).toContainEqual([
-			'Work 1',
+			'Work 33% 1',
 			'/inbox?in=everywhere&tag=work&statistics=counted&date=7d'
 		]);
 		expect(rows(screen, SENDERS)).toContainEqual([
@@ -324,7 +370,10 @@ describe('the mails left out', () => {
 		await include(screen).click();
 		await expect.element(total(4)).toHaveAttribute('href', '/inbox?in=everywhere&date=7d');
 		await expect.element(today).toHaveAccessibleName(/2 mails$/);
-		expect(rows(screen, WEEK)).toContainEqual(['Work 2', '/inbox?in=everywhere&tag=work&date=7d']);
+		expect(rows(screen, WEEK)).toContainEqual([
+			'Work 50% 2',
+			'/inbox?in=everywhere&tag=work&date=7d'
+		]);
 		expect(rows(screen, SENDERS)).toContainEqual([
 			'sender@example.com 4 Archive all',
 			'/inbox?in=everywhere&sender=sender%40example.com&date=30d'

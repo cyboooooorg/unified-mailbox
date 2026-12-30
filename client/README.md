@@ -171,9 +171,10 @@ navigation.
 - **A number and its list**, as on Home: `src/lib/statistics/numbers.ts` gives the
   filters. The chart is one count for each of the seven days of the device, so its
   numbers are those of the list, clock changes included.
-- **The chart.** Choosing a day narrows the list below to it. That list is the
-  legend and the text version: the user picks the colours of the tags, which may
-  look alike, and a finger opens no tooltip.
+- **The chart.** One gray column per day, then a bar per tag, in its colour, with
+  its part of the total and its number. Choosing a day narrows the bars to it. The
+  name is above the bar: the user picks the colours of the tags, which may look
+  alike, and a finger opens no tooltip.
 - **Senders.** Their address is always shown: a name proves nothing.
 - **Mails left out.** The numbers of the received mails and of the senders leave out
   the mails the user left out of the statistics (see Inbox). "Include the 12 mails

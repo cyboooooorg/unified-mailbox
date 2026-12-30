@@ -32,13 +32,23 @@ the provider (#101).
 
 For the chart, three forms:
 
-- **Stacked columns, and a list that follows the chosen day** (proposed).
+- **Stacked columns, and a list that follows the chosen day** (proposed, and
+  built first; replaced in #253, see below).
 - **Stacked columns with a legend and a tooltip.** The colours of the tags
   are too close to tell eight of them apart (blue and teal, orange and
   green for a colour-blind reader), users can change them, and a tooltip
   does not exist on a phone.
 - **A grid of tags by days.** Exact, but its cells are too narrow to touch on
   a phone.
+
+Changed in #253: the stacked columns did not show how the mails are shared
+between the tags. Eight colours are too close to each other, and only the
+lowest segment starts from a common line. The owner chose **a bar per tag**,
+with one gray column per day above to show the volume and choose the day.
+Considered with it: a colour for the Important tag alone, the grid of tags by
+days (read cell by cell, small on a phone), one strip cut in proportions (its
+colours must be matched with the list, small tags vanish) and a ring (close
+parts are hard to compare).
 
 ## What each number counts
 
@@ -144,9 +154,12 @@ Statistics
 Received, last 7 days                                    148 mails
    ▂     ▅     ▇     ▃     ▆     ▁     ▄
   Wed   Thu   Fri   Sat   Sun   Mon   Today
-  o Newsletters      61  >
-  o Notifications    40  >
-  o Not sorted        3  >
+  Newsletters    41 %   61  >
+  ==========================
+  Notifications  27 %   40  >
+  =================
+  Not sorted      2 %    3  >
+  =
 
 Unread                        Set aside, last 7 days
   a@example.com   12  >         31 spam mails              >
@@ -169,13 +182,17 @@ Claude
 
 ### Chart
 
-- One column per day, in the colours of the tags, in the order of the tags,
-  "Not sorted" last in gray, with 2 px between the segments.
+- One column per day, in one gray: it shows how many mails came, not which.
 - A column is a button. Choosing a day makes the list below show that day,
   and its total opens the mails of the day; choosing it again returns to the
   seven days. Works the same with a finger, a mouse and a keyboard.
-- The list names every colour and gives every number: it is the legend and
-  the text version of the chart. A tag no longer known shows its key.
+- Under the columns, a row per tag of the day chosen, or of the seven, most
+  mails first and "Not sorted" last: its name, its part of the total in
+  percent, its number, then a bar in the colour of the tag, "Not sorted" and
+  deleted tags in gray. The longest bar takes the whole width. A tag no longer
+  known shows its key.
+- The part is rounded, "< 1 %" at the least, and 100 % only when there is no
+  other tag.
 - Each button says its day and its total to a screen reader.
 - The scale starts at 0. Without any mail: "No mail received in the last 7
   days." and no chart.
