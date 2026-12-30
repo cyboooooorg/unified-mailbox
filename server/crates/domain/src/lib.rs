@@ -18,6 +18,7 @@
 //!   by design: nothing deletes a mail permanently.
 //! - [`processing`]: processing modes and the codes of a processed mail.
 //! - [`decision`]: [`decide`], the rule from a classification to a move.
+//! - [`search`]: [`SearchText`], what the user searches the mails for.
 //! - [`sender`]: trusted-sender patterns, the public domains and the
 //!   known-sender threshold.
 //! - [`settings`]: [`Language`], the user's language.
@@ -76,6 +77,7 @@ pub mod prune;
 pub mod received;
 pub mod reconcile;
 pub mod resync;
+pub mod search;
 pub mod sender;
 pub mod settings;
 pub mod sync;
@@ -106,6 +108,7 @@ pub use prune::*;
 pub use received::*;
 pub use reconcile::*;
 pub use resync::*;
+pub use search::*;
 pub use sender::*;
 pub use settings::*;
 pub use sync::*;
