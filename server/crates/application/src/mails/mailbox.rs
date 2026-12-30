@@ -4,13 +4,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use domain::{AccountId, MailId};
+use domain::{AccountId, MailId, ProviderMailId};
 use futures_util::future::join_all;
-use ports::{CredentialsError, MailProvider, MailProviderError, Refused, RepositoryError};
+use ports::{
+    CredentialsError, MailProvider, MailProviderError, ReadTarget, Refused, RepositoryError,
+};
 
 use super::apply::ends_pass;
 use crate::Deps;
 use crate::accounts::{AccountCredentialsSink, MarkForReconnect};
+use crate::sync::locate::locate_row;
 
 /// Why the mailbox did not do it.
 #[derive(Debug)]
@@ -26,6 +29,9 @@ pub(crate) enum MailboxError {
     },
     /// The mailbox answered, and refused.
     Refused,
+    /// The mail is too large to be read whole, where it must be. Only the
+    /// attachments tell it apart from [`Refused`](Self::Refused).
+    TooLarge,
     Repository(RepositoryError),
 }
 
@@ -121,6 +127,37 @@ pub(crate) async fn open(
     }
 }
 
+/// Reads something of a stored mail from its mailbox. A mail moved since the
+/// last pass is under another id, which the next pass stores: it is located
+/// and read there, and `target` takes that id for the next read.
+pub(crate) async fn read_mail<T, F, Fut>(
+    deps: &Deps,
+    provider: &Arc<dyn MailProvider>,
+    target: &mut ReadTarget,
+    read: F,
+) -> Result<T, MailboxError>
+where
+    F: Fn(Arc<dyn MailProvider>, ProviderMailId) -> Fut,
+    Fut: Future<Output = Result<T, MailProviderError>>,
+{
+    let mut done = read(provider.clone(), target.provider_id.clone()).await;
+    if matches!(done, Err(MailProviderError::NotFound)) {
+        let key = target.message_key.as_ref();
+        let (account, id) = (target.account, &target.provider_id);
+        done = match locate_row(deps, account, provider.as_ref(), id, key).await? {
+            Ok(located) => {
+                target.provider_id = located.id;
+                read(provider.clone(), target.provider_id.clone()).await
+            }
+            Err(error) => Err(error),
+        };
+    }
+    match done {
+        Ok(read) => Ok(read),
+        Err(error) => Err(refusal(deps, target.account, error).await?),
+    }
+}
+
 /// What `error` means for the user. An account whose credentials were
 /// refused is marked for a reconnection, as a pass does.
 pub(crate) async fn refusal(
@@ -144,5 +181,6 @@ pub(crate) async fn refusal(
         MailProviderError::Rejected { .. } | MailProviderError::Failed { .. } => {
             MailboxError::Refused
         }
+        MailProviderError::TooLarge => MailboxError::TooLarge,
     })
 }

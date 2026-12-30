@@ -4,8 +4,8 @@ The mail adapter over Microsoft Graph, for Outlook.com, Hotmail and
 Microsoft 365 mailboxes. It implements `ports::MailConnector` (opens a
 mailbox for an account) and `ports::OAuthConnector` (builds the consent
 URL, exchanges the authorization code, forgets a grant), and the
-`MailProvider` it opens: `list`, `fetch`, `fetch_html`, `locate`, `inventory`,
-`tagged`, `locked_ids`, `folders`, `move_to`, `set_tag`, `set_locked` and
+`MailProvider` it opens: `list`, `fetch`, `fetch_html`, `attachments`,
+`attachment`, `locate`, `inventory`, `tagged`, `locked_ids`, `folders`, `move_to`, `set_tag`, `set_locked` and
 `set_read`.
 
 ## Prerequisites
@@ -208,6 +208,23 @@ call. At most 50 images are asked for, whatever comes of it, and none
 after a rate limit or an outage. An image never costs the mail: each is
 asked for once, without waiting, and after 10 seconds of images the HTML
 comes back with those already read.
+
+## Files of a mail
+
+`attachments` lists the attachments of a mail, every page, 1,000 at most,
+whatever `hasAttachments` says. A `fileAttachment` is a file, an
+`itemAttachment` (a mail, an event, a contact) a `message/rfc822`, and a
+`referenceAttachment` a link to a file kept elsewhere, which cannot be
+downloaded. The size is Graph's, about 200 bytes above the content. The
+body is read, as for `fetch_html`, only when an attachment has a
+`contentId`, to tell the images it refers to (`isInline` is not trusted);
+when it cannot be read, none is. Refused credentials or a mail gone fail the
+call.
+
+`attachment` asks `/attachments/{id}/$value` for the raw bytes and reads no
+further than the most bytes asked for (`TooLarge`). It has 2 minutes
+instead of the 30 s of the other calls, and their retries, token and errors.
+A 404 is `Gone` when the mail is still there, else `NotFound`.
 
 ## Reception date
 

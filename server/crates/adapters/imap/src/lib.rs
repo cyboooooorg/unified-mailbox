@@ -13,8 +13,10 @@ mod headers;
 mod index;
 mod login;
 mod message;
+mod nesting;
 mod provider;
 mod settings;
+mod structure;
 mod tags;
 mod tls;
 
@@ -34,12 +36,12 @@ use domain::AccountId;
 use ports::{
     Clock, CredentialsSink, MailConnector, MailProvider, MailProviderError, ProviderCredentials,
 };
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, MutexGuard, Semaphore};
 
 use crate::connection::{Dial, Network};
 use crate::error::unavailable_until;
 use crate::index::AccountIndex;
-use crate::provider::ImapProvider;
+use crate::provider::{ImapProvider, WHOLE_BYTES};
 
 pub use settings::{BadFingerprint, Fingerprint, ImapSettings, TlsMode};
 
@@ -47,6 +49,10 @@ pub use settings::{BadFingerprint, Fingerprint, ImapSettings, TlsMode};
 /// held to be wrong: it refuses an account it has not loaded yet the same
 /// way.
 const BRIDGE_REFUSAL_GRACE: TimeDelta = TimeDelta::minutes(10);
+
+/// How many messages read whole are held at once: each takes tens of
+/// megabytes, and nothing else bounds how many lists are asked for.
+const WHOLE_READS: usize = 2;
 
 /// When to try again after such a refusal.
 const BRIDGE_REFUSAL_RETRY: TimeDelta = TimeDelta::minutes(1);
@@ -64,6 +70,10 @@ pub(crate) struct Shared {
     refusals: Mutex<HashMap<AccountId, (ProviderCredentials, DateTime<Utc>)>>,
     indexes: Mutex<HashMap<AccountId, Arc<Mutex<AccountIndex>>>>,
     writes: Mutex<HashMap<AccountId, Arc<Writes>>>,
+    /// How much of a message is read whole: [`WHOLE_BYTES`], less in a test.
+    pub whole_bytes: usize,
+    /// The turns to hold a message read whole, for every account.
+    pub whole_reads: Arc<Semaphore>,
 }
 
 /// What the sessions of one account tell each other of their writes.
@@ -114,8 +124,19 @@ impl ImapConnector {
                 refusals: Mutex::default(),
                 indexes: Mutex::default(),
                 writes: Mutex::default(),
+                whole_bytes: WHOLE_BYTES,
+                whole_reads: Arc::new(Semaphore::new(WHOLE_READS)),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+impl ImapConnector {
+    /// Before any mailbox is opened.
+    pub(crate) fn with_whole_bytes(mut self, bytes: usize) -> Self {
+        Arc::get_mut(&mut self.shared).unwrap().whole_bytes = bytes;
+        self
     }
 }
 

@@ -582,6 +582,7 @@ mod tests {
             sanitizer: std::sync::Arc::new(crate::testing::PlainSanitizer),
             remote_images: crate::testing::FakeRemoteImages::new(),
             views: Default::default(),
+            attachments: Default::default(),
             default_mode: mode,
             follow_up: domain::FollowUpPolicy::default(),
             spam_policy: SpamPolicy {

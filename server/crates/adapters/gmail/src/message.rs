@@ -9,10 +9,10 @@ use base64::Engine;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, EmailAddress, FolderPath, HtmlPart, Location, MailMeta, MessageKey, ProviderMailId,
-    ReceivedSource, ThreadId, dmarc,
+    AccountId, AttachmentId, DeclaredSize, EmailAddress, FolderPath, HtmlPart, Location, MailMeta,
+    MessageKey, PartFacts, ProviderMailId, ReceivedSource, ThreadId, dmarc,
 };
-use ports::{FetchedMail, MailProviderError};
+use ports::{FetchedMail, ListedAttachment, MailProviderError};
 use serde_json::Value;
 
 use crate::error::unreadable;
@@ -235,14 +235,14 @@ pub(crate) fn content_of(part: &Value) -> Option<Content<'_>> {
         .or_else(|| text("/body/attachmentId").map(Content::Apart))
 }
 
-/// The parts of the mail itself, in order: what an attached mail holds is
-/// not part of it.
+/// The parts of the mail itself, in order: an attached mail is one of them,
+/// what it holds is not.
 pub(crate) fn parts_of(payload: &Value) -> Vec<&Value> {
     fn walk<'a>(part: &'a Value, parts: &mut Vec<&'a Value>) {
+        parts.push(part);
         if mime_of(part).eq_ignore_ascii_case("message/rfc822") {
             return;
         }
-        parts.push(part);
         for sub in part
             .get("parts")
             .and_then(Value::as_array)
@@ -265,16 +265,64 @@ pub(crate) fn html_parts<'a>(parts: &[&'a Value]) -> Vec<&'a Value> {
             .filter(|part| mime_of(part).eq_ignore_ascii_case("text/html"))
             .map(|&part| HtmlPart {
                 part,
-                attachment: header(&headers_of(part), "content-disposition").is_some_and(|d| {
-                    let kind = d.split(';').next().unwrap_or("");
-                    kind.trim().eq_ignore_ascii_case("attachment")
-                }),
-                named: part
-                    .get("filename")
-                    .and_then(Value::as_str)
-                    .is_some_and(|name| !name.is_empty()),
+                attachment: is_attachment(part),
+                named: name_of(part).is_some(),
             }),
     )
+}
+
+/// `Content-Disposition: attachment`.
+fn is_attachment(part: &Value) -> bool {
+    header(&headers_of(part), "content-disposition").is_some_and(|d| {
+        let kind = d.split(';').next().unwrap_or("");
+        kind.trim().eq_ignore_ascii_case("attachment")
+    })
+}
+
+/// The file name of a part; Gmail gives an empty one to a part without.
+fn name_of(part: &Value) -> Option<&str> {
+    part.get("filename")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+}
+
+// --- the files --------------------------------------------------------------
+
+/// Whether a part of the [`parts_of`] a mail is one of its files.
+pub(crate) fn is_file(part: &Value) -> bool {
+    domain::is_file(&PartFacts {
+        mime: mime_of(part),
+        named: name_of(part).is_some(),
+        attachment: is_attachment(part),
+    })
+}
+
+/// What identifies a file of a mail: its `partId`, which does not change
+/// from a read to the next, unlike its `attachmentId`. A mail that is only
+/// a file has it as root, with an empty `partId`.
+pub(crate) fn file_id_of(part: &Value) -> &str {
+    part.get("partId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("root")
+}
+
+/// One file of a mail, for the list.
+pub(crate) fn listed(part: &Value, in_html: bool) -> Result<ListedAttachment, MailProviderError> {
+    Ok(ListedAttachment {
+        id: AttachmentId::new(file_id_of(part)).map_err(|_| unreadable())?,
+        name: name_of(part).map(str::to_owned),
+        mime: mime_of(part).to_owned(),
+        size: part
+            .pointer("/body/size")
+            .and_then(Value::as_u64)
+            .map(|bytes| DeclaredSize {
+                bytes,
+                reliable: true,
+            }),
+        in_html,
+        cloud_link: false,
+    })
 }
 
 /// The text of a part whose content is `data`; `None` when not base64.

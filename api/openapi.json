@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Unified Mailbox API",
-    "description": "API of the Unified Mailbox server. Every route but /health, /pairing and /mail-views requires a per-device bearer token.",
+    "description": "API of the Unified Mailbox server. Every route but /health, /pairing, /mail-views and /attachments/download requires a per-device bearer token.",
     "license": {
       "name": "MIT OR Apache-2.0",
       "identifier": "MIT OR Apache-2.0"
@@ -573,6 +573,44 @@
             }
           }
         }
+      }
+    },
+    "/api/v1/attachments/download": {
+      "get": {
+        "summary": "Downloads a file of a mail.",
+        "description": "Needs no bearer token but the `t` of the address\n`POST /mails/{id}/attachment-links` gave. Any refusal is the same empty\n404.",
+        "operationId": "download_attachment",
+        "parameters": [
+          {
+            "name": "t",
+            "in": "query",
+            "description": "The token of the link",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The file, to be saved under the name of `Content-Disposition`",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "The body of a file, for the contract only."
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or expired token, revoked device, or a mail that became dangerous since, unless the warning confirmed for the link was that one; the body is empty"
+          }
+        },
+        "security": [
+          {}
+        ]
       }
     },
     "/api/v1/audit": {
@@ -2782,6 +2820,221 @@
         }
       }
     },
+    "/api/v1/mails/{id}/attachment-links": {
+      "post": {
+        "summary": "Reads one file of a mail from its mailbox and gives the address to\ndownload it from.",
+        "description": "The link works for 5 minutes, more than once. The answer comes once the\nfile is read: 2 minutes at most for the list of the mail, then 2 for the\nfile, and two files are read at once, so a third waits for its turn.",
+        "operationId": "create_attachment_link",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Mail id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewAttachmentLinkDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The link",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentLinkDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown mail, or one whose account is being removed (`not_found`); the mail has no such file (`attachment_not_found`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Its mailbox no longer has the mail (`mail_missing`); the file is a link to one kept elsewhere (`attachment_not_downloadable`); it has a warning and `confirmed` is not true (`confirmation_required`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The file is over 50 MB, or the mail too large to be read whole where it must be (`attachment_too_large`); or the body too large (`payload_too_large`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Body is not JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The mailbox cannot be reached, refuses, must be reconnected, or took more than 2 minutes to list the files or to give the file (`provider_unavailable`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mails/{id}/attachments": {
+      "get": {
+        "summary": "Lists the files of a mail, in its order, as its mailbox has them now.",
+        "description": "The images the formatted view shows are not among them: when it has no\nroom for all of them, they are all listed. The answer may take 2 minutes,\nwhere the whole message is read for it.",
+        "operationId": "list_attachments",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Mail id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The files",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AttachmentDto"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown mail, or one whose account is being removed; an id that is not a number",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Its mailbox no longer has the mail (`mail_missing`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The mail is too large to be read whole, where it must be to tell its files (`attachment_too_large`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The mailbox cannot be reached, refuses, must be reconnected, or took more than 2 minutes (`provider_unavailable`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/mails/{id}/lock": {
       "put": {
         "summary": "Locks or unlocks a mail: Claude does not move a locked mail.",
@@ -4653,6 +4906,80 @@
           }
         }
       },
+      "AttachmentDto": {
+        "type": "object",
+        "description": "One file of a mail.",
+        "required": [
+          "id",
+          "name",
+          "size",
+          "warning",
+          "download"
+        ],
+        "properties": {
+          "download": {
+            "type": "string",
+            "description": "Whether a file can be downloaded.",
+            "enum": [
+              "yes",
+              "too_large",
+              "cloud_link"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "description": "Opaque: give it back to ask for a link."
+          },
+          "name": {
+            "type": "string",
+            "description": "Cleaned: safe to show and to save under."
+          },
+          "size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "In bytes, an estimate; null when the mailbox does not tell it.",
+            "minimum": 0
+          },
+          "warning": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "string",
+                "description": "Why to think before opening a file.",
+                "enum": [
+                  "dangerous_mail",
+                  "risky_type"
+                ]
+              }
+            ],
+            "description": "Null without any. A file with one is linked only with `confirmed`."
+          }
+        }
+      },
+      "AttachmentLinkDto": {
+        "type": "object",
+        "description": "Where a file is downloaded.",
+        "required": [
+          "url",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The address answers 404 from then on: ask for a new link."
+          },
+          "url": {
+            "type": "string",
+            "description": "Relative to the server. It needs no bearer token: whoever has it can\ndownload the file until it expires."
+          }
+        }
+      },
       "AuditActionDto": {
         "type": "string",
         "description": "What was done.",
@@ -5113,6 +5440,9 @@
           "no_conversation",
           "mail_sent",
           "unknown_tag",
+          "attachment_not_found",
+          "attachment_too_large",
+          "attachment_not_downloadable",
           "internal"
         ]
       },
@@ -6477,6 +6807,22 @@
           "muted": {
             "type": "boolean",
             "description": "`false` unmutes the conversation."
+          }
+        }
+      },
+      "NewAttachmentLinkDto": {
+        "type": "object",
+        "required": [
+          "attachment_id"
+        ],
+        "properties": {
+          "attachment_id": {
+            "type": "string",
+            "description": "The `id` of a file of the list."
+          },
+          "confirmed": {
+            "type": "boolean",
+            "description": "The user accepted the warning about the file."
           }
         }
       },

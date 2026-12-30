@@ -34,7 +34,11 @@ fn public_routes_declare_no_security() {
         doc["paths"]["/api/v1/pairing"]["post"]["security"],
         json!([{}])
     );
-    for path in ["/api/v1/mail-views/document", "/api/v1/mail-views/image"] {
+    for path in [
+        "/api/v1/mail-views/document",
+        "/api/v1/mail-views/image",
+        "/api/v1/attachments/download",
+    ] {
         assert_eq!(doc["paths"][path]["get"]["security"], json!([{}]), "{path}");
     }
 }
@@ -71,6 +75,9 @@ fn error_codes_are_an_enum_in_the_contract() {
             "no_conversation",
             "mail_sent",
             "unknown_tag",
+            "attachment_not_found",
+            "attachment_too_large",
+            "attachment_not_downloadable",
             "internal"
         ])
     );
@@ -94,6 +101,7 @@ fn contract_is_user_facing() {
             r#"delete /api/v1/tags/{key} "delete_tag""#,
             r#"delete /api/v1/trusted-senders/{pattern} "remove_trusted_sender""#,
             r#"get /api/v1/accounts "list_accounts""#,
+            r#"get /api/v1/attachments/download "download_attachment""#,
             r#"get /api/v1/audit "list_audit""#,
             r#"get /api/v1/classifier/status "get_classifier_status""#,
             r#"get /api/v1/devices "list_devices""#,
@@ -109,6 +117,7 @@ fn contract_is_user_facing() {
             r#"get /api/v1/mails/counts "count_mails""#,
             r#"get /api/v1/mails/senders "count_senders""#,
             r#"get /api/v1/mails/{id} "get_mail""#,
+            r#"get /api/v1/mails/{id}/attachments "list_attachments""#,
             r#"get /api/v1/settings/language "get_language""#,
             r#"get /api/v1/settings/mode "get_mode""#,
             r#"get /api/v1/sync "get_sync""#,
@@ -127,6 +136,7 @@ fn contract_is_user_facing() {
             r#"post /api/v1/mails/moves/{job_id}/undo "undo_move""#,
             r#"post /api/v1/mails/read "mark_mails_read""#,
             r#"post /api/v1/mails/settle "settle_mails""#,
+            r#"post /api/v1/mails/{id}/attachment-links "create_attachment_link""#,
             r#"post /api/v1/mails/{id}/view "open_mail_view""#,
             r#"post /api/v1/pairing "pair_device""#,
             r#"post /api/v1/sync "request_sync""#,

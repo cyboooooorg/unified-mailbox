@@ -3,7 +3,7 @@
 The mail adapter over the Gmail API. It implements `ports::MailConnector`
 (opens a mailbox for an account) and `ports::OAuthConnector` (builds the
 consent URL, exchanges the authorization code, revokes a token), and the
-`MailProvider` it opens: read (text and HTML),
+`MailProvider` it opens: read (text, HTML and files),
 list, move, tag, lock and mark mails.
 
 ## Prerequisites
@@ -170,6 +170,25 @@ call. At most 50 images are asked for, whatever comes of it, and none
 after a rate limit or an outage. An image never costs the mail: each is
 asked for once, without waiting, and after 10 seconds of images the HTML
 comes back with those already read.
+
+## Files of a mail
+
+`attachments` reads the mail with one `messages.get` (`format=full`) and
+lists the parts `domain::is_file` takes, in order. An attached mail is one
+file; what it holds is not listed. A file is identified by its `partId`,
+which does not change from a read to the next (`root` for a mail that is
+only a file, whose `partId` is empty). Its size is Gmail's, the decoded one.
+The HTML is read, as for `fetch_html`, only when a file has a `Content-ID`,
+to tell the images it refers to; when it cannot be read, none is. Refused
+credentials fail the call.
+
+`attachment` reads the mail again, since Gmail's `attachmentId` changes at
+each read, then asks `messages.attachments.get` for the part, unless the
+mail itself holds its `data`. The answer is read up to four thirds of the
+most bytes asked for, plus 64 KiB, and no further: past it, or when the
+decoded file is larger, the file is `TooLarge`. This call has 2 minutes
+instead of the 30 s of the others. A part the mail no longer has, or that
+Gmail no longer gives, is `Gone`.
 
 ## Reception date
 

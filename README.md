@@ -140,9 +140,10 @@ Each later feature adds its variables to this table and to
 ### Pairing a device
 
 Every route needs an `Authorization: Bearer <token>` header, except
-`GET /api/v1/health`, `POST /api/v1/pairing` and the two under
-`/api/v1/mail-views`, whose address holds a short-lived token of its own. A
-bearer token belongs to one device and is revocable on its own.
+`GET /api/v1/health`, `POST /api/v1/pairing`, the two under
+`/api/v1/mail-views` and `GET /api/v1/attachments/download`, whose address
+holds a short-lived token of its own. A bearer token belongs to one device and
+is revocable on its own.
 
 For the first device, print a one-time code on the server (from
 `server/`, or `unified-mailbox pair-code` in the container):
@@ -974,7 +975,8 @@ the user asked for.
 ### Mails and folders
 
 The mails of every account, in one list. The routes are under `/api/v1`, and
-need the bearer token, except the two under `/mail-views`:
+need the bearer token, except the two under `/mail-views` and
+`/attachments/download`:
 
 - `GET /mails` returns `{"items": […], "total": 12, "next_before": "…"}`,
   newest first, 50 mails at a time (`limit`, up to 200). Pass `next_before`
@@ -1063,6 +1065,53 @@ nothing from the internet: remote images come through the server, or show only
 their `alt` text. The real address of each link is in `links` and shows on
 hover. How the HTML is sanitized is described in the [README of
 `mail-html`](server/crates/adapters/mail-html/README.md).
+
+The files of a mail are read from its mailbox when asked for, and nothing is
+written on the server's disk:
+
+- `GET /mails/{id}/attachments` lists them, in the order of the mail:
+
+  ```json
+  [
+    {
+      "id": "2",
+      "name": "invoice.pdf",
+      "size": 184000,
+      "warning": null,
+      "download": "yes"
+    }
+  ]
+  ```
+
+  `name` is cleaned, safe to show and to save under. `size` is an estimate, or
+  `null`. `warning` is `dangerous_mail` (the mail may only be shown as text),
+  `risky_type` (the file may run code) or `null`. `download` is `yes`,
+  `too_large` (over 50 MB) or `cloud_link` (a link to a file kept elsewhere:
+  open it in its mailbox). The images the formatted view shows are not listed:
+  when the mail holds more than it has room for (50 images, 8 MB in all), or
+  one of unknown size, they are all listed. The list takes 2 minutes at most.
+- `POST /mails/{id}/attachment-links` with `{"attachment_id": "2"}` reads the
+  file and answers `{"url": "/api/v1/attachments/download?t=…",
+  "expires_at": "…"}`. A file with a `warning` also needs `"confirmed": true`.
+  The answer comes once the file is read: 2 minutes at most for the list of the
+  mail, then 2 for the file. Two files are read at once, so a third also waits
+  for its turn.
+- `GET /attachments/download?t=…` is the file, as
+  `application/octet-stream` to be saved. It needs no bearer token, and works
+  more than once for 5 minutes. It answers an empty `404` once expired, when
+  the device is revoked, when the mail became dangerous since (unless the
+  warning you confirmed for the link was `dangerous_mail`), after a restart, or when the server dropped the file to keep
+  100 MB of them at most in memory.
+
+| Error of `/attachments` and `/attachment-links` | When |
+| --- | --- |
+| `404 not_found` | Unknown mail, or its account is being removed |
+| `404 attachment_not_found` | The mail has no such file |
+| `409 mail_missing` | The mailbox no longer has the mail |
+| `409 attachment_not_downloadable` | The file is a link to one kept elsewhere |
+| `409 confirmation_required` | The file has a warning, without `confirmed` |
+| `413 attachment_too_large` | The file is over 50 MB, or the mail is too large to be read whole where it must be (the list answers it too) |
+| `503 provider_unavailable` | The mailbox is out of reach, refuses, must be reconnected, or took more than 2 minutes to list the files or to give one |
 
 | Parameter of `/mails` | Keeps |
 | --- | --- |

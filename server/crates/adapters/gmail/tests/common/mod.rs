@@ -3,6 +3,8 @@
 
 #![allow(dead_code)] // Each test file uses its own subset.
 
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -104,4 +106,48 @@ pub async fn calls(server: &MockServer, path: &str) -> usize {
         .iter()
         .filter(|r| r.url.path() == path)
         .count()
+}
+
+/// A server for what `wiremock` cannot do: an answer that does not end. A
+/// request whose path holds `endless` gets a chunked body of one chunk for
+/// each size of `sent`, each flushed, then nothing more; any other gets `other`. It runs until the test
+/// process exits.
+pub fn endless_server(endless: &'static str, sent: &'static [usize], other: String) -> gmail::Url {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let other = other.clone();
+            std::thread::spawn(move || {
+                let mut request = [0; 8192];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]);
+                let line = request.lines().next().unwrap_or("");
+                // The client may close at any time: every write may fail.
+                if line.contains(endless) {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    );
+                    for &size in sent {
+                        let _ = write!(stream, "{size:x}\r\n");
+                        let _ = stream.write_all(&vec![b'a'; size]);
+                        let _ = stream.write_all(b"\r\n");
+                        let _ = stream.flush();
+                    }
+                    // Held open until the client leaves.
+                    while stream.read(&mut [0; 1024]).is_ok_and(|n| n > 0) {}
+                } else {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{other}",
+                        other.len()
+                    );
+                }
+            });
+        }
+    });
+    base.parse().unwrap()
 }

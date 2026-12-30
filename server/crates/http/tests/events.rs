@@ -256,6 +256,7 @@ fn deps_over(h: &Harness, devices: Arc<InMemoryDevices>) -> Deps {
         sanitizer: std::sync::Arc::new(application::testing::PlainSanitizer),
         remote_images: application::testing::FakeRemoteImages::new(),
         views: Default::default(),
+        attachments: Default::default(),
         default_mode: domain::Mode::DryRun,
         follow_up: domain::FollowUpPolicy::default(),
         spam_policy: application::testing::spam_policy(),

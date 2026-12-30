@@ -5,11 +5,12 @@ use common::{harness, json, pair, send, send_with};
 use domain::{Actor, DeviceId, SystemTask};
 use http_api::openapi;
 
-const PUBLIC: [&str; 4] = [
+const PUBLIC: [&str; 5] = [
     "/api/v1/health",
     "/api/v1/pairing",
     "/api/v1/mail-views/document",
     "/api/v1/mail-views/image",
+    "/api/v1/attachments/download",
 ];
 
 /// Fills every `{param}` of an OpenAPI path with `1`.

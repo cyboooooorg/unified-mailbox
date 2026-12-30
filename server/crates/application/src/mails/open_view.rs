@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use domain::{DeviceId, ImageKind, MailId};
-use ports::{CleanMail, MailDetail, MailHtml, MailProviderError, RepositoryError, ViewImage};
+use ports::{CleanMail, MailDetail, MailHtml, RepositoryError, ViewImage};
 
 use super::get_mail::GetMail;
 use super::mailbox::{self, MailboxError};
@@ -12,7 +12,6 @@ use super::views::{Found, OpenView};
 use crate::Deps;
 use crate::devices::DeviceIsActive;
 use crate::senders::SenderStanding;
-use crate::sync::locate::locate_row;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpenViewError {
@@ -37,7 +36,9 @@ impl From<MailboxError> for OpenViewError {
         match error {
             MailboxError::Gone => OpenViewError::NotFound,
             MailboxError::Missing => OpenViewError::Missing,
-            MailboxError::Unavailable { .. } | MailboxError::Refused => OpenViewError::Unavailable,
+            MailboxError::Unavailable { .. } | MailboxError::Refused | MailboxError::TooLarge => {
+                OpenViewError::Unavailable
+            }
             MailboxError::Repository(error) => OpenViewError::Repository(error),
         }
     }
@@ -119,23 +120,12 @@ async fn make(
 
 async fn fetch(deps: &Deps, id: MailId) -> Result<Option<MailHtml>, OpenViewError> {
     let target = deps.mails.read_targets(&[id]).await?.pop();
-    let target = target.ok_or(OpenViewError::NotFound)?;
+    let mut target = target.ok_or(OpenViewError::NotFound)?;
     let provider = mailbox::open(deps, target.account).await?;
-    let mut fetched = provider.fetch_html(&target.provider_id).await;
-    if matches!(fetched, Err(MailProviderError::NotFound)) {
-        // Moved since the last pass, under another id: the next pass
-        // stores that id.
-        let (provider, key) = (provider.as_ref(), target.message_key.as_ref());
-        fetched = match locate_row(deps, target.account, provider, &target.provider_id, key).await?
-        {
-            Ok(located) => provider.fetch_html(&located.id).await,
-            Err(error) => Err(error),
-        };
-    }
-    match fetched {
-        Ok(html) => Ok(html),
-        Err(error) => Err(mailbox::refusal(deps, target.account, error).await?.into()),
-    }
+    let html = mailbox::read_mail(deps, &provider, &mut target, |provider, id| async move {
+        provider.fetch_html(&id).await
+    });
+    Ok(html.await?)
 }
 
 /// Reads a view by its token, which is the only authentication.
@@ -213,10 +203,10 @@ impl ReadMailImage {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use chrono::TimeDelta;
     use domain::{Actor, AuditAction, AuditEntry, Location, MessageKey, Resource, SystemTask};
-    use ports::{AccountRepository, NewDevice, NewPairingCode};
+    use ports::{AccountRepository, MailProviderError, NewDevice, NewPairingCode};
 
     use super::*;
     use crate::mails::get_mail::tests::detail;
@@ -260,12 +250,12 @@ mod tests {
         }
     }
 
-    fn audit() -> AuditEntry {
+    pub(crate) fn audit() -> AuditEntry {
         let actor = Actor::system(SystemTask::Cli);
         AuditEntry::new(t0(), &actor, Resource::Device, AuditAction::Added)
     }
 
-    async fn pair(f: &Fixture, code: &str) -> DeviceId {
+    pub(crate) async fn pair(f: &Fixture, code: &str) -> DeviceId {
         let new = NewPairingCode {
             code_hash: code.to_owned(),
             created_by: None,

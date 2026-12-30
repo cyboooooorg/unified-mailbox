@@ -146,6 +146,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/attachments/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Downloads a file of a mail.
+         * @description Needs no bearer token but the `t` of the address
+         *     `POST /mails/{id}/attachment-links` gave. Any refusal is the same empty
+         *     404.
+         */
+        get: operations["download_attachment"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/audit": {
         parameters: {
             query?: never;
@@ -630,6 +652,51 @@ export interface paths {
          * @description Read from the index: it answers with the mailbox out of reach.
          */
         get: operations["get_mail"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mails/{id}/attachment-links": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reads one file of a mail from its mailbox and gives the address to
+         *     download it from.
+         * @description The link works for 5 minutes, more than once. The answer comes once the
+         *     file is read: 2 minutes at most for the list of the mail, then 2 for the
+         *     file, and two files are read at once, so a third waits for its turn.
+         */
+        post: operations["create_attachment_link"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mails/{id}/attachments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lists the files of a mail, in its order, as its mailbox has them now.
+         * @description The images the formatted view shows are not among them: when it has no
+         *     room for all of them, they are all listed. The answer may take 2 minutes,
+         *     where the whole message is read for it.
+         */
+        get: operations["list_attachments"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1123,6 +1190,38 @@ export interface components {
             /** @description One address, whatever its case. */
             sender: string;
         };
+        /** @description One file of a mail. */
+        AttachmentDto: {
+            /**
+             * @description Whether a file can be downloaded.
+             * @enum {string}
+             */
+            download: "yes" | "too_large" | "cloud_link";
+            /** @description Opaque: give it back to ask for a link. */
+            id: string;
+            /** @description Cleaned: safe to show and to save under. */
+            name: string;
+            /**
+             * Format: int64
+             * @description In bytes, an estimate; null when the mailbox does not tell it.
+             */
+            size: number | null;
+            /** @description Null without any. A file with one is linked only with `confirmed`. */
+            warning: null | ("dangerous_mail" | "risky_type");
+        };
+        /** @description Where a file is downloaded. */
+        AttachmentLinkDto: {
+            /**
+             * Format: date-time
+             * @description The address answers 404 from then on: ask for a new link.
+             */
+            expires_at: string;
+            /**
+             * @description Relative to the server. It needs no bearer token: whoever has it can
+             *     download the file until it expires.
+             */
+            url: string;
+        };
         /**
          * @description What was done.
          * @enum {string}
@@ -1298,7 +1397,7 @@ export interface components {
          * @description Machine-readable error code, stable across versions.
          * @enum {string}
          */
-        ErrorCode: "invalid_pairing_code" | "unauthorized" | "not_found" | "method_not_allowed" | "payload_too_large" | "unsupported_media_type" | "invalid_request" | "tag_name_taken" | "tag_protected" | "tag_in_use" | "trusted_sender_exists" | "trusted_sender_from_config" | "provider_not_configured" | "provider_uses_password" | "login_refused" | "server_unsupported" | "provider_unavailable" | "account_exists" | "account_removing" | "confirmation_required" | "formatted_view_refused" | "mail_missing" | "move_already_undone" | "no_conversation" | "mail_sent" | "unknown_tag" | "internal";
+        ErrorCode: "invalid_pairing_code" | "unauthorized" | "not_found" | "method_not_allowed" | "payload_too_large" | "unsupported_media_type" | "invalid_request" | "tag_name_taken" | "tag_protected" | "tag_in_use" | "trusted_sender_exists" | "trusted_sender_from_config" | "provider_not_configured" | "provider_uses_password" | "login_refused" | "server_unsupported" | "provider_unavailable" | "account_exists" | "account_removing" | "confirmation_required" | "formatted_view_refused" | "mail_missing" | "move_already_undone" | "no_conversation" | "mail_sent" | "unknown_tag" | "attachment_not_found" | "attachment_too_large" | "attachment_not_downloadable" | "internal";
         ErrorDetail: {
             code: components["schemas"]["ErrorCode"];
             /** @description Human-readable, English; not meant to be parsed. */
@@ -1812,6 +1911,12 @@ export interface components {
         MuteMailRequest: {
             /** @description `false` unmutes the conversation. */
             muted: boolean;
+        };
+        NewAttachmentLinkDto: {
+            /** @description The `id` of a file of the list. */
+            attachment_id: string;
+            /** @description The user accepted the warning about the file. */
+            confirmed?: boolean;
         };
         /** @description A one-time pairing code, to show to the person pairing a new device. */
         PairingCodeDto: {
@@ -2555,6 +2660,36 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
+            };
+        };
+    };
+    download_attachment: {
+        parameters: {
+            query: {
+                /** @description The token of the link */
+                t: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The file, to be saved under the name of `Content-Disposition` */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description Unknown or expired token, revoked device, or a mail that became dangerous since, unless the warning confirmed for the link was that one; the body is empty */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -4046,6 +4181,182 @@ export interface operations {
             };
             /** @description Internal error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    create_attachment_link: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mail id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NewAttachmentLinkDto"];
+            };
+        };
+        responses: {
+            /** @description The link */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttachmentLinkDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unknown mail, or one whose account is being removed (`not_found`); the mail has no such file (`attachment_not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Its mailbox no longer has the mail (`mail_missing`); the file is a link to one kept elsewhere (`attachment_not_downloadable`); it has a warning and `confirmed` is not true (`confirmation_required`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The file is over 50 MB, or the mail too large to be read whole where it must be (`attachment_too_large`); or the body too large (`payload_too_large`) */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body is not JSON */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Malformed body */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The mailbox cannot be reached, refuses, must be reconnected, or took more than 2 minutes to list the files or to give the file (`provider_unavailable`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_attachments: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mail id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The files */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttachmentDto"][];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unknown mail, or one whose account is being removed; an id that is not a number */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Its mailbox no longer has the mail (`mail_missing`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The mail is too large to be read whole, where it must be to tell its files (`attachment_too_large`) */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The mailbox cannot be reached, refuses, must be reconnected, or took more than 2 minutes (`provider_unavailable`) */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

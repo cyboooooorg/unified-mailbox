@@ -2,10 +2,11 @@ mod common;
 
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::http::Response;
 use chrono::TimeDelta;
-use common::{HtmlMailbox, harness, html_mailbox, json, pair, send, send_auth, send_with, text};
+use common::{
+    HtmlMailbox, assert_refused, harness, headers, html_mailbox, json, pair, send, send_auth,
+    send_with, text,
+};
 use domain::{EmailAddress, ImageKind, ImageSize};
 use http_body_util::BodyExt;
 use ports::{MailProviderError, RemoteImage};
@@ -86,17 +87,6 @@ async fn images_load_at_once_when_the_sender_is_trusted_and_authenticated() {
     }
 }
 
-fn headers(res: &Response<Body>) -> Vec<(&str, &str)> {
-    let mut headers: Vec<(&str, &str)> = res
-        .headers()
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.to_str().unwrap()))
-        .filter(|(name, _)| *name != "content-length")
-        .collect();
-    headers.sort_unstable();
-    headers
-}
-
 /// The whole list: a header added or changed is a decision to take here.
 #[tokio::test]
 async fn the_document_has_the_headers_of_the_design() {
@@ -163,18 +153,6 @@ async fn the_document_holds_the_sanitized_mail_between_our_tags() {
         body,
         "<p>Hello <a title=\"https://real.test/a\">you</a></p><img alt=\"Sale\"></body></html>"
     );
-}
-
-/// An empty 404, the same whatever the reason.
-async fn assert_refused(res: Response<Body>, case: &str) {
-    assert_eq!(res.status(), 404, "{case}");
-    let headers: Vec<_> = res.headers().keys().map(|name| name.as_str()).collect();
-    assert_eq!(
-        headers,
-        ["cache-control", "x-content-type-options", "content-length"],
-        "{case}"
-    );
-    assert_eq!(text(res).await, "", "{case}");
 }
 
 #[tokio::test]

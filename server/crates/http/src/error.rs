@@ -39,7 +39,8 @@ pub enum ErrorCode {
     AccountExists,
     /// The account with that address is being removed: try again once it is.
     AccountRemoving,
-    /// Going active needs `confirm: true`.
+    /// Going active needs `confirm: true`; a link to a file that has a
+    /// warning needs `confirmed: true`.
     ConfirmationRequired,
     /// The mail may only be shown as text.
     FormattedViewRefused,
@@ -53,6 +54,12 @@ pub enum ErrorCode {
     MailSent,
     /// No tag has that key; or none was asked for, and the mail had one.
     UnknownTag,
+    /// The mail has no such file.
+    AttachmentNotFound,
+    /// The file is over 50 MB.
+    AttachmentTooLarge,
+    /// The file is a link to one kept elsewhere: open it in its mailbox.
+    AttachmentNotDownloadable,
     Internal,
 }
 
@@ -62,9 +69,11 @@ impl ErrorCode {
             ErrorCode::InvalidPairingCode => StatusCode::BAD_REQUEST,
             ErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
             ErrorCode::FormattedViewRefused => StatusCode::FORBIDDEN,
-            ErrorCode::NotFound => StatusCode::NOT_FOUND,
+            ErrorCode::NotFound | ErrorCode::AttachmentNotFound => StatusCode::NOT_FOUND,
             ErrorCode::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
-            ErrorCode::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::PayloadTooLarge | ErrorCode::AttachmentTooLarge => {
+                StatusCode::PAYLOAD_TOO_LARGE
+            }
             ErrorCode::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ErrorCode::InvalidRequest
             | ErrorCode::ProviderNotConfigured
@@ -84,7 +93,8 @@ impl ErrorCode {
             | ErrorCode::MailMissing
             | ErrorCode::MoveAlreadyUndone
             | ErrorCode::NoConversation
-            | ErrorCode::MailSent => StatusCode::CONFLICT,
+            | ErrorCode::MailSent
+            | ErrorCode::AttachmentNotDownloadable => StatusCode::CONFLICT,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -338,6 +348,40 @@ impl From<application::OpenViewError> for ApiError {
             E::Unavailable => ApiError::new(
                 ErrorCode::ProviderUnavailable,
                 "the mailbox cannot be reached, refuses or must be reconnected",
+            ),
+            E::Repository(e) => e.into(),
+        }
+    }
+}
+
+impl From<application::AttachmentError> for ApiError {
+    fn from(err: application::AttachmentError) -> ApiError {
+        use application::AttachmentError as E;
+        match err {
+            E::NotFound => ApiError::new(ErrorCode::NotFound, "mail not found"),
+            E::Missing => ApiError::new(
+                ErrorCode::MailMissing,
+                "the mailbox no longer has this mail",
+            ),
+            E::UnknownAttachment => {
+                ApiError::new(ErrorCode::AttachmentNotFound, "the mail has no such file")
+            }
+            E::CloudLink => ApiError::new(
+                ErrorCode::AttachmentNotDownloadable,
+                "this file is a link to one kept elsewhere",
+            ),
+            E::TooLarge => ApiError::new(ErrorCode::AttachmentTooLarge, "the file is too large"),
+            E::ConfirmationRequired(_) => ApiError::new(
+                ErrorCode::ConfirmationRequired,
+                "downloading this file needs a confirmation",
+            ),
+            E::Unavailable => ApiError::new(
+                ErrorCode::ProviderUnavailable,
+                "the mailbox cannot be reached, is too slow or must be reconnected",
+            ),
+            E::Refused => ApiError::new(
+                ErrorCode::ProviderUnavailable,
+                "the mailbox refused to give it",
             ),
             E::Repository(e) => e.into(),
         }

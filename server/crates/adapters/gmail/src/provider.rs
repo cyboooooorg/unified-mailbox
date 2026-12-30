@@ -1,18 +1,18 @@
 //! `MailConnector` and the read side of `MailProvider` for Gmail.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, FolderPath, Inventoried, InventoryComplete, Located, Location, MessageKey, Move,
-    ProviderMailId, TagKey,
+    AccountId, AttachmentId, FolderPath, Inventoried, InventoryComplete, Located, Location,
+    MessageKey, Move, ProviderMailId, TagKey,
 };
 use ports::{
-    CredentialsSink, FetchedMail, InlineImages, Inventory, ListScope, Listed, Listing, LockWritten,
-    LockedIds, MailConnector, MailHtml, MailProvider, MailProviderError, ProviderCredentials,
-    Tagged,
+    AttachmentContent, CredentialsSink, FetchedMail, InlineImages, Inventory, ListScope, Listed,
+    ListedAttachment, Listing, LockWritten, LockedIds, MailConnector, MailHtml, MailProvider,
+    MailProviderError, ProviderCredentials, Tagged,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -42,6 +42,26 @@ const BATCH_LIMIT: usize = 1_000;
 /// mail, and the history pass would read them as archived mail.
 const INVENTORY_QUERY: &str = "-in:drafts -in:chats";
 const MESSAGES_PATH: &str = "gmail/v1/users/me/messages";
+/// What Gmail puts around the base64 of a part it gives apart, and more.
+const PART_ENVELOPE_BYTES: usize = 64 * 1024;
+
+/// The base64url `data` of an `attachments.get` answer.
+fn data_of(mut answer: Value) -> Result<String, MailProviderError> {
+    match answer.get_mut("data").map(Value::take) {
+        Some(Value::String(data)) => Ok(data),
+        _ => Err(unreadable()),
+    }
+}
+
+/// The content of a file from its base64url `data`.
+fn decoded(data: &str, max: usize) -> Result<AttachmentContent, MailProviderError> {
+    let bytes = message::bytes_of(data).ok_or_else(unreadable)?;
+    Ok(if bytes.len() > max {
+        AttachmentContent::TooLarge
+    } else {
+        AttachmentContent::Bytes(bytes)
+    })
+}
 
 /// The ids go into URL paths: Gmail's are hexadecimal, anything else is
 /// no mail of this mailbox.
@@ -122,25 +142,87 @@ impl GmailProvider {
         self.api.send(self.account, &self.grant, request).await
     }
 
+    /// The mail as `messages.get?format=full` gives it.
+    async fn full_message(&self, message: &str) -> Result<Value, MailProviderError> {
+        let mut request = RequestSpec::get(format!("{MESSAGES_PATH}/{message}"));
+        request.query.push(("format".into(), "full".into()));
+        self.send(request).await
+    }
+
+    /// The text of each HTML part that makes the body of the mail of
+    /// `parts`, those Gmail gives apart included, and whether all of them
+    /// were read.
+    async fn html_texts(
+        &self,
+        message: &str,
+        parts: &[&Value],
+    ) -> Result<(Vec<String>, bool), MailProviderError> {
+        let mut texts = Vec::new();
+        let (mut requests, mut all_read) = (0, true);
+        for part in message::html_parts(parts) {
+            // Gmail gives a large HTML part apart, with no `data`: seen on
+            // the real service at 1.5 MB.
+            let text = match message::content_of(part) {
+                Some(Content::Here(data)) => message::text_of(part, data),
+                Some(Content::Apart(attachment)) if requests < HTML_REQUESTS_MAX => {
+                    requests += 1;
+                    match self.part_data(message, attachment, true).await {
+                        Ok(data) => message::text_of(part, &data),
+                        // The part is gone or unreadable, not the mail.
+                        Err(MailProviderError::NotFound) => None,
+                        Err(error) if error == unreadable() => None,
+                        Err(error) => return Err(error),
+                    }
+                }
+                Some(Content::Apart(_)) => None,
+                None => continue,
+            };
+            all_read &= text.is_some();
+            texts.extend(text);
+        }
+        Ok((texts, all_read))
+    }
+
+    /// The `Content-ID`s of `parts` that the HTML of the mail refers to.
+    /// None when the HTML cannot be read: only a refused credential fails.
+    async fn referred_by_html(
+        &self,
+        message: &str,
+        parts: &[&Value],
+        cids: &[String],
+    ) -> Result<BTreeSet<String>, MailProviderError> {
+        match self.html_texts(message, parts).await {
+            Ok((texts, _)) => {
+                let mut html = texts.join("\n");
+                ports::cut_html(&mut html);
+                Ok(domain::referred_cids(&html, cids))
+            }
+            Err(error @ MailProviderError::Reconnect { .. }) => Err(error),
+            Err(_) => Ok(BTreeSet::new()),
+        }
+    }
+
+    /// The path of a part Gmail gives apart, when `attachment` is an id of
+    /// Gmail's: it goes into the URL, as a message id does.
+    fn part_path(message: &str, attachment: &str) -> Result<String, MailProviderError> {
+        let id = ProviderMailId::new(attachment).map_err(|_| unreadable())?;
+        let attachment = path_id(&id).map_err(|_| unreadable())?;
+        Ok(format!(
+            "{MESSAGES_PATH}/{message}/attachments/{attachment}"
+        ))
+    }
+
     /// The content of a part Gmail gives apart, as base64url. With `retry`
     /// false, a single attempt that waits for nothing: an image's.
-    async fn attachment(
+    async fn part_data(
         &self,
         message: &str,
         attachment: &str,
         retry: bool,
     ) -> Result<String, MailProviderError> {
-        // It goes into the URL path, as a message id does.
-        let id = ProviderMailId::new(attachment).map_err(|_| unreadable())?;
-        let attachment = path_id(&id).map_err(|_| unreadable())?;
-        let path = format!("{MESSAGES_PATH}/{message}/attachments/{attachment}");
-        let mut request = RequestSpec::get(path);
+        let mut request = RequestSpec::get(Self::part_path(message, attachment)?);
         request.idempotent = retry;
-        let mut value = self.send(request).await?;
-        match value.get_mut("data").map(Value::take) {
-            Some(Value::String(data)) => Ok(data),
-            _ => Err(unreadable()),
-        }
+        data_of(self.send(request).await?)
     }
 
     /// Reads into `images` those Gmail gives apart, each a `(Content-ID,
@@ -155,7 +237,7 @@ impl GmailProvider {
             if !images.may_request(&cid, size) {
                 continue;
             }
-            match self.attachment(message, attachment, false).await {
+            match self.part_data(message, attachment, false).await {
                 Ok(data) => {
                     if let Some(bytes) = message::bytes_of(&data) {
                         images.add(&cid, bytes);
@@ -404,34 +486,10 @@ impl MailProvider for GmailProvider {
 
     async fn fetch_html(&self, id: &ProviderMailId) -> Result<Option<MailHtml>, MailProviderError> {
         let id_text = path_id(id)?;
-        let mut request = RequestSpec::get(format!("{MESSAGES_PATH}/{id_text}"));
-        request.query.push(("format".into(), "full".into()));
-        let value = self.send(request).await?;
+        let value = self.full_message(id_text).await?;
         let parts = message::parts_of(value.get("payload").ok_or_else(unreadable)?);
 
-        let mut texts = Vec::new();
-        let (mut requests, mut all_read) = (0, true);
-        for part in message::html_parts(&parts) {
-            // Gmail gives a large HTML part apart, with no `data`: seen on
-            // the real service at 1.5 MB.
-            let text = match message::content_of(part) {
-                Some(Content::Here(data)) => message::text_of(part, data),
-                Some(Content::Apart(attachment)) if requests < HTML_REQUESTS_MAX => {
-                    requests += 1;
-                    match self.attachment(id_text, attachment, true).await {
-                        Ok(data) => message::text_of(part, &data),
-                        // The part is gone or unreadable, not the mail.
-                        Err(MailProviderError::NotFound) => None,
-                        Err(error) if error == unreadable() => None,
-                        Err(error) => return Err(error),
-                    }
-                }
-                Some(Content::Apart(_)) => None,
-                None => continue,
-            };
-            all_read &= text.is_some();
-            texts.extend(text);
-        }
+        let (texts, all_read) = self.html_texts(id_text, &parts).await?;
         if texts.is_empty() {
             return Ok(None);
         }
@@ -473,6 +531,75 @@ impl MailProvider for GmailProvider {
             images: images.into_vec(),
             complete,
         }))
+    }
+
+    /// The HTML is read only when a file has a `Content-ID`.
+    async fn attachments(
+        &self,
+        id: &ProviderMailId,
+    ) -> Result<Vec<ListedAttachment>, MailProviderError> {
+        let id_text = path_id(id)?;
+        let value = self.full_message(id_text).await?;
+        let parts = message::parts_of(value.get("payload").ok_or_else(unreadable)?);
+        let files: Vec<(&Value, Option<String>)> = parts
+            .iter()
+            .filter(|part| message::is_file(part))
+            .map(|&part| (part, message::content_id_of(part)))
+            .collect();
+        let cids: Vec<String> = files.iter().filter_map(|(_, cid)| cid.clone()).collect();
+        let referred = if cids.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.referred_by_html(id_text, &parts, &cids).await?
+        };
+        files
+            .into_iter()
+            .map(|(part, cid)| {
+                let in_html = cid.is_some_and(|cid| referred.contains(&cid));
+                message::listed(part, in_html)
+            })
+            .collect()
+    }
+
+    /// The mail is read again: Gmail's `attachmentId` changes at each read.
+    async fn attachment(
+        &self,
+        id: &ProviderMailId,
+        attachment: &AttachmentId,
+        max: usize,
+    ) -> Result<AttachmentContent, MailProviderError> {
+        let id_text = path_id(id)?;
+        let value = self.full_message(id_text).await?;
+        let parts = message::parts_of(value.get("payload").ok_or_else(unreadable)?);
+        let Some(part) = parts.into_iter().find(|part| {
+            message::is_file(part) && message::file_id_of(part) == attachment.as_str()
+        }) else {
+            return Ok(AttachmentContent::Gone);
+        };
+        match message::content_of(part) {
+            Some(Content::Here(data)) => decoded(data, max),
+            Some(Content::Apart(apart)) => {
+                let request = RequestSpec::get(Self::part_path(id_text, apart)?);
+                // Four characters of base64 for three bytes.
+                let cut = max
+                    .saturating_add(max / 3)
+                    .saturating_add(PART_ENVELOPE_BYTES);
+                let answer = self
+                    .api
+                    .download(self.account, &self.grant, request, cut)
+                    .await;
+                match answer {
+                    Ok(Some(answer)) => decoded(&data_of(answer)?, max),
+                    Ok(None) => Ok(AttachmentContent::TooLarge),
+                    // The mail was there a moment ago.
+                    Err(MailProviderError::NotFound) => Ok(AttachmentContent::Gone),
+                    Err(error) => Err(error),
+                }
+            }
+            // An empty file has neither.
+            None if message::size_of(part) == 0 => Ok(AttachmentContent::Bytes(Vec::new())),
+            None => Err(unreadable()),
+        }
     }
 
     // A Gmail id never changes, so the key is not needed.

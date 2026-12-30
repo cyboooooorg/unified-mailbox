@@ -1,20 +1,23 @@
 //! `MailProvider` over one IMAP connection.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
-    AccountId, FolderPath, Inventoried, InventoryComplete, Located, Location, MessageKey, Move,
-    ProviderMailId, TagKey,
+    ATTACHMENT_MAX_BYTES, AccountId, AttachmentId, FolderPath, HtmlPart, Inventoried,
+    InventoryComplete, Located, Location, MessageKey, Move, ProviderMailId, TagKey,
 };
+use mail_parser::Encoding;
 use ports::{
-    FetchedMail, HTML_MAX_BYTES, Inventory, ListScope, Listed, Listing, LockWritten, LockedIds,
-    MailHtml, MailProvider, MailProviderError, ProviderCredentials, Tagged,
+    AttachmentContent, FetchedMail, HTML_MAX_BYTES, Inventory, ListScope, Listed, ListedAttachment,
+    Listing, LockWritten, LockedIds, MailHtml, MailProvider, MailProviderError,
+    ProviderCredentials, Tagged,
 };
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, MutexGuard, OwnedSemaphorePermit};
 use tokio::time::Instant;
 
 use crate::connection::{
@@ -24,6 +27,7 @@ use crate::error::{failed, is_temporary_refusal, rejected, unavailable};
 use crate::folders::{Folders, Place, ToolLabel};
 use crate::message::{self, Envelope};
 use crate::settings::ImapSettings;
+use crate::structure::{self, Part};
 use crate::tags::{self, ToolTag};
 use crate::{Shared, headers, index, login_refused};
 
@@ -36,6 +40,41 @@ const INVENTORY_ROUNDS: usize = 5;
 
 /// How much of a mail is read. Its text comes before its attachments.
 const FETCH_BYTES: usize = 2 * 1024 * 1024;
+
+/// How many HTML parts are read to know the images they show: each takes a
+/// command. A mail has one, rarely a few.
+const HTML_SECTIONS: usize = 10;
+
+/// How much of a message is read when its files come from it: the largest
+/// file in base64, the rest of the mail, and one byte that tells a cut.
+pub(crate) const WHOLE_BYTES: usize =
+    structure::most_encoded(ATTACHMENT_MAX_BYTES, Encoding::Base64) + 4 * 1024 * 1024 + 1;
+
+/// Whether the server refused to give what was asked, or gave it in a way
+/// that cannot be read. A lost connection is neither.
+fn is_unreadable(error: &MailProviderError) -> bool {
+    match error {
+        MailProviderError::Unavailable { detail, .. } => detail == "imap_no",
+        MailProviderError::Failed { detail } => {
+            detail == "imap_bad" || detail == "imap_response_unreadable"
+        }
+        _ => is_forbidden(error),
+    }
+}
+
+/// What the files of a mail are read from.
+struct Files {
+    parts: Vec<Part>,
+    /// The message, when the parts were read from it rather than from its
+    /// `BODYSTRUCTURE`.
+    message: Option<Vec<u8>>,
+    /// The turn held as long as the message is.
+    _turn: Option<OwnedSemaphorePermit>,
+}
+
+/// The turn of a call to read a message whole. A call waits for it without
+/// its connection, which others need: it is made again with the turn.
+type WholeTurn = Option<OwnedSemaphorePermit>;
 
 /// How long the folders and the labels read are taken as current.
 const FRESH: Duration = Duration::from_secs(60);
@@ -234,6 +273,23 @@ macro_rules! work {
             slot.connection = Some((connection, Instant::now()));
         }
         result
+    }};
+}
+
+/// [`work!`] for a call that may read a message whole: it gives `None` when
+/// it has no turn to, and runs again once it has one. The connection is
+/// given back meanwhile.
+macro_rules! work_in_turn {
+    ($provider:expr, $work:ident, $turn:ident => $call:expr) => {{
+        let mut $turn = None;
+        loop {
+            if let Some(done) = work!($provider, $work => $call)? {
+                break Ok(done);
+            }
+            let turns = $provider.shared.whole_reads.clone();
+            // The semaphore is never closed.
+            $turn = turns.acquire_owned().await.ok();
+        }
     }};
 }
 
@@ -445,6 +501,208 @@ impl Work<'_> {
         Ok(message::html(raw).map(|mut mail| {
             mail.complete &= whole;
             mail
+        }))
+    }
+
+    /// The parts of the mail `id`: from its `BODYSTRUCTURE`, or from the
+    /// whole message behind Bridge, which writes that answer wrong, and for
+    /// a structure that cannot be read.
+    ///
+    /// `None` when the message must be read whole and no turn is free.
+    async fn files(
+        &mut self,
+        id: &Uid<'_>,
+        turn: &mut WholeTurn,
+    ) -> Result<Option<Files>, MailProviderError> {
+        self.open(id).await?;
+        if !self.connection.bridge {
+            match self.structure(id).await {
+                Err(error) if error == failed("imap_response_unreadable") => {
+                    // An answer that cannot be parsed costs the connection.
+                    if self.connection.broken {
+                        self.connection = self.provider.connect(&mut self.slot).await?;
+                        self.open(id).await?;
+                    }
+                }
+                parts => {
+                    return Ok(Some(Files {
+                        parts: parts?,
+                        message: None,
+                        _turn: None,
+                    }));
+                }
+            }
+        }
+        let free = || self.provider.shared.whole_reads.clone().try_acquire_owned();
+        let Some(turn) = turn.take().or_else(|| free().ok()) else {
+            return Ok(None);
+        };
+        self.whole(id, turn).await.map(Some)
+    }
+
+    /// The parts of the mail `id` of the open folder, from its message.
+    async fn whole(
+        &mut self,
+        id: &Uid<'_>,
+        turn: OwnedSemaphorePermit,
+    ) -> Result<Files, MailProviderError> {
+        self.one(id, "(UID FLAGS)").await?;
+        let most = self.provider.shared.whole_bytes;
+        let message = self.section(id, "", most).await?;
+        let message = message.ok_or_else(|| failed("imap_response_unreadable"))?;
+        if message.len() >= most {
+            return Err(MailProviderError::TooLarge);
+        }
+        Ok(Files {
+            parts: structure::of_message(&message),
+            message: Some(message),
+            _turn: Some(turn),
+        })
+    }
+
+    async fn structure(&mut self, id: &Uid<'_>) -> Result<Vec<Part>, MailProviderError> {
+        let mail = self.one(id, "(UID FLAGS BODYSTRUCTURE)").await?;
+        // Also when the parser skipped a structure it cannot read.
+        mail.structure
+            .ok_or_else(|| failed("imap_response_unreadable"))
+    }
+
+    /// The section `section` of the mail, or the whole message when it is
+    /// empty: its first `most` bytes at most, left unread.
+    async fn section(
+        &mut self,
+        id: &Uid<'_>,
+        section: &str,
+        most: usize,
+    ) -> Result<Option<Vec<u8>>, MailProviderError> {
+        let items = format!("(UID FLAGS BODY.PEEK[{section}]<0.{most}>)");
+        let mail = self.connection.fetch_content(id.uid, &items).await?;
+        Ok(mail.ok_or(MailProviderError::NotFound)?.content)
+    }
+
+    /// The `Content-ID`s of `parts` that the HTML of the mail refers to.
+    async fn referred(
+        &mut self,
+        id: &Uid<'_>,
+        mail: &Files,
+    ) -> Result<BTreeSet<String>, MailProviderError> {
+        let parts = &mail.parts;
+        let candidates = parts.iter().filter(|part| part.mime == "text/html");
+        let body = domain::html_body(candidates.map(|part| HtmlPart {
+            part,
+            attachment: part.attachment,
+            named: part.name.is_some(),
+        }));
+        let mut texts = Vec::new();
+        let mut left = HTML_MAX_BYTES;
+        for part in body.into_iter().take(HTML_SECTIONS) {
+            if left == 0 {
+                break;
+            }
+            let raw = match &mail.message {
+                Some(message) => message.get(part.range.clone()).map(|raw| {
+                    let raw = &raw[..raw.len().min(left)];
+                    Cow::Borrowed(raw)
+                }),
+                None => match self.section(id, &part.section, left).await {
+                    Ok(raw) => raw.map(Cow::Owned),
+                    // The images are then listed as files.
+                    Err(error) if is_unreadable(&error) => return Ok(BTreeSet::new()),
+                    Err(error) => return Err(error),
+                },
+            };
+            let Some(raw) = raw else {
+                continue;
+            };
+            left = left.saturating_sub(raw.len());
+            texts.extend(part.text(&raw));
+        }
+        let cids: Vec<String> = parts
+            .iter()
+            .filter_map(|part| part.content_id.clone())
+            .collect();
+        Ok(domain::referred_cids(&texts.join("\n"), &cids))
+    }
+
+    async fn attachments(
+        &mut self,
+        id: &ProviderMailId,
+        turn: &mut WholeTurn,
+    ) -> Result<Option<Vec<ListedAttachment>>, MailProviderError> {
+        let uid = Uid::parse(id)?;
+        let Some(mail) = self.files(&uid, turn).await? else {
+            return Ok(None);
+        };
+        let shows_an_image = |part: &Part| {
+            part.is_file() && part.mime.starts_with("image/") && part.content_id.is_some()
+        };
+        let referred = match mail.parts.iter().any(shows_an_image) {
+            true => self.referred(&uid, &mail).await?,
+            false => BTreeSet::new(),
+        };
+        let files = mail.parts.into_iter().filter(Part::is_file);
+        let listed = files
+            .filter_map(|part| {
+                Some(ListedAttachment {
+                    // Longer than an identifier only past hundreds of levels.
+                    id: AttachmentId::new(part.section.as_str()).ok()?,
+                    size: Some(part.size()),
+                    in_html: part
+                        .content_id
+                        .as_ref()
+                        .is_some_and(|cid| referred.contains(cid)),
+                    cloud_link: false,
+                    name: part.name,
+                    mime: part.mime,
+                })
+            })
+            .collect();
+        Ok(Some(listed))
+    }
+
+    async fn attachment(
+        &mut self,
+        id: &ProviderMailId,
+        attachment: &AttachmentId,
+        max: usize,
+        turn: &mut WholeTurn,
+    ) -> Result<Option<AttachmentContent>, MailProviderError> {
+        let uid = Uid::parse(id)?;
+        let Some(mail) = self.files(&uid, turn).await? else {
+            return Ok(None);
+        };
+        // A command names the section of the parts just read, never the
+        // text the client gave.
+        let Some(part) = mail
+            .parts
+            .iter()
+            .find(|part| part.is_file() && part.section == attachment.as_str())
+        else {
+            return Ok(Some(AttachmentContent::Gone));
+        };
+        let unreadable = || failed("imap_response_unreadable");
+        let raw = match &mail.message {
+            Some(message) => Cow::Borrowed(message.get(part.range.clone()).ok_or_else(unreadable)?),
+            None => {
+                // One byte more than the content may take tells a section cut.
+                let most = structure::most_encoded(max, part.encoding).saturating_add(1);
+                let raw = self.section(&uid, &part.section, most).await?;
+                let raw = raw.ok_or_else(unreadable)?;
+                // Cut: what it decodes to is not the file.
+                if raw.len() >= most {
+                    return Ok(Some(AttachmentContent::TooLarge));
+                }
+                Cow::Owned(raw)
+            }
+        };
+        let decoded = match part.encoding.decode(&raw) {
+            Cow::Owned(decoded) => Some(decoded),
+            Cow::Borrowed(_) => None,
+        };
+        let bytes = decoded.unwrap_or_else(|| raw.into_owned());
+        Ok(Some(match bytes.len() > max {
+            true => AttachmentContent::TooLarge,
+            false => AttachmentContent::Bytes(bytes),
         }))
     }
 
@@ -1127,6 +1385,22 @@ impl MailProvider for ImapProvider {
 
     async fn fetch_html(&self, id: &ProviderMailId) -> Result<Option<MailHtml>, MailProviderError> {
         work!(self, work => work.fetch_html(id))
+    }
+
+    async fn attachments(
+        &self,
+        id: &ProviderMailId,
+    ) -> Result<Vec<ListedAttachment>, MailProviderError> {
+        work_in_turn!(self, work, turn => work.attachments(id, &mut turn))
+    }
+
+    async fn attachment(
+        &self,
+        id: &ProviderMailId,
+        attachment: &AttachmentId,
+        max: usize,
+    ) -> Result<AttachmentContent, MailProviderError> {
+        work_in_turn!(self, work, turn => work.attachment(id, attachment, max, &mut turn))
     }
 
     async fn locate(

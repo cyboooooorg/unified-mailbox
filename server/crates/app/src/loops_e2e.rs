@@ -127,6 +127,20 @@ impl MailProvider for Gated {
     async fn tagged(&self, keys: &[TagKey]) -> Result<ports::Tagged, MailProviderError> {
         self.inner.tagged(keys).await
     }
+    async fn attachments(
+        &self,
+        id: &ProviderMailId,
+    ) -> Result<Vec<ports::ListedAttachment>, MailProviderError> {
+        self.inner.attachments(id).await
+    }
+    async fn attachment(
+        &self,
+        id: &ProviderMailId,
+        attachment: &domain::AttachmentId,
+        max: usize,
+    ) -> Result<ports::AttachmentContent, MailProviderError> {
+        self.inner.attachment(id, attachment, max).await
+    }
     async fn locate(
         &self,
         id: &ProviderMailId,
@@ -239,6 +253,7 @@ async fn env(accounts: usize) -> Env {
         sanitizer: std::sync::Arc::new(application::testing::PlainSanitizer),
         remote_images: application::testing::FakeRemoteImages::new(),
         views: Default::default(),
+        attachments: Default::default(),
         default_mode: Mode::DryRun,
         follow_up: domain::FollowUpPolicy::default(),
         spam_policy: application::testing::spam_policy(),

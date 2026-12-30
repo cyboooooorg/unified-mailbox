@@ -228,6 +228,7 @@ async fn main() -> ExitCode {
         sanitizer: Arc::new(mail_html::HtmlSanitizer::new()),
         remote_images,
         views: Default::default(),
+        attachments: Default::default(),
         default_mode,
         follow_up: config.follow_up,
         spam_policy: config.spam.clone(),
@@ -394,6 +395,7 @@ async fn serve(
     let retry = tokio::spawn(retry_job_ends(deps.clone(), JOB_ENDS_RETRY));
     let purge = tokio::spawn(purge_audit_daily(deps.clone(), AUDIT_PURGE_PERIOD));
     let announce = tokio::spawn(mail_events::announce(mails_changed, deps.events.clone()));
+    let drop_links = tokio::spawn(drop_expired_links(deps.clone(), LINKS_PERIOD));
     let app = http_api::router_with_client(
         http_api::AppState::new(deps.clone(), shutdown_rx),
         config.client_dir.clone().map(http_api::ClientDir::new),
@@ -405,6 +407,7 @@ async fn serve(
         })
         .await;
     purge.abort();
+    drop_links.abort();
     // The streams are closed: nobody is left to hear of a change.
     announce.abort();
     // Not aborted: each loop ends its wait, or gives the cycle or round
@@ -488,6 +491,20 @@ async fn retry_job_ends(deps: Deps, period: Duration) {
     loop {
         ticks.tick().await;
         flush.execute().await;
+    }
+}
+
+/// How often [`drop_expired_links`] frees the files whose link has ended.
+const LINKS_PERIOD: Duration = Duration::from_secs(30);
+
+/// Frees the files of mails whose link has ended, every `period`, until the
+/// task is aborted: a file does not wait in memory for the next request.
+async fn drop_expired_links(deps: Deps, period: Duration) {
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        deps.attachments.drop_expired(deps.clock.now());
     }
 }
 
@@ -744,6 +761,7 @@ mod tests {
             sanitizer: std::sync::Arc::new(application::testing::PlainSanitizer),
             remote_images: application::testing::FakeRemoteImages::new(),
             views: Default::default(),
+            attachments: Default::default(),
             default_mode: domain::Mode::DryRun,
             follow_up: domain::FollowUpPolicy::default(),
             spam_policy: application::testing::spam_policy(),
@@ -800,6 +818,29 @@ mod tests {
         assert_eq!(status_in_store(&jobs, id).await, JobStatus::Succeeded);
         assert!(deps.job_ends.is_empty());
         retry.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_file_leaves_the_memory_at_the_next_period() {
+        let (mut deps, _jobs) = job_deps();
+        let now = deps.clock.now();
+        let clock = Arc::new(FixedClock::new(now));
+        deps.clock = clock.clone();
+        let file = deps.attachments.keep_for_test(now);
+        let dropping = tokio::spawn(drop_expired_links(deps, LINKS_PERIOD));
+
+        settle().await;
+        clock.advance(chrono::TimeDelta::minutes(5));
+        // Thirty seconds, as written here: a longer period keeps the file
+        // in memory past its link.
+        tokio::time::advance(Duration::from_millis(29_999)).await;
+        settle().await;
+        assert!(file.upgrade().is_some());
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        settle().await;
+        assert!(file.upgrade().is_none());
+        dropping.abort();
     }
 
     #[tokio::test(start_paused = true)]

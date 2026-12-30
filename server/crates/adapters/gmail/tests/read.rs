@@ -11,9 +11,15 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{TimeZone, Utc};
 use common::*;
-use domain::{AccountId, FolderPath, ImageKind, Located, Location, MessageKey, ProviderMailId};
+use domain::{
+    AccountId, AttachmentId, DeclaredSize, FolderPath, ImageKind, Located, Location, MessageKey,
+    ProviderMailId,
+};
 use gmail::GmailConnector;
-use ports::{InlineImage, ListScope, MailConnector, MailHtml, MailProvider, MailProviderError};
+use ports::{
+    AttachmentContent, InlineImage, ListScope, ListedAttachment, MailConnector, MailHtml,
+    MailProvider, MailProviderError,
+};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path, path_regex, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1732,6 +1738,25 @@ fn attachment(bytes: &[u8]) -> ResponseTemplate {
     )
 }
 
+/// The provider of `env` when an answer about an attachment does not end:
+/// chunks of `sent` bytes, then nothing. Its mail `m1` is only the file.
+async fn endless_attachment(env: &Env, sent: &'static [usize]) -> Arc<dyn MailProvider> {
+    let payload = named(at_part(apart("application/pdf", "a1", 4), ""), "a.pdf");
+    let message = json!({"id": "m1", "payload": payload}).to_string();
+    mount_token(&env.server).await;
+    let mut to_endless = config(&env.server);
+    to_endless.api_base = endless_server("/attachments/", sent, message);
+    GmailConnector::new(to_endless, env.clock.clone())
+        .unwrap()
+        .open(
+            AccountId::new(1),
+            credentials(),
+            Arc::new(RecordingSink::new()),
+        )
+        .await
+        .unwrap()
+}
+
 /// A mailbox whose mail `m1` has `payload`.
 async fn html_mailbox(payload: Value) -> (Env, Arc<dyn MailProvider>) {
     let env = env().await;
@@ -2157,4 +2182,378 @@ async fn fetch_html_fails_when_an_html_part_meets_an_outage_or_a_refusal() {
         };
         assert!(expected, "{status}: {err:?}");
     }
+}
+
+// --- the files of a mail ----------------------------------------------------
+
+/// `part` as the part `id` of its mail.
+fn at_part(mut part: Value, id: &str) -> Value {
+    part["partId"] = json!(id);
+    part
+}
+
+fn file(id: &str, name: Option<&str>, mime: &str, size: u64, in_html: bool) -> ListedAttachment {
+    ListedAttachment {
+        id: AttachmentId::new(id).unwrap(),
+        name: name.map(str::to_owned),
+        mime: mime.into(),
+        size: Some(DeclaredSize {
+            bytes: size,
+            reliable: true,
+        }),
+        in_html,
+        cloud_link: false,
+    }
+}
+
+async fn files_of(
+    provider: &Arc<dyn MailProvider>,
+) -> Result<Vec<ListedAttachment>, MailProviderError> {
+    provider
+        .attachments(&ProviderMailId::new("m1").unwrap())
+        .await
+}
+
+async fn content_of(
+    provider: &Arc<dyn MailProvider>,
+    part: &str,
+    max: usize,
+) -> Result<AttachmentContent, MailProviderError> {
+    let mail = ProviderMailId::new("m1").unwrap();
+    let id = AttachmentId::new(part).unwrap();
+    provider.attachment(&mail, &id, max).await
+}
+
+/// A mail `m1` that is only the file `part`.
+async fn file_mailbox(part: Value) -> (Env, Arc<dyn MailProvider>) {
+    html_mailbox(named(at_part(part, ""), "a.bin")).await
+}
+
+#[tokio::test]
+async fn attachments_lists_the_files_and_not_the_text() {
+    // As Gmail gives it: an attached mail has its own parts under it.
+    let attached = at_part(
+        json!({"mimeType": "message/rfc822", "filename": "devis.eml", "headers": [],
+            "body": {"size": 512, "attachmentId": "att-mail"},
+            "parts": [at_part(named(apart("application/pdf", "in", 7), "inside.pdf"), "2.0")]}),
+        "2",
+    );
+    let (env, provider) = html_mailbox(multipart(
+        "multipart/mixed",
+        vec![
+            at_part(
+                multipart(
+                    "multipart/alternative",
+                    vec![
+                        at_part(part("text/plain", b"Hi"), "0.0"),
+                        at_part(part("text/html", b"<p>Hi</p>"), "0.1"),
+                    ],
+                ),
+                "0",
+            ),
+            at_part(
+                named(apart("application/pdf", "att-pdf", 184), "facture.pdf"),
+                "1",
+            ),
+            attached,
+            at_part(part("text/calendar", b"BEGIN:VCALENDAR"), "3"),
+            at_part(
+                with_header(
+                    part("text/plain", b"notes"),
+                    "Content-Disposition",
+                    "attachment",
+                ),
+                "4",
+            ),
+        ],
+    ))
+    .await;
+
+    let files = files_of(&provider).await.unwrap();
+
+    assert_eq!(
+        files,
+        [
+            file("1", Some("facture.pdf"), "application/pdf", 184, false),
+            file("2", Some("devis.eml"), "message/rfc822", 512, false),
+            file("3", None, "text/calendar", 15, false),
+            file("4", None, "text/plain", 5, false),
+        ]
+    );
+    // The token and the mail: nothing else is asked for.
+    assert_eq!(env.server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn attachments_names_a_mail_that_is_only_a_file_root() {
+    let (_env, provider) = file_mailbox(apart("application/zip", "att-zip", 9)).await;
+
+    let files = files_of(&provider).await.unwrap();
+
+    assert_eq!(
+        files,
+        [file("root", Some("a.bin"), "application/zip", 9, false)]
+    );
+}
+
+/// A mail of two images with a `Content-ID`, the first referred to by the
+/// HTML part `html`.
+fn two_images(html: Value) -> Value {
+    multipart(
+        "multipart/related",
+        vec![
+            at_part(html, "0"),
+            at_part(with_cid(apart("image/png", "a1", 8), "in@x"), "1"),
+            at_part(with_cid(apart("image/png", "a2", 8), "out@x"), "2"),
+        ],
+    )
+}
+
+fn images(referred: bool) -> [ListedAttachment; 2] {
+    [
+        file("1", None, "image/png", 8, referred),
+        file("2", None, "image/png", 8, false),
+    ]
+}
+
+#[tokio::test]
+async fn attachments_tells_the_images_the_html_refers_to() {
+    let html = b"<img src=cid:in@x>";
+    for apart_html in [false, true] {
+        let html_part = if apart_html {
+            apart("text/html", "big", html.len())
+        } else {
+            part("text/html", html)
+        };
+        let (env, provider) = html_mailbox(two_images(html_part)).await;
+        mount_attachment(&env.server, "big", attachment(html), u64::from(apart_html)).await;
+
+        let files = files_of(&provider).await.unwrap();
+
+        assert_eq!(files, images(true), "apart: {apart_html}");
+    }
+}
+
+#[tokio::test]
+async fn attachments_refers_to_no_image_when_the_html_cannot_be_read() {
+    for status in [404, 503] {
+        let (env, provider) = html_mailbox(two_images(apart("text/html", "big", 18))).await;
+        mount_any_attachment(&env.server, ResponseTemplate::new(status)).await;
+
+        let files = files_of(&provider).await.unwrap();
+
+        assert_eq!(files, images(false), "{status}");
+    }
+}
+
+#[tokio::test]
+async fn attachments_fails_when_the_html_needs_a_reconnection() {
+    let (env, provider) = html_mailbox(two_images(apart("text/html", "big", 18))).await;
+    mount_any_attachment(&env.server, ResponseTemplate::new(401)).await;
+
+    let err = files_of(&provider).await.unwrap_err();
+
+    assert!(
+        matches!(err, MailProviderError::Reconnect { .. }),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_part_given_in_the_message_is_listed_and_read() {
+    let (env, provider) = file_mailbox(part("application/pdf", b"%PDF")).await;
+
+    let files = files_of(&provider).await.unwrap();
+    let content = content_of(&provider, "root", 4).await.unwrap();
+
+    assert_eq!(
+        files,
+        [file("root", Some("a.bin"), "application/pdf", 4, false)]
+    );
+    assert_eq!(content, AttachmentContent::Bytes(b"%PDF".to_vec()));
+    assert_eq!(attachment_requests(&env.server).await, 0);
+}
+
+#[tokio::test]
+async fn attachment_reads_with_the_id_of_a_fresh_read_of_the_mail() {
+    let env = env().await;
+    let provider = open(&env).await;
+    // Gmail gives a new attachment id at each read.
+    for id in ["first", "second"] {
+        let payload = named(at_part(apart("application/pdf", id, 4), "1"), "a.pdf");
+        let message = json!({"id": "m1", "payload": multipart("multipart/mixed", vec![payload])});
+        Mock::given(method("GET"))
+            .and(path(format!("{LIST_PATH}/m1")))
+            .and(query_param("format", "full"))
+            .respond_with(json(200, &message.to_string()))
+            .up_to_n_times(1)
+            .mount(&env.server)
+            .await;
+    }
+    mount_attachment(&env.server, "first", attachment(b"%PDF"), 0).await;
+    mount_attachment(&env.server, "second", attachment(b"%PDF"), 1).await;
+
+    files_of(&provider).await.unwrap();
+    let content = content_of(&provider, "1", 100).await.unwrap();
+
+    assert_eq!(content, AttachmentContent::Bytes(b"%PDF".to_vec()));
+}
+
+#[tokio::test]
+async fn attachment_of_a_part_that_is_no_file_of_the_mail_is_gone() {
+    let (env, provider) = html_mailbox(at_part(
+        multipart(
+            "multipart/mixed",
+            vec![
+                at_part(part("text/plain", b"Hi"), "0"),
+                at_part(named(apart("application/pdf", "a1", 4), "a.pdf"), "1"),
+            ],
+        ),
+        "",
+    ))
+    .await;
+
+    // Unknown, the text of the mail, its container.
+    for id in ["2", "0", "root"] {
+        let content = content_of(&provider, id, 100).await.unwrap();
+        assert_eq!(content, AttachmentContent::Gone, "{id}");
+    }
+    assert_eq!(attachment_requests(&env.server).await, 0);
+}
+
+#[tokio::test]
+async fn attachment_past_the_most_bytes_is_too_large() {
+    let apart_part = apart("application/pdf", "a1", 1);
+    for part in [part("application/pdf", b"%PDF-1"), apart_part] {
+        let (env, provider) = file_mailbox(part).await;
+        mount_any_attachment(&env.server, attachment(b"%PDF-1")).await;
+
+        let exact = content_of(&provider, "root", 6).await.unwrap();
+        let over = content_of(&provider, "root", 5).await.unwrap();
+
+        assert_eq!(exact, AttachmentContent::Bytes(b"%PDF-1".to_vec()));
+        assert_eq!(over, AttachmentContent::TooLarge);
+    }
+}
+
+#[tokio::test]
+async fn attachment_stops_reading_past_the_cut() {
+    // Past four thirds of `max` as base64 and 64 KiB around it, `max`
+    // being 3,000: in one chunk, or in two that are each under the cut.
+    const ONE: &[usize] = &[4_000 + 65 * 1024];
+    const TWO: &[usize] = &[40_000, 40_000];
+    for sent in [ONE, TWO] {
+        let env = env().await;
+        let provider = endless_attachment(&env, sent).await;
+
+        let read = content_of(&provider, "root", 3_000);
+        let content = tokio::time::timeout(Duration::from_secs(5), read).await;
+
+        assert_eq!(
+            content.unwrap(),
+            Ok(AttachmentContent::TooLarge),
+            "{sent:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_large_file_given_apart_at_exactly_the_most_bytes_is_whole() {
+    // Its base64 is 800,000 characters: far past `max` and 64 KiB.
+    let max = 600_000;
+    let bytes = vec![b'a'; max];
+    let (env, provider) = file_mailbox(apart("application/pdf", "a1", max)).await;
+    mount_any_attachment(&env.server, attachment(&bytes)).await;
+
+    let content = content_of(&provider, "root", max).await.unwrap();
+
+    assert_eq!(content, AttachmentContent::Bytes(bytes));
+}
+
+#[tokio::test]
+async fn a_part_without_data_nor_attachment_id_is_an_empty_file_or_unreadable() {
+    let bare = |size: usize| {
+        json!({"mimeType": "application/pdf", "filename": "", "headers": [],
+            "body": {"size": size}})
+    };
+    let (env, provider) = file_mailbox(bare(0)).await;
+    let content = content_of(&provider, "root", 100).await;
+    assert_eq!(content, Ok(AttachmentContent::Bytes(Vec::new())));
+    assert_eq!(attachment_requests(&env.server).await, 0);
+
+    let (_env, provider) = file_mailbox(bare(4)).await;
+    let err = content_of(&provider, "root", 100).await.unwrap_err();
+    assert!(matches!(err, MailProviderError::Failed { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn attachment_may_take_longer_than_another_call() {
+    let env = env().await;
+    mount_token(&env.server).await;
+    let mut short = config(&env.server);
+    short.timeout = Duration::from_secs(2);
+    let connector = GmailConnector::new(short, env.clock.clone()).unwrap();
+    let provider = connector
+        .open(
+            AccountId::new(1),
+            credentials(),
+            Arc::new(RecordingSink::new()),
+        )
+        .await
+        .unwrap();
+    let payload = named(at_part(apart("application/pdf", "a1", 4), ""), "a.pdf");
+    mount_message(&env.server, "m1", &json!({"id": "m1", "payload": payload})).await;
+    let slow = attachment(b"%PDF").set_delay(Duration::from_secs(3));
+    mount_attachment(&env.server, "a1", slow, 1).await;
+
+    let content = content_of(&provider, "root", 100).await;
+
+    assert_eq!(content, Ok(AttachmentContent::Bytes(b"%PDF".to_vec())));
+}
+
+#[tokio::test]
+async fn the_files_of_a_missing_mail_are_not_found() {
+    let env = env().await;
+    let provider = open(&env).await;
+    Mock::given(method("GET"))
+        .and(path(format!("{LIST_PATH}/m1")))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&env.server)
+        .await;
+
+    assert_eq!(files_of(&provider).await, Err(MailProviderError::NotFound));
+    let content = content_of(&provider, "1", 100).await;
+    assert_eq!(content, Err(MailProviderError::NotFound));
+    // No call for an id that is none of Gmail's.
+    let other = ProviderMailId::new("../labels").unwrap();
+    let files = provider.attachments(&other).await;
+    assert_eq!(files, Err(MailProviderError::NotFound));
+    assert_eq!(calls(&env.server, LABELS_PATH).await, 0);
+}
+
+#[tokio::test]
+async fn attachment_is_asked_for_again_after_a_rate_limit() {
+    let (env, provider) = file_mailbox(apart("application/pdf", "a1", 4)).await;
+    Mock::given(method("GET"))
+        .and(path(format!("{LIST_PATH}/m1/attachments/a1")))
+        .respond_with(ResponseTemplate::new(429))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&env.server)
+        .await;
+    mount_attachment(&env.server, "a1", attachment(b"%PDF"), 1).await;
+
+    let content = content_of(&provider, "root", 100).await;
+
+    assert_eq!(content, Ok(AttachmentContent::Bytes(b"%PDF".to_vec())));
+}
+
+#[tokio::test]
+async fn attachment_gmail_no_longer_has_is_gone() {
+    let (env, provider) = file_mailbox(apart("application/pdf", "a1", 4)).await;
+    mount_attachment(&env.server, "a1", ResponseTemplate::new(404), 1).await;
+
+    let content = content_of(&provider, "root", 100).await;
+
+    assert_eq!(content, Ok(AttachmentContent::Gone));
 }

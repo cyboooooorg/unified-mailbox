@@ -20,8 +20,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, EmailAddress, FolderPath, ImageKind, Inventoried, InventoryComplete, Located,
-    Location, MailMeta, MessageKey, Move, ProviderMailId, TagKey,
+    AccountId, AttachmentId, DeclaredSize, EmailAddress, FolderPath, ImageKind, Inventoried,
+    InventoryComplete, Located, Location, MailMeta, MessageKey, Move, ProviderMailId, TagKey,
 };
 use thiserror::Error;
 
@@ -162,12 +162,7 @@ pub struct FetchedMail {
 
 /// The most bytes of HTML kept of a mail.
 pub const HTML_MAX_BYTES: usize = 16 * 1024 * 1024;
-/// The largest inline image kept.
-pub const INLINE_IMAGE_MAX_BYTES: usize = 3_000_000;
-/// The most bytes of inline images kept of a mail.
-pub const INLINE_IMAGES_MAX_BYTES: usize = 8_000_000;
-/// The most inline images kept of a mail.
-pub const INLINE_IMAGES_MAX: usize = 50;
+pub use domain::{INLINE_IMAGE_MAX_BYTES, INLINE_IMAGES_MAX, INLINE_IMAGES_MAX_BYTES};
 
 /// The longest the inline images of one mail are read for; past it the mail
 /// is returned with those already read. An image never costs the mail.
@@ -286,6 +281,55 @@ impl InlineImages {
     }
 }
 
+/// One file of a mail, as its mailbox tells it: facts only, the rules are
+/// the application's. Untrusted data.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ListedAttachment {
+    pub id: AttachmentId,
+    /// As the mail declares it, decoded, not cleaned.
+    pub name: Option<String>,
+    pub mime: String,
+    pub size: Option<DeclaredSize>,
+    /// The HTML of the mail refers to it by `cid:`.
+    pub in_html: bool,
+    /// A link to a file kept elsewhere: it has no content.
+    pub cloud_link: bool,
+}
+
+/// Neither the name nor the type: they are the mail's.
+impl fmt::Debug for ListedAttachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ListedAttachment")
+            .field("id", &self.id)
+            .field("size", &self.size)
+            .field("in_html", &self.in_html)
+            .field("cloud_link", &self.cloud_link)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a mailbox gives for one file.
+#[derive(Clone, PartialEq, Eq)]
+pub enum AttachmentContent {
+    /// Decoded, within the limit asked for.
+    Bytes(Vec<u8>),
+    /// More bytes than asked for.
+    TooLarge,
+    /// The mail has no such file.
+    Gone,
+}
+
+/// Sizes only: the content is the mail's.
+impl fmt::Debug for AttachmentContent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bytes(bytes) => write!(f, "Bytes({})", bytes.len()),
+            Self::TooLarge => f.write_str("TooLarge"),
+            Self::Gone => f.write_str("Gone"),
+        }
+    }
+}
+
 /// An account just connected through OAuth.
 #[derive(Clone, Debug)]
 pub struct ConnectedAccount {
@@ -323,6 +367,10 @@ pub enum MailProviderError {
     /// help.
     #[error("mail provider rejected the request: {detail}")]
     Rejected { detail: String },
+    /// The mail is too large to be read whole, where it must be: retrying
+    /// will not help.
+    #[error("mail provider: the mail is too large")]
+    TooLarge,
     /// Anything else.
     #[error("mail provider failed: {detail}")]
     Failed { detail: String },
@@ -474,6 +522,25 @@ pub trait MailProvider: Send + Sync {
     /// after a rate limit or an outage no other is asked for. A
     /// refused credential or a mail gone fails the whole call.
     async fn fetch_html(&self, id: &ProviderMailId) -> Result<Option<MailHtml>, MailProviderError>;
+
+    /// The files of a mail, in its order: the parts `domain::is_file` takes,
+    /// the images of its text included. The mailbox is not changed.
+    /// `NotFound` when the mail is not there.
+    async fn attachments(
+        &self,
+        id: &ProviderMailId,
+    ) -> Result<Vec<ListedAttachment>, MailProviderError>;
+
+    /// The content of one file, by an identifier
+    /// [`attachments`](Self::attachments) gave: `TooLarge` past `max` bytes,
+    /// `Gone` when the mail has no such file. The mailbox is not changed.
+    /// `NotFound` when the mail is not there.
+    async fn attachment(
+        &self,
+        id: &ProviderMailId,
+        attachment: &AttachmentId,
+        max: usize,
+    ) -> Result<AttachmentContent, MailProviderError>;
 
     /// Where the mail is now, looked up by `id` and, on a provider where
     /// ids change (Outlook, IMAP: #27, #28), by the message `key`.
@@ -716,6 +783,21 @@ mod tests {
         let mut long = "a".repeat(HTML_MAX_BYTES - 1) + "é";
         assert!(!cut_html(&mut long));
         assert_eq!(long.len(), HTML_MAX_BYTES - 1);
+    }
+
+    #[test]
+    fn a_file_of_a_mail_never_shows_in_debug() {
+        let listed = ListedAttachment {
+            id: AttachmentId::new("2").unwrap(),
+            name: Some("secret name.pdf".into()),
+            mime: "application/secret".into(),
+            size: None,
+            in_html: false,
+            cloud_link: false,
+        };
+        assert!(!format!("{listed:?}").contains("secret"));
+        let content = AttachmentContent::Bytes(b"secret words".to_vec());
+        assert_eq!(format!("{content:?}"), "Bytes(12)");
     }
 
     #[test]

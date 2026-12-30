@@ -258,6 +258,7 @@ fn harness_full(
             sanitizer: Arc::new(mail_html::HtmlSanitizer::new()),
             remote_images: remote.clone(),
             views: Default::default(),
+            attachments: Default::default(),
             default_mode: domain::Mode::DryRun,
             follow_up: FOLLOW_UP,
             spam_policy: application::testing::spam_policy(),
@@ -559,4 +560,28 @@ impl HtmlMailbox {
         assert_eq!(res.status(), status);
         json(res).await["error"]["code"].clone()
     }
+}
+
+/// Every header of a response but its length, sorted by name.
+pub fn headers(res: &Response<Body>) -> Vec<(&str, &str)> {
+    let mut headers: Vec<(&str, &str)> = res
+        .headers()
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.to_str().unwrap()))
+        .filter(|(name, _)| *name != "content-length")
+        .collect();
+    headers.sort_unstable();
+    headers
+}
+
+/// An empty 404, the same whatever the reason.
+pub async fn assert_refused(res: Response<Body>, case: &str) {
+    assert_eq!(res.status(), 404, "{case}");
+    let headers: Vec<_> = res.headers().keys().map(|name| name.as_str()).collect();
+    assert_eq!(
+        headers,
+        ["cache-control", "x-content-type-options", "content-length"],
+        "{case}"
+    );
+    assert_eq!(text(res).await, "", "{case}");
 }

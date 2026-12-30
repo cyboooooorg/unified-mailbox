@@ -18,6 +18,11 @@ pub(crate) struct FakeMail {
     pub flags: Vec<String>,
     pub date: DateTime<Utc>,
     pub raw: String,
+    /// The answer to `BODYSTRUCTURE` and the body of each section, as the
+    /// test writes them: never derived from `raw`, so that the fake cannot
+    /// share a numbering mistake with the adapter.
+    pub structure: String,
+    pub sections: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -164,9 +169,30 @@ impl FakeServer {
                 flags: flags.iter().map(|f| (*f).to_owned()).collect(),
                 date: date.parse().unwrap(),
                 raw: raw.replace('\n', "\r\n"),
+                structure: String::new(),
+                sections: Vec::new(),
             });
             uid
         })
+    }
+
+    /// Gives the mail `uid` its structure and its sections.
+    pub(crate) fn describe(
+        &self,
+        folder: &str,
+        uid: u32,
+        structure: &str,
+        sections: &[(&str, &str)],
+    ) {
+        self.with(|state| {
+            let mails = &mut state.folder(folder).mails;
+            let mail = mails.iter_mut().find(|m| m.uid == uid).unwrap();
+            mail.structure = structure.to_owned();
+            let sections = sections.iter();
+            mail.sections = sections
+                .map(|(section, body)| ((*section).to_owned(), (*body).to_owned()))
+                .collect();
+        });
     }
 
     pub(crate) fn commands(&self, start: &str) -> usize {
@@ -498,6 +524,20 @@ fn fetched(sequence: usize, mail: &FakeMail, items: &str) -> String {
         let most: usize = rest.split('>').next().unwrap().parse().unwrap();
         let text = &mail.raw[..mail.raw.len().min(most)];
         answer += &format!(" BODY[]<0> {{{}}}\r\n{text}", text.len());
+    } else if let Some((_, rest)) = items.split_once("BODY.PEEK[") {
+        let (section, rest) = rest.split_once("]<0.").unwrap();
+        let most: usize = rest.split('>').next().unwrap().parse().unwrap();
+        let held = mail.sections.iter().find(|(held, _)| held == section);
+        answer += &match held {
+            Some((_, body)) => {
+                let text = &body[..body.floor_char_boundary(most)];
+                format!(" BODY[{section}]<0> {{{}}}\r\n{text}", text.len())
+            }
+            None => format!(" BODY[{section}]<0> NIL"),
+        };
+    }
+    if items.contains("BODYSTRUCTURE") && !mail.structure.is_empty() {
+        answer += &format!(" BODYSTRUCTURE {}", mail.structure);
     }
     answer + ")\r\n"
 }

@@ -10,8 +10,9 @@ use crate::state::AppState;
 
 /// The device that made the request, authenticated by its bearer token.
 ///
-/// Every route but `/health`, `/pairing` and `/mail-views` takes it: a
-/// handler without it is reachable without a token. It must come before any other extractor,
+/// Every route but `/health`, `/pairing`, `/mail-views` and
+/// `/attachments/download` takes it: a handler without it is reachable
+/// without a token. It must come before any other extractor,
 /// so that an unauthenticated request learns nothing else (axum runs
 /// extractors in order).
 #[derive(Debug, Clone)]

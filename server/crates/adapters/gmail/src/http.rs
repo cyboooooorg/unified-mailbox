@@ -35,6 +35,9 @@ pub(crate) const MAX_ATTEMPTS: u32 = 3;
 /// to the caller as `retry_at`.
 pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
+/// How long a download may take: a file takes longer than any other call.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// One call of the Gmail API.
 #[derive(Clone, Debug)]
 pub(crate) struct RequestSpec {
@@ -160,6 +163,19 @@ impl Core {
     /// One Gmail API call with `access`, retries included; a 401 comes
     /// back as [`Failure::Unauthorized`].
     async fn call(&self, access: &Secret, request: &RequestSpec) -> Result<Value, Failure> {
+        let value = self.call_within(access, request, None).await?;
+        Ok(value.unwrap_or_default())
+    }
+
+    /// [`Self::call`] for a download when `max` is given: an answer of more
+    /// than `max` bytes is `None`, its reading stopped there, and it has
+    /// [`DOWNLOAD_TIMEOUT`].
+    async fn call_within(
+        &self,
+        access: &Secret,
+        request: &RequestSpec,
+        max: Option<usize>,
+    ) -> Result<Option<Value>, Failure> {
         let url = self
             .config
             .api_base
@@ -181,15 +197,23 @@ impl Core {
             if let Some(body) = &request.body {
                 builder = builder.json(body);
             }
-            let (status, headers, body) = read(builder.send().await).await?;
+            if max.is_some() {
+                builder = builder.timeout(DOWNLOAD_TIMEOUT);
+            }
+            let (status, headers, body) = read_within(builder.send().await, max).await?;
+            let Some(body) = body else {
+                return Ok(None);
+            };
             if !status.is_success() {
                 return Err(gmail_failure(status, &headers, &body, self.now()));
             }
             if body.iter().all(u8::is_ascii_whitespace) {
                 // `batchModify` and the like answer an empty body.
-                return Ok(Value::Null);
+                return Ok(Some(Value::Null));
             }
-            serde_json::from_slice(&body).map_err(|_| Failure::Final(unreadable()))
+            serde_json::from_slice(&body)
+                .map(Some)
+                .map_err(|_| Failure::Final(unreadable()))
         })
         .await
     }
@@ -262,11 +286,28 @@ impl Core {
 async fn read(
     sent: Result<Response, reqwest::Error>,
 ) -> Result<(StatusCode, reqwest::header::HeaderMap, Vec<u8>), Failure> {
-    let response = sent.map_err(|_| unreachable())?;
+    let (status, headers, body) = read_within(sent, None).await?;
+    Ok((status, headers, body.unwrap_or_default()))
+}
+
+/// [`read`] that stops past `max` bytes of a successful answer: its body is
+/// then `None`.
+async fn read_within(
+    sent: Result<Response, reqwest::Error>,
+    max: Option<usize>,
+) -> Result<(StatusCode, reqwest::header::HeaderMap, Option<Vec<u8>>), Failure> {
+    let mut response = sent.map_err(|_| unreachable())?;
     let status = response.status();
     let headers = response.headers().clone();
-    let body = response.bytes().await.map_err(|_| unreachable())?;
-    Ok((status, headers, body.to_vec()))
+    let max = max.filter(|_| status.is_success()).unwrap_or(usize::MAX);
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| unreachable())? {
+        if chunk.len() > max - body.len() {
+            return Ok((status, headers, None));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((status, headers, Some(body)))
 }
 
 fn base_url_invalid() -> Failure {
@@ -312,7 +353,22 @@ impl Api {
         grant: &Grant,
         request: RequestSpec,
     ) -> Result<Value, MailProviderError> {
-        self.send_with_refresh(account, &grant.refresh_token, request)
+        self.send_with_refresh(account, &grant.refresh_token, request, None)
+            .await
+            .map(Option::unwrap_or_default)
+            .map_err(|error| error.refusing(&grant.credentials))
+    }
+
+    /// [`Self::send`] for a download: `None` when the answer has more than
+    /// `max` bytes, its reading stopped there.
+    pub(crate) async fn download(
+        &self,
+        account: AccountId,
+        grant: &Grant,
+        request: RequestSpec,
+        max: usize,
+    ) -> Result<Option<Value>, MailProviderError> {
+        self.send_with_refresh(account, &grant.refresh_token, request, Some(max))
             .await
             .map_err(|error| error.refusing(&grant.credentials))
     }
@@ -322,16 +378,17 @@ impl Api {
         account: AccountId,
         refresh: &Secret,
         request: RequestSpec,
-    ) -> Result<Value, MailProviderError> {
+        max: Option<usize>,
+    ) -> Result<Option<Value>, MailProviderError> {
         let access = self.tokens.access(account, refresh).await?;
-        match self.core.call(&access, &request).await {
+        match self.core.call_within(&access, &request, max).await {
             Err(Failure::Unauthorized) => {}
             other => return other.map_err(Failure::into_error),
         }
         tracing::debug!(account = account.get(), "gmail refused the access token");
         self.tokens.invalidate(account, &access).await;
         let access = self.tokens.access(account, refresh).await?;
-        match self.core.call(&access, &request).await {
+        match self.core.call_within(&access, &request, max).await {
             Err(Failure::Unauthorized) => Err(unauthorized()),
             other => other.map_err(Failure::into_error),
         }
