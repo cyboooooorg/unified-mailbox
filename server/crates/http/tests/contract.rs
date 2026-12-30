@@ -135,6 +135,7 @@ fn contract_is_user_facing() {
             r#"post /api/v1/mails/move "move_mails""#,
             r#"post /api/v1/mails/moves/{job_id}/undo "undo_move""#,
             r#"post /api/v1/mails/read "mark_mails_read""#,
+            r#"post /api/v1/mails/settle "settle_mails""#,
             r#"post /api/v1/mails/{id}/attachment-links "create_attachment_link""#,
             r#"post /api/v1/mails/{id}/view "open_mail_view""#,
             r#"post /api/v1/pairing "pair_device""#,

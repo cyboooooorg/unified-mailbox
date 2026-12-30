@@ -117,6 +117,8 @@ from (`server/.env` with the command above) to start.
 | `RESYNC_INTERVAL_HOURS` | `24` | Hours between two full resyncs of an account (0 to 168, 0 = only on request). See [Sync](#sync). |
 | `LABEL_STALL_HOURS` | `6` | Hours a requested resync waits for an unavailable classifier before ending its label check without it (1 to 168). See [Sync](#sync). |
 | `LABEL_RETRY_DAYS` | `30` | Days a requested resync leaves a mail whose classification Claude rejected or failed before asking again (1 to 365). See [Sync](#sync). |
+| `REPLY_DAYS` | `30` | Days a mail that expects an answer stays "to reply" (1 to 365). |
+| `FOLLOWUP_DAYS` | `3` | Days before a mail sent without an answer is "waiting for a reply" (1 to 30). It stops after 60 days. |
 | `CLAUDE_BUDGET` | `0` | Whole US dollars per UTC month the classifier may spend through the API (0 to 1000, 0 = unlimited). Counted from the price table of the adapter; calls made on a Claude subscription (`claude-code`) are not counted. |
 | `CLASSIFIER_BACKEND` | `anthropic-api` | Which classifier runs: `anthropic-api` (Claude through the Messages API) or `claude-code` (the Claude Code CLI, on a subscription; see [Classify on a Claude subscription](#classify-on-a-claude-subscription)). |
 | `CLAUDE_MODEL` | `claude-haiku-5-5` | Model that classifies: `claude-haiku-5-5`, `claude-sonnet-5-5` or `claude-opus-5-5`. |
@@ -1123,6 +1125,8 @@ written on the server's disk:
 | `phishing=true` | Only suspected phishing |
 | `tagged=true` | Only the mails with a tag |
 | `sort_failed=true` | Only the mails that could not be sorted: Claude refused or failed, or the budget was spent |
+| `to_reply=true` | Only the mails that wait for your answer |
+| `waiting=true` | Only the mails you sent that wait for a reply |
 | `left_out` | `true`: only the mails left out of the statistics; `false`: only the others |
 | `sender` | The mails of this exact address, whatever the case |
 | `from` | The mails whose sender, name or address, has every word of the value |
@@ -1132,7 +1136,17 @@ written on the server's disk:
 `location`, `folder`, `account_id` and `tag` may repeat. Values of one group
 widen the list (`location` and `folder` are one group), and groups narrow each
 other. Without a `location` nor a `folder`, the trash, the sent mails and the
-junk are left out.
+junk are left out; with `waiting`, only the trash is.
+
+A mail is **to reply** when Claude said that it expects an answer, it is in the
+inbox, received in the last `REPLY_DAYS`, neither spam nor phishing, and you
+have not written later in its conversation. Only the newest such mail of a
+conversation counts. A mail you sent is **waiting** when it is the last of its
+conversation for `FOLLOWUP_DAYS`, and for 60 days at most, unless nobody can
+answer it: it went to your own accounts or to no-reply addresses. A muted or
+settled conversation is neither. The fields `to_reply` and `waiting` of a mail
+say so. An answer counts once synced, and one that the mailbox files directly
+in a folder is not seen.
 
 `text` and `from` may repeat too, up to 10 times each, with 200 characters at
 most and at least a letter or a digit. Accents and case are ignored, and a word
@@ -1245,6 +1259,15 @@ are asked with `left_out=false`. The answer is `200` with `{"changed": [7]}`: on
 of the sent folder, or already so, is left alone. A mail missing from its mailbox is
 marked too, since it still counts. In the lists, `left_out` says so. The audit
 log has one entry for each mail changed (`left_out`, `counted_again`).
+
+`POST /mails/settle` with `{"ids": [7], "settled": true}`, 1 to 1,000 ids, says
+that nothing more is expected of the conversations of these mails, up to each
+of them: they are no longer to reply, nor waiting. A later mail can be, again.
+Nothing changes in the mailbox. The answer is `200` with `{"changed": [5, 7]}`,
+the earlier mails of the conversations included. To undo, send these ids with
+`false`, which changes only the mails named, in several requests over 1,000. The
+audit log has one entry for each mail named that changed (`settled`,
+`unsettled`).
 
 ```bash
 curl -s -X POST "$BASE_URL/api/v1/mails/move" \
@@ -1359,7 +1382,7 @@ Every parameter is optional and they combine with AND:
   `classified`, `moved`, `rescued`, `locked`, `unlocked`, `muted`,
   `unmuted`, `corrected`, `phishing_flagged`, `phishing_cleared`,
   `spam_confirmed`, `spam_unconfirmed`, `left_out`, `counted_again`,
-  `pruned`, `classification_abandoned`) and `account_id`.
+  `settled`, `unsettled`, `pruned`, `classification_abandoned`) and `account_id`.
 - `since` and `until`, RFC 3339 times, both inclusive.
 - `q`, a text searched in the actor and resource labels, the resource id
   and the values of the changes and details, never in their field names.

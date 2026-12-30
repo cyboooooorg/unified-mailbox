@@ -24,6 +24,7 @@ mod mute;
 mod open_view;
 mod process_mail;
 mod remote_loads;
+mod settle;
 mod token;
 mod views;
 
@@ -46,6 +47,7 @@ pub use move_mails::*;
 pub use mute::*;
 pub use open_view::*;
 pub use process_mail::*;
+pub use settle::*;
 pub use token::LinkToken;
 pub use views::*;
 

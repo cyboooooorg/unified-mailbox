@@ -83,4 +83,17 @@ impl CorrectionRepository for AnnouncedCorrections {
         }
         result
     }
+
+    async fn settle(
+        &self,
+        ids: &[MailId],
+        settled: bool,
+        audit: AuditEntry,
+    ) -> Result<Vec<MailId>, RepositoryError> {
+        let result = self.inner.settle(ids, settled, audit).await;
+        if matches!(&result, Ok(changed) if !changed.is_empty()) {
+            self.waker.wake();
+        }
+        result
+    }
 }

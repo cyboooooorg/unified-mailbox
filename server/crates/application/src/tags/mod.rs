@@ -126,6 +126,7 @@ mod tests {
             views: Default::default(),
             attachments: Default::default(),
             default_mode: domain::Mode::DryRun,
+            follow_up: domain::FollowUpPolicy::default(),
             spam_policy: crate::testing::spam_policy(),
             classifier_identity: crate::testing::classifier_identity(),
             mail_failures: Default::default(),

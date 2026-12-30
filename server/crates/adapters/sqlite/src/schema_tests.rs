@@ -1510,3 +1510,43 @@ async fn migration_0034_leaves_no_mail_out_and_keeps_the_audit() {
     assert_eq!(count(store.read(), "audit").await, 3);
     store.close().await;
 }
+
+#[tokio::test]
+async fn migration_0035_settles_no_mail_and_keeps_the_audit() {
+    let dir = tempfile::TempDir::new().unwrap();
+    database_at_version(&dir, 34).await;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(crate::store::config(&dir).database)
+        .foreign_keys(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let a = account(&pool, "gmail", "bob@example.test").await.unwrap();
+    mail(&pool, a, &[("category", "'work'")]).await.unwrap();
+    let audit = |action: &str| {
+        format!(
+            "INSERT INTO audit (at, actor, resource, resource_id, action) \
+             VALUES ('2026-12-29T09:00:00.000Z', 'system', 'mail', '1', '{action}')"
+        )
+    };
+    exec(&pool, &audit("counted_again")).await.unwrap();
+    assert!(exec(&pool, &audit("settled")).await.is_err());
+    pool.close().await;
+
+    let store = crate::store::Store::open(crate::store::config(&dir))
+        .await
+        .unwrap();
+    let marks: Vec<i64> = sqlx::query_scalar("SELECT settled FROM mails")
+        .fetch_all(store.read())
+        .await
+        .unwrap();
+    // The one of `database_at_version`, and the one above.
+    assert_eq!(marks, [0, 0]);
+    for action in ["settled", "unsettled"] {
+        exec(store.write(), &audit(action)).await.unwrap();
+    }
+    assert_eq!(count(store.read(), "audit").await, 3);
+    store.close().await;
+}

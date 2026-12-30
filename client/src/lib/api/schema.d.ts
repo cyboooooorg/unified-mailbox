@@ -618,6 +618,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mails/settle": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Says that nothing more is expected of conversations, up to these mails.
+         * @description They and the earlier mails of their conversations are no longer to reply,
+         *     nor waiting for a reply; a later mail can be, again. Nothing changes in the
+         *     mailbox. A mail unknown or already so is left alone.
+         */
+        post: operations["settle_mails"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mails/{id}": {
         parameters: {
             query?: never;
@@ -1204,7 +1226,7 @@ export interface components {
          * @description What was done.
          * @enum {string}
          */
-        AuditActionDto: "created" | "updated" | "deleted" | "added" | "removed" | "paired" | "revoked" | "purged" | "reconnected" | "disconnected" | "classified" | "moved" | "rescued" | "locked" | "unlocked" | "muted" | "unmuted" | "corrected" | "phishing_flagged" | "phishing_cleared" | "spam_confirmed" | "spam_unconfirmed" | "left_out" | "counted_again" | "pruned" | "classification_abandoned";
+        AuditActionDto: "created" | "updated" | "deleted" | "added" | "removed" | "paired" | "revoked" | "purged" | "reconnected" | "disconnected" | "classified" | "moved" | "rescued" | "locked" | "unlocked" | "muted" | "unmuted" | "corrected" | "phishing_flagged" | "phishing_cleared" | "spam_confirmed" | "spam_unconfirmed" | "left_out" | "counted_again" | "settled" | "unsettled" | "pruned" | "classification_abandoned";
         /** @description Who made a change, as it was when the change was made. */
         AuditActorDto: {
             /**
@@ -1705,6 +1727,10 @@ export interface components {
             text: string | null;
             /** @description The text reached that limit. */
             text_truncated: boolean;
+            /** @description It waits for the user's answer. */
+            to_reply: boolean;
+            /** @description Sent by the user, it waits for a reply. */
+            waiting: boolean;
         };
         /** @description A mail of the list. */
         MailDto: {
@@ -1745,6 +1771,10 @@ export interface components {
             summary: string | null;
             /** @description The key of its tag; null when it has none. */
             tag: string | null;
+            /** @description It waits for the user's answer. */
+            to_reply: boolean;
+            /** @description Sent by the user, it waits for a reply. */
+            waiting: boolean;
         };
         /** @description A user folder that holds at least one mail. */
         MailFolderDto: {
@@ -1994,6 +2024,19 @@ export interface components {
             count: number;
             /** @description The name on the newest of these mails; null when it has none. */
             name: string | null;
+        };
+        SettleRequest: {
+            /** @description 1 to 1,000 mails. */
+            ids: number[];
+            /** @description `false` takes the mark off these mails, and no other. */
+            settled: boolean;
+        };
+        SettledDto: {
+            /**
+             * @description The mails that changed, the earlier ones of the conversations
+             *     included: the ones to undo. May hold more than 1,000.
+             */
+            changed: number[];
         };
         SpamConfirmedDto: {
             /** @description The mails that changed: the ones to undo. */
@@ -3135,7 +3178,7 @@ export interface operations {
             query?: {
                 /**
                  * @description Without a `location` nor a `folder`: every place but the trash, the
-                 *     sent mails and the junk.
+                 *     sent mails and the junk; with `waiting`, every place but the trash.
                  */
                 location?: components["schemas"]["MailScopeDto"][];
                 /**
@@ -3168,6 +3211,17 @@ export interface operations {
                  *     old to be sorted is not one of them.
                  */
                 sort_failed?: boolean;
+                /**
+                 * @description Only the mails that wait for the user's answer: the newest one of each
+                 *     conversation.
+                 */
+                to_reply?: boolean;
+                /**
+                 * @description Only the mails the user sent that wait for a reply. Without a
+                 *     `location` nor a `folder`, they are searched everywhere but in the
+                 *     trash.
+                 */
+                waiting?: boolean;
                 /**
                  * @description `true` for only the mails left out of the statistics, `false` for
                  *     only the others; both when absent.
@@ -3434,7 +3488,7 @@ export interface operations {
             query?: {
                 /**
                  * @description Without a `location` nor a `folder`: every place but the trash, the
-                 *     sent mails and the junk.
+                 *     sent mails and the junk; with `waiting`, every place but the trash.
                  */
                 location?: components["schemas"]["MailScopeDto"][];
                 /**
@@ -3467,6 +3521,17 @@ export interface operations {
                  *     old to be sorted is not one of them.
                  */
                 sort_failed?: boolean;
+                /**
+                 * @description Only the mails that wait for the user's answer: the newest one of each
+                 *     conversation.
+                 */
+                to_reply?: boolean;
+                /**
+                 * @description Only the mails the user sent that wait for a reply. Without a
+                 *     `location` nor a `folder`, they are searched everywhere but in the
+                 *     trash.
+                 */
+                waiting?: boolean;
                 /**
                  * @description `true` for only the mails left out of the statistics, `false` for
                  *     only the others; both when absent.
@@ -3889,7 +3954,7 @@ export interface operations {
             query?: {
                 /**
                  * @description Without a `location` nor a `folder`: every place but the trash, the
-                 *     sent mails and the junk.
+                 *     sent mails and the junk; with `waiting`, every place but the trash.
                  */
                 location?: components["schemas"]["MailScopeDto"][];
                 /**
@@ -3922,6 +3987,17 @@ export interface operations {
                  *     old to be sorted is not one of them.
                  */
                 sort_failed?: boolean;
+                /**
+                 * @description Only the mails that wait for the user's answer: the newest one of each
+                 *     conversation.
+                 */
+                to_reply?: boolean;
+                /**
+                 * @description Only the mails the user sent that wait for a reply. Without a
+                 *     `location` nor a `folder`, they are searched everywhere but in the
+                 *     trash.
+                 */
+                waiting?: boolean;
                 /**
                  * @description `true` for only the mails left out of the statistics, `false` for
                  *     only the others; both when absent.
@@ -3976,6 +4052,75 @@ export interface operations {
                 };
             };
             /** @description As for `GET /mails` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    settle_mails: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SettleRequest"];
+            };
+        };
+        responses: {
+            /** @description The mails that changed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettledDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Body is not JSON */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Malformed body, no mail, or more than 1,000 */
             422: {
                 headers: {
                     [name: string]: unknown;

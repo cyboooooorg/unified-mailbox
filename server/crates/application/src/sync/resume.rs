@@ -450,6 +450,7 @@ mod tests {
             views: Default::default(),
             attachments: Default::default(),
             default_mode: Mode::Active,
+            follow_up: domain::FollowUpPolicy::default(),
             spam_policy: SpamPolicy {
                 threshold: SpamConfidence::new(90).unwrap(),
                 archive,

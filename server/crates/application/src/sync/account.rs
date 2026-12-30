@@ -1752,6 +1752,7 @@ pub(crate) mod tests {
             views: Default::default(),
             attachments: Default::default(),
             default_mode: Mode::Active,
+            follow_up: domain::FollowUpPolicy::default(),
             spam_policy: crate::testing::spam_policy(),
             classifier_identity: crate::testing::classifier_identity(),
             mail_failures: Arc::new(MailFailures::new()),

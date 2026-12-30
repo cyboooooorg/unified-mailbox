@@ -11,6 +11,7 @@ impl CountSenders {
     }
 
     pub async fn execute(&self, query: MailListQuery) -> Result<Vec<SenderCount>, RepositoryError> {
-        self.0.mail_queries.senders(&query).await
+        let window = self.0.follow_up.window(self.0.clock.now());
+        self.0.mail_queries.senders(&query, &window).await
     }
 }

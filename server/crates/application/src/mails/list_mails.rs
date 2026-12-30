@@ -13,6 +13,7 @@ impl ListMails {
     /// `query.limit` is already in 1..=`MAIL_PAGE_MAX`: the inbound adapter
     /// checks it.
     pub async fn execute(&self, query: MailListQuery) -> Result<MailListPage, RepositoryError> {
-        self.0.mail_queries.list(&query).await
+        let window = self.0.follow_up.window(self.0.clock.now());
+        self.0.mail_queries.list(&query, &window).await
     }
 }

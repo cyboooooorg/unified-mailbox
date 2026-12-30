@@ -1,6 +1,8 @@
 //! `CorrectionRepository` over SQLite: what the user corrects in the sorting
 //! of a mail, and what they leave out of the statistics.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use domain::{
     AccountId, AuditEntry, Correction, MailId, MessageKey, ProviderMailId, Sorting, TagKey,
@@ -238,6 +240,53 @@ impl CorrectionRepository for Store {
                 .account_id(AccountId::new(account));
             insert_entry(&mut tx, &entry).await.map_err(fail)?;
             changed.push(MailId::new(id));
+        }
+        tx.commit().await.map_err(fail)?;
+        Ok(changed)
+    }
+
+    async fn settle(
+        &self,
+        ids: &[MailId],
+        settled: bool,
+        audit: AuditEntry,
+    ) -> Result<Vec<MailId>, RepositoryError> {
+        let named: HashSet<i64> = ids.iter().map(|id| id.get()).collect();
+        let asked = serde_json::json!(named).to_string();
+        // Marking takes the earlier mails of the conversation along.
+        let earlier = "UNION SELECT earlier.id FROM json_each(?2) AS asked \
+             JOIN mails AS named ON named.id = asked.value \
+             JOIN mails AS earlier ON earlier.account_id = named.account_id \
+             AND earlier.thread_id = named.thread_id \
+             AND earlier.received_at <= named.received_at";
+        let sql = format!(
+            "UPDATE mails SET settled = ?1 WHERE settled <> ?1 \
+             AND id IN (SELECT value FROM json_each(?2) {}) \
+             AND account_id NOT IN (SELECT id FROM accounts WHERE removing_at IS NOT NULL) \
+             RETURNING id, account_id, subject",
+            if settled { earlier } else { "" }
+        );
+        let mut tx = self.write().begin().await.map_err(fail)?;
+        let mut rows: Vec<(i64, i64, String)> = sqlx::query_as(&sql)
+            .bind(settled)
+            .bind(asked)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(fail)?;
+        // `RETURNING` promises no order.
+        rows.sort_unstable_by_key(|row| row.0);
+        let mut changed = Vec::with_capacity(rows.len());
+        for (id, account, subject) in rows {
+            changed.push(MailId::new(id));
+            if !named.contains(&id) {
+                continue;
+            }
+            let entry = audit
+                .clone()
+                .resource_id(id.to_string())
+                .resource_label(subject)
+                .account_id(AccountId::new(account));
+            insert_entry(&mut tx, &entry).await.map_err(fail)?;
         }
         tx.commit().await.map_err(fail)?;
         Ok(changed)
@@ -575,7 +624,10 @@ mod tests {
             store.confirm_spam(mails, confirmed, at).await.unwrap()
         };
         let shown = async |id: MailId| {
-            let detail = MailQueries::detail(&store, id).await.unwrap().unwrap();
+            let detail = MailQueries::detail(&store, id, &crate::mail_queries::tests::window())
+                .await
+                .unwrap()
+                .unwrap();
             detail.mail.spam_confirmed
         };
         assert!(!shown(junk).await);
@@ -710,7 +762,10 @@ mod tests {
         .unwrap();
         let entry = entry(id, AuditAction::LeftOut);
         assert!(store.leave_out(&[id], true, entry).await.is_err());
-        let detail = MailQueries::detail(&store, id).await.unwrap().unwrap();
+        let detail = MailQueries::detail(&store, id, &crate::mail_queries::tests::window())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!detail.mail.left_out);
         store.close().await;
     }
@@ -722,7 +777,10 @@ mod tests {
         (mail.action, mail.action_status) = (None, None);
         let id = insert(&store, mail).await;
         let left_out = async || {
-            let detail = MailQueries::detail(&store, id).await.unwrap().unwrap();
+            let detail = MailQueries::detail(&store, id, &crate::mail_queries::tests::window())
+                .await
+                .unwrap()
+                .unwrap();
             (detail.mail.left_out, detail.mail.location)
         };
         let marked = entry(id, AuditAction::LeftOut);
@@ -959,7 +1017,12 @@ mod tests {
             let mut mail = new_mail(raw, first, Location::Inbox);
             mail.ai_outcome = outcome;
             let id = insert(&store, mail).await;
-            let detail = async || MailQueries::detail(&store, id).await.unwrap().unwrap();
+            let detail = async || {
+                MailQueries::detail(&store, id, &crate::mail_queries::tests::window())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
             assert_eq!(detail().await.corrected, None, "{raw}");
             correct(&store, id, Some("work")).await;
             let corrected = detail().await.corrected.unwrap();
@@ -985,6 +1048,134 @@ mod tests {
         assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [id]);
         assert!(rows[0].pending);
         assert!(!rows[0].sent);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn settling_takes_the_earlier_mails_and_undoing_only_those_named() {
+        let (store, _dir) = open().await;
+        let mut ids = Vec::new();
+        for name in [
+            "first",
+            "second",
+            "third",
+            "elsewhere",
+            "alone",
+            "alone too",
+        ] {
+            ids.push(insert(&store, new_mail(name, None, Location::Inbox)).await);
+        }
+        let [first, second, third, elsewhere, alone, alone_too] = ids[..] else {
+            unreachable!()
+        };
+        sqlx::query(
+            "INSERT INTO accounts (id, provider, email, created_at) \
+             VALUES (2, 'gmail', 'b@example.test', '2026-12-01T09:00:00.000Z')",
+        )
+        .execute(store.write())
+        .await
+        .unwrap();
+        for (id, account, thread, day) in [
+            (first, 1, Some("t1"), 1),
+            (second, 1, Some("t1"), 2),
+            (third, 1, Some("t1"), 3),
+            (elsewhere, 2, Some("t1"), 1),
+            (alone, 1, None, 1),
+            (alone_too, 1, None, 1),
+        ] {
+            sqlx::query(
+                "UPDATE mails SET account_id = ?, thread_id = ?, received_at = ? WHERE id = ?",
+            )
+            .bind(account)
+            .bind(thread)
+            .bind(format!("2026-12-0{day}T09:00:00.000Z"))
+            .bind(id.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+        }
+        let ask = async |ids: &[MailId], settled: bool| {
+            let action = if settled {
+                AuditAction::Settled
+            } else {
+                AuditAction::Unsettled
+            };
+            let actor = Actor::device(DeviceId::new(7), &DeviceName::new("Test phone").unwrap());
+            let entry = AuditEntry::new(t0(), &actor, Resource::Mail, action);
+            store.settle(ids, settled, entry).await.unwrap()
+        };
+        // Neither the later mail nor the other account.
+        let twice = [second, second, MailId::new(99)];
+        assert_eq!(ask(&twice, true).await, [first, second]);
+        assert!(ask(&[second], true).await.is_empty());
+        assert_eq!(ask(&[third], true).await, [third]);
+        assert_eq!(ask(&[alone], true).await, [alone]);
+        assert_eq!(ask(&[second, elsewhere], false).await, [second]);
+        assert_eq!(ask(&[first, third], false).await, [first, third]);
+
+        let audit: Vec<(String, String, Option<String>, Option<i64>)> = sqlx::query_as(
+            "SELECT action, resource_id, resource_label, account_id FROM audit ORDER BY id",
+        )
+        .fetch_all(store.read())
+        .await
+        .unwrap();
+        let entry = |action: &str, id: MailId| {
+            let subject = Some("Invented subject".to_owned());
+            (action.to_owned(), id.to_string(), subject, Some(1))
+        };
+        // The first mail was settled along with the second: no entry.
+        assert_eq!(
+            audit,
+            [
+                entry("settled", second),
+                entry("settled", third),
+                entry("settled", alone),
+                entry("unsettled", second),
+                entry("unsettled", first),
+                entry("unsettled", third),
+            ]
+        );
+        sqlx::query("UPDATE accounts SET removing_at = created_at WHERE id = 2")
+            .execute(store.write())
+            .await
+            .unwrap();
+        assert!(ask(&[elsewhere], true).await.is_empty());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn settling_takes_the_twin_of_the_same_instant() {
+        let (store, _dir) = open().await;
+        let one = insert(&store, new_mail("one", None, Location::Inbox)).await;
+        let two = insert(&store, new_mail("two", None, Location::Inbox)).await;
+        sqlx::query("UPDATE mails SET thread_id = 't1', received_at = '2026-12-01T09:00:00.000Z'")
+            .execute(store.write())
+            .await
+            .unwrap();
+        let entry = entry(two, AuditAction::Settled);
+        assert_eq!(store.settle(&[two], true, entry).await.unwrap(), [one, two]);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_entry_settles_no_mail() {
+        let (store, _dir) = open().await;
+        let id = insert(&store, new_mail("m1", None, Location::Inbox)).await;
+        sqlx::query(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit \
+             BEGIN SELECT RAISE(ABORT, 'x'); END",
+        )
+        .execute(store.write())
+        .await
+        .unwrap();
+        let entry = entry(id, AuditAction::Settled);
+        assert!(store.settle(&[id], true, entry).await.is_err());
+        let settled: i64 = sqlx::query_scalar("SELECT settled FROM mails WHERE id = ?")
+            .bind(id.get())
+            .fetch_one(store.read())
+            .await
+            .unwrap();
+        assert_eq!(settled, 0);
         store.close().await;
     }
 }

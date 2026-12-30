@@ -445,6 +445,7 @@ pub struct InMemoryMailQueries {
     queries: Mutex<Vec<ports::MailListQuery>>,
     details: Mutex<Vec<ports::MailDetail>>,
     details_fail: std::sync::atomic::AtomicBool,
+    window: Mutex<Option<domain::FollowUpWindow>>,
 }
 
 impl InMemoryMailQueries {
@@ -495,6 +496,15 @@ impl InMemoryMailQueries {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// The window the last read received.
+    pub fn window(&self) -> Option<domain::FollowUpWindow> {
+        *self.window.lock().unwrap()
+    }
+
+    pub fn forget_window(&self) {
+        *self.window.lock().unwrap() = None;
+    }
+
     /// The queries received, in order.
     pub fn queries(&self) -> Vec<ports::MailListQuery> {
         self.queries.lock().unwrap().clone()
@@ -506,24 +516,30 @@ impl ports::MailQueries for InMemoryMailQueries {
     async fn list(
         &self,
         query: &ports::MailListQuery,
+        window: &domain::FollowUpWindow,
     ) -> Result<ports::MailListPage, RepositoryError> {
         self.queries.lock().unwrap().push(query.clone());
+        *self.window.lock().unwrap() = Some(*window);
         Ok(self.page.lock().unwrap().clone())
     }
 
     async fn counts(
         &self,
         query: &ports::MailListQuery,
+        window: &domain::FollowUpWindow,
     ) -> Result<ports::MailCounts, RepositoryError> {
         self.queries.lock().unwrap().push(query.clone());
+        *self.window.lock().unwrap() = Some(*window);
         Ok(self.counts.lock().unwrap().clone())
     }
 
     async fn senders(
         &self,
         query: &ports::MailListQuery,
+        window: &domain::FollowUpWindow,
     ) -> Result<Vec<ports::SenderCount>, RepositoryError> {
         self.queries.lock().unwrap().push(query.clone());
+        *self.window.lock().unwrap() = Some(*window);
         Ok(self.senders.lock().unwrap().clone())
     }
 
@@ -534,10 +550,12 @@ impl ports::MailQueries for InMemoryMailQueries {
     async fn detail(
         &self,
         id: domain::MailId,
+        window: &domain::FollowUpWindow,
     ) -> Result<Option<ports::MailDetail>, RepositoryError> {
         if self.details_fail.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(RepositoryError("invented failure".into()));
         }
+        *self.window.lock().unwrap() = Some(*window);
         let details = self.details.lock().unwrap();
         Ok(details.iter().find(|d| d.mail.id == id).cloned())
     }
@@ -3428,6 +3446,7 @@ struct MailsState {
     /// The phishing flags the user set or cleared.
     phishing: std::collections::HashMap<MailId, bool>,
     left_out: std::collections::BTreeSet<MailId>,
+    settled: std::collections::BTreeSet<MailId>,
     /// Tags deleted while the mailbox answers.
     deleted_tags: std::collections::HashSet<domain::TagKey>,
     /// Mutes a conversation right before the next insert, once.
@@ -3997,6 +4016,37 @@ impl ports::CorrectionRepository for InMemoryMails {
                 } else {
                     state.left_out.remove(&id)
                 };
+            if written {
+                state.audit.push(audit.clone().resource_id(id.to_string()));
+                changed.push(id);
+            }
+        }
+        Ok(changed)
+    }
+
+    async fn settle(
+        &self,
+        ids: &[MailId],
+        settled: bool,
+        audit: AuditEntry,
+    ) -> Result<Vec<MailId>, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        // The earlier mails of the conversation are the SQL's matter.
+        let named: std::collections::BTreeSet<MailId> = state
+            .by_account(ids.iter().map(|id| id.get()))
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
+        let mut changed = Vec::new();
+        for id in named {
+            let written = if settled {
+                state.settled.insert(id)
+            } else {
+                state.settled.remove(&id)
+            };
             if written {
                 state.audit.push(audit.clone().resource_id(id.to_string()));
                 changed.push(id);

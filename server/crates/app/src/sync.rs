@@ -471,6 +471,7 @@ pub(crate) mod tests {
             views: Default::default(),
             attachments: Default::default(),
             default_mode: domain::Mode::DryRun,
+            follow_up: domain::FollowUpPolicy::default(),
             spam_policy: application::testing::spam_policy(),
             classifier_identity: application::testing::classifier_identity(),
             mail_failures: Default::default(),

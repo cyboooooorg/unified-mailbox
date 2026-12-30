@@ -723,5 +723,10 @@ mod tests {
             leave.execute(&[id], true, &actor()).await.unwrap();
             assert_eq!(waker.wakes(), wakes);
         }
+        for wakes in [5, 5] {
+            let settle = crate::SettleMails::new(f.deps.clone());
+            settle.execute(&[id], true, &actor()).await.unwrap();
+            assert_eq!(waker.wakes(), wakes);
+        }
     }
 }

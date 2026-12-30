@@ -305,11 +305,11 @@ mod tests {
         .unwrap();
         // Forget the last migration so the next open runs it again: the
         // check only follows a start that applied a migration. Undo what
-        // 0034 adds first: it cannot run twice.
+        // 0035 adds first: it cannot run twice.
         for undo in [
-            "DROP INDEX mails_list",
-            "ALTER TABLE mails DROP COLUMN left_out",
-            "CREATE INDEX mails_list ON mails (received_at)",
+            "DROP INDEX mails_to_reply",
+            "DROP INDEX mails_waiting",
+            "ALTER TABLE mails DROP COLUMN settled",
         ] {
             sqlx::query(undo).execute(&mut *conn).await.unwrap();
         }
