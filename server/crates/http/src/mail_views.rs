@@ -45,8 +45,8 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const DOCUMENT_CSP: &str = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; \
      base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-same-origin";
 
-/// An image alone, should its address be opened in a tab.
-const IMAGE_CSP: &str = "default-src 'none'; sandbox";
+/// A file alone, image or attachment, should its address be opened in a tab.
+pub(crate) const BARE_CSP: &str = "default-src 'none'; sandbox";
 
 const DOCUMENT_PATH: &str = "/api/v1/mail-views/document";
 const IMAGE_PATH: &str = "/api/v1/mail-views/image";
@@ -232,21 +232,21 @@ async fn get_mail_image(State(state): State<AppState>, RawQuery(query): RawQuery
         return StatusCode::NOT_FOUND.into_response();
     };
     match or_logged(state.read_mail_image.execute(token, number).await) {
-        Some((kind, bytes)) => (headers(kind.mime(), IMAGE_CSP), bytes).into_response(),
+        Some((kind, bytes)) => (headers(kind.mime(), BARE_CSP), bytes).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
 /// `None` whatever the reason: a failure is only told in the logs.
-fn or_logged<T>(read: Result<Option<T>, RepositoryError>) -> Option<T> {
+pub(crate) fn or_logged<T>(read: Result<Option<T>, RepositoryError>) -> Option<T> {
     read.unwrap_or_else(|error| {
-        tracing::error!(%error, "storage error while showing a mail");
+        tracing::error!(%error, "storage error while reading a mail");
         None
     })
 }
 
 /// The value of `key`, given once. Ours hold nothing to decode.
-fn only<'q>(query: &'q str, key: &str) -> Option<&'q str> {
+pub(crate) fn only<'q>(query: &'q str, key: &str) -> Option<&'q str> {
     let mut values = query
         .split('&')
         .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
@@ -262,7 +262,7 @@ fn image_number(text: &str) -> Option<usize> {
     text.parse().ok().filter(|_| digits)
 }
 
-fn headers(content_type: &'static str, policy: &'static str) -> HeaderMap {
+pub(crate) fn headers(content_type: &'static str, policy: &'static str) -> HeaderMap {
     HeaderMap::from_iter(
         [
             (header::CONTENT_TYPE, content_type),

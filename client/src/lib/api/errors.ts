@@ -31,6 +31,9 @@ const MESSAGES: Record<ErrorCode, () => string> = {
 	no_conversation: () => m.error_no_conversation(),
 	mail_sent: () => m.error_mail_sent(),
 	unknown_tag: () => m.error_unknown_tag(),
+	attachment_not_found: () => m.error_attachment_not_found(),
+	attachment_too_large: () => m.error_attachment_too_large(),
+	attachment_not_downloadable: () => m.error_attachment_not_downloadable(),
 	internal: () => m.error_internal()
 };
 

@@ -312,3 +312,46 @@ async fn a_mail_view_is_not_logged() {
         assert!(!logs.contains(secret), "{secret} in {logs}");
     }
 }
+
+/// Downloading a file logs neither the token of its link, nor its name, nor
+/// its content, at any level.
+#[tokio::test]
+async fn a_download_is_not_logged() {
+    let buffer = Buffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buffer.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let m = html_mailbox().await;
+    let file = ports::ListedAttachment {
+        id: domain::AttachmentId::new("2").unwrap(),
+        name: Some("secret-name.pdf".to_owned()),
+        mime: "application/pdf".to_owned(),
+        size: None,
+        in_html: false,
+        cloud_link: false,
+    };
+    let files = vec![(file, b"secret-content".to_vec())];
+    m.provider.set_attachments("m1", files);
+    let bearer = format!("Bearer {}", m.token);
+    let headers = [
+        ("authorization", bearer.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let uri = format!("/api/v1/mails/{}/attachment-links", m.id.get());
+    let body = r#"{"attachment_id": "2"}"#;
+    let res = send_with(&m.h.router, "POST", &uri, &headers, body).await;
+    let url = json(res).await["url"].as_str().unwrap().to_owned();
+    assert_eq!(m.get(&url).await.status(), 200);
+    m.h.clock.advance(chrono::TimeDelta::minutes(5));
+    assert_eq!(m.get(&url).await.status(), 404);
+
+    let logs = buffer.text();
+    assert!(logs.contains("/api/v1/attachments/download"), "{logs}");
+    let token = url.split_once("t=").unwrap().1;
+    for secret in [token, "secret-name", "secret-content"] {
+        assert!(!logs.contains(secret), "{secret} in {logs}");
+    }
+}

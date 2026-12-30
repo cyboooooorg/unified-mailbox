@@ -4,6 +4,7 @@
 //! [`MICROSOFT_CALLBACK_PATH`]), outside the contract.
 
 mod accounts;
+mod attachments;
 mod audit;
 mod auth;
 mod classifier;
@@ -50,7 +51,7 @@ pub use state::AppState;
 #[openapi(
     info(
         title = "Unified Mailbox API",
-        description = "API of the Unified Mailbox server. Every route but /health, /pairing and /mail-views requires a per-device bearer token."
+        description = "API of the Unified Mailbox server. Every route but /health, /pairing, /mail-views and /attachments/download requires a per-device bearer token."
     ),
     modifiers(&Bearer, &EventDiscriminator),
     components(schemas(
@@ -146,6 +147,7 @@ fn api() -> OpenApiRouter<AppState> {
             .merge(corrections::routes())
             .merge(mutes::routes())
             .merge(mail_views::routes())
+            .merge(attachments::routes())
             .merge(accounts::routes())
             .merge(sync::routes())
             .merge(events::routes()),
