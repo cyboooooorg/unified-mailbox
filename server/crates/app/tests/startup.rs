@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -98,10 +98,9 @@ fn fatal_error_shown_when_logs_filter_it_out() {
 
 const BIN: &str = env!("CARGO_BIN_EXE_unified-mailbox");
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
+/// Lets the system choose the port when the server binds it. A port chosen
+/// here and released for the server could be taken by another test meanwhile.
+const ANY_PORT: &str = "127.0.0.1:0";
 
 /// Raw HTTP/1.1 over a TCP stream: `(status, body)`.
 fn request(
@@ -134,6 +133,7 @@ fn request(
 struct Server {
     child: Child,
     addr: SocketAddr,
+    log: PathBuf,
 }
 
 impl Server {
@@ -141,40 +141,56 @@ impl Server {
         Server::start_with(dir, &[])
     }
 
-    /// Starts the server with extra environment variables.
+    /// Starts the server with extra environment variables, then waits until
+    /// it answers on the address it logged: a `RUST_LOG` in `vars` must keep
+    /// that record.
     fn start_with(dir: &Path, vars: &[(&str, &str)]) -> Server {
-        Server::start_logging_to(dir, vars, Stdio::null())
-    }
-
-    /// Like `start_with`, with the server's stderr sent to `stderr`.
-    fn start_logging_to(dir: &Path, vars: &[(&str, &str)], stderr: Stdio) -> Server {
-        let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+        let log = dir.join("stderr.log");
         let child = Command::new(BIN)
             .current_dir(dir)
             .env_clear()
             .env("DATA_DIR", "./d")
-            .env("LISTEN_ADDR", addr.to_string())
-            .env("RUST_LOG", "off")
+            .env("LISTEN_ADDR", ANY_PORT)
+            .env("RUST_LOG", "warn,unified_mailbox=info")
+            .env("NO_COLOR", "1")
             .envs(vars.iter().copied())
             .stdout(Stdio::null())
-            .stderr(stderr)
+            .stderr(fs::File::create(&log).unwrap())
             .spawn()
             .expect("spawn the server");
-        let mut server = Server { child, addr };
+        let addr = ANY_PORT.parse().unwrap();
+        let mut server = Server { child, addr, log };
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Ok((200, _)) = request(addr, "GET", "/api/v1/health", &[], "") {
-                return server;
+            if let Some(addr) = server.logged_addr() {
+                server.addr = addr;
+                if let Ok((200, _)) = request(addr, "GET", "/api/v1/health", &[], "") {
+                    return server;
+                }
             }
             if let Some(status) = server.child.try_wait().unwrap() {
-                panic!("the server exited early: {status}");
+                panic!("the server exited early: {status}\n{}", server.logged());
             }
             assert!(
                 Instant::now() < deadline,
-                "the server did not answer in 10 s"
+                "the server did not answer in 10 s\n{}",
+                server.logged()
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// What the server wrote on stderr so far.
+    fn logged(&self) -> String {
+        fs::read_to_string(&self.log).unwrap()
+    }
+
+    /// The address of the "listening" record, once its line is complete.
+    fn logged_addr(&self) -> Option<SocketAddr> {
+        let logged = self.logged();
+        let (_, rest) = logged.split_once("listening addr=")?;
+        let (addr, _) = rest.split_once('\n')?;
+        Some(addr.parse().expect(addr))
     }
 
     /// SIGTERM, then waits up to 10 s for the exit status.
@@ -234,13 +250,11 @@ fn serves_until_sigterm() {
 #[test]
 fn serves_without_an_anthropic_key_and_warns() {
     let dir = tempfile::tempdir().unwrap();
-    let log = dir.path().join("stderr.log");
-    let stderr = Stdio::from(std::fs::File::create(&log).unwrap());
-    let mut server = Server::start_logging_to(dir.path(), &[("RUST_LOG", "warn")], stderr);
+    let mut server = Server::start(dir.path());
     let (status, _) = request(server.addr, "GET", "/api/v1/health", &[], "").unwrap();
     assert_eq!(status, 200);
     assert!(server.terminate().success());
-    let logged = std::fs::read_to_string(&log).unwrap();
+    let logged = server.logged();
     assert!(
         logged.contains("ANTHROPIC_API_KEY is not set: the classifier is unavailable"),
         "{logged}"
@@ -250,17 +264,11 @@ fn serves_without_an_anthropic_key_and_warns() {
 #[test]
 fn serves_with_claude_code_without_a_token_and_warns() {
     let dir = tempfile::tempdir().unwrap();
-    let log = dir.path().join("stderr.log");
-    let stderr = Stdio::from(std::fs::File::create(&log).unwrap());
-    let mut server = Server::start_logging_to(
-        dir.path(),
-        &[("RUST_LOG", "warn"), ("CLASSIFIER_BACKEND", "claude-code")],
-        stderr,
-    );
+    let mut server = Server::start_with(dir.path(), &[("CLASSIFIER_BACKEND", "claude-code")]);
     let (status, _) = request(server.addr, "GET", "/api/v1/health", &[], "").unwrap();
     assert_eq!(status, 200);
     assert!(server.terminate().success());
-    let logged = std::fs::read_to_string(&log).unwrap();
+    let logged = server.logged();
     assert!(
         logged.contains("CLAUDE_CODE_OAUTH_TOKEN is not set: the classifier is unavailable"),
         "{logged}"
@@ -271,21 +279,17 @@ fn serves_with_claude_code_without_a_token_and_warns() {
 #[test]
 fn claude_code_with_a_token_logs_no_missing_credential_warning() {
     let dir = tempfile::tempdir().unwrap();
-    let log = dir.path().join("stderr.log");
-    let stderr = Stdio::from(std::fs::File::create(&log).unwrap());
-    let mut server = Server::start_logging_to(
+    let mut server = Server::start_with(
         dir.path(),
         &[
-            ("RUST_LOG", "warn"),
             ("CLASSIFIER_BACKEND", "claude-code"),
             ("CLAUDE_CODE_OAUTH_TOKEN", "test-token-not-real"),
         ],
-        stderr,
     );
     let (status, _) = request(server.addr, "GET", "/api/v1/health", &[], "").unwrap();
     assert_eq!(status, 200);
     assert!(server.terminate().success());
-    let logged = std::fs::read_to_string(&log).unwrap();
+    let logged = server.logged();
     assert!(!logged.contains("ANTHROPIC_API_KEY"), "{logged}");
     assert!(!logged.contains("CLAUDE_CODE_OAUTH_TOKEN"), "{logged}");
 }
@@ -350,8 +354,8 @@ fn pair_code_while_serving() {
         &[("Content-Type", "application/json")],
         &body,
     )
-    .unwrap();
-    assert_eq!(status, 201, "{response}");
+    .unwrap_or_else(|err| panic!("pairing failed: {err}\n{}", server.logged()));
+    assert_eq!(status, 201, "{response}\n{}", server.logged());
     assert!(server.terminate().success());
 }
 
@@ -410,7 +414,7 @@ fn pair_device(server: &Server, dir: &Path) -> String {
         .lines()
         .next()
         .and_then(|line| line.strip_prefix("Pairing code: "))
-        .expect("a pairing code")
+        .unwrap_or_else(|| panic!("no pairing code: {out:?}\n{}", server.logged()))
         .to_owned();
     let body = format!(r#"{{"code":"{code}","name":"test phone"}}"#);
     let (status, response) = request(
@@ -420,8 +424,8 @@ fn pair_device(server: &Server, dir: &Path) -> String {
         &[("Content-Type", "application/json")],
         &body,
     )
-    .unwrap();
-    assert_eq!(status, 201, "{response}");
+    .unwrap_or_else(|err| panic!("pairing failed: {err}\n{}", server.logged()));
+    assert_eq!(status, 201, "{response}\n{}", server.logged());
     let (_, rest) = response.split_once("\"token\":\"").expect(&response);
     rest.split('"').next().unwrap().to_owned()
 }
@@ -581,10 +585,12 @@ fn archive_categories_protect_their_tags_from_deletion() {
 #[test]
 fn archive_category_naming_no_tag_fails_startup() {
     let dir = tempfile::tempdir().unwrap();
-    let addr = format!("127.0.0.1:{}", free_port());
     let out = run(
         dir.path(),
-        &[("ARCHIVE_CATEGORIES", "invoices"), ("LISTEN_ADDR", &addr)],
+        &[
+            ("ARCHIVE_CATEGORIES", "invoices"),
+            ("LISTEN_ADDR", ANY_PORT),
+        ],
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
