@@ -170,7 +170,7 @@ function json(response: ServerResponse, status: number, body: unknown): void {
 /** Serves a built directory as the Rust server does, with a fake API. */
 export async function serve(
 	directory: string,
-	/** `followed`: some mails are to reply, and one waits for a reply. */
+	/** `followed`: some mails are to reply, and two wait for a reply. */
 	options: { csp?: string; followed?: boolean } = {}
 ): Promise<{
 	url: string;
