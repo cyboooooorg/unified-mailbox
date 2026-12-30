@@ -72,10 +72,42 @@ describe('TagsSection', () => {
 		expect(text.getBoundingClientRect().height).toBeLessThan(size * 3.2);
 	});
 
+	/** This entry is marked first, so that coming back shows the section. */
+	const opened = (path: string) =>
+		vi.waitFor(() =>
+			expect(goto.mock.calls).toEqual([
+				['/settings#tags', { shallow: true, replace: true }],
+				[path]
+			])
+		);
+
 	it('leads to the page of a new tag', async () => {
 		const screen = await show({ data, failed: false });
 		await screen.getByRole('button', { name: 'New tag' }).click();
-		expect(goto).toHaveBeenCalledExactlyOnceWith('/settings/tag');
+		await opened('/settings/tag');
+	});
+
+	it('marks its entry of the history before it opens a tag', async () => {
+		const screen = await show({ data, failed: false });
+		await screen.getByRole('link').first().click();
+		await opened('/settings/tag?key=important');
+	});
+
+	it('leaves a press for a new tab to the browser', async () => {
+		const screen = await show({ data, failed: false });
+		await expect.element(screen.getByRole('link').first()).toBeInTheDocument();
+		const link = screen.getByRole('link').elements()[0];
+		let prevented: boolean | undefined;
+		// After the component's own listener: it keeps the test where it is.
+		const look = (event: Event) => {
+			prevented = event.defaultPrevented;
+			event.preventDefault();
+		};
+		window.addEventListener('click', look);
+		link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }));
+		window.removeEventListener('click', look);
+		expect(prevented).toBe(false);
+		expect(goto).not.toHaveBeenCalled();
 	});
 
 	it('says that it is loading, then that the server cannot be reached', async () => {

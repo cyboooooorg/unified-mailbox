@@ -580,5 +580,7 @@
 	"tags_delete_important": "Without it, Home cannot tell what needs your attention.",
 	"tags_delete_confirm": "Delete",
 	"tags_delete_target_gone": "That tag no longer exists. Choose another one.",
-	"tags_deleted": "{name} was deleted."
+	"tags_deleted": "{name} was deleted.",
+	"tags_created": "Tag created. Claude can pick it for the next mails.",
+	"tags_saved": "Tag saved."
 }

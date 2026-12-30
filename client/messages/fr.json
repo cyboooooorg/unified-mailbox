@@ -580,5 +580,7 @@
 	"tags_delete_important": "Sans elle, l'accueil ne peut plus dire ce qui demande votre attention.",
 	"tags_delete_confirm": "Supprimer",
 	"tags_delete_target_gone": "Cette étiquette n'existe plus. Choisissez-en une autre.",
-	"tags_deleted": "L'étiquette {name} est supprimée."
+	"tags_deleted": "L'étiquette {name} est supprimée.",
+	"tags_created": "Étiquette créée. Claude pourra la choisir pour les prochains mails.",
+	"tags_saved": "Étiquette enregistrée."
 }

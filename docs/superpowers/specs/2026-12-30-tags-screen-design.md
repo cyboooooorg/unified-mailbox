@@ -96,7 +96,8 @@ stays open. Success goes back to the section, with a message.
   the name of a default can no longer be doubled; the page replaces the form
   above the list.
 - Not here: sending the mails of a tag to Claude again (#49), the rules that use a
-  tag (#44), the exact text Claude receives, reordering.
+  tag (#44), the exact text Claude receives, reordering, the live preview of the
+  tag (the colour chosen shows in the choice).
 
 ## Tests
 

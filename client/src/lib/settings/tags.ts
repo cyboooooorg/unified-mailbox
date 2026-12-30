@@ -57,6 +57,25 @@ export function textsToSend(
 }
 
 /**
+ * Whether saving makes `tag` (`null`: a new one) read as another. `sent` is the
+ * name to save, `opened` the one the page showed: a name left as it was is not
+ * judged. A default tag that takes its names back answers to one in each language.
+ */
+export function nameRefused(
+	tag: Tag | null,
+	sent: string | null,
+	opened: string,
+	tags: Tag[]
+): boolean {
+	const key = tag?.key ?? null;
+	if (sent !== null) {
+		return (tag === null || sent !== opened.trim()) && nameTaken(sent, tags, key);
+	}
+	if (tag === null || tag.name === null) return false;
+	return searchedNames({ key: tag.key, name: null }).some((name) => nameTaken(name, tags, key));
+}
+
+/**
  * Whether another tag reads as `name`, ignoring case: the server compares the
  * stored names only, and an untouched default has none.
  */

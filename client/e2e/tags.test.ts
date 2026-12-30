@@ -37,6 +37,12 @@ const top = (page: Page) =>
 eachBrowser('a tag is created, then edited, on a phone', async (tools) => {
 	const { page, expect, violations } = tools;
 	await withApp(tools, '/settings', 360, async () => {
+		// The accounts, above the tags, come late: they would push the section away.
+		await page.route('**/api/v1/accounts', async (route) => {
+			await new Promise((resolve) => setTimeout(resolve, 800));
+			await route.continue();
+		});
+		await page.reload();
 		await rows(page).first().waitFor();
 		expect(await rows(page).count()).toBe(8);
 		await expectNothingWider(tools);
@@ -49,7 +55,8 @@ eachBrowser('a tag is created, then edited, on a phone', async (tools) => {
 		await press(page, 'Create');
 		await row(page, 'Voyages').waitFor();
 		expect(path(page)).toBe('/settings#tags');
-		// Back at the section, not at the top of Settings.
+		// Back at the section, not at the top of Settings, once all above has loaded.
+		await page.getByText('ann@example.com', { exact: false }).first().waitFor();
 		await expect.poll(() => top(page).then(Math.abs)).toBeLessThan(80);
 		expect(
 			await row(page, 'Voyages')
@@ -58,15 +65,14 @@ eachBrowser('a tag is created, then edited, on a phone', async (tools) => {
 		).toBe('rgb(18, 52, 86)');
 
 		await row(page, 'Voyages').click();
+		await field(page, 'Name').waitFor();
+		await expectNothingWider(tools);
 		await field(page, 'Name').fill('Invented journeys with a rather long name');
 		await press(page, 'Save');
 		await row(page, 'Invented journeys').waitFor();
+		await page.getByText('ann@example.com', { exact: false }).first().waitFor();
 		await expect.poll(() => top(page).then(Math.abs)).toBeLessThan(80);
 		await expectNothingWider(tools);
-		// The form left no trace in the history.
-		await page.goBack();
-		await rows(page).first().waitFor();
-		expect(new URL(page.url()).pathname).toBe('/settings');
 		expect(await violations()).toEqual([]);
 	});
 });
@@ -129,6 +135,54 @@ eachBrowser('the list follows a change made elsewhere', async (tools) => {
 			})
 		);
 		await row(page, 'Elsewhere').waitFor();
+		expect(await violations()).toEqual([]);
+	});
+});
+
+eachBrowser('the pages of the tags leave no entry in the history', async (tools) => {
+	const { page, expect, violations } = tools;
+	await withApp(tools, '/inbox', 360, async () => {
+		await page.getByRole('feed').waitFor();
+		await page.getByRole('link', { name: 'Settings' }).click();
+		const atSection = () => expect.poll(() => top(page).then(Math.abs)).toBeLessThan(80);
+		await row(page, 'Work').click();
+		await press(page, 'Cancel');
+		await rows(page).first().waitFor();
+		await atSection();
+		await row(page, 'Personal').click();
+		await press(page, 'Save');
+		await page.getByText('Tag saved.').waitFor();
+		await atSection();
+		// The browser's own Back, from the page of a tag.
+		await row(page, 'Work').click();
+		await field(page, 'Name').waitFor();
+		await page.goBack();
+		await rows(page).first().waitFor();
+		await atSection();
+		// One more leaves Settings.
+		await page.goBack();
+		await page.getByRole('feed').waitFor();
+		expect(new URL(page.url()).pathname).toBe('/inbox');
+		expect(await violations()).toEqual([]);
+	});
+});
+
+eachBrowser('a name the server finds taken is refused', async (tools) => {
+	const { page, expect, violations } = tools;
+	await withApp(tools, '/settings/tag', 360, async () => {
+		await field(page, 'Name').fill('Elsewhere');
+		await field(page, 'Description').fill('Invented.');
+		// Taken after the page read the tags.
+		await page.evaluate(() =>
+			fetch('/api/v1/tags', {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ name: 'elsewhere', description: 'Invented.' })
+			})
+		);
+		await press(page, 'Create');
+		await page.getByText('A tag already has this name.').waitFor();
+		expect(await field(page, 'Name').inputValue()).toBe('Elsewhere');
 		expect(await violations()).toEqual([]);
 	});
 });

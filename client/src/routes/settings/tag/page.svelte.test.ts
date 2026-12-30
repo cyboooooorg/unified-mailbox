@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import type { components } from '../../../lib/api/schema';
@@ -16,9 +16,14 @@ const mocks = vi.hoisted(() => ({
 	post: vi.fn(),
 	put: vi.fn(),
 	del: vi.fn(),
+	navigated: vi.fn(),
 	page: { url: new URL('http://localhost/') }
 }));
-vi.mock('$app/navigation', () => ({ goto: mocks.goto }));
+vi.mock('$app/navigation', () => ({
+	goto: mocks.goto,
+	afterNavigate: (callback: (navigation: unknown) => void) =>
+		mocks.navigated.mockImplementation(callback)
+}));
 vi.mock('$app/state', () => ({ page: mocks.page }));
 vi.mock('../../../lib/api/app', () => ({
 	api: { GET: mocks.get, POST: mocks.post, PUT: mocks.put, DELETE: mocks.del }
@@ -57,6 +62,7 @@ const refused = (code: string, status: number) => ({
 beforeEach(async () => {
 	tags = [important, work, spam, invoices];
 	mocks.goto.mockReset().mockResolvedValue(undefined);
+	mocks.navigated.mockReset();
 	mocks.get
 		.mockReset()
 		.mockImplementation(() => Promise.resolve({ data: tags, response: { status: 200 } }));
@@ -83,7 +89,7 @@ const press = (screen: Screen, label: string) =>
 	screen.getByRole('button', { name: label, exact: true }).click();
 const back = () =>
 	expect(mocks.goto).toHaveBeenCalledExactlyOnceWith('/settings#tags', {
-		replaceState: true
+		replace: true
 	});
 
 /** The body of the one call made. */
@@ -152,6 +158,18 @@ describe('a new tag', () => {
 		await press(screen, 'Create');
 		await expect.element(screen.getByText('A tag already has this name.')).toBeInTheDocument();
 		expect(mocks.post).not.toHaveBeenCalled();
+	});
+
+	it('does not take back a default name another tag has in the other language', async () => {
+		tags = [
+			tag('work', { name: 'Job' }),
+			tag('mine', { name: 'Travail', description: 'Mine.', is_default: false })
+		];
+		const screen = await open('work');
+		await press(screen, 'Original texts');
+		await press(screen, 'Save');
+		await expect.element(screen.getByText('A tag already has this name.')).toBeInTheDocument();
+		expect(mocks.put).not.toHaveBeenCalled();
 	});
 
 	it('that already reads as another in French can still change colour', async () => {
@@ -411,5 +429,92 @@ describe('deleting', () => {
 		await ask('invoices');
 		await confirm();
 		await vi.waitFor(back);
+	});
+});
+
+/** As SvelteKit says it once the page is there. */
+function cameFrom(pathname: string, type = 'link', delta?: number) {
+	mocks.navigated({ from: { url: new URL(pathname, 'http://localhost') }, type, delta });
+}
+
+describe('leaving', () => {
+	const spy = () => vi.spyOn(history, 'back');
+	let goBack: ReturnType<typeof spy>;
+	beforeEach(() => {
+		goBack = spy().mockImplementation(() => {});
+	});
+	afterEach(() => goBack.mockRestore());
+
+	it.each([
+		['Cancel', () => Promise.resolve()],
+		['Save', () => Promise.resolve()]
+	])('with %s goes back in the history when Settings opened the page', async (label) => {
+		const screen = await open('work');
+		await expect.element(name(screen)).toHaveValue('Work');
+		cameFrom('/settings');
+		await press(screen, label);
+		await vi.waitFor(() => expect(goBack).toHaveBeenCalledOnce());
+		expect(mocks.goto).not.toHaveBeenCalled();
+	});
+
+	it('goes back once, however often Cancel is pressed', async () => {
+		const screen = await open('work');
+		await expect.element(name(screen)).toHaveValue('Work');
+		cameFrom('/settings');
+		await press(screen, 'Cancel');
+		await press(screen, 'Cancel');
+		expect(goBack).toHaveBeenCalledOnce();
+	});
+
+	it('goes back after a deletion too, and after Forward', async () => {
+		await ask('invoices');
+		cameFrom('/settings', 'popstate', 1);
+		await confirm();
+		await vi.waitFor(() => expect(goBack).toHaveBeenCalledOnce());
+		expect(mocks.goto).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		['another page', '/inbox', 'link', undefined],
+		['Settings by Back', '/settings', 'popstate', -1]
+	])('replaces the entry when reached from %s', async (_, from, type, delta) => {
+		const screen = await open('work');
+		await expect.element(name(screen)).toHaveValue('Work');
+		cameFrom(from, type, delta);
+		await press(screen, 'Cancel');
+		back();
+		expect(goBack).not.toHaveBeenCalled();
+	});
+});
+
+describe('a save', () => {
+	it('of a new tag says so', async () => {
+		const screen = await open();
+		await name(screen).fill('Travel');
+		await description(screen).fill('Tickets.');
+		await press(screen, 'Create');
+		await vi.waitFor(back);
+		expect(messages.current?.text).toBe('Tag created. Claude can pick it for the next mails.');
+	});
+
+	it('of a tag says so', async () => {
+		const screen = await open('work');
+		await press(screen, 'Save');
+		await vi.waitFor(back);
+		expect(messages.current?.text).toBe('Tag saved.');
+	});
+});
+
+describe('a tag deleted elsewhere', () => {
+	it('keeps the name of a tag deleted elsewhere', async () => {
+		mocks.del.mockResolvedValue(refused('not_found', 404));
+		const screen = await open('invoices');
+		await expect.element(name(screen)).toHaveValue('Invoices');
+		tags = [important, work, spam];
+		await press(screen, 'Delete…');
+		await expect.element(dialog()).toHaveAccessibleName('Delete \u2068Invoices\u2069?');
+		await confirm();
+		await vi.waitFor(back);
+		expect(messages.current?.text).toBe('\u2068Invoices\u2069 was deleted.');
 	});
 });

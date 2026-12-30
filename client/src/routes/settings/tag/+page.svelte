@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onDestroy, tick } from 'svelte';
-	import { goto } from '$app/navigation';
+	import { afterNavigate, goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { m } from '#lib/paraglide/messages.js';
 	import { api } from '../../../lib/api/app';
@@ -16,7 +16,7 @@
 		DESCRIPTION_CHARS,
 		firstUnusedColor,
 		NAME_CHARS,
-		nameTaken,
+		nameRefused,
 		TAG_COLORS,
 		textsToSend
 	} from '../../../lib/settings/tags';
@@ -81,10 +81,24 @@
 	}
 	void load();
 
+	/** Whether the entry before this one in the history is Settings. */
+	let cameFromSettings = false;
+	afterNavigate((navigation) => {
+		cameFromSettings =
+			navigation.from?.url.pathname === '/settings' &&
+			// Reached with Back, the entry before is another one.
+			(navigation.type !== 'popstate' || navigation.delta > 0);
+	});
+
+	let leaving = false;
+
+	/** Leaves the page of a tag without a trace in the history where it can. */
 	function leave() {
-		// The page of a tag leaves no trace in the history: Back would show it again.
+		if (leaving) return;
+		leaving = true;
+		if (cameFromSettings) return history.back();
 		// eslint-disable-next-line svelte/no-navigation-without-resolve
-		return goto('/settings#tags', { replaceState: true });
+		return goto('/settings#tags', { replace: true });
 	}
 
 	async function focusRefused() {
@@ -100,20 +114,18 @@
 	}
 
 	async function save() {
-		if (busy) return;
+		if (busy || leaving) return;
 		error = null;
-		// A name kept is not judged: it may be a default one in the other language.
-		const renamed = key === null || name.trim() !== opened.name.trim();
+		const texts = textsToSend(tag, { name, description }, opened);
 		nameError = !name.trim()
 			? m.tags_name_empty()
-			: renamed && nameTaken(name, tags, key)
+			: nameRefused(tag, texts.name, opened.name, tags)
 				? errorMessage('tag_name_taken')
 				: null;
 		descriptionError = description.trim() ? null : m.tags_description_empty();
 		if (nameError || descriptionError) return void focusRefused();
 		busy = true;
 		try {
-			const texts = textsToSend(tag, { name, description }, opened);
 			const {
 				data,
 				error: failure,
@@ -129,8 +141,10 @@
 						signal: left.signal
 					});
 			if (left.signal.aborted) return;
-			if (data) await leave();
-			else if (failure?.error?.code === 'tag_name_taken') {
+			if (data) {
+				messages.show(key === null ? m.tags_created() : m.tags_saved());
+				await leave();
+			} else if (failure?.error?.code === 'tag_name_taken') {
 				nameError = errorMessage('tag_name_taken');
 				void focusRefused();
 			} else error = response.status === 404 ? m.tags_missing() : describeError(failure);
@@ -149,7 +163,11 @@
 	/** As the server has them now, which the fields do not follow. */
 	const current = $derived(tags.find((one) => one.key === key));
 	const count = $derived(current?.mail_count ?? 0);
-	const shownName = $derived(key === null ? '' : tagName(key, tags));
+	// Deleted elsewhere, it keeps the name the page opened it with.
+	const shownName = $derived.by(() => {
+		const known = current ?? tag;
+		return key === null ? '' : tagName(key, known ? [known] : []);
+	});
 
 	let asked = $state(false);
 	let moveTo = $state('');

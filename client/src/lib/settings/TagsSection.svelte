@@ -18,10 +18,23 @@
 	const mails = (count: number) =>
 		count === 1 ? m.tags_mails_one() : m.tags_mails({ count: formatNumber(count, locale.current) });
 
-	/** Fixed app paths: there is nothing to resolve against a base. */
-	function create() {
+	/**
+	 * Opens the page of a tag, after marking this entry of the history with the
+	 * section: Back, which that page also uses to leave, then shows it again.
+	 * Fixed app paths: there is nothing to resolve against a base.
+	 */
+	async function open(path: string) {
 		// eslint-disable-next-line svelte/no-navigation-without-resolve
-		void goto('/settings/tag');
+		await goto('/settings#tags', { shallow: true, replace: true });
+		// eslint-disable-next-line svelte/no-navigation-without-resolve
+		await goto(path);
+	}
+
+	function follow(event: MouseEvent, path: string) {
+		// A new tab or window stays the browser's own doing.
+		if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+		event.preventDefault();
+		void open(path);
 	}
 </script>
 
@@ -38,8 +51,11 @@
 			<ul>
 				{#each tags.data as tag (tag.key)}
 					<li>
-						<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
-						<a href="/settings/tag?key={tag.key}">
+						<!-- eslint-disable svelte/no-navigation-without-resolve -->
+						<a
+							href="/settings/tag?key={tag.key}"
+							onclick={(event) => follow(event, `/settings/tag?key=${tag.key}`)}
+						>
 							<span class="dot" style:--tag={tag.color} aria-hidden="true"></span>
 							<strong><bdi>{withoutBidi(tagName(tag.key, [tag]))}</bdi></strong>
 							<span class="count">{mails(tag.mail_count)}</span>
@@ -48,10 +64,11 @@
 								<bdi>{withoutBidi(tag.description ?? defaultDescription(tag.key))}</bdi>
 							</span>
 						</a>
+						<!-- eslint-enable svelte/no-navigation-without-resolve -->
 					</li>
 				{/each}
 			</ul>
-			<div class="new"><Button onclick={create}>{m.tags_new()}</Button></div>
+			<div class="new"><Button onclick={() => open('/settings/tag')}>{m.tags_new()}</Button></div>
 		{/if}
 	</Section>
 </div>

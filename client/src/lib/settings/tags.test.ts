@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { components } from '../api/schema';
 import { locale } from '../i18n/locale.svelte';
-import { firstUnusedColor, nameTaken, TAG_COLORS, textsToSend } from './tags';
+import { firstUnusedColor, nameRefused, nameTaken, TAG_COLORS, textsToSend } from './tags';
 
 type Tag = components['schemas']['TagDto'];
 
@@ -95,6 +95,28 @@ describe('nameTaken', () => {
 
 	it('forgets the default name of a renamed tag', () => {
 		expect(nameTaken('Work', [tag('work', { name: 'Job' })], null)).toBe(false);
+	});
+});
+
+describe('nameRefused', () => {
+	const renamed = tag('work', { name: 'Job' });
+	const travail = own('travail', 'Travail');
+
+	it('refuses a default name taken back while another tag has it in either language', () => {
+		expect(nameRefused(renamed, null, 'Job', [renamed, travail])).toBe(true);
+		expect(nameRefused(renamed, null, 'Job', [renamed, own('other', 'work')])).toBe(true);
+		expect(nameRefused(renamed, null, 'Job', [renamed])).toBe(false);
+	});
+
+	it('does not judge a default name that was never changed', () => {
+		const work = tag('work');
+		expect(nameRefused(work, null, 'Work', [work, travail])).toBe(false);
+	});
+
+	it('judges a new name, and not one left as it was', () => {
+		expect(nameRefused(travail, 'Travail', 'Travail', [tag('work'), travail])).toBe(false);
+		expect(nameRefused(travail, 'Work', 'Travail', [tag('work'), travail])).toBe(true);
+		expect(nameRefused(null, 'Travail', '', [travail])).toBe(true);
 	});
 });
 

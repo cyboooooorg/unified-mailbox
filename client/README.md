@@ -139,8 +139,8 @@ of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
   that `eachBrowser` gives, not the one of `vitest`: the browsers run at the
   same time. Run `npm run build` first.
   The mails and the tags of the fake server can be changed, and each server has
-  its own (`e2e/tag-store.ts` answers as the server's tag routes): a test that
-  changes them starts its own.
+  its own (`e2e/tag-store.ts` answers as the server's tag routes, as far as the
+  tests reach): a test that changes them starts its own.
 
 `npx vitest --project unit` or `--project browser` runs one kind.
 
@@ -161,18 +161,18 @@ the page holds. What matters when changing it:
   translated ones, and sends `null` for a text left as such, so that it still
   follows the language.
 - A name is refused when another tag shows it in either language, as the search
-  matches both.
+  matches both, "Original texts" included. A name left as it was is not judged.
 - What is typed does not follow `tags_changed`. The tags are read again when the
   delete dialog opens, for its counts and its choices.
-- Cancel, Save and Delete go back to `/settings#tags`, replacing the page of the
-  tag in the history.
+- Before it opens a tag, the section marks its own entry of the history
+  `/settings#tags`. Cancel, Save and Delete then go back in the history, so the
+  page of the tag leaves no entry; opened directly, they replace it with
+  `/settings#tags`.
 - "See its mails" leads to the list filtered by the tag (`tagSearch` in
   `src/lib/inbox/filters.ts`). The filters cannot say "everywhere but the trash":
   for spam it looks in the inbox, the archive and the junk, which leaves the
   folders out; for any other tag it looks everywhere but the junk (and the sent
   mails). The list may then hold fewer mails than the count.
-- `api/openapi.json` declares `move_to` of `DELETE /api/v1/tags/{key}` in the
-  path; the server reads it from the query, and the page sends it there.
 
 ## Home
 
