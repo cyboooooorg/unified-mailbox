@@ -184,8 +184,9 @@ considered: the first drew near the default Promotions pink in dark
 mode, the second near the orange of Important.
 
 A tag's colour is chosen by the user, so it is never a text colour nor
-the only sign: it fills a dot, next to the tag's name in `--mute`. It is
-set with `style:--tag={color}`.
+the only sign: it fills a dot, next to the tag's name in `--mute`, or in
+Statistics a bar under the name (#253). It is set with
+`style:--tag={color}`.
 
 Spacing (gaps, margins, paddings) goes in steps of 4 px, or of 2 px where
 4 is too coarse (6, 10, 14, 18 px): never an odd or a fractional number

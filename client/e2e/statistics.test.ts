@@ -96,17 +96,41 @@ eachBrowser('the numbers stay in one column, "archive all" or not', async ({ pag
 	expect(Math.abs(button.y + button.height / 2 - number.y - number.height / 2)).toBeLessThan(4);
 });
 
-eachBrowser('a sender keeps room for its name with large text', async ({ page, expect }) => {
-	await open(page, 320);
-	await page.evaluate(() => {
-		document.documentElement.style.fontSize = '200%';
-	});
-	const widths = await page
-		.locator('section[aria-labelledby="statistics-senders"] .grow')
-		.evaluateAll((all) => all.map((one) => one.getBoundingClientRect().width));
-	expect(widths.length).toBeGreaterThan(1);
-	expect(Math.min(...widths)).toBeGreaterThan(100);
+eachBrowser('the chart keeps its colours when the system forces its own', async (tools) => {
+	const { page, expect } = tools;
+	await open(page, 1100);
+	const colors = () =>
+		page
+			.locator('.column, .bar')
+			.evaluateAll((all) => all.map((one) => getComputedStyle(one).backgroundColor));
+	const before = await colors();
+	expect(new Set(before).size).toBeGreaterThan(3);
+	await page.emulateMedia({ forcedColors: 'active' });
+	expect(await colors()).toEqual(before);
+	const forced = await page.evaluate(() => matchMedia('(forced-colors: active)').matches);
+	const opacity = await page
+		.locator('.column')
+		.first()
+		.evaluate((one) => getComputedStyle(one).opacity);
+	expect(opacity).toBe(forced ? '1' : '0.8');
 });
+
+eachBrowser(
+	'a sender and a tag keep room for their name with large text',
+	async ({ page, expect }) => {
+		await open(page, 320);
+		await page.evaluate(() => {
+			document.documentElement.style.fontSize = '200%';
+		});
+		for (const section of ['senders', 'week']) {
+			const widths = await page
+				.locator(`section[aria-labelledby="statistics-${section}"] li .grow`)
+				.evaluateAll((all) => all.map((one) => one.getBoundingClientRect().width));
+			expect(widths.length).toBeGreaterThan(1);
+			expect(Math.min(...widths)).toBeGreaterThan(100);
+		}
+	}
+);
 
 for (const width of [360, 1100]) {
 	eachBrowser(`every title is 8 px above its section in ${width} px`, async ({ page, expect }) => {

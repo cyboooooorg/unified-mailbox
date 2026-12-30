@@ -1,7 +1,7 @@
 <!--
-	The mails of the last seven days: a column for each, then the tags of the day chosen, or of
-	the seven. The list gives every colour its name and its number: the colours alone are too
-	close to each other, and the user may change them.
+	The mails of the last seven days: a column for each, then a bar for each tag of the day
+	chosen, or of the seven. The name of a tag is above its bar: the colours alone are too close
+	to each other, and the user may change them.
 -->
 <script lang="ts">
 	import ChevronRight from '@lucide/svelte/icons/chevron-right';
@@ -10,7 +10,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { toSearch } from '../inbox/filters';
 	import { tagName } from '../inbox/names';
-	import { longDay, shortDay } from './format';
+	import { formatPart, longDay, shortDay } from './format';
 	import { together, type StatisticsData } from './load';
 	import { numbers } from './numbers';
 
@@ -22,6 +22,7 @@
 	const day = $derived(chosen?.day ?? null);
 	const shown = $derived(together(chosen ? [chosen] : days));
 	const highest = $derived(Math.max(...days.map(({ counts }) => counts.total)));
+	const longest = $derived(Math.max(...shown.tags.map(({ count }) => count)));
 
 	const number = (count: number) => formatNumber(count, locale.current);
 	const mails = (count: number) =>
@@ -35,17 +36,6 @@
 		isToday(one)
 			? `${m.statistics_today()}, ${longDay(one, locale.current)}`
 			: longDay(one, locale.current);
-
-	/** From the bottom of a column: the order of the tags, then the deleted ones, then none. */
-	function stacked(counts: (typeof days)[number]['counts']) {
-		const place = (key: string | null) => {
-			const at = tags.findIndex((tag) => tag.key === key);
-			return key === null ? tags.length + 1 : at < 0 ? tags.length : at;
-		};
-		return counts.tags
-			.map(({ tag, count }) => ({ tag: tag ?? null, count }))
-			.sort((a, b) => place(a.tag) - place(b.tag));
-	}
 </script>
 
 {#if highest === 0}
@@ -66,11 +56,7 @@
 					<span class="plot">
 						<span class="total">{number(counts.total)}</span>
 						{#if counts.total > 0}
-							<span class="column" style:--height={counts.total / highest}>
-								{#each stacked(counts) as { tag, count } (tag)}
-									<span class="part" style:--count={count} style:--tag={color(tag)}></span>
-								{/each}
-							</span>
+							<span class="column" style:--height={counts.total / highest}></span>
 						{/if}
 					</span>
 					<span class="day">
@@ -82,7 +68,7 @@
 
 		<!-- The links are fixed app paths: there is nothing to resolve against a base. -->
 		<!-- eslint-disable svelte/no-navigation-without-resolve -->
-		<div>
+		<div class="list">
 			<p class="shown" role="status">
 				<b>{day ? fullDay(day) : m.statistics_whole_week()}</b>
 				{#if shown.total > 0}
@@ -95,10 +81,12 @@
 				{#each shown.tags as { tag, count } (tag)}
 					<li>
 						<a class="row" href="/inbox{toSearch(numbers.receivedAs(day, tag ?? null, only))}">
-							<span class="dot" style:--tag={color(tag ?? null)}></span>
 							<span class="grow">{name(tag ?? null)}</span>
+							<span class="percent">{formatPart(count, shown.total, locale.current)}</span>
 							<b>{number(count)}</b>
 							<ChevronRight size={19} aria-hidden="true" />
+							<span class="bar" style:--part={count / longest} style:--tag={color(tag ?? null)}
+							></span>
 						</a>
 					</li>
 				{/each}
@@ -163,23 +151,17 @@
 	}
 	/* The number above keeps its place on the highest one. */
 	.column {
-		display: flex;
-		flex-direction: column-reverse;
-		gap: 2px;
 		width: min(60%, 2.25rem);
 		height: calc(var(--height) * (100% - 1.75rem));
 		min-height: 3px;
-		overflow: hidden;
 		border-radius: 4px 4px 0 0;
+		background: var(--mute);
+		/* Behind the bars of the tags, which have the colours. */
+		opacity: 0.8;
 	}
-	.part {
-		flex: var(--count) 1 0;
-		min-height: 1px;
-	}
-	.part,
-	.dot {
-		background: var(--tag);
-		/* The colours of the tags are what is shown. */
+	.column,
+	.bar {
+		/* Their colour is what is shown. */
 		forced-color-adjust: none;
 	}
 	.shown {
@@ -204,10 +186,47 @@
 		text-decoration: underline;
 		text-underline-offset: 0.2em;
 	}
-	.dot {
-		flex: none;
-		width: 0.625rem;
+	.list {
+		container-type: inline-size;
+	}
+	/* The bars part the rows: no line between them. */
+	.list li {
+		border-bottom: 0;
+	}
+	.list .row {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) auto auto auto;
+		gap: 0.25rem 0.625rem;
+	}
+	.percent {
+		color: var(--mute);
+		font-size: var(--small);
+		font-variant-numeric: tabular-nums;
+	}
+	.row b {
+		min-width: 2.75rem;
+		text-align: right;
+	}
+	.bar {
+		grid-column: 1 / -1;
+		width: calc(var(--part) * 100%);
+		min-width: 2px;
 		height: 0.625rem;
-		border-radius: 50%;
+		border-radius: 0 4px 4px 0;
+		background: var(--tag);
+	}
+	@media (forced-colors: active) {
+		.column {
+			opacity: 1;
+		}
+	}
+	/* With large text on a phone, the numbers beside the name would leave it no width. */
+	@container (max-width: 16rem) {
+		.list .grow {
+			grid-column: 1 / -1;
+		}
+		.percent {
+			grid-column: 2;
+		}
 	}
 </style>

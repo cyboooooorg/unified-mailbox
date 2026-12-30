@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { formatCost, formatMoment, formatMonth, formatShare, modelName } from './format';
+import {
+	formatCost,
+	formatMoment,
+	formatMonth,
+	formatPart,
+	formatShare,
+	modelName
+} from './format';
 
 /** Intl separates with spaces that do not break. */
 const plain = (text: string) => text.replace(/[\u00a0\u202f]/g, ' ');
@@ -54,5 +61,20 @@ describe('a moment', () => {
 		const at = (day: number) => new Date(2026, 11, day, 12, 30).toISOString();
 		expect(formatMoment(at(29), now, 'fr')).toBe('12:30');
 		expect(formatMoment(at(31), now, 'fr')).toMatch(/^jeudi 31 décembre.* 12:30$/);
+	});
+});
+
+describe('the part of a tag', () => {
+	it('is rounded', () => {
+		expect(formatPart(50, 176, 'en')).toBe('28%');
+		expect(plain(formatPart(50, 176, 'fr'))).toBe('28 %');
+		expect(formatPart(4, 4, 'en')).toBe('100%');
+	});
+
+	it('is never nothing for a mail, nor all while there are others', () => {
+		expect(formatPart(1, 400, 'en')).toBe('< 1%');
+		expect(plain(formatPart(1, 400, 'fr'))).toBe('< 1 %');
+		expect(formatPart(1, 200, 'en')).toBe('1%');
+		expect(formatPart(399, 400, 'en')).toBe('99%');
 	});
 });

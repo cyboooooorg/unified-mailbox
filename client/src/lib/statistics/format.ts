@@ -34,6 +34,15 @@ export function formatShare(share: number, language: Language): string {
 	return new Intl.NumberFormat(language, { style: 'percent' }).format(percent);
 }
 
+/** Rounded; a part is never said to be nothing, nor all. */
+export function formatPart(count: number, total: number, language: Language): string {
+	const format = (percent: number) =>
+		new Intl.NumberFormat(language, { style: 'percent' }).format(percent / 100);
+	const percent = Math.round((count / total) * 100);
+	if (percent === 0) return `< ${format(1)}`;
+	return format(count < total ? Math.min(percent, 99) : percent);
+}
+
 /** `2026-12`, a month in UTC. */
 export function formatMonth(month: string, language: Language): string {
 	return new Intl.DateTimeFormat(language, {
