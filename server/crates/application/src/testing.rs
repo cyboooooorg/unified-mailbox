@@ -2753,7 +2753,6 @@ impl FakeMailProvider {
         self.0.lock().unwrap().html.remove(id);
     }
 
-    /// Makes `fetch_html` wait for ever.
     /// What `attachments` lists for the mail, each file with the bytes
     /// `attachment` gives for it.
     pub fn set_attachments(&self, id: &str, files: Vec<(ports::ListedAttachment, Vec<u8>)>) {
@@ -2777,6 +2776,7 @@ impl FakeMailProvider {
         self.0.lock().unwrap().attachment_hangs = hangs;
     }
 
+    /// Makes `fetch_html` wait for ever.
     pub fn html_hangs(&self) {
         self.0.lock().unwrap().html_hangs = true;
     }

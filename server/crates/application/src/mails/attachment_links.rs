@@ -54,7 +54,8 @@ pub(crate) struct Linked {
     pub(crate) id: MailId,
     /// The one the link was given to.
     pub(crate) device: DeviceId,
-    /// The user accepted a warning about the file.
+    /// The user accepted the warning that the mail is dangerous: the file
+    /// is still given once the mail is. Not for another warning.
     pub(crate) confirmed: bool,
     pub(crate) file: Arc<AttachmentFile>,
 }

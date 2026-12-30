@@ -605,7 +605,7 @@
             }
           },
           "404": {
-            "description": "Unknown or expired token, revoked device, or a mail that became dangerous since and a link that was not confirmed; the body is empty"
+            "description": "Unknown or expired token, revoked device, or a mail that became dangerous since, unless the warning confirmed for the link was that one; the body is empty"
           }
         },
         "security": [
@@ -2690,7 +2690,7 @@
     "/api/v1/mails/{id}/attachment-links": {
       "post": {
         "summary": "Reads one file of a mail from its mailbox and gives the address to\ndownload it from.",
-        "description": "The link works for 5 minutes, more than once. The answer comes once the\nfile is read, which may take 2 minutes.",
+        "description": "The link works for 5 minutes, more than once. The answer comes once the\nfile is read: 2 minutes at most for the list of the mail, then 2 for the\nfile, and two files are read at once, so a third waits for its turn.",
         "operationId": "create_attachment_link",
         "parameters": [
           {
@@ -2756,7 +2756,7 @@
             }
           },
           "413": {
-            "description": "The file is over 50 MB (`attachment_too_large`), or the body too large (`payload_too_large`)",
+            "description": "The file is over 50 MB, or the mail too large to be read whole where it must be (`attachment_too_large`); or the body too large (`payload_too_large`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2796,7 +2796,7 @@
             }
           },
           "503": {
-            "description": "The mailbox cannot be reached, refuses, must be reconnected, or took more than 2 minutes to give the file (`provider_unavailable`)",
+            "description": "The mailbox cannot be reached, refuses, must be reconnected, or took more than 2 minutes to list the files or to give the file (`provider_unavailable`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -2811,7 +2811,7 @@
     "/api/v1/mails/{id}/attachments": {
       "get": {
         "summary": "Lists the files of a mail, in its order, as its mailbox has them now.",
-        "description": "An image the formatted view shows is not one of them.",
+        "description": "The images the formatted view shows are not among them: when it has no\nroom for all of them, they are all listed. The answer may take 2 minutes,\nwhere the whole message is read for it.",
         "operationId": "list_attachments",
         "parameters": [
           {
@@ -2869,6 +2869,16 @@
               }
             }
           },
+          "413": {
+            "description": "The mail is too large to be read whole, where it must be to tell its files (`attachment_too_large`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal error",
             "content": {
@@ -2880,7 +2890,7 @@
             }
           },
           "503": {
-            "description": "The mailbox cannot be reached, refuses or must be reconnected (`provider_unavailable`)",
+            "description": "The mailbox cannot be reached, refuses, must be reconnected, or took more than 2 minutes (`provider_unavailable`)",
             "content": {
               "application/json": {
                 "schema": {

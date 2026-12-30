@@ -1085,16 +1085,20 @@ written on the server's disk:
   `null`. `warning` is `dangerous_mail` (the mail may only be shown as text),
   `risky_type` (the file may run code) or `null`. `download` is `yes`,
   `too_large` (over 50 MB) or `cloud_link` (a link to a file kept elsewhere:
-  open it in its mailbox). An image the formatted view shows is not listed.
+  open it in its mailbox). The images the formatted view shows are not listed:
+  when the mail holds more than it has room for (50 images, 8 MB in all), or
+  one of unknown size, they are all listed. The list takes 2 minutes at most.
 - `POST /mails/{id}/attachment-links` with `{"attachment_id": "2"}` reads the
   file and answers `{"url": "/api/v1/attachments/download?t=…",
   "expires_at": "…"}`. A file with a `warning` also needs `"confirmed": true`.
-  The answer comes once the file is read, within 2 minutes.
+  The answer comes once the file is read: 2 minutes at most for the list of the
+  mail, then 2 for the file. Two files are read at once, so a third also waits
+  for its turn.
 - `GET /attachments/download?t=…` is the file, as
   `application/octet-stream` to be saved. It needs no bearer token, and works
   more than once for 5 minutes. It answers an empty `404` once expired, when
-  the device is revoked, when the mail became dangerous since and the link was
-  not confirmed, after a restart, or when the server dropped the file to keep
+  the device is revoked, when the mail became dangerous since (unless the
+  warning you confirmed for the link was `dangerous_mail`), after a restart, or when the server dropped the file to keep
   100 MB of them at most in memory.
 
 | Error of `/attachments` and `/attachment-links` | When |
@@ -1104,8 +1108,8 @@ written on the server's disk:
 | `409 mail_missing` | The mailbox no longer has the mail |
 | `409 attachment_not_downloadable` | The file is a link to one kept elsewhere |
 | `409 confirmation_required` | The file has a warning, without `confirmed` |
-| `413 attachment_too_large` | The file is over 50 MB |
-| `503 provider_unavailable` | The mailbox is out of reach, refuses, must be reconnected, or took more than 2 minutes to give the file |
+| `413 attachment_too_large` | The file is over 50 MB, or the mail is too large to be read whole where it must be (the list answers it too) |
+| `503 provider_unavailable` | The mailbox is out of reach, refuses, must be reconnected, or took more than 2 minutes to list the files or to give one |
 
 | Parameter of `/mails` | Keeps |
 | --- | --- |

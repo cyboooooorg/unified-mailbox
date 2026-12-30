@@ -36,7 +36,9 @@ impl From<MailboxError> for OpenViewError {
         match error {
             MailboxError::Gone => OpenViewError::NotFound,
             MailboxError::Missing => OpenViewError::Missing,
-            MailboxError::Unavailable { .. } | MailboxError::Refused => OpenViewError::Unavailable,
+            MailboxError::Unavailable { .. } | MailboxError::Refused | MailboxError::TooLarge => {
+                OpenViewError::Unavailable
+            }
             MailboxError::Repository(error) => OpenViewError::Repository(error),
         }
     }

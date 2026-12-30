@@ -39,7 +39,7 @@ impl From<MailboxError> for MarkReadError {
         match error {
             MailboxError::Gone | MailboxError::Missing => MarkReadError::NotFound,
             MailboxError::Unavailable { over } => MarkReadError::Unavailable { over },
-            MailboxError::Refused => MarkReadError::Refused,
+            MailboxError::Refused | MailboxError::TooLarge => MarkReadError::Refused,
             MailboxError::Repository(error) => MarkReadError::Repository(error),
         }
     }

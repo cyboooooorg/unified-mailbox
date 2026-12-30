@@ -162,11 +162,7 @@ pub struct FetchedMail {
 
 /// The most bytes of HTML kept of a mail.
 pub const HTML_MAX_BYTES: usize = 16 * 1024 * 1024;
-pub use domain::INLINE_IMAGE_MAX_BYTES;
-/// The most bytes of inline images kept of a mail.
-pub const INLINE_IMAGES_MAX_BYTES: usize = 8_000_000;
-/// The most inline images kept of a mail.
-pub const INLINE_IMAGES_MAX: usize = 50;
+pub use domain::{INLINE_IMAGE_MAX_BYTES, INLINE_IMAGES_MAX, INLINE_IMAGES_MAX_BYTES};
 
 /// The longest the inline images of one mail are read for; past it the mail
 /// is returned with those already read. An image never costs the mail.
@@ -371,6 +367,10 @@ pub enum MailProviderError {
     /// help.
     #[error("mail provider rejected the request: {detail}")]
     Rejected { detail: String },
+    /// The mail is too large to be read whole, where it must be: retrying
+    /// will not help.
+    #[error("mail provider: the mail is too large")]
+    TooLarge,
     /// Anything else.
     #[error("mail provider failed: {detail}")]
     Failed { detail: String },

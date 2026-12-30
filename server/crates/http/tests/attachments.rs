@@ -236,6 +236,16 @@ async fn each_failure_of_the_mail_or_its_mailbox_has_its_code() {
 }
 
 #[tokio::test]
+async fn a_mail_too_large_to_be_read_is_told_on_both_routes() {
+    let m = with_files().await;
+    m.provider.fail_next(MailProviderError::TooLarge);
+    assert_error(list(&m).await, 413, "attachment_too_large").await;
+    m.provider.fail_next(MailProviderError::TooLarge);
+    let res = link(&m, json!({"attachment_id": "1"})).await;
+    assert_error(res, 413, "attachment_too_large").await;
+}
+
+#[tokio::test]
 async fn the_list_and_the_link_require_a_bearer_token() {
     let m = with_files().await;
     // The token of a link is not one.

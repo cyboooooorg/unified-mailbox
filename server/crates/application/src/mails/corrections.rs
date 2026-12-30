@@ -43,7 +43,7 @@ impl From<MailboxError> for CorrectionError {
         match error {
             MailboxError::Gone | MailboxError::Missing => CorrectionError::NotFound,
             MailboxError::Unavailable { .. } => CorrectionError::Unavailable,
-            MailboxError::Refused => CorrectionError::Refused,
+            MailboxError::Refused | MailboxError::TooLarge => CorrectionError::Refused,
             MailboxError::Repository(error) => CorrectionError::Repository(error),
         }
     }

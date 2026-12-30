@@ -43,11 +43,12 @@ all", a paperclip in the lists, a search operator, scanning for viruses.
 - The IMAP adapter reads 16 MiB of a message at most, from its start: it cannot
   give a file that comes later.
 
+Checked on 2026-12-30, on a throwaway account: Gmail gives an attached mail
+(`message/rfc822`) an `attachmentId`, like any file. Its source need not be cut
+from the raw message (`format=raw`).
+
 To check first, on the throwaway accounts:
 
-- what Gmail gives for an attached mail (`message/rfc822`): an `attachmentId`,
-  or only its parts. In the second case, its source is cut from the raw
-  message (`format=raw`);
 - that a download started after an awaited request is accepted by Chromium,
   Firefox and WebKit. Where it is not, the button becomes "Save" once the file
   is ready, and a second touch starts the download. An iPhone is tried by hand
@@ -62,10 +63,19 @@ an attachment unless it is:
 - part of the text: a nameless `text/*` part that is not marked `attachment`,
   other than `text/calendar`;
 - an image shown in the text: the mail may show formatted, its HTML refers to
-  the image's `Content-ID` (`domain::referred_cids`), and the image is of a kind
-  and a size the view accepts (`domain::ImageKind`, `INLINE_IMAGE_MAX_BYTES`).
-  Any other image is an attachment: one that nothing refers to, an SVG or a
-  HEIC, every image of a dangerous mail, or when the HTML cannot be read.
+  the image's `Content-ID` (`domain::referred_cids`), the image is of a kind
+  and a size the view accepts (`domain::ImageKind`, `INLINE_IMAGE_MAX_BYTES`),
+  and the view has room for every such image of the mail
+  (`domain::view_has_room`): 50 images and 8,000,000 bytes in all, each of a
+  known size. Past that, none is left out, since nothing tells which the view
+  keeps. Any other image is an attachment: one that nothing refers to, an SVG
+  or a HEIC, every image of a dangerous mail, or when the HTML cannot be read.
+
+The list is decided from what the mail declares, so an image may still be
+hidden though the view does not show it: one whose bytes are not what its type
+says, one over the pixel limits of the view, one the mailbox did not give in
+time for the view, or one left without room by the images written into the
+HTML (`data:`), which share the 8,000,000 bytes.
 
 The adapters tell which images the HTML refers to; whether the mail may show
 formatted is known by the use case. While the reader shows the plain text, the
@@ -124,7 +134,9 @@ read.
   the list when it is more than 5 % over the limit, since the size is an
   estimate, and never for an IMAP part in quoted-printable, whose encoded size
   tells little. So a file shown as available may, rarely, be refused.
-- Two files are read at once; a third waits. A read ends after 2 minutes.
+- Two files are read at once; a third waits.
+- The list is waited for 2 minutes at most, and so is the file: a link takes
+  one then the other, and the wait for a place in between.
 - 100 MB of files kept in memory; the oldest leave first. A download under way
   ends normally.
 - A link lives 5 minutes and may be used several times: a browser may ask
@@ -141,15 +153,27 @@ Two methods on `MailProvider`: the attachments of a mail, and the content of
 one by its identifier, with the most bytes accepted. A mail moved since the
 last pass is located again, as for the HTML (`open_view.rs`, `fetch`).
 
+A mailbox too large to read a mail whole, where it must, says so
+(`MailProviderError::TooLarge`): the list and the link answer
+`attachment_too_large`.
+
 - **Gmail:** the part tree of `format=full`, then `attachments.get` with the
   `attachmentId` of a fresh read. A mail that is only a file has an empty part
   id: it still needs an identifier.
 - **Outlook:** the body and the list of attachments, all its pages, then
   `/$value`, read as raw bytes and cut at the limit. An attached event or
-  contact is listed as Graph names it.
+  contact is listed as Graph names it. 1,000 attachments at most are listed.
 - **IMAP:** `BODYSTRUCTURE`, the HTML part when an image has a `Content-ID`,
-  then `BODY.PEEK[<section>]`. The file alone is read, never the whole message,
-  and never marked as read. Encodings: base64, quoted-printable, none.
+  then `BODY.PEEK[<section>]`. The file alone is read, and never marked as
+  read. Encodings: base64, quoted-printable, none. The HTML is read from 10
+  parts at most, 16 MiB in all.
+  - Behind Proton Mail Bridge, whose `BODYSTRUCTURE` is not standard, and on any
+    server whose structure cannot be read, the adapter reads the whole message
+    and takes the list and the file from it: 73 MB at most, two messages at
+    once, else `attachment_too_large`. A file past the 64 levels or the 10,000
+    parts of the parser (`mail-parser`) is then not listed.
+  - An answer holds 32 nested parentheses at most: deeper ones crash the parser
+    of the IMAP library.
 
 ### API
 
@@ -164,15 +188,17 @@ Outlook one may hold any character.
 
 The second reads the list again: the name, the size and the warning are never
 taken from the client. In order: mail unknown, `404`; mail gone from its
-mailbox, `409 mail_missing`; attachment unknown, `404 attachment_not_found`;
+mailbox, `409 mail_missing`; mail too large to be read whole, `413
+attachment_too_large`, as on the list; attachment unknown, `404 attachment_not_found`;
 cloud link, `409 attachment_not_downloadable`; too large, `413
 attachment_too_large`; a warning without `confirmed`, `409
 confirmation_required`; mailbox out of reach or refusing, as for the view.
 
 The third has the token as only authentication, like the views: 32 random
 bytes, kept as a hash. Any refusal is an empty `404`: unknown or expired token,
-device revoked, or a mail that became dangerous since, when the link was not
-confirmed.
+device revoked, or a mail that became dangerous since, unless the warning
+confirmed for the link was `dangerous_mail`. Confirming another warning, or
+none that was asked for, says nothing of the mail.
 
 Its headers: `Content-Type: application/octet-stream` whatever the mail
 declares, `Content-Disposition: attachment` with the name in ASCII and in

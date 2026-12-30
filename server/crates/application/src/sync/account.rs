@@ -1286,6 +1286,7 @@ pub(super) fn error_code(error: &MailProviderError) -> &str {
         | MailProviderError::Rejected { detail }
         | MailProviderError::Failed { detail } => detail,
         MailProviderError::NotFound => "not_found",
+        MailProviderError::TooLarge => "mail_too_large",
     }
 }
 

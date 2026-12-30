@@ -651,7 +651,8 @@ export interface paths {
          * Reads one file of a mail from its mailbox and gives the address to
          *     download it from.
          * @description The link works for 5 minutes, more than once. The answer comes once the
-         *     file is read, which may take 2 minutes.
+         *     file is read: 2 minutes at most for the list of the mail, then 2 for the
+         *     file, and two files are read at once, so a third waits for its turn.
          */
         post: operations["create_attachment_link"];
         delete?: never;
@@ -669,7 +670,9 @@ export interface paths {
         };
         /**
          * Lists the files of a mail, in its order, as its mailbox has them now.
-         * @description An image the formatted view shows is not one of them.
+         * @description The images the formatted view shows are not among them: when it has no
+         *     room for all of them, they are all listed. The answer may take 2 minutes,
+         *     where the whole message is read for it.
          */
         get: operations["list_attachments"];
         put?: never;
@@ -2638,7 +2641,7 @@ export interface operations {
                     "application/octet-stream": string;
                 };
             };
-            /** @description Unknown or expired token, revoked device, or a mail that became dangerous since and a link that was not confirmed; the body is empty */
+            /** @description Unknown or expired token, revoked device, or a mail that became dangerous since, unless the warning confirmed for the link was that one; the body is empty */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -4094,7 +4097,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
-            /** @description The file is over 50 MB (`attachment_too_large`), or the body too large (`payload_too_large`) */
+            /** @description The file is over 50 MB, or the mail too large to be read whole where it must be (`attachment_too_large`); or the body too large (`payload_too_large`) */
             413: {
                 headers: {
                     [name: string]: unknown;
@@ -4130,7 +4133,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
-            /** @description The mailbox cannot be reached, refuses, must be reconnected, or took more than 2 minutes to give the file (`provider_unavailable`) */
+            /** @description The mailbox cannot be reached, refuses, must be reconnected, or took more than 2 minutes to list the files or to give the file (`provider_unavailable`) */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -4189,6 +4192,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
+            /** @description The mail is too large to be read whole, where it must be to tell its files (`attachment_too_large`) */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
             /** @description Internal error */
             500: {
                 headers: {
@@ -4198,7 +4210,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
-            /** @description The mailbox cannot be reached, refuses or must be reconnected (`provider_unavailable`) */
+            /** @description The mailbox cannot be reached, refuses, must be reconnected, or took more than 2 minutes (`provider_unavailable`) */
             503: {
                 headers: {
                     [name: string]: unknown;

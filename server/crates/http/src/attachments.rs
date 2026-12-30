@@ -134,7 +134,9 @@ pub struct AttachmentLinkDto {
 
 /// Lists the files of a mail, in its order, as its mailbox has them now.
 ///
-/// An image the formatted view shows is not one of them.
+/// The images the formatted view shows are not among them: when it has no
+/// room for all of them, they are all listed. The answer may take 2 minutes,
+/// where the whole message is read for it.
 #[utoipa::path(get, path = "/mails/{id}/attachments", operation_id = "list_attachments",
     params(("id" = i64, Path, description = "Mail id")),
     responses(
@@ -142,8 +144,9 @@ pub struct AttachmentLinkDto {
         (status = 401, description = "Missing or invalid token", body = ErrorBody),
         (status = 404, description = "Unknown mail, or one whose account is being removed; an id that is not a number", body = ErrorBody),
         (status = 409, description = "Its mailbox no longer has the mail (`mail_missing`)", body = ErrorBody),
+        (status = 413, description = "The mail is too large to be read whole, where it must be to tell its files (`attachment_too_large`)", body = ErrorBody),
         (status = 500, description = "Internal error", body = ErrorBody),
-        (status = 503, description = "The mailbox cannot be reached, refuses or must be reconnected (`provider_unavailable`)", body = ErrorBody),
+        (status = 503, description = "The mailbox cannot be reached, refuses, must be reconnected, or took more than 2 minutes (`provider_unavailable`)", body = ErrorBody),
     ))]
 async fn list_attachments(
     _device: CurrentDevice,
@@ -158,7 +161,8 @@ async fn list_attachments(
 /// download it from.
 ///
 /// The link works for 5 minutes, more than once. The answer comes once the
-/// file is read, which may take 2 minutes.
+/// file is read: 2 minutes at most for the list of the mail, then 2 for the
+/// file, and two files are read at once, so a third waits for its turn.
 #[utoipa::path(post, path = "/mails/{id}/attachment-links", operation_id = "create_attachment_link",
     params(("id" = i64, Path, description = "Mail id")),
     request_body = NewAttachmentLinkDto,
@@ -167,11 +171,11 @@ async fn list_attachments(
         (status = 401, description = "Missing or invalid token", body = ErrorBody),
         (status = 404, description = "Unknown mail, or one whose account is being removed (`not_found`); the mail has no such file (`attachment_not_found`)", body = ErrorBody),
         (status = 409, description = "Its mailbox no longer has the mail (`mail_missing`); the file is a link to one kept elsewhere (`attachment_not_downloadable`); it has a warning and `confirmed` is not true (`confirmation_required`)", body = ErrorBody),
-        (status = 413, description = "The file is over 50 MB (`attachment_too_large`), or the body too large (`payload_too_large`)", body = ErrorBody),
+        (status = 413, description = "The file is over 50 MB, or the mail too large to be read whole where it must be (`attachment_too_large`); or the body too large (`payload_too_large`)", body = ErrorBody),
         (status = 415, description = "Body is not JSON", body = ErrorBody),
         (status = 422, description = "Malformed body", body = ErrorBody),
         (status = 500, description = "Internal error", body = ErrorBody),
-        (status = 503, description = "The mailbox cannot be reached, refuses, must be reconnected, or took more than 2 minutes to give the file (`provider_unavailable`)", body = ErrorBody),
+        (status = 503, description = "The mailbox cannot be reached, refuses, must be reconnected, or took more than 2 minutes to list the files or to give the file (`provider_unavailable`)", body = ErrorBody),
     ))]
 async fn create_attachment_link(
     device: CurrentDevice,
@@ -208,7 +212,7 @@ struct FileBytes(Vec<u8>);
     params(("t" = String, Query, description = "The token of the link")),
     responses(
         (status = 200, description = "The file, to be saved under the name of `Content-Disposition`", body = inline(FileBytes), content_type = "application/octet-stream"),
-        (status = 404, description = "Unknown or expired token, revoked device, or a mail that became dangerous since and a link that was not confirmed; the body is empty"),
+        (status = 404, description = "Unknown or expired token, revoked device, or a mail that became dangerous since, unless the warning confirmed for the link was that one; the body is empty"),
     ))]
 async fn download_attachment(State(state): State<AppState>, RawQuery(query): RawQuery) -> Response {
     let query = query.unwrap_or_default();

@@ -79,6 +79,8 @@ fn failure(error: MailProviderError) -> ConnectFailure {
         | MailProviderError::Failed { detail }
         | MailProviderError::Reconnect { detail, .. } => ConnectFailure::Unavailable { detail },
         MailProviderError::NotFound => unavailable("imap_mailbox_changed"),
+        // No check reads a mail.
+        MailProviderError::TooLarge => unavailable("imap_message_too_large"),
     }
 }
 

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use domain::{
     ATTACHMENT_MAX_BYTES, AttachmentId, AttachmentWarning, DeviceId, MailId, attachment_name,
-    attachment_warning, surely_too_large, view_shows,
+    attachment_warning, surely_too_large, view_has_room, view_shows,
 };
 use futures_util::future::{Either, select};
 use ports::{AttachmentContent, ListedAttachment, MailProvider, ReadTarget, RepositoryError};
@@ -18,9 +18,8 @@ use super::mailbox::{self, MailboxError};
 use crate::Deps;
 use crate::devices::DeviceIsActive;
 
-/// The longest the list is waited for, as the formatted view.
-const LIST_TIME: Duration = Duration::from_secs(30);
-/// The longest one file is read for.
+/// The longest each step is waited for, the list then the file: an adapter
+/// may read the whole message for either.
 const READ_TIME: Duration = Duration::from_secs(120);
 
 #[derive(Debug, thiserror::Error)]
@@ -37,6 +36,8 @@ pub enum AttachmentError {
     /// A link to a file kept elsewhere.
     #[error("attachment_not_downloadable")]
     CloudLink,
+    /// The file is over the limit, or the mail that must be read whole for
+    /// it is.
     #[error("attachment_too_large")]
     TooLarge,
     /// The file is given only once the user accepted the warning.
@@ -60,6 +61,7 @@ impl From<MailboxError> for AttachmentError {
             MailboxError::Missing => AttachmentError::Missing,
             MailboxError::Unavailable { .. } => AttachmentError::Unavailable,
             MailboxError::Refused => AttachmentError::Refused,
+            MailboxError::TooLarge => AttachmentError::TooLarge,
             MailboxError::Repository(error) => AttachmentError::Repository(error),
         }
     }
@@ -92,10 +94,10 @@ struct MailFiles {
     files: Vec<MailAttachment>,
 }
 
-/// [`ask_files`], within [`LIST_TIME`].
+/// [`ask_files`], within [`READ_TIME`].
 async fn read_files(deps: &Deps, id: MailId) -> Result<MailFiles, AttachmentError> {
     let asking = pin!(ask_files(deps, id));
-    match select(asking, deps.sleeper.sleep(LIST_TIME)).await {
+    match select(asking, deps.sleeper.sleep(READ_TIME)).await {
         Either::Left((files, _)) => files,
         Either::Right(_) => {
             tracing::warn!(mail = %id, "the files of a mail took too long to be listed");
@@ -119,9 +121,10 @@ async fn ask_files(deps: &Deps, id: MailId) -> Result<MailFiles, AttachmentError
     })
     .await?;
     let dangerous = !opened.formatted;
+    let shown = !dangerous && view_holds_the_images(&listed);
     let files = listed
         .into_iter()
-        .filter(|file| dangerous || !shown_in_text(file))
+        .filter(|file| !(shown && shown_in_text(file)))
         .map(|file| describe(file, dangerous))
         .collect();
     Ok(MailFiles {
@@ -131,8 +134,15 @@ async fn ask_files(deps: &Deps, id: MailId) -> Result<MailFiles, AttachmentError
     })
 }
 
-/// An image the formatted view shows is one touch away: it is not a file of
-/// the list.
+/// Whether the view has room for every image of the text it could show:
+/// if not, none is left out of the list, as nothing tells which it keeps.
+fn view_holds_the_images(files: &[ListedAttachment]) -> bool {
+    let images = files.iter().filter(|file| shown_in_text(file));
+    view_has_room(images.map(|file| file.size.map(|size| size.bytes)))
+}
+
+/// An image the formatted view can show is one touch away: it is not a file
+/// of the list.
 fn shown_in_text(file: &ListedAttachment) -> bool {
     file.in_html && view_shows(&file.mime, file.size.map(|size| size.bytes))
 }
@@ -209,7 +219,9 @@ impl PrepareAttachment {
         let linked = Linked {
             id,
             device,
-            confirmed,
+            // Only the warning about the mail outlives a mail that turns
+            // dangerous: no other confirmation was about it.
+            confirmed: confirmed && file.warning == Some(AttachmentWarning::DangerousMail),
             file: Arc::new(AttachmentFile {
                 name: file.name,
                 bytes,
@@ -265,8 +277,8 @@ impl ReadAttachment {
     }
 
     /// `None` whatever the reason: unknown or expired token, device revoked,
-    /// or a mail that became dangerous since, when the link was not
-    /// confirmed.
+    /// or a mail that became dangerous since, unless the warning the user
+    /// accepted for the link was that one.
     pub async fn execute(
         &self,
         token: &str,
@@ -489,6 +501,46 @@ mod tests {
         assert_eq!(r.names().await, all);
     }
 
+    /// Images of the text of `sizes` bytes, and how many are listed.
+    async fn listed_images(sizes: &[Option<u64>]) -> usize {
+        let r = reader().await;
+        let images = sizes.iter().enumerate().map(|(at, size)| {
+            let mut image = inline(&format!("i{at}"), "shown.png", "image/png");
+            image.size = size.map(|bytes| DeclaredSize {
+                bytes,
+                reliable: true,
+            });
+            image
+        });
+        r.holds(images.collect());
+        r.list().await.unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn the_images_are_all_listed_when_the_view_has_no_room_for_them() {
+        assert_eq!(listed_images(&[Some(1); 50]).await, 0);
+        assert_eq!(listed_images(&[Some(1); 51]).await, 51);
+        let (large, rest) = (Some(3_000_000), Some(2_000_000));
+        assert_eq!(listed_images(&[large, large, rest]).await, 0);
+        let over = Some(2_000_001);
+        assert_eq!(listed_images(&[large, large, over]).await, 3);
+        assert_eq!(listed_images(&[Some(1), None]).await, 2);
+    }
+
+    #[tokio::test]
+    async fn an_image_the_view_cannot_show_takes_none_of_its_room() {
+        let r = reader().await;
+        let mut images = vec![sized(inline("l", "large.png", "image/png"), 3_000_001)];
+        images.push(inline("s", "drawing.svg", "image/svg+xml"));
+        images.push(sized(listed("u", "unreferred.png", "image/png"), 8_000_000));
+        for at in 0..50 {
+            images.push(inline(&format!("i{at}"), "shown.png", "image/png"));
+        }
+        r.holds(images);
+        let names = ["large.png", "drawing.svg", "unreferred.png"];
+        assert_eq!(r.names().await, names);
+    }
+
     #[tokio::test]
     async fn a_dangerous_mail_warns_on_every_file() {
         let r = reader().await;
@@ -592,6 +644,17 @@ mod tests {
             let prepared = r.prepare("2", false).await;
             assert!(matches!(prepared, Err(AttachmentError::Refused)));
         }
+    }
+
+    #[tokio::test]
+    async fn a_mail_too_large_to_be_read_is_too_large_for_the_list_and_the_file() {
+        let r = reader().await;
+        r.f.provider.fail_next(MailProviderError::TooLarge);
+        assert!(matches!(r.list().await, Err(AttachmentError::TooLarge)));
+        r.f.provider
+            .fail_on("attachment ", MailProviderError::TooLarge);
+        let prepared = r.prepare("2", false).await;
+        assert!(matches!(prepared, Err(AttachmentError::TooLarge)));
     }
 
     #[tokio::test]
@@ -709,7 +772,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_list_past_thirty_seconds_is_given_up() {
+    async fn a_list_past_two_minutes_is_given_up() {
         let mut r = reader().await;
         let sleeper = RecordingSleeper::new();
         r.f.deps.sleeper = sleeper.clone();
@@ -718,7 +781,7 @@ mod tests {
         assert!(matches!(listed, Err(AttachmentError::Unavailable)));
         let prepared = r.prepare("2", false).await;
         assert!(matches!(prepared, Err(AttachmentError::Unavailable)));
-        assert_eq!(sleeper.slept(), [Duration::from_secs(30); 2]);
+        assert_eq!(sleeper.slept(), [Duration::from_secs(120); 2]);
         assert_eq!(r.contents_asked(), 0);
     }
 
@@ -771,12 +834,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_mail_turned_dangerous_is_no_longer_downloaded_unless_confirmed() {
+    async fn a_mail_turned_dangerous_is_no_longer_downloaded() {
         let r = reader().await;
-        let plain = r.prepare("2", false).await.unwrap();
-        let confirmed = r.prepare("2", true).await.unwrap();
+        r.holds(vec![pdf("2"), listed("3", "a.exe", "text/plain")]);
+        let links = [
+            r.prepare("2", false).await.unwrap(),
+            // A confirmation nothing asked for.
+            r.prepare("2", true).await.unwrap(),
+            // One of the type of the file, not of the mail.
+            r.prepare("3", true).await.unwrap(),
+        ];
         r.flag_as_phishing();
-        assert!(r.read(&plain).await.is_none());
-        assert!(r.read(&confirmed).await.is_some());
+        for link in &links {
+            assert!(r.read(link).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_confirmed_for_a_dangerous_mail_still_gives_its_file() {
+        let r = reader().await;
+        r.holds(vec![listed("2", "a.exe", "text/plain")]);
+        r.flag_as_phishing();
+        let link = r.prepare("2", true).await.unwrap();
+        assert!(r.read(&link).await.is_some());
     }
 }

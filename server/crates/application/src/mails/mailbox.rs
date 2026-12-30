@@ -29,6 +29,9 @@ pub(crate) enum MailboxError {
     },
     /// The mailbox answered, and refused.
     Refused,
+    /// The mail is too large to be read whole, where it must be. Only the
+    /// attachments tell it apart from [`Refused`](Self::Refused).
+    TooLarge,
     Repository(RepositoryError),
 }
 
@@ -178,5 +181,6 @@ pub(crate) async fn refusal(
         MailProviderError::Rejected { .. } | MailProviderError::Failed { .. } => {
             MailboxError::Refused
         }
+        MailProviderError::TooLarge => MailboxError::TooLarge,
     })
 }
