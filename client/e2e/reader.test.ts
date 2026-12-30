@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import type { Page, Route } from 'playwright';
 import { afterAll, beforeAll } from 'vitest';
 import { eachBrowser, type Tools } from './browsers';
@@ -365,3 +366,83 @@ eachBrowser(
 		expect(await image.evaluate((one: HTMLImageElement) => one.naturalWidth)).toBe(0);
 	}
 );
+
+for (const width of [1280, 360]) {
+	eachBrowser(`the browser saves a file of a mail, at ${width} px`, async (tools) => {
+		const { page, expect, violations } = tools;
+		await open(page, '/inbox?mail=999', width, 'heading');
+		await page.getByRole('heading', { name: '4 attachments' }).waitFor();
+		await expectNothingWider(tools);
+		const saved = async (act: () => Promise<void>) => {
+			const [download] = await Promise.all([page.waitForEvent('download'), act()]);
+			return {
+				name: download.suggestedFilename(),
+				text: await readFile(await download.path(), 'utf8')
+			};
+		};
+		const plain = await saved(() => page.getByRole('button', { name: /Programme/ }).click());
+		// WebKit writes `_` for a space on some systems.
+		expect(plain.name.replaceAll('_', ' ')).toBe(
+			'Programme complet du week-end à la montagne, version définitive relue par tous.pdf'
+		);
+		expect(plain.text).toBe('an invented document');
+		// A risky one asks first.
+		await page.getByRole('button', { name: /^Download Budget/ }).click();
+		const dialog = page.getByRole('dialog', { name: /^Download .*Budget.*xlsm/ });
+		await dialog.waitFor();
+		expect(await dialog.evaluate((box) => box.scrollWidth - box.clientWidth)).toBe(0);
+		await expect
+			.poll(() => page.evaluate(() => document.activeElement?.textContent?.trim()))
+			.toBe('Cancel');
+		const risky = await saved(() =>
+			dialog.getByRole('button', { name: 'Download anyway' }).click()
+		);
+		expect(risky).toEqual({
+			name: 'Budget_previsionnel_du_week-end_relu_par_tous.xlsm',
+			text: 'an invented sheet'
+		});
+		// Still the app, on the same mail.
+		expect(new URL(page.url()).search).toBe('?mail=999');
+		await page.getByRole('heading', { name: 'Photos du week-end' }).waitFor();
+		expect(await violations()).toEqual([]);
+	});
+}
+
+eachBrowser('late attachments leave the text in place beside the list', async (tools) => {
+	const { page, expect } = tools;
+	let give = () => {};
+	const held = new Promise<void>((resolve) => (give = resolve));
+	await page.route('**/mails/999/attachments', async (route) => {
+		await held;
+		await route.continue();
+	});
+	await open(page, '/inbox?mail=999', 1280, 'heading');
+	await page.setViewportSize({ width: 1280, height: 400 });
+	const frame = page.locator('iframe');
+	await frame.waitFor();
+	const top = () => frame.evaluate((element) => element.getBoundingClientRect().top);
+	await page.locator('.reader').evaluate((element) => element.scrollTo(0, 250));
+	expect(await page.locator('.reader').evaluate((element) => element.scrollTop)).toBe(250);
+	const before = await top();
+	give();
+	await page.locator('#attachments').waitFor({ state: 'attached' });
+	await expect.poll(async () => Math.abs((await top()) - before)).toBeLessThan(2);
+	expect(await page.locator('.reader').evaluate((element) => element.scrollTop)).toBeGreaterThan(
+		300
+	);
+});
+
+eachBrowser('a refused address leaves the app on screen', async ({ page, expect }) => {
+	const token = crypto.randomUUID();
+	await open(page, '/inbox?mail=999', 1280, 'heading');
+	await page.route('**/attachment-links', (route) =>
+		route.fulfill({
+			json: { url: `/api/v1/attachments/download?t=${token}`, expires_at: '2026-01-05T09:00:00Z' }
+		})
+	);
+	await page.getByRole('button', { name: /Programme/ }).click();
+	await expect.poll(() => app.refused(token)).toBe(true);
+	await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 100)));
+	expect(new URL(page.url()).pathname).toBe('/inbox');
+	await page.getByRole('heading', { name: 'Photos du week-end' }).waitFor();
+});

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { formatDate, formatDateTime, formatNumber, formatRelative } from './format';
+import { formatDate, formatDateTime, formatNumber, formatRelative, formatSize } from './format';
 
 const now = new Date('2026-03-05T14:07:00Z');
 const ago = (seconds: number) => new Date(now.getTime() - seconds * 1000);
@@ -54,5 +54,19 @@ describe('format', () => {
 
 	it('accepts_rfc3339_strings', () => {
 		expect(formatRelative('2026-03-05T14:06:00Z', now, 'en')).toBe('1 minute ago');
+	});
+
+	it.each([
+		[1, '1 byte', '1 octet'],
+		[999, '999 bytes', '999 octets'],
+		[1000, '1 kB', '1 ko'],
+		[1234, '1.2 kB', '1,2 ko'],
+		[999_499, '999 kB', '999 ko'],
+		[999_500, '1 MB', '1 Mo'],
+		[61_000_000, '61 MB', '61 Mo']
+	])('size_of_%i_bytes', (bytes, en, fr) => {
+		const plain = (text: string) => text.replace(/\s/g, ' ');
+		expect(plain(formatSize(bytes, 'en'))).toBe(en);
+		expect(plain(formatSize(bytes, 'fr'))).toBe(fr);
 	});
 });

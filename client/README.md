@@ -334,12 +334,21 @@ navigation.
   with a hidden field where `navigator.clipboard` does not exist (`http:`). A
   clicked link that the list does not hold (it stops at 200) shows apart, at the
   top.
+- **Attachments** (`AttachmentList.svelte`, `attachments.svelte.ts`) are asked
+  for beside the view, 300 ms later too after another mail, and again once the
+  server (`reader.formatted`, not a correction still on its way) says that the
+  mail turned dangerous. "Download" asks the server for a temporary address and
+  lets the browser save it, through a link with `download`: a refused address is
+  a failed download, not a page in place of the app. A file with a warning opens
+  a dialog first; the server refuses it without the user's answer, also when the
+  list did not know the warning yet.
 - **Read** after 1.5 s of visible page, once per opening; not for a mail missing
   from the mailbox or in the trash.
 
 The fake server of the end-to-end tests (`e2e/serve.ts`, `e2e/contents.ts`)
 answers these routes with the headers of the real one, copied from
-`server/crates/http/src/mail_views.rs`: change both together.
+`mail_views.rs` and `attachments.rs` in `server/crates/http/src/`: change both
+together.
 
 ## API client and session
 

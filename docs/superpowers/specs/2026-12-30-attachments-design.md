@@ -47,12 +47,9 @@ Checked on 2026-12-30, on a throwaway account: Gmail gives an attached mail
 (`message/rfc822`) an `attachmentId`, like any file. Its source need not be cut
 from the raw message (`format=raw`).
 
-To check first, on the throwaway accounts:
-
-- that a download started after an awaited request is accepted by Chromium,
-  Firefox and WebKit. Where it is not, the button becomes "Save" once the file
-  is ready, and a second touch starts the download. An iPhone is tried by hand
-  (#207).
+Checked while the screen was built: Chromium, Firefox and WebKit accept a
+download started after an awaited request, so "Download" needs no second touch.
+An iPhone is still to be tried by hand (#207).
 
 ## What an attachment is
 
@@ -120,9 +117,9 @@ one seen in junk or tagged spam, unless it was rescued.
 following, or the type declared by the mail is a program, HTML or SVG.
 
 - From Mailbot: `exe scr com bat cmd pif msi msp jar js jse vbs vbe wsf wsh ps1
-  hta lnk reg iso img vhd dll cpl docm xlsm pptm html htm svg apk dmg app sh`.
+hta lnk reg iso img vhd dll cpl docm xlsm pptm html htm svg apk dmg app sh`.
 - Added: `appx msix appinstaller vhdx url scf inf chm xhtml xht mht mhtml dotm
-  xlsb xlam xltm ppam ppsm potm one deb rpm run command pkg py`.
+xlsb xlam xltm ppam ppsm potm one deb rpm run command pkg py`.
 
 Archives (`zip`, `7z`, `rar`) have no warning: they are too common for one to be
 read.
@@ -177,11 +174,11 @@ A mailbox too large to read a mail whole, where it must, says so
 
 ### API
 
-| Route | Answer |
-| --- | --- |
-| `GET /api/v1/mails/{id}/attachments` | the list, in the order of the mail |
-| `POST /api/v1/mails/{id}/attachment-links` | `{ attachment_id, confirmed }` gives `{ url, expires_at }` |
-| `GET /api/v1/attachments/download?t=<token>` | the file |
+| Route                                        | Answer                                                     |
+| -------------------------------------------- | ---------------------------------------------------------- |
+| `GET /api/v1/mails/{id}/attachments`         | the list, in the order of the mail                         |
+| `POST /api/v1/mails/{id}/attachment-links`   | `{ attachment_id, confirmed }` gives `{ url, expires_at }` |
+| `GET /api/v1/attachments/download?t=<token>` | the file                                                   |
 
 The first two take the bearer token. The identifier is in the body, since an
 Outlook one may hold any character.
@@ -219,7 +216,8 @@ Between the facts of the mail and the row of tools above its text:
   facture-1284.pdf          184 kB   [Download]
 ! macro-suivi.xlsm           52 kB   [Download]
   May contain code
-  photos.zip                 61 MB   Too large: open it in Gmail
+  photos.zip                 61 MB
+  Too large to be downloaded here (over 50 MB): open it in its mailbox.
 ```
 
 - The list is asked for when the mail opens, beside the view: neither waits
@@ -228,7 +226,9 @@ Between the facts of the mail and the row of tools above its text:
   text does not move under their eyes.
 - A mail known as gone is not asked for.
 - The whole name shows, on several lines if needed: the extension is never cut.
-- The warning is an icon and words, never a colour alone.
+- The warning is an icon and words, never a colour alone. It shows too on a
+  file that cannot be downloaded here, before the reason. A cloud link shows no
+  size: the mail only knows that of the link.
 - "Download" reads "Preparing…" until the link comes, then the browser takes
   over. A failure says why in the app, and the button comes back.
 - A file with a warning opens a dialog first: its name, the reason, "Only open
@@ -258,5 +258,5 @@ Between the facts of the mail and the row of tools above its text:
 ## Left to the builder
 
 The names of the types, how the 2 reads at once are held, whether the store of
-links shares code with `MailViews`, the exact words of the messages in both
-languages, and how the scroll position is kept.
+links shares code with `MailViews`, and the exact words of the messages in both
+languages.

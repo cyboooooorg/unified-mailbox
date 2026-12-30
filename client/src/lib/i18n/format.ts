@@ -8,6 +8,22 @@ export function formatNumber(value: number, language: Language): string {
 	return new Intl.NumberFormat(language).format(value);
 }
 
+/** Of a file: 11 bytes, 1.2 kB, 184 kB, 20 MB. */
+export function formatSize(bytes: number, language: Language): string {
+	const [size, unit] =
+		bytes < 1000
+			? [bytes, 'byte']
+			: bytes < 999_500
+				? [bytes / 1000, 'kilobyte']
+				: [bytes / 1e6, 'megabyte'];
+	return new Intl.NumberFormat(language, {
+		style: 'unit',
+		unit,
+		unitDisplay: unit === 'byte' ? 'long' : 'short',
+		maximumFractionDigits: size < 10 ? 1 : 0
+	}).format(size);
+}
+
 export function formatDate(value: Instant, language: Language, timeZone?: string): string {
 	return new Intl.DateTimeFormat(language, { dateStyle: 'medium', timeZone }).format(toDate(value));
 }

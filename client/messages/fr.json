@@ -520,5 +520,21 @@
 	"search_error_unknown_folder": "Aucun dossier « {value} ». Tapez son chemin entier, comme Maison/Factures.",
 	"search_error_not_a_day": "« {value} » n'est pas un jour. Tapez 24/12, 24/12/2026 ou 2026-12-24.",
 	"search_error_not_available": "« {value} » n'est pas encore disponible.",
-	"shortcuts_search": "Rechercher"
+	"shortcuts_search": "Rechercher",
+	"attachments_one": "1 pièce jointe",
+	"attachments_many": "{count} pièces jointes",
+	"attachments_download": "Télécharger",
+	"attachments_download_of": "Télécharger {name}",
+	"attachments_preparing": "Préparation…",
+	"attachments_preparing_of": "Préparation de {name}…",
+	"attachments_risky_type": "Ce type de fichier peut contenir du code.",
+	"attachments_dangerous_mail": "Ce mail semble dangereux.",
+	"attachments_too_large": "Trop volumineux pour être téléchargé ici (plus de 50 Mo) : ouvrez-le dans sa boîte mail.",
+	"attachments_cloud_link": "Lien vers un fichier conservé ailleurs : ouvrez-le dans sa boîte mail.",
+	"attachments_listing": "Lecture des pièces jointes…",
+	"attachments_failed": "Les pièces jointes n'ont pas pu être listées.",
+	"attachments_mail_too_large": "Ce mail est trop volumineux pour que ses pièces jointes soient listées ici : ouvrez-le dans sa boîte mail.",
+	"attachments_confirm_title": "Télécharger {name} ?",
+	"attachments_confirm_text": "Ne l'ouvrez que si vous êtes sûr de l'expéditeur.",
+	"attachments_confirm": "Télécharger quand même"
 }

@@ -23,6 +23,8 @@
 		type Place
 	} from '../../lib/moves/moves';
 	import { openMail, withMail } from '../../lib/reader/address';
+	import { attachmentsApi } from '../../lib/reader/attachments-api';
+	import { createAttachments } from '../../lib/reader/attachments.svelte';
 	import Reader from '../../lib/reader/Reader.svelte';
 	import { createReader } from '../../lib/reader/reader.svelte';
 	import { messages } from '../../lib/ui';
@@ -70,6 +72,7 @@
 		},
 		now: () => Date.now()
 	});
+	const attachments = createAttachments(attachmentsApi);
 
 	let list = $state<{
 		readerKey(event: KeyboardEvent): void;
@@ -261,6 +264,7 @@
 			{#if openId !== null}
 				<Reader
 					{reader}
+					{attachments}
 					{focus}
 					onfocused={() => (focus = false)}
 					{account}
