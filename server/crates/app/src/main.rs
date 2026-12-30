@@ -371,6 +371,9 @@ async fn serve(
             return ExitCode::FAILURE;
         }
     }
+    // Before the "listening" record and the first answer: whoever sees the
+    // server ready may stop it at once, and must get a clean stop.
+    let stop_asked = shutdown_signal();
     // Not `listen_addr`: with port 0, the system chose the port.
     let addr = listener.local_addr().unwrap_or(config.listen_addr);
     tracing::info!(%addr, "listening");
@@ -396,7 +399,7 @@ async fn serve(
     );
     let served = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            shutdown_signal().await;
+            stop_asked.await;
             let _ = shutdown_tx.send(true);
         })
         .await;
@@ -549,20 +552,23 @@ async fn pair_code(deps: Deps) -> ExitCode {
     }
 }
 
-/// Resolves on SIGINT or SIGTERM.
-async fn shutdown_signal() {
+/// Resolves on SIGINT or SIGTERM. On Unix, the handlers are installed by
+/// the call itself, not by the first poll of the future.
+fn shutdown_signal() -> impl Future<Output = ()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut term = signal(SignalKind::terminate()).expect("install the SIGTERM handler");
         let mut int = signal(SignalKind::interrupt()).expect("install the SIGINT handler");
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = int.recv() => {}
+        async move {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = int.recv() => {}
+            }
         }
     }
     #[cfg(not(unix))]
-    {
+    async {
         let _ = tokio::signal::ctrl_c().await;
     }
 }

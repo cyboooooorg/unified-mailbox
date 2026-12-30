@@ -141,10 +141,8 @@ impl Server {
         Server::start_with(dir, &[])
     }
 
-    /// Starts the server with extra environment variables, then waits until
-    /// it answers on the address it logged: a `RUST_LOG` in `vars` must keep
-    /// that record.
-    fn start_with(dir: &Path, vars: &[(&str, &str)]) -> Server {
+    /// Spawns the server without waiting for it: `addr` is not known yet.
+    fn spawn(dir: &Path, vars: &[(&str, &str)]) -> Server {
         let log = dir.join("stderr.log");
         let child = Command::new(BIN)
             .current_dir(dir)
@@ -159,7 +157,14 @@ impl Server {
             .spawn()
             .expect("spawn the server");
         let addr = ANY_PORT.parse().unwrap();
-        let mut server = Server { child, addr, log };
+        Server { child, addr, log }
+    }
+
+    /// Starts the server with extra environment variables, then waits until
+    /// it answers on the address it logged: a `RUST_LOG` in `vars` must keep
+    /// that record.
+    fn start_with(dir: &Path, vars: &[(&str, &str)]) -> Server {
+        let mut server = Server::spawn(dir, vars);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(addr) = server.logged_addr() {
@@ -193,9 +198,10 @@ impl Server {
         Some(addr.parse().expect(addr))
     }
 
-    /// SIGTERM, then waits up to 10 s for the exit status.
-    fn terminate(&mut self) -> std::process::ExitStatus {
-        self.stop("TERM")
+    /// Sends `signal`, then expects a clean exit.
+    fn stops_cleanly(&mut self, signal: &str) {
+        let status = self.stop(signal);
+        assert!(status.success(), "SIG{signal}: {status}\n{}", self.logged());
     }
 
     /// Sends `signal` (`TERM`, `INT`), then waits up to 10 s for the exit
@@ -244,7 +250,7 @@ fn serves_until_sigterm() {
     let mut server = Server::start(dir.path());
     assert!(dir.path().join("d/unified-mailbox.db").is_file());
     assert!(dir.path().join("d/secret.key").is_file());
-    assert!(server.terminate().success());
+    server.stops_cleanly("TERM");
 }
 
 #[test]
@@ -253,7 +259,7 @@ fn serves_without_an_anthropic_key_and_warns() {
     let mut server = Server::start(dir.path());
     let (status, _) = request(server.addr, "GET", "/api/v1/health", &[], "").unwrap();
     assert_eq!(status, 200);
-    assert!(server.terminate().success());
+    server.stops_cleanly("TERM");
     let logged = server.logged();
     assert!(
         logged.contains("ANTHROPIC_API_KEY is not set: the classifier is unavailable"),
@@ -267,7 +273,7 @@ fn serves_with_claude_code_without_a_token_and_warns() {
     let mut server = Server::start_with(dir.path(), &[("CLASSIFIER_BACKEND", "claude-code")]);
     let (status, _) = request(server.addr, "GET", "/api/v1/health", &[], "").unwrap();
     assert_eq!(status, 200);
-    assert!(server.terminate().success());
+    server.stops_cleanly("TERM");
     let logged = server.logged();
     assert!(
         logged.contains("CLAUDE_CODE_OAUTH_TOKEN is not set: the classifier is unavailable"),
@@ -288,7 +294,7 @@ fn claude_code_with_a_token_logs_no_missing_credential_warning() {
     );
     let (status, _) = request(server.addr, "GET", "/api/v1/health", &[], "").unwrap();
     assert_eq!(status, 200);
-    assert!(server.terminate().success());
+    server.stops_cleanly("TERM");
     let logged = server.logged();
     assert!(!logged.contains("ANTHROPIC_API_KEY"), "{logged}");
     assert!(!logged.contains("CLAUDE_CODE_OAUTH_TOKEN"), "{logged}");
@@ -298,7 +304,24 @@ fn claude_code_with_a_token_logs_no_missing_credential_warning() {
 fn serves_until_sigint() {
     let dir = tempfile::tempdir().unwrap();
     let mut server = Server::start(dir.path());
-    assert!(server.stop("INT").success());
+    server.stops_cleanly("INT");
+}
+
+/// The signal is sent as soon as the record is there, without waiting for an
+/// answer: the server must already handle it.
+#[test]
+fn a_signal_right_after_listening_stops_cleanly() {
+    for signal in ["INT", "TERM"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut server = Server::spawn(dir.path(), &[]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.logged_addr().is_none() {
+            assert!(Instant::now() < deadline, "{}", server.logged());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        server.stops_cleanly(signal);
+        assert!(server.logged().contains("stopped"), "{}", server.logged());
+    }
 }
 
 #[test]
@@ -356,7 +379,7 @@ fn pair_code_while_serving() {
     )
     .unwrap_or_else(|err| panic!("pairing failed: {err}\n{}", server.logged()));
     assert_eq!(status, 201, "{response}\n{}", server.logged());
-    assert!(server.terminate().success());
+    server.stops_cleanly("TERM");
 }
 
 #[test]
@@ -454,7 +477,7 @@ fn sigint_with_open_event_stream() {
     }
 
     // The stream is still open: the shutdown must end it.
-    assert!(server.stop("INT").success());
+    server.stops_cleanly("INT");
 }
 
 /// Runs `work` on the store of `dir`, opened the way the binary opens it.
@@ -513,7 +536,7 @@ fn running_job_interrupted_after_restart() {
     assert_eq!(status, 200, "{body}");
     assert!(body.contains(r#""status":"interrupted""#), "{body}");
     assert!(!body.contains(r#""finished_at":null"#), "{body}");
-    assert!(server.terminate().success());
+    server.stops_cleanly("TERM");
 }
 
 #[test]
