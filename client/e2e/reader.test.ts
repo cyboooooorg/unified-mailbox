@@ -179,6 +179,9 @@ eachBrowser('the keys work from inside the mail', async ({ page, expect }) => {
 	await page.waitForURL('**mail=999**');
 	await page.locator('.space.shown iframe').waitFor();
 	await page.frameLocator('iframe').getByRole('heading').click();
+	await page.keyboard.press('/');
+	await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'searchbox');
+	await page.frameLocator('iframe').getByRole('heading').click();
 	await page.keyboard.press('Escape');
 	await page.getByText('Choose a mail to read it.').waitFor();
 	expect(new URL(page.url()).searchParams.get('mail')).toBeNull();

@@ -63,6 +63,7 @@ describe('the style document', () => {
 		['ui/Button', 'button'],
 		['ui/Checkbox', ''],
 		['ui/RadioGroup', 'label'],
+		['ui/SearchField', '.field'],
 		['ui/Select', ''],
 		['ui/TextField', ''],
 		['home/Home', '.tags a']

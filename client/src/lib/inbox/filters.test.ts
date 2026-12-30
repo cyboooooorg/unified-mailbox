@@ -19,6 +19,43 @@ const kinds = (of: Filters) => chipsOf(of).map((chip) => chip.kind);
 const chip = (of: Filters, kind: Chip['kind']) => chipsOf(of).find((one) => one.kind === kind)!;
 const noon = new Date(2026, 11, 27, 12, 0);
 
+describe('the texts searched', () => {
+	const searched = filters({ text: ['facture edf', "d'août"], from: ['agency', 'Jean Dupont'] });
+
+	it('live in the URL, apart from the dates', () => {
+		expect(toSearch(searched)).toBe('?q=facture+edf&q=d%27ao%C3%BBt&by=agency&by=Jean+Dupont');
+		expect(parse(toSearch(searched))).toEqual(searched);
+		expect(parse('?from=2026-12-01&by=agency').from).toEqual(['agency']);
+	});
+
+	it('are ignored when the server would refuse them', () => {
+		expect(parse(`?q=%26&q=&q=+&q=${'a'.repeat(201)}&by=-`)).toEqual(START);
+		expect(parse(`?q=${'é'.repeat(200)}`).text).toEqual(['é'.repeat(200)]);
+		const many = Array.from({ length: 11 }, (_, at) => `q=word${at}`).join('&');
+		expect(parse(`?${many}`).text).toHaveLength(10);
+	});
+
+	it('are trimmed, and each kept once', () => {
+		expect(parse('?q=+a++b+&q=a+b&by=x&by=x')).toEqual(filters({ text: ['a b'], from: ['x'] }));
+	});
+
+	it('are asked to the server', () => {
+		expect(toQuery(searched, noon)).toMatchObject({
+			text: ['facture edf', "d'août"],
+			from: ['agency', 'Jean Dupont']
+		});
+		expect(toQuery(START, noon)).not.toHaveProperty('text');
+		expect(toQuery(START, noon)).not.toHaveProperty('from');
+	});
+
+	it('are one chip each, removed one by one', () => {
+		expect(kinds(searched)).toEqual(['place', 'spam_hidden', 'from', 'from', 'text', 'text']);
+		expect(chip(searched, 'text').without).toEqual({ ...searched, text: ["d'août"] });
+		expect(chip(searched, 'from').without).toEqual({ ...searched, from: ['Jean Dupont'] });
+		expect(isStarting(chip(searched, 'text'))).toBe(false);
+	});
+});
+
 describe('the URL', () => {
 	it('is empty for the two starting chips', () => {
 		expect(toSearch(START)).toBe('');

@@ -55,6 +55,52 @@ eachBrowser('filters live in the address, and Back undoes them', async (tools) =
 	expect(await violations()).toEqual([]);
 });
 
+for (const width of [360, 1100]) {
+	eachBrowser(`a search adds chips, and Back undoes it, at ${width} px`, async (tools) => {
+		const { page, violations, expect } = tools;
+		await open(page, '/inbox', width);
+		const field = page.getByRole('searchbox', { name: 'Search the mails' });
+		await field.fill('from:lumiere est:non-lu visite');
+		await field.press('Enter');
+		await page.waitForURL('**/inbox?q=visite&by=lumiere&in=everywhere&is=unread');
+		await page.getByRole('button', { name: 'Remove the filter From lumiere' }).waitFor();
+		await page.getByRole('button', { name: 'Remove the filter Unread' }).waitFor();
+		const names = page.getByRole('article').filter({ hasText: 'Agence Lumière' });
+		await names.first().waitFor();
+		expect(await names.count()).toBe(await page.getByRole('article').count());
+		await expectNothingWider(tools);
+		await page.getByRole('button', { name: 'Remove the filter “visite”' }).click();
+		await page.waitForURL('**/inbox?by=lumiere&in=everywhere&is=unread');
+		await field.fill('avant:hier');
+		await field.press('Enter');
+		await page.getByRole('alert').waitFor();
+		await expectNothingWider(tools);
+		await page.goBack();
+		await page.waitForURL('**/inbox?q=visite&**');
+		await page.goBack();
+		await page.waitForURL('**/inbox');
+		await page.getByText('52 mails').waitFor();
+		expect(await violations()).toEqual([]);
+	});
+}
+
+eachBrowser('going up the list, no mail stops under the bar', async ({ page, expect }) => {
+	// Two lines of chips: a bar taller than usual.
+	await open(page, '/inbox?spam=shown&is=unread&date=30d&account=1&account=2', 1100);
+	const rows = page.getByRole('article');
+	await rows.nth(15).focus();
+	for (let at = 14; at >= 2; at--) {
+		await page.keyboard.press('k');
+		const [bar, row, focused] = await page.evaluate(() => [
+			document.querySelector('.top')!.getBoundingClientRect().bottom,
+			document.activeElement!.getBoundingClientRect().top,
+			document.activeElement!.getAttribute('aria-posinset')
+		]);
+		expect(focused).toBe(String(at + 1));
+		expect(row, `mail ${at + 1}`).toBeGreaterThanOrEqual(bar);
+	}
+});
+
 eachBrowser('nothing is cut on a small phone, with large text too', async (tools) => {
 	const { page } = tools;
 	await open(page, '/inbox?spam=shown&folder=1:Maison/Travaux', 360);
@@ -411,8 +457,8 @@ for (const [width, pane] of [
 			own.publish({ type: 'mails_changed' });
 			const refresh = page.getByRole('button', { name: 'The list changed. Refresh' });
 			await refresh.waitFor();
-			// Seen from far down the list.
-			expect((await refresh.boundingBox())!.y).toBeLessThan(200);
+			// Seen from far down the list; on a computer, under the navigation and the search too.
+			expect((await refresh.boundingBox())!.y).toBeLessThan(width < 600 ? 170 : 220);
 			expect(await page.getByText('Invented arrival two').count()).toBe(0);
 			await refresh.click();
 			await page.getByText('Invented arrival two').waitFor();

@@ -196,9 +196,10 @@ Inbox  1,204 mails                 [Filters] [Select]
 (Everywhere) (Spam hidden x) (From agency x) ("invoice" x)
 ```
 
-- **Field.** On its own line, between the title and the chips; hidden while
-  selecting. A component of `client/src/lib/ui`, with a label for screen
-  readers.
+- **Field.** On its own line, between the title and the chips. On a phone it is
+  above the title and leaves with the first mails: what stays in sight must stay
+  small. It stays while selecting, so that the rows do not move. A component of
+  `client/src/lib/ui`, with a label for screen readers.
 - **Enter** adds the chips and empties the field. The focus stays in it, except
   on a touch screen, where the keyboard closes to show the results.
 - **Help.** The "?" in the field opens the list of operators, in the language
@@ -212,8 +213,8 @@ Inbox  1,204 mails                 [Filters] [Select]
 - **Address.** `q` for a text and `by` for a sender, both repeated: `from` is
   already a date. What the server would refuse is ignored, as for the others.
 - Back undoes a search, as any filter.
-- Phone: "?" is 32 px on screen and 44 px to the touch, and the text of the
-  field is large enough for iOS not to zoom.
+- Phone: "?" is an icon button like the others, 44 px to the touch, and the
+  text of the field is large enough for iOS not to zoom.
 
 ## Differences with Mailbot
 
@@ -233,7 +234,8 @@ Inbox  1,204 mails                 [Filters] [Select]
 | No folder chosen | junk included | junk left out |
 | `dossier:tout` | trash and sent included | without them |
 | `est:introuvable`, `est:ignoré` | searched in every folder | scope unchanged |
-| `dossier:ailleurs` | any user folder | the path of a folder |
+| `dossier:ailleurs`, `dossier:autre` | any user folder | the path of a folder |
+| `étiquette:sans-ia` | the mails without a tag | error: `aucune` finds them |
 | New summary | not searchable | searchable |
 
 ## Known limits

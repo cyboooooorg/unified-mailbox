@@ -16,21 +16,30 @@ type Tag = components['schemas']['TagDto'];
 type Account = components['schemas']['AccountDto'];
 
 /** The names of the default tags, until the user gives them theirs. */
-const DEFAULT_TAGS: Record<string, () => string> = {
-	important: () => m.tag_default_important(),
-	personal: () => m.tag_default_personal(),
-	work: () => m.tag_default_work(),
-	transaction: () => m.tag_default_transaction(),
-	notification: () => m.tag_default_notification(),
-	newsletter: () => m.tag_default_newsletter(),
-	promotion: () => m.tag_default_promotion(),
-	spam: () => m.tag_default_spam()
+const DEFAULT_TAGS: Record<string, (inputs?: object, in_?: { locale: Language }) => string> = {
+	important: m.tag_default_important,
+	personal: m.tag_default_personal,
+	work: m.tag_default_work,
+	transaction: m.tag_default_transaction,
+	notification: m.tag_default_notification,
+	newsletter: m.tag_default_newsletter,
+	promotion: m.tag_default_promotion,
+	spam: m.tag_default_spam
 };
 
 /** The name of a tag; its key while the tags are not loaded, or once it was deleted. */
 export function tagName(key: string, tags: Tag[]): string {
 	const own = tags.find((tag) => tag.key === key)?.name;
 	return own ?? (Object.hasOwn(DEFAULT_TAGS, key) ? DEFAULT_TAGS[key]() : key);
+}
+
+const LANGUAGES: Language[] = ['en', 'fr'];
+
+/** The names a tag answers to in a search: the user's own, or the default ones in each language. */
+export function searchedNames({ key, name }: Pick<Tag, 'key' | 'name'>): string[] {
+	if (name != null) return [name];
+	if (!Object.hasOwn(DEFAULT_TAGS, key)) return [];
+	return LANGUAGES.map((language) => DEFAULT_TAGS[key]({}, { locale: language }));
 }
 
 export const PLACE_NAMES: Record<Place, () => string> = {
@@ -102,6 +111,10 @@ export function chipName(
 			return email(chip.id);
 		case 'sender':
 			return m.filters_sender({ address: withoutBidi(chip.address) });
+		case 'from':
+			return m.filters_sender({ address: withoutBidi(chip.text) });
+		case 'text':
+			return m.filters_text({ text: withoutBidi(chip.text) });
 		case 'statistics':
 			return STATISTICS_NAMES[chip.statistics]();
 		case 'period':

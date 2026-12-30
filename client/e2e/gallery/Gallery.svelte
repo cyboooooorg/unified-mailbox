@@ -18,6 +18,7 @@
 		messages,
 		Panel,
 		RadioGroup,
+		SearchField,
 		Select,
 		Tag,
 		TextField
@@ -28,6 +29,7 @@
 	let name = $state('Office computer');
 	let unread = $state(true);
 	let period = $state('week');
+	let line = $state('before:yesterday');
 </script>
 
 <main>
@@ -94,6 +96,16 @@
 	<section>
 		<h2>Fields</h2>
 		<TextField label="Device name" bind:value={name} />
+		<SearchField
+			label="Search"
+			placeholder="Search (from:, tag:)"
+			bind:value={line}
+			error="“yesterday” is not a day."
+			onsubmit={() => {}}
+			helpLabel="Search help"
+		>
+			{#snippet help()}<p>from:agency</p>{/snippet}
+		</SearchField>
 		<Select
 			label="Period"
 			value={period}
