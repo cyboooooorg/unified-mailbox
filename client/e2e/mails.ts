@@ -137,12 +137,24 @@ export const folders: Schemas['MailFoldersDto'] = {
 	]
 };
 
+const fold = (text: string) => text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+
+/** Whether each word of `asked` starts one of `texts`, as the index of the server does. */
+function hasWords(asked: string, texts: (string | null | undefined)[]): boolean {
+	const words = fold(texts.join(' ')).split(/[^\p{L}\p{N}]+/u);
+	return fold(asked)
+		.split(/[^\p{L}\p{N}]+/u)
+		.every((word) => words.some((one) => one.startsWith(word)));
+}
+
 /** The filters of `GET /mails` the tests need: not the folders. */
 function matching(mails: Mail[], query: URLSearchParams): Mail[] {
 	const tag = query.getAll('tag');
 	const places = query.getAll('location');
 	const accounts = query.getAll('account_id');
 	const sender = query.get('sender');
+	const from = query.getAll('from');
+	const text = query.getAll('text');
 	const asks = (name: string) => query.get(name) === 'true';
 	const since = query.get('since');
 	const until = query.get('until');
@@ -152,7 +164,12 @@ function matching(mails: Mail[], query: URLSearchParams): Mail[] {
 				? !['junk', 'sent', 'trash'].includes(mail.location)
 				: places.includes(mail.location)) &&
 			(accounts.length === 0 || accounts.includes(String(mail.account_id))) &&
-			(sender === null || mail.sender === sender) &&
+			((sender === null && from.length === 0) ||
+				mail.sender === sender ||
+				from.some((one) => hasWords(one, [mail.sender, mail.sender_name]))) &&
+			text.every((one) =>
+				hasWords(one, [mail.subject, mail.sender, mail.sender_name, mail.summary, mail.preview])
+			) &&
 			(query.get('left_out') === null || String(mail.left_out) === query.get('left_out')) &&
 			(!asks('hide_spam') || (mail.tag !== 'spam' && !mail.is_phishing)) &&
 			(!asks('unread') || mail.is_read === false) &&

@@ -196,9 +196,10 @@ Inbox  1,204 mails                 [Filters] [Select]
 (Everywhere) (Spam hidden x) (From agency x) ("invoice" x)
 ```
 
-- **Field.** On its own line, between the title and the chips; hidden while
-  selecting. A component of `client/src/lib/ui`, with a label for screen
-  readers.
+- **Field.** On its own line, between the title and the chips. On a phone it is
+  above the title and leaves with the first mails: what stays in sight must stay
+  small. It stays while selecting, so that the rows do not move. A component of
+  `client/src/lib/ui`, with a label for screen readers.
 - **Enter** adds the chips and empties the field. The focus stays in it, except
   on a touch screen, where the keyboard closes to show the results.
 - **Help.** The "?" in the field opens the list of operators, in the language

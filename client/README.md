@@ -217,10 +217,20 @@ navigation.
   | `tag`, `untagged`          | the key of a tag; `1` for mails without a tag                                   |
   | `account`                  | an account id                                                                   |
   | `sender`                   | one exact address                                                               |
+  | `q`                        | a text searched; repeated, each one narrows                                     |
+  | `by`                       | a part of a sender's name or address; repeated, each one widens                 |
   | `statistics`               | `counted`, or `left-out` for the mails left out of the statistics               |
   | `date`, or `from` and `to` | `today`, `2d`, `7d`, `30d`; days such as `2026-12-24`, both included            |
   | `spam`                     | `shown`                                                                         |
 
+- **Search.** `Enter` turns the line of the field into chips, or says what it did
+  not understand and changes nothing: `src/lib/inbox/search.ts` (`applySearch`)
+  reads the operators, in French and in English whatever the language of the
+  screens. The first text or sender searched turns "Inbox" alone into
+  "Everywhere". The operators and their values are in the
+  [spec](../docs/superpowers/specs/2026-12-30-search-design.md); the "?" of the
+  field shows them. A new operator is added to `OPERATORS` and `readers`, a new
+  state to `STATES`, and both to `SearchHelp.svelte`.
 - **Opening a mail.** The address holds it (`/inbox?mail=<id>`, next to the
   filters; `src/lib/reader/address.ts`). A click, `Enter` or `o` open a row. The
   first opening adds an entry to the history, the next mails replace it, so one
@@ -288,7 +298,7 @@ navigation.
   for those only (`sendSome` in `MailList.svelte`).
 - **Keyboard.** `j`, `k`, the arrows, `Enter`, `o`, `x`, `u`, `e` (archive), `#`
   or `Delete` (trash), `!` (spam), `i` (inbox), `v` (lock), `m` (mute the
-  conversation), `l` (the tags of the open mail), `z` (undo), `Escape` and `?` work while the focus is in the
+  conversation), `l` (the tags of the open mail), `/` (search), `z` (undo), `Escape` and `?` work while the focus is in the
   list, which has one stop for Tab. From the open mail, all but `Enter`, `o` and
   `x` work too; the arrows scroll it. They work as well once a press on the text
   of the mail has left the focus nowhere, but not from a field, a menu or a

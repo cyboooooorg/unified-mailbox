@@ -38,6 +38,8 @@
 	} from './list.svelte';
 	import MailRow from './MailRow.svelte';
 	import { chipName, tagName } from './names';
+	import { applySearch, searchErrorText, type SearchError } from './search';
+	import SearchHelp from './SearchHelp.svelte';
 	import Shortcuts from './Shortcuts.svelte';
 	import {
 		confirmedText,
@@ -92,7 +94,7 @@
 		type Place
 	} from '../moves/moves';
 	import { createReloadSync, type Loaded } from '../status/sync';
-	import { Button, Checkbox, Chip, ErrorMessage, IconButton, messages } from '../ui';
+	import { Button, Checkbox, Chip, ErrorMessage, IconButton, messages, SearchField } from '../ui';
 	import { hovers, narrow, twoPanes } from '../ui/width.svelte';
 	import { withMail } from '../reader/address';
 
@@ -255,6 +257,46 @@
 		});
 	}
 
+	let field = $state<{ focus(): void; blur(): void }>();
+	let line = $state('');
+	let searchError = $state<SearchError | null>(null);
+	function submitSearch() {
+		const next = applySearch(
+			line,
+			filters,
+			{
+				tags: tags.data,
+				accounts: accounts.data?.accounts ?? null,
+				folders: folders.data?.folders ?? null
+			},
+			new Date()
+		);
+		if ('error' in next) {
+			searchError = next.error;
+			return;
+		}
+		line = '';
+		searchError = null;
+		// What is there already is not one more step for Back.
+		if (toSearch(next) !== search) show(next);
+		// The keyboard of a phone hides the results.
+		if (!hovers.current) field?.blur();
+	}
+
+	/** `/`, from wherever nothing is typed nor chosen. */
+	function searchKey(event: KeyboardEvent) {
+		if (hidden || selecting) return;
+		event.preventDefault();
+		field?.focus();
+	}
+	const BUSY = 'input, textarea, select, [contenteditable], [role="dialog"], [role="menu"]';
+	function windowKey(event: KeyboardEvent) {
+		if (event.key !== '/' || event.defaultPrevented) return;
+		if (event.ctrlKey || event.metaKey || event.altKey) return;
+		if (event.target instanceof Element && event.target.closest(BUSY)) return;
+		searchKey(event);
+	}
+
 	// The list: one stop for Tab, then the arrows go from mail to mail.
 	let feed = $state<HTMLElement>();
 	/** By its id: mails come and go above it. */
@@ -371,6 +413,7 @@
 	/** The action of a key, from the list or, without its arrows, from the open mail. */
 	function press(event: KeyboardEvent, from: number, arrows: boolean) {
 		if (event.ctrlKey || event.metaKey || event.altKey) return;
+		if (event.key === '/') return searchKey(event);
 		const mail = list.items[from];
 		const openKey = () => openRow(from, 'key');
 		/** Enter on a button of the row is for the button. */
@@ -874,7 +917,29 @@
 	const noAccount = $derived(accounts.data !== null && accounts.data.accounts.length === 0);
 </script>
 
+<svelte:window onkeydown={windowKey} />
+
+{#snippet searchField()}
+	<div class="search">
+		<SearchField
+			bind:this={field}
+			bind:value={line}
+			label={m.search_label()}
+			placeholder={m.search_placeholder()}
+			error={searchError && searchErrorText(searchError)}
+			onsubmit={submitSearch}
+			oninput={() => (searchError = null)}
+			onleave={() => rowOf(active)?.focus()}
+			helpLabel={m.search_help()}
+		>
+			{#snippet help()}<SearchHelp />{/snippet}
+		</SearchField>
+	</div>
+{/snippet}
+
 <div class="list" id="mail-list" bind:this={pane} {hidden} {onfocusin} {onfocusout}>
+	<!-- On a phone it leaves with the first mails: what stays in sight must stay small. -->
+	{#if narrow.current}{@render searchField()}{/if}
 	<div class="top">
 		{#if selecting}
 			<div class="bar tight" role="toolbar" aria-label={m.inbox_select()}>
@@ -929,6 +994,7 @@
 				/>
 			</div>
 		{/if}
+		{#if !narrow.current}{@render searchField()}{/if}
 		<ul class="chips" aria-label={m.filters_active()}>
 			{#each chips as { name, without, quiet }, index (index)}
 				<li>
@@ -1107,6 +1173,14 @@
 	}
 	.count {
 		color: var(--mute);
+	}
+	.search {
+		margin-top: 0.5rem;
+	}
+	@media (max-width: 599.98px) {
+		.search {
+			margin-top: 0.75rem;
+		}
 	}
 	.chips {
 		display: flex;

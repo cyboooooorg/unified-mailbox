@@ -535,6 +535,115 @@ describe('read and unread', () => {
 	});
 });
 
+describe('the search', () => {
+	const field = (screen: Awaited<ReturnType<typeof open>>) =>
+		screen.getByRole('searchbox', { name: 'Search the mails' });
+	const went = () => mocks.goto.mock.lastCall?.[0] as string | undefined;
+
+	it('turns the line into chips, everywhere, and keeps the focus', async () => {
+		const screen = await open();
+		await field(screen).fill('from:agence visite');
+		await userEvent.keyboard('{Enter}');
+		expect(went()).toBe('/inbox?q=visite&by=agence&in=everywhere');
+		await expect.element(field(screen)).toHaveValue('');
+		await expect.element(field(screen)).toHaveFocus();
+	});
+
+	it('names the chips, and removes them', async () => {
+		const screen = await open('?q=visite&by=agence&in=everywhere');
+		const chips = screen.getByRole('list', { name: 'Active filters' });
+		await expect.element(chips).toMatchTextContent(/Everywhere.*From agence.*“visite”/s);
+		await screen.getByRole('button', { name: 'Remove the filter “visite”' }).click();
+		expect(went()).toBe('/inbox?by=agence&in=everywhere');
+	});
+
+	it('asks the server for the texts', async () => {
+		await open('?q=visite&by=agence&in=everywhere');
+		const query: unknown = expect.objectContaining({ text: ['visite'], from: ['agence'] });
+		expect(mocks.get).toHaveBeenCalledWith('/api/v1/mails', { params: { query } });
+	});
+
+	it('says what it does not understand, keeps the line, and leaves the list alone', async () => {
+		const screen = await open();
+		await field(screen).fill('devis before:yesterday');
+		await userEvent.keyboard('{Enter}');
+		await expect.element(screen.getByRole('alert')).toMatchTextContent(/“yesterday” is not a day/);
+		await expect.element(field(screen)).toHaveValue('devis before:yesterday');
+		expect(mocks.goto).not.toHaveBeenCalled();
+		await userEvent.keyboard('2');
+		await expect.element(screen.getByRole('alert')).not.toBeInTheDocument();
+	});
+
+	it('goes nowhere for what is there already, or for nothing', async () => {
+		const screen = await open('?q=visite&in=everywhere');
+		await field(screen).fill('VISITE');
+		await userEvent.keyboard('{Enter}');
+		await expect.element(field(screen)).toHaveValue('');
+		await userEvent.keyboard('{Enter}');
+		expect(mocks.goto).not.toHaveBeenCalled();
+	});
+
+	it('knows the tags and folders of the user', async () => {
+		const screen = await open();
+		await field(screen).fill('tag:work in:maison');
+		await userEvent.keyboard('{Enter}');
+		expect(went()).toBe('/inbox?in=folders&folder=1%3AMaison&tag=work');
+	});
+
+	it('is reached with / from the list and from the open mail, and left with Escape', async () => {
+		const screen = await open('?mail=1000');
+		rows()[0].focus();
+		await userEvent.keyboard('/');
+		await expect.element(field(screen)).toHaveFocus();
+		await expect.element(field(screen)).toHaveValue('');
+		await userEvent.keyboard('{Escape}');
+		expect(focused()).toBe(0);
+		// The focus on nothing, as after a press on the text of the mail.
+		(document.activeElement as HTMLElement).blur();
+		await userEvent.keyboard('/');
+		await expect.element(field(screen)).toHaveFocus();
+	});
+
+	it('leaves / to who types it, and to a panel', async () => {
+		const screen = await open();
+		await field(screen).fill('a');
+		await userEvent.keyboard('/b');
+		await expect.element(field(screen)).toHaveValue('a/b');
+		await screen.getByRole('button', { name: 'Filters' }).click();
+		await expect.element(screen.getByRole('dialog')).toBeVisible();
+		await userEvent.keyboard('/');
+		await expect.element(field(screen)).not.toHaveFocus();
+	});
+
+	it('does not take / with a modifier, nor during a selection', async () => {
+		const screen = await open();
+		rows()[0].focus();
+		await userEvent.keyboard('{Control>}/{/Control}');
+		await expect.element(field(screen)).not.toHaveFocus();
+		await userEvent.keyboard('x/');
+		expect(focused()).toBe(0);
+		// It stays: without it, the rows would move under the pointer.
+		await expect.element(field(screen)).toBeVisible();
+	});
+
+	it('leaves with the first mails on a phone, and stays in sight on a computer', async () => {
+		const screen = await open();
+		const inBar = () => field(screen).element().closest('.top') !== null;
+		expect(inBar()).toBe(true);
+		await field(screen).fill('visite');
+		await browser.viewport(390, 800);
+		await vi.waitFor(() => expect(inBar()).toBe(false));
+		await expect.element(field(screen)).toHaveValue('visite');
+	});
+
+	it('explains its operators', async () => {
+		const screen = await open();
+		await screen.getByRole('button', { name: 'Search help' }).click();
+		const help = screen.getByRole('dialog', { name: 'Search help' });
+		await expect.element(help).toMatchTextContent(/from:agency.*tag:work.*before:24\/12/s);
+	});
+});
+
 describe('the keyboard', () => {
 	it('goes from mail to mail, with one stop for Tab', async () => {
 		await open();
