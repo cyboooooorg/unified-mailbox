@@ -257,6 +257,8 @@
 		});
 	}
 
+	/** What stays in sight at the top: its chips and its error take more or fewer lines. */
+	let barHeight = $state(0);
 	let field = $state<{ focus(): void; blur(): void }>();
 	let line = $state('');
 	let searchError = $state<SearchError | null>(null);
@@ -273,6 +275,10 @@
 		);
 		if ('error' in next) {
 			searchError = next.error;
+			// Nothing else loads again what failed: the next try may find it.
+			if (next.error.code === 'not_loaded') {
+				void { tags: tagSync, accounts: accountSync, folders: folderSync }[next.error.what].load();
+			}
 			return;
 		}
 		line = '';
@@ -281,6 +287,13 @@
 		if (toSearch(next) !== search) show(next);
 		// The keyboard of a phone hides the results.
 		if (!hovers.current) field?.blur();
+	}
+
+	function leaveSearch() {
+		const row = rowOf(active);
+		// Nothing found: the shortcuts still work from nowhere.
+		if (row) row.focus();
+		else field?.blur();
 	}
 
 	/** `/`, from wherever nothing is typed nor chosen. */
@@ -929,7 +942,7 @@
 			error={searchError && searchErrorText(searchError)}
 			onsubmit={submitSearch}
 			oninput={() => (searchError = null)}
-			onleave={() => rowOf(active)?.focus()}
+			onleave={leaveSearch}
 			helpLabel={m.search_help()}
 		>
 			{#snippet help()}<SearchHelp />{/snippet}
@@ -937,10 +950,18 @@
 	</div>
 {/snippet}
 
-<div class="list" id="mail-list" bind:this={pane} {hidden} {onfocusin} {onfocusout}>
+<div
+	class="list"
+	id="mail-list"
+	style:--bar="{barHeight}px"
+	bind:this={pane}
+	{hidden}
+	{onfocusin}
+	{onfocusout}
+>
 	<!-- On a phone it leaves with the first mails: what stays in sight must stay small. -->
 	{#if narrow.current}{@render searchField()}{/if}
-	<div class="top">
+	<div class="top" bind:offsetHeight={barHeight}>
 		{#if selecting}
 			<div class="bar tight" role="toolbar" aria-label={m.inbox_select()}>
 				<Checkbox
@@ -1203,7 +1224,7 @@
 		margin-inline: -0.5rem;
 		border-bottom: 1px solid var(--line);
 		/* What takes the focus must not hide under the bar. */
-		scroll-margin-top: 7rem;
+		scroll-margin-top: calc(var(--bar) + 0.5rem);
 	}
 	article:focus-visible {
 		outline-offset: -2px;

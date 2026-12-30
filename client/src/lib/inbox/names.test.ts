@@ -52,3 +52,9 @@ it('names a sender without what turns the text around', () => {
 	const chip = { kind: 'sender' as const, address: 'news\u202e@example.com', without: null };
 	expect(chipName(chip, { tags: [], accounts: [], language: 'en' })).toBe('From news@example.com');
 });
+
+it('names a search without what turns the text around', () => {
+	const known = { tags: [], accounts: [], language: 'en' as const };
+	expect(chipName({ kind: 'from', text: 'a\u202eb', without: null }, known)).toBe('From ab');
+	expect(chipName({ kind: 'text', text: 'a\u202eb', without: null }, known)).toBe('“ab”');
+});

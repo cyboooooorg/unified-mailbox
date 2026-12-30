@@ -39,7 +39,9 @@ export type SearchError =
 				| 'not_available';
 			value: string;
 	  }
-	| { code: 'no_day_between' | 'no_word' | 'too_long' | 'too_many' }
+	/** Both as they were typed. */
+	| { code: 'no_day_between'; after: string; before: string }
+	| { code: 'no_word' | 'too_long' | 'too_many' }
 	| { code: 'not_loaded'; what: 'tags' | 'accounts' | 'folders' };
 
 class Refused extends Error {
@@ -149,6 +151,15 @@ const isoDay = (date: Date): string =>
 		String(date.getDate()).padStart(2, '0')
 	].join('-');
 
+const dayBefore = (day: Date): Date =>
+	new Date(day.getFullYear(), day.getMonth(), day.getDate() - 1);
+
+/** A day, and the operator as it was typed. */
+interface Bound {
+	day: Date;
+	typed: string;
+}
+
 /** `YYYY-MM-DD`, or the day first; without a year, the last such day. */
 function readDay(value: string, now: Date): Date | null {
 	if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return startOfDay(value);
@@ -196,11 +207,11 @@ function read(line: string, filters: Filters, known: Known, now: Date): Filters 
 	const states: MailState[] = [];
 	let untagged = filters.untagged;
 	let everywhere = false;
-	let after: Date | null = null;
-	let before: Date | null = null;
+	let after: Bound | null = null;
+	let before: Bound | null = null;
 
 	const day = (value: string) => readDay(value, now) ?? refuse({ code: 'not_a_day', value });
-	const readers: Record<Operator, (value: string) => void> = {
+	const readers: Record<Operator, (value: string, name: string) => void> = {
 		from: (value) => from.push(tidy(value)),
 		tag(value) {
 			const name = fold(value);
@@ -241,8 +252,8 @@ function read(line: string, filters: Filters, known: Known, now: Date): Filters 
 			if (state === 'later') refuse({ code: 'not_available', value });
 			else states.push(state ?? refuse({ code: 'unknown_state', value }));
 		},
-		after: (value) => (after = day(value)),
-		before: (value) => (before = day(value))
+		after: (value, name) => (after = { day: day(value), typed: `${name}:${value}` }),
+		before: (value, name) => (before = { day: day(value), typed: `${name}:${value}` })
 	};
 
 	const rest = tidy(
@@ -254,7 +265,7 @@ function read(line: string, filters: Filters, known: Known, now: Date): Filters 
 				if (minus) refuse({ code: 'exclusion', operator: name });
 				const value = (quoted ?? plain ?? '').trim();
 				if (value === '') refuse({ code: 'no_value', operator: name });
-				readers[operator](value);
+				readers[operator](value, name);
 				return ' ';
 			}
 		)
@@ -283,13 +294,14 @@ function read(line: string, filters: Filters, known: Known, now: Date): Filters 
 	return next;
 }
 
-function periodOf(old: Filters['period'], after: Date | null, before: Date | null) {
+function periodOf(old: Filters['period'], after: Bound | null, before: Bound | null) {
 	if (!after && !before) return old;
-	const typedFrom = after && isoDay(after);
+	const typedFrom = after && isoDay(after.day);
 	// The day of `before` is left out, the last one of a period is not.
-	const typedTo =
-		before && isoDay(new Date(before.getFullYear(), before.getMonth(), before.getDate() - 1));
-	if (typedFrom && typedTo && typedFrom > typedTo) refuse({ code: 'no_day_between' });
+	const typedTo = before && isoDay(dayBefore(before.day));
+	if (after && before && isoDay(after.day) > isoDay(dayBefore(before.day))) {
+		refuse({ code: 'no_day_between', after: after.typed, before: before.typed });
+	}
 	const kept = old && !('last' in old) ? old : { from: null, to: null };
 	const from = typedFrom ?? kept.from;
 	const to = typedTo ?? kept.to;
@@ -319,7 +331,7 @@ export function searchErrorText(error: SearchError): string {
 		case 'exclusion':
 			return m.search_error_exclusion({ operator: error.operator });
 		case 'no_day_between':
-			return m.search_error_no_day_between();
+			return m.search_error_no_day_between({ after: error.after, before: error.before });
 		case 'no_word':
 			return m.search_error_no_word();
 		case 'too_long':

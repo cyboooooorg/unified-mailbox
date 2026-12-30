@@ -41,6 +41,27 @@ it('is emptied by Escape, then left by it', async () => {
 	expect(own.onleave).toHaveBeenCalledOnce();
 });
 
+it('leaves Escape to a word being composed', async () => {
+	const own = props();
+	const screen = await render(SearchField, own);
+	const field = screen.getByRole('searchbox');
+	await field.fill('agency');
+	const escape = (isComposing: boolean) => {
+		const event = new KeyboardEvent('keydown', {
+			key: 'Escape',
+			bubbles: true,
+			cancelable: true,
+			isComposing
+		});
+		field.element().dispatchEvent(event);
+		return event.defaultPrevented;
+	};
+	expect(escape(true)).toBe(false);
+	await expect.element(field).toHaveValue('agency');
+	expect(escape(false)).toBe(true);
+	await expect.element(field).toHaveValue('');
+});
+
 it('says what is wrong, for a screen reader too', async () => {
 	const own = props();
 	const screen = await render(SearchField, own);

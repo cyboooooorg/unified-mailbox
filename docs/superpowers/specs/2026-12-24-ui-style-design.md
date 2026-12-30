@@ -148,7 +148,7 @@ never a literal colour.
 | `--bg`, `--ink`, `--mute` | Page, main text, secondary text |
 | `--line` | Separators, and frames that are not controls |
 | `--accent`, `--on-accent` | Main button, filter the user added, focus ring |
-| `--sel` | Selected or hovered row, search field |
+| `--sel` | Selected or hovered row |
 | `--hl`, `--on-hl` | The highlighter: at most the headline figure and the one-time code |
 | `--danger` | Phishing, and nothing else |
 
@@ -278,10 +278,10 @@ markup serves every width.
 ```text
 Computer                                    Phone
 +----------------------------------------+  +----------------+
-| Unified Mailbox  Home Inbox Settings  ☾ |  | [search] ⚙ ☑   |
-+---------------+------------------------+  | mail           |
-| [search] ⚙ ☑  | ▣ ✉ 🔒 🕓 🗑 …            |  | mail           |
-| mail          | Subject                |  | mail           |
+| Unified Mailbox  Home Inbox Settings  ☾ |  | [search]       |
++---------------+------------------------+  | Inbox      ⚙ ☑ |
+| Inbox     ⚙ ☑ | ▣ ✉ 🔒 🕓 🗑 …            |  | mail           |
+| [search]      | Subject                |  | mail           |
 | mail          | From / Received / ...  |  |                |
 | mail          | body                   |  +----------------+
 |               |                        |  | Home Inbox Set.|

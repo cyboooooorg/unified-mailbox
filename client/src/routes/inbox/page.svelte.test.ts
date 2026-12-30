@@ -7,6 +7,7 @@ import { locale } from '../../lib/i18n/locale.svelte';
 import { CHANGES_MS } from '../../lib/inbox/list.svelte';
 import * as app from '../../lib/reader/fixtures-app.svelte';
 import { messages } from '../../lib/ui';
+import { hovers } from '../../lib/ui/width.svelte';
 import '../../lib/ui/tokens.css';
 import Page from './+page.svelte';
 
@@ -585,9 +586,9 @@ describe('the search', () => {
 
 	it('knows the tags and folders of the user', async () => {
 		const screen = await open();
-		await field(screen).fill('tag:work in:maison');
+		await field(screen).fill('tag:work in:maison compte:example.org');
 		await userEvent.keyboard('{Enter}');
-		expect(went()).toBe('/inbox?in=folders&folder=1%3AMaison&tag=work');
+		expect(went()).toBe('/inbox?in=folders&folder=1%3AMaison&tag=work&account=2');
 	});
 
 	it('is reached with / from the list and from the open mail, and left with Escape', async () => {
@@ -618,12 +619,52 @@ describe('the search', () => {
 	it('does not take / with a modifier, nor during a selection', async () => {
 		const screen = await open();
 		rows()[0].focus();
-		await userEvent.keyboard('{Control>}/{/Control}');
-		await expect.element(field(screen)).not.toHaveFocus();
+		for (const modifier of ['Control', 'Alt', 'Meta']) {
+			await userEvent.keyboard(`{${modifier}>}/{/${modifier}}`);
+			expect(focused(), modifier).toBe(0);
+		}
 		await userEvent.keyboard('x/');
 		expect(focused()).toBe(0);
 		// It stays: without it, the rows would move under the pointer.
 		await expect.element(field(screen)).toBeVisible();
+	});
+
+	it('does not take / from a dialog, a menu, nor behind an open mail', async () => {
+		const screen = await open('?mail=1000');
+		/** Whether `/` pressed there is taken. */
+		const taken = (from: Element) => {
+			const event = new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true });
+			from.dispatchEvent(event);
+			return event.defaultPrevented;
+		};
+		expect(taken(document.body)).toBe(true);
+		await userEvent.keyboard('{Escape}?');
+		await expect.element(screen.getByRole('dialog')).toBeVisible();
+		expect(taken(screen.getByRole('dialog').element())).toBe(false);
+		await userEvent.keyboard('{Escape}');
+		await expect.element(screen.getByRole('dialog')).not.toBeInTheDocument();
+		await screen.getByRole('button', { name: 'More actions' }).last().click();
+		await expect.element(screen.getByRole('menu')).toBeVisible();
+		expect(taken(screen.getByRole('menu').element())).toBe(false);
+		await userEvent.keyboard('{Escape}');
+		await expect.element(screen.getByRole('menu')).not.toBeInTheDocument();
+		// One pane: the list is not on screen.
+		await browser.viewport(800, 800);
+		await expect.element(screen.getByRole('article').first()).not.toBeInTheDocument();
+		expect(taken(document.body)).toBe(false);
+	});
+
+	it('closes the keyboard of a touch screen, to show the results', async () => {
+		Object.defineProperty(hovers, 'current', { value: false, configurable: true });
+		try {
+			const screen = await open();
+			await field(screen).fill('visite');
+			await userEvent.keyboard('{Enter}');
+			expect(went()).toBe('/inbox?q=visite&in=everywhere');
+			await expect.element(field(screen)).not.toHaveFocus();
+		} finally {
+			Reflect.deleteProperty(hovers, 'current');
+		}
 	});
 
 	it('leaves with the first mails on a phone, and stays in sight on a computer', async () => {
@@ -636,11 +677,44 @@ describe('the search', () => {
 		await expect.element(field(screen)).toHaveValue('visite');
 	});
 
+	it.each([
+		['/api/v1/tags', 'tag:work', /tags are not/, '/inbox?tag=work'],
+		['/api/v1/accounts', 'compte:example.org', /accounts are not/, '/inbox?account=2'],
+		['/api/v1/folders', 'in:maison', /folders are not/, '/inbox?in=folders&folder=1%3AMaison']
+	])('loads again what it misses, and then finds it: %s', async (missing, typed, said, address) => {
+		const read = mocks.get.getMockImplementation()!;
+		mocks.get.mockImplementation((path: string, ...rest: unknown[]) =>
+			path === missing ? answer(undefined, 500) : (read(path, ...rest) as unknown)
+		);
+		const screen = await open();
+		await field(screen).fill(typed);
+		mocks.get.mockImplementation(read);
+		await userEvent.keyboard('{Enter}');
+		await expect.element(screen.getByRole('alert')).toMatchTextContent(said);
+		await vi.waitFor(async () => {
+			await userEvent.keyboard('{Enter}');
+			expect(went()).toBe(address);
+		});
+	});
+
+	it('lets Escape leave it when nothing is found', async () => {
+		app.arrive('?q=nothing');
+		const screen = await render(Page);
+		await expect.element(screen.getByText('No mail matches these filters.')).toBeVisible();
+		await field(screen).click();
+		await userEvent.keyboard('{Escape}');
+		await expect.element(field(screen)).not.toHaveFocus();
+	});
+
 	it('explains its operators', async () => {
 		const screen = await open();
 		await screen.getByRole('button', { name: 'Search help' }).click();
 		const help = screen.getByRole('dialog', { name: 'Search help' });
-		await expect.element(help).toMatchTextContent(/from:agency.*tag:work.*before:24\/12/s);
+		await expect
+			.element(help)
+			.toMatchTextContent(
+				/from:agency.*tag:work.*in:archive.*is:unread.*after:24\/12.*before:24\/12.*account:ann/s
+			);
 	});
 });
 

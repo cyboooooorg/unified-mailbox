@@ -504,7 +504,7 @@
 	"search_help_quotes": "Quotes keep several words together: from:\"Jean Dupont\". The French names work too: de:, étiquette:, avant:…",
 	"search_error_no_value": "Nothing after “{operator}:”. Type the value right after it, without a space.",
 	"search_error_exclusion": "Mails cannot be excluded: remove the “-” before “{operator}:”.",
-	"search_error_no_day_between": "No day is both after the first date and before the second one.",
+	"search_error_no_day_between": "No day fits both “{after}” and “{before}”: the day of “before” is left out.",
 	"search_error_no_word": "Type at least a letter or a digit.",
 	"search_error_too_long": "Too long: {max} characters at most.",
 	"search_error_too_many": "Too many searches at once: {max} at most. Remove one first.",

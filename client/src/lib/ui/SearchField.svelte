@@ -107,6 +107,10 @@
 		outline: 2px solid var(--accent);
 		outline-offset: 2px;
 	}
+	/* As tall as the other controls, border included, and as large to the touch. */
+	.field :global(button) {
+		margin-block: -1px;
+	}
 	input {
 		flex: 1;
 		min-width: 0;

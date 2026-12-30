@@ -504,7 +504,7 @@
 	"search_help_quotes": "Les guillemets gardent plusieurs mots ensemble : de:\"Jean Dupont\". Les noms anglais marchent aussi : from:, tag:, before:…",
 	"search_error_no_value": "Rien après « {operator}: ». Tapez la valeur juste après, sans espace.",
 	"search_error_exclusion": "On ne peut pas exclure des mails : retirez le « - » devant « {operator}: ».",
-	"search_error_no_day_between": "Aucun jour n'est à la fois après la première date et avant la seconde.",
+	"search_error_no_day_between": "Aucun jour ne convient à la fois à « {after} » et « {before} » : le jour de « avant » est exclu.",
 	"search_error_no_word": "Tapez au moins une lettre ou un chiffre.",
 	"search_error_too_long": "Trop long : {max} caractères au plus.",
 	"search_error_too_many": "Trop de recherches à la fois : {max} au plus. Retirez-en une d'abord.",

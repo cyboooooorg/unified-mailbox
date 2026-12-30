@@ -60,25 +60,43 @@ for (const width of [360, 1100]) {
 		const { page, violations, expect } = tools;
 		await open(page, '/inbox', width);
 		const field = page.getByRole('searchbox', { name: 'Search the mails' });
-		await field.fill('from:lumiere est:non-lu');
+		await field.fill('from:lumiere est:non-lu visite');
 		await field.press('Enter');
-		await page.waitForURL('**/inbox?by=lumiere&in=everywhere&is=unread');
+		await page.waitForURL('**/inbox?q=visite&by=lumiere&in=everywhere&is=unread');
 		await page.getByRole('button', { name: 'Remove the filter From lumiere' }).waitFor();
 		await page.getByRole('button', { name: 'Remove the filter Unread' }).waitFor();
 		const names = page.getByRole('article').filter({ hasText: 'Agence Lumière' });
 		await names.first().waitFor();
 		expect(await names.count()).toBe(await page.getByRole('article').count());
 		await expectNothingWider(tools);
+		await page.getByRole('button', { name: 'Remove the filter “visite”' }).click();
+		await page.waitForURL('**/inbox?by=lumiere&in=everywhere&is=unread');
 		await field.fill('avant:hier');
 		await field.press('Enter');
 		await page.getByRole('alert').waitFor();
 		await expectNothingWider(tools);
+		await page.goBack();
+		await page.waitForURL('**/inbox?q=visite&**');
 		await page.goBack();
 		await page.waitForURL('**/inbox');
 		await page.getByText('52 mails').waitFor();
 		expect(await violations()).toEqual([]);
 	});
 }
+
+eachBrowser('going up the list, no mail stops under the bar', async ({ page, expect }) => {
+	// Two lines of chips: a bar taller than usual.
+	await open(page, '/inbox?spam=shown&is=unread&date=30d&account=1&account=2', 1100);
+	const rows = page.getByRole('article');
+	await rows.nth(15).focus();
+	for (let up = 0; up < 13; up++) await page.keyboard.press('k');
+	const [bar, row] = await page.evaluate(() => [
+		document.querySelector('.top')!.getBoundingClientRect().bottom,
+		document.activeElement!.getBoundingClientRect().top
+	]);
+	expect(await rows.nth(2).evaluate((one) => one === document.activeElement)).toBe(true);
+	expect(row).toBeGreaterThanOrEqual(bar);
+});
 
 eachBrowser('nothing is cut on a small phone, with large text too', async (tools) => {
 	const { page } = tools;

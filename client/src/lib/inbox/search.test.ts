@@ -100,6 +100,19 @@ describe('the grammar', () => {
 		typed(line, { from: ['Jean Dupont'], places: [] })
 	);
 
+	it('reads an accent typed apart, and one space for several', () => {
+		typed('e\u0301tiquette:work de:"Jean   Dupont"', {
+			tags: ['work'],
+			from: ['Jean Dupont'],
+			places: []
+		});
+	});
+
+	it('takes digits alone, and counts characters as the server does', () => {
+		typed('2026', { text: ['2026'], places: [] });
+		typed('𝔸'.repeat(200), { text: ['𝔸'.repeat(200)], places: [] });
+	});
+
 	it('goes on after a quoted value', () => {
 		typed('de:"Jean Dupont" facture', { from: ['Jean Dupont'], text: ['facture'], places: [] });
 	});
@@ -136,6 +149,15 @@ describe('the values', () => {
 	it.each(['aucune', 'aucun', 'none'])('finds the mails without a tag: %s', (value) =>
 		typed(`tag:${value}`, { untagged: true })
 	);
+
+	it('keeps "none" for no tag, and adds every tag of the same name', () => {
+		const own: Known = {
+			...known,
+			tags: [tag('none-1', 'None'), tag('promotion'), tag('ads', 'Promotions')]
+		};
+		expect(apply('tag:none', START, own)).toEqual(filters({ untagged: true }));
+		expect(apply('tag:promotions', START, own)).toEqual(filters({ tags: ['promotion', 'ads'] }));
+	});
 
 	it('finds the accounts by a part of their address', () => {
 		typed('compte:EXAMPLE.com', { accounts: [1] });
@@ -238,6 +260,15 @@ describe('the days', () => {
 		typed('avant:02/01', { period: { from: null, to: '2026-01-01' } }, both);
 	});
 
+	it('keeps a period of one day', () => {
+		const both = filters({ period: { from: '2026-01-02', to: '2026-01-04' } });
+		typed('après:04/01', { period: { from: '2026-01-04', to: '2026-01-04' } }, both);
+	});
+
+	it('reads a day between the quotes of a phone', () => {
+		typed('avant:«\u00a005/01\u00a0»', { period: { from: null, to: '2026-01-04' } });
+	});
+
 	it('replaces a relative period', () => {
 		typed(
 			'après:03/01',
@@ -248,7 +279,11 @@ describe('the days', () => {
 
 	it('takes one day, and refuses two bounds without one', () => {
 		typed('après:03/01 avant:04/01', { period: { from: '2026-01-03', to: '2026-01-03' } });
-		fails('après:03/01 avant:03/01', { code: 'no_day_between' });
+		fails('Before:03/01 après:03/01', {
+			code: 'no_day_between',
+			after: 'après:03/01',
+			before: 'Before:03/01'
+		});
 	});
 });
 
@@ -264,6 +299,21 @@ describe('the chips already there', () => {
 		typed(
 			'tag:work tag:spam de:edf de:gdf a est:unread compte:ann',
 			{ tags: ['work', 'spam'], from: ['edf', 'gdf'], accounts: [1, 2] },
+			some
+		);
+	});
+
+	it('stay when the line does not name them', () => {
+		const some = filters({
+			tags: ['promotion'],
+			untagged: true,
+			accounts: [3],
+			states: ['locked'],
+			period: { from: '2026-01-02', to: null }
+		});
+		typed(
+			'tag:work compte:ann est:unread',
+			{ tags: ['promotion', 'work'], accounts: [3, 1, 2], states: ['locked', 'unread'] },
 			some
 		);
 	});
@@ -294,6 +344,18 @@ describe('where it searches', () => {
 		typed('dossier:réception facture', { text: ['facture'], places: ['inbox'] });
 		typed('dossier:corbeille facture', { text: ['facture'], places: ['trash'] });
 		typed('in:inbox in:trash', { places: ['inbox', 'trash'] });
+	});
+
+	it('removes the folders too with everywhere', () => {
+		const folder = { account: 2, path: 'Clients/Acme' };
+		const some = filters({ places: ['trash'], folders: [folder] });
+		typed('dossier:partout dossier:factures', { places: [], folders: [] }, some);
+	});
+
+	it('is not Inbox alone beside a folder', () => {
+		const some = filters({ folders: [{ account: 2, path: 'Clients/Acme' }] });
+		typed('in:trash', { places: ['inbox', 'trash'] }, some);
+		typed('facture', { text: ['facture'] }, some);
 	});
 
 	it('widens with the places already chosen', () => {
@@ -341,6 +403,24 @@ describe('the errors', () => {
 		fails('dossier:x', { code: 'not_loaded', what: 'folders' }, START, nothing);
 		expect(apply('tag:none in:trash facture', START, nothing)).toMatchObject({ places: ['trash'] });
 	});
+
+	it.each<[SearchError, string]>([
+		[{ code: 'no_value', operator: 'de' }, '“de:”'],
+		[{ code: 'exclusion', operator: 'de' }, '“de:”'],
+		[{ code: 'unknown_state', value: 'zzz' }, '“zzz” is not a state'],
+		[{ code: 'unknown_tag', value: 'zzz' }, 'No tag is named “zzz”'],
+		[{ code: 'unknown_account', value: 'zzz' }, 'No account has “zzz”'],
+		[{ code: 'unknown_folder', value: 'zzz' }, 'No folder is at “zzz”'],
+		[{ code: 'not_a_day', value: 'zzz' }, '“zzz” is not a day'],
+		[{ code: 'not_available', value: 'zzz' }, '“zzz” is not available yet'],
+		[{ code: 'no_day_between', after: 'after:x', before: 'avant:y' }, '“after:x” and “avant:y”'],
+		[{ code: 'no_word' }, 'a letter or a digit'],
+		[{ code: 'too_long' }, '200 characters'],
+		[{ code: 'too_many' }, '10 at most'],
+		[{ code: 'not_loaded', what: 'tags' }, 'The tags'],
+		[{ code: 'not_loaded', what: 'accounts' }, 'The accounts'],
+		[{ code: 'not_loaded', what: 'folders' }, 'The folders']
+	])('name what is wrong: %o', (error, said) => expect(searchErrorText(error)).toContain(said));
 
 	it('are told in the language of the screens, without the controls of direction', () => {
 		const error: SearchError = { code: 'unknown_tag', value: 'a\u202eb' };
