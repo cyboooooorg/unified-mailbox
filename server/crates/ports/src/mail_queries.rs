@@ -3,7 +3,9 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use domain::{AccountId, Category, EmailAddress, FolderPath, Location, MailId, Review, TagKey};
+use domain::{
+    AccountId, Category, EmailAddress, FolderPath, Location, MailId, Review, SearchText, TagKey,
+};
 
 use crate::RepositoryError;
 
@@ -11,6 +13,8 @@ use crate::RepositoryError;
 pub const MAIL_PAGE_DEFAULT: u16 = 50;
 /// The largest page of the mail list.
 pub const MAIL_PAGE_MAX: u16 = 200;
+/// How many texts, and how many senders, one list is searched for.
+pub const SEARCH_TEXTS_MAX: usize = 10;
 /// The characters of the text a listed mail carries.
 pub const PREVIEW_MAX_CHARS: usize = 200;
 
@@ -30,8 +34,8 @@ pub struct MailPosition {
 }
 
 /// Which mails to list. `locations` and `folders` widen together, the
-/// values of `accounts` and of `tags` widen among themselves, and
-/// everything else narrows.
+/// values of `accounts` and of `tags` widen among themselves, `sender` and
+/// `from` widen together, and everything else narrows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MailListQuery {
     /// Without a location nor a folder: everything but trash, sent and
@@ -62,6 +66,12 @@ pub struct MailListQuery {
     pub left_out: Option<bool>,
     /// Only the mails of this address.
     pub sender: Option<EmailAddress>,
+    /// The mails whose sender, name or address, has every word of one of
+    /// these. A word finds those it starts, whatever the case and accents.
+    pub from: Vec<SearchText>,
+    /// Only the mails that have every word of each of these in their
+    /// subject, sender, body or summary.
+    pub text: Vec<SearchText>,
     /// Received at or after.
     pub since: Option<DateTime<Utc>>,
     /// Received strictly before.
@@ -88,6 +98,8 @@ impl Default for MailListQuery {
             sort_failed: false,
             left_out: None,
             sender: None,
+            from: Vec::new(),
+            text: Vec::new(),
             since: None,
             until: None,
             before: None,

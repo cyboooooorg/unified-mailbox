@@ -2,7 +2,7 @@ mod common;
 
 use application::testing::FakeMailProvider;
 use common::{Harness, at, harness, json, one_mail, pair, send, send_auth, send_with};
-use domain::{AccountId, Category, EmailAddress, FolderPath, Location, MailId, TagKey};
+use domain::{AccountId, Category, EmailAddress, FolderPath, Location, MailId, SearchText, TagKey};
 use ports::{
     MailCounts, MailDetail, MailFolder, MailListPage, MailListQuery, MailPosition,
     MailProviderError, MailSummary, SenderCount, TagCount, TagFilter,
@@ -69,12 +69,14 @@ async fn every_parameter_reaches_the_query() {
     let query = received(
         "?location=inbox&location=trash&folder=2:Clients/Acme&folder=3:%C3%89t%C3%A9%3A%20100%25\
          &account_id=2&account_id=3&tag=work&tag=important&untagged=true&unread=true&locked=true&muted=true\
-         &gone=true&hide_spam=true&phishing=true&tagged=true&sort_failed=true&left_out=true&sender=News%2BA@Example.test&since=2026-12-08T09:00:00Z&until=2026-12-08T10:00:00%2B01:00\
+         &gone=true&hide_spam=true&phishing=true&tagged=true&sort_failed=true&left_out=true&sender=News%2BA@Example.test\
+         &from=agency&from=Jean%20Dupont&text=facture%20EDF&text=d%27ao%C3%BBt&since=2026-12-08T09:00:00Z&until=2026-12-08T10:00:00%2B01:00\
          &limit=200",
     )
     .await;
     let folder = |account, path| (AccountId::new(account), FolderPath::parse(path).unwrap());
     let tag = |key| TagFilter::Key(TagKey::from_stored(key).unwrap());
+    let search = |raw| SearchText::parse(raw).unwrap();
     assert_eq!(
         query,
         MailListQuery {
@@ -92,6 +94,8 @@ async fn every_parameter_reaches_the_query() {
             sort_failed: true,
             left_out: Some(true),
             sender: Some(EmailAddress::parse("news+a@example.test").unwrap()),
+            from: vec![search("agency"), search("Jean Dupont")],
+            text: vec![search("facture EDF"), search("d'août")],
             since: Some(at(0)),
             until: Some(at(0)),
             before: None,
@@ -177,8 +181,7 @@ async fn each_flag_sets_its_own_filter() {
 async fn counts_take_the_filters_of_the_list() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;
-    let filters =
-        "location=inbox&unread=true&tag=work&tagged=true&left_out=true&since=2026-12-08T09:00:00Z";
+    let filters = "location=inbox&unread=true&tag=work&tagged=true&left_out=true&from=agency&text=facture&since=2026-12-08T09:00:00Z";
     for uri in [MAILS, COUNTS, SENDERS] {
         let res = send_auth(&h.router, "GET", &format!("{uri}?{filters}"), &token).await;
         assert_eq!(res.status(), 200, "{uri}");
@@ -186,6 +189,8 @@ async fn counts_take_the_filters_of_the_list() {
     let queries = h.mail_queries.queries();
     assert!(queries[0].tagged);
     assert_eq!(queries[0].left_out, Some(true));
+    assert_eq!(queries[0].from.len(), 1);
+    assert_eq!(queries[0].text.len(), 1);
     assert_eq!(queries[0], queries[1]);
     assert_eq!(queries[0], queries[2]);
 }
@@ -327,6 +332,24 @@ async fn next_before_gives_the_next_page() {
 }
 
 #[tokio::test]
+async fn a_search_is_bounded() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let status = async |query: String| {
+        let uri = format!("{MAILS}?{query}");
+        send_auth(&h.router, "GET", &uri, &token).await.status()
+    };
+    for name in ["text", "from"] {
+        let long = |length| format!("{name}={}", "a".repeat(length));
+        assert_eq!(status(long(200)).await, 200, "{name}");
+        assert_eq!(status(long(201)).await, 422, "{name}");
+        let many = |count| vec![format!("{name}=a"); count].join("&");
+        assert_eq!(status(many(10)).await, 200, "{name}");
+        assert_eq!(status(many(11)).await, 422, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn invalid_parameters_answer_422() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;
@@ -358,6 +381,12 @@ async fn invalid_parameters_answer_422() {
         "limit=",
         "unread",
         "location=inbox&tag=",
+        "text=",
+        "from=",
+        // Neither a letter nor a digit.
+        "text=%26",
+        "from=%20",
+        "text=facture&text=-",
     ] {
         let res = send_auth(&h.router, "GET", &format!("{MAILS}?{query}"), &token).await;
         assert_eq!(res.status(), 422, "{query}");

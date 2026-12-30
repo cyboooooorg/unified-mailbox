@@ -1,8 +1,10 @@
 //! `MailQueries` over SQLite: what the mail screens read.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
-use domain::{AccountId, Category, EmailAddress, FolderPath, Location, MailId, Review, TagKey};
+use domain::{
+    AccountId, Category, EmailAddress, FolderPath, Location, MailId, Review, SearchText, TagKey,
+};
 use ports::{
     Corrected, MailCounts, MailDetail, MailFolder, MailListPage, MailListQuery, MailPosition,
     MailQueries, MailSummary, PREVIEW_MAX_CHARS, RepositoryError, SenderCount, TagCount, TagFilter,
@@ -68,6 +70,37 @@ fn resolve(
 /// filters on: whatever the filters, only the mails of the page are read
 /// from the table, whose rows carry the bodies.
 const LISTED: &str = " FROM mails INDEXED BY mails_list";
+
+/// The words of `texts` as an FTS5 expression: all of them, in any order and
+/// column, each one the start of a word. In quotes, nothing typed is syntax,
+/// and what punctuation separates must follow in the mail too. A word typed
+/// twice counts once: the index is read for each.
+fn every_word<'a>(texts: impl IntoIterator<Item = &'a SearchText>) -> String {
+    let mut seen = HashSet::new();
+    texts
+        .into_iter()
+        .flat_map(SearchText::words)
+        .filter(|word| seen.insert(word.to_lowercase()))
+        .map(|word| format!("\"{}\"*", word.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
+/// The FTS5 expression of the mails from one of `senders`.
+fn any_sender(senders: &[SearchText]) -> String {
+    senders
+        .iter()
+        .map(|sender| format!("{{sender sender_name}} : ({})", every_word([sender])))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+/// Appends the condition on the mails an FTS5 `expression` finds.
+fn push_match(sql: &mut QueryBuilder<'_, Sqlite>, expression: String) {
+    sql.push("id IN (SELECT rowid FROM mails_fts WHERE mails_fts MATCH ")
+        .push_bind(expression)
+        .push(")");
+}
 
 /// Appends the `WHERE` of `query`, without its position.
 fn push_filters(
@@ -154,9 +187,27 @@ fn push_filters(
     if let Some(left_out) = query.left_out {
         sql.push(" AND left_out = ").push_bind(left_out);
     }
-    if let Some(sender) = &query.sender {
-        sql.push(" AND sender = ")
-            .push_bind(sender.as_str().to_owned());
+    match (&query.sender, query.from.is_empty()) {
+        (Some(sender), true) => {
+            sql.push(" AND sender = ")
+                .push_bind(sender.as_str().to_owned());
+        }
+        (None, false) => {
+            sql.push(" AND ");
+            push_match(sql, any_sender(&query.from));
+        }
+        (Some(sender), false) => {
+            sql.push(" AND (sender = ")
+                .push_bind(sender.as_str().to_owned())
+                .push(" OR ");
+            push_match(sql, any_sender(&query.from));
+            sql.push(")");
+        }
+        (None, true) => {}
+    }
+    if !query.text.is_empty() {
+        sql.push(" AND ");
+        push_match(sql, every_word(&query.text));
     }
     if let Some(since) = query.since {
         sql.push(" AND received_at >= ").push_bind(to_db(since));
@@ -1023,6 +1074,8 @@ mod tests {
                 &[("sender", "'news@example.test'"), ("is_read", "0")],
                 &[("sender", "'news@example.test'"), ("location", "'junk'")],
                 &[("left_out", "1")],
+                &[("subject", "'Facture'"), ("sender", "'shop@example.test'")],
+                &[("subject", "'Facture'"), ("location", "'trash'")],
             ],
         )
         .await;
@@ -1093,6 +1146,14 @@ mod tests {
                 ..all()
             },
             MailListQuery {
+                from: texts(["shop", "news"]),
+                ..all()
+            },
+            MailListQuery {
+                text: texts(["facture"]),
+                ..all()
+            },
+            MailListQuery {
                 since: Some(at(10)),
                 ..all()
             },
@@ -1135,6 +1196,257 @@ mod tests {
                 .collect();
             assert_eq!(senders, expected, "{query:?}");
         }
+    }
+
+    const NOTHING: [i64; 0] = [];
+
+    fn texts<const N: usize>(raw: [&str; N]) -> Vec<SearchText> {
+        raw.map(|raw| SearchText::parse(raw).unwrap()).to_vec()
+    }
+
+    fn text(raw: &str) -> MailListQuery {
+        MailListQuery {
+            text: texts([raw]),
+            ..all()
+        }
+    }
+
+    fn from<const N: usize>(raw: [&str; N]) -> MailListQuery {
+        MailListQuery {
+            from: texts(raw),
+            ..all()
+        }
+    }
+
+    #[tokio::test]
+    async fn text_ignores_accents_and_case_and_takes_the_start_of_a_word() {
+        let (store, _dir, a) = one_account().await;
+        let [accented, plain] = mails(
+            &store,
+            a,
+            [
+                &[("subject", "'Relevé de FACTURE'")],
+                &[("subject", "'releve'")],
+            ],
+        )
+        .await;
+        for raw in ["releve", "RELEVÉ", "rel", "rele\u{301}ve"] {
+            assert_eq!(found(&store, text(raw)).await, [accented, plain], "{raw}");
+        }
+        assert_eq!(found(&store, text("fact")).await, [accented]);
+        assert_eq!(found(&store, text("acture")).await, NOTHING);
+    }
+
+    #[tokio::test]
+    async fn text_looks_in_every_column_and_wants_every_word() {
+        let (store, _dir, a) = one_account().await;
+        let [subject, sender, name, body, summary, two] = mails(
+            &store,
+            a,
+            [
+                &[("subject", "'pelican'")],
+                &[("sender", "'pelican@example.test'")],
+                &[("sender_name", "'Pelican'")],
+                &[("body", "'a pelican here'")],
+                &[("summary", "'About a pelican'")],
+                &[("subject", "'pelican'"), ("body", "'the heron'")],
+            ],
+        )
+        .await;
+        assert_eq!(
+            found(&store, text("pelican")).await,
+            [subject, sender, name, body, summary, two]
+        );
+        assert_eq!(found(&store, text("heron pelican")).await, [two]);
+        let narrowed = MailListQuery {
+            text: texts(["pelican", "heron"]),
+            ..all()
+        };
+        assert_eq!(found(&store, narrowed).await, [two]);
+    }
+
+    #[tokio::test]
+    async fn punctuation_in_a_word_wants_its_parts_in_a_row() {
+        let (store, _dir, a) = one_account().await;
+        let [row, _] = mails(
+            &store,
+            a,
+            [
+                &[("subject", "'Relevé d''août'")],
+                &[("subject", "'août d''abord'")],
+            ],
+        )
+        .await;
+        assert_eq!(found(&store, text("d'aout")).await, [row]);
+    }
+
+    /// What FTS5 would read as an operator, a column or the end of a string.
+    #[tokio::test]
+    async fn the_syntax_of_the_index_is_plain_text() {
+        let (store, _dir, a) = one_account().await;
+        let [odd, _, _] = mails(
+            &store,
+            a,
+            [
+                &[("subject", "'this or that, near x: a b'")],
+                &[("subject", "'this'")],
+                &[("subject", "'that'")],
+            ],
+        )
+        .await;
+        for raw in [
+            "this OR that",
+            "NEAR(x) this",
+            "this* that*",
+            "a\"b",
+            "\"this \"or",
+            "a\0b",
+            "(this) ^that",
+        ] {
+            assert_eq!(found(&store, text(raw)).await, [odd], "{raw:?}");
+        }
+        assert_eq!(found(&store, text("subject:this")).await, NOTHING);
+        assert_eq!(found(&store, text("this NOT that")).await, NOTHING);
+    }
+
+    #[tokio::test]
+    async fn from_looks_at_the_name_and_the_address_only() {
+        let (store, _dir, a) = one_account().await;
+        let [jean, helene, _, _] = mails(
+            &store,
+            a,
+            [
+                &[
+                    ("sender", "'jean.dupont@agency.example'"),
+                    ("sender_name", "'Jean Dupont'"),
+                ],
+                &[
+                    ("sender", "'contact@shop.example'"),
+                    ("sender_name", "'Hélène Martin'"),
+                ],
+                &[
+                    ("subject", "'Jean Dupont'"),
+                    ("body", "'agency, Hélène'"),
+                    ("summary", "'agency'"),
+                    ("sender", "'other@example.test'"),
+                ],
+                &[("sender", "NULL"), ("subject", "'agency'")],
+            ],
+        )
+        .await;
+        for raw in [
+            "agency",
+            "Dupont Jean",
+            "dupont agency",
+            "jean.dupont@agency.example",
+            "@agency.example",
+        ] {
+            assert_eq!(found(&store, from([raw])).await, [jean], "{raw}");
+        }
+        assert_eq!(found(&store, from(["helene"])).await, [helene]);
+        // Its sender has the first word only, its body the second.
+        assert_eq!(found(&store, from(["other agency"])).await, NOTHING);
+        // Not in the middle of a word.
+        assert_eq!(found(&store, from(["gency"])).await, NOTHING);
+        assert_eq!(
+            found(&store, from(["agency", "helene"])).await,
+            [jean, helene]
+        );
+        let both = MailListQuery {
+            text: texts(["martin"]),
+            ..from(["agency", "helene"])
+        };
+        assert_eq!(found(&store, both).await, [helene]);
+    }
+
+    #[tokio::test]
+    async fn a_search_does_not_change_the_places() {
+        let (store, _dir, a) = one_account().await;
+        let shop = ("sender", "'shop@example.test'");
+        let [inbox, trash, _, _] = mails(
+            &store,
+            a,
+            [
+                &[shop],
+                &[shop, ("location", "'trash'")],
+                &[shop, ("location", "'sent'")],
+                &[shop, ("location", "'junk'")],
+            ],
+        )
+        .await;
+        for query in [text("shop"), from(["shop"])] {
+            assert_eq!(found(&store, query.clone()).await, [inbox]);
+            let locations = vec![Location::Trash];
+            let asked = MailListQuery { locations, ..query };
+            assert_eq!(found(&store, asked).await, [trash]);
+        }
+    }
+
+    /// The index is read once for each word: the same one a hundred times
+    /// would take seconds on a large mailbox.
+    #[test]
+    fn a_word_typed_twice_is_searched_once() {
+        assert_eq!(
+            every_word(&texts(["Été a été", "A b"])),
+            r#""Été"* AND "a"* AND "b"*"#
+        );
+        assert_eq!(
+            any_sender(&texts(["a a", "a"])),
+            r#"{sender sender_name} : ("a"*) OR {sender sender_name} : ("a"*)"#
+        );
+    }
+
+    #[tokio::test]
+    async fn sender_and_from_widen_together() {
+        let (store, _dir, a) = one_account().await;
+        let [news, shop, _] = mails(
+            &store,
+            a,
+            [
+                &[("sender", "'news@example.test'")],
+                &[("sender", "'info@shop.example'")],
+                &[("sender", "'other-news@example.test'")],
+            ],
+        )
+        .await;
+        let query = MailListQuery {
+            sender: Some(address("news@example.test")),
+            ..from(["shop"])
+        };
+        assert_eq!(found(&store, query.clone()).await, [news, shop]);
+        // The group still narrows the rest.
+        let unread = MailListQuery {
+            unread: true,
+            ..query
+        };
+        assert_eq!(found(&store, unread).await, NOTHING);
+    }
+
+    #[tokio::test]
+    async fn a_summary_written_later_is_found() {
+        let (store, _dir, a) = one_account().await;
+        let [id] = mails(&store, a, [&[("summary", "'old words'")]]).await;
+        sqlx::query("UPDATE mails SET summary = 'pelican' WHERE id = ?")
+            .bind(id)
+            .execute(store.write())
+            .await
+            .unwrap();
+        assert_eq!(found(&store, text("pelican")).await, [id]);
+        assert_eq!(found(&store, text("old")).await, NOTHING);
+    }
+
+    #[tokio::test]
+    async fn the_largest_search_runs() {
+        let (store, _dir, a) = one_account().await;
+        let [id] = mails(&store, a, [&[("sender", "'a@example.test'")]]).await;
+        let longest = ["a"; SearchText::MAX_CHARS / 2].join(" ");
+        let many = vec![SearchText::parse(&longest).unwrap(); ports::SEARCH_TEXTS_MAX];
+        let query = MailListQuery {
+            from: many.clone(),
+            text: many,
+            ..all()
+        };
+        assert_eq!(found(&store, query).await, [id]);
     }
 
     fn address(raw: &str) -> EmailAddress {
@@ -1560,7 +1872,12 @@ mod tests {
             muted: true,
             ..everything.clone()
         };
-        for query in [inbox, all(), everything, muted] {
+        let searched = MailListQuery {
+            from: texts(["news", "shop"]),
+            text: texts(["facture", "edf"]),
+            ..everything.clone()
+        };
+        for query in [inbox, all(), everything, muted, searched] {
             for (sql, is_page) in [
                 (count_query(&query, &folders), false),
                 (tag_counts_query(&query, &folders), false),

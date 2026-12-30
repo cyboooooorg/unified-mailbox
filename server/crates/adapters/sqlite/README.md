@@ -325,6 +325,9 @@ environment variable.
   does a row replaced by `OR REPLACE` (through `recursive_triggers`).
 - Query it with `SELECT rowid FROM mails_fts WHERE mails_fts MATCH ?`;
   the rowid is `mails.id`.
+- `MailListQuery.text` and `.from` read it. Each word typed is quoted, so
+  that nothing in it is FTS5 syntax, and finds the words it starts. `from`
+  looks at `sender` and `sender_name` only.
 
 ## Account secrets
 

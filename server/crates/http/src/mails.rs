@@ -8,10 +8,13 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
-use domain::{AccountId, Category, EmailAddress, FolderPath, Location, MailId, TagKey};
+use domain::{
+    AccountId, Category, EmailAddress, FolderPath, Location, MailId, SearchError, SearchText,
+    TagKey,
+};
 use ports::{
     MAIL_PAGE_DEFAULT, MAIL_PAGE_MAX, MailCounts, MailFolder, MailListPage, MailListQuery,
-    MailPosition, MailSummary, SenderCount, TagCount, TagFilter,
+    MailPosition, MailSummary, SEARCH_TEXTS_MAX, SenderCount, TagCount, TagFilter,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -429,6 +432,17 @@ pub struct MailQueryDto {
     pub left_out: Option<bool>,
     /// Only the mails of this address, whatever the case.
     pub sender: Option<String>,
+    /// The mails whose sender, name or address, has every word of this
+    /// value, each one the start of a word; accents and case are ignored.
+    /// Several values, and `sender`, widen the list. At most 10 values of
+    /// 200 characters, each with a letter or a digit.
+    #[serde(default)]
+    pub from: Vec<String>,
+    /// Only the mails that have every word of this value in their subject,
+    /// sender, body or summary, read as in `from`. Several values narrow
+    /// the list. Same limits as `from`.
+    #[serde(default)]
+    pub text: Vec<String>,
     /// Received at or after this time (RFC 3339).
     pub since: Option<DateTime<Utc>>,
     /// Received before this time (RFC 3339), excluded.
@@ -438,6 +452,22 @@ pub struct MailQueryDto {
     /// Page size, 1 to 200; 50 when absent.
     #[param(minimum = 1, maximum = 200)]
     pub limit: Option<u16>,
+}
+
+fn parse_texts(raw: &[String]) -> Result<Vec<SearchText>, ApiError> {
+    let invalid = |message| ApiError::new(ErrorCode::InvalidRequest, message);
+    if raw.len() > SEARCH_TEXTS_MAX {
+        return Err(invalid("text and from take at most 10 values each"));
+    }
+    raw.iter()
+        .map(|raw| SearchText::parse(raw))
+        .collect::<Result<_, _>>()
+        .map_err(|err| {
+            invalid(match err {
+                SearchError::TooLong => "text and from take at most 200 characters",
+                SearchError::NoWord => "text and from need a letter or a digit",
+            })
+        })
 }
 
 impl MailQueryDto {
@@ -483,6 +513,8 @@ impl MailQueryDto {
                     EmailAddress::parse(&raw).map_err(|_| invalid("sender must be an address"))
                 })
                 .transpose()?,
+            from: parse_texts(&self.from)?,
+            text: parse_texts(&self.text)?,
             since: self.since,
             until: self.until,
             before: self
@@ -500,7 +532,7 @@ impl MailQueryDto {
     responses(
         (status = 200, description = "A page of the mails that match", body = MailPageDto),
         (status = 401, description = "Missing or invalid token", body = ErrorBody),
-        (status = 422, description = "Unknown location, malformed folder, tag, sender, date or cursor, or `limit` outside 1..200", body = ErrorBody),
+        (status = 422, description = "Unknown location, malformed folder, tag, sender, search, date or cursor, or `limit` outside 1..200", body = ErrorBody),
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn list_mails(
