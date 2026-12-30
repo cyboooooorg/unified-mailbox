@@ -1,5 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
+// Imported here, not in the tests: loading every compiled message takes
+// seconds on a busy machine, and would count in the time limit of a test.
+import { m } from '#lib/paraglide/messages.js';
+import { locale } from './locale.svelte';
 
 function load(language: string): Record<string, unknown> {
 	const path = new URL(`../../../messages/${language}.json`, import.meta.url);
@@ -54,16 +58,14 @@ describe('message files', () => {
 });
 
 describe('french punctuation', () => {
-	afterEach(async () => (await import('./locale.svelte')).locale.set('en'));
+	afterEach(() => locale.set('en'));
 
 	it('apostrophes_are_all_straight', () => {
 		const curly = keys(fr).filter((key) => JSON.stringify(fr[key]).includes('\u2019'));
 		expect(curly).toEqual([]);
 	});
 
-	it('colon_follows_a_narrow_no_break_space', async () => {
-		const { m } = await import('#lib/paraglide/messages.js');
-		const { locale } = await import('./locale.svelte');
+	it('colon_follows_a_narrow_no_break_space', () => {
 		locale.set('fr');
 		expect(m.status_job_progress({ kind: 'k', done: '1', total: '2' })).toBe('k\u202f: 1 sur 2');
 		expect(m.status_job_progress_open({ kind: 'k', done: '1' })).toBe('k\u202f: 1');
@@ -71,11 +73,9 @@ describe('french punctuation', () => {
 });
 
 describe('plural messages', () => {
-	afterEach(async () => (await import('./locale.svelte')).locale.set('en'));
+	afterEach(() => locale.set('en'));
 
-	it('job_failed_selects_the_variant_from_the_count', async () => {
-		const { m } = await import('#lib/paraglide/messages.js');
-		const { locale } = await import('./locale.svelte');
+	it('job_failed_selects_the_variant_from_the_count', () => {
 		locale.set('en');
 		expect(m.status_job_failed({ count: 1, countText: '1' })).toBe('(1 failed)');
 		expect(m.status_job_failed({ count: 1200, countText: '1,200' })).toBe('(1,200 failed)');
