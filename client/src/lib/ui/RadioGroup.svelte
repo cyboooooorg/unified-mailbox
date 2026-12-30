@@ -3,8 +3,10 @@
 
 	interface Props {
 		label: string;
-		value: T;
-		options: { value: T; label: string }[];
+		/** `null`: none is selected. */
+		value: T | null;
+		/** `description`: a sentence under the label, on every option or on none. */
+		options: { value: T; label: string; description?: string }[];
 		onchange: (value: T) => void;
 		/** Drawn above the label of an option. */
 		preview?: Snippet<[T]>;
@@ -13,22 +15,30 @@
 	let { label, value, options, onchange, preview }: Props = $props();
 
 	const name = $props.id();
+	const explained = $derived(options.some(({ description }) => description));
 </script>
 
 <fieldset>
 	<legend>{label}</legend>
-	<div>
+	<div class:explained>
 		{#each options as option (option.value)}
 			<label>
 				<input
 					type="radio"
 					{name}
 					value={option.value}
+					aria-labelledby={option.description ? `${name}-${option.value}` : undefined}
+					aria-describedby={option.description ? `${name}-${option.value}-text` : undefined}
 					checked={option.value === value}
 					onchange={() => onchange(option.value)}
 				/>
 				{@render preview?.(option.value)}
-				{option.label}
+				{#if option.description}
+					<strong id="{name}-{option.value}">{option.label}</strong>
+					<span id="{name}-{option.value}-text">{option.description}</span>
+				{:else}
+					{option.label}
+				{/if}
 			</label>
 		{/each}
 	</div>
@@ -79,6 +89,23 @@
 		border-color: var(--accent);
 		box-shadow: inset 0 0 0 1px var(--accent);
 		font-weight: 600;
+	}
+	/* Sentences need room: two columns at most, one on a phone. */
+	.explained {
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+	}
+	.explained label {
+		justify-content: flex-start;
+		gap: 0.25rem;
+		padding: 0.75rem;
+		text-align: left;
+		font-weight: 400;
+	}
+	strong {
+		font-weight: 600;
+	}
+	strong + span {
+		color: var(--mute);
 	}
 	label:has(:focus-visible) {
 		outline: 2px solid var(--accent);

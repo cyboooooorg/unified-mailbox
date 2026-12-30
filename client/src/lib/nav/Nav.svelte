@@ -6,6 +6,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { theme } from '../theme/theme.svelte';
 	import { IconButton } from '../ui';
+	import SimulationBadge from './SimulationBadge.svelte';
 
 	interface Props {
 		items: { href: string; label: string; icon: Component<{ size?: number }>; owns?: string }[];
@@ -27,7 +28,7 @@
 </script>
 
 <header>
-	<span class="name">{m.app_title()}</span>
+	<span class="name">{m.app_title()}<SimulationBadge /></span>
 	<nav aria-label={m.nav_label()}>
 		<ul>
 			{#each items as { href, label, icon: Icon, owns } (href)}
@@ -54,12 +55,18 @@
 <style>
 	header {
 		display: flex;
+		/* Large text goes to a second line rather than past the edge. */
+		flex-wrap: wrap;
 		align-items: center;
-		gap: 1.25rem;
+		gap: 0.25rem 1.25rem;
 		padding: 0.75rem 1.5rem;
 		background: var(--bg);
 	}
 	.name {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0 0.625rem;
 		font-weight: 700;
 	}
 	.mode {
@@ -67,6 +74,7 @@
 	}
 	ul {
 		display: flex;
+		flex-wrap: wrap;
 		gap: 0.375rem;
 		margin: 0;
 		padding: 0;
@@ -106,6 +114,9 @@
 		}
 		nav {
 			flex: 1;
+		}
+		ul {
+			flex-wrap: nowrap;
 		}
 		li {
 			flex: 1;

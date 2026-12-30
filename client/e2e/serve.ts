@@ -162,8 +162,8 @@ function json(response: ServerResponse, status: number, body: unknown): void {
 /** Serves a built directory as the Rust server does, with a fake API. */
 export async function serve(
 	directory: string,
-	/** `followed`: some mails are to reply, and two wait for a reply. */
-	options: { csp?: string; followed?: boolean } = {}
+	/** `followed`: some mails are to reply, and two wait for a reply. `mode`: active by default. */
+	options: { csp?: string; followed?: boolean; mode?: Schemas['ModeDto'] } = {}
 ): Promise<{
 	url: string;
 	refused(token: string): boolean;
@@ -183,6 +183,7 @@ export async function serve(
 	let mails = inventedMails(Date.now());
 	const followed = options.followed ? followedMails(mails) : null;
 	if (followed) mails = followed;
+	let mode = options.mode ?? 'active';
 	let failing = false;
 	const mark = (ids: number[], read: boolean) => {
 		mails = mails.map((mail) => (ids.includes(mail.id) ? { ...mail, is_read: read } : mail));
@@ -253,6 +254,16 @@ export async function serve(
 	const refused = new Set<string>();
 	const pictures = [png(120, 40, [59, 76, 200]), png(528, 220, [190, 205, 225])];
 	const inbox: Record<string, (body: unknown, query: URLSearchParams) => [number, unknown]> = {
+		'GET /api/v1/settings/mode': () => [200, { mode } satisfies Schemas['ModeSettingDto']],
+		'PUT /api/v1/settings/mode': (body) => {
+			const next = body as Schemas['ModeUpdateDto'];
+			if (next.mode === 'active' && !next.confirm) {
+				return [409, { error: { code: 'confirmation_required', message: 'invented' } }];
+			}
+			mode = next.mode;
+			publish({ type: 'settings_changed' });
+			return [200, { mode } satisfies Schemas['ModeSettingDto']];
+		},
 		'GET /api/v1/tags': () => labels.list(),
 		'POST /api/v1/tags': (body) => labels.create(body as Schemas['TagCreateDto']),
 		'GET /api/v1/mails': (_, query) => [200, mailPage(mails, query)],

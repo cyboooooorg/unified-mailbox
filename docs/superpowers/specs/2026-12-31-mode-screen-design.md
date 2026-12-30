@@ -35,19 +35,28 @@ Settings, section "Sorting", between Accounts and Tags:
 Going active asks first, in a dialog. Cancel has the focus, and gives the choice
 back to Simulation; nothing is sent before the confirmation. The dialog says:
 
-- what Claude may do to the next mails: put its tags on them, send spam to the
-  junk, archive the mails of the tags chosen on the server
-  (`ARCHIVE_CATEGORIES`), take a legitimate mail out of the junk;
+- what Claude may do to the next mails: put its tags on them, send spam and
+  phishing to the junk, archive the mails of the tags chosen on the server
+  (`ARCHIVE_CATEGORIES`), take the mails of trusted senders out of the junk;
 - that the mails already sorted in simulation are not moved (#109), but may get
   their tag: a resync gives its label back to any mail that has a category and
   no label;
-- that nothing is deleted for good.
+- that Claude deletes nothing for good, but that a mailbox may empty its junk by
+  itself, as Gmail and Outlook do.
+
+Cancel, Escape or a press outside always means simulation: when the server is
+already being told to go active, the change back follows.
 
 Going back to simulation asks nothing: it only stops actions. The message then
-says that the mails already moved stay where they are.
+says that what is under way may still end (a sync pass keeps the mode it started
+with), and that the mails already moved stay where they are.
 
 A refused or failed change leaves the mode as it was and says so: in the dialog
 when it is open, else in the section.
+
+When the mode was never read, the section says so and offers both choices with
+none selected: storing one is the way out of a stored mode the server cannot
+read.
 
 ## Keeping it right
 

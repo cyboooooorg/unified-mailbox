@@ -12,7 +12,9 @@
 	import { locale } from '../lib/i18n/locale.svelte';
 	import { session } from '../lib/auth/session.svelte';
 	import { events } from '../lib/events/hub.svelte';
+	import { mode } from '../lib/mode/mode.svelte';
 	import Nav from '../lib/nav/Nav.svelte';
+	import SimulationBadge from '../lib/nav/SimulationBadge.svelte';
 	import { unread } from '../lib/nav/unread.svelte';
 	import { openMail } from '../lib/reader/address';
 	import { Messages } from '../lib/ui';
@@ -53,6 +55,11 @@
 		if (session.signedIn) return unread.start();
 	});
 
+	// The simulation badge, and the setting it leads to.
+	$effect(() => {
+		if (session.signedIn) return mode.start();
+	});
+
 	// The routes are fixed app paths, so there is nothing to resolve against a base.
 	$effect(() => {
 		if (!session.signedIn && !onPairPage && !onConsentPage) {
@@ -76,10 +83,12 @@
 {/snippet}
 
 <!-- In the order it is drawn: the keyboard and screen readers follow the document. -->
-<div class="app">
+<div class="app" class:strip={narrow.current && mode.current === 'dry_run'}>
 	{#if onConsentPage || session.signedIn !== onPairPage}
 		{#if !narrow.current}
 			{@render nav()}
+		{:else if session.signedIn}
+			<SimulationBadge strip />
 		{/if}
 		<div class="page">
 			{@render children()}
@@ -98,6 +107,10 @@
 		min-height: 100vh;
 		min-height: 100dvh;
 		padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+	}
+	/* The height of the simulation badge above the page. */
+	.strip {
+		--top-strip: var(--control);
 	}
 	.page {
 		flex: 1;
