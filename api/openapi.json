@@ -4437,14 +4437,11 @@
           },
           {
             "name": "move_to",
-            "in": "path",
+            "in": "query",
             "description": "Key of the tag the deleted tag's mails are re-filed under; without\nit they become uncategorized.",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           }
         ],

@@ -227,8 +227,11 @@ eachBrowser('locking a mail from its row, and with the key, on a computer', (too
 			.nth(2)
 			.click({ position: { x: 150, y: 20 } });
 		await page.getByRole('button', { name: 'More actions' }).click();
+		// The message of the first lock may still show: only the answer says it is done.
+		const answered = page.waitForResponse(/\/api\/v1\/mails\/(\d+\/)?lock$/);
 		await page.getByRole('menuitem', { name: 'Lock', exact: true }).click();
 		await page.getByText('Mail locked. Automatic sorting will not move it.').waitFor();
+		await answered;
 		await page.reload();
 		await padlock.waitFor({ state: 'attached' });
 		await page

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import PageTitle from '../../lib/nav/PageTitle.svelte';
 	import { api } from '../../lib/api/app';
@@ -12,6 +12,7 @@
 	import DevicesSection from '../../lib/settings/DevicesSection.svelte';
 	import LanguageSection from '../../lib/settings/LanguageSection.svelte';
 	import SystemStatusSection from '../../lib/settings/SystemStatusSection.svelte';
+	import TagsSection from '../../lib/settings/TagsSection.svelte';
 	import { createStatusHandlers } from '../../lib/status/handlers';
 	import { createJobSync, createReloadSync, type Loaded } from '../../lib/status/sync';
 
@@ -22,6 +23,7 @@
 	let healthFailed = $state(false);
 	let devices = $state<Loaded<Schemas['DeviceDto'][]>>({ data: null, failed: false });
 	let accounts = $state<Loaded<Schemas['AccountsDto']>>({ data: null, failed: false });
+	let tags = $state<Loaded<Schemas['TagDto'][]>>({ data: null, failed: false });
 	let jobs = $state<Loaded<Schemas['JobDto'][]>>({ data: null, failed: false });
 
 	// Loads and events race (separate connections): the sync modules reconcile them.
@@ -32,6 +34,10 @@
 	const deviceSync = createReloadSync(
 		async () => (await api.GET('/api/v1/devices')).data ?? null,
 		(state) => (devices = state)
+	);
+	const tagSync = createReloadSync(
+		async () => (await api.GET('/api/v1/tags')).data ?? null,
+		(state) => (tags = state)
 	);
 	const jobSync = createJobSync(
 		async () => {
@@ -56,6 +62,7 @@
 		loadHealth,
 		deviceSync,
 		accountSync,
+		tagSync,
 		removals,
 		jobSync,
 		languageSync
@@ -66,7 +73,18 @@
 		accountSync.changed();
 	}
 
+	// Coming back from the page of a tag: the parts above the tags load after the
+	// scroll to the anchor, and would push it away.
+	let toTags = false;
+	$effect(() => {
+		const loaded = [accounts, tags, devices].every((part) => part.data || part.failed);
+		if (!toTags || !loaded) return;
+		toTags = false;
+		void tick().then(() => document.getElementById('tags')?.scrollIntoView());
+	});
+
 	onMount(() => {
+		toTags = location.hash === '#tags';
 		// A stream already open connected before this page could hear it.
 		if (events.state === 'connected') onConnect();
 		return events.subscribe({ onConnect, onEvent });
@@ -80,6 +98,7 @@
 	<AppearanceSection />
 	<LanguageSection />
 	<AccountsSection {accounts} removals={removals.list} {onremove} ondismiss={removals.dismiss} />
+	<TagsSection {tags} />
 	<DevicesSection {devices} />
 	<SystemStatusSection {health} {healthFailed} {jobs} stream={events.state} />
 </main>
