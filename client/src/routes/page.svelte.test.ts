@@ -302,6 +302,18 @@ describe('to reply and waiting', () => {
 		expect(names('Waiting for a reply')).toEqual(['To: bob@example.org']);
 	});
 
+	it('keep the focus when Home loads again', async () => {
+		await render(Page);
+		const button = part('To reply').getByRole('button', { name: 'Handled' }).nth(1);
+		await expect.element(button).toBeVisible();
+		const element = button.element() as HTMLElement;
+		element.focus();
+		only((mail) => mail.id !== 101);
+		tell('mails_changed');
+		await expect.element(part('To reply').getByText('6 mails'), { timeout: 3000 }).toBeVisible();
+		expect(document.activeElement).toBe(element);
+	});
+
 	it('are absent when empty', async () => {
 		only((mail) => mail.id === 50);
 		await render(Page);

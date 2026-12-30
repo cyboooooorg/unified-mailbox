@@ -232,7 +232,7 @@
 		{/if}
 	{/if}
 
-	{#each [{ title: m.filters_to_reply(), part: data.toReply, of: filters.toReply }, { title: m.filters_waiting(), part: data.unanswered, of: filters.unanswered }] as { title, part, of } (of)}
+	{#each [{ title: m.filters_to_reply(), part: data.toReply, of: filters.toReply }, { title: m.filters_waiting(), part: data.unanswered, of: filters.unanswered }] as { title, part, of } (title)}
 		{#if part.total > 0}
 			<FollowUp
 				{title}
