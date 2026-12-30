@@ -113,6 +113,10 @@ pub struct MailDto {
     pub spam_confirmed: bool,
     /// Left out of the statistics by the user.
     pub left_out: bool,
+    /// It waits for the user's answer.
+    pub to_reply: bool,
+    /// Sent by the user, it waits for a reply.
+    pub waiting: bool,
     /// The classifier's summary.
     #[schema(required = true)]
     pub summary: Option<String>,
@@ -149,6 +153,8 @@ impl From<MailSummary> for MailDto {
             gone: mail.gone,
             spam_confirmed: mail.spam_confirmed,
             left_out: mail.left_out,
+            to_reply: mail.to_reply,
+            waiting: mail.waiting,
             summary: mail.summary,
             preview: mail.preview,
         }
@@ -193,6 +199,10 @@ pub struct MailDetailDto {
     pub spam_confirmed: bool,
     /// Left out of the statistics by the user.
     pub left_out: bool,
+    /// It waits for the user's answer.
+    pub to_reply: bool,
+    /// Sent by the user, it waits for a reply.
+    pub waiting: bool,
     /// The classifier's summary.
     #[schema(required = true)]
     pub summary: Option<String>,
@@ -252,6 +262,8 @@ impl From<OpenedMail> for MailDetailDto {
             gone: mail.gone,
             spam_confirmed: mail.spam_confirmed,
             left_out: mail.left_out,
+            to_reply: mail.to_reply,
+            waiting: mail.waiting,
             summary: mail.summary,
             authenticated: detail.authenticated,
             reason: detail.reason,
@@ -386,7 +398,7 @@ fn parse_folder(raw: &str) -> Option<(AccountId, FolderPath)> {
 #[into_params(parameter_in = Query)]
 pub struct MailQueryDto {
     /// Without a `location` nor a `folder`: every place but the trash, the
-    /// sent mails and the junk.
+    /// sent mails and the junk; with `waiting`, every place but the trash.
     #[serde(default)]
     pub location: Vec<MailScopeDto>,
     /// `<account id>:<path>`, as `GET /folders` gives them; subfolders are
@@ -427,6 +439,15 @@ pub struct MailQueryDto {
     /// old to be sorted is not one of them.
     #[serde(default)]
     pub sort_failed: bool,
+    /// Only the mails that wait for the user's answer: the newest one of each
+    /// conversation.
+    #[serde(default)]
+    pub to_reply: bool,
+    /// Only the mails the user sent that wait for a reply. Without a
+    /// `location` nor a `folder`, they are searched everywhere but in the
+    /// trash.
+    #[serde(default)]
+    pub waiting: bool,
     /// `true` for only the mails left out of the statistics, `false` for
     /// only the others; both when absent.
     pub left_out: Option<bool>,
@@ -506,6 +527,8 @@ impl MailQueryDto {
             phishing: self.phishing,
             tagged: self.tagged,
             sort_failed: self.sort_failed,
+            to_reply: self.to_reply,
+            waiting: self.waiting,
             left_out: self.left_out,
             sender: self
                 .sender

@@ -10,8 +10,8 @@ use application::{
     ListMailFolders, ListMails, ListTags, ListTrustedSenders, LockMail, LockManyMails,
     MarkManyRead, MarkRead, MoveMails, MuteConversation, OpenMailView, PairDevice, ReadMailImage,
     ReadMailView, ReconnectWithPassword, RemoveAccount, RemoveTrustedSender, RevokeDevice,
-    SetHistory, SetLanguage, SetMode, StartConnect, StartReconnect, SubscribeEvents, UndoMove,
-    UpdateTag,
+    SetHistory, SetLanguage, SetMode, SettleMails, StartConnect, StartReconnect, SubscribeEvents,
+    UndoMove, UpdateTag,
 };
 
 /// The use cases the routes call, built once in `app`.
@@ -54,6 +54,7 @@ pub struct AppState {
     pub flag_phishing: Arc<FlagPhishing>,
     pub confirm_spam: Arc<ConfirmSpam>,
     pub leave_out: Arc<LeaveOut>,
+    pub settle_mails: Arc<SettleMails>,
     pub list_mail_folders: Arc<ListMailFolders>,
     pub list_trusted_senders: Arc<ListTrustedSenders>,
     pub add_trusted_sender: Arc<AddTrustedSender>,
@@ -117,6 +118,7 @@ impl AppState {
             flag_phishing: Arc::new(FlagPhishing::new(deps.clone())),
             confirm_spam: Arc::new(ConfirmSpam::new(deps.clone())),
             leave_out: Arc::new(LeaveOut::new(deps.clone())),
+            settle_mails: Arc::new(SettleMails::new(deps.clone())),
             list_mail_folders: Arc::new(ListMailFolders::new(deps.clone())),
             list_trusted_senders: Arc::new(ListTrustedSenders::new(deps.clone())),
             add_trusted_sender: Arc::new(AddTrustedSender::new(deps.clone())),

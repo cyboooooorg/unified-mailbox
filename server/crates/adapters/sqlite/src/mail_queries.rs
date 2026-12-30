@@ -3,7 +3,8 @@
 use std::collections::{BTreeSet, HashSet};
 
 use domain::{
-    AccountId, Category, EmailAddress, FolderPath, Location, MailId, Review, SearchText, TagKey,
+    AccountId, Category, EmailAddress, FolderPath, FollowUpWindow, Location, MailId, NO_REPLY,
+    Review, SearchText, TagKey,
 };
 use ports::{
     Corrected, MailCounts, MailDetail, MailFolder, MailListPage, MailListQuery, MailPosition,
@@ -102,15 +103,100 @@ fn push_match(sql: &mut QueryBuilder<'_, Sqlite>, expression: String) {
         .push(")");
 }
 
+/// What makes the mail `alias` one to reply, apart from its window, the
+/// mute and what follows it in its conversation.
+fn expects_answer(alias: &str) -> String {
+    format!(
+        "{alias}.needs_reply = 1 AND {alias}.settled = 0 AND {alias}.source <> 'sent' \
+         AND {alias}.location = 'inbox' AND {alias}.category IS NOT 'spam' \
+         AND {alias}.is_phishing = 0"
+    )
+}
+
+/// The conversation of the mail `alias` is not muted.
+fn not_muted(alias: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM muted_threads AS silenced \
+         WHERE silenced.account_id = {alias}.account_id \
+         AND silenced.thread_id = {alias}.thread_id)"
+    )
+}
+
+/// Written by the user from one of the accounts: `alias` is the copy the user
+/// kept, or the one that came back to the inbox.
+fn from_the_user(alias: &str) -> String {
+    format!(
+        "({alias}.source = 'sent' OR EXISTS (SELECT 1 FROM accounts AS own \
+         WHERE own.email = {alias}.sender))"
+    )
+}
+
+/// Appends what makes the mail `asking` one to reply: the newest of its
+/// conversation, unless the user wrote after it.
+fn push_asks(sql: &mut QueryBuilder<'_, Sqlite>, window: &FollowUpWindow) {
+    sql.push(expects_answer("asking"))
+        .push(" AND asking.received_at >= ")
+        .push_bind(to_db(window.reply_since))
+        .push(" AND ")
+        .push(not_muted("asking"))
+        .push(
+            " AND NOT EXISTS (SELECT 1 FROM mails AS follower \
+             WHERE follower.account_id = asking.account_id \
+             AND follower.thread_id = asking.thread_id \
+             AND follower.received_at >= asking.received_at \
+             AND ((follower.received_at > asking.received_at AND ",
+        )
+        .push(from_the_user("follower"))
+        .push(") OR ((follower.received_at > asking.received_at OR follower.id > asking.id) AND ")
+        .push(expects_answer("follower"))
+        .push(")))");
+}
+
+/// Appends what makes the mail `asking`, sent by the user, one that waits for
+/// a reply: the last of its conversation, to at least one address that may
+/// answer. The copy that the user receives of their own mail is no reply.
+fn push_waits(sql: &mut QueryBuilder<'_, Sqlite>, window: &FollowUpWindow) {
+    sql.push(
+        "asking.source = 'sent' AND asking.settled = 0 \
+         AND asking.thread_id IS NOT NULL AND asking.location <> 'trash' \
+         AND asking.received_at >= ",
+    )
+    .push_bind(to_db(window.sent_since))
+    .push(" AND asking.received_at <= ")
+    .push_bind(to_db(window.sent_until))
+    .push(" AND ")
+    .push(not_muted("asking"))
+    .push(
+        " AND NOT EXISTS (SELECT 1 FROM mails AS follower \
+         WHERE follower.account_id = asking.account_id \
+         AND follower.thread_id = asking.thread_id \
+         AND follower.received_at > asking.received_at \
+         AND (follower.source = 'sent' OR NOT ",
+    )
+    .push(from_the_user("follower"))
+    .push(
+        ")) AND EXISTS (SELECT 1 FROM json_each(asking.recipients) AS recipient \
+         WHERE recipient.value NOT IN (SELECT email FROM accounts) \
+         AND NOT EXISTS (SELECT 1 FROM json_each(",
+    )
+    .push_bind(json!(NO_REPLY).to_string())
+    .push(") AS robot WHERE instr(recipient.value, robot.value) > 0))");
+}
+
 /// Appends the `WHERE` of `query`, without its position.
 fn push_filters(
     sql: &mut QueryBuilder<'_, Sqlite>,
     query: &MailListQuery,
     folders: &BTreeSet<(i64, String)>,
+    window: &FollowUpWindow,
 ) {
     sql.push(" WHERE account_id NOT IN (SELECT id FROM accounts WHERE removing_at IS NOT NULL)");
     if query.locations.is_empty() && query.folders.is_empty() {
-        sql.push(" AND location NOT IN ('trash', 'sent', 'junk')");
+        sql.push(if query.waiting {
+            " AND location <> 'trash'"
+        } else {
+            " AND location NOT IN ('trash', 'sent', 'junk')"
+        });
     } else {
         sql.push(" AND (location IN (");
         let mut codes = sql.separated(", ");
@@ -184,6 +270,20 @@ fn push_filters(
                  ('refused', 'truncated', 'over_budget', 'rejected', 'failed')",
             );
     }
+    if query.to_reply {
+        sql.push(
+            " AND id IN (SELECT asking.id FROM mails AS asking INDEXED BY mails_to_reply WHERE ",
+        );
+        push_asks(sql, window);
+        sql.push(")");
+    }
+    if query.waiting {
+        sql.push(
+            " AND id IN (SELECT asking.id FROM mails AS asking INDEXED BY mails_waiting WHERE ",
+        );
+        push_waits(sql, window);
+        sql.push(")");
+    }
     if let Some(left_out) = query.left_out {
         sql.push(" AND left_out = ").push_bind(left_out);
     }
@@ -217,7 +317,7 @@ fn push_filters(
     }
 }
 
-/// The columns of a [`Row`]; the preview's length is bound after them.
+/// The columns of a [`Row`], but the last ones: see [`push_columns`].
 const COLUMNS: &str = "SELECT id, account_id, received_at, sender, sender_name, recipients, \
      subject, location, folder_path, source = 'sent' AS sent, category, is_phishing, is_read, \
      locked, EXISTS (SELECT 1 FROM muted_threads AS muted \
@@ -226,15 +326,29 @@ const COLUMNS: &str = "SELECT id, account_id, received_at, sender, sender_name, 
      (location = 'junk' AND review IS 'confirmed') AS spam_confirmed, left_out, summary, \
      substr(coalesce(body, ''), 1, ";
 
+/// Appends the columns of a [`Row`]. The two states are asked of each mail
+/// read, not of the whole mailbox.
+fn push_columns(sql: &mut QueryBuilder<'_, Sqlite>, window: &FollowUpWindow) {
+    const THIS: &str = "EXISTS (SELECT 1 FROM mails AS asking WHERE asking.id = mails.id AND ";
+    sql.push(COLUMNS)
+        .push_bind(PREVIEW_MAX_CHARS as i64)
+        .push(") AS preview, ")
+        .push(THIS);
+    push_asks(sql, window);
+    sql.push(") AS to_reply, ").push(THIS);
+    push_waits(sql, window);
+    sql.push(") AS waiting");
+}
+
 fn page_query<'a>(
     query: &MailListQuery,
     folders: &BTreeSet<(i64, String)>,
+    window: &FollowUpWindow,
 ) -> QueryBuilder<'a, Sqlite> {
-    let mut sql = QueryBuilder::new(COLUMNS);
-    sql.push_bind(PREVIEW_MAX_CHARS as i64)
-        .push(") AS preview FROM mails WHERE id IN (SELECT id")
-        .push(LISTED);
-    push_filters(&mut sql, query, folders);
+    let mut sql = QueryBuilder::new("");
+    push_columns(&mut sql, window);
+    sql.push(" FROM mails WHERE id IN (SELECT id").push(LISTED);
+    push_filters(&mut sql, query, folders, window);
     if let Some(before) = query.before {
         let at = to_db(before.received_at);
         sql.push(" AND received_at <= ")
@@ -254,10 +368,11 @@ fn page_query<'a>(
 fn count_query<'a>(
     query: &MailListQuery,
     folders: &BTreeSet<(i64, String)>,
+    window: &FollowUpWindow,
 ) -> QueryBuilder<'a, Sqlite> {
     let mut sql = QueryBuilder::new("SELECT count(*)");
     sql.push(LISTED);
-    push_filters(&mut sql, query, folders);
+    push_filters(&mut sql, query, folders, window);
     sql
 }
 
@@ -266,12 +381,13 @@ fn count_query<'a>(
 fn tag_counts_query<'a>(
     query: &MailListQuery,
     folders: &BTreeSet<(i64, String)>,
+    window: &FollowUpWindow,
 ) -> QueryBuilder<'a, Sqlite> {
     let mut sql = QueryBuilder::new("SELECT nullif(category, ");
     sql.push_bind(TagKey::RESERVED)
         .push(") AS tag, count(*) AS mails")
         .push(LISTED);
-    push_filters(&mut sql, query, folders);
+    push_filters(&mut sql, query, folders, window);
     sql.push(" GROUP BY tag ORDER BY mails DESC, tag");
     sql
 }
@@ -281,13 +397,14 @@ fn tag_counts_query<'a>(
 fn senders_query<'a>(
     query: &MailListQuery,
     folders: &BTreeSet<(i64, String)>,
+    window: &FollowUpWindow,
 ) -> QueryBuilder<'a, Sqlite> {
     let mut sql = QueryBuilder::new(
         "SELECT sender, (SELECT sender_name FROM mails WHERE id = newest) AS name, mails \
          FROM (SELECT sender, count(*) AS mails, id AS newest, max(received_at)",
     );
     sql.push(LISTED);
-    push_filters(&mut sql, query, folders);
+    push_filters(&mut sql, query, folders, window);
     sql.push(" AND sender IS NOT NULL GROUP BY sender ORDER BY mails DESC, sender LIMIT ")
         .push_bind(i64::from(query.limit))
         .push(") ORDER BY mails DESC, sender");
@@ -328,6 +445,8 @@ struct Row {
     left_out: bool,
     summary: Option<String>,
     preview: String,
+    to_reply: bool,
+    waiting: bool,
 }
 
 fn summary(row: Row) -> Result<MailSummary, RepositoryError> {
@@ -358,6 +477,8 @@ fn summary(row: Row) -> Result<MailSummary, RepositoryError> {
         gone: row.gone,
         spam_confirmed: row.spam_confirmed,
         left_out: row.left_out,
+        to_reply: row.to_reply,
+        waiting: row.waiting,
         summary: row.summary,
         preview: row.preview,
     })
@@ -378,18 +499,18 @@ struct DetailRow {
     by_claude: bool,
 }
 
-fn detail_query<'a>(id: MailId) -> QueryBuilder<'a, Sqlite> {
-    let mut sql = QueryBuilder::new(COLUMNS);
-    sql.push_bind(PREVIEW_MAX_CHARS as i64)
-        .push(
-            ") AS preview, dmarc_passed AS authenticated, reason, gone_since, \
+fn detail_query<'a>(id: MailId, window: &FollowUpWindow) -> QueryBuilder<'a, Sqlite> {
+    let mut sql = QueryBuilder::new("");
+    push_columns(&mut sql, window);
+    sql.push(
+        ", dmarc_passed AS authenticated, reason, gone_since, \
              body AS text, source = 'junk' AS seen_in_junk, review, \
              corrected_at IS NOT NULL AS corrected, corrected_from, \
              ai_outcome IS 'classified' AS by_claude FROM mails \
              WHERE account_id IN (SELECT id FROM accounts WHERE removing_at IS NULL) \
              AND id = ",
-        )
-        .push_bind(id.get());
+    )
+    .push_bind(id.get());
     sql
 }
 
@@ -428,16 +549,20 @@ fn detail(row: DetailRow) -> Result<MailDetail, RepositoryError> {
 
 #[async_trait::async_trait]
 impl MailQueries for Store {
-    async fn list(&self, query: &MailListQuery) -> Result<MailListPage, RepositoryError> {
+    async fn list(
+        &self,
+        query: &MailListQuery,
+        window: &FollowUpWindow,
+    ) -> Result<MailListPage, RepositoryError> {
         // One transaction: the total and the page tell the same moment.
         let mut tx = self.read().begin().await.map_err(fail)?;
         let folders = named_folders(&mut tx, query).await?;
-        let total: i64 = count_query(query, &folders)
+        let total: i64 = count_query(query, &folders, window)
             .build_query_scalar()
             .fetch_one(&mut *tx)
             .await
             .map_err(fail)?;
-        let rows: Vec<Row> = page_query(query, &folders)
+        let rows: Vec<Row> = page_query(query, &folders, window)
             .build_query_as()
             .fetch_all(&mut *tx)
             .await
@@ -464,11 +589,15 @@ impl MailQueries for Store {
         })
     }
 
-    async fn counts(&self, query: &MailListQuery) -> Result<MailCounts, RepositoryError> {
+    async fn counts(
+        &self,
+        query: &MailListQuery,
+        window: &FollowUpWindow,
+    ) -> Result<MailCounts, RepositoryError> {
         // One transaction: the folders and the mails tell the same moment.
         let mut tx = self.read().begin().await.map_err(fail)?;
         let folders = named_folders(&mut tx, query).await?;
-        let rows: Vec<(Option<String>, i64)> = tag_counts_query(query, &folders)
+        let rows: Vec<(Option<String>, i64)> = tag_counts_query(query, &folders, window)
             .build_query_as()
             .fetch_all(&mut *tx)
             .await
@@ -492,11 +621,15 @@ impl MailQueries for Store {
         })
     }
 
-    async fn senders(&self, query: &MailListQuery) -> Result<Vec<SenderCount>, RepositoryError> {
+    async fn senders(
+        &self,
+        query: &MailListQuery,
+        window: &FollowUpWindow,
+    ) -> Result<Vec<SenderCount>, RepositoryError> {
         // One transaction: the folders and the mails tell the same moment.
         let mut tx = self.read().begin().await.map_err(fail)?;
         let folders = named_folders(&mut tx, query).await?;
-        let rows: Vec<(String, Option<String>, i64)> = senders_query(query, &folders)
+        let rows: Vec<(String, Option<String>, i64)> = senders_query(query, &folders, window)
             .build_query_as()
             .fetch_all(&mut *tx)
             .await
@@ -530,8 +663,12 @@ impl MailQueries for Store {
             .collect()
     }
 
-    async fn detail(&self, id: MailId) -> Result<Option<MailDetail>, RepositoryError> {
-        let row: Option<DetailRow> = detail_query(id)
+    async fn detail(
+        &self,
+        id: MailId,
+        window: &FollowUpWindow,
+    ) -> Result<Option<MailDetail>, RepositoryError> {
+        let row: Option<DetailRow> = detail_query(id, window)
             .build_query_as()
             .fetch_optional(self.read())
             .await
@@ -541,11 +678,17 @@ impl MailQueries for Store {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::schema_tests::{account, mail};
     use crate::store::test_store;
     use chrono::{DateTime, TimeZone, Utc};
+
+    /// The default days, on 8 December 2026 at noon: a mail is to reply since
+    /// 8 November, and waits when sent from 9 October to 5 December.
+    pub(crate) fn window() -> FollowUpWindow {
+        domain::FollowUpPolicy::default().window(at(12))
+    }
 
     /// A store with one account, and its id.
     async fn one_account() -> (Store, tempfile::TempDir, i64) {
@@ -570,7 +713,7 @@ mod tests {
     }
 
     async fn page(store: &Store, query: MailListQuery) -> MailListPage {
-        store.list(&query).await.unwrap()
+        store.list(&query, &window()).await.unwrap()
     }
 
     /// The ids listed, sorted: these tests look at what matches.
@@ -819,7 +962,11 @@ mod tests {
             .collect();
         assert_eq!(muted.len(), 2);
         assert!(muted.contains(&first) && muted.contains(&archived));
-        let detail = store.detail(MailId::new(first)).await.unwrap().unwrap();
+        let detail = store
+            .detail(MailId::new(first), &window())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(detail.mail.muted);
     }
 
@@ -840,7 +987,11 @@ mod tests {
             assert_eq!(found(&store, query).await, expected);
         }
         for (id, left_out) in [(marked, true), (counted, false)] {
-            let detail = store.detail(MailId::new(id)).await.unwrap().unwrap();
+            let detail = store
+                .detail(MailId::new(id), &window())
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(detail.mail.left_out, left_out);
         }
     }
@@ -999,7 +1150,7 @@ mod tests {
     }
 
     async fn counts(store: &Store, query: &MailListQuery) -> MailCounts {
-        store.counts(query).await.unwrap()
+        store.counts(query, &window()).await.unwrap()
     }
 
     fn count(key: Option<&str>, count: u64) -> TagCount {
@@ -1454,7 +1605,7 @@ mod tests {
     }
 
     async fn senders(store: &Store, query: &MailListQuery) -> Vec<SenderCount> {
-        store.senders(query).await.unwrap()
+        store.senders(query, &window()).await.unwrap()
     }
 
     fn sender(raw: &str, name: Option<&str>, count: u64) -> SenderCount {
@@ -1698,6 +1849,8 @@ mod tests {
                 gone: true,
                 spam_confirmed: false,
                 left_out: false,
+                to_reply: false,
+                waiting: false,
                 summary: Some("A summary".into()),
                 preview: "é".repeat(200),
             }]
@@ -1877,12 +2030,20 @@ mod tests {
             text: texts(["facture", "edf"]),
             ..everything.clone()
         };
-        for query in [inbox, all(), everything, muted, searched] {
+        let to_reply = MailListQuery {
+            to_reply: true,
+            ..everything.clone()
+        };
+        let waiting = MailListQuery {
+            waiting: true,
+            ..all()
+        };
+        for query in [inbox, all(), everything, muted, searched, to_reply, waiting] {
             for (sql, is_page) in [
-                (count_query(&query, &folders), false),
-                (tag_counts_query(&query, &folders), false),
-                (page_query(&query, &folders), true),
-                (senders_query(&query, &folders), true),
+                (count_query(&query, &folders, &window()), false),
+                (tag_counts_query(&query, &folders, &window()), false),
+                (page_query(&query, &folders, &window()), true),
+                (senders_query(&query, &folders, &window()), true),
             ] {
                 let plan: Vec<(i64, i64, i64, String)> =
                     sqlx::query_as(&format!("EXPLAIN QUERY PLAN {}", sql.sql()))
@@ -1907,6 +2068,36 @@ mod tests {
                     .filter(|step| step.contains(" mail ") || step.ends_with(" mail"))
                     .collect();
                 assert_eq!(by_thread.len(), usize::from(query.muted), "{plan:?}");
+                // A filter takes its candidates from their own index; the
+                // columns of a page look at each of its mails alone.
+                let asking: Vec<&str> = plan
+                    .iter()
+                    .map(|step| step.3.as_str())
+                    .filter(|step| step.contains(" asking "))
+                    .collect();
+                let mut expected = Vec::new();
+                if query.to_reply {
+                    expected.push("INDEX mails_to_reply (received_at>");
+                }
+                if query.waiting {
+                    expected.push("INDEX mails_waiting (received_at>");
+                }
+                if sql.sql().contains(" AS waiting") {
+                    expected.extend(["PRIMARY KEY (rowid=?)"; 2]);
+                }
+                assert_eq!(asking.len(), expected.len(), "{plan:?}");
+                for read in expected {
+                    assert!(asking.iter().any(|step| step.contains(read)), "{plan:?}");
+                }
+                let followers = plan.iter().filter(|step| step.3.contains(" follower "));
+                for step in followers {
+                    assert!(
+                        step.3.contains(
+                            "INDEX mails_thread (account_id=? AND thread_id=? AND received_at>"
+                        ),
+                        "{plan:?}"
+                    );
+                }
                 let covered = |step: &&str| step.contains("USING COVERING INDEX mails_thread");
                 assert!(by_thread.iter().all(covered), "{plan:?}");
                 let by_id = ["SEARCH mails USING INTEGER PRIMARY KEY (rowid=?)"];
@@ -1959,7 +2150,11 @@ mod tests {
             ],
         )
         .await;
-        let found = store.detail(MailId::new(id)).await.unwrap().unwrap();
+        let found = store
+            .detail(MailId::new(id), &window())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             found,
             MailDetail {
@@ -1981,6 +2176,8 @@ mod tests {
                     gone: false,
                     spam_confirmed: false,
                     left_out: false,
+                    to_reply: false,
+                    waiting: false,
                     summary: Some("A summary".into()),
                     preview: "Hello Alice".into(),
                 },
@@ -2012,7 +2209,13 @@ mod tests {
             ],
         )
         .await;
-        let detail = async |id| store.detail(MailId::new(id)).await.unwrap().unwrap();
+        let detail = async |id| {
+            store
+                .detail(MailId::new(id), &window())
+                .await
+                .unwrap()
+                .unwrap()
+        };
 
         let bare = detail(bare).await;
         assert_eq!((bare.text, bare.authenticated), (None, false));
@@ -2030,19 +2233,427 @@ mod tests {
     async fn a_detail_with_an_invalid_gone_time_is_an_error() {
         let (store, _dir, a) = one_account().await;
         let [id] = mails(&store, a, [&[("gone_since", "'not a date'")]]).await;
-        assert!(store.detail(MailId::new(id)).await.is_err());
+        assert!(store.detail(MailId::new(id), &window()).await.is_err());
     }
 
     #[tokio::test]
     async fn no_detail_for_an_unknown_mail_or_a_removed_account() {
         let (store, _dir, a) = one_account().await;
         let [id] = mails(&store, a, [&[]]).await;
-        assert_eq!(store.detail(MailId::new(id + 1)).await.unwrap(), None);
-        assert!(store.detail(MailId::new(id)).await.unwrap().is_some());
+        assert_eq!(
+            store.detail(MailId::new(id + 1), &window()).await.unwrap(),
+            None
+        );
+        assert!(
+            store
+                .detail(MailId::new(id), &window())
+                .await
+                .unwrap()
+                .is_some()
+        );
         sqlx::query("UPDATE accounts SET removing_at = '2026-12-08T09:00:00.000Z'")
             .execute(store.write())
             .await
             .unwrap();
-        assert_eq!(store.detail(MailId::new(id)).await.unwrap(), None);
+        assert_eq!(
+            store.detail(MailId::new(id), &window()).await.unwrap(),
+            None
+        );
+    }
+
+    /// SQL literals, spelled once.
+    const T1: (&str, &str) = ("thread_id", "'t1'");
+    const ASKS: (&str, &str) = ("needs_reply", "1");
+    const SOURCE: (&str, &str) = ("source", "'sent'");
+    const SENT: (&str, &str) = ("location", "'sent'");
+    const BOB: (&str, &str) = ("recipients", "'[\"bob@example.test\"]'");
+
+    /// A name, the columns that differ, and whether the mail is in the state.
+    type StateCase<'a> = (&'a str, &'a [(&'a str, &'a str)], bool);
+
+    fn to_reply() -> MailListQuery {
+        MailListQuery {
+            to_reply: true,
+            ..all()
+        }
+    }
+
+    fn waiting() -> MailListQuery {
+        MailListQuery {
+            waiting: true,
+            ..all()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mail_is_to_reply_until_one_condition_fails() {
+        let early = ("received_at", "'2026-12-01T09:00:00.000Z'");
+        let cases: [StateCase<'_>; 16] = [
+            ("plain", &[], true),
+            ("read", &[("is_read", "1")], true),
+            ("locked", &[("locked", "1")], true),
+            ("tagged", &[("category", "'work'")], true),
+            ("untagged", &[("category", "NULL")], true),
+            ("no thread", &[("thread_id", "NULL")], true),
+            ("rescued", &[("source", "'junk'")], true),
+            (
+                "first day",
+                &[("received_at", "'2026-11-08T12:00:00.000Z'")],
+                true,
+            ),
+            (
+                "too old",
+                &[("received_at", "'2026-11-08T11:59:59.999Z'")],
+                false,
+            ),
+            ("no answer expected", &[("needs_reply", "0")], false),
+            ("spam", &[("category", "'spam'")], false),
+            ("phishing", &[("is_phishing", "1")], false),
+            ("archived", &[("location", "'archive'")], false),
+            ("settled", &[("settled", "1")], false),
+            ("sent", &[SOURCE], false),
+            ("muted", &[("thread_id", "'silent'")], false),
+        ];
+        for (name, change, expected) in cases {
+            let (store, _dir, a) = one_account().await;
+            sqlx::query(
+                "INSERT INTO muted_threads (account_id, thread_id, created_at) \
+                 VALUES (?, 'silent', '2026-12-01T09:00:00.000Z')",
+            )
+            .bind(a)
+            .execute(store.write())
+            .await
+            .unwrap();
+            let mut row = vec![early, T1, ASKS];
+            row.retain(|(column, _)| change.iter().all(|(changed, _)| changed != column));
+            row.extend_from_slice(change);
+            let [id] = mails(&store, a, [&row]).await;
+            let expected_ids: &[i64] = if expected { &[id] } else { &[] };
+            assert_eq!(found(&store, to_reply()).await, expected_ids, "{name}");
+            let counts = store.counts(&to_reply(), &window()).await.unwrap();
+            assert_eq!(counts.total, u64::from(expected), "{name}");
+            let shown = store.detail(MailId::new(id), &window()).await.unwrap();
+            assert_eq!(shown.unwrap().mail.to_reply, expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_or_a_newer_question_takes_the_place_of_a_mail_to_reply() {
+        const NINE: (&str, &str) = ("received_at", "'2026-12-08T09:00:00.000Z'");
+        const TEN: (&str, &str) = ("received_at", "'2026-12-08T10:00:00.000Z'");
+        const EIGHT: (&str, &str) = ("received_at", "'2026-12-08T08:00:00.000Z'");
+        /// Whether the first mail stays, and whether the other one is listed.
+        type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], bool, bool);
+        let cases: [Case<'_>; 10] = [
+            ("answered", &[TEN, T1, SOURCE, SENT], false, false),
+            (
+                "answered, then filed",
+                &[TEN, T1, SOURCE, ("location", "'archive'")],
+                false,
+                false,
+            ),
+            ("written before", &[EIGHT, T1, SOURCE, SENT], true, false),
+            ("written at once", &[NINE, T1, SOURCE, SENT], true, false),
+            (
+                "another conversation",
+                &[TEN, ("thread_id", "'t2'"), SOURCE, SENT],
+                true,
+                false,
+            ),
+            ("asked again", &[TEN, T1, ASKS], false, true),
+            ("asked twice at once", &[NINE, T1, ASKS], false, true),
+            ("only thanks", &[TEN, T1], true, false),
+            (
+                "asked again, archived",
+                &[TEN, T1, ASKS, ("location", "'archive'")],
+                true,
+                false,
+            ),
+            (
+                "asked again, settled",
+                &[TEN, T1, ASKS, ("settled", "1")],
+                true,
+                false,
+            ),
+        ];
+        for (name, other, first_stays, other_listed) in cases {
+            let (store, _dir, a) = one_account().await;
+            let [first, second] = mails(&store, a, [&[NINE, T1, ASKS], other]).await;
+            let mut expected = Vec::new();
+            expected.extend(first_stays.then_some(first));
+            expected.extend(other_listed.then_some(second));
+            assert_eq!(found(&store, to_reply()).await, expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_same_thread_in_two_accounts_is_two_conversations() {
+        let (store, _dir, a) = one_account().await;
+        let b = account(store.write(), "outlook", "carol@example.test")
+            .await
+            .unwrap();
+        let [asked] = mails(&store, a, [&[T1, ASKS]]).await;
+        let later = ("received_at", "'2026-12-08T10:00:00.000Z'");
+        mails(&store, b, [&[T1, SOURCE, SENT, later]]).await;
+        assert_eq!(found(&store, to_reply()).await, [asked]);
+        let day = ("received_at", "'2026-12-01T09:00:00.000Z'");
+        let t2 = ("thread_id", "'t2'");
+        let [sent] = mails(&store, a, [&[day, t2, SOURCE, SENT, BOB]]).await;
+        mails(&store, b, [&[later, t2]]).await;
+        assert_eq!(found(&store, waiting()).await, [sent]);
+        // Muted in the other account.
+        sqlx::query(
+            "INSERT INTO muted_threads (account_id, thread_id, created_at) \
+             VALUES (?1, 't1', '2026-12-01T09:00:00.000Z'), \
+             (?1, 't2', '2026-12-01T09:00:00.000Z')",
+        )
+        .bind(b)
+        .execute(store.write())
+        .await
+        .unwrap();
+        assert_eq!(found(&store, to_reply()).await, [asked]);
+        assert_eq!(found(&store, waiting()).await, [sent]);
+        // The senders agree with the list.
+        for query in [to_reply(), waiting()] {
+            sqlx::query("UPDATE mails SET sender = 'someone@example.test'")
+                .execute(store.write())
+                .await
+                .unwrap();
+            let senders = store.senders(&query, &window()).await.unwrap();
+            assert_eq!(senders.iter().map(|one| one.count).sum::<u64>(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_thread_each_mail_is_to_reply_alone() {
+        let (store, _dir, a) = one_account().await;
+        let later = ("received_at", "'2026-12-08T10:00:00.000Z'");
+        let [one, two, _] = mails(&store, a, [&[ASKS], &[ASKS], &[later, SOURCE, SENT]]).await;
+        assert_eq!(found(&store, to_reply()).await, [one, two]);
+    }
+
+    #[tokio::test]
+    async fn a_sent_mail_waits_until_one_condition_fails() {
+        let cases: [StateCase<'_>; 17] = [
+            ("plain", &[], true),
+            ("archived", &[("location", "'archive'")], true),
+            (
+                "last day",
+                &[("received_at", "'2026-12-05T12:00:00.000Z'")],
+                true,
+            ),
+            (
+                "too recent",
+                &[("received_at", "'2026-12-05T12:00:00.001Z'")],
+                false,
+            ),
+            (
+                "first day",
+                &[("received_at", "'2026-10-09T12:00:00.000Z'")],
+                true,
+            ),
+            (
+                "too old",
+                &[("received_at", "'2026-10-09T11:59:59.999Z'")],
+                false,
+            ),
+            (
+                "received",
+                &[("source", "'inbox'"), ("location", "'inbox'")],
+                false,
+            ),
+            ("trashed", &[("location", "'trash'")], false),
+            ("settled", &[("settled", "1")], false),
+            ("muted", &[("thread_id", "'silent'")], false),
+            ("no thread", &[("thread_id", "NULL")], false),
+            ("nobody known", &[("recipients", "'[]'")], false),
+            (
+                "to oneself",
+                &[("recipients", "'[\"alice@example.test\"]'")],
+                false,
+            ),
+            (
+                "to another own account",
+                &[("recipients", "'[\"carol@example.test\"]'")],
+                false,
+            ),
+            (
+                "to a robot",
+                &[("recipients", "'[\"shop-noreply@example.test\"]'")],
+                false,
+            ),
+            (
+                "to a robot and a person",
+                &[(
+                    "recipients",
+                    "'[\"no-reply@example.test\", \"bob@example.test\"]'",
+                )],
+                true,
+            ),
+            // Not `alice@example.test`, though it contains it.
+            (
+                "almost oneself",
+                &[("recipients", "'[\"malice@example.test\"]'")],
+                true,
+            ),
+        ];
+        for (name, change, expected) in cases {
+            let (store, _dir, a) = one_account().await;
+            account(store.write(), "outlook", "carol@example.test")
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO muted_threads (account_id, thread_id, created_at) \
+                 VALUES (?, 'silent', '2026-12-01T09:00:00.000Z')",
+            )
+            .bind(a)
+            .execute(store.write())
+            .await
+            .unwrap();
+            let day = ("received_at", "'2026-12-01T09:00:00.000Z'");
+            let mut row = vec![day, T1, SOURCE, SENT, BOB];
+            row.retain(|(column, _)| change.iter().all(|(changed, _)| changed != column));
+            row.extend_from_slice(change);
+            let [id] = mails(&store, a, [&row]).await;
+            let expected_ids: &[i64] = if expected { &[id] } else { &[] };
+            assert_eq!(found(&store, waiting()).await, expected_ids, "{name}");
+            let counts = store.counts(&waiting(), &window()).await.unwrap();
+            assert_eq!(counts.total, u64::from(expected), "{name}");
+            let shown = store.detail(MailId::new(id), &window()).await.unwrap();
+            assert_eq!(shown.unwrap().mail.waiting, expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_no_reply_address_is_one() {
+        let (store, _dir, a) = one_account().await;
+        let robots = [
+            "unsubscribe",
+            "desabonnement",
+            "désabonnement",
+            "noreply",
+            "no-reply",
+            "no_reply",
+            "donotreply",
+            "do-not-reply",
+            "ne-pas-repondre",
+            "nepasrepondre",
+            "ne_pas_repondre",
+        ];
+        for robot in robots {
+            let to = format!("'[\"{robot}@example.test\"]'");
+            let day = ("received_at", "'2026-12-01T09:00:00.000Z'");
+            mails(&store, a, [&[day, T1, SOURCE, SENT, ("recipients", &to)]]).await;
+            assert!(found(&store, waiting()).await.is_empty(), "{robot}");
+        }
+    }
+
+    #[tokio::test]
+    async fn any_later_mail_ends_the_wait() {
+        for (name, place) in [
+            ("inbox", "'inbox'"),
+            ("junk", "'junk'"),
+            ("trash", "'trash'"),
+        ] {
+            let (store, _dir, a) = one_account().await;
+            let day = ("received_at", "'2026-12-01T09:00:00.000Z'");
+            let [sent] = mails(&store, a, [&[day, T1, SOURCE, SENT, BOB]]).await;
+            let earlier = ("received_at", "'2026-11-30T09:00:00.000Z'");
+            mails(&store, a, [&[earlier, T1]]).await;
+            assert_eq!(found(&store, waiting()).await, [sent], "{name}");
+            let later = ("received_at", "'2026-12-02T09:00:00.000Z'");
+            mails(&store, a, [&[later, T1, ("location", place)]]).await;
+            assert!(found(&store, waiting()).await.is_empty(), "{name}");
+        }
+        // Written again: the last one waits, once it is old enough.
+        let (store, _dir, a) = one_account().await;
+        let day = ("received_at", "'2026-12-01T09:00:00.000Z'");
+        let next = ("received_at", "'2026-12-02T09:00:00.000Z'");
+        let row = |at| [at, T1, SOURCE, SENT, BOB];
+        let [_, last] = mails(&store, a, [&row(day), &row(next)]).await;
+        assert_eq!(found(&store, waiting()).await, [last]);
+    }
+
+    #[tokio::test]
+    async fn waiting_keeps_to_the_places_asked() {
+        let (store, _dir, a) = one_account().await;
+        let day = ("received_at", "'2026-12-01T09:00:00.000Z'");
+        let archive = ("location", "'archive'");
+        let [sent, filed] = mails(
+            &store,
+            a,
+            [
+                &[day, T1, SOURCE, SENT, BOB],
+                &[day, ("thread_id", "'t2'"), SOURCE, archive, BOB],
+            ],
+        )
+        .await;
+        assert_eq!(found(&store, waiting()).await, [sent, filed]);
+        let only = |location| MailListQuery {
+            locations: vec![location],
+            ..waiting()
+        };
+        assert_eq!(found(&store, only(Location::Archive)).await, [filed]);
+        assert!(found(&store, only(Location::Inbox)).await.is_empty());
+        // The sent mails stay out of the other lists.
+        assert_eq!(found(&store, all()).await, [filed]);
+        let flags: Vec<bool> = page(&store, waiting())
+            .await
+            .items
+            .iter()
+            .map(|mail| mail.waiting && !mail.to_reply)
+            .collect();
+        assert_eq!(flags, [true, true]);
+    }
+
+    #[tokio::test]
+    async fn one_mail_is_read_without_the_others() {
+        let (store, _dir) = test_store().await;
+        let sql = detail_query(MailId::new(1), &window());
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(&format!("EXPLAIN QUERY PLAN {}", sql.sql()))
+                .fetch_all(store.read())
+                .await
+                .unwrap();
+        let reads: Vec<&str> = plan
+            .iter()
+            .map(|step| step.3.as_str())
+            .filter(|step| step.contains(" mails ") || step.contains(" asking "))
+            .collect();
+        assert_eq!(reads.len(), 3, "{plan:?}");
+        let by_id = |step: &&str| step.contains("USING INTEGER PRIMARY KEY (rowid=?)");
+        assert!(reads.iter().all(by_id), "{plan:?}");
+    }
+
+    #[tokio::test]
+    async fn the_user_in_copy_of_their_own_mail_changes_nothing() {
+        let (store, _dir, a) = one_account().await;
+        let me = ("sender", "'alice@example.test'");
+        // Gmail keeps one mail, in the inbox: it still answers.
+        let asked = ("received_at", "'2026-12-01T09:00:00.000Z'");
+        let answered = ("received_at", "'2026-12-01T10:00:00.000Z'");
+        mails(&store, a, [&[asked, T1, ASKS], &[answered, T1, me]]).await;
+        assert!(found(&store, to_reply()).await.is_empty());
+        // Answered from another account of the user.
+        account(store.write(), "outlook", "carol@example.test")
+            .await
+            .unwrap();
+        let (t3, carol) = (("thread_id", "'t3'"), ("sender", "'carol@example.test'"));
+        mails(&store, a, [&[asked, t3, ASKS], &[answered, t3, carol]]).await;
+        assert!(found(&store, to_reply()).await.is_empty());
+        // Outlook keeps two: the copy received is no reply, another mail is.
+        let t2 = ("thread_id", "'t2'");
+        let copied = ("received_at", "'2026-12-01T10:00:02.000Z'");
+        let [sent, _] = mails(
+            &store,
+            a,
+            [&[answered, t2, SOURCE, SENT, BOB, me], &[copied, t2, me]],
+        )
+        .await;
+        assert_eq!(found(&store, waiting()).await, [sent]);
+        let bob = ("sender", "'bob@example.test'");
+        let later = ("received_at", "'2026-12-02T09:00:00.000Z'");
+        mails(&store, a, [&[later, t2, bob]]).await;
+        assert!(found(&store, waiting()).await.is_empty());
     }
 }

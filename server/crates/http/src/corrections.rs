@@ -81,7 +81,7 @@ pub struct LeftOutDto {
     pub changed: Vec<i64>,
 }
 
-fn many(ids: Vec<i64>) -> Result<Vec<MailId>, ApiError> {
+pub(crate) fn many(ids: Vec<i64>) -> Result<Vec<MailId>, ApiError> {
     if ids.is_empty() || ids.len() > MANY_MAX {
         let message = format!("ids must hold 1 to {MANY_MAX} mails");
         return Err(ApiError::new(ErrorCode::InvalidRequest, message));

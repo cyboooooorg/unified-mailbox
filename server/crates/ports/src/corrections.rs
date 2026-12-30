@@ -93,4 +93,18 @@ pub trait CorrectionRepository: Send + Sync {
         left_out: bool,
         audit: AuditEntry,
     ) -> Result<Vec<MailId>, RepositoryError>;
+
+    /// With `settled`, says that nothing more is expected of these mails nor
+    /// of the earlier ones of their conversations; otherwise takes that mark
+    /// off these mails alone. One already so, unknown, or of an account being
+    /// removed is left alone. Returns the ones that changed, by id, the
+    /// earlier ones included. `audit` is written once for each changed mail of
+    /// `ids`, with its id, its subject and its account, in the same
+    /// transaction.
+    async fn settle(
+        &self,
+        ids: &[MailId],
+        settled: bool,
+        audit: AuditEntry,
+    ) -> Result<Vec<MailId>, RepositoryError>;
 }

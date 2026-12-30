@@ -1198,7 +1198,7 @@
           {
             "name": "location",
             "in": "query",
-            "description": "Without a `location` nor a `folder`: every place but the trash, the\nsent mails and the junk.",
+            "description": "Without a `location` nor a `folder`: every place but the trash, the\nsent mails and the junk; with `waiting`, every place but the trash.",
             "required": false,
             "schema": {
               "type": "array",
@@ -1319,6 +1319,24 @@
             "name": "sort_failed",
             "in": "query",
             "description": "Only the mails without a tag that could not be sorted: the\nclassifier refused or failed, or its budget was spent. A mail too\nold to be sorted is not one of them.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "to_reply",
+            "in": "query",
+            "description": "Only the mails that wait for the user's answer: the newest one of each\nconversation.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "waiting",
+            "in": "query",
+            "description": "Only the mails the user sent that wait for a reply. Without a\n`location` nor a `folder`, they are searched everywhere but in the\ntrash.",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -1675,7 +1693,7 @@
           {
             "name": "location",
             "in": "query",
-            "description": "Without a `location` nor a `folder`: every place but the trash, the\nsent mails and the junk.",
+            "description": "Without a `location` nor a `folder`: every place but the trash, the\nsent mails and the junk; with `waiting`, every place but the trash.",
             "required": false,
             "schema": {
               "type": "array",
@@ -1796,6 +1814,24 @@
             "name": "sort_failed",
             "in": "query",
             "description": "Only the mails without a tag that could not be sorted: the\nclassifier refused or failed, or its budget was spent. A mail too\nold to be sorted is not one of them.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "to_reply",
+            "in": "query",
+            "description": "Only the mails that wait for the user's answer: the newest one of each\nconversation.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "waiting",
+            "in": "query",
+            "description": "Only the mails the user sent that wait for a reply. Without a\n`location` nor a `folder`, they are searched everywhere but in the\ntrash.",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -2334,7 +2370,7 @@
           {
             "name": "location",
             "in": "query",
-            "description": "Without a `location` nor a `folder`: every place but the trash, the\nsent mails and the junk.",
+            "description": "Without a `location` nor a `folder`: every place but the trash, the\nsent mails and the junk; with `waiting`, every place but the trash.",
             "required": false,
             "schema": {
               "type": "array",
@@ -2461,6 +2497,24 @@
             }
           },
           {
+            "name": "to_reply",
+            "in": "query",
+            "description": "Only the mails that wait for the user's answer: the newest one of each\nconversation.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "waiting",
+            "in": "query",
+            "description": "Only the mails the user sent that wait for a reply. Without a\n`location` nor a `folder`, they are searched everywhere but in the\ntrash.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "left_out",
             "in": "query",
             "description": "`true` for only the mails left out of the statistics, `false` for\nonly the others; both when absent.",
@@ -2567,6 +2621,85 @@
           },
           "422": {
             "description": "As for `GET /mails`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mails/settle": {
+      "post": {
+        "summary": "Says that nothing more is expected of conversations, up to these mails.",
+        "description": "They and the earlier mails of their conversations are no longer to reply,\nnor waiting for a reply; a later mail can be, again. Nothing changes in the\nmailbox. A mail unknown or already so is left alone.",
+        "operationId": "settle_mails",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SettleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The mails that changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettledDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Body is not JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed body, no mail, or more than 1,000",
             "content": {
               "application/json": {
                 "schema": {
@@ -4548,6 +4681,8 @@
           "spam_unconfirmed",
           "left_out",
           "counted_again",
+          "settled",
+          "unsettled",
           "pruned",
           "classification_abandoned"
         ]
@@ -5685,6 +5820,8 @@
           "gone",
           "spam_confirmed",
           "left_out",
+          "to_reply",
+          "waiting",
           "summary",
           "authenticated",
           "reason",
@@ -5853,6 +5990,14 @@
           "text_truncated": {
             "type": "boolean",
             "description": "The text reached that limit."
+          },
+          "to_reply": {
+            "type": "boolean",
+            "description": "It waits for the user's answer."
+          },
+          "waiting": {
+            "type": "boolean",
+            "description": "Sent by the user, it waits for a reply."
           }
         }
       },
@@ -5879,6 +6024,8 @@
           "gone",
           "spam_confirmed",
           "left_out",
+          "to_reply",
+          "waiting",
           "summary",
           "preview"
         ],
@@ -5982,6 +6129,14 @@
               "null"
             ],
             "description": "The key of its tag; null when it has none."
+          },
+          "to_reply": {
+            "type": "boolean",
+            "description": "It waits for the user's answer."
+          },
+          "waiting": {
+            "type": "boolean",
+            "description": "Sent by the user, it waits for a reply."
           }
         }
       },
@@ -6511,6 +6666,43 @@
               "null"
             ],
             "description": "The name on the newest of these mails; null when it has none."
+          }
+        }
+      },
+      "SettleRequest": {
+        "type": "object",
+        "required": [
+          "ids",
+          "settled"
+        ],
+        "properties": {
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "1 to 1,000 mails."
+          },
+          "settled": {
+            "type": "boolean",
+            "description": "`false` takes the mark off these mails, and no other."
+          }
+        }
+      },
+      "SettledDto": {
+        "type": "object",
+        "required": [
+          "changed"
+        ],
+        "properties": {
+          "changed": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "The mails that changed, the earlier ones of the conversations\nincluded: the ones to undo. May hold more than 1,000."
           }
         }
       },

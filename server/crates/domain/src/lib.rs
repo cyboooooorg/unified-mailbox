@@ -25,6 +25,8 @@
 //! - [`audit`]: audit log entries: actor, resource, action and changes.
 //! - [`budget`]: [`Cost`], [`Month`] and the monthly classifier [`Budget`].
 //! - [`dmarc`]: [`dmarc::passed`], the DMARC rule behind "known sender".
+//! - [`follow_up`]: [`FollowUpPolicy`], when a mail is to reply or waits for
+//!   a reply.
 //! - [`formatted`]: [`may_show_formatted`], which mails may show as HTML.
 //! - [`backoff`]: the delays of the classifier gate after a failure.
 //! - [`lock`]: [`lock_step`], the rule that mirrors a mail's lock
@@ -63,6 +65,7 @@ pub mod decision;
 pub mod device;
 pub mod dmarc;
 pub mod event;
+pub mod follow_up;
 pub mod formatted;
 pub mod history;
 pub mod html_body;
@@ -94,6 +97,7 @@ pub use correction::*;
 pub use decision::*;
 pub use device::*;
 pub use event::*;
+pub use follow_up::*;
 pub use formatted::*;
 pub use history::*;
 pub use html_body::*;

@@ -73,6 +73,7 @@ mod tests {
             remote_images: crate::testing::FakeRemoteImages::new(),
             views: Default::default(),
             default_mode,
+            follow_up: domain::FollowUpPolicy::default(),
             spam_policy: crate::testing::spam_policy(),
             classifier_identity: crate::testing::classifier_identity(),
             mail_failures: Default::default(),

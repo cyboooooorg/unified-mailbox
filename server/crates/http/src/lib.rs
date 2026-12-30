@@ -23,6 +23,7 @@ mod mutes;
 mod oauth;
 mod senders;
 mod settings;
+mod settle;
 mod state;
 mod sync;
 mod tags;
@@ -144,6 +145,7 @@ fn api() -> OpenApiRouter<AppState> {
             .merge(moves::routes())
             .merge(locks::routes())
             .merge(corrections::routes())
+            .merge(settle::routes())
             .merge(mutes::routes())
             .merge(mail_views::routes())
             .merge(accounts::routes())

@@ -16,8 +16,8 @@ use classifier_prompt::MaxBodyChars;
 use claude_api::{ClaudeApiConfig, ClaudeModel, DEFAULT_BASE_URL, DEFAULT_TIMEOUT, Effort};
 use claude_code::ClaudeCodeConfig;
 use domain::{
-    AuditRetention, Budget, SpamConfidence, SpamPolicy, SyncPolicy, TagError, TagKey,
-    TrustedPattern, TrustedPatternError,
+    AuditRetention, Budget, FollowUpPolicy, SpamConfidence, SpamPolicy, SyncPolicy, TagError,
+    TagKey, TrustedPattern, TrustedPatternError,
 };
 use gmail::{GmailConfig, Url};
 use outlook::OutlookConfig;
@@ -36,7 +36,7 @@ const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8000";
 
 /// Every variable [`Config::from_vars`] reads. A process variable of one
 /// of these names whose value is not valid UTF-8 is an error, not skipped.
-pub const KNOWN_VARIABLES: [&str; 32] = [
+pub const KNOWN_VARIABLES: [&str; 34] = [
     "DATA_DIR",
     "KEY_FILE",
     "DRY_RUN",
@@ -69,6 +69,8 @@ pub const KNOWN_VARIABLES: [&str; 32] = [
     "RESYNC_INTERVAL_HOURS",
     "LABEL_STALL_HOURS",
     "LABEL_RETRY_DAYS",
+    "REPLY_DAYS",
+    "FOLLOWUP_DAYS",
 ];
 
 /// Everything the server reads from its configuration.
@@ -103,6 +105,8 @@ pub struct Config {
     pub base_url: Option<Url>,
     /// What the sync loop reads, and how often.
     pub sync: SyncPolicy,
+    /// When a mail is to reply, or waits for a reply.
+    pub follow_up: FollowUpPolicy,
 }
 
 /// The classifier backend chosen by `CLASSIFIER_BACKEND`.
@@ -197,6 +201,10 @@ impl Config {
                 u64::from(parser.bounded("LABEL_RETRY_DAYS", 30, 1..=365)) * 86_400,
             ),
         };
+        let follow_up = FollowUpPolicy {
+            reply_days: parser.bounded("REPLY_DAYS", 30, 1..=365) as u16,
+            followup_days: parser.bounded("FOLLOWUP_DAYS", 3, 1..=30) as u16,
+        };
 
         if !parser.errors.is_empty() {
             return Err(ConfigErrors(parser.errors));
@@ -224,6 +232,7 @@ impl Config {
             outlook,
             base_url,
             sync,
+            follow_up,
         })
     }
 }
@@ -1120,6 +1129,7 @@ mod tests {
         assert_eq!(config.sync.junk_days, 30);
         assert_eq!(config.sync.index_days, 90);
         assert_eq!(config.sync.index_per_cycle, 200);
+        assert_eq!(config.follow_up, FollowUpPolicy::default());
     }
 
     #[test]
@@ -1131,6 +1141,8 @@ mod tests {
             ("JUNK_DAYS", "1", "90", "0", "91"),
             ("INDEX_DAYS", "1", "3650", "0", "3651"),
             ("INDEX_PER_CYCLE", "1", "5000", "0", "5001"),
+            ("REPLY_DAYS", "1", "365", "0", "366"),
+            ("FOLLOWUP_DAYS", "1", "30", "0", "31"),
         ];
         for (name, low, high, below, above) in cases {
             for value in [low, high] {
@@ -1140,6 +1152,8 @@ mod tests {
                     "BACKFILL_DAYS" => u64::from(config.sync.backfill_days),
                     "JUNK_DAYS" => u64::from(config.sync.junk_days),
                     "INDEX_DAYS" => u64::from(config.sync.index_days),
+                    "REPLY_DAYS" => u64::from(config.follow_up.reply_days),
+                    "FOLLOWUP_DAYS" => u64::from(config.follow_up.followup_days),
                     _ => config.sync.index_per_cycle as u64,
                 };
                 assert_eq!(got, value.parse::<u64>().unwrap(), "{name}={value}");
