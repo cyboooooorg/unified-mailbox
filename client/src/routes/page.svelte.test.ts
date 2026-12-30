@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { page as browser } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import { inventedMails, mailCounts, mailPage, tags as defaultTags } from '../../e2e/mails';
 import type { components } from '../lib/api/schema';
 import type { TokenStore } from '../lib/auth/token-store';
 import { GROUP_MS } from '../lib/status/grouped';
+import { messages } from '../lib/ui';
 import { locale } from '../lib/i18n/locale.svelte';
 import '../lib/ui/tokens.css';
 import '../lib/ui/base.css';
@@ -14,6 +16,7 @@ type Query = Record<string, string | number | boolean | string[]>;
 
 const mocks = vi.hoisted(() => ({
 	get: vi.fn(),
+	post: vi.fn(),
 	/** What the hub gave to the stream. */
 	stream: {} as {
 		onConnect(): void;
@@ -21,7 +24,7 @@ const mocks = vi.hoisted(() => ({
 		onState(state: string): void;
 	}
 }));
-vi.mock('../lib/api/app', () => ({ api: { GET: mocks.get } }));
+vi.mock('../lib/api/app', () => ({ api: { GET: mocks.get, POST: mocks.post } }));
 vi.mock('../lib/nav/unread.svelte', () => ({ unread: { count: null } }));
 // The real hub, on a stream the test drives.
 vi.mock('../lib/events/hub.svelte', async (original) => {
@@ -49,13 +52,18 @@ let tags: Schemas['TagDto'][];
 let waiting: number;
 let paused: boolean;
 let pausedUntil: string | null;
-/** The path whose requests fail. */
+/** The path whose requests fail, or those of them with a parameter: `path?name`. */
 let failing: string | null;
 
 const searchOf = (query: Query = {}) =>
 	new URLSearchParams(
 		Object.entries(query).flatMap(([key, value]) => [value].flat().map((one) => [key, String(one)]))
 	);
+
+const isFailing = (path: string, query: URLSearchParams) => {
+	const [of, name] = failing?.split('?') ?? [];
+	return path === of && (name === undefined || query.has(name));
+};
 
 beforeEach(() => {
 	locale.set('en');
@@ -77,7 +85,7 @@ beforeEach(() => {
 			'/api/v1/mails': () => mailPage(mails, query),
 			'/api/v1/mails/counts': () => mailCounts(mails, query)
 		};
-		return Promise.resolve({ data: path === failing ? undefined : answers[path]() });
+		return Promise.resolve({ data: isFailing(path, query) ? undefined : answers[path]() });
 	});
 });
 afterEach(() => vi.useRealTimers());
@@ -241,6 +249,211 @@ it('names a tag that was deleted by its key', async () => {
 	await expect.element(screen.getByRole('link', { name: '1 garden' })).toBeVisible();
 });
 
+describe('to reply and waiting', () => {
+	const part = (name: string) => browser.getByRole('region', { name });
+	const names = (name: string) =>
+		part(name)
+			.getByRole('listitem')
+			.elements()
+			.map((one) => /To: \S+|^\D+/.exec(one.textContent.trim())![0].trim());
+	const settled = (ids: number[], settled: boolean) => [
+		'/api/v1/mails/settle',
+		{ body: { ids, settled } }
+	];
+	/** The server settles, with an earlier mail of the conversation. */
+	const take = () =>
+		mocks.post.mockImplementation((_: string, asked: { body: { ids: number[] } }) =>
+			Promise.resolve({ data: { changed: [...asked.body.ids, 7] } })
+		);
+	beforeEach(() => {
+		while (messages.current) messages.hide();
+		mocks.post.mockReset();
+		const [mail] = mails;
+		const quiet = { ...mail, is_read: true, tag: 'work', summary: null, to_reply: true };
+		mails = [
+			...[7, 6, 5, 4, 3, 2, 1].map((id) => ({ ...quiet, id: 100 + id, sender_name: 'Zoé' })),
+			{
+				...quiet,
+				id: 50,
+				to_reply: false,
+				waiting: true,
+				sent: true,
+				location: 'sent' as const,
+				recipients: ['bob@example.org']
+			}
+		];
+	});
+
+	it('are the five newest of each, their number, and links to the list', async () => {
+		await render(Page);
+		await expect
+			.element(browser.getByRole('heading', { level: 1 }))
+			.toHaveTextContent('Nothing new, but 7 mails wait for your reply.');
+		await expect
+			.element(part('To reply').getByRole('link', { name: '7 mails' }))
+			.toHaveAttribute('href', '/inbox?is=to_reply');
+		expect(names('To reply')).toHaveLength(5);
+		await expect
+			.element(part('To reply').getByRole('link', { name: /Zoé/ }).first())
+			.toHaveAttribute('href', '/inbox?is=to_reply&mail=107');
+		await expect
+			.element(part('Waiting for a reply').getByRole('link', { name: '1 mail' }))
+			.toHaveAttribute('href', '/inbox?in=everywhere&is=waiting');
+		expect(names('Waiting for a reply')).toEqual(['To: bob@example.org']);
+	});
+
+	it('keep the focus when Home loads again', async () => {
+		await render(Page);
+		const button = part('To reply').getByRole('button', { name: 'Handled' }).nth(1);
+		await expect.element(button).toBeVisible();
+		const element = button.element() as HTMLElement;
+		element.focus();
+		only((mail) => mail.id !== 101);
+		tell('mails_changed');
+		await expect.element(part('To reply').getByText('6 mails'), { timeout: 3000 }).toBeVisible();
+		expect(document.activeElement).toBe(element);
+	});
+
+	it('are absent when empty', async () => {
+		only((mail) => mail.id === 50);
+		await render(Page);
+		await expect.element(part('Waiting for a reply')).toBeVisible();
+		expect(part('To reply').elements()).toHaveLength(0);
+	});
+
+	it('leave at once when settled, the next button takes the focus, and Undo brings them back', async () => {
+		take();
+		await render(Page);
+		const buttons = part('To reply').getByRole('button', { name: 'Handled' });
+		await buttons.first().click();
+		expect(messages.current?.text).toBe('Mail marked as handled.');
+		await expect.element(part('To reply').getByText('6 mails')).toBeVisible();
+		await expect.element(buttons.first()).toHaveFocus();
+		await vi.waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
+		messages.undo();
+		await expect.element(part('To reply').getByText('7 mails')).toBeVisible();
+		await vi.waitFor(() => expect(messages.current?.text).toBe('Action undone.'));
+		expect(mocks.post.mock.calls).toEqual([settled([107], true), settled([107, 7], false)]);
+	});
+
+	it('stay away while an older load comes in, and leave with the last one', async () => {
+		let answer: (value: unknown) => void = () => {};
+		mocks.post.mockReturnValue(new Promise((done) => (answer = done)));
+		only((mail) => mail.id === 50);
+		await render(Page);
+		await part('Waiting for a reply').getByRole('button', { name: 'Stop waiting' }).click();
+		await expect.element(part('Waiting for a reply')).not.toBeInTheDocument();
+		expect(messages.current?.text).toBe('No longer waiting for a reply.');
+		mails = [
+			...mails,
+			{ ...mails[0], id: 40, to_reply: true, waiting: false, sent: false, location: 'inbox' }
+		];
+		tell('mails_changed');
+		// What it brought is on screen: the only mail to reply is new.
+		await expect.element(part('To reply'), { timeout: 3000 }).toBeVisible();
+		await expect
+			.element(browser.getByRole('heading', { level: 1 }))
+			.toHaveTextContent('Nothing new, but 1 mail waits for your reply.');
+		expect(part('Waiting for a reply').elements()).toHaveLength(0);
+		answer({ data: { changed: [50] } });
+		// Asked for since the answer, a load is believed: the mail waits again.
+		await new Promise((done) => setTimeout(done, 5));
+		tell('mails_changed');
+		await expect.element(part('Waiting for a reply'), { timeout: 3000 }).toBeVisible();
+	});
+
+	/** Presses the first button, undoes before `end` comes, then waits for the last message. */
+	async function undoEarly(end: Promise<unknown>, release: () => void) {
+		mocks.post.mockReturnValueOnce(end);
+		await render(Page);
+		await part('To reply').getByRole('button', { name: 'Handled' }).first().click();
+		await expect.element(part('To reply').getByText('6 mails')).toBeVisible();
+		messages.undo();
+		release();
+		await vi.waitFor(() => expect(messages.current?.text).toBe('Action undone.'));
+		await expect.element(part('To reply').getByText('7 mails')).toBeVisible();
+	}
+
+	it('undone before the answer, take back what it says, and stay', async () => {
+		take();
+		let answer: (value: unknown) => void = () => {};
+		await undoEarly(new Promise((done) => (answer = done)), () =>
+			answer({ data: { changed: [107, 7] } })
+		);
+		expect(mocks.post.mock.calls).toEqual([settled([107], true), settled([107, 7], false)]);
+	});
+
+	it('undone when the answer is lost, are taken back all the same', async () => {
+		take();
+		let lose: (error: Error) => void = () => {};
+		await undoEarly(new Promise((_, fail) => (lose = fail)), () => lose(new TypeError('invented')));
+		expect(mocks.post.mock.calls).toEqual([settled([107], true), settled([107], false)]);
+	});
+
+	it('undone before a refusal, ask nothing more', async () => {
+		let answer: (value: unknown) => void = () => {};
+		await undoEarly(new Promise((done) => (answer = done)), () => answer({ data: undefined }));
+		expect(mocks.post).toHaveBeenCalledTimes(1);
+	});
+
+	it('say that Undo was refused', async () => {
+		take();
+		await render(Page);
+		await part('To reply').getByRole('button', { name: 'Handled' }).first().click();
+		await vi.waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
+		mocks.post.mockResolvedValue({ data: undefined });
+		messages.undo();
+		await vi.waitFor(() =>
+			expect(messages.current?.text).toBe('The follow-up could not be changed for 1 mail.')
+		);
+	});
+
+	it('end on the last of three quick choices', async () => {
+		take();
+		let answer: (value: unknown) => void = () => {};
+		mocks.post.mockReturnValueOnce(new Promise((done) => (answer = done)));
+		await render(Page);
+		const first = part('To reply').getByRole('button', { name: 'Handled' }).first();
+		await first.click();
+		messages.undo();
+		await expect.element(part('To reply').getByText('7 mails')).toBeVisible();
+		await first.click();
+		answer({ data: { changed: [107] } });
+		await vi.waitFor(() =>
+			expect(mocks.post.mock.calls).toEqual([
+				settled([107], true),
+				settled([107], false),
+				settled([107], true)
+			])
+		);
+	});
+
+	it('give the focus to the button before, or to the sentence once none is left', async () => {
+		take();
+		await render(Page);
+		const buttons = part('To reply').getByRole('button', { name: 'Handled' });
+		await expect.element(buttons.nth(4)).toBeVisible();
+		await buttons.nth(4).click();
+		await expect.element(buttons.nth(3)).toHaveFocus();
+		await part('Waiting for a reply').getByRole('button').click();
+		await expect.element(browser.getByRole('heading', { level: 1 })).toHaveFocus();
+	});
+
+	it.each([
+		['refused', () => Promise.resolve({ data: undefined })],
+		['lost', () => Promise.reject(new TypeError('invented'))]
+	])('come back when the request is %s, without Undo', async (_, end) => {
+		mocks.post.mockImplementation(end);
+		await render(Page);
+		await part('To reply').getByRole('button', { name: 'Handled' }).first().click();
+		await vi.waitFor(() =>
+			expect(messages.current?.text).toBe('The follow-up could not be changed for 1 mail.')
+		);
+		expect(messages.current?.undo).toBeUndefined();
+		await expect.element(part('To reply').getByText('7 mails')).toBeVisible();
+	});
+});
+
 describe('the warnings', () => {
 	it('lead to the settings for an account to connect again or out of reach', async () => {
 		only((mail) => mail.sorted);
@@ -381,6 +594,8 @@ describe('a failure', () => {
 		'/api/v1/sync',
 		'/api/v1/classifier/status',
 		'/api/v1/mails',
+		'/api/v1/mails?to_reply',
+		'/api/v1/mails?waiting',
 		'/api/v1/mails/counts'
 	])('of %s says nothing about the mails, and can be retried', async (path) => {
 		mails = [];

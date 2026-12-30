@@ -17,7 +17,8 @@ interface Asked {
 		Schemas['CorrectTagRequest'] &
 			Schemas['FlagPhishingRequest'] &
 			Schemas['ConfirmSpamRequest'] &
-			Schemas['LeaveOutRequest']
+			Schemas['LeaveOutRequest'] &
+			Schemas['SettleRequest']
 	>;
 }
 
@@ -42,6 +43,9 @@ const announce = () => {
 };
 
 let mails: Mail[];
+/** The mails in a state, and which one. */
+let inventedStates: Map<number, Partial<Mail>>;
+const EARLIER = 7;
 let back: ReturnType<typeof vi.spyOn>;
 /** The server refuses every correction. */
 let refused: boolean;
@@ -92,6 +96,15 @@ async function apply(path: string, { params, body = {} }: Asked) {
 		change(changed, { left_out });
 		return answer({ changed });
 	}
+	if (path.endsWith('/settle')) {
+		const { ids = [], settled = true } = body;
+		for (const id of ids) {
+			const was = inventedStates.get(id);
+			if (was) change([id], settled ? { to_reply: false, waiting: false } : was);
+		}
+		// With an earlier mail of the conversation, that no list says to reply.
+		return answer({ changed: settled ? [...ids, EARLIER] : ids });
+	}
 	const { tag: before, is_phishing } = mails.find((mail) => mail.id === id)!;
 	if (path.endsWith('/phishing')) {
 		change([id], { is_phishing: body.phishing });
@@ -105,6 +118,7 @@ async function apply(path: string, { params, body = {} }: Asked) {
 
 beforeEach(async () => {
 	mails = inventedMails(Date.now());
+	inventedStates = new Map();
 	refused = false;
 	broken = null;
 	detail = {};
@@ -113,7 +127,7 @@ beforeEach(async () => {
 	mocks.goto.mockReset().mockImplementation(app.navigate);
 	back = vi.spyOn(history, 'back').mockImplementation(app.back);
 	const write = (path: string, asked: Asked) => {
-		if (/\/(tag|phishing|confirm-spam|leave-out)$/.test(path)) return correct(path, asked);
+		if (/\/(tag|phishing|confirm-spam|leave-out|settle)$/.test(path)) return correct(path, asked);
 		if (path.endsWith('/lock')) {
 			change([asked.params!.path.id], asked.body as Partial<Mail>);
 			return Promise.resolve(answer({ mailbox: 'written' }));
@@ -932,6 +946,158 @@ describe('the statistics', () => {
 		expect(ids().includes(999)).toBe(first === 999);
 		await screen.getByRole('button', { name: `Remove the filter ${name}` }).click();
 		expect(mocks.goto.mock.lastCall?.[0]).toBe('/inbox');
+	});
+});
+
+describe('to reply and waiting', () => {
+	const follow = (id: number, state: 'to_reply' | 'waiting') => {
+		inventedStates.set(id, { [state]: true });
+		change([id], { [state]: true });
+	};
+	const settled = (ids: number[], settled: boolean) => ['settle', { ids, settled }];
+
+	it('are settled by the button of the open mail, and Undo names the earlier mails', async () => {
+		follow(1000, 'to_reply');
+		await reading(1000);
+		await expect.element(row(0)).toMatchTextContent(/To reply/);
+		await reader().getByRole('button', { name: 'Handled' }).click();
+		expect(said()).toBe('Mail marked as handled.');
+		await expect.element(row(0)).not.toMatchTextContent(/To reply/);
+		await expect
+			.element(reader().getByText('This mail waits for your reply.'))
+			.not.toBeInTheDocument();
+		await vi.waitFor(() => expect(mails[0].to_reply).toBe(false));
+		messages.undo();
+		await expect.element(reader().getByText('This mail waits for your reply.')).toBeVisible();
+		await vi.waitFor(() => expect(said()).toBe('Action undone.'));
+		expect(sent).toEqual([
+			settled([1000], true),
+			settled([1000], false),
+			settled([EARLIER], false)
+		]);
+	});
+
+	it('are settled by the key, from the list and from the open mail, and z takes it back', async () => {
+		follow(1000, 'waiting');
+		app.arrive('');
+		await render(Page);
+		await expect.element(row(0)).toMatchTextContent(/Waiting for a reply/);
+		(row(0).element() as HTMLElement).focus();
+		await press('d');
+		expect(said()).toBe('No longer waiting for a reply.');
+		await vi.waitFor(() => expect(mails[0].waiting).toBe(false));
+		await press('z');
+		await expect.element(row(0)).toMatchTextContent(/Waiting for a reply/);
+		await vi.waitFor(() => expect(mails[0].waiting).toBe(true));
+		await press('{Enter}');
+		await expect.element(reader().getByText('No reply yet.')).toBeVisible();
+		await press('d');
+		await expect.element(reader().getByText('No reply yet.')).not.toBeInTheDocument();
+	});
+
+	it('are settled together in a selection, with one message and one Undo', async () => {
+		follow(1000, 'to_reply');
+		follow(999, 'waiting');
+		app.arrive('');
+		const screen = await render(Page);
+		await expect.element(row(2)).toBeVisible();
+		await screen.getByRole('button', { name: 'Select' }).click();
+		for (const at of [0, 1, 2]) await row(at).click();
+		await more(screen.getByRole('toolbar'));
+		await item('Handled').click();
+		await vi.waitFor(() => expect(said()).toBe('2 mails marked as handled.'));
+		await vi.waitFor(() => expect(mails[1].waiting).toBe(false));
+		messages.undo();
+		await vi.waitFor(() => expect(mails[0].to_reply && mails[1].waiting).toBe(true));
+		await vi.waitFor(() => expect(sent).toHaveLength(5));
+		expect(sent).toEqual(
+			expect.arrayContaining([
+				settled([1000], true),
+				settled([999], true),
+				settled([EARLIER], false)
+			])
+		);
+	});
+
+	it('are not offered for other mails, and the key asks nothing', async () => {
+		await reading(1000);
+		await more(reader());
+		await expect.element(item('Mute the conversation')).toBeVisible();
+		expect(item('Handled').elements()).toHaveLength(0);
+		await press('{Escape}');
+		(row(0).element() as HTMLElement).focus();
+		await press('d');
+		expect(sent).toEqual([]);
+	});
+
+	it('are as they were when the server refuses, without Undo', async () => {
+		follow(1000, 'to_reply');
+		await reading(1000);
+		refused = true;
+		await reader().getByRole('button', { name: 'Handled' }).click();
+		await vi.waitFor(() => expect(said()).toBe('The follow-up could not be changed for 1 mail.'));
+		expect(messages.current?.undo).toBeUndefined();
+		await expect.element(reader().getByText('This mail waits for your reply.')).toBeVisible();
+	});
+
+	it('undone after a lost answer, are taken back all the same', async () => {
+		follow(1000, 'to_reply');
+		await reading(1000);
+		broken = 'applied';
+		held = [];
+		await reader().getByRole('button', { name: 'Handled' }).click();
+		await vi.waitFor(() => expect(held).toHaveLength(1));
+		messages.undo();
+		broken = null;
+		held[0]();
+		held = null;
+		await vi.waitFor(() => expect(sent).toEqual([settled([1000], true), settled([1000], false)]));
+		await vi.waitFor(() => expect(mails[0].to_reply).toBe(true));
+	});
+
+	it('keep the selection when the key finds none in it, and ignore a key held down', async () => {
+		follow(998, 'to_reply');
+		app.arrive('');
+		const screen = await render(Page);
+		await expect.element(row(2)).toBeVisible();
+		rows()[2].focus();
+		const heldDown = () =>
+			new KeyboardEvent('keydown', { key: 'd', repeat: true, bubbles: true, cancelable: true });
+		rows()[2].dispatchEvent(heldDown());
+		await screen.getByRole('button', { name: 'Select' }).click();
+		for (const at of [0, 1]) await row(at).click();
+		rows()[0].focus();
+		await press('d');
+		await expect.element(screen.getByRole('toolbar')).toBeVisible();
+		expect(sent).toEqual([]);
+	});
+
+	it('are settled by the key in an open mail that the list does not show', async () => {
+		follow(996, 'to_reply');
+		await reading(996, '?is=unread');
+		const button = reader().getByRole('button', { name: 'Handled' });
+		(button.element() as HTMLElement).focus();
+		button
+			.element()
+			.dispatchEvent(
+				new KeyboardEvent('keydown', { key: 'd', repeat: true, bubbles: true, cancelable: true })
+			);
+		expect(sent).toEqual([]);
+		await press('d');
+		await vi.waitFor(() => expect(sent).toEqual([settled([996], true)]));
+	});
+
+	it('are filters of the panel, one at a time', async () => {
+		app.arrive('');
+		const screen = await render(Page);
+		await expect.element(row(0)).toBeVisible();
+		await screen.getByRole('button', { name: 'Filters' }).click();
+		const panel = screen.getByRole('dialog');
+		await panel.getByRole('checkbox', { name: 'To reply' }).click();
+		expect(mocks.goto.mock.lastCall?.[0]).toBe('/inbox?is=to_reply');
+		await panel.getByRole('checkbox', { name: 'Waiting for a reply' }).click();
+		expect(mocks.goto.mock.lastCall?.[0]).toBe('/inbox?in=everywhere&is=waiting');
+		await expect.element(panel.getByRole('checkbox', { name: 'To reply' })).not.toBeChecked();
 	});
 });
 

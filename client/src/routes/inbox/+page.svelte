@@ -12,6 +12,7 @@
 	import type { Choice, Mail, Switch } from '../../lib/inbox/list.svelte';
 	import Splitter from '../../lib/inbox/Splitter.svelte';
 	import { mayCorrect, type Correctable } from '../../lib/moves/corrections';
+	import { SETTLE_KEY, type Followed } from '../../lib/moves/follow-up';
 	import type { Countable } from '../../lib/moves/left-out';
 	import { LOCK_KEY, type Lockable } from '../../lib/moves/locks';
 	import { MUTE_KEY } from '../../lib/moves/mutes';
@@ -81,6 +82,8 @@
 		setPhishing(mail: Correctable, phishing: boolean): void;
 		setLeftOut(asked: Countable[], leftOut: boolean): void;
 		confirm(mails: Correctable[]): void;
+		settle(asked: Followed[]): void;
+		settleKey(mail: Followed): void;
 		learn(mail: Pick<Mail, 'id' | Switch>, since: number): void;
 		stamp(): number;
 		choice(id: number, since: number): Choice;
@@ -175,7 +178,7 @@
 		}
 	}
 
-	/** A key from the open mail: `u`, `v`, `m` and the moves act on it, even when the list does not show it. */
+	/** A key from the open mail: `u`, `v`, `m`, `d` and the moves act on it, even when the list does not show it. */
 	function readerKey(event: KeyboardEvent) {
 		if (!plain(event) || !reader.facts) return list?.readerKey(event);
 		if (event.key === 'u') {
@@ -190,6 +193,9 @@
 		} else if (event.key === MUTE_KEY) {
 			event.preventDefault();
 			if (!event.repeat) list?.muteKey(reader.facts);
+		} else if (event.key === SETTLE_KEY) {
+			event.preventDefault();
+			if (!event.repeat) list?.settleKey(reader.facts);
 		} else list?.readerKey(event);
 	}
 
@@ -290,6 +296,9 @@
 					onleaveout={(leftOut: boolean) => {
 						const mail = opened();
 						if (mail) list?.setLeftOut([mail], leftOut);
+					}}
+					onsettle={() => {
+						if (reader.facts) list?.settle([reader.facts]);
 					}}
 					onkey={readerKey}
 				/>

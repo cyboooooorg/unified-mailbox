@@ -197,6 +197,7 @@ describe('the values', () => {
 
 	it.each([
 		['unread', ['non-lu', 'nonlu', 'non_lus', '"non lus"', 'unread']],
+		['to_reply', ['à-répondre', 'répondre', 'to-reply', '"à répondre"']],
 		['locked', ['verrouillé', 'verrouilles', 'locked']],
 		['muted', ['en-sourdine', 'sourdine', 'ignoré', 'ignorée', 'ignorées', 'muted']],
 		['gone', ['absent', 'absents', 'introuvable', 'introuvables', 'disparu', 'missing', 'gone']],
@@ -208,19 +209,24 @@ describe('the values', () => {
 		typed(`is:${values[0]}`, { states: [state] });
 	});
 
-	it.each([
-		'à-répondre',
-		'répondre',
-		'to-reply',
-		'en-attente',
-		'attente',
-		'waiting',
-		'reporté',
-		'reportés',
-		'rappel',
-		'snoozed'
-	])('says what is not available yet: %s', (value) =>
-		fails(`est:${value}`, { code: 'not_available', value })
+	it('looks everywhere for the mails that wait for a reply, unless a place is typed', () => {
+		for (const value of ['en-attente', 'attente', 'waiting']) {
+			typed(`est:${value}`, { places: [], states: ['waiting'] });
+		}
+		const archive = { ...START, places: ['archive' as const] };
+		typed('est:en-attente', { places: ['archive'], states: ['waiting'] }, archive);
+		typed('est:en-attente dans:archives', { places: ['archive'], states: ['waiting'] });
+		typed('dans:réception est:en-attente', { places: ['inbox'], states: ['waiting'] });
+	});
+
+	it('keeps the last of two states that exclude each other', () => {
+		typed('est:en-attente est:à-répondre', { states: ['to_reply'] });
+		typed('est:à-répondre est:en-attente', { places: [], states: ['waiting'] });
+	});
+
+	it.each(['reporté', 'reportés', 'rappel', 'snoozed'])(
+		'says what is not available yet: %s',
+		(value) => fails(`est:${value}`, { code: 'not_available', value })
 	);
 });
 

@@ -78,6 +78,7 @@ const ontag = vi.fn();
 const onphishing = vi.fn();
 const onconfirm = vi.fn();
 const onleaveout = vi.fn();
+const onsettle = vi.fn();
 
 /** A document with the head the server writes. */
 const DOCUMENT = URL.createObjectURL(
@@ -97,7 +98,7 @@ beforeEach(async () => {
 	prepare.mockResolvedValue({ url: '/invented' });
 	onclose.mockReset();
 	onmark.mockReset();
-	for (const one of [ontag, onphishing, onconfirm, onleaveout]) one.mockReset();
+	for (const one of [ontag, onphishing, onconfirm, onleaveout, onsettle]) one.mockReset();
 	messages.hide();
 	locale.set('en');
 	await browser.viewport(1100, 800);
@@ -132,6 +133,7 @@ async function read(pending?: 'facts' | 'view', known: typeof tags = []) {
 		onphishing,
 		onconfirm,
 		onleaveout,
+		onsettle,
 		onclose,
 		onmark,
 		onlock: vi.fn(),
@@ -773,6 +775,25 @@ describe('correcting', () => {
 		reader.setPlace({ location: 'sent', folder_path: null });
 		await more();
 		await expect.element(item('Leave out of statistics')).toHaveAttribute('aria-disabled', 'true');
+	});
+
+	it.each([
+		['to_reply', 'This mail waits for your reply.', 'Handled', 'inbox'],
+		['waiting', 'No reply yet.', 'Stop waiting', 'sent']
+	] as const)('says that a mail is %s, and settles it', async (state, text, name, location) => {
+		answer.facts = facts({ [state]: true, location, sent: location === 'sent' });
+		const { reader } = await read(undefined, tags);
+		await vi.waitFor(() => expect(fact('Reply')).toContain(text));
+		await button(name).click();
+		expect(onsettle).toHaveBeenCalledTimes(1);
+		await more();
+		await item(name).click();
+		await vi.waitFor(() => expect(onsettle).toHaveBeenCalledTimes(2));
+		reader.correct({ [state]: false });
+		await vi.waitFor(() => expect(labels()).not.toContain('Reply'));
+		await more();
+		await expect.element(item('Mute the conversation')).toBeVisible();
+		expect(item(name).elements()).toHaveLength(0);
 	});
 
 	it('confirms a spam of the junk only, once', async () => {

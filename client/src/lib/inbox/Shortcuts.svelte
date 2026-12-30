@@ -15,6 +15,7 @@
 		{ keys: ['i'], text: m.shortcuts_inbox() },
 		{ keys: ['v'], text: m.shortcuts_lock() },
 		{ keys: ['m'], text: m.shortcuts_mute() },
+		{ keys: ['d'], text: m.shortcuts_settle() },
 		{ keys: ['l'], text: m.shortcuts_tag() },
 		{ keys: ['/'], text: m.shortcuts_search() },
 		{ keys: ['z'], text: m.shortcuts_undo() },

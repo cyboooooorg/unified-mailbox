@@ -4,8 +4,6 @@
 	import ChevronRight from '@lucide/svelte/icons/chevron-right';
 	import Info from '@lucide/svelte/icons/info';
 	import TriangleAlert from '@lucide/svelte/icons/triangle-alert';
-	import type { components } from '../api/schema';
-	import { withoutBidi } from '../i18n/bidi';
 	import { formatDateTime, formatNumber } from '../i18n/format';
 	import { locale } from '../i18n/locale.svelte';
 	import { m } from '#lib/paraglide/messages.js';
@@ -13,9 +11,13 @@
 	import { tagName } from '../inbox/names';
 	import { formatMailTime } from '../inbox/time';
 	import { withMail } from '../reader/address';
+	import { settle } from '../moves/jobs';
 	import { Button, ErrorMessage } from '../ui';
-	import type { HomeData } from './load';
+	import FollowUp from './FollowUp.svelte';
+	import HomeMail from './HomeMail.svelte';
+	import type { HomeData, Part } from './load';
 	import { sentenceOf, warningsOf, type Sentence, type Warning } from './sentence';
+	import { createSettling } from './settling.svelte';
 
 	interface Props {
 		data: HomeData | null;
@@ -25,15 +27,23 @@
 		onretry: () => void;
 	}
 
-	let { data, failed, now, onretry }: Props = $props();
+	let { data: loaded, failed, now, onretry }: Props = $props();
+
+	const settling = createSettling(settle);
+	let heading = $state<HTMLElement>();
+	const data = $derived(
+		loaded && {
+			...loaded,
+			toReply: settling.left(loaded.toReply, loaded.at),
+			unanswered: settling.left(loaded.unanswered, loaded.at)
+		}
+	);
 
 	const inbox = (filters: Filters, mail: number | null = null) =>
 		`/inbox${withMail(toSearch(filters), mail)}`;
 	const number = (count: number) => formatNumber(count, locale.current);
 	const mails = (count: number) =>
 		count === 1 ? m.inbox_count_one() : m.inbox_count({ count: number(count) });
-	const who = (mail: components['schemas']['MailDto']) =>
-		withoutBidi(mail.sender_name) || withoutBidi(mail.sender) || m.mail_no_sender();
 
 	/** The hour of a pause that ends today, else the day too. */
 	function hour(time: string): string {
@@ -62,6 +72,10 @@
 				return what.count === 1
 					? m.home_waiting_one()
 					: m.home_waiting({ count: number(what.count) });
+			case 'to_reply':
+				return what.count === 1
+					? m.home_to_reply_one()
+					: m.home_to_reply({ count: number(what.count) });
 			case 'unsorted':
 				return m.home_unsorted();
 			case 'first_sync':
@@ -190,7 +204,7 @@
 	{/if}
 
 	{#if sentence.kind === 'attention' && filters.attention}
-		<h1>
+		<h1 tabindex="-1" bind:this={heading}>
 			{around[0]}<a href={inbox(filters.attention)}>
 				<mark>{mails(attention.total)}</mark>
 			</a>{around[1]}
@@ -198,19 +212,7 @@
 		<ul class="mails">
 			{#each attention.mails as mail (mail.id)}
 				<li>
-					<a class="mail" href={inbox(filters.attention, mail.id)}>
-						<span class="line">
-							<bdi class="who">{who(mail)}</bdi>
-							{#if mail.gone}<span class="mute">{m.mail_gone_short()}</span>{/if}
-							<time
-								datetime={mail.received_at}
-								title={formatDateTime(mail.received_at, locale.current)}
-							>
-								{formatMailTime(mail.received_at, now, locale.current)}
-							</time>
-						</span>
-						<bdi class="text">{mail.summary || mail.subject || m.mail_no_subject()}</bdi>
-					</a>
+					<HomeMail {mail} {now} href={inbox(filters.attention, mail.id)} />
 				</li>
 			{/each}
 		</ul>
@@ -221,7 +223,7 @@
 			</a>
 		{/if}
 	{:else}
-		<h1>{say(sentence)}</h1>
+		<h1 tabindex="-1" bind:this={heading}>{say(sentence)}</h1>
 		{#if sentence.kind === 'no_account'}
 			<a class="row all" href="/settings">
 				<span class="grow">{m.inbox_connect()}</span>
@@ -229,6 +231,20 @@
 			</a>
 		{/if}
 	{/if}
+
+	{#each [{ title: m.filters_to_reply(), part: data.toReply, of: filters.toReply }, { title: m.filters_waiting(), part: data.unanswered, of: filters.unanswered }] as { title, part, of } (title)}
+		{#if part.total > 0}
+			<FollowUp
+				{title}
+				count={mails(part.total)}
+				mails={part.mails}
+				{now}
+				href={(id: number | null) => inbox(of, id)}
+				onsettle={(mail: Part['mails'][number]) => void settling.settle(mail)}
+				onempty={() => heading?.focus({ preventScroll: true })}
+			/>
+		{/if}
+	{/each}
 
 	{#if filters.toRead && data.toRead > 0}
 		<a class="read" href={inbox(filters.toRead)}>
@@ -309,8 +325,7 @@
 		min-width: 0;
 	}
 	.mute,
-	.names,
-	time {
+	.names {
 		color: var(--mute);
 	}
 	.row {
@@ -396,35 +411,8 @@
 	.mails li {
 		border-bottom: 1px solid var(--line);
 	}
-	.mail {
-		display: block;
-		padding-block: var(--row-y);
-	}
-	.line {
-		display: flex;
-		align-items: baseline;
-		gap: 0.5rem;
-	}
-	.who {
-		flex: 1;
-		min-width: 0;
-		overflow: hidden;
-		font-weight: 700;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-	time,
-	.line .mute,
 	.names {
 		font-size: var(--small);
-	}
-	.text {
-		display: -webkit-box;
-		overflow: hidden;
-		-webkit-box-orient: vertical;
-		-webkit-line-clamp: 3;
-		line-clamp: 3;
-		overflow-wrap: anywhere;
 	}
 	.all {
 		font-weight: 600;
@@ -507,7 +495,6 @@
 	@media (hover: hover) {
 		a.row:hover .grow,
 		summary:hover .grow,
-		.mail:hover .who,
 		.read:hover .grow,
 		h1 a:hover {
 			text-decoration: underline;

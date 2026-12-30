@@ -9,6 +9,7 @@ import {
 	startOfDay,
 	toQuery,
 	toSearch,
+	withState,
 	type Chip,
 	type Filters,
 	tagSearch
@@ -329,5 +330,36 @@ describe('tagSearch', () => {
 
 	it('looks for spam in the junk too', () => {
 		expect(query('spam')).toEqual({ tag: ['spam'], location: ['inbox', 'archive', 'junk'] });
+	});
+});
+
+describe('to reply and waiting', () => {
+	it('exclude each other', () => {
+		const reply = withState(filters({ states: ['unread'] }), 'to_reply', true);
+		expect(reply).toEqual(filters({ states: ['unread', 'to_reply'] }));
+		const waiting = withState(reply, 'waiting', true);
+		expect(waiting).toEqual(filters({ places: [], states: ['unread', 'waiting'] }));
+		expect(withState(waiting, 'to_reply', true).states).toEqual(['unread', 'to_reply']);
+		expect(withState(waiting, 'waiting', false).states).toEqual(['unread']);
+	});
+
+	it.each([
+		['an archive', filters({ places: ['archive'] })],
+		['a folder', filters({ folders: [{ account: 1, path: 'Home' }] })]
+	])('waiting keeps the places when there is %s', (_, from) => {
+		const { places, folders } = withState(from, 'waiting', true);
+		expect({ places, folders }).toEqual({ places: from.places, folders: from.folders });
+	});
+
+	it('live in the URL, one of the two only', () => {
+		const waiting = filters({ places: [], states: ['waiting'] });
+		expect(toSearch(waiting)).toBe('?in=everywhere&is=waiting');
+		expect(parse('?in=everywhere&is=waiting')).toEqual(waiting);
+		expect(parse('?is=waiting&is=to_reply&is=unread').states).toEqual(['unread', 'to_reply']);
+	});
+
+	it('are asked to the server', () => {
+		expect(toQuery(filters({ states: ['to_reply'] }), noon)).toMatchObject({ to_reply: true });
+		expect(toQuery(filters({ states: ['waiting'] }), noon)).toMatchObject({ waiting: true });
 	});
 });

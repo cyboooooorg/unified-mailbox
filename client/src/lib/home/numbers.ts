@@ -20,6 +20,9 @@ export interface HomeFilters {
 	spam: Filters;
 	phishing: Filters;
 	failed: Filters;
+	toReply: Filters;
+	/** Sent, and without a reply yet. */
+	unanswered: Filters;
 }
 
 /**
@@ -35,6 +38,8 @@ export function homeFilters(tags: string[]): HomeFilters {
 		sortedAs: (tag) => ({ ...RECENT, tags: [tag] }),
 		spam: { ...RECENT, places: ['inbox', 'junk'], tags: ['spam'] },
 		phishing: { ...START, states: ['unread', 'phishing'] },
-		failed: { ...START, states: ['unread', 'sort_failed'] }
+		failed: { ...START, states: ['unread', 'sort_failed'] },
+		toReply: { ...START, states: ['to_reply'] },
+		unanswered: { ...START, places: [], states: ['waiting'] }
 	};
 }

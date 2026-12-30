@@ -18,7 +18,7 @@ Goals:
 
 Not here:
 
-- `to-reply` and `waiting` (#39), `snoozed` (#246): recognized, and answered
+- `snoozed` (#246): recognized, and answered
   "not available yet";
 - the operator for an organisation (#267), the highlighted excerpt (#268);
 - excluding (`-from:`), exact phrases, suggestions, saved searches, searching
@@ -143,7 +143,9 @@ chosen in the panel.
 | Phishing | `hameçonnage`, `phishing` |
 | Sorted | `trié`, `triés`, `sorted` |
 | Could not be sorted | `tri-échoué`, `sort-failed` |
-| Not available yet | `à-répondre`, `répondre`, `to-reply`, `en-attente`, `attente`, `waiting`, `reporté`, `reportés`, `rappel`, `snoozed` |
+| To reply | `à-répondre`, `répondre`, `to-reply` |
+| Waiting for a reply; everywhere, unless a place is typed | `en-attente`, `attente`, `waiting` |
+| Not available yet | `reporté`, `reportés`, `rappel`, `snoozed` |
 
 **Days.** `2026-01-05`, `05/01/2026`, `05/01/26`, `05/01`; the day always comes
 first, in English too. Two digits are a year from 2000. Without a year, it is
@@ -183,7 +185,7 @@ message goes at the next change of the line.
 | Unknown state, tag, account or folder | the value |
 | Not a day (`avant:hier`) | the value, and the formats |
 | Two dates with no day between | both operators |
-| State of #39 or #246 | the value, "not available yet" |
+| State of #246 | the value, "not available yet" |
 | `-` before an operator | that excluding is not possible |
 | Text or `de:` without a letter or digit, over 200 characters, or an 11th chip of its kind | the limit |
 | Tags, accounts or folders not loaded | what is missing, and to try again |

@@ -45,6 +45,8 @@
 		onphishing: (phishing: boolean) => void;
 		onconfirm: () => void;
 		onleaveout: (leftOut: boolean) => void;
+		/** Nothing more is expected of the mail. */
+		onsettle: () => void;
 		/** A key pressed inside the mail. */
 		onkey: (event: KeyboardEvent) => void;
 	}
@@ -66,6 +68,7 @@
 		onphishing,
 		onconfirm,
 		onleaveout,
+		onsettle,
 		onkey
 	}: Props = $props();
 
@@ -168,6 +171,7 @@
 			{onphishing}
 			{onconfirm}
 			{onleaveout}
+			{onsettle}
 		/>
 	{/if}
 {/snippet}
@@ -215,7 +219,14 @@
 				</span>
 			</p>
 		{/if}
-		<Facts facts={{ ...facts, gone: reader.gone }} {account} {tags} bind:tagOpen {ontag} />
+		<Facts
+			facts={{ ...facts, gone: reader.gone }}
+			{account}
+			{tags}
+			bind:tagOpen
+			{ontag}
+			{onsettle}
+		/>
 		<AttachmentList {attachments} />
 
 		{#if reader.images === 'blocked' || links.length > 0 || linkAt !== null || (reader.view?.document && !reader.notice)}

@@ -5,12 +5,14 @@ import { m } from '#lib/paraglide/messages.js';
 import {
 	folderTree,
 	hasWord,
+	isInboxAlone,
 	isTooLong,
 	SEARCH_CHARS,
 	SEARCH_MAX,
 	sameFolder,
 	startOfDay,
 	tidy,
+	withState,
 	type Filters,
 	type Folder,
 	type MailState,
@@ -131,13 +133,13 @@ const STATES = new Map<string, MailState | 'later'>([
 	['sorted', 'tagged'],
 	['triechoue', 'sort_failed'],
 	['sortfailed', 'sort_failed'],
-	// To reply and waiting (#39), snoozed (#246).
-	['arepondre', 'later'],
-	['repondre', 'later'],
-	['toreply', 'later'],
-	['enattente', 'later'],
-	['attente', 'later'],
-	['waiting', 'later'],
+	['arepondre', 'to_reply'],
+	['repondre', 'to_reply'],
+	['toreply', 'to_reply'],
+	['enattente', 'waiting'],
+	['attente', 'waiting'],
+	['waiting', 'waiting'],
+	// Snoozed (#246).
 	['reporte', 'later'],
 	['reportes', 'later'],
 	['rappel', 'later'],
@@ -276,21 +278,25 @@ function read(line: string, filters: Filters, known: Known, now: Date): Filters 
 		tags: added(filters.tags, tags),
 		untagged,
 		accounts: added(filters.accounts, accounts),
-		states: added(filters.states, states),
+		states: states.reduce((all, state) => withState(all, state, true), filters).states,
 		from: addTexts(filters.from, from),
 		text: addTexts(filters.text, rest === '' ? [] : [rest]),
 		period: periodOf(filters.period, after, before)
 	};
 
-	const inboxAlone =
-		filters.places.length === 1 && filters.places[0] === 'inbox' && filters.folders.length === 0;
+	const inboxAlone = isInboxAlone(filters);
 	const searched = (of: Filters) => of.text.length > 0 || of.from.length > 0 || of.sender !== null;
 	if (everywhere) return { ...next, places: [], folders: [] };
 	if (places.length > 0 || folders.length > 0) {
 		// Inbox was there from the start: what is typed takes its place.
 		next.places = added(inboxAlone ? [] : filters.places, places);
 		next.folders = added(filters.folders, folders, sameFolder);
-	} else if (inboxAlone && !searched(filters) && searched(next)) next.places = [];
+	} else if (
+		inboxAlone &&
+		((!searched(filters) && searched(next)) || next.states.includes('waiting'))
+	) {
+		next.places = [];
+	}
 	return next;
 }
 

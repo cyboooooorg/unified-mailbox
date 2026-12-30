@@ -71,6 +71,8 @@ export const PLACE_NAMES: Record<Place, () => string> = {
 
 export const STATE_NAMES: Record<MailState, () => string> = {
 	unread: () => m.filters_unread(),
+	to_reply: () => m.filters_to_reply(),
+	waiting: () => m.filters_waiting(),
 	locked: () => m.filters_locked(),
 	muted: () => m.filters_muted(),
 	gone: () => m.filters_gone(),

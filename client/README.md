@@ -185,6 +185,11 @@ the page holds. What matters when changing it:
   be, an account is out of reach, the sync is paused, the last load failed (15
   seconds without an answer count as a failure), or the event stream has been
   down for 5 seconds: nobody would say that a mail arrived.
+  With nothing new, it says how many mails wait for the user's reply.
+- **To reply and waiting.** The five newest mails of each, absent when empty, with
+  a button that settles. Home has no list to put a mail back in:
+  `src/lib/home/settling.svelte.ts` hides what was settled until a load asked for
+  after the answer, and sends its requests one after the other.
 - **The warnings.** `warningsOf`, in the same file, sets apart what asks for an
   action (an account to connect again, phishing), one line each, from what is
   only good to know (an account out of reach, a paused sync, mails that wait or
@@ -247,19 +252,24 @@ navigation.
   two that are there from the start (`isStarting`), filled for those the user
   added, and plain text for "Everywhere", which cannot be removed.
 
-  | Parameter                  | Values                                                                          |
-  | -------------------------- | ------------------------------------------------------------------------------- |
-  | `in`                       | `inbox`, `archive`, `junk`, `sent`, `trash`; `everywhere` or `folders` for none |
-  | `folder`                   | `<account id>:<path>`, its subfolders included                                  |
-  | `is`                       | `unread`, `locked`, `muted`, `gone`, `phishing`, `tagged`, `sort_failed`        |
-  | `tag`, `untagged`          | the key of a tag; `1` for mails without a tag                                   |
-  | `account`                  | an account id                                                                   |
-  | `sender`                   | one exact address                                                               |
-  | `q`                        | a text searched; repeated, each one narrows                                     |
-  | `by`                       | a part of a sender's name or address; repeated, each one widens                 |
-  | `statistics`               | `counted`, or `left-out` for the mails left out of the statistics               |
-  | `date`, or `from` and `to` | `today`, `2d`, `7d`, `30d`; days such as `2026-12-24`, both included            |
-  | `spam`                     | `shown`                                                                         |
+  | Parameter                  | Values                                                                                          |
+  | -------------------------- | ----------------------------------------------------------------------------------------------- |
+  | `in`                       | `inbox`, `archive`, `junk`, `sent`, `trash`; `everywhere` or `folders` for none                 |
+  | `folder`                   | `<account id>:<path>`, its subfolders included                                                  |
+  | `is`                       | `unread`, `to_reply`, `waiting`, `locked`, `muted`, `gone`, `phishing`, `tagged`, `sort_failed` |
+  | `tag`, `untagged`          | the key of a tag; `1` for mails without a tag                                                   |
+  | `account`                  | an account id                                                                                   |
+  | `sender`                   | one exact address                                                                               |
+  | `q`                        | a text searched; repeated, each one narrows                                                     |
+  | `by`                       | a part of a sender's name or address; repeated, each one widens                                 |
+  | `statistics`               | `counted`, or `left-out` for the mails left out of the statistics                               |
+  | `date`, or `from` and `to` | `today`, `2d`, `7d`, `30d`; days such as `2026-12-24`, both included                            |
+  | `spam`                     | `shown`                                                                                         |
+
+  A mail is to reply or waits for a reply, never both: `withState` takes one
+  state off when the other is chosen, and an address with both keeps `to_reply`.
+  Choosing `waiting` turns "Inbox" alone into "Everywhere", as no mail of the
+  inbox can wait.
 
 - **Search.** `Enter` turns the line of the field into chips, or says what it did
   not understand and changes nothing: `src/lib/inbox/search.ts` (`applySearch`)
@@ -334,9 +344,16 @@ navigation.
   "Statistics" filter (`statistics=counted` or `statistics=left-out`) finds them
   again. As for "Confirm spam", the server says which mails changed, and Undo is
   for those only (`sendSome` in `MailList.svelte`).
+- **Following up.** The server says which mails are to reply and which wait for a
+  reply; `followUpOf` (`src/lib/moves/follow-up.ts`) only stops showing a state
+  that a choice made here ended, such as a mute. "Handled" or "Stop waiting" is
+  in the open mail and in the "…" menu, there only when a mail is in one of the
+  states, and on Home. The server settles the earlier mails of the conversation
+  too and names them: Undo sends them all back, by 1,000 at most (`settle` in
+  `src/lib/moves/jobs.ts`).
 - **Keyboard.** `j`, `k`, the arrows, `Enter`, `o`, `x`, `u`, `e` (archive), `#`
   or `Delete` (trash), `!` (spam), `i` (inbox), `v` (lock), `m` (mute the
-  conversation), `l` (the tags of the open mail), `/` (search), `z` (undo), `Escape` and `?` work while the focus is in the
+  conversation), `d` (nothing more to reply or to wait for), `l` (the tags of the open mail), `/` (search), `z` (undo), `Escape` and `?` work while the focus is in the
   list, which has one stop for Tab. From the open mail, all but `Enter`, `o` and
   `x` work too; the arrows scroll it. They work as well once a press on the text
   of the mail has left the focus nowhere, but not from a field, a menu or a

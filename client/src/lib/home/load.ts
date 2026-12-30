@@ -8,6 +8,12 @@ type Schemas = components['schemas'];
 /** The mails shown under the sentence. */
 export const SHOWN = 5;
 
+/** The newest mails of a list, and how many it holds. */
+export interface Part {
+	total: number;
+	mails: Schemas['MailDto'][];
+}
+
 export interface HomeData {
 	/** When it was asked for: "today" and "yesterday" are those of then. */
 	at: Date;
@@ -17,7 +23,9 @@ export interface HomeData {
 	/** The end of Claude's pause. */
 	pausedUntil: string | null;
 	filters: HomeFilters;
-	attention: { total: number; mails: Schemas['MailDto'][] };
+	attention: Part;
+	toReply: Part;
+	unanswered: Part;
 	toRead: number;
 	sorted: Schemas['MailCountsDto'];
 	spam: number;
@@ -36,26 +44,41 @@ export async function loadHome(client: typeof api, at: Date): Promise<HomeData |
 		const query = toQuery(wanted, at);
 		return (await client.GET('/api/v1/mails/counts', { params: { query } })).data ?? null;
 	};
-	const newest = async (wanted: Filters | null): Promise<Schemas['MailPageDto'] | null> => {
-		if (!wanted) return { items: [], total: 0, next_before: null };
+	const newest = async (wanted: Filters | null): Promise<Part | null> => {
+		if (!wanted) return { mails: [], total: 0 };
 		const query = { ...toQuery(wanted, at), limit: SHOWN };
-		return (await client.GET('/api/v1/mails', { params: { query } })).data ?? null;
+		const { data } = await client.GET('/api/v1/mails', { params: { query } });
+		return data ? { mails: data.items, total: data.total } : null;
 	};
 
-	const [accounts, sync, classifier, attention, toRead, sorted, spam, phishing, failed] =
-		await Promise.all([
-			client.GET('/api/v1/accounts').then(({ data }) => data),
-			client.GET('/api/v1/sync').then(({ data }) => data),
-			client.GET('/api/v1/classifier/status').then(({ data }) => data),
-			newest(filters.attention),
-			counts(filters.toRead),
-			counts(filters.sorted),
-			counts(filters.spam),
-			counts(filters.phishing),
-			counts(filters.failed)
-		]);
+	const [
+		accounts,
+		sync,
+		classifier,
+		attention,
+		toRead,
+		sorted,
+		spam,
+		phishing,
+		failed,
+		toReply,
+		unanswered
+	] = await Promise.all([
+		client.GET('/api/v1/accounts').then(({ data }) => data),
+		client.GET('/api/v1/sync').then(({ data }) => data),
+		client.GET('/api/v1/classifier/status').then(({ data }) => data),
+		newest(filters.attention),
+		counts(filters.toRead),
+		counts(filters.sorted),
+		counts(filters.spam),
+		counts(filters.phishing),
+		counts(filters.failed),
+		newest(filters.toReply),
+		newest(filters.unanswered)
+	]);
 	if (!accounts || !sync || !classifier) return null;
 	if (!attention || !toRead || !sorted || !spam || !phishing || !failed) return null;
+	if (!toReply || !unanswered) return null;
 	return {
 		at,
 		accounts: accounts.accounts,
@@ -63,7 +86,9 @@ export async function loadHome(client: typeof api, at: Date): Promise<HomeData |
 		sync,
 		pausedUntil: classifier.paused_until ?? null,
 		filters,
-		attention: { total: attention.total, mails: attention.items },
+		attention,
+		toReply,
+		unanswered,
 		toRead: toRead.total,
 		sorted,
 		spam: spam.total,
