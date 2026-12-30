@@ -381,7 +381,10 @@ for (const width of [1280, 360]) {
 			};
 		};
 		const plain = await saved(() => page.getByRole('button', { name: /Programme/ }).click());
-		expect(plain.name).toMatch(/^Programme complet .* par tous\.pdf$/);
+		// WebKit writes `_` for a space on some systems.
+		expect(plain.name.replaceAll('_', ' ')).toBe(
+			'Programme complet du week-end à la montagne, version définitive relue par tous.pdf'
+		);
 		expect(plain.text).toBe('an invented document');
 		// A risky one asks first.
 		await page.getByRole('button', { name: /^Download Budget/ }).click();
