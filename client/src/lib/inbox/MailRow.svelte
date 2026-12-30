@@ -142,7 +142,7 @@
 	}
 	.strong {
 		color: var(--ink);
-		font-weight: 650;
+		font-weight: 600;
 	}
 	.danger {
 		color: var(--danger);

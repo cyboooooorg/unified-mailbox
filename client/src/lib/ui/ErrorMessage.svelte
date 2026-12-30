@@ -23,6 +23,6 @@
 	}
 	p > :global(svg) {
 		flex: none;
-		margin-top: 0.0625rem;
+		margin-top: 0.125rem;
 	}
 </style>

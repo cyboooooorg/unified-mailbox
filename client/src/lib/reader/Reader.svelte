@@ -185,7 +185,7 @@
 	{:else if facts}
 		{#if facts.is_phishing}
 			<div class="warning" role="note">
-				<TriangleAlert size={22} aria-hidden="true" />
+				<TriangleAlert size={19} aria-hidden="true" />
 				<div>
 					<p><strong>{m.reader_phishing_title()}</strong> {m.reader_phishing_text()}</p>
 					{#if correctable}

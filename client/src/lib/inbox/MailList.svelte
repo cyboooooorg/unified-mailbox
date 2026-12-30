@@ -1100,7 +1100,7 @@
 	}
 	span.title {
 		padding-left: 0.375rem;
-		font-weight: 650;
+		font-weight: 600;
 	}
 	h1 {
 		font-size: 1.5rem;

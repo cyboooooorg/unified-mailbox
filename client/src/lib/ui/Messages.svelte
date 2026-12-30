@@ -81,7 +81,7 @@
 		border: 0;
 		border-radius: var(--radius);
 		background: none;
-		font-weight: 650;
+		font-weight: 600;
 		cursor: pointer;
 	}
 	/* --accent would not show on --ink. */

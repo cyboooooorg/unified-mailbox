@@ -98,7 +98,7 @@
 							<span class="dot" style:--tag={color(tag ?? null)}></span>
 							<span class="grow">{name(tag ?? null)}</span>
 							<b>{number(count)}</b>
-							<ChevronRight size={17} aria-hidden="true" />
+							<ChevronRight size={19} aria-hidden="true" />
 						</a>
 					</li>
 				{/each}
@@ -132,7 +132,7 @@
 	button[aria-pressed='true'] {
 		background: var(--sel);
 		box-shadow: inset 0 -0.1875rem var(--accent);
-		font-weight: 700;
+		font-weight: 600;
 	}
 	@media (hover: hover) {
 		button:hover {

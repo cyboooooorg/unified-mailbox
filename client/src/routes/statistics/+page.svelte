@@ -27,7 +27,7 @@
 <main>
 	<!-- A fixed app path: there is nothing to resolve against a base. -->
 	<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
-	<a href="/"><ChevronLeft size={17} aria-hidden="true" />{m.home_title()}</a>
+	<a href="/"><ChevronLeft size={19} aria-hidden="true" />{m.home_title()}</a>
 	<h1>{m.statistics_title()}</h1>
 	<Statistics
 		data={screen.data}

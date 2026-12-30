@@ -147,7 +147,7 @@
 		/* The label on the line of the text, in a button too. */
 		align-items: baseline;
 		gap: 0 0.75rem;
-		padding: 0.4375rem 0;
+		padding: 0.375rem 0;
 		border-bottom: 1px solid var(--line);
 	}
 	dt {
@@ -164,7 +164,7 @@
 	.check {
 		display: flex;
 		align-items: center;
-		gap: 0.3125rem;
+		gap: 0.25rem;
 		color: var(--mute);
 	}
 	.corrected {

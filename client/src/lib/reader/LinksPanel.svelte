@@ -83,11 +83,9 @@
 		min-width: 0;
 		overflow-wrap: anywhere;
 	}
-	.clicked {
-		font-weight: 650;
-	}
+	.clicked,
 	.text {
-		font-weight: 650;
+		font-weight: 600;
 	}
 	.url {
 		color: var(--mute);

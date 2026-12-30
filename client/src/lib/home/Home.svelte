@@ -149,13 +149,13 @@
 	{@const { text, href } = warn(warning, home)}
 	{#if href}
 		<a class="row" class:phishing={warning.kind === 'phishing'} {href}>
-			{#if Icon}<Icon size={17} aria-hidden="true" />{/if}
+			{#if Icon}<Icon size={19} aria-hidden="true" />{/if}
 			<span class="grow">{text}</span>
-			<ChevronRight size={17} aria-hidden="true" />
+			<ChevronRight size={19} aria-hidden="true" />
 		</a>
 	{:else}
 		<p class="row">
-			{#if Icon}<Icon size={17} aria-hidden="true" />{/if}<span>{text}</span>
+			{#if Icon}<Icon size={19} aria-hidden="true" />{/if}<span>{text}</span>
 		</p>
 	{/if}
 {/snippet}
@@ -174,9 +174,9 @@
 				<li>
 					<details>
 						<summary class="row">
-							<Info size={17} aria-hidden="true" />
+							<Info size={19} aria-hidden="true" />
 							<span class="grow gathered">{gathered(toKnow)}</span>
-							<ChevronDown size={17} aria-hidden="true" />
+							<ChevronDown size={19} aria-hidden="true" />
 						</summary>
 						<ul>
 							{#each toKnow as warning, at (at)}
@@ -217,7 +217,7 @@
 		{#if attention.total > attention.mails.length}
 			<a class="row all" href={inbox(filters.attention)}>
 				<span class="grow">{m.home_see_all({ count: number(attention.total) })}</span>
-				<ChevronRight size={17} aria-hidden="true" />
+				<ChevronRight size={19} aria-hidden="true" />
 			</a>
 		{/if}
 	{:else}
@@ -225,7 +225,7 @@
 		{#if sentence.kind === 'no_account'}
 			<a class="row all" href="/settings">
 				<span class="grow">{m.inbox_connect()}</span>
-				<ChevronRight size={17} aria-hidden="true" />
+				<ChevronRight size={19} aria-hidden="true" />
 			</a>
 		{/if}
 	{/if}
@@ -238,7 +238,7 @@
 					{filters.toRead.tags.map((key) => tagName(key, data.tags)).join(', ')}
 				</span>
 			</span>
-			<ChevronRight size={17} aria-hidden="true" />
+			<ChevronRight size={19} aria-hidden="true" />
 		</a>
 	{/if}
 
@@ -273,7 +273,7 @@
 					<span class="grow">
 						{data.spam === 1 ? m.home_spam_one() : m.home_spam({ count: number(data.spam) })}
 					</span>
-					<ChevronRight size={17} aria-hidden="true" />
+					<ChevronRight size={19} aria-hidden="true" />
 				</a>
 			{/if}
 		</section>
@@ -282,7 +282,7 @@
 	{#if data.accounts.length > 0}
 		<a class="row end" href="/statistics">
 			<span class="grow">{m.statistics_title()}</span>
-			<ChevronRight size={17} aria-hidden="true" />
+			<ChevronRight size={19} aria-hidden="true" />
 		</a>
 	{/if}
 {:else if !failed}
@@ -359,7 +359,7 @@
 	}
 	/* Under the words of the line that opens it: its icon and its gap. */
 	details ul {
-		padding-left: calc(17px + 0.625rem);
+		padding-left: calc(19px + 0.625rem);
 	}
 	h1 {
 		margin-bottom: 0.75rem;
@@ -378,7 +378,7 @@
 		}
 	}
 	mark {
-		padding: 0 0.3rem;
+		padding: 0 0.25rem;
 		border-radius: var(--radius);
 		background: var(--hl);
 		color: var(--on-hl);
@@ -437,7 +437,7 @@
 		padding: 0.75rem 0.875rem;
 		border-radius: var(--radius-large);
 		background: var(--sel);
-		font-weight: 650;
+		font-weight: 600;
 	}
 	.names {
 		display: block;
@@ -482,8 +482,8 @@
 		gap: 0.375rem;
 		max-width: 100%;
 		min-height: 2rem;
-		padding: 0.25rem 0.6875rem;
-		border: 1px solid var(--line);
+		padding: 0.25rem 0.75rem;
+		border: 1px solid var(--mute);
 		border-radius: calc(var(--radius) * 2);
 		font-size: 0.875rem;
 	}

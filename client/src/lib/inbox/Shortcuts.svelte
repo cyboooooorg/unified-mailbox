@@ -60,7 +60,7 @@
 	}
 	kbd {
 		min-width: 1.625rem;
-		padding: 0.0625rem 0.375rem;
+		padding: 0.125rem 0.375rem;
 		border: 1px solid var(--mute);
 		border-radius: 0.25rem;
 		font: inherit;
