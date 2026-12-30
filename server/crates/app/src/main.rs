@@ -371,7 +371,9 @@ async fn serve(
             return ExitCode::FAILURE;
         }
     }
-    tracing::info!(addr = %config.listen_addr, "listening");
+    // Not `listen_addr`: with port 0, the system chose the port.
+    let addr = listener.local_addr().unwrap_or(config.listen_addr);
+    tracing::info!(%addr, "listening");
     // Kept alive for the server's lifetime: dropping it would end the
     // streams. The graceful shutdown sends `true` on it first, so open
     // `/events` streams end and the server can finish.
