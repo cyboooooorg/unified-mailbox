@@ -8,9 +8,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
-    AccountId, AttachmentId, FolderPath, HtmlPart, Inventoried, InventoryComplete, Located,
-    Location, MessageKey, Move, ProviderMailId, TagKey,
+    ATTACHMENT_MAX_BYTES, AccountId, AttachmentId, FolderPath, HtmlPart, Inventoried,
+    InventoryComplete, Located, Location, MessageKey, Move, ProviderMailId, TagKey,
 };
+use mail_parser::Encoding;
 use ports::{
     AttachmentContent, FetchedMail, HTML_MAX_BYTES, Inventory, ListScope, Listed, ListedAttachment,
     Listing, LockWritten, LockedIds, MailHtml, MailProvider, MailProviderError,
@@ -43,6 +44,19 @@ const FETCH_BYTES: usize = 2 * 1024 * 1024;
 /// How many HTML parts are read to know the images they show: each takes a
 /// command. A mail has one, rarely a few.
 const HTML_SECTIONS: usize = 10;
+
+/// How much of a message is read when its files come from it: the largest
+/// file in base64, the rest of the mail, and one byte that tells a cut.
+const WHOLE_BYTES: usize =
+    structure::most_encoded(ATTACHMENT_MAX_BYTES, Encoding::Base64) + 4 * 1024 * 1024 + 1;
+
+/// What the files of a mail are read from.
+struct Files {
+    parts: Vec<Part>,
+    /// The message, when the parts were read from it rather than from its
+    /// `BODYSTRUCTURE`.
+    message: Option<Vec<u8>>,
+}
 
 /// How long the folders and the labels read are taken as current.
 const FRESH: Duration = Duration::from_secs(60);
@@ -455,17 +469,54 @@ impl Work<'_> {
         }))
     }
 
-    /// The parts of the mail `id`, its folder left open.
-    async fn structure(&mut self, id: &Uid<'_>) -> Result<Vec<Part>, MailProviderError> {
+    /// The parts of the mail `id`: from its `BODYSTRUCTURE`, or from the
+    /// whole message behind Bridge, which writes that answer wrong, and for
+    /// a structure that cannot be read.
+    async fn files(&mut self, id: &Uid<'_>) -> Result<Files, MailProviderError> {
         self.open(id).await?;
+        if !self.connection.bridge {
+            match self.structure(id).await {
+                Err(error) if error == failed("imap_response_unreadable") => {
+                    // An answer that cannot be parsed costs the connection.
+                    if self.connection.broken {
+                        self.connection = self.provider.connect(&mut self.slot).await?;
+                        self.open(id).await?;
+                    }
+                }
+                parts => {
+                    return Ok(Files {
+                        parts: parts?,
+                        message: None,
+                    });
+                }
+            }
+        }
+        self.whole(id).await
+    }
+
+    /// The parts of the mail `id` of the open folder, from its message.
+    async fn whole(&mut self, id: &Uid<'_>) -> Result<Files, MailProviderError> {
+        self.one(id, "(UID FLAGS)").await?;
+        let message = self.section(id, "", WHOLE_BYTES).await?;
+        let message = message.ok_or_else(|| failed("imap_response_unreadable"))?;
+        if message.len() >= WHOLE_BYTES {
+            return Err(failed("imap_message_too_large"));
+        }
+        Ok(Files {
+            parts: structure::of_message(&message),
+            message: Some(message),
+        })
+    }
+
+    async fn structure(&mut self, id: &Uid<'_>) -> Result<Vec<Part>, MailProviderError> {
         let mail = self.one(id, "(UID FLAGS BODYSTRUCTURE)").await?;
         // Also when the parser skipped a structure it cannot read.
         mail.structure
             .ok_or_else(|| failed("imap_response_unreadable"))
     }
 
-    /// The section `section` of the mail, its first `most` bytes at most,
-    /// left unread.
+    /// The section `section` of the mail, or the whole message when it is
+    /// empty: its first `most` bytes at most, left unread.
     async fn section(
         &mut self,
         id: &Uid<'_>,
@@ -481,8 +532,9 @@ impl Work<'_> {
     async fn referred(
         &mut self,
         id: &Uid<'_>,
-        parts: &[Part],
+        mail: &Files,
     ) -> Result<BTreeSet<String>, MailProviderError> {
+        let parts = &mail.parts;
         let candidates = parts.iter().filter(|part| part.mime == "text/html");
         let body = domain::html_body(candidates.map(|part| HtmlPart {
             part,
@@ -495,7 +547,14 @@ impl Work<'_> {
             if left == 0 {
                 break;
             }
-            let Some(raw) = self.section(id, &part.section, left).await? else {
+            let raw = match &mail.message {
+                Some(message) => message.get(part.range.clone()).map(|raw| {
+                    let raw = &raw[..raw.len().min(left)];
+                    Cow::Borrowed(raw)
+                }),
+                None => self.section(id, &part.section, left).await?.map(Cow::Owned),
+            };
+            let Some(raw) = raw else {
                 continue;
             };
             left = left.saturating_sub(raw.len());
@@ -513,15 +572,15 @@ impl Work<'_> {
         id: &ProviderMailId,
     ) -> Result<Vec<ListedAttachment>, MailProviderError> {
         let uid = Uid::parse(id)?;
-        let parts = self.structure(&uid).await?;
+        let mail = self.files(&uid).await?;
         let shows_an_image = |part: &Part| {
             part.is_file() && part.mime.starts_with("image/") && part.content_id.is_some()
         };
-        let referred = match parts.iter().any(shows_an_image) {
-            true => self.referred(&uid, &parts).await?,
+        let referred = match mail.parts.iter().any(shows_an_image) {
+            true => self.referred(&uid, &mail).await?,
             false => BTreeSet::new(),
         };
-        let files = parts.into_iter().filter(Part::is_file);
+        let files = mail.parts.into_iter().filter(Part::is_file);
         Ok(files
             .filter_map(|part| {
                 Some(ListedAttachment {
@@ -547,29 +606,36 @@ impl Work<'_> {
         max: usize,
     ) -> Result<AttachmentContent, MailProviderError> {
         let uid = Uid::parse(id)?;
-        let parts = self.structure(&uid).await?;
-        // The command names the section of the structure just read, never
-        // the text the client gave.
-        let Some(part) = parts
+        let mail = self.files(&uid).await?;
+        // A command names the section of the parts just read, never the
+        // text the client gave.
+        let Some(part) = mail
+            .parts
             .iter()
             .find(|part| part.is_file() && part.section == attachment.as_str())
         else {
             return Ok(AttachmentContent::Gone);
         };
-        // One byte more than the content may take tells a section cut.
-        let most = structure::most_encoded(max, part.encoding).saturating_add(1);
-        let raw = self
-            .section(&uid, &part.section, most)
-            .await?
-            .ok_or_else(|| failed("imap_response_unreadable"))?;
-        // Cut: what it decodes to is not the file.
-        if raw.len() >= most {
-            return Ok(AttachmentContent::TooLarge);
-        }
-        let bytes = match part.encoding.decode(&raw) {
-            Cow::Borrowed(_) => raw,
-            Cow::Owned(decoded) => decoded,
+        let unreadable = || failed("imap_response_unreadable");
+        let raw = match &mail.message {
+            Some(message) => Cow::Borrowed(message.get(part.range.clone()).ok_or_else(unreadable)?),
+            None => {
+                // One byte more than the content may take tells a section cut.
+                let most = structure::most_encoded(max, part.encoding).saturating_add(1);
+                let raw = self.section(&uid, &part.section, most).await?;
+                let raw = raw.ok_or_else(unreadable)?;
+                // Cut: what it decodes to is not the file.
+                if raw.len() >= most {
+                    return Ok(AttachmentContent::TooLarge);
+                }
+                Cow::Owned(raw)
+            }
         };
+        let decoded = match part.encoding.decode(&raw) {
+            Cow::Owned(decoded) => Some(decoded),
+            Cow::Borrowed(_) => None,
+        };
+        let bytes = decoded.unwrap_or_else(|| raw.into_owned());
         Ok(match bytes.len() > max {
             true => AttachmentContent::TooLarge,
             false => AttachmentContent::Bytes(bytes),

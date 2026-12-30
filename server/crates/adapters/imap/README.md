@@ -131,8 +131,9 @@ takes, in the order of the mail. The identifier of a file is the number of
 its section (RFC 3501): a mail that is one part only is section `1`, and an
 attached mail is one file, not entered. A name is the `filename` of the
 disposition, else the `name` of the type, with RFC 2231 and RFC 2047
-decoded. A size is the encoded one, three quarters of it for base64; for
-quoted-printable it is marked unreliable.
+decoded; an attached mail without one takes its subject. A size is that of
+the body as written, three quarters of it for base64; for quoted-printable
+it is marked unreliable.
 
 The HTML is read only when an image has a `Content-ID`, to tell which
 images it shows: 16 MiB in all, from 10 parts at most.
@@ -145,11 +146,24 @@ section that is cut gives `TooLarge`, never a truncated file. So does a
 base64 file close to the limit written in lines under 60 characters. The
 command has 2 minutes instead of 60 seconds.
 
-A structure the parser cannot read, or an answer whose parentheses nest
-more than 32 deep, fails that call with `imap_response_unreadable`. The
-limit protects the process: the parser is recursive, and a mail of a few
-hundred nested parts would overflow its stack. About 30 mails attached one
-inside another reach it.
+### From the whole message
+
+Proton Mail Bridge writes a `BODYSTRUCTURE` that is not valid IMAP (names in
+raw UTF-8, escapes a quoted string does not have, an attached mail without
+its envelope). Behind Bridge it is not asked for: both calls read the whole
+message with `BODY.PEEK` and take the files from it, with the same numbers,
+names and rules. Any other server whose structure cannot be read gets the
+same treatment, on a new connection when the answer was not parsed.
+
+A message is read up to the largest file in base64 plus 4 MiB, about 73 MB.
+A longer one fails with `imap_message_too_large`: none of its files can be
+listed or read. The parser does not recurse and stops at 64 levels: a file
+nested deeper is not listed.
+
+An answer whose parentheses nest more than 32 deep is refused before it is
+parsed, and the message is read instead. The limit protects the process: the
+`BODYSTRUCTURE` parser is recursive, and a mail of a few hundred nested
+parts would overflow its stack.
 
 ## Moves
 
@@ -234,6 +248,7 @@ dropped first, because a sender can write some of them.
 | the key finds nothing, in a mailbox made anew | `Failed` (`imap_folder_renumbered`) |
 | Bridge gives no id for the mail to label | `Failed` (`imap_internal_id_missing`) |
 | no `UIDVALIDITY` | `Failed` (`imap_uidvalidity_missing`) |
+| a message too long to take its files from | `Failed` (`imap_message_too_large`) |
 | a `Message-ID` that cannot be searched | `Failed` (`imap_key_unsearchable`) |
 | stored settings unreadable | `Reconnect` (`imap_credentials_unreadable`) |
 | mail or folder gone, `UIDVALIDITY` changed | `NotFound` |

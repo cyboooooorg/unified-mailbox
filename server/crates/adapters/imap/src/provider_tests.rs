@@ -2963,37 +2963,6 @@ async fn a_file_is_given_two_minutes_to_come() {
 }
 
 #[tokio::test]
-async fn a_structure_that_cannot_be_read_fails_that_mail_only() {
-    for unreadable in [
-        // Skipped by the parser as an item it does not know.
-        r#"("APPLICATION" 12)"#,
-        // Not parsed at all: the connection is in an unknown state.
-        r#"(("APPLICATION")("PDF"))"#,
-    ] {
-        let env = described(unreadable, &[]);
-        let uid = env.server.add("INBOX", &[], TODAY, &mail(2));
-        env.server
-            .describe("INBOX", uid, &binary("BINARY"), &[("1", "ok")]);
-        let provider = env.open().await;
-
-        assert_eq!(
-            provider.attachments(&id("100:1:INBOX")).await,
-            Err(MailProviderError::Failed {
-                detail: "imap_response_unreadable".into()
-            }),
-            "{unreadable}"
-        );
-        assert_eq!(
-            provider
-                .attachment(&id("100:2:INBOX"), &attachment_id("1"), 1_000)
-                .await,
-            Ok(AttachmentContent::Bytes(b"ok".to_vec())),
-            "{unreadable}"
-        );
-    }
-}
-
-#[tokio::test]
 async fn names_are_decoded_however_the_mail_writes_them() {
     for (params, name) in [
         // RFC 2231: one value in a charset, and pieces without one.
@@ -3100,6 +3069,269 @@ async fn a_mail_removed_before_its_section_is_read_is_not_found() {
     assert_eq!(read, Err(MailProviderError::NotFound));
 }
 
+// Proton Mail Bridge writes a `BODYSTRUCTURE` that is not IMAP, so the
+// whole message is read there, and anywhere a structure cannot be read.
+
+/// As seen from Bridge: names in raw UTF-8, an escape a quoted string does
+/// not have, an attached mail as a `multipart` without envelope, `()`.
+const BRIDGE_STRUCTURE: &str = concat!(
+    r#"((("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 16 1 NIL NIL NIL NIL)"#,
+    r#"("text" "html" ("charset" "utf-8") NIL NIL "7bit" 16 1 NIL NIL NIL NIL) "alternative" ("boundary" "a") NIL NIL NIL)"#,
+    r#"("application" "octet-stream" NIL NIL NIL "base64" 16 NIL ("attachment" ("filename" "rapport d’été 2026.pdf")) NIL NIL)"#,
+    r#"("application" "octet-stream" NIL NIL NIL "base64" 16 NIL ("attachment" ("filename" "fdp\u202efdp.exe")) NIL NIL)"#,
+    r#"(("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 13 1 NIL NIL NIL NIL) "rfc822" NIL ("attachment" ()) NIL NIL)"#,
+    r#" "mixed" ("boundary" "m") NIL NIL NIL)"#,
+);
+
+/// The attached mail of [`whole_mail`], as written in it.
+const ATTACHED: &str = "Subject: =?utf-8?q?R=C3=A9ponse?=\r\n\
+    Content-Type: multipart/mixed; boundary=i\r\n\r\n\
+    --i\r\nContent-Type: application/pdf\r\n\r\ninner\r\n--i--";
+
+/// Text and HTML showing an image (1: 1.1 the alternative, 1.2 the image), a
+/// PDF (2) and an attached mail without a name (3).
+fn whole_mail() -> String {
+    let text = "Content-Type: text/plain; charset=utf-8\n\nPlain";
+    let html = format!(
+        "Content-Type: text/html; charset=utf-8\n\
+         Content-Transfer-Encoding: base64\n\n{HTML_WITH_LOGO}"
+    );
+    let logo = "Content-Type: image/png\nContent-ID: <logo@example.com>\n\
+         Content-Transfer-Encoding: base64\n\niVBORw0KGgppbWFnZQ==";
+    let pdf = "Content-Type: application/pdf\nContent-Disposition: attachment;\n \
+         filename*=utf-8''rapport%20%C3%A9t%C3%A9.pdf\n\
+         Content-Transfer-Encoding: base64\n\nJVBERi0xLjQ=";
+    let attached = format!(
+        "Content-Type: message/rfc822\nContent-Disposition: attachment\n\n{}",
+        ATTACHED.replace("\r\n", "\n")
+    );
+    let alternative = multipart("alternative", &[text, &html]);
+    let related = multipart("related", &[&alternative, logo]);
+    multipart("mixed", &[&related, pdf, &attached])
+}
+
+/// The structure of [`whole_mail`], written from RFC 3501.
+fn whole_structure() -> String {
+    let text = r#"("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 5 1)"#;
+    let html = r#"("TEXT" "HTML" ("CHARSET" "utf-8") NIL NIL "BASE64" 44 1)"#;
+    let logo = r#"("IMAGE" "PNG" NIL "<logo@example.com>" NIL "BASE64" 20)"#;
+    let pdf = r#"("APPLICATION" "PDF" NIL NIL NIL "BASE64" 12 NIL ("ATTACHMENT" ("FILENAME*" "utf-8''rapport%20%C3%A9t%C3%A9.pdf")))"#;
+    let envelope = r#"(NIL "=?utf-8?q?R=C3=A9ponse?=" NIL NIL NIL NIL NIL NIL NIL NIL)"#;
+    let inner = r#"(("APPLICATION" "PDF" NIL NIL NIL "7BIT" 5) "MIXED")"#;
+    let attached = format!(
+        r#"("MESSAGE" "RFC822" NIL NIL NIL "7BIT" {} {envelope} {inner} 9 NIL ("ATTACHMENT" NIL))"#,
+        ATTACHED.len()
+    );
+    format!(r#"((({text}{html} "ALTERNATIVE"){logo} "RELATED"){pdf}{attached} "MIXED")"#)
+}
+
+fn whole_files() -> [ListedAttachment; 3] {
+    let logo = ListedAttachment {
+        in_html: true,
+        ..listed("1.2", None, "image/png", 15)
+    };
+    let attached = ATTACHED.len() as u64;
+    [
+        logo,
+        listed("2", Some("rapport été.pdf"), "application/pdf", 9),
+        listed("3", Some("Réponse"), "message/rfc822", attached),
+    ]
+}
+
+/// An inbox of Bridge whose only mail, `100:1:INBOX`, is `raw`.
+fn behind_bridge(raw: &str) -> Env {
+    let env = bridge();
+    env.server.add("INBOX", &[], TODAY, raw);
+    env
+}
+
+/// The same on another server, whose `BODYSTRUCTURE` is `structure`.
+fn with_structure(raw: &str, structure: &str) -> Env {
+    let env = generic();
+    let uid = env.server.add("INBOX", &[], TODAY, raw);
+    env.server.describe("INBOX", uid, structure, &[]);
+    env
+}
+
+async fn assert_whole_mail_read(env: &Env) {
+    let provider = env.open().await;
+    let mail = id("100:1:INBOX");
+
+    assert_eq!(provider.attachments(&mail).await.unwrap(), whole_files());
+    for (section, content) in [
+        ("1.2", &b"\x89PNG\r\n\x1a\nimage"[..]),
+        ("2", b"%PDF-1.4"),
+        ("3", ATTACHED.as_bytes()),
+    ] {
+        let read = provider
+            .attachment(&mail, &attachment_id(section), 1_000)
+            .await;
+
+        let expected = AttachmentContent::Bytes(content.to_vec());
+        assert_eq!(read, Ok(expected), "{section}");
+    }
+}
+
+#[tokio::test]
+async fn on_bridge_the_files_come_from_the_whole_message() {
+    let env = behind_bridge(&whole_mail());
+    env.server.describe("INBOX", 1, BRIDGE_STRUCTURE, &[]);
+
+    assert_whole_mail_read(&env).await;
+
+    env.server.with(|state| {
+        let commands = &state.commands;
+        assert!(!commands.iter().any(|c| c.contains("BODYSTRUCTURE")));
+        assert!(!commands.iter().any(|c| c.starts_with("SELECT ")));
+        assert!(!commands.iter().any(|c| c.contains("BODY[")));
+    });
+    assert_eq!(env.server.with(|s| s.dials), 1);
+}
+
+#[tokio::test]
+async fn a_structure_that_cannot_be_read_gives_way_to_the_whole_message() {
+    for (structure, dials_a_call) in [
+        // Skipped by the parser as an item it does not know.
+        (r#"("APPLICATION" 12)"#, 0),
+        // Not parsed at all: the connection is dropped, and made again.
+        (BRIDGE_STRUCTURE, 1),
+    ] {
+        let env = with_structure(&whole_mail(), structure);
+
+        assert_whole_mail_read(&env).await;
+
+        // The first connection, then one more for each of the four calls.
+        let dials = env.server.with(|s| s.dials);
+        assert_eq!(dials, 1 + 4 * dials_a_call, "{structure}");
+    }
+}
+
+#[tokio::test]
+async fn both_ways_of_reading_a_mail_give_the_same_files() {
+    let by_structure = described(&whole_structure(), &[("1.1.2", HTML_WITH_LOGO)]);
+    let by_message = behind_bridge(&whole_mail());
+
+    let structure = attachments_of(&by_structure).await.unwrap();
+    let message = attachments_of(&by_message).await.unwrap();
+
+    assert_eq!(structure, whole_files());
+    // The sizes too: both count the body as it is written.
+    assert_eq!(message, whole_files());
+}
+
+#[tokio::test]
+async fn an_attached_mail_without_a_name_is_named_after_its_subject() {
+    let inner = r#"("TEXT" "PLAIN" NIL NIL NIL "7BIT" 2 1)"#;
+    for (subject, disposition, name) in [
+        ("\"a \\\"b\\\"\"", "NIL", Some("a \"b\"")),
+        ("{5}\r\nété", "NIL", Some("été")),
+        ("\"\"", "NIL", None),
+        ("NIL", "NIL", None),
+        (
+            "\"s\"",
+            r#"("ATTACHMENT" ("FILENAME" "f.eml"))"#,
+            Some("f.eml"),
+        ),
+    ] {
+        let structure = format!(
+            r#"("MESSAGE" "RFC822" NIL NIL NIL "7BIT" 2 (NIL {subject} NIL NIL NIL NIL NIL NIL NIL NIL) {inner} 1 NIL {disposition})"#
+        );
+        let env = described(&structure, &[]);
+
+        let files = attachments_of(&env).await.unwrap();
+
+        assert_eq!(files[0].name.as_deref(), name, "{subject}");
+    }
+}
+
+#[tokio::test]
+async fn an_attached_mail_read_from_the_message_takes_its_name_too() {
+    let named = "Content-Type: message/rfc822\nContent-Disposition: attachment; filename=f.eml\n\n\
+         Subject: s\n\nhi";
+    let without = "Content-Type: message/rfc822\n\nFrom: a@example.com\n\nhi";
+    // In a digest, a part without a type is a mail (RFC 2046, 5.1.5).
+    let digest = multipart("digest", &["\nSubject: digested\n\nhi"]);
+    let env = behind_bridge(&multipart("mixed", &[named, without, &digest]));
+
+    let files = attachments_of(&env).await.unwrap();
+
+    let names: Vec<_> = files
+        .iter()
+        .map(|f| (f.id.as_str(), f.name.as_deref(), f.mime.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("1", Some("f.eml"), "message/rfc822"),
+            ("2", None, "message/rfc822"),
+            ("3.1", Some("digested"), "message/rfc822"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_limits_hold_when_the_whole_message_is_read() {
+    let env = behind_bridge(&whole_mail());
+    let provider = env.open().await;
+    let mail = id("100:1:INBOX");
+
+    for (section, expected) in [
+        ("2", AttachmentContent::TooLarge),
+        ("9", AttachmentContent::Gone),
+        ("1.1.1", AttachmentContent::Gone),
+    ] {
+        let read = provider.attachment(&mail, &attachment_id(section), 7).await;
+        assert_eq!(read, Ok(expected), "{section}");
+    }
+    env.server
+        .add("INBOX", &["\\Deleted"], TODAY, &whole_mail());
+    assert_eq!(
+        provider.attachments(&id("100:2:INBOX")).await,
+        Err(MailProviderError::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn a_message_past_the_largest_is_not_read() {
+    let large = format!("Subject: s\n\n{}", "a".repeat(74_000_000));
+    let env = behind_bridge(&large);
+    let too_large = Err(MailProviderError::Failed {
+        detail: "imap_message_too_large".into(),
+    });
+
+    assert_eq!(attachments_of(&env).await, too_large);
+
+    // A file of 50,000,000 bytes in base64 (66,666,668 characters and their
+    // line breaks), and 4 MiB of the rest of the mail.
+    let most = asked(&env);
+    assert!(
+        (66_666_668 + 4 * 1024 * 1024..74_000_000).contains(&most),
+        "{most}"
+    );
+}
+
+/// `levels` of `multipart`, one inside the other, around a PDF.
+fn nested_multiparts(levels: usize) -> String {
+    let open: String = (0..levels)
+        .map(|i| format!("Content-Type: multipart/mixed; boundary=b{i}\n\n--b{i}\n"))
+        .collect();
+    let close: String = (0..levels).rev().map(|i| format!("\n--b{i}--")).collect();
+    format!("{open}Content-Type: application/pdf\n\nx{close}\n")
+}
+
+#[tokio::test]
+async fn a_message_nested_without_end_is_read_without_overflow() {
+    let attached = "Content-Type: message/rfc822\n\n".repeat(5_000) + "Subject: s\n\nx";
+    // A file deeper than the parser goes is not listed.
+    for (raw, files) in [(nested_multiparts(5_000), 0), (attached, 1)] {
+        let env = behind_bridge(&raw);
+
+        assert_eq!(attachments_of(&env).await.unwrap().len(), files);
+    }
+    let shallow = behind_bridge(&nested_multiparts(10));
+    assert_eq!(attachments_of(&shallow).await.unwrap().len(), 1);
+}
+
 /// `levels` attached mails, each inside the one before, in a mail of one
 /// part: the deepest structure for its number of levels.
 fn nested_mails(levels: usize) -> String {
@@ -3113,33 +3345,22 @@ fn nested_mails(levels: usize) -> String {
 }
 
 #[tokio::test]
-async fn a_structure_nested_too_deep_fails_that_mail_only() {
+async fn a_structure_nested_too_deep_is_not_parsed() {
     // The `FETCH` answer and the envelope of a mail take one level each.
-    let env = described(&nested_mails(30), &[]);
-    assert_eq!(attachments_of(&env).await.unwrap().len(), 1);
+    // Past 32, here deep enough to end the process if it were parsed, the
+    // whole message is read, on a new connection.
+    for (levels, dials) in [(30, 1), (31, 2), (5_000, 2)] {
+        let raw = "Content-Type: application/pdf\n\nx";
+        let env = with_structure(raw, &nested_mails(levels));
 
-    // A mail may nest as deep as it likes: here, deep enough to end the
-    // process if it were parsed.
-    for levels in [31, 5_000] {
-        let env = described(&nested_mails(levels), &[]);
-        let uid = env.server.add("INBOX", &[], TODAY, &mail(2));
-        env.server
-            .describe("INBOX", uid, &binary("BINARY"), &[("1", "ok")]);
-        let provider = env.open().await;
+        let files = attachments_of(&env).await.unwrap();
 
-        assert_eq!(
-            provider.attachments(&id("100:1:INBOX")).await,
-            Err(MailProviderError::Failed {
-                detail: "imap_response_unreadable".into()
-            }),
-            "{levels}"
-        );
-        assert_eq!(
-            provider
-                .attachment(&id("100:2:INBOX"), &attachment_id("1"), 1_000)
-                .await,
-            Ok(AttachmentContent::Bytes(b"ok".to_vec())),
-            "{levels}"
-        );
+        let mime = if levels == 30 {
+            "message/rfc822"
+        } else {
+            "application/pdf"
+        };
+        assert_eq!(files[0].mime, mime, "{levels}");
+        assert_eq!(env.server.with(|s| s.dials), dials, "{levels}");
     }
 }
