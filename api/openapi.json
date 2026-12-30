@@ -1343,6 +1343,30 @@
             }
           },
           {
+            "name": "from",
+            "in": "query",
+            "description": "The mails whose sender, name or address, has every word of this\nvalue, each one the start of a word; accents and case are ignored.\nSeveral values, and `sender`, widen the list. At most 10 values of\n200 characters, each with a letter or a digit.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "name": "text",
+            "in": "query",
+            "description": "Only the mails that have every word of this value in their subject,\nsender, body or summary, read as in `from`. Several values narrow\nthe list. Same limits as `from`.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          {
             "name": "since",
             "in": "query",
             "description": "Received at or after this time (RFC 3339).",
@@ -1793,6 +1817,30 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "The mails whose sender, name or address, has every word of this\nvalue, each one the start of a word; accents and case are ignored.\nSeveral values, and `sender`, widen the list. At most 10 values of\n200 characters, each with a letter or a digit.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "name": "text",
+            "in": "query",
+            "description": "Only the mails that have every word of this value in their subject,\nsender, body or summary, read as in `from`. Several values narrow\nthe list. Same limits as `from`.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             }
           },
           {
@@ -2428,6 +2476,30 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "The mails whose sender, name or address, has every word of this\nvalue, each one the start of a word; accents and case are ignored.\nSeveral values, and `sender`, widen the list. At most 10 values of\n200 characters, each with a letter or a digit.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "name": "text",
+            "in": "query",
+            "description": "Only the mails that have every word of this value in their subject,\nsender, body or summary, read as in `from`. Several values narrow\nthe list. Same limits as `from`.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             }
           },
           {

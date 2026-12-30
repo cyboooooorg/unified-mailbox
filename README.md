@@ -1076,12 +1076,20 @@ hover. How the HTML is sanitized is described in the [README of
 | `sort_failed=true` | Only the mails that could not be sorted: Claude refused or failed, or the budget was spent |
 | `left_out` | `true`: only the mails left out of the statistics; `false`: only the others |
 | `sender` | The mails of this exact address, whatever the case |
+| `from` | The mails whose sender, name or address, has every word of the value |
+| `text` | The mails that have every word of the value in their subject, sender, body or summary |
 | `since`, `until` | Received from `since`, and before `until` (RFC 3339) |
 
 `location`, `folder`, `account_id` and `tag` may repeat. Values of one group
 widen the list (`location` and `folder` are one group), and groups narrow each
 other. Without a `location` nor a `folder`, the trash, the sent mails and the
 junk are left out.
+
+`text` and `from` may repeat too, up to 10 times each, with 200 characters at
+most and at least a letter or a digit. Accents and case are ignored, and a word
+finds the words it starts: `fact` finds `Facture`, `zon` does not find
+`amazon`. Several `text` narrow the list; several `from` widen it, together with
+`sender`.
 
 ```bash
 curl -s "$BASE_URL/api/v1/mails?location=inbox&unread=true&hide_spam=true" \

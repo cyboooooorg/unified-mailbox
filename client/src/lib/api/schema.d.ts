@@ -3040,6 +3040,19 @@ export interface operations {
                 left_out?: boolean;
                 /** @description Only the mails of this address, whatever the case. */
                 sender?: string;
+                /**
+                 * @description The mails whose sender, name or address, has every word of this
+                 *     value, each one the start of a word; accents and case are ignored.
+                 *     Several values, and `sender`, widen the list. At most 10 values of
+                 *     200 characters, each with a letter or a digit.
+                 */
+                from?: string[];
+                /**
+                 * @description Only the mails that have every word of this value in their subject,
+                 *     sender, body or summary, read as in `from`. Several values narrow
+                 *     the list. Same limits as `from`.
+                 */
+                text?: string[];
                 /** @description Received at or after this time (RFC 3339). */
                 since?: string;
                 /** @description Received before this time (RFC 3339), excluded. */
@@ -3326,6 +3339,19 @@ export interface operations {
                 left_out?: boolean;
                 /** @description Only the mails of this address, whatever the case. */
                 sender?: string;
+                /**
+                 * @description The mails whose sender, name or address, has every word of this
+                 *     value, each one the start of a word; accents and case are ignored.
+                 *     Several values, and `sender`, widen the list. At most 10 values of
+                 *     200 characters, each with a letter or a digit.
+                 */
+                from?: string[];
+                /**
+                 * @description Only the mails that have every word of this value in their subject,
+                 *     sender, body or summary, read as in `from`. Several values narrow
+                 *     the list. Same limits as `from`.
+                 */
+                text?: string[];
                 /** @description Received at or after this time (RFC 3339). */
                 since?: string;
                 /** @description Received before this time (RFC 3339), excluded. */
@@ -3768,6 +3794,19 @@ export interface operations {
                 left_out?: boolean;
                 /** @description Only the mails of this address, whatever the case. */
                 sender?: string;
+                /**
+                 * @description The mails whose sender, name or address, has every word of this
+                 *     value, each one the start of a word; accents and case are ignored.
+                 *     Several values, and `sender`, widen the list. At most 10 values of
+                 *     200 characters, each with a letter or a digit.
+                 */
+                from?: string[];
+                /**
+                 * @description Only the mails that have every word of this value in their subject,
+                 *     sender, body or summary, read as in `from`. Several values narrow
+                 *     the list. Same limits as `from`.
+                 */
+                text?: string[];
                 /** @description Received at or after this time (RFC 3339). */
                 since?: string;
                 /** @description Received before this time (RFC 3339), excluded. */
