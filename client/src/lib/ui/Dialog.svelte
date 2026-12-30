@@ -12,6 +12,16 @@
 	}
 
 	let { open = $bindable(), title, description, children, actions }: Props = $props();
+
+	let foot = $state<HTMLElement>();
+
+	/** The first button, also when a field of the content comes before it. */
+	function focusSafest(event: Event) {
+		const button = foot?.querySelector('button');
+		if (!button) return;
+		event.preventDefault();
+		button.focus();
+	}
 </script>
 
 <Dialog.Root bind:open>
@@ -21,7 +31,7 @@
 				<div {...props} class="scrim"></div>
 			{/snippet}
 		</Dialog.Overlay>
-		<Dialog.Content>
+		<Dialog.Content onOpenAutoFocus={focusSafest}>
 			{#snippet child({ props })}
 				<div {...props} class="dialog">
 					<Dialog.Title>
@@ -37,7 +47,7 @@
 						</Dialog.Description>
 					{/if}
 					{@render children?.()}
-					<div class="actions">{@render actions()}</div>
+					<div class="actions" bind:this={foot}>{@render actions()}</div>
 				</div>
 			{/snippet}
 		</Dialog.Content>

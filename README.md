@@ -67,9 +67,10 @@ shows the pairing page: print a code with `cargo run -p app -- pair-code`,
 enter it and keep the suggested device name or change it. Settings then
 opens: the appearance (light, dark or same as the device, three palettes,
 two densities, kept on each device), the language, the accounts (see
-[Accounts](#accounts)), the paired devices (this one is marked), and the
-system status, which follows the event stream. Revoking the browser's
-device from another one sends it back to the pairing page.
+[Accounts](#accounts)), the tags Claude sorts with (see [Tags](#tags)),
+the paired devices (this one is marked), and the system status, which
+follows the event stream. Revoking the browser's device from another one
+sends it back to the pairing page.
 
 ### Configuration
 

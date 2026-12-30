@@ -10,6 +10,7 @@
 		Button,
 		Checkbox,
 		Chip,
+		ColorChoice,
 		Dialog,
 		ErrorMessage,
 		IconButton,
@@ -21,6 +22,7 @@
 		SearchField,
 		Select,
 		Tag,
+		TextArea,
 		TextField
 	} from '../../src/lib/ui';
 
@@ -30,6 +32,8 @@
 	let unread = $state(true);
 	let period = $state('week');
 	let line = $state('before:yesterday');
+	let note = $state('Receipts and orders.');
+	let color = $state('#2f9e44');
 </script>
 
 <main>
@@ -96,6 +100,17 @@
 	<section>
 		<h2>Fields</h2>
 		<TextField label="Device name" bind:value={name} />
+		<TextArea label="Description" bind:value={note} />
+		<ColorChoice
+			label="Colour"
+			bind:value={color}
+			colors={[
+				{ value: '#2f9e44', label: 'Green' },
+				{ value: '#1971c2', label: 'Blue' }
+			]}
+			otherLabel="Other"
+			pickLabel="Choose the colour"
+		/>
 		<SearchField
 			label="Search"
 			placeholder="Search (from:, tag:)"

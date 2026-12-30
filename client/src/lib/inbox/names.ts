@@ -15,8 +15,10 @@ import {
 type Tag = components['schemas']['TagDto'];
 type Account = components['schemas']['AccountDto'];
 
+type Message = (inputs?: object, in_?: { locale: Language }) => string;
+
 /** The names of the default tags, until the user gives them theirs. */
-const DEFAULT_TAGS: Record<string, (inputs?: object, in_?: { locale: Language }) => string> = {
+const DEFAULT_TAGS: Record<string, Message> = {
 	important: m.tag_default_important,
 	personal: m.tag_default_personal,
 	work: m.tag_default_work,
@@ -26,6 +28,23 @@ const DEFAULT_TAGS: Record<string, (inputs?: object, in_?: { locale: Language })
 	promotion: m.tag_default_promotion,
 	spam: m.tag_default_spam
 };
+
+/** What the default tags are for, until the user says it. */
+const DEFAULT_DESCRIPTIONS: Record<string, Message> = {
+	important: m.tag_default_important_description,
+	personal: m.tag_default_personal_description,
+	work: m.tag_default_work_description,
+	transaction: m.tag_default_transaction_description,
+	notification: m.tag_default_notification_description,
+	newsletter: m.tag_default_newsletter_description,
+	promotion: m.tag_default_promotion_description,
+	spam: m.tag_default_spam_description
+};
+
+/** The translated description of a default tag; empty for another. */
+export function defaultDescription(key: string): string {
+	return Object.hasOwn(DEFAULT_DESCRIPTIONS, key) ? DEFAULT_DESCRIPTIONS[key]() : '';
+}
 
 /** The name of a tag; its key while the tags are not loaded, or once it was deleted. */
 export function tagName(key: string, tags: Tag[]): string {

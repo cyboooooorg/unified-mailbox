@@ -236,6 +236,18 @@ export function toSearch(filters: Filters): string {
 	return query === '' ? '' : `?${query}`;
 }
 
+/**
+ * The query string of the list of the mails of one tag. The filters cannot say
+ * "everywhere but the trash": the junk and the sent mails are places to name, and
+ * naming places leaves the folders of the user out. So spam is looked for in the
+ * inbox, the archive and the junk, and any other tag everywhere but the junk.
+ */
+export function tagSearch(key: string): string {
+	const places: Place[] = key === 'spam' ? ['inbox', 'archive', 'junk'] : [];
+	// Phishing filed under the tag counts too.
+	return toSearch({ ...START, places, tags: [key], spamHidden: key === 'spam' });
+}
+
 /** The parameters of the API; the days are those of the device at `now`. */
 export function toQuery(filters: Filters, now: Date): MailQuery {
 	const query: MailQuery = {};
