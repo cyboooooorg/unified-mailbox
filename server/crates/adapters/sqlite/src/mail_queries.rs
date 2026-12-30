@@ -1,6 +1,6 @@
 //! `MailQueries` over SQLite: what the mail screens read.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use domain::{
     AccountId, Category, EmailAddress, FolderPath, Location, MailId, Review, SearchText, TagKey,
@@ -73,11 +73,14 @@ const LISTED: &str = " FROM mails INDEXED BY mails_list";
 
 /// The words of `texts` as an FTS5 expression: all of them, in any order and
 /// column, each one the start of a word. In quotes, nothing typed is syntax,
-/// and what punctuation separates must follow in the mail too.
+/// and what punctuation separates must follow in the mail too. A word typed
+/// twice counts once: the index is read for each.
 fn every_word<'a>(texts: impl IntoIterator<Item = &'a SearchText>) -> String {
+    let mut seen = HashSet::new();
     texts
         .into_iter()
         .flat_map(SearchText::words)
+        .filter(|word| seen.insert(word.to_lowercase()))
         .map(|word| format!("\"{}\"*", word.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(" AND ")
@@ -1341,6 +1344,8 @@ mod tests {
             assert_eq!(found(&store, from([raw])).await, [jean], "{raw}");
         }
         assert_eq!(found(&store, from(["helene"])).await, [helene]);
+        // Its sender has the first word only, its body the second.
+        assert_eq!(found(&store, from(["other agency"])).await, NOTHING);
         // Not in the middle of a word.
         assert_eq!(found(&store, from(["gency"])).await, NOTHING);
         assert_eq!(
@@ -1352,6 +1357,43 @@ mod tests {
             ..from(["agency", "helene"])
         };
         assert_eq!(found(&store, both).await, [helene]);
+    }
+
+    #[tokio::test]
+    async fn a_search_does_not_change_the_places() {
+        let (store, _dir, a) = one_account().await;
+        let shop = ("sender", "'shop@example.test'");
+        let [inbox, trash, _, _] = mails(
+            &store,
+            a,
+            [
+                &[shop],
+                &[shop, ("location", "'trash'")],
+                &[shop, ("location", "'sent'")],
+                &[shop, ("location", "'junk'")],
+            ],
+        )
+        .await;
+        for query in [text("shop"), from(["shop"])] {
+            assert_eq!(found(&store, query.clone()).await, [inbox]);
+            let locations = vec![Location::Trash];
+            let asked = MailListQuery { locations, ..query };
+            assert_eq!(found(&store, asked).await, [trash]);
+        }
+    }
+
+    /// The index is read once for each word: the same one a hundred times
+    /// would take seconds on a large mailbox.
+    #[test]
+    fn a_word_typed_twice_is_searched_once() {
+        assert_eq!(
+            every_word(&texts(["Été a été", "A b"])),
+            r#""Été"* AND "a"* AND "b"*"#
+        );
+        assert_eq!(
+            any_sender(&texts(["a a", "a"])),
+            r#"{sender sender_name} : ("a"*) OR {sender sender_name} : ("a"*)"#
+        );
     }
 
     #[tokio::test]

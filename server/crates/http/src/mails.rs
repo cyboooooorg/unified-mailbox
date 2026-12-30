@@ -532,7 +532,7 @@ impl MailQueryDto {
     responses(
         (status = 200, description = "A page of the mails that match", body = MailPageDto),
         (status = 401, description = "Missing or invalid token", body = ErrorBody),
-        (status = 422, description = "Unknown location, malformed folder, tag, sender, date or cursor, or `limit` outside 1..200", body = ErrorBody),
+        (status = 422, description = "Unknown location, malformed folder, tag, sender, search, date or cursor, or `limit` outside 1..200", body = ErrorBody),
         (status = 500, description = "Internal error", body = ErrorBody),
     ))]
 async fn list_mails(

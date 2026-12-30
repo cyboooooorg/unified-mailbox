@@ -3086,7 +3086,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
-            /** @description Unknown location, malformed folder, tag, sender, date or cursor, or `limit` outside 1..200 */
+            /** @description Unknown location, malformed folder, tag, sender, search, date or cursor, or `limit` outside 1..200 */
             422: {
                 headers: {
                     [name: string]: unknown;

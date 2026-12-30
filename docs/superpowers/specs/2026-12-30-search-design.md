@@ -238,6 +238,8 @@ Inbox  1,204 mails                 [Filters] [Select]
 
 ## Known limits
 
+- Many different single letters in one search (`a b c d…`) take seconds on a
+  large mailbox: each one reads most of the index. A repeated word is read once.
 - Bodies are stored up to 50,000 characters: a word further is not found.
 - A language written without spaces is searched by the start of a run of
   characters.
