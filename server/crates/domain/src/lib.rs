@@ -5,6 +5,7 @@
 //! fails if one of them enters its dependency graph.
 //!
 //! - [`address`]: [`is_public_address`], which addresses are the internet's.
+//! - [`attachment`]: the files of a mail, their names and their risk.
 //! - [`account`]: accounts, their provider kind, mail addresses.
 //! - [`connect`]: [`ConnectOutcome`], how a connection attempt ended.
 //! - [`mail`]: mail metadata and where a mail sits ([`Location`]).
@@ -52,6 +53,7 @@
 
 pub mod account;
 pub mod address;
+pub mod attachment;
 pub mod audit;
 pub mod backoff;
 pub mod budget;
@@ -85,6 +87,7 @@ pub mod tag;
 
 pub use account::*;
 pub use address::*;
+pub use attachment::*;
 pub use audit::*;
 pub use budget::*;
 pub use classification::*;

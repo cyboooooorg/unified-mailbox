@@ -1,5 +1,8 @@
 //! An image told by its content: a mail declares whatever type it likes.
 
+/// The largest inline image kept.
+pub const INLINE_IMAGE_MAX_BYTES: usize = 3_000_000;
+
 /// The kinds of image a mail may show. SVG is not one: it holds markup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageKind {
@@ -37,6 +40,19 @@ impl ImageKind {
         }
     }
 
+    /// From a declared type, to judge a part before it is read; `image/jpg`
+    /// is taken too.
+    pub fn of_mime(mime: &str) -> Option<ImageKind> {
+        match essence(mime).as_str() {
+            "image/png" => Some(Self::Png),
+            "image/gif" => Some(Self::Gif),
+            "image/jpeg" | "image/jpg" => Some(Self::Jpeg),
+            "image/webp" => Some(Self::Webp),
+            "image/bmp" => Some(Self::Bmp),
+            _ => None,
+        }
+    }
+
     pub fn mime(self) -> &'static str {
         match self {
             Self::Png => "image/png",
@@ -46,6 +62,12 @@ impl ImageKind {
             Self::Bmp => "image/bmp",
         }
     }
+}
+
+/// A declared type without its parameters, in small letters.
+pub(crate) fn essence(mime: &str) -> String {
+    let mime = mime.split(';').next().unwrap_or_default();
+    mime.trim().to_ascii_lowercase()
 }
 
 /// The pixels of one image, and of all those of a mail from the same place: a
@@ -314,6 +336,24 @@ mod tests {
                     ImageSize::of(&wrong);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_kind_is_told_by_a_declared_type_too() {
+        let cases = [
+            ("image/png", Some(ImageKind::Png)),
+            ("image/gif", Some(ImageKind::Gif)),
+            ("image/jpeg", Some(ImageKind::Jpeg)),
+            ("IMAGE/JPG", Some(ImageKind::Jpeg)),
+            ("image/webp; name=a.webp", Some(ImageKind::Webp)),
+            ("Image/Bmp", Some(ImageKind::Bmp)),
+            ("image/svg+xml", None),
+            ("image/heic", None),
+            ("", None),
+        ];
+        for (mime, kind) in cases {
+            assert_eq!(ImageKind::of_mime(mime), kind, "{mime}");
         }
     }
 

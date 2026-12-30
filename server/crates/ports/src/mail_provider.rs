@@ -162,8 +162,7 @@ pub struct FetchedMail {
 
 /// The most bytes of HTML kept of a mail.
 pub const HTML_MAX_BYTES: usize = 16 * 1024 * 1024;
-/// The largest inline image kept.
-pub const INLINE_IMAGE_MAX_BYTES: usize = 3_000_000;
+pub use domain::INLINE_IMAGE_MAX_BYTES;
 /// The most bytes of inline images kept of a mail.
 pub const INLINE_IMAGES_MAX_BYTES: usize = 8_000_000;
 /// The most inline images kept of a mail.
