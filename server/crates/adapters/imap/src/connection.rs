@@ -21,11 +21,15 @@ use tokio::time::timeout;
 
 use crate::error::{failed, rejected, unavailable};
 use crate::folders::{RawFolder, Role, ToolLabel};
+use crate::nesting::Shallow;
 use crate::settings::{Fingerprint, ImapSettings, TlsMode};
+use crate::structure::{self, Part};
 use crate::tls::{self, TlsFailure};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+/// A file of a mail may be large.
+const CONTENT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How many mails one `FETCH` asks for.
 const FETCH_BATCH: usize = 500;
@@ -109,7 +113,7 @@ async fn dial(settings: &ImapSettings) -> Result<Greeted, DialError> {
             // sent in clear can pass for an answer.
             let stream = encrypt(client.into_inner(), settings).await?;
             Ok(Greeted {
-                client: Client::new(stream),
+                client: shallow_client(stream),
                 bridge,
             })
         }
@@ -126,9 +130,14 @@ async fn encrypt(tcp: TcpStream, settings: &ImapSettings) -> Result<Box<dyn Stre
 
 /// Reads the greeting of a server on an encrypted stream.
 pub(crate) async fn greet(stream: Box<dyn Stream>) -> Result<Greeted, MailProviderError> {
-    let mut client = Client::new(stream);
+    let mut client = shallow_client(stream);
     let bridge = greeting(&mut client).await?;
     Ok(Greeted { client, bridge })
+}
+
+/// A client that reads answers of a bounded depth.
+fn shallow_client(stream: Box<dyn Stream>) -> Client<Box<dyn Stream>> {
+    Client::new(Box::new(Shallow::new(stream)))
 }
 
 /// Whether the greeting is Bridge's.
@@ -206,6 +215,16 @@ impl Connection {
     async fn run(
         &mut self,
         command: &str,
+        on: impl FnMut(&Response<'_>) + Send,
+    ) -> Result<(), CommandError> {
+        self.run_within(command, COMMAND_TIMEOUT, on).await
+    }
+
+    /// [`run`](Self::run) with another time limit.
+    async fn run_within(
+        &mut self,
+        command: &str,
+        limit: Duration,
         mut on: impl FnMut(&Response<'_>) + Send,
     ) -> Result<(), CommandError> {
         // Until the answer is read, and if the caller goes away meanwhile.
@@ -245,7 +264,7 @@ impl Connection {
                 }
             }
         };
-        let result = timeout(COMMAND_TIMEOUT, answer)
+        let result = timeout(limit, answer)
             .await
             .unwrap_or(Err(CommandError::Timeout));
         self.broken = !matches!(
@@ -364,7 +383,8 @@ impl Connection {
         let mut mails = BTreeMap::new();
         for batch in uids.chunks(FETCH_BATCH) {
             let set = uid_set(batch);
-            mails.extend(self.fetch_set(&set, items).await?);
+            let found = self.fetch_set(&set, items, COMMAND_TIMEOUT).await?;
+            mails.extend(found);
         }
         // A server may add news of mails that were not asked for.
         mails.retain(|uid, _| uids.binary_search(uid).is_ok());
@@ -481,13 +501,26 @@ impl Connection {
         Ok(self.run(&format!("UID EXPUNGE {uid}"), |_| {}).await?)
     }
 
+    /// [`fetch`](Self::fetch) of one mail, for content that may be large.
+    pub(crate) async fn fetch_content(
+        &mut self,
+        uid: u32,
+        items: &str,
+    ) -> Result<Option<FetchedItems>, MailProviderError> {
+        let set = uid.to_string();
+        let found = self.fetch_set(&set, items, CONTENT_TIMEOUT);
+        Ok(found.await?.remove(&uid))
+    }
+
     async fn fetch_set(
         &mut self,
         set: &str,
         items: &str,
+        limit: Duration,
     ) -> Result<BTreeMap<u32, FetchedItems>, MailProviderError> {
         let mut mails: BTreeMap<u32, FetchedItems> = BTreeMap::new();
-        self.run(&format!("UID FETCH {set} {items}"), |answer| {
+        let command = format!("UID FETCH {set} {items}");
+        self.run_within(&command, limit, |answer| {
             if let Response::Fetch(_, values) = answer
                 && let Some(uid) = values.iter().find_map(|value| match value {
                     AttributeValue::Uid(uid) => Some(*uid),
@@ -509,6 +542,7 @@ pub(crate) struct FetchedItems {
     pub internal_date: Option<DateTime<Utc>>,
     /// The bytes asked for: some header fields, or the message.
     pub content: Option<Vec<u8>>,
+    pub structure: Option<Vec<Part>>,
 }
 
 impl FetchedItems {
@@ -526,6 +560,9 @@ impl FetchedItems {
                 }
                 AttributeValue::BodySection { data, .. } => {
                     self.content = data.as_ref().map(|data| data.to_vec());
+                }
+                AttributeValue::BodyStructure(body) => {
+                    self.structure = Some(structure::parts(body));
                 }
                 _ => {}
             }
@@ -623,7 +660,7 @@ fn mailbox_name(name: &str) -> Result<String, MailProviderError> {
 /// A name as the server means it. The crate gives a quoted string with its
 /// escapes, and a literal as it is, without saying which it was: a text
 /// that no quoted string could hold was a literal.
-fn unescaped(name: &str) -> String {
+pub(crate) fn unescaped(name: &str) -> String {
     let mut out = String::new();
     let mut chars = name.chars();
     while let Some(char) = chars.next() {

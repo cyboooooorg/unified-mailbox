@@ -1,14 +1,15 @@
 //! `MailProvider` over one IMAP connection.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
-    AccountId, AttachmentId, FolderPath, Inventoried, InventoryComplete, Located, Location,
-    MessageKey, Move, ProviderMailId, TagKey,
+    AccountId, AttachmentId, FolderPath, HtmlPart, Inventoried, InventoryComplete, Located,
+    Location, MessageKey, Move, ProviderMailId, TagKey,
 };
 use ports::{
     AttachmentContent, FetchedMail, HTML_MAX_BYTES, Inventory, ListScope, Listed, ListedAttachment,
@@ -25,6 +26,7 @@ use crate::error::{failed, is_temporary_refusal, rejected, unavailable};
 use crate::folders::{Folders, Place, ToolLabel};
 use crate::message::{self, Envelope};
 use crate::settings::ImapSettings;
+use crate::structure::{self, Part};
 use crate::tags::{self, ToolTag};
 use crate::{Shared, headers, index, login_refused};
 
@@ -37,6 +39,10 @@ const INVENTORY_ROUNDS: usize = 5;
 
 /// How much of a mail is read. Its text comes before its attachments.
 const FETCH_BYTES: usize = 2 * 1024 * 1024;
+
+/// How many HTML parts are read to know the images they show: each takes a
+/// command. A mail has one, rarely a few.
+const HTML_SECTIONS: usize = 10;
 
 /// How long the folders and the labels read are taken as current.
 const FRESH: Duration = Duration::from_secs(60);
@@ -447,6 +453,127 @@ impl Work<'_> {
             mail.complete &= whole;
             mail
         }))
+    }
+
+    /// The parts of the mail `id`, its folder left open.
+    async fn structure(&mut self, id: &Uid<'_>) -> Result<Vec<Part>, MailProviderError> {
+        self.open(id).await?;
+        let mail = self.one(id, "(UID FLAGS BODYSTRUCTURE)").await?;
+        // Also when the parser skipped a structure it cannot read.
+        mail.structure
+            .ok_or_else(|| failed("imap_response_unreadable"))
+    }
+
+    /// The section `section` of the mail, its first `most` bytes at most,
+    /// left unread.
+    async fn section(
+        &mut self,
+        id: &Uid<'_>,
+        section: &str,
+        most: usize,
+    ) -> Result<Option<Vec<u8>>, MailProviderError> {
+        let items = format!("(UID FLAGS BODY.PEEK[{section}]<0.{most}>)");
+        let mail = self.connection.fetch_content(id.uid, &items).await?;
+        Ok(mail.ok_or(MailProviderError::NotFound)?.content)
+    }
+
+    /// The `Content-ID`s of `parts` that the HTML of the mail refers to.
+    async fn referred(
+        &mut self,
+        id: &Uid<'_>,
+        parts: &[Part],
+    ) -> Result<BTreeSet<String>, MailProviderError> {
+        let candidates = parts.iter().filter(|part| part.mime == "text/html");
+        let body = domain::html_body(candidates.map(|part| HtmlPart {
+            part,
+            attachment: part.attachment,
+            named: part.name.is_some(),
+        }));
+        let mut texts = Vec::new();
+        let mut left = HTML_MAX_BYTES;
+        for part in body.into_iter().take(HTML_SECTIONS) {
+            if left == 0 {
+                break;
+            }
+            let Some(raw) = self.section(id, &part.section, left).await? else {
+                continue;
+            };
+            left = left.saturating_sub(raw.len());
+            texts.extend(part.text(&raw));
+        }
+        let cids: Vec<String> = parts
+            .iter()
+            .filter_map(|part| part.content_id.clone())
+            .collect();
+        Ok(domain::referred_cids(&texts.join("\n"), &cids))
+    }
+
+    async fn attachments(
+        &mut self,
+        id: &ProviderMailId,
+    ) -> Result<Vec<ListedAttachment>, MailProviderError> {
+        let uid = Uid::parse(id)?;
+        let parts = self.structure(&uid).await?;
+        let shows_an_image = |part: &Part| {
+            part.is_file() && part.mime.starts_with("image/") && part.content_id.is_some()
+        };
+        let referred = match parts.iter().any(shows_an_image) {
+            true => self.referred(&uid, &parts).await?,
+            false => BTreeSet::new(),
+        };
+        let files = parts.into_iter().filter(Part::is_file);
+        Ok(files
+            .filter_map(|part| {
+                Some(ListedAttachment {
+                    // Longer than an identifier only past hundreds of levels.
+                    id: AttachmentId::new(part.section.as_str()).ok()?,
+                    size: Some(part.size()),
+                    in_html: part
+                        .content_id
+                        .as_ref()
+                        .is_some_and(|cid| referred.contains(cid)),
+                    cloud_link: false,
+                    name: part.name,
+                    mime: part.mime,
+                })
+            })
+            .collect())
+    }
+
+    async fn attachment(
+        &mut self,
+        id: &ProviderMailId,
+        attachment: &AttachmentId,
+        max: usize,
+    ) -> Result<AttachmentContent, MailProviderError> {
+        let uid = Uid::parse(id)?;
+        let parts = self.structure(&uid).await?;
+        // The command names the section of the structure just read, never
+        // the text the client gave.
+        let Some(part) = parts
+            .iter()
+            .find(|part| part.is_file() && part.section == attachment.as_str())
+        else {
+            return Ok(AttachmentContent::Gone);
+        };
+        // One byte more than the content may take tells a section cut.
+        let most = structure::most_encoded(max, part.encoding).saturating_add(1);
+        let raw = self
+            .section(&uid, &part.section, most)
+            .await?
+            .ok_or_else(|| failed("imap_response_unreadable"))?;
+        // Cut: what it decodes to is not the file.
+        if raw.len() >= most {
+            return Ok(AttachmentContent::TooLarge);
+        }
+        let bytes = match part.encoding.decode(&raw) {
+            Cow::Borrowed(_) => raw,
+            Cow::Owned(decoded) => decoded,
+        };
+        Ok(match bytes.len() > max {
+            true => AttachmentContent::TooLarge,
+            false => AttachmentContent::Bytes(bytes),
+        })
     }
 
     /// On Bridge, the tool's labels of every mail that has one.
@@ -1132,22 +1259,18 @@ impl MailProvider for ImapProvider {
 
     async fn attachments(
         &self,
-        _id: &ProviderMailId,
+        id: &ProviderMailId,
     ) -> Result<Vec<ListedAttachment>, MailProviderError> {
-        Err(MailProviderError::Failed {
-            detail: "attachments_not_read".to_owned(),
-        })
+        work!(self, work => work.attachments(id))
     }
 
     async fn attachment(
         &self,
-        _id: &ProviderMailId,
-        _attachment: &AttachmentId,
-        _max: usize,
+        id: &ProviderMailId,
+        attachment: &AttachmentId,
+        max: usize,
     ) -> Result<AttachmentContent, MailProviderError> {
-        Err(MailProviderError::Failed {
-            detail: "attachments_not_read".to_owned(),
-        })
+        work!(self, work => work.attachment(id, attachment, max))
     }
 
     async fn locate(

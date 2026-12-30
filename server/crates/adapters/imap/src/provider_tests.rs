@@ -5,14 +5,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine;
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
-    AccountId, FolderPath, ImageKind, Location, MessageKey, Move, ProviderMailId, TagKey,
+    AccountId, AttachmentId, DeclaredSize, FolderPath, ImageKind, Location, MessageKey, Move,
+    ProviderMailId, TagKey,
 };
 use ports::{
-    Clock, ConnectFailure, CredentialsSink, InlineImage, ListScope, LockWritten, MailConnector,
-    MailHtml, MailProvider, MailProviderError, PasswordConnector, PasswordLogin,
-    ProviderCredentials, RepositoryError, Secret, ServerTls,
+    AttachmentContent, Clock, ConnectFailure, CredentialsSink, InlineImage, ListScope,
+    ListedAttachment, LockWritten, MailConnector, MailHtml, MailProvider, MailProviderError,
+    PasswordConnector, PasswordLogin, ProviderCredentials, RepositoryError, Secret, ServerTls,
 };
 
 use crate::fake::{FakeFolder, FakeServer, Fault, State};
@@ -2590,4 +2592,554 @@ async fn the_html_of_an_unknown_mail_is_not_found() {
         env.open().await.fetch_html(&id("100:7:INBOX")).await,
         Err(MailProviderError::NotFound)
     );
+}
+
+// Attachments. The structures are written by hand from RFC 3501 (section
+// 7.4.2 for their form, 6.4.5 for the numbers of the sections).
+
+/// A `text/html` part showing the image `logo@example.com`, in base64.
+const HTML_WITH_LOGO: &str = "PGltZyBzcmM9ImNpZDpsb2dvQGV4YW1wbGUuY29tIj4=";
+
+/// `multipart/mixed` of: a `related` (sections 1) holding an `alternative`
+/// (1.1: text 1.1.1, HTML 1.1.2) and an image the HTML shows (1.2), a PDF
+/// (2), an attached mail (3), a text file (4) and an image (5).
+fn rich_structure() -> String {
+    let text = r#"("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 5 1)"#;
+    let html = r#"("TEXT" "HTML" ("CHARSET" "UTF-8") NIL NIL "BASE64" 44 1)"#;
+    let logo = r#"("IMAGE" "PNG" NIL "<logo@example.com>" NIL "BASE64" 24 NIL ("INLINE" NIL))"#;
+    let pdf = r#"("APPLICATION" "PDF" NIL NIL NIL "BASE64" 12 NIL ("ATTACHMENT" ("FILENAME*0*" "utf-8''%C3%A9t%C3%A9%20" "FILENAME*1*" "2026.pdf")) NIL NIL)"#;
+    let inner = r#"(("TEXT" "PLAIN" NIL NIL NIL "7BIT" 2 1)("APPLICATION" "ZIP" ("NAME" "inner.zip") NIL NIL "BASE64" 4) "MIXED")"#;
+    let envelope = r#"(NIL "s" NIL NIL NIL NIL NIL NIL NIL NIL)"#;
+    let attached = format!(
+        r#"("MESSAGE" "RFC822" NIL NIL NIL "7BIT" 16 {envelope} {inner} 1 NIL ("ATTACHMENT" ("FILENAME" "=?utf-8?q?R=C3=A9ponse.eml?=")))"#
+    );
+    let notes = "(\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\" \"NAME\" {9}\r\nnoté.txt) NIL NIL \"QUOTED-PRINTABLE\" 9 1)";
+    let photo = r#"("IMAGE" "JPEG" ("NAME" "a \"b\".jpg") "<other@example.com>" NIL "BINARY" 4)"#;
+    format!(
+        r#"((({text}{html} "ALTERNATIVE"){logo} "RELATED"){pdf}{attached}{notes}{photo} "MIXED")"#
+    )
+}
+
+const RICH_SECTIONS: [(&str, &str); 6] = [
+    ("1.1.2", HTML_WITH_LOGO),
+    ("1.2", "iVBORw0KGgppbWFnZQ=="),
+    ("2", "JVBERi0xLjQ=\r\n"),
+    ("3", "Subject: s\r\n\r\nhi"),
+    ("4", "caf=C3=A9"),
+    ("5", "jpeg"),
+];
+
+/// An inbox whose only mail, `100:1:INBOX`, has this structure.
+fn described(structure: &str, sections: &[(&str, &str)]) -> Env {
+    let env = generic();
+    let uid = env.server.add("INBOX", &[], TODAY, &mail(1));
+    env.server.describe("INBOX", uid, structure, sections);
+    env
+}
+
+async fn attachments_of(env: &Env) -> Result<Vec<ListedAttachment>, MailProviderError> {
+    env.open().await.attachments(&id("100:1:INBOX")).await
+}
+
+async fn content_of(env: &Env, section: &str, max: usize) -> AttachmentContent {
+    env.open()
+        .await
+        .attachment(&id("100:1:INBOX"), &attachment_id(section), max)
+        .await
+        .unwrap()
+}
+
+fn attachment_id(section: &str) -> AttachmentId {
+    AttachmentId::new(section).unwrap()
+}
+
+fn listed(section: &str, name: Option<&str>, mime: &str, bytes: u64) -> ListedAttachment {
+    ListedAttachment {
+        id: attachment_id(section),
+        name: name.map(str::to_owned),
+        mime: mime.into(),
+        size: Some(DeclaredSize {
+            bytes,
+            reliable: true,
+        }),
+        in_html: false,
+        cloud_link: false,
+    }
+}
+
+/// The sections asked for, in order, without their limit.
+fn sections_asked(env: &Env) -> Vec<String> {
+    env.server.with(|state| {
+        let commands = state.commands.iter();
+        commands
+            .filter_map(|command| command.split_once("BODY.PEEK[")?.1.split_once(']'))
+            .map(|(section, _)| section.to_owned())
+            .filter(|section| !section.starts_with("HEADER"))
+            .collect()
+    })
+}
+
+/// How many bytes the last command for a section asked for.
+fn asked(env: &Env) -> usize {
+    env.server.with(|state| {
+        let mut commands = state.commands.iter().rev();
+        let last = commands
+            .find_map(|command| command.split_once("]<0."))
+            .unwrap();
+        last.1.split('>').next().unwrap().parse().unwrap()
+    })
+}
+
+#[tokio::test]
+async fn the_files_of_a_mail_are_listed_under_their_section() {
+    let env = described(&rich_structure(), &RICH_SECTIONS);
+
+    let files = attachments_of(&env).await.unwrap();
+
+    let logo = ListedAttachment {
+        in_html: true,
+        ..listed("1.2", None, "image/png", 18)
+    };
+    let notes = ListedAttachment {
+        size: Some(DeclaredSize {
+            bytes: 9,
+            reliable: false,
+        }),
+        ..listed("4", Some("noté.txt"), "text/plain", 9)
+    };
+    assert_eq!(
+        files,
+        [
+            logo,
+            listed("2", Some("été 2026.pdf"), "application/pdf", 9),
+            listed("3", Some("Réponse.eml"), "message/rfc822", 16),
+            notes,
+            listed("5", Some("a \"b\".jpg"), "image/jpeg", 4),
+        ]
+    );
+    // The HTML alone is read, to know the images it shows.
+    assert_eq!(sections_asked(&env), ["1.1.2"]);
+}
+
+#[tokio::test]
+async fn without_an_image_that_has_an_id_no_body_is_read() {
+    let structure = r#"(("TEXT" "HTML" NIL NIL NIL "7BIT" 9 1)("IMAGE" "PNG" ("NAME" "a.png") NIL NIL "BASE64" 8) "MIXED")"#;
+    let env = described(structure, &[]);
+
+    let files = attachments_of(&env).await.unwrap();
+
+    assert_eq!(files, [listed("2", Some("a.png"), "image/png", 6)]);
+    assert_eq!(sections_asked(&env), [] as [&str; 0]);
+}
+
+#[tokio::test]
+async fn an_html_part_that_is_an_attachment_shows_no_image() {
+    let structure = r#"(("TEXT" "HTML" NIL NIL NIL "BASE64" 44 1 NIL ("ATTACHMENT" ("FILENAME" "a.html")))("IMAGE" "PNG" NIL "<logo@example.com>" NIL "BASE64" 24) "RELATED")"#;
+    let env = described(structure, &[("1", HTML_WITH_LOGO)]);
+
+    let files = attachments_of(&env).await.unwrap();
+
+    assert_eq!(
+        files,
+        [
+            listed("1", Some("a.html"), "text/html", 33),
+            listed("2", None, "image/png", 18),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_mail_that_is_only_a_file_is_section_1() {
+    let zip = r#"("APPLICATION" "ZIP" ("NAME" "photos.zip") NIL NIL "BASE64" 8)"#;
+    let attached = r#"("MESSAGE" "RFC822" NIL NIL NIL "7BIT" 2 (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL) ("TEXT" "PLAIN" NIL NIL NIL "7BIT" 2 1) 1)"#;
+    for (structure, file) in [
+        (zip, listed("1", Some("photos.zip"), "application/zip", 6)),
+        (attached, listed("1", None, "message/rfc822", 2)),
+    ] {
+        let env = described(structure, &[("1", "aGVsbG8=")]);
+
+        assert_eq!(attachments_of(&env).await.unwrap(), [file]);
+    }
+}
+
+#[tokio::test]
+async fn a_name_cannot_add_a_parameter_or_a_header() {
+    // The name holds a line break, a quote and what would be a parameter.
+    let name = "a\"; filename=b\r\nContent-Disposition: attachment; filename=c";
+    let structure = format!(
+        "(\"APPLICATION\" \"PDF\" NIL NIL NIL \"7BIT\" 1 NIL (\"ATTACHMENT\" \
+         (\"FILENAME\" {{{}}}\r\n{name} \"x y\" \"z\")))",
+        name.len()
+    );
+    let env = described(&structure, &[]);
+
+    let files = attachments_of(&env).await.unwrap();
+
+    // Line breaks are dropped: a name holds none.
+    assert_eq!(
+        files[0].name.as_deref(),
+        Some("a\"; filename=bContent-Disposition: attachment; filename=c")
+    );
+}
+
+#[tokio::test]
+async fn a_file_is_read_and_decoded_from_its_section_alone() {
+    let env = described(&rich_structure(), &RICH_SECTIONS);
+    let provider = env.open().await;
+
+    for (section, content) in [
+        ("1.2", &b"\x89PNG\r\n\x1a\nimage"[..]),
+        ("2", b"%PDF-1.4"),
+        ("3", b"Subject: s\r\n\r\nhi"),
+        ("4", "café".as_bytes()),
+        ("5", b"jpeg"),
+    ] {
+        let read = provider
+            .attachment(&id("100:1:INBOX"), &attachment_id(section), 1_000)
+            .await;
+
+        assert_eq!(
+            read,
+            Ok(AttachmentContent::Bytes(content.to_vec())),
+            "{section}"
+        );
+    }
+    assert_eq!(sections_asked(&env), ["1.2", "2", "3", "4", "5"]);
+}
+
+#[tokio::test]
+async fn reading_the_files_of_a_mail_leaves_it_unread() {
+    let env = described(&rich_structure(), &RICH_SECTIONS);
+    let provider = env.open().await;
+
+    provider.attachments(&id("100:1:INBOX")).await.unwrap();
+    content_of(&env, "2", 1_000).await;
+
+    // Read-only opens and `PEEK`: nothing could set `\Seen`.
+    assert_eq!(env.server.commands("SELECT "), 0);
+    env.server.with(|state| {
+        assert!(!state.commands.iter().any(|c| c.contains("STORE")));
+        assert!(!state.commands.iter().any(|c| c.contains("BODY[")));
+    });
+}
+
+#[tokio::test]
+async fn a_section_that_is_not_a_file_of_the_mail_is_gone() {
+    let env = described(&rich_structure(), &RICH_SECTIONS);
+    let provider = env.open().await;
+
+    // Unknown, a container, the text, inside the attached mail, and a text
+    // that would end the command and start another.
+    for section in ["9", "1", "1.1.1", "3.1", "1] BODY[", "2]<0.9> BODY[1"] {
+        let read = provider
+            .attachment(&id("100:1:INBOX"), &attachment_id(section), 1_000)
+            .await;
+
+        assert_eq!(read, Ok(AttachmentContent::Gone), "{section}");
+    }
+    assert_eq!(sections_asked(&env), [] as [&str; 0]);
+}
+
+#[tokio::test]
+async fn the_files_of_a_mail_that_is_not_there_are_not_found() {
+    let env = described(&rich_structure(), &RICH_SECTIONS);
+    env.server.add("INBOX", &["\\Deleted"], TODAY, &mail(2));
+    let provider = env.open().await;
+
+    for mail in ["100:2:INBOX", "100:7:INBOX", "9:1:INBOX", "elsewhere"] {
+        assert_eq!(
+            provider.attachments(&id(mail)).await,
+            Err(MailProviderError::NotFound),
+            "{mail}"
+        );
+        assert_eq!(
+            provider
+                .attachment(&id(mail), &attachment_id("2"), 1_000)
+                .await,
+            Err(MailProviderError::NotFound),
+            "{mail}"
+        );
+    }
+}
+
+fn binary(encoding: &str) -> String {
+    format!(r#"("APPLICATION" "OCTET-STREAM" NIL NIL NIL "{encoding}" 10)"#)
+}
+
+#[tokio::test]
+async fn a_file_past_the_limit_is_too_large() {
+    let env = described(&binary("BINARY"), &[("1", "0123456789")]);
+
+    let fits = content_of(&env, "1", 10).await;
+    assert_eq!(fits, AttachmentContent::Bytes(b"0123456789".to_vec()));
+    // One byte more than the file may take is enough to know.
+    assert_eq!(asked(&env), 11);
+    assert_eq!(content_of(&env, "1", 9).await, AttachmentContent::TooLarge);
+}
+
+/// `bytes` in base64, in lines of `width` characters.
+fn base64_lines(bytes: &[u8], width: usize) -> String {
+    let text = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let lines = text.as_bytes().chunks(width);
+    lines
+        .map(|line| format!("{}\r\n", std::str::from_utf8(line).unwrap()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_file_of_the_largest_size_is_read_whole_whatever_its_encoding() {
+    let bytes: Vec<u8> = (0..30_000u32).map(|i| (i % 251) as u8).collect();
+    let max = bytes.len();
+    for width in [60, 64, 76] {
+        let env = described(&binary("BASE64"), &[("1", &base64_lines(&bytes, width))]);
+
+        let read = content_of(&env, "1", max).await;
+
+        assert_eq!(read, AttachmentContent::Bytes(bytes.clone()), "{width}");
+        let less = content_of(&env, "1", max - 1).await;
+        assert_eq!(less, AttachmentContent::TooLarge, "{width}");
+    }
+    // Every byte escaped, in lines of 76 characters with their soft break
+    // (RFC 2045, 6.7).
+    let escaped = ["=C3".repeat(25), "=\r\n".into()].concat().repeat(400);
+    let env = described(&binary("QUOTED-PRINTABLE"), &[("1", &escaped)]);
+    let read = content_of(&env, "1", 10_000).await;
+    assert_eq!(read, AttachmentContent::Bytes(vec![0xC3; 10_000]));
+}
+
+#[tokio::test]
+async fn a_file_cut_by_the_limit_of_the_command_is_never_given_truncated() {
+    // Lines of 4 characters: the encoded file is far longer than usual, and
+    // the part asked for decodes to less than the limit.
+    let bytes = vec![7u8; 3_000];
+    let env = described(&binary("BASE64"), &[("1", &base64_lines(&bytes, 4))]);
+
+    assert_eq!(
+        content_of(&env, "1", 3_000).await,
+        AttachmentContent::TooLarge
+    );
+}
+
+#[tokio::test]
+async fn a_mailbox_that_declares_less_than_it_sends_is_cut() {
+    // The structure says 10 bytes, the section holds 100,000.
+    for encoding in ["BINARY", "BASE64"] {
+        let env = described(&binary(encoding), &[("1", &"AAAA".repeat(25_000))]);
+
+        let read = content_of(&env, "1", 1_000).await;
+
+        assert_eq!(read, AttachmentContent::TooLarge, "{encoding}");
+        assert!(asked(&env) < 2_000, "{encoding}");
+    }
+}
+
+#[tokio::test]
+async fn a_file_past_the_first_16_mib_of_a_mail_is_read() {
+    let structure = r#"(("TEXT" "PLAIN" NIL NIL NIL "7BIT" 17825792 1)("APPLICATION" "OCTET-STREAM" NIL NIL NIL "BINARY" 17825792) "MIXED")"#;
+    let large = "a".repeat(17 * 1024 * 1024);
+    let env = described(structure, &[("2", &large)]);
+
+    let read = content_of(&env, "2", 50_000_000).await;
+
+    assert_eq!(read, AttachmentContent::Bytes(large.into_bytes()));
+    assert_eq!(sections_asked(&env), ["2"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_is_given_two_minutes_to_come() {
+    let env = described(&binary("BINARY"), &[("1", "0123456789")]);
+    let provider = env.open().await;
+    env.server.with(|s| {
+        s.fault = Some(("UID FETCH 1 (UID FLAGS BODY.PEEK[1]", Fault::Stall));
+    });
+    let start = tokio::time::Instant::now();
+
+    let read = provider
+        .attachment(&id("100:1:INBOX"), &attachment_id("1"), 1_000)
+        .await;
+
+    assert_eq!(read, Err(unavailable("imap_timeout")));
+    assert_eq!(start.elapsed().as_secs(), 120);
+}
+
+#[tokio::test]
+async fn a_structure_that_cannot_be_read_fails_that_mail_only() {
+    for unreadable in [
+        // Skipped by the parser as an item it does not know.
+        r#"("APPLICATION" 12)"#,
+        // Not parsed at all: the connection is in an unknown state.
+        r#"(("APPLICATION")("PDF"))"#,
+    ] {
+        let env = described(unreadable, &[]);
+        let uid = env.server.add("INBOX", &[], TODAY, &mail(2));
+        env.server
+            .describe("INBOX", uid, &binary("BINARY"), &[("1", "ok")]);
+        let provider = env.open().await;
+
+        assert_eq!(
+            provider.attachments(&id("100:1:INBOX")).await,
+            Err(MailProviderError::Failed {
+                detail: "imap_response_unreadable".into()
+            }),
+            "{unreadable}"
+        );
+        assert_eq!(
+            provider
+                .attachment(&id("100:2:INBOX"), &attachment_id("1"), 1_000)
+                .await,
+            Ok(AttachmentContent::Bytes(b"ok".to_vec())),
+            "{unreadable}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn names_are_decoded_however_the_mail_writes_them() {
+    for (params, name) in [
+        // RFC 2231: one value in a charset, and pieces without one.
+        (r#""FILENAME*" "iso-8859-1''%E9t%E9.pdf""#, Some("été.pdf")),
+        (
+            r#""FILENAME*0" "long " "FILENAME*1" "name.pdf""#,
+            Some("long name.pdf"),
+        ),
+        // RFC 2047 words.
+        (
+            r#""FILENAME" "=?iso-8859-1?q?=E9t=E9.pdf?=""#,
+            Some("été.pdf"),
+        ),
+        (r#""FILENAME" """#, None),
+    ] {
+        let structure =
+            format!(r#"("APPLICATION" "PDF" NIL NIL NIL "7BIT" 1 NIL ("ATTACHMENT" ({params})))"#);
+        let env = described(&structure, &[]);
+
+        let files = attachments_of(&env).await.unwrap();
+
+        assert_eq!(files[0].name.as_deref(), name, "{params}");
+    }
+}
+
+#[tokio::test]
+async fn an_encoding_sent_as_a_literal_is_still_decoded() {
+    for (encoding, body) in [("BASE64", "aMOp"), ("Quoted-Printable", "h=C3=A9")] {
+        let structure = format!(
+            "(\"APPLICATION\" \"PDF\" NIL NIL NIL {{{}}}\r\n{encoding} 8)",
+            encoding.len()
+        );
+        let env = described(&structure, &[("1", body)]);
+
+        let read = content_of(&env, "1", 100).await;
+
+        let expected = AttachmentContent::Bytes("hé".into());
+        assert_eq!(read, expected, "{encoding}");
+    }
+}
+
+/// `count` HTML parts, then an image with a `Content-ID`.
+fn html_parts(count: usize) -> String {
+    let html = r#"("TEXT" "HTML" NIL NIL NIL "7BIT" 9 1)"#.repeat(count);
+    let logo = r#"("IMAGE" "PNG" NIL "<logo@example.com>" NIL "BASE64" 24)"#;
+    format!(r#"({html}{logo} "MIXED")"#)
+}
+
+#[tokio::test]
+async fn a_mail_of_many_html_parts_costs_ten_reads_at_most() {
+    let env = described(&html_parts(11), &[]);
+
+    let files = attachments_of(&env).await.unwrap();
+
+    // Sections the server does not give show no image.
+    assert_eq!(files, [listed("12", None, "image/png", 18)]);
+    let first_ten: Vec<String> = (1..=10).map(|n| n.to_string()).collect();
+    assert_eq!(sections_asked(&env), first_ten);
+}
+
+#[tokio::test]
+async fn the_html_read_has_the_limit_of_the_view_in_all() {
+    let full = "a".repeat(ports::HTML_MAX_BYTES);
+    let env = described(&html_parts(2), &[("1", &full), ("2", "a")]);
+
+    attachments_of(&env).await.unwrap();
+
+    assert_eq!(sections_asked(&env), ["1"]);
+}
+
+#[tokio::test]
+async fn a_section_the_server_does_not_give_is_an_error() {
+    let env = described(&binary("BINARY"), &[]);
+    let provider = env.open().await;
+
+    let read = provider
+        .attachment(&id("100:1:INBOX"), &attachment_id("1"), 1_000)
+        .await;
+
+    assert_eq!(
+        read,
+        Err(MailProviderError::Failed {
+            detail: "imap_response_unreadable".into()
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_mail_removed_before_its_section_is_read_is_not_found() {
+    let env = described(&binary("BINARY"), &[("1", "0123456789")]);
+    let provider = env.open().await;
+    let remove = |state: &mut State| state.folder("INBOX").mails.clear();
+    env.server.with(|s| {
+        s.meanwhile = Some((
+            "UID FETCH 1 (UID FLAGS BODY.PEEK[1]".into(),
+            Box::new(remove),
+        ));
+    });
+
+    let read = provider
+        .attachment(&id("100:1:INBOX"), &attachment_id("1"), 1_000)
+        .await;
+
+    assert_eq!(read, Err(MailProviderError::NotFound));
+}
+
+/// `levels` attached mails, each inside the one before, in a mail of one
+/// part: the deepest structure for its number of levels.
+fn nested_mails(levels: usize) -> String {
+    let mut structure = r#"("TEXT" "PLAIN" NIL NIL NIL "7BIT" 1 1)"#.to_owned();
+    for _ in 0..levels {
+        structure = format!(
+            r#"("MESSAGE" "RFC822" NIL NIL NIL "7BIT" 1 (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL) {structure} 1)"#
+        );
+    }
+    structure
+}
+
+#[tokio::test]
+async fn a_structure_nested_too_deep_fails_that_mail_only() {
+    // The `FETCH` answer and the envelope of a mail take one level each.
+    let env = described(&nested_mails(30), &[]);
+    assert_eq!(attachments_of(&env).await.unwrap().len(), 1);
+
+    // A mail may nest as deep as it likes: here, deep enough to end the
+    // process if it were parsed.
+    for levels in [31, 5_000] {
+        let env = described(&nested_mails(levels), &[]);
+        let uid = env.server.add("INBOX", &[], TODAY, &mail(2));
+        env.server
+            .describe("INBOX", uid, &binary("BINARY"), &[("1", "ok")]);
+        let provider = env.open().await;
+
+        assert_eq!(
+            provider.attachments(&id("100:1:INBOX")).await,
+            Err(MailProviderError::Failed {
+                detail: "imap_response_unreadable".into()
+            }),
+            "{levels}"
+        );
+        assert_eq!(
+            provider
+                .attachment(&id("100:2:INBOX"), &attachment_id("1"), 1_000)
+                .await,
+            Ok(AttachmentContent::Bytes(b"ok".to_vec())),
+            "{levels}"
+        );
+    }
 }

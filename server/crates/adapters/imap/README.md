@@ -124,6 +124,33 @@ of the mail are searched for in its first 10,000 `cid:`. One that breaks a limit
 cannot be read, is left out; refused credentials or a mail gone fail the
 call.
 
+## Attachments
+
+`attachments` reads `BODYSTRUCTURE` and lists the parts `domain::is_file`
+takes, in the order of the mail. The identifier of a file is the number of
+its section (RFC 3501): a mail that is one part only is section `1`, and an
+attached mail is one file, not entered. A name is the `filename` of the
+disposition, else the `name` of the type, with RFC 2231 and RFC 2047
+decoded. A size is the encoded one, three quarters of it for base64; for
+quoted-printable it is marked unreliable.
+
+The HTML is read only when an image has a `Content-ID`, to tell which
+images it shows: 16 MiB in all, from 10 parts at most.
+
+`attachment` reads `BODYSTRUCTURE` again, then `BODY.PEEK[<section>]` of
+that file alone, however far it is in the mail, which stays unread. The
+identifier given is looked up in the structure and never put in a command.
+The command asks for no more bytes than the limit can take once encoded: a
+section that is cut gives `TooLarge`, never a truncated file. So does a
+base64 file close to the limit written in lines under 60 characters. The
+command has 2 minutes instead of 60 seconds.
+
+A structure the parser cannot read, or an answer whose parentheses nest
+more than 32 deep, fails that call with `imap_response_unreadable`. The
+limit protects the process: the parser is recursive, and a mail of a few
+hundred nested parts would overflow its stack. About 30 mails attached one
+inside another reach it.
+
 ## Moves
 
 - One `UID MOVE` per call. The new id comes from `COPYUID`.
