@@ -5577,16 +5577,17 @@ export interface operations {
     };
     delete_tag: {
         parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Tag key */
-                key: string;
+            query?: {
                 /**
                  * @description Key of the tag the deleted tag's mails are re-filed under; without
                  *     it they become uncategorized.
                  */
-                move_to: string | null;
+                move_to?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Tag key */
+                key: string;
             };
             cookie?: never;
         };

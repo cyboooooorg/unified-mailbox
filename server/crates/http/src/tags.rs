@@ -79,6 +79,7 @@ pub struct TagUpdateDto {
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct DeleteTagQuery {
     /// Key of the tag the deleted tag's mails are re-filed under; without
     /// it they become uncategorized.
