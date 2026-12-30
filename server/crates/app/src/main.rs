@@ -829,7 +829,9 @@ mod tests {
 
         settle().await;
         clock.advance(chrono::TimeDelta::minutes(5));
-        tokio::time::advance(LINKS_PERIOD - Duration::from_millis(1)).await;
+        // Thirty seconds, as written here: a longer period keeps the file
+        // in memory past its link.
+        tokio::time::advance(Duration::from_millis(29_999)).await;
         settle().await;
         assert!(file.upgrade().is_some());
 

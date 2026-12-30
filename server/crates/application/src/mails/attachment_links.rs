@@ -218,10 +218,11 @@ mod tests {
 
     #[test]
     fn the_oldest_file_leaves_past_a_hundred_megabytes() {
-        const HALF: usize = BYTES_MAX / 2;
+        const HALF: usize = 50_000_000;
         let store = Store::default();
         let first = store.keep(HALF, t0());
         let second = store.keep(HALF, t0());
+        assert!(store.file(&first, t0()).is_some());
         let given = store.file(&first, t0()).unwrap();
         let third = store.keep(1, t0());
         assert!(store.file(&first, t0()).is_none());
@@ -229,6 +230,16 @@ mod tests {
         assert!(store.file(&third, t0()).is_some());
         // A download under way keeps its file.
         assert_eq!(given.bytes.len(), HALF);
+    }
+
+    #[test]
+    fn as_many_old_files_leave_as_a_large_one_needs() {
+        let store = Store::default();
+        let small = [25_000_000; 4].map(|bytes| store.keep(bytes, t0()));
+        let large = store.keep(50_000_001, t0());
+        let held = small.map(|link| store.file(&link, t0()).is_some());
+        assert_eq!(held, [false, false, false, true]);
+        assert!(store.file(&large, t0()).is_some());
     }
 
     #[test]

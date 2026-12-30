@@ -245,6 +245,28 @@ async fn a_mail_too_large_to_be_read_is_told_on_both_routes() {
     assert_error(res, 413, "attachment_too_large").await;
 }
 
+/// How many entries the writes of every repository have added.
+fn audited(m: &HtmlMailbox) -> [usize; 6] {
+    [
+        m.h.accounts.audit().len(),
+        m.h.mails.audit().len(),
+        m.h.resync.audit().len(),
+        m.h.settings.audit_entries().len(),
+        m.h.tags.audit_entries().len(),
+        m.h.trusted.audit_entries().len(),
+    ]
+}
+
+#[tokio::test]
+async fn listing_linking_and_downloading_write_no_audit_entry() {
+    let m = with_files().await;
+    let before = audited(&m);
+    assert_eq!(list(&m).await.status(), 200);
+    let url = url(&m, "1").await;
+    assert_eq!(m.get(&url).await.status(), 200);
+    assert_eq!(audited(&m), before);
+}
+
 #[tokio::test]
 async fn the_list_and_the_link_require_a_bearer_token() {
     let m = with_files().await;

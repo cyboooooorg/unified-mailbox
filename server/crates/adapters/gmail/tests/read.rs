@@ -1738,6 +1738,25 @@ fn attachment(bytes: &[u8]) -> ResponseTemplate {
     )
 }
 
+/// The provider of `env` when an answer about an attachment does not end:
+/// chunks of `sent` bytes, then nothing. Its mail `m1` is only the file.
+async fn endless_attachment(env: &Env, sent: &'static [usize]) -> Arc<dyn MailProvider> {
+    let payload = named(at_part(apart("application/pdf", "a1", 4), ""), "a.pdf");
+    let message = json!({"id": "m1", "payload": payload}).to_string();
+    mount_token(&env.server).await;
+    let mut to_endless = config(&env.server);
+    to_endless.api_base = endless_server("/attachments/", sent, message);
+    GmailConnector::new(to_endless, env.clock.clone())
+        .unwrap()
+        .open(
+            AccountId::new(1),
+            credentials(),
+            Arc::new(RecordingSink::new()),
+        )
+        .await
+        .unwrap()
+}
+
 /// A mailbox whose mail `m1` has `payload`.
 async fn html_mailbox(payload: Value) -> (Env, Arc<dyn MailProvider>) {
     let env = env().await;
@@ -2419,30 +2438,52 @@ async fn attachment_past_the_most_bytes_is_too_large() {
 
 #[tokio::test]
 async fn attachment_stops_reading_past_the_cut() {
-    let max = 3_000;
-    // Four thirds of `max` as base64, and 64 KiB around it: more is sent,
-    // and the answer never ends.
-    let sent = max * 4 / 3 + 65 * 1024;
-    let payload = named(at_part(apart("application/pdf", "a1", 4), ""), "a.pdf");
-    let message = json!({"id": "m1", "payload": payload}).to_string();
-    let env = env().await;
-    mount_token(&env.server).await;
-    let mut to_endless = config(&env.server);
-    to_endless.api_base = endless_server("/attachments/", sent, message);
-    let connector = GmailConnector::new(to_endless, env.clock.clone()).unwrap();
-    let provider = connector
-        .open(
-            AccountId::new(1),
-            credentials(),
-            Arc::new(RecordingSink::new()),
-        )
-        .await
-        .unwrap();
+    // Past four thirds of `max` as base64 and 64 KiB around it, `max`
+    // being 3,000: in one chunk, or in two that are each under the cut.
+    const ONE: &[usize] = &[4_000 + 65 * 1024];
+    const TWO: &[usize] = &[40_000, 40_000];
+    for sent in [ONE, TWO] {
+        let env = env().await;
+        let provider = endless_attachment(&env, sent).await;
 
-    let read = content_of(&provider, "root", max);
-    let content = tokio::time::timeout(Duration::from_secs(5), read).await;
+        let read = content_of(&provider, "root", 3_000);
+        let content = tokio::time::timeout(Duration::from_secs(5), read).await;
 
-    assert_eq!(content.unwrap(), Ok(AttachmentContent::TooLarge));
+        assert_eq!(
+            content.unwrap(),
+            Ok(AttachmentContent::TooLarge),
+            "{sent:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_large_file_given_apart_at_exactly_the_most_bytes_is_whole() {
+    // Its base64 is 800,000 characters: far past `max` and 64 KiB.
+    let max = 600_000;
+    let bytes = vec![b'a'; max];
+    let (env, provider) = file_mailbox(apart("application/pdf", "a1", max)).await;
+    mount_any_attachment(&env.server, attachment(&bytes)).await;
+
+    let content = content_of(&provider, "root", max).await.unwrap();
+
+    assert_eq!(content, AttachmentContent::Bytes(bytes));
+}
+
+#[tokio::test]
+async fn a_part_without_data_nor_attachment_id_is_an_empty_file_or_unreadable() {
+    let bare = |size: usize| {
+        json!({"mimeType": "application/pdf", "filename": "", "headers": [],
+            "body": {"size": size}})
+    };
+    let (env, provider) = file_mailbox(bare(0)).await;
+    let content = content_of(&provider, "root", 100).await;
+    assert_eq!(content, Ok(AttachmentContent::Bytes(Vec::new())));
+    assert_eq!(attachment_requests(&env.server).await, 0);
+
+    let (_env, provider) = file_mailbox(bare(4)).await;
+    let err = content_of(&provider, "root", 100).await.unwrap_err();
+    assert!(matches!(err, MailProviderError::Failed { .. }), "{err:?}");
 }
 
 #[tokio::test]
@@ -2450,7 +2491,7 @@ async fn attachment_may_take_longer_than_another_call() {
     let env = env().await;
     mount_token(&env.server).await;
     let mut short = config(&env.server);
-    short.timeout = Duration::from_millis(200);
+    short.timeout = Duration::from_secs(2);
     let connector = GmailConnector::new(short, env.clock.clone()).unwrap();
     let provider = connector
         .open(
@@ -2462,7 +2503,7 @@ async fn attachment_may_take_longer_than_another_call() {
         .unwrap();
     let payload = named(at_part(apart("application/pdf", "a1", 4), ""), "a.pdf");
     mount_message(&env.server, "m1", &json!({"id": "m1", "payload": payload})).await;
-    let slow = attachment(b"%PDF").set_delay(Duration::from_millis(600));
+    let slow = attachment(b"%PDF").set_delay(Duration::from_secs(3));
     mount_attachment(&env.server, "a1", slow, 1).await;
 
     let content = content_of(&provider, "root", 100).await;

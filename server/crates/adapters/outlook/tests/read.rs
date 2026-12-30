@@ -1069,6 +1069,32 @@ async fn attachments_fails_on_a_mail_gone_or_refused_credentials() {
 }
 
 #[tokio::test]
+async fn attachments_of_a_mail_whose_body_is_gone_are_not_found() {
+    let (env, provider) = mailbox().await;
+    mount_files(&env, two_images()).await;
+    mount_message(&env, "m1", ResponseTemplate::new(404)).await;
+
+    assert_eq!(files_of(&provider).await, Err(MailProviderError::NotFound));
+    assert_eq!(body_requests(&env).await, 1);
+}
+
+#[tokio::test]
+async fn attachments_takes_an_empty_name_or_type_as_none() {
+    let (env, provider) = mailbox().await;
+    mount_files(
+        &env,
+        page(&[entry("fileAttachment", "a1", "", Some(""), 3)]),
+    )
+    .await;
+
+    let files = files_of(&provider).await.unwrap();
+
+    let mut expected = file("a1", "", "application/octet-stream", 3, false);
+    expected.name = None;
+    assert_eq!(files, [expected]);
+}
+
+#[tokio::test]
 async fn attachment_gives_the_bytes_as_they_are() {
     let (env, provider) = mailbox().await;
     mount_value(&env, "a1", bytes(b"%PDF-1"), 1).await;
@@ -1115,24 +1141,33 @@ async fn configured(
 
 #[tokio::test]
 async fn attachment_stops_reading_past_the_cut() {
-    let env = env().await;
-    let base = endless_server(3_001);
-    let provider = configured(&env, |config| config.api_base = base).await;
+    // One byte past `max`, or two chunks that are each under it.
+    const ONE: &[usize] = &[3_001];
+    const TWO: &[usize] = &[2_000, 2_000];
+    for sent in [ONE, TWO] {
+        let env = env().await;
+        let base = endless_server(sent);
+        let provider = configured(&env, |config| config.api_base = base).await;
 
-    let read = content_of(&provider, "a1", 3_000);
-    let content = tokio::time::timeout(Duration::from_secs(5), read).await;
+        let read = content_of(&provider, "a1", 3_000);
+        let content = tokio::time::timeout(Duration::from_secs(5), read).await;
 
-    assert_eq!(content.unwrap(), Ok(AttachmentContent::TooLarge));
+        assert_eq!(
+            content.unwrap(),
+            Ok(AttachmentContent::TooLarge),
+            "{sent:?}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn attachment_may_take_longer_than_another_call() {
     let env = env().await;
     let provider = configured(&env, |config| {
-        config.timeout = Duration::from_millis(200);
+        config.timeout = Duration::from_secs(2);
     })
     .await;
-    let slow = bytes(b"%PDF").set_delay(Duration::from_millis(600));
+    let slow = bytes(b"%PDF").set_delay(Duration::from_secs(3));
     mount_value(&env, "a1", slow, 1).await;
 
     let content = content_of(&provider, "a1", 100).await;

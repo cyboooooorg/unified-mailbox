@@ -109,10 +109,10 @@ pub async fn calls(server: &MockServer, path: &str) -> usize {
 }
 
 /// A server for what `wiremock` cannot do: an answer that does not end. A
-/// request whose path holds `endless` gets `sent` bytes of a chunked body,
-/// then nothing more; any other gets `other`. It runs until the test
+/// request whose path holds `endless` gets a chunked body of one chunk for
+/// each size of `sent`, each flushed, then nothing more; any other gets `other`. It runs until the test
 /// process exits.
-pub fn endless_server(endless: &'static str, sent: usize, other: String) -> gmail::Url {
+pub fn endless_server(endless: &'static str, sent: &'static [usize], other: String) -> gmail::Url {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -128,10 +128,14 @@ pub fn endless_server(endless: &'static str, sent: usize, other: String) -> gmai
                 if line.contains(endless) {
                     let _ = write!(
                         stream,
-                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{sent:x}\r\n"
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
                     );
-                    let _ = stream.write_all(&vec![b'a'; sent]);
-                    let _ = stream.write_all(b"\r\n");
+                    for &size in sent {
+                        let _ = write!(stream, "{size:x}\r\n");
+                        let _ = stream.write_all(&vec![b'a'; size]);
+                        let _ = stream.write_all(b"\r\n");
+                        let _ = stream.flush();
+                    }
                     // Held open until the client leaves.
                     while stream.read(&mut [0; 1024]).is_ok_and(|n| n > 0) {}
                 } else {

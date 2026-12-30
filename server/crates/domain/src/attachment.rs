@@ -400,6 +400,9 @@ mod tests {
         assert_eq!(name(a(300) + ".pdf"), a(146) + ".pdf");
         assert_eq!(name(a(300)), a(150));
         assert_eq!(name(a(146) + ".pdf"), a(146) + ".pdf");
+        // The extension an attached mail is given is kept too.
+        let mail = attachment_name(Some(&a(300)), "message/rfc822");
+        assert_eq!(mail, a(146) + ".eml");
         // Characters, not bytes.
         assert_eq!(name("é".repeat(151)), "é".repeat(150));
         // An extension of 16 characters is kept, a longer one is not.
