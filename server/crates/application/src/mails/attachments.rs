@@ -18,6 +18,8 @@ use super::mailbox::{self, MailboxError};
 use crate::Deps;
 use crate::devices::DeviceIsActive;
 
+/// The longest the list is waited for, as the formatted view.
+const LIST_TIME: Duration = Duration::from_secs(30);
 /// The longest one file is read for.
 const READ_TIME: Duration = Duration::from_secs(120);
 
@@ -90,8 +92,20 @@ struct MailFiles {
     files: Vec<MailAttachment>,
 }
 
-/// Asks the mailbox for the files of a mail; not for one known as missing.
+/// [`ask_files`], within [`LIST_TIME`].
 async fn read_files(deps: &Deps, id: MailId) -> Result<MailFiles, AttachmentError> {
+    let asking = pin!(ask_files(deps, id));
+    match select(asking, deps.sleeper.sleep(LIST_TIME)).await {
+        Either::Left((files, _)) => files,
+        Either::Right(_) => {
+            tracing::warn!(mail = %id, "the files of a mail took too long to be listed");
+            Err(AttachmentError::Unavailable)
+        }
+    }
+}
+
+/// Asks the mailbox for the files of a mail; not for one known as missing.
+async fn ask_files(deps: &Deps, id: MailId) -> Result<MailFiles, AttachmentError> {
     let opened = GetMail::new(deps.clone()).execute(id).await?;
     let opened = opened.ok_or(AttachmentError::NotFound)?;
     if opened.detail.mail.gone {
@@ -692,6 +706,20 @@ mod tests {
         assert_eq!(sleeper.slept(), [Duration::from_secs(120); 3]);
         r.f.provider.attachment_hangs(false);
         r.prepare("2", false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_list_past_thirty_seconds_is_given_up() {
+        let mut r = reader().await;
+        let sleeper = RecordingSleeper::new();
+        r.f.deps.sleeper = sleeper.clone();
+        r.f.provider.attachments_hang();
+        let listed = ListAttachments::new(r.f.deps.clone()).execute(r.id).await;
+        assert!(matches!(listed, Err(AttachmentError::Unavailable)));
+        let prepared = r.prepare("2", false).await;
+        assert!(matches!(prepared, Err(AttachmentError::Unavailable)));
+        assert_eq!(sleeper.slept(), [Duration::from_secs(30); 2]);
+        assert_eq!(r.contents_asked(), 0);
     }
 
     #[tokio::test]

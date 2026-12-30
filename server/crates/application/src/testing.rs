@@ -2574,6 +2574,8 @@ struct MailState {
     html_hangs: bool,
     /// The files of a mail and their bytes, by provider id.
     attachments: std::collections::HashMap<String, Vec<(ports::ListedAttachment, Vec<u8>)>>,
+    /// `attachments` never answers.
+    attachments_hang: bool,
     /// `attachment` never answers.
     attachment_hangs: bool,
     /// Files listed whose content is gone.
@@ -2763,6 +2765,11 @@ impl FakeMailProvider {
     pub fn lose_content(&self, attachment: &str) {
         let mut state = self.0.lock().unwrap();
         state.lost_contents.insert(attachment.to_owned());
+    }
+
+    /// From now on `attachments` never answers.
+    pub fn attachments_hang(&self) {
+        self.0.lock().unwrap().attachments_hang = true;
     }
 
     /// From now on `attachment` never answers, or answers again.
@@ -2989,8 +2996,15 @@ impl ports::MailProvider for FakeMailProvider {
         &self,
         id: &ProviderMailId,
     ) -> Result<Vec<ports::ListedAttachment>, ports::MailProviderError> {
+        let hangs = {
+            let mut state = self.0.lock().unwrap();
+            state.enter(format!("attachments {}", id.as_str()))?;
+            state.attachments_hang
+        };
+        if hangs {
+            std::future::pending::<()>().await;
+        }
         let mut state = self.0.lock().unwrap();
-        state.enter(format!("attachments {}", id.as_str()))?;
         state.find(id)?;
         let files = state.attachments.get(id.as_str()).into_iter().flatten();
         Ok(files.map(|(listed, _)| listed.clone()).collect())
