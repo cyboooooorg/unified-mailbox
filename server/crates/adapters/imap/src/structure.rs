@@ -176,9 +176,11 @@ fn walk_message(part: MessagePart<'_>, section: &str, in_digest: bool, parts: &m
         None if in_digest || part.is_message() => "message/rfc822".into(),
         None => "text/plain".into(),
     };
+    // Only an attached mail is decoded to be named.
     let name = part.attachment_name().and_then(printable).or_else(|| {
-        let body = part.decoded();
-        (mime == "message/rfc822").then(|| subject(&body)).flatten()
+        (mime == "message/rfc822")
+            .then(|| subject(&part.decoded()))
+            .flatten()
     });
     let range = part.offset_body() as usize..part.offset_end() as usize;
     parts.push(Part {

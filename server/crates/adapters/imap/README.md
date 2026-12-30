@@ -136,7 +136,9 @@ the body as written, three quarters of it for base64; for quoted-printable
 it is marked unreliable.
 
 The HTML is read only when an image has a `Content-ID`, to tell which
-images it shows: 16 MiB in all, from 10 parts at most.
+images it shows: 16 MiB in all, from 10 parts at most. When the server
+refuses that read or its answer cannot be read, the images are listed as
+files; a lost connection still fails the call.
 
 `attachment` reads `BODYSTRUCTURE` again, then `BODY.PEEK[<section>]` of
 that file alone, however far it is in the mail, which stays unread. The
@@ -156,14 +158,20 @@ names and rules. Any other server whose structure cannot be read gets the
 same treatment, on a new connection when the answer was not parsed.
 
 A message is read up to the largest file in base64 plus 4 MiB, about 73 MB.
-A longer one fails with `imap_message_too_large`: none of its files can be
-listed or read. The parser does not recurse and stops at 64 levels: a file
-nested deeper is not listed.
+A longer one fails with `TooLarge`: none of its files can be listed or
+read. At most two such messages are held at once, for all the accounts: a
+third call waits, without its connection, until one ends. The parser does
+not recurse and stops at 64 levels: a file nested deeper is not listed.
 
 An answer whose parentheses nest more than 32 deep is refused before it is
 parsed, and the message is read instead. The limit protects the process: the
 `BODYSTRUCTURE` parser is recursive, and a mail of a few hundred nested
-parts would overflow its stack.
+parts would overflow its stack. A `{5}` in the text of a status answer or
+of a continuation request is not taken for a literal, as the parser reads
+it there as text, and an answer with `[BADCHARSET` is refused. The limit
+is meant for what a mail can put in an answer, not for a server that writes
+invalid answers on purpose: the parser skips an attribute it cannot read
+without heeding quotes or literals, and the limit does not follow it there.
 
 ## Moves
 
@@ -248,7 +256,7 @@ dropped first, because a sender can write some of them.
 | the key finds nothing, in a mailbox made anew | `Failed` (`imap_folder_renumbered`) |
 | Bridge gives no id for the mail to label | `Failed` (`imap_internal_id_missing`) |
 | no `UIDVALIDITY` | `Failed` (`imap_uidvalidity_missing`) |
-| a message too long to take its files from | `Failed` (`imap_message_too_large`) |
+| a message too long to take its files from | `TooLarge` |
 | a `Message-ID` that cannot be searched | `Failed` (`imap_key_unsearchable`) |
 | stored settings unreadable | `Reconnect` (`imap_credentials_unreadable`) |
 | mail or folder gone, `UIDVALIDITY` changed | `NotFound` |

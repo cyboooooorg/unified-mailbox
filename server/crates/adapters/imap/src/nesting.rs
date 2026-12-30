@@ -28,7 +28,16 @@ struct Nesting {
     brace: Option<usize>,
     /// A literal announced by what the line holds last.
     announced: Option<usize>,
+    /// The word of the answer being read, its first bytes.
+    word: Vec<u8>,
+    /// How many words of the answer came before it.
+    words: usize,
+    /// The answer ends with free text, where braces announce nothing.
+    free_text: bool,
 }
+
+/// The longest word told apart, `[BADCHARSET`, and one byte more.
+const WORD: usize = 12;
 
 impl Nesting {
     /// Reads what comes next. `false` past the limit.
@@ -41,13 +50,20 @@ impl Nesting {
                 continue;
             }
             bytes = rest;
+            if !self.read_word(byte) {
+                return false;
+            }
             match byte {
                 b'\r' => {}
                 // A line ends what it opened, unless a literal goes on.
                 b'\n' => {
-                    match self.announced.take() {
+                    match self.announced.take().filter(|_| !self.free_text) {
                         Some(size) => self.literal = size,
-                        None => self.depth = 0,
+                        // The answer ends here.
+                        None => {
+                            (self.depth, self.words, self.free_text) = (0, 0, false);
+                            self.word.clear();
+                        }
                     }
                     (self.quoted, self.escaped, self.brace) = (false, false, None);
                 }
@@ -76,6 +92,39 @@ impl Nesting {
                 }
             }
         }
+        true
+    }
+
+    /// Tells from the first words of an answer whether free text ends it:
+    /// that of a status, or of a continuation request. imap-proto reads a
+    /// `{5}` there as it is written. `false` for an answer to refuse.
+    fn read_word(&mut self, byte: u8) -> bool {
+        if self.words > 2 {
+            return true;
+        }
+        if !matches!(byte, b' ' | b'\r' | b'\n') {
+            if self.word.len() < WORD {
+                self.word.push(byte);
+            }
+            // A continuation request may have no space.
+            self.free_text |= self.words == 0 && self.word == b"+";
+            return true;
+        }
+        let is = |status: &str| self.word.eq_ignore_ascii_case(status.as_bytes());
+        match self.words {
+            1 => self.free_text |= ["OK", "NO", "BAD", "BYE", "PREAUTH"].into_iter().any(is),
+            // The only code of a status that may hold a literal. No command
+            // names a charset, so no server has a reason to send it.
+            2 if self.free_text => {
+                let code = self.word.get(..11);
+                if code.is_some_and(|code| code.eq_ignore_ascii_case(b"[BADCHARSET")) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        self.word.clear();
+        self.words += 1;
         true
     }
 }
@@ -165,6 +214,52 @@ mod tests {
         // Past the string, they count again.
         assert!(!passes(&[&format!("(\"a\\\\\" {text}")]));
         assert!(!passes(&[&format!("({{1}}\r\n\"{text}")]));
+    }
+
+    #[test]
+    fn a_status_line_announces_no_literal() {
+        let deep = open(MAX_DEPTH + 1);
+        for start in [
+            "* OK x",
+            "* ok",
+            "* NO [ALERT]",
+            "* BAD",
+            "* BYE",
+            "* PREAUTH",
+            "A0001 OK",
+            "A0001 no",
+            "A0001 BAD",
+            "+",
+            "+ go",
+        ] {
+            let line = format!("{start} {{99999}}\r\n");
+            assert!(!passes(&[&line, &deep]), "{start}");
+        }
+        // Without its space, as some servers write it.
+        assert!(!passes(&["+{99999}\r\n", &deep]));
+        // Told apart however the answer is cut.
+        assert!(!passes(&["* O", "K {9", "9999}\r", "\n", &deep]));
+        // Other lines still do, also those with such a word further on.
+        for start in [
+            "* 1 FETCH (BODY[]",
+            "* LIST () \"/\"",
+            "* OKAY",
+            "A0001 x OK",
+        ] {
+            let line = format!("{start} {{{}}}\r\n{deep}", deep.len());
+            assert!(passes(&[&line]), "{start}");
+        }
+        // The line after a literal is the same answer, not a status.
+        let line = format!("* 1 FETCH (A {{2}}\r\nab NO {{{}}}\r\n{deep}", deep.len());
+        assert!(passes(&[&line]));
+    }
+
+    #[test]
+    fn a_bad_charset_answer_is_refused() {
+        // Its list may hold a literal on a status line. No command of the
+        // adapter names a charset.
+        assert!(!passes(&["* OK [BADCHARSET ({2}\r\nab)] x\r\n"]));
+        assert!(!passes(&["A0001 NO [badcharset] x\r\n"]));
     }
 
     #[test]

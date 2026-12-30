@@ -770,7 +770,12 @@ mod tests {
                     .await
                     .unwrap();
                 if answer.starts_with("OK") {
-                    let _ = acceptor.accept(tcp.into_inner()).await;
+                    if let Ok(mut tls) = acceptor.accept(tcp.into_inner()).await {
+                        // Far deeper than an answer may nest.
+                        let deep = format!("* 1 FETCH {}\r\n", "(".repeat(40));
+                        let _ = tls.write_all(deep.as_bytes()).await;
+                        let _ = tls.flush().await;
+                    }
                     break;
                 }
                 line.clear();
@@ -802,6 +807,17 @@ mod tests {
             assert_eq!(greeted.bridge, bridge);
             assert_eq!(seen.await.unwrap(), ["STARTTLS"]);
         }
+    }
+
+    #[tokio::test]
+    async fn after_starttls_a_deep_answer_is_refused() {
+        let (settings, _) = starttls(BRIDGE, "OK go").await;
+        let mut greeted = Network.dial(&settings).await.expect("a connection");
+
+        let read = greeted.client.read_response().await;
+
+        let error = read.expect_err("a refusal");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[tokio::test]
