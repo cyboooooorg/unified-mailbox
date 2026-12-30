@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { withoutBidi } from './bidi';
+import { isolated, withoutBidi } from './bidi';
 
 describe('withoutBidi', () => {
 	it.each([
@@ -17,4 +17,8 @@ describe('withoutBidi', () => {
 	it('takes what is absent for empty', () => {
 		expect([withoutBidi(null), withoutBidi(undefined)]).toEqual(['', '']);
 	});
+});
+
+it('keeps a name apart in a sentence, without its own controls', () => {
+	expect(isolated('a\u202eb')).toBe('\u2068ab\u2069');
 });

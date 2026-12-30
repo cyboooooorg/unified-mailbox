@@ -531,6 +531,7 @@
 	"attachments_dangerous_mail": "Ce mail semble dangereux.",
 	"attachments_too_large": "Trop volumineux pour être téléchargé ici (plus de 50 Mo) : ouvrez-le dans sa boîte mail.",
 	"attachments_cloud_link": "Lien vers un fichier conservé ailleurs : ouvrez-le dans sa boîte mail.",
+	"attachments_listing": "Lecture des pièces jointes…",
 	"attachments_failed": "Les pièces jointes n'ont pas pu être listées.",
 	"attachments_mail_too_large": "Ce mail est trop volumineux pour que ses pièces jointes soient listées ici : ouvrez-le dans sa boîte mail.",
 	"attachments_confirm_title": "Télécharger {name} ?",

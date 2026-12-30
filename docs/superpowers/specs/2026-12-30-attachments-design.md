@@ -223,11 +223,12 @@ Between the facts of the mail and the row of tools above its text:
 - The list is asked for when the mail opens, beside the view: neither waits
   for the other. Nothing shows while it loads, nor for a mail without
   attachments. When it comes after the text and the reader has scrolled, the
-  text does not move under their eyes: the browsers see to it (scroll
-  anchoring).
+  text does not move under their eyes.
 - A mail known as gone is not asked for.
 - The whole name shows, on several lines if needed: the extension is never cut.
-- The warning is an icon and words, never a colour alone.
+- The warning is an icon and words, never a colour alone. It shows too on a
+  file that cannot be downloaded here, before the reason. A cloud link shows no
+  size: the mail only knows that of the link.
 - "Download" reads "Preparing…" until the link comes, then the browser takes
   over. A failure says why in the app, and the button comes back.
 - A file with a warning opens a dialog first: its name, the reason, "Only open

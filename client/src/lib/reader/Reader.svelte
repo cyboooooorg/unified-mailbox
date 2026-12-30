@@ -136,14 +136,12 @@
 	});
 	onDestroy(() => cancel?.());
 
-	const asked = $derived(
-		facts && !reader.gone ? { id: facts.id, formatted: facts.formatted } : null
-	);
 	$effect(() => {
-		const mail = asked;
-		untrack(() => attachments.follow(mail));
+		const id = reader.id;
+		const may = facts && !reader.gone ? reader.formatted : null;
+		untrack(() => attachments.follow(id, may));
 	});
-	onDestroy(() => attachments.follow(null));
+	onDestroy(() => attachments.follow(null, null));
 
 	async function loadImages() {
 		if (!(await reader.loadImages())) messages.show(m.reader_images_failed());

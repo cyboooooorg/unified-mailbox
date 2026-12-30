@@ -25,6 +25,8 @@ type ViewStatus = 'none' | 'waiting' | 'done' | 'refused' | 'failed' | 'missing'
 export function createReader(deps: ReaderDeps) {
 	let id = $state<number | null>(null);
 	let facts = $state.raw<Facts | null>(null);
+	/** What the server last said, not what a correction shows before it is stored. */
+	let formatted = $state<boolean | null>(null);
 	let missing = $state(false);
 	let failed = $state(false);
 	let view = $state.raw<View | null>(null);
@@ -79,6 +81,7 @@ export function createReader(deps: ReaderDeps) {
 			return;
 		}
 		facts = answer;
+		formatted = answer.formatted;
 		// Flagged or moved to junk meanwhile: the document leaves at once.
 		if (!answer.formatted || answer.is_phishing) hideDocument();
 		schedule();
@@ -140,6 +143,7 @@ export function createReader(deps: ReaderDeps) {
 			delayed = id !== null;
 			id = next;
 			facts = null;
+			formatted = null;
 			missing = failed = plain = wantImages = false;
 			dropView();
 			openedAt = deps.now();
@@ -216,6 +220,10 @@ export function createReader(deps: ReaderDeps) {
 		},
 		get facts() {
 			return facts;
+		},
+		/** `null` before the server answers. */
+		get formatted() {
+			return formatted;
 		},
 		get state(): 'closed' | 'loading' | 'ready' | 'missing' | 'failed' {
 			if (id === null) return 'closed';

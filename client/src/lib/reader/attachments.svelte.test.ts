@@ -22,7 +22,6 @@ const fetchList = vi.fn<AttachmentsDeps['fetchList']>();
 const prepare = vi.fn<AttachmentsDeps['prepare']>();
 const save = vi.fn<AttachmentsDeps['save']>();
 const make = () => createAttachments({ fetchList, prepare, save });
-const mail = (id: number, formatted = true) => ({ id, formatted });
 
 beforeEach(() => {
 	vi.useFakeTimers();
@@ -35,31 +34,63 @@ afterEach(() => vi.useRealTimers());
 describe('the list', () => {
 	it('is asked for at once for the first mail, and once', async () => {
 		const attachments = make();
-		attachments.follow(mail(1));
-		attachments.follow(mail(1));
+		attachments.follow(1, true);
+		attachments.follow(1, true);
 		expect(fetchList.mock.calls).toEqual([[1]]);
 		await settled();
 		expect(attachments.files).toEqual([file()]);
 	});
 
-	it('reads no mailbox for the mails passed over', async () => {
+	it('waits for the server to know the mail', async () => {
 		const attachments = make();
-		attachments.follow(mail(1));
-		attachments.follow(mail(2));
-		await vi.advanceTimersByTimeAsync(299);
-		attachments.follow(mail(3));
-		await vi.advanceTimersByTimeAsync(299);
+		attachments.follow(1, null);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(fetchList).not.toHaveBeenCalled();
+		attachments.follow(1, true);
+		expect(fetchList.mock.calls).toEqual([[1]]);
+	});
+
+	it('reads no mailbox for the mails passed over, whose facts come one by one', async () => {
+		const attachments = make();
+		attachments.follow(1, true);
+		attachments.follow(2, null);
+		await vi.advanceTimersByTimeAsync(100);
+		attachments.follow(2, true);
+		await vi.advanceTimersByTimeAsync(199);
+		attachments.follow(3, null);
+		await vi.advanceTimersByTimeAsync(100);
+		attachments.follow(3, true);
+		await vi.advanceTimersByTimeAsync(199);
 		expect(fetchList.mock.calls).toEqual([[1]]);
 		await vi.advanceTimersByTimeAsync(1);
 		expect(fetchList.mock.calls).toEqual([[1], [3]]);
+	});
+
+	it('of a mail left for another is dropped', async () => {
+		const first = later<Attachment[]>();
+		fetchList.mockReturnValueOnce(first.promise);
+		const attachments = make();
+		attachments.follow(1, true);
+		attachments.follow(2, null);
+		first.settle([file()]);
+		await settled();
+		expect(attachments.files).toEqual([]);
+	});
+
+	it('leaves with a mail that its mailbox lost', async () => {
+		const attachments = make();
+		attachments.follow(1, true);
+		await settled();
+		attachments.follow(1, null);
+		expect(attachments.files).toEqual([]);
 	});
 
 	it('of a mail closed since is dropped', async () => {
 		const first = later<Attachment[]>();
 		fetchList.mockReturnValueOnce(first.promise);
 		const attachments = make();
-		attachments.follow(mail(1));
-		attachments.follow(null);
+		attachments.follow(1, true);
+		attachments.follow(null, null);
 		first.settle([file()]);
 		await settled();
 		expect(attachments.files).toEqual([]);
@@ -67,10 +98,10 @@ describe('the list', () => {
 
 	it('is asked for again when the mail turns dangerous, and stays meanwhile', async () => {
 		const attachments = make();
-		attachments.follow(mail(1));
+		attachments.follow(1, true);
 		await settled();
 		fetchList.mockResolvedValue([file({ warning: 'dangerous_mail' })]);
-		attachments.follow(mail(1, false));
+		attachments.follow(1, false);
 		expect(attachments.files).toEqual([file()]);
 		await settled();
 		expect(attachments.files[0].warning).toBe('dangerous_mail');
@@ -83,7 +114,7 @@ describe('the list', () => {
 	] as const)('tells a failure: %s', async (answer, failure) => {
 		fetchList.mockResolvedValue(answer);
 		const attachments = make();
-		attachments.follow(mail(1));
+		attachments.follow(1, true);
 		await settled();
 		expect(attachments.failure).toBe(failure);
 	});
@@ -91,14 +122,16 @@ describe('the list', () => {
 	it('is asked for again on request, after a failure only', async () => {
 		fetchList.mockRejectedValueOnce(new Error('offline'));
 		const attachments = make();
-		attachments.follow(mail(1));
+		attachments.follow(1, true);
 		await settled();
 		expect(attachments.failure).toBe('failed');
-		attachments.retry();
-		attachments.retry();
+		void attachments.retry();
+		void attachments.retry();
+		expect([attachments.failure, attachments.retrying]).toEqual(['failed', true]);
 		await settled();
+		expect(attachments.retrying).toBe(false);
 		expect([attachments.failure, attachments.files]).toEqual([null, [file()]]);
-		attachments.retry();
+		void attachments.retry();
 		expect(fetchList).toHaveBeenCalledTimes(2);
 	});
 });
@@ -106,7 +139,7 @@ describe('the list', () => {
 describe('a download', () => {
 	async function opened() {
 		const attachments = make();
-		attachments.follow(mail(1));
+		attachments.follow(1, true);
 		await settled();
 		return attachments;
 	}
@@ -115,10 +148,10 @@ describe('a download', () => {
 		const link = later<{ url: string }>();
 		prepare.mockReturnValue(link.promise);
 		const attachments = await opened();
-		const end = attachments.download(file(), false);
+		const end = attachments.download('1', false);
 		expect(attachments.preparing('1')).toBe(true);
 		// A second press asks nothing more.
-		await expect(attachments.download(file(), false)).resolves.toBeNull();
+		await expect(attachments.download('1', false)).resolves.toBeNull();
 		expect(prepare.mock.calls).toEqual([[1, '1', false]]);
 		link.settle({ url: '/invented' });
 		await expect(end).resolves.toBeNull();
@@ -129,28 +162,41 @@ describe('a download', () => {
 	it('says why it failed, and can be asked for again', async () => {
 		prepare.mockResolvedValueOnce({ error: 'An invented reason.' });
 		const attachments = await opened();
-		await expect(attachments.download(file(), false)).resolves.toEqual({
+		await expect(attachments.download('1', false)).resolves.toEqual({
 			error: 'An invented reason.'
 		});
 		expect(save).not.toHaveBeenCalled();
-		await attachments.download(file(), false);
+		await attachments.download('1', false);
 		expect(save).toHaveBeenCalledOnce();
 	});
 
 	it('that the server wants confirmed gets a warning', async () => {
 		prepare.mockResolvedValueOnce('confirm');
 		const attachments = await opened();
-		await expect(attachments.download(file(), false)).resolves.toBe('confirm');
+		await expect(attachments.download('1', false)).resolves.toBe('confirm');
 		expect(attachments.files[0].warning).toBe('dangerous_mail');
 		expect(attachments.preparing('1')).toBe(false);
+	});
+
+	it('is not saved when the mail turned dangerous meanwhile: it is asked about', async () => {
+		const link = later<{ url: string }>();
+		prepare.mockReturnValue(link.promise);
+		const attachments = await opened();
+		const end = attachments.download('1', true);
+		fetchList.mockResolvedValue([file({ warning: 'dangerous_mail' })]);
+		attachments.follow(1, false);
+		link.settle({ url: '/invented' });
+		await expect(end).resolves.toBe('confirm');
+		expect(save).not.toHaveBeenCalled();
+		expect(attachments.files[0].warning).toBe('dangerous_mail');
 	});
 
 	it('of another mail than the one on screen is not saved', async () => {
 		const link = later<{ url: string }>();
 		prepare.mockReturnValue(link.promise);
 		const attachments = await opened();
-		const end = attachments.download(file(), false);
-		attachments.follow(mail(2));
+		const end = attachments.download('1', false);
+		attachments.follow(2, true);
 		expect(attachments.preparing('1')).toBe(false);
 		link.settle({ url: '/invented' });
 		await expect(end).resolves.toBeNull();

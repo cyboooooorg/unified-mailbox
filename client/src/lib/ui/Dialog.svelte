@@ -56,6 +56,7 @@
 		z-index: 20;
 		inset: 0;
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
 		gap: 1rem;
 		width: min(28rem, 100% - 2rem);
 		height: fit-content;
@@ -66,6 +67,7 @@
 		border-radius: var(--radius-large);
 		background: var(--bg);
 		box-shadow: var(--shadow);
+		overflow-wrap: anywhere;
 		overscroll-behavior: contain;
 	}
 	.actions {

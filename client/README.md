@@ -335,8 +335,9 @@ navigation.
   clicked link that the list does not hold (it stops at 200) shows apart, at the
   top.
 - **Attachments** (`AttachmentList.svelte`, `attachments.svelte.ts`) are asked
-  for beside the view, 300 ms later too after another mail, and again when the
-  mail turns dangerous. "Download" asks the server for a temporary address and
+  for beside the view, 300 ms later too after another mail, and again once the
+  server (`reader.formatted`, not a correction still on its way) says that the
+  mail turned dangerous. "Download" asks the server for a temporary address and
   lets the browser save it, through a link with `download`: a refused address is
   a failed download, not a page in place of the app. A file with a warning opens
   a dialog first; the server refuses it without the user's answer, also when the

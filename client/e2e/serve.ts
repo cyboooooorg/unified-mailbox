@@ -165,6 +165,7 @@ export async function serve(
 	options: { csp?: string } = {}
 ): Promise<{
 	url: string;
+	refused(token: string): boolean;
 	fail(now: boolean): void;
 	arrive(subject: string): void;
 	publish(event: Schemas['EventDto']): void;
@@ -239,6 +240,7 @@ export async function serve(
 	const views = new Map<string, number>();
 	const given = new Map<number, { token: string; until: number }>();
 	const byId = (id: number) => mails.find((one) => one.id === id);
+	const refused = new Set<string>();
 	const pictures = [png(120, 40, [59, 76, 200]), png(528, 220, [190, 205, 225])];
 	const inbox: Record<string, (body: unknown, query: URLSearchParams) => [number, unknown]> = {
 		'GET /api/v1/mails': (_, query) => [200, mailPage(mails, query)],
@@ -319,14 +321,19 @@ export async function serve(
 		if (path === '/api/v1/attachments/download') {
 			const [mail, file] = (searchParams.get('t') ?? '').split('-');
 			const found = FILES[Number(mail)]?.find((one) => one.id === file);
-			if (!found) response.writeHead(404).end();
-			else {
+			if (!found) {
+				refused.add(searchParams.get('t') ?? '');
+				response.writeHead(404).end();
+			} else {
 				response
 					.writeHead(200, {
 						'content-type': 'application/octet-stream',
 						'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(found.name)}`,
 						'content-security-policy': "default-src 'none'; sandbox",
 						'x-content-type-options': 'nosniff',
+						'content-length': found.bytes.length,
+						'referrer-policy': 'no-referrer',
+						'cross-origin-resource-policy': 'same-origin',
 						'cache-control': 'no-store'
 					})
 					.end(found.bytes);
@@ -409,7 +416,11 @@ export async function serve(
 					const asked = JSON.parse(body) as Schemas['NewAttachmentLinkDto'];
 					const file = FILES[Number(linked[1])]?.find((one) => one.id === asked.attachment_id);
 					if (!file) json(response, 404, { error: { code: 'attachment_not_found' } });
-					else if (file.warning && !asked.confirmed) {
+					else if (file.download !== 'yes') {
+						const large = file.download === 'too_large';
+						const code = large ? 'attachment_too_large' : 'attachment_not_downloadable';
+						json(response, large ? 413 : 409, { error: { code } });
+					} else if (file.warning && !asked.confirmed) {
 						json(response, 409, { error: { code: 'confirmation_required' } });
 					} else {
 						json(response, 200, {
@@ -485,6 +496,8 @@ export async function serve(
 		fail: (now: boolean) => {
 			failing = now;
 		},
+		/** Whether the address of a file with this token was asked for, and gave nothing. */
+		refused: (token: string) => refused.has(token),
 		/** A mail arrives, newer than the others. */
 		arrive: (subject: string) => {
 			const id = Math.max(...mails.map((mail) => mail.id)) + 1;

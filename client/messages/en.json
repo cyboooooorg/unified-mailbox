@@ -531,6 +531,7 @@
 	"attachments_dangerous_mail": "This mail looks dangerous.",
 	"attachments_too_large": "Too large to be downloaded here (over 50 MB): open it in its mailbox.",
 	"attachments_cloud_link": "A link to a file kept elsewhere: open it in its mailbox.",
+	"attachments_listing": "Listing the attachments…",
 	"attachments_failed": "The attachments could not be listed.",
 	"attachments_mail_too_large": "This mail is too large for its attachments to be listed here: open it in its mailbox.",
 	"attachments_confirm_title": "Download {name}?",
