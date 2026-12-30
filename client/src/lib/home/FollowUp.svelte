@@ -17,19 +17,23 @@
 		/** The list, with that mail open or none. */
 		href: (mail: number | null) => string;
 		onsettle: (mail: Mail) => void;
+		/** The last mail shown has left, and the focus with it. */
+		onempty: () => void;
 	}
 
-	let { title, count, mails, now, href, onsettle }: Props = $props();
+	let { title, count, mails, now, href, onsettle, onempty }: Props = $props();
 
 	const id = $props.id();
 	let list = $state<HTMLElement>();
 
 	async function settle(mail: Mail, at: number) {
+		const left = onempty;
 		onsettle(mail);
 		await tick();
 		// The button left with its mail: the next one takes the focus.
 		const buttons = list?.querySelectorAll('button');
 		if (buttons?.length) buttons[Math.min(at, buttons.length - 1)].focus();
+		else left();
 	}
 </script>
 

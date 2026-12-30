@@ -1737,6 +1737,62 @@ describe('settling', () => {
 		expect(list.total).toBe(1);
 	});
 
+	it('leaves the list of the mails that wait', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValue(some(mail(2, { waiting: true }), mail(1, { waiting: true })));
+		await list.open(() => ({ waiting: true }));
+		await list.settle([{ id: 2, state: 'waiting' }], true);
+		expect(ids()).toEqual([1]);
+		expect(list.total).toBe(1);
+	});
+
+	it('is taken back once the first request is answered, not before', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValue(some(mail(2, { to_reply: true })));
+		await list.open(() => ({}));
+		const answer = deferred<number[]>();
+		deps.settle.mockReturnValueOnce(answer.promise);
+		const first = list.settle([reply(2)], true);
+		const back = list.settle(
+			[reply(2)],
+			false,
+			first.then(({ changed }) => changed)
+		);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(deps.settle).toHaveBeenCalledTimes(1);
+		answer.resolve([2]);
+		await back;
+		expect(deps.settle.mock.calls).toEqual([
+			[[2], true],
+			[[2], false]
+		]);
+		expect(list.items[0].to_reply).toBe(true);
+	});
+
+	it('never overtakes an earlier request', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValue(some(mail(2, { to_reply: true })));
+		await list.open(() => ({}));
+		const answer = deferred<number[]>();
+		deps.settle.mockReturnValueOnce(answer.promise);
+		const first = list.settle([reply(2)], true);
+		const second = list.settle([reply(2)], false);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(deps.settle).toHaveBeenCalledTimes(1);
+		answer.resolve([2]);
+		await Promise.all([first, second]);
+		expect(deps.settle).toHaveBeenLastCalledWith([2], false);
+	});
+
+	it('says which mails may have changed when no answer came', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValue(some(mail(2, { to_reply: true })));
+		await list.open(() => ({}));
+		deps.settle.mockRejectedValueOnce(new TypeError());
+		const end = await list.settle([reply(2)], true);
+		expect(end).toEqual({ changed: [], failed: 1, lost: [2], others: [] });
+	});
+
 	it('comes back when the server refuses', async () => {
 		const { deps, list } = setup();
 		deps.fetchPage.mockResolvedValue(some(mail(2, { to_reply: true })));
@@ -1753,6 +1809,9 @@ describe('settling', () => {
 		deps.settle.mockResolvedValueOnce([2]).mockResolvedValueOnce(null);
 		const back = await list.settle([reply(2)], false, Promise.resolve([2, 1]));
 		expect(back).toMatchObject({ changed: [2], failed: 1 });
+		deps.settle.mockResolvedValueOnce([2]).mockRejectedValueOnce(new TypeError());
+		const lost = await list.settle([reply(2)], false, Promise.resolve([2, 1]));
+		expect(lost).toMatchObject({ changed: [2], failed: 1 });
 	});
 
 	it('drops a mail that leaves the inbox from those to reply, wherever they are asked for', async () => {

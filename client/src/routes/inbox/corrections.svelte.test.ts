@@ -1040,6 +1040,53 @@ describe('to reply and waiting', () => {
 		await expect.element(reader().getByText('This mail waits for your reply.')).toBeVisible();
 	});
 
+	it('undone after a lost answer, are taken back all the same', async () => {
+		follow(1000, 'to_reply');
+		await reading(1000);
+		broken = 'applied';
+		held = [];
+		await reader().getByRole('button', { name: 'Handled' }).click();
+		await vi.waitFor(() => expect(held).toHaveLength(1));
+		messages.undo();
+		broken = null;
+		held[0]();
+		held = null;
+		await vi.waitFor(() => expect(sent).toEqual([settled([1000], true), settled([1000], false)]));
+		await vi.waitFor(() => expect(mails[0].to_reply).toBe(true));
+	});
+
+	it('keep the selection when the key finds none in it, and ignore a key held down', async () => {
+		follow(998, 'to_reply');
+		app.arrive('');
+		const screen = await render(Page);
+		await expect.element(row(2)).toBeVisible();
+		rows()[2].focus();
+		const heldDown = () =>
+			new KeyboardEvent('keydown', { key: 'd', repeat: true, bubbles: true, cancelable: true });
+		rows()[2].dispatchEvent(heldDown());
+		await screen.getByRole('button', { name: 'Select' }).click();
+		for (const at of [0, 1]) await row(at).click();
+		rows()[0].focus();
+		await press('d');
+		await expect.element(screen.getByRole('toolbar')).toBeVisible();
+		expect(sent).toEqual([]);
+	});
+
+	it('are settled by the key in an open mail that the list does not show', async () => {
+		follow(996, 'to_reply');
+		await reading(996, '?is=unread');
+		const button = reader().getByRole('button', { name: 'Handled' });
+		(button.element() as HTMLElement).focus();
+		button
+			.element()
+			.dispatchEvent(
+				new KeyboardEvent('keydown', { key: 'd', repeat: true, bubbles: true, cancelable: true })
+			);
+		expect(sent).toEqual([]);
+		await press('d');
+		await vi.waitFor(() => expect(sent).toEqual([settled([996], true)]));
+	});
+
 	it('are filters of the panel, one at a time', async () => {
 		app.arrive('');
 		const screen = await render(Page);

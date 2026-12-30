@@ -30,6 +30,7 @@
 	let { data: loaded, failed, now, onretry }: Props = $props();
 
 	const settling = createSettling(settle);
+	let heading = $state<HTMLElement>();
 	const data = $derived(
 		loaded && {
 			...loaded,
@@ -203,7 +204,7 @@
 	{/if}
 
 	{#if sentence.kind === 'attention' && filters.attention}
-		<h1>
+		<h1 tabindex="-1" bind:this={heading}>
 			{around[0]}<a href={inbox(filters.attention)}>
 				<mark>{mails(attention.total)}</mark>
 			</a>{around[1]}
@@ -222,7 +223,7 @@
 			</a>
 		{/if}
 	{:else}
-		<h1>{say(sentence)}</h1>
+		<h1 tabindex="-1" bind:this={heading}>{say(sentence)}</h1>
 		{#if sentence.kind === 'no_account'}
 			<a class="row all" href="/settings">
 				<span class="grow">{m.inbox_connect()}</span>
@@ -240,6 +241,7 @@
 				{now}
 				href={(id: number | null) => inbox(of, id)}
 				onsettle={(mail: Part['mails'][number]) => void settling.settle(mail)}
+				onempty={() => heading?.focus({ preventScroll: true })}
 			/>
 		{/if}
 	{/each}

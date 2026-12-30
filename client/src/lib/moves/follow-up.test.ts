@@ -92,7 +92,9 @@ describe('the request', () => {
 		expect(mocks.post).toHaveBeenLastCalledWith('/api/v1/mails/settle', {
 			body: { ids: [1001], settled: false }
 		});
+		mocks.post.mockResolvedValueOnce({ data: { changed: [1] } });
 		mocks.post.mockResolvedValue({ data: undefined });
+		expect(await settle(ids, false)).toBeNull();
 		expect(await settle([1], true)).toBeNull();
 	});
 });

@@ -14,6 +14,13 @@ export function createSettling(
 ) {
 	/** When the server took each mail settled here; `null` while it has not answered. */
 	const settled = new SvelteMap<number, number | null>();
+	/** Ends with the last request: an opposite one could overtake it. */
+	let turn: Promise<unknown> = Promise.resolve();
+	function inTurn<T>(ask: () => Promise<T>): Promise<T> {
+		const mine = turn.then(ask);
+		turn = mine.catch(() => {});
+		return mine;
+	}
 
 	/** Whether what was asked for at `at` may still show the mail. */
 	const hides = (id: number, at: Date): boolean => {
@@ -31,14 +38,17 @@ export function createSettling(
 			const { id } = mail;
 			let undone = false;
 			settled.set(id, null);
-			const sent = send([id], true).catch(() => 'lost' as const);
+			const sent = inTurn(() => send([id], true)).catch(() => 'lost' as const);
 			const undo = async () => {
 				undone = true;
 				settled.delete(id);
-				const answer = await sent;
-				// Lost, it may have applied. Refused, nothing has to be taken back.
-				const ids = answer === 'lost' ? [id] : (answer ?? []);
-				const done = ids.length === 0 || (await send(ids, false).catch(() => null)) !== null;
+				const back = inTurn(async () => {
+					const answer = await sent;
+					// Lost, it may have applied. Refused, nothing has to be taken back.
+					const ids = answer === 'lost' ? [id] : (answer ?? []);
+					return ids.length === 0 ? [] : send(ids, false);
+				});
+				const done = (await back.catch(() => null)) !== null;
 				messages.follow(done ? m.move_undone() : settleFailedText(1), { minor: done });
 			};
 			const text = settledText(1, followUpOf(mail) === 'waiting');

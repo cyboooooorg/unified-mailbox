@@ -213,6 +213,8 @@ describe('the values', () => {
 		for (const value of ['en-attente', 'attente', 'waiting']) {
 			typed(`est:${value}`, { places: [], states: ['waiting'] });
 		}
+		const archive = { ...START, places: ['archive' as const] };
+		typed('est:en-attente', { places: ['archive'], states: ['waiting'] }, archive);
 		typed('est:en-attente dans:archives', { places: ['archive'], states: ['waiting'] });
 		typed('dans:réception est:en-attente', { places: ['inbox'], states: ['waiting'] });
 	});
