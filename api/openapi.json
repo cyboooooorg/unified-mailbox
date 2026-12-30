@@ -1198,7 +1198,7 @@
           {
             "name": "location",
             "in": "query",
-            "description": "Without a `location` nor a `folder`: every place but the trash, the\nsent mails and the junk.",
+            "description": "Without a `location` nor a `folder`: every place but the trash, the\nsent mails and the junk; with `waiting`, every place but the trash.",
             "required": false,
             "schema": {
               "type": "array",
@@ -1693,7 +1693,7 @@
           {
             "name": "location",
             "in": "query",
-            "description": "Without a `location` nor a `folder`: every place but the trash, the\nsent mails and the junk.",
+            "description": "Without a `location` nor a `folder`: every place but the trash, the\nsent mails and the junk; with `waiting`, every place but the trash.",
             "required": false,
             "schema": {
               "type": "array",
@@ -2370,7 +2370,7 @@
           {
             "name": "location",
             "in": "query",
-            "description": "Without a `location` nor a `folder`: every place but the trash, the\nsent mails and the junk.",
+            "description": "Without a `location` nor a `folder`: every place but the trash, the\nsent mails and the junk; with `waiting`, every place but the trash.",
             "required": false,
             "schema": {
               "type": "array",

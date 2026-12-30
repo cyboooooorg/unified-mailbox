@@ -3043,7 +3043,7 @@ export interface operations {
             query?: {
                 /**
                  * @description Without a `location` nor a `folder`: every place but the trash, the
-                 *     sent mails and the junk.
+                 *     sent mails and the junk; with `waiting`, every place but the trash.
                  */
                 location?: components["schemas"]["MailScopeDto"][];
                 /**
@@ -3353,7 +3353,7 @@ export interface operations {
             query?: {
                 /**
                  * @description Without a `location` nor a `folder`: every place but the trash, the
-                 *     sent mails and the junk.
+                 *     sent mails and the junk; with `waiting`, every place but the trash.
                  */
                 location?: components["schemas"]["MailScopeDto"][];
                 /**
@@ -3819,7 +3819,7 @@ export interface operations {
             query?: {
                 /**
                  * @description Without a `location` nor a `folder`: every place but the trash, the
-                 *     sent mails and the junk.
+                 *     sent mails and the junk; with `waiting`, every place but the trash.
                  */
                 location?: components["schemas"]["MailScopeDto"][];
                 /**

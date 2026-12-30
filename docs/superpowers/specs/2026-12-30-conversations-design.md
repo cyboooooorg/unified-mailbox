@@ -69,7 +69,8 @@ A mail received is to reply when all of these are true:
 - it is neither tagged spam nor flagged as phishing;
 - its conversation is not muted;
 - it is not settled;
-- no mail sent by the user is later in its conversation;
+- no mail written by the user, from the Sent folder or from the address of an
+  account, is later in its conversation;
 - no later mail of its conversation meets the conditions above: only the
   newest one is listed.
 
@@ -81,7 +82,8 @@ does. Read, locked or missing from the mailbox changes nothing.
 A mail sent by the user is waiting when all of these are true:
 
 - it was sent at least `FOLLOWUP_DAYS` days ago, and at most 60;
-- it has a thread id, and no mail of any kind is later in its conversation;
+- it has a thread id, and no mail is later in its conversation, whatever it is,
+  apart from the copy that the user receives of their own mail;
 - it is not in the trash;
 - its conversation is not muted;
 - it is not settled;
@@ -106,6 +108,8 @@ Nothing changes in the mailbox, so dry-run mode holds nothing back.
 - An answer counts once synced. An answer that a filter of the mailbox files
   directly in a folder is not indexed: the mail sent keeps waiting until it is
   settled.
+- In Gmail, a mail that the user also sends to themselves is stored as
+  received: it answers a mail to reply, but never waits for a reply.
 - An automatic reply, a bounce or an answer that landed in the junk ends the
   wait, as in Mailbot.
 

@@ -3940,37 +3940,21 @@ impl ports::CorrectionRepository for InMemoryMails {
         if let Some(error) = state.fail_next.take() {
             return Err(error);
         }
+        // The earlier mails of the conversation are the SQL's matter.
         let named: std::collections::BTreeSet<MailId> = state
             .by_account(ids.iter().map(|id| id.get()))
             .into_iter()
             .map(|(_, id)| id)
             .collect();
-        let mut asked = named.clone();
-        if settled {
-            for (id, mail, _) in &state.rows {
-                let mail = &mail.meta;
-                if state.rows.iter().any(|(other, later, _)| {
-                    named.contains(other)
-                        && mail.thread.is_some()
-                        && later.meta.thread == mail.thread
-                        && later.meta.account == mail.account
-                        && later.meta.received_at >= mail.received_at
-                }) {
-                    asked.insert(*id);
-                }
-            }
-        }
         let mut changed = Vec::new();
-        for id in asked {
+        for id in named {
             let written = if settled {
                 state.settled.insert(id)
             } else {
                 state.settled.remove(&id)
             };
             if written {
-                if named.contains(&id) {
-                    state.audit.push(audit.clone().resource_id(id.to_string()));
-                }
+                state.audit.push(audit.clone().resource_id(id.to_string()));
                 changed.push(id);
             }
         }

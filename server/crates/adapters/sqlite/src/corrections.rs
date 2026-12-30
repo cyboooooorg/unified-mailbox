@@ -1142,4 +1142,40 @@ mod tests {
         assert!(ask(&[elsewhere], true).await.is_empty());
         store.close().await;
     }
+
+    #[tokio::test]
+    async fn settling_takes_the_twin_of_the_same_instant() {
+        let (store, _dir) = open().await;
+        let one = insert(&store, new_mail("one", None, Location::Inbox)).await;
+        let two = insert(&store, new_mail("two", None, Location::Inbox)).await;
+        sqlx::query("UPDATE mails SET thread_id = 't1', received_at = '2026-12-01T09:00:00.000Z'")
+            .execute(store.write())
+            .await
+            .unwrap();
+        let entry = entry(two, AuditAction::Settled);
+        assert_eq!(store.settle(&[two], true, entry).await.unwrap(), [one, two]);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_entry_settles_no_mail() {
+        let (store, _dir) = open().await;
+        let id = insert(&store, new_mail("m1", None, Location::Inbox)).await;
+        sqlx::query(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit \
+             BEGIN SELECT RAISE(ABORT, 'x'); END",
+        )
+        .execute(store.write())
+        .await
+        .unwrap();
+        let entry = entry(id, AuditAction::Settled);
+        assert!(store.settle(&[id], true, entry).await.is_err());
+        let settled: i64 = sqlx::query_scalar("SELECT settled FROM mails WHERE id = ?")
+            .bind(id.get())
+            .fetch_one(store.read())
+            .await
+            .unwrap();
+        assert_eq!(settled, 0);
+        store.close().await;
+    }
 }

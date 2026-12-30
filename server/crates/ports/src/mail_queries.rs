@@ -40,7 +40,7 @@ pub struct MailPosition {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MailListQuery {
     /// Without a location nor a folder: everything but trash, sent and
-    /// junk. A `Location::Folder` belongs in `folders`.
+    /// junk, or everything but trash when `waiting`. A `Location::Folder` belongs in `folders`.
     pub locations: Vec<Location>,
     /// User folders, their subfolders included, whatever the case.
     pub folders: Vec<(AccountId, FolderPath)>,

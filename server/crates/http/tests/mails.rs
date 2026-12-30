@@ -468,6 +468,7 @@ async fn one_mail_is_read_with_its_facts_and_its_text() {
     let mut detail = mail_detail();
     detail.mail.left_out = true;
     detail.mail.to_reply = true;
+    detail.mail.waiting = false;
     h.mail_queries.add_detail(detail);
     let res = send_auth(&h.router, "GET", &format!("{MAILS}/7"), &token).await;
     assert_eq!(res.status(), 200);
@@ -494,7 +495,7 @@ async fn one_mail_is_read_with_its_facts_and_its_text() {
             "spam_confirmed": false,
             "left_out": true,
             "to_reply": true,
-            "waiting": true,
+            "waiting": false,
             "summary": "A summary",
             "authenticated": true,
             "reason": "A reason",
@@ -1028,6 +1029,14 @@ async fn leaving_out_names_the_mails_that_changed() {
 }
 
 #[tokio::test]
+async fn to_reply_and_waiting_are_two_filters() {
+    let query = received("?to_reply=true").await;
+    assert_eq!((query.to_reply, query.waiting), (true, false));
+    let query = received("?waiting=true").await;
+    assert_eq!((query.to_reply, query.waiting), (false, true));
+}
+
+#[tokio::test]
 async fn settling_names_the_mails_that_changed() {
     let (h, provider, id, token) = one_mail().await;
     let uri = format!("{MAILS}/settle");
@@ -1063,7 +1072,7 @@ async fn each_read_gets_the_window_of_the_moment() {
     for uri in [MAILS, COUNTS, SENDERS, "/api/v1/mails/7"] {
         h.mail_queries.forget_window();
         assert_eq!(send_auth(&h.router, "GET", uri, &token).await.status(), 200);
-        let expected = domain::FollowUpPolicy::default().window(ports::Clock::now(&*h.clock));
+        let expected = common::FOLLOW_UP.window(ports::Clock::now(&*h.clock));
         assert_eq!(h.mail_queries.window(), Some(expected), "{uri}");
     }
 }

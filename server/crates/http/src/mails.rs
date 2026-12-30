@@ -398,7 +398,7 @@ fn parse_folder(raw: &str) -> Option<(AccountId, FolderPath)> {
 #[into_params(parameter_in = Query)]
 pub struct MailQueryDto {
     /// Without a `location` nor a `folder`: every place but the trash, the
-    /// sent mails and the junk.
+    /// sent mails and the junk; with `waiting`, every place but the trash.
     #[serde(default)]
     pub location: Vec<MailScopeDto>,
     /// `<account id>:<path>`, as `GET /folders` gives them; subfolders are

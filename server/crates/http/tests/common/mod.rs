@@ -28,6 +28,12 @@ use ports::{
 };
 use tower::ServiceExt;
 
+/// Not the defaults: a use case that ignores the settings shows.
+pub const FOLLOW_UP: domain::FollowUpPolicy = domain::FollowUpPolicy {
+    reply_days: 7,
+    followup_days: 2,
+};
+
 pub struct Harness {
     pub router: Router,
     pub clock: Arc<FixedClock>,
@@ -253,7 +259,7 @@ fn harness_full(
             remote_images: remote.clone(),
             views: Default::default(),
             default_mode: domain::Mode::DryRun,
-            follow_up: domain::FollowUpPolicy::default(),
+            follow_up: FOLLOW_UP,
             spam_policy: application::testing::spam_policy(),
             classifier_identity: application::testing::classifier_identity(),
             mail_failures: Default::default(),

@@ -122,11 +122,19 @@ fn not_muted(alias: &str) -> String {
     )
 }
 
-/// Appends the condition on the mails to reply: the newest of each
+/// Written by the user from one of the accounts: `alias` is the copy the user
+/// kept, or the one that came back to the inbox.
+fn from_the_user(alias: &str) -> String {
+    format!(
+        "({alias}.source = 'sent' OR EXISTS (SELECT 1 FROM accounts AS own \
+         WHERE own.email = {alias}.sender))"
+    )
+}
+
+/// Appends what makes the mail `asking` one to reply: the newest of its
 /// conversation, unless the user wrote after it.
-fn push_to_reply(sql: &mut QueryBuilder<'_, Sqlite>, window: &FollowUpWindow) {
-    sql.push("id IN (SELECT asking.id FROM mails AS asking INDEXED BY mails_to_reply WHERE ")
-        .push(expects_answer("asking"))
+fn push_asks(sql: &mut QueryBuilder<'_, Sqlite>, window: &FollowUpWindow) {
+    sql.push(expects_answer("asking"))
         .push(" AND asking.received_at >= ")
         .push_bind(to_db(window.reply_since))
         .push(" AND ")
@@ -136,19 +144,20 @@ fn push_to_reply(sql: &mut QueryBuilder<'_, Sqlite>, window: &FollowUpWindow) {
              WHERE follower.account_id = asking.account_id \
              AND follower.thread_id = asking.thread_id \
              AND follower.received_at >= asking.received_at \
-             AND ((follower.source = 'sent' AND follower.received_at > asking.received_at) \
-             OR ((follower.received_at > asking.received_at OR follower.id > asking.id) AND ",
+             AND ((follower.received_at > asking.received_at AND ",
         )
+        .push(from_the_user("follower"))
+        .push(") OR ((follower.received_at > asking.received_at OR follower.id > asking.id) AND ")
         .push(expects_answer("follower"))
-        .push("))))");
+        .push(")))");
 }
 
-/// Appends the condition on the sent mails that wait for a reply: the last of
-/// their conversation, to at least one address that may answer.
-fn push_waiting(sql: &mut QueryBuilder<'_, Sqlite>, window: &FollowUpWindow) {
+/// Appends what makes the mail `asking`, sent by the user, one that waits for
+/// a reply: the last of its conversation, to at least one address that may
+/// answer. The copy that the user receives of their own mail is no reply.
+fn push_waits(sql: &mut QueryBuilder<'_, Sqlite>, window: &FollowUpWindow) {
     sql.push(
-        "id IN (SELECT asking.id FROM mails AS asking INDEXED BY mails_waiting \
-         WHERE asking.source = 'sent' AND asking.settled = 0 \
+        "asking.source = 'sent' AND asking.settled = 0 \
          AND asking.thread_id IS NOT NULL AND asking.location <> 'trash' \
          AND asking.received_at >= ",
     )
@@ -161,13 +170,17 @@ fn push_waiting(sql: &mut QueryBuilder<'_, Sqlite>, window: &FollowUpWindow) {
         " AND NOT EXISTS (SELECT 1 FROM mails AS follower \
          WHERE follower.account_id = asking.account_id \
          AND follower.thread_id = asking.thread_id \
-         AND follower.received_at > asking.received_at) \
-         AND EXISTS (SELECT 1 FROM json_each(asking.recipients) AS recipient \
+         AND follower.received_at > asking.received_at \
+         AND (follower.source = 'sent' OR NOT ",
+    )
+    .push(from_the_user("follower"))
+    .push(
+        ")) AND EXISTS (SELECT 1 FROM json_each(asking.recipients) AS recipient \
          WHERE recipient.value NOT IN (SELECT email FROM accounts) \
          AND NOT EXISTS (SELECT 1 FROM json_each(",
     )
     .push_bind(json!(NO_REPLY).to_string())
-    .push(") AS robot WHERE instr(recipient.value, robot.value) > 0)))");
+    .push(") AS robot WHERE instr(recipient.value, robot.value) > 0))");
 }
 
 /// Appends the `WHERE` of `query`, without its position.
@@ -258,12 +271,18 @@ fn push_filters(
             );
     }
     if query.to_reply {
-        sql.push(" AND ");
-        push_to_reply(sql, window);
+        sql.push(
+            " AND id IN (SELECT asking.id FROM mails AS asking INDEXED BY mails_to_reply WHERE ",
+        );
+        push_asks(sql, window);
+        sql.push(")");
     }
     if query.waiting {
-        sql.push(" AND ");
-        push_waiting(sql, window);
+        sql.push(
+            " AND id IN (SELECT asking.id FROM mails AS asking INDEXED BY mails_waiting WHERE ",
+        );
+        push_waits(sql, window);
+        sql.push(")");
     }
     if let Some(left_out) = query.left_out {
         sql.push(" AND left_out = ").push_bind(left_out);
@@ -307,15 +326,18 @@ const COLUMNS: &str = "SELECT id, account_id, received_at, sender, sender_name, 
      (location = 'junk' AND review IS 'confirmed') AS spam_confirmed, left_out, summary, \
      substr(coalesce(body, ''), 1, ";
 
-/// Appends the columns of a [`Row`].
+/// Appends the columns of a [`Row`]. The two states are asked of each mail
+/// read, not of the whole mailbox.
 fn push_columns(sql: &mut QueryBuilder<'_, Sqlite>, window: &FollowUpWindow) {
+    const THIS: &str = "EXISTS (SELECT 1 FROM mails AS asking WHERE asking.id = mails.id AND ";
     sql.push(COLUMNS)
         .push_bind(PREVIEW_MAX_CHARS as i64)
-        .push(") AS preview, ");
-    push_to_reply(sql, window);
-    sql.push(" AS to_reply, ");
-    push_waiting(sql, window);
-    sql.push(" AS waiting");
+        .push(") AS preview, ")
+        .push(THIS);
+    push_asks(sql, window);
+    sql.push(") AS to_reply, ").push(THIS);
+    push_waits(sql, window);
+    sql.push(") AS waiting");
 }
 
 fn page_query<'a>(
@@ -2046,21 +2068,26 @@ pub(crate) mod tests {
                     .filter(|step| step.contains(" mail ") || step.ends_with(" mail"))
                     .collect();
                 assert_eq!(by_thread.len(), usize::from(query.muted), "{plan:?}");
-                // The candidates of the two states come from their own index,
-                // for the filter and for the columns of a page.
-                for (index, filter) in [
-                    ("mails_to_reply", query.to_reply),
-                    ("mails_waiting", query.waiting),
-                ] {
-                    let page = usize::from(is_page && sql.sql().contains(" AS waiting"));
-                    let from: Vec<&str> = plan
-                        .iter()
-                        .map(|step| step.3.as_str())
-                        .filter(|step| step.contains(" asking ") && step.contains(index))
-                        .collect();
-                    assert_eq!(from.len(), page + usize::from(filter), "{plan:?}");
-                    let ranged = |step: &&str| step.contains("(received_at>");
-                    assert!(from.iter().all(ranged), "{plan:?}");
+                // A filter takes its candidates from their own index; the
+                // columns of a page look at each of its mails alone.
+                let asking: Vec<&str> = plan
+                    .iter()
+                    .map(|step| step.3.as_str())
+                    .filter(|step| step.contains(" asking "))
+                    .collect();
+                let mut expected = Vec::new();
+                if query.to_reply {
+                    expected.push("INDEX mails_to_reply (received_at>");
+                }
+                if query.waiting {
+                    expected.push("INDEX mails_waiting (received_at>");
+                }
+                if sql.sql().contains(" AS waiting") {
+                    expected.extend(["PRIMARY KEY (rowid=?)"; 2]);
+                }
+                assert_eq!(asking.len(), expected.len(), "{plan:?}");
+                for read in expected {
+                    assert!(asking.iter().any(|step| step.contains(read)), "{plan:?}");
                 }
                 let followers = plan.iter().filter(|step| step.3.contains(" follower "));
                 for step in followers {
@@ -2369,6 +2396,40 @@ pub(crate) mod tests {
         let later = ("received_at", "'2026-12-08T10:00:00.000Z'");
         mails(&store, b, [&[T1, SOURCE, SENT, later]]).await;
         assert_eq!(found(&store, to_reply()).await, [asked]);
+        let day = ("received_at", "'2026-12-01T09:00:00.000Z'");
+        let t2 = ("thread_id", "'t2'");
+        let [sent] = mails(&store, a, [&[day, t2, SOURCE, SENT, BOB]]).await;
+        mails(&store, b, [&[later, t2]]).await;
+        assert_eq!(found(&store, waiting()).await, [sent]);
+        // Muted in the other account.
+        sqlx::query(
+            "INSERT INTO muted_threads (account_id, thread_id, created_at) \
+             VALUES (?1, 't1', '2026-12-01T09:00:00.000Z'), \
+             (?1, 't2', '2026-12-01T09:00:00.000Z')",
+        )
+        .bind(b)
+        .execute(store.write())
+        .await
+        .unwrap();
+        assert_eq!(found(&store, to_reply()).await, [asked]);
+        assert_eq!(found(&store, waiting()).await, [sent]);
+        // The senders agree with the list.
+        for query in [to_reply(), waiting()] {
+            sqlx::query("UPDATE mails SET sender = 'someone@example.test'")
+                .execute(store.write())
+                .await
+                .unwrap();
+            let senders = store.senders(&query, &window()).await.unwrap();
+            assert_eq!(senders.iter().map(|one| one.count).sum::<u64>(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_thread_each_mail_is_to_reply_alone() {
+        let (store, _dir, a) = one_account().await;
+        let later = ("received_at", "'2026-12-08T10:00:00.000Z'");
+        let [one, two, _] = mails(&store, a, [&[ASKS], &[ASKS], &[later, SOURCE, SENT]]).await;
+        assert_eq!(found(&store, to_reply()).await, [one, two]);
     }
 
     #[tokio::test]
@@ -2466,7 +2527,20 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn every_no_reply_address_is_one() {
         let (store, _dir, a) = one_account().await;
-        for robot in NO_REPLY {
+        let robots = [
+            "unsubscribe",
+            "desabonnement",
+            "désabonnement",
+            "noreply",
+            "no-reply",
+            "no_reply",
+            "donotreply",
+            "do-not-reply",
+            "ne-pas-repondre",
+            "nepasrepondre",
+            "ne_pas_repondre",
+        ];
+        for robot in robots {
             let to = format!("'[\"{robot}@example.test\"]'");
             let day = ("received_at", "'2026-12-01T09:00:00.000Z'");
             mails(&store, a, [&[day, T1, SOURCE, SENT, ("recipients", &to)]]).await;
@@ -2530,5 +2604,56 @@ pub(crate) mod tests {
             .map(|mail| mail.waiting && !mail.to_reply)
             .collect();
         assert_eq!(flags, [true, true]);
+    }
+
+    #[tokio::test]
+    async fn one_mail_is_read_without_the_others() {
+        let (store, _dir) = test_store().await;
+        let sql = detail_query(MailId::new(1), &window());
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(&format!("EXPLAIN QUERY PLAN {}", sql.sql()))
+                .fetch_all(store.read())
+                .await
+                .unwrap();
+        let reads: Vec<&str> = plan
+            .iter()
+            .map(|step| step.3.as_str())
+            .filter(|step| step.contains(" mails ") || step.contains(" asking "))
+            .collect();
+        assert_eq!(reads.len(), 3, "{plan:?}");
+        let by_id = |step: &&str| step.contains("USING INTEGER PRIMARY KEY (rowid=?)");
+        assert!(reads.iter().all(by_id), "{plan:?}");
+    }
+
+    #[tokio::test]
+    async fn the_user_in_copy_of_their_own_mail_changes_nothing() {
+        let (store, _dir, a) = one_account().await;
+        let me = ("sender", "'alice@example.test'");
+        // Gmail keeps one mail, in the inbox: it still answers.
+        let asked = ("received_at", "'2026-12-01T09:00:00.000Z'");
+        let answered = ("received_at", "'2026-12-01T10:00:00.000Z'");
+        mails(&store, a, [&[asked, T1, ASKS], &[answered, T1, me]]).await;
+        assert!(found(&store, to_reply()).await.is_empty());
+        // Answered from another account of the user.
+        account(store.write(), "outlook", "carol@example.test")
+            .await
+            .unwrap();
+        let (t3, carol) = (("thread_id", "'t3'"), ("sender", "'carol@example.test'"));
+        mails(&store, a, [&[asked, t3, ASKS], &[answered, t3, carol]]).await;
+        assert!(found(&store, to_reply()).await.is_empty());
+        // Outlook keeps two: the copy received is no reply, another mail is.
+        let t2 = ("thread_id", "'t2'");
+        let copied = ("received_at", "'2026-12-01T10:00:02.000Z'");
+        let [sent, _] = mails(
+            &store,
+            a,
+            [&[answered, t2, SOURCE, SENT, BOB, me], &[copied, t2, me]],
+        )
+        .await;
+        assert_eq!(found(&store, waiting()).await, [sent]);
+        let bob = ("sender", "'bob@example.test'");
+        let later = ("received_at", "'2026-12-02T09:00:00.000Z'");
+        mails(&store, a, [&[later, t2, bob]]).await;
+        assert!(found(&store, waiting()).await.is_empty());
     }
 }
