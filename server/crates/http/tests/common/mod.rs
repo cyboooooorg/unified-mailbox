@@ -252,6 +252,7 @@ fn harness_full(
             sanitizer: Arc::new(mail_html::HtmlSanitizer::new()),
             remote_images: remote.clone(),
             views: Default::default(),
+            attachments: Default::default(),
             default_mode: domain::Mode::DryRun,
             spam_policy: application::testing::spam_policy(),
             classifier_identity: application::testing::classifier_identity(),

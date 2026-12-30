@@ -316,6 +316,22 @@ pub(crate) mod tests {
             Err(MailProviderError::NotFound)
         }
 
+        async fn attachments(
+            &self,
+            _id: &ProviderMailId,
+        ) -> Result<Vec<ports::ListedAttachment>, MailProviderError> {
+            Err(MailProviderError::NotFound)
+        }
+
+        async fn attachment(
+            &self,
+            _id: &ProviderMailId,
+            _attachment: &domain::AttachmentId,
+            _max: usize,
+        ) -> Result<ports::AttachmentContent, MailProviderError> {
+            Err(MailProviderError::NotFound)
+        }
+
         async fn move_to(
             &self,
             _id: &ProviderMailId,
@@ -453,6 +469,7 @@ pub(crate) mod tests {
             sanitizer: std::sync::Arc::new(application::testing::PlainSanitizer),
             remote_images: application::testing::FakeRemoteImages::new(),
             views: Default::default(),
+            attachments: Default::default(),
             default_mode: domain::Mode::DryRun,
             spam_policy: application::testing::spam_policy(),
             classifier_identity: application::testing::classifier_identity(),

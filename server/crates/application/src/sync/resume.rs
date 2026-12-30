@@ -448,6 +448,7 @@ mod tests {
             sanitizer: std::sync::Arc::new(crate::testing::PlainSanitizer),
             remote_images: crate::testing::FakeRemoteImages::new(),
             views: Default::default(),
+            attachments: Default::default(),
             default_mode: Mode::Active,
             spam_policy: SpamPolicy {
                 threshold: SpamConfidence::new(90).unwrap(),

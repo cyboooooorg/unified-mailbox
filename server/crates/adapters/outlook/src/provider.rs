@@ -6,13 +6,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use domain::{
-    AccountId, FolderPath, Inventoried, InventoryComplete, Located, Location, MessageKey, Move,
-    ProviderMailId, TagKey,
+    AccountId, AttachmentId, FolderPath, Inventoried, InventoryComplete, Located, Location,
+    MessageKey, Move, ProviderMailId, TagKey,
 };
 use ports::{
-    CredentialsSink, FetchedMail, InlineImages, Inventory, ListScope, Listed, Listing, LockWritten,
-    LockedIds, MailConnector, MailHtml, MailProvider, MailProviderError, ProviderCredentials,
-    Tagged,
+    AttachmentContent, CredentialsSink, FetchedMail, InlineImages, Inventory, ListScope, Listed,
+    ListedAttachment, Listing, LockWritten, LockedIds, MailConnector, MailHtml, MailProvider,
+    MailProviderError, ProviderCredentials, Tagged,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -435,6 +435,26 @@ impl MailProvider for OutlookProvider {
             images: images.into_vec(),
             complete,
         }))
+    }
+
+    async fn attachments(
+        &self,
+        _id: &ProviderMailId,
+    ) -> Result<Vec<ListedAttachment>, MailProviderError> {
+        Err(MailProviderError::Failed {
+            detail: "attachments_not_read".to_owned(),
+        })
+    }
+
+    async fn attachment(
+        &self,
+        _id: &ProviderMailId,
+        _attachment: &AttachmentId,
+        _max: usize,
+    ) -> Result<AttachmentContent, MailProviderError> {
+        Err(MailProviderError::Failed {
+            detail: "attachments_not_read".to_owned(),
+        })
     }
 
     /// By id; by `key` when Graph no longer knows the id.

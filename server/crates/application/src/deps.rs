@@ -10,7 +10,7 @@ use crate::accounts::PendingAuthorizations;
 use crate::classifier::{ClassifierGate, MailFailures};
 use crate::jobs::UnsavedJobEnds;
 use crate::mail::MailConnectors;
-use crate::mails::MailViews;
+use crate::mails::{AttachmentLinks, MailViews};
 use crate::sync::SyncRuntime;
 use ports::{
     AccountRepository, AuditLog, ClassifierSpendRepository, Clock, CorrectionRepository,
@@ -67,6 +67,8 @@ pub struct Deps {
     pub remote_images: Arc<dyn RemoteImages>,
     /// The sanitized mails being read, shared by every use case.
     pub views: Arc<MailViews>,
+    /// The files of mails ready to be downloaded, shared by every use case.
+    pub attachments: Arc<AttachmentLinks>,
     /// The mode when none is stored, from `DRY_RUN`. Use cases read the
     /// current mode per call through `EffectiveMode`, not this field.
     pub default_mode: Mode,

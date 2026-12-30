@@ -7,12 +7,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
-    AccountId, FolderPath, Inventoried, InventoryComplete, Located, Location, MessageKey, Move,
-    ProviderMailId, TagKey,
+    AccountId, AttachmentId, FolderPath, Inventoried, InventoryComplete, Located, Location,
+    MessageKey, Move, ProviderMailId, TagKey,
 };
 use ports::{
-    FetchedMail, HTML_MAX_BYTES, Inventory, ListScope, Listed, Listing, LockWritten, LockedIds,
-    MailHtml, MailProvider, MailProviderError, ProviderCredentials, Tagged,
+    AttachmentContent, FetchedMail, HTML_MAX_BYTES, Inventory, ListScope, Listed, ListedAttachment,
+    Listing, LockWritten, LockedIds, MailHtml, MailProvider, MailProviderError,
+    ProviderCredentials, Tagged,
 };
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::Instant;
@@ -1127,6 +1128,26 @@ impl MailProvider for ImapProvider {
 
     async fn fetch_html(&self, id: &ProviderMailId) -> Result<Option<MailHtml>, MailProviderError> {
         work!(self, work => work.fetch_html(id))
+    }
+
+    async fn attachments(
+        &self,
+        _id: &ProviderMailId,
+    ) -> Result<Vec<ListedAttachment>, MailProviderError> {
+        Err(MailProviderError::Failed {
+            detail: "attachments_not_read".to_owned(),
+        })
+    }
+
+    async fn attachment(
+        &self,
+        _id: &ProviderMailId,
+        _attachment: &AttachmentId,
+        _max: usize,
+    ) -> Result<AttachmentContent, MailProviderError> {
+        Err(MailProviderError::Failed {
+            detail: "attachments_not_read".to_owned(),
+        })
     }
 
     async fn locate(

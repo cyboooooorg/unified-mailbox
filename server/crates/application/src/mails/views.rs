@@ -1,17 +1,15 @@
 //! The sanitized mails being read, in memory, each under a random token.
 
 use std::collections::VecDeque;
-use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, TimeDelta, Utc};
 use domain::{DeviceId, MailId};
 use ports::{CleanMail, SecretGenerator};
-use sha2::{Digest, Sha256};
 
 use super::remote_loads::{RemoteLoads, RemoteTotals};
+pub use super::token::ViewToken;
+use super::token::hash;
 
 /// How long a view is served, whether it is used or not.
 const VIEW_TTL: TimeDelta = TimeDelta::minutes(10);
@@ -19,31 +17,6 @@ const VIEW_TTL: TimeDelta = TimeDelta::minutes(10);
 const REUSE_LEFT: TimeDelta = TimeDelta::minutes(5);
 const VIEWS_MAX: usize = 32;
 const VIEWS_MAX_BYTES: usize = 64 * 1024 * 1024;
-/// Random bytes in a token: 256 bits.
-const TOKEN_BYTES: usize = 32;
-
-/// Opens one view, without any other authentication: 32 random bytes in
-/// base64url without padding. `Debug` never prints it.
-#[derive(Clone, PartialEq, Eq)]
-pub struct ViewToken(String);
-
-impl ViewToken {
-    fn generate(secrets: &dyn SecretGenerator) -> ViewToken {
-        let mut bytes = [0u8; TOKEN_BYTES];
-        secrets.fill(&mut bytes);
-        ViewToken(URL_SAFE_NO_PAD.encode(bytes))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for ViewToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ViewToken(..)")
-    }
-}
 
 /// A view given to the device that asked for it.
 #[derive(Clone, Debug)]
@@ -171,12 +144,10 @@ fn reusable(
     Some(view.open.clone())
 }
 
-fn hash(token: &str) -> [u8; 32] {
-    Sha256::digest(token.as_bytes()).into()
-}
-
 #[cfg(test)]
 mod tests {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use chrono::TimeZone;
 
     use super::*;

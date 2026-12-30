@@ -1460,6 +1460,20 @@ mod tests {
         ) -> Result<Option<ports::MailHtml>, ports::MailProviderError> {
             self.0.fetch_html(id).await
         }
+        async fn attachments(
+            &self,
+            id: &ProviderMailId,
+        ) -> Result<Vec<ports::ListedAttachment>, ports::MailProviderError> {
+            self.0.attachments(id).await
+        }
+        async fn attachment(
+            &self,
+            id: &ProviderMailId,
+            attachment: &domain::AttachmentId,
+            max: usize,
+        ) -> Result<ports::AttachmentContent, ports::MailProviderError> {
+            self.0.attachment(id, attachment, max).await
+        }
         async fn locate(
             &self,
             id: &ProviderMailId,
@@ -2558,6 +2572,12 @@ struct MailState {
     html: std::collections::HashMap<String, ports::MailHtml>,
     /// `fetch_html` never answers.
     html_hangs: bool,
+    /// The files of a mail and their bytes, by provider id.
+    attachments: std::collections::HashMap<String, Vec<(ports::ListedAttachment, Vec<u8>)>>,
+    /// `attachment` never answers.
+    attachment_hangs: bool,
+    /// Files listed whose content is gone.
+    lost_contents: std::collections::HashSet<String>,
 }
 
 type FetchHook = Box<dyn Fn() + Send + Sync>;
@@ -2711,6 +2731,9 @@ impl FakeMailProvider {
         if let Some(html) = state.html.remove(old) {
             state.html.insert(new.to_owned(), html);
         }
+        if let Some(files) = state.attachments.remove(old) {
+            state.attachments.insert(new.to_owned(), files);
+        }
     }
 
     /// The HTML of a mail, without an image.
@@ -2729,6 +2752,24 @@ impl FakeMailProvider {
     }
 
     /// Makes `fetch_html` wait for ever.
+    /// What `attachments` lists for the mail, each file with the bytes
+    /// `attachment` gives for it.
+    pub fn set_attachments(&self, id: &str, files: Vec<(ports::ListedAttachment, Vec<u8>)>) {
+        let mut state = self.0.lock().unwrap();
+        state.attachments.insert(id.to_owned(), files);
+    }
+
+    /// The mail still lists the file, but `attachment` answers `Gone`.
+    pub fn lose_content(&self, attachment: &str) {
+        let mut state = self.0.lock().unwrap();
+        state.lost_contents.insert(attachment.to_owned());
+    }
+
+    /// From now on `attachment` never answers, or answers again.
+    pub fn attachment_hangs(&self, hangs: bool) {
+        self.0.lock().unwrap().attachment_hangs = hangs;
+    }
+
     pub fn html_hangs(&self) {
         self.0.lock().unwrap().html_hangs = true;
     }
@@ -2942,6 +2983,45 @@ impl ports::MailProvider for FakeMailProvider {
         let mut state = self.0.lock().unwrap();
         state.find(id)?;
         Ok(state.html.get(id.as_str()).cloned())
+    }
+
+    async fn attachments(
+        &self,
+        id: &ProviderMailId,
+    ) -> Result<Vec<ports::ListedAttachment>, ports::MailProviderError> {
+        let mut state = self.0.lock().unwrap();
+        state.enter(format!("attachments {}", id.as_str()))?;
+        state.find(id)?;
+        let files = state.attachments.get(id.as_str()).into_iter().flatten();
+        Ok(files.map(|(listed, _)| listed.clone()).collect())
+    }
+
+    async fn attachment(
+        &self,
+        id: &ProviderMailId,
+        attachment: &domain::AttachmentId,
+        max: usize,
+    ) -> Result<ports::AttachmentContent, ports::MailProviderError> {
+        let hangs = {
+            let mut state = self.0.lock().unwrap();
+            let call = format!("attachment {} {}", id.as_str(), attachment.as_str());
+            state.enter(call)?;
+            state.attachment_hangs
+        };
+        if hangs {
+            std::future::pending::<()>().await;
+        }
+        let mut state = self.0.lock().unwrap();
+        state.find(id)?;
+        if state.lost_contents.contains(attachment.as_str()) {
+            return Ok(ports::AttachmentContent::Gone);
+        }
+        let mut files = state.attachments.get(id.as_str()).into_iter().flatten();
+        Ok(match files.find(|(listed, _)| &listed.id == attachment) {
+            None => ports::AttachmentContent::Gone,
+            Some((_, bytes)) if bytes.len() > max => ports::AttachmentContent::TooLarge,
+            Some((_, bytes)) => ports::AttachmentContent::Bytes(bytes.clone()),
+        })
     }
 
     async fn locate(

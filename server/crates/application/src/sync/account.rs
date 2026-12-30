@@ -1612,6 +1612,20 @@ pub(crate) mod tests {
             tagged
         }
 
+        async fn attachments(
+            &self,
+            id: &ProviderMailId,
+        ) -> Result<Vec<ports::ListedAttachment>, MailProviderError> {
+            self.inner.attachments(id).await
+        }
+        async fn attachment(
+            &self,
+            id: &ProviderMailId,
+            attachment: &domain::AttachmentId,
+            max: usize,
+        ) -> Result<ports::AttachmentContent, MailProviderError> {
+            self.inner.attachment(id, attachment, max).await
+        }
         async fn locate(
             &self,
             id: &ProviderMailId,
@@ -1735,6 +1749,7 @@ pub(crate) mod tests {
             sanitizer: std::sync::Arc::new(crate::testing::PlainSanitizer),
             remote_images: crate::testing::FakeRemoteImages::new(),
             views: Default::default(),
+            attachments: Default::default(),
             default_mode: Mode::Active,
             spam_policy: crate::testing::spam_policy(),
             classifier_identity: crate::testing::classifier_identity(),
