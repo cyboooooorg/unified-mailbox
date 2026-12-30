@@ -36,6 +36,9 @@ pub(crate) const MAX_ATTEMPTS: u32 = 3;
 /// to the caller as `retry_at`.
 pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
+/// How long a download may take: a file takes longer than any other call.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
 const PREFER_IMMUTABLE: &str = r#"IdType="ImmutableId""#;
 const PREFER_IMMUTABLE_TEXT: &str = r#"IdType="ImmutableId", outlook.body-content-type="text""#;
 
@@ -247,6 +250,41 @@ impl Core {
 
     /// One attempt of [`Self::call`], whatever `request.replay` says.
     async fn once(&self, access: &Secret, request: &RequestSpec) -> Result<Value, Failure> {
+        let response = self.sent(access, request, None).await?;
+        let body = response.bytes().await.map_err(|_| unreachable())?;
+        if body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&body).map_err(|_| Failure::Final(unreadable()))
+    }
+
+    /// One attempt of a download, its bytes as they are: `None` past `max`
+    /// bytes, the reading stopped there. It has [`DOWNLOAD_TIMEOUT`].
+    async fn once_bytes(
+        &self,
+        access: &Secret,
+        request: &RequestSpec,
+        max: usize,
+    ) -> Result<Option<Vec<u8>>, Failure> {
+        let mut response = self.sent(access, request, Some(DOWNLOAD_TIMEOUT)).await?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| unreachable())? {
+            if chunk.len() > max - body.len() {
+                return Ok(None);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(Some(body))
+    }
+
+    /// Sends `request` once and gives its answer when it is a success, the
+    /// body still to be read.
+    async fn sent(
+        &self,
+        access: &Secret,
+        request: &RequestSpec,
+        timeout: Option<Duration>,
+    ) -> Result<Response, Failure> {
         let url = self.url(&request.target)?;
         let mut bearer = HeaderValue::from_str(&format!("Bearer {}", access.expose()))
             // An unusable token (control characters) yields an empty
@@ -269,14 +307,15 @@ impl Core {
         if let Some(body) = &request.body {
             builder = builder.json(body);
         }
-        let (status, headers, body) = read(builder.send().await).await?;
-        if !status.is_success() {
-            return Err(graph_failure(status, &headers, &body, self.now()));
+        if let Some(timeout) = timeout {
+            builder = builder.timeout(timeout);
         }
-        if body.iter().all(u8::is_ascii_whitespace) {
-            return Ok(Value::Null);
+        let response = builder.send().await.map_err(|_| unreachable())?;
+        if response.status().is_success() {
+            return Ok(response);
         }
-        serde_json::from_slice(&body).map_err(|_| Failure::Final(unreadable()))
+        let (status, headers, body) = read(Ok(response)).await?;
+        Err(graph_failure(status, &headers, &body, self.now()))
     }
 
     /// POSTs `form` to the token endpoint. A refresh is [`Replay::Safe`];
@@ -416,16 +455,45 @@ impl Api {
         account: AccountId,
         request: &RequestSpec,
     ) -> Result<Value, Failure> {
+        self.with_token(account, |access| async move {
+            self.core.once(&access, request).await
+        })
+        .await
+    }
+
+    /// The bytes a `GET` answers, with the token, the retries and the errors
+    /// of [`Self::send`]: `None` past `max` bytes, the reading stopped there.
+    pub(crate) async fn download(
+        &self,
+        account: AccountId,
+        request: RequestSpec,
+        max: usize,
+    ) -> Result<Option<Vec<u8>>, MailProviderError> {
+        let request = &request;
+        self.retrying(|| {
+            self.with_token(account, move |access| async move {
+                self.core.once_bytes(&access, request, max).await
+            })
+        })
+        .await
+    }
+
+    /// Runs `once` with the access token of `account`, and again with a new
+    /// one when Graph refuses it.
+    async fn with_token<T, F, Fut>(&self, account: AccountId, once: F) -> Result<T, Failure>
+    where
+        F: Fn(Secret) -> Fut,
+        Fut: Future<Output = Result<T, Failure>>,
+    {
         let granted = self.tokens.access(account).await.map_err(Failure::Final)?;
-        match self.core.once(&granted.token, request).await {
+        match once(granted.token.clone()).await {
             Err(Failure::Unauthorized) => {}
             other => return other.map_err(|failure| failure.refusing(&granted.stored)),
         }
         tracing::debug!(account = account.get(), "graph refused the access token");
         self.tokens.invalidate(account, &granted.token).await;
         let granted = self.tokens.access(account).await.map_err(Failure::Final)?;
-        self.core
-            .once(&granted.token, request)
+        once(granted.token.clone())
             .await
             .map_err(|failure| failure.refusing(&granted.stored))
     }

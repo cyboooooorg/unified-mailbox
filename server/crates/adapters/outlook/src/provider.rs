@@ -1,6 +1,6 @@
 //! `MailConnector` and `MailProvider` for Outlook.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -58,7 +58,8 @@ pub(crate) struct OutlookProvider {
 /// reads, as Gmail's guard.
 const LISTING_LIMIT: usize = 1_000_000;
 
-/// The most attachments of one mail looked at for its inline images.
+/// The most attachments of one mail looked at, for its files or its inline
+/// images.
 const ATTACHMENTS_LIMIT: usize = 1_000;
 
 /// The largest page asked of a message listing.
@@ -160,6 +161,37 @@ impl OutlookProvider {
         match bad {
             Some(error) => Err(error),
             None => Ok((read, complete)),
+        }
+    }
+
+    /// The HTML of `mail`, cut to [`ports::HTML_MAX_BYTES`], and whether it
+    /// is whole; `None` without one.
+    async fn html(
+        &self,
+        mail: &ProviderMailId,
+    ) -> Result<Option<(String, bool)>, MailProviderError> {
+        let mut request = RequestSpec::get(&["me", "messages", mail.as_str()]);
+        request.query.push(("$select".into(), "body".into()));
+        let mut message = self.api.send(self.account, request).await?;
+        Ok(message::take_html(&mut message).map(|mut html| {
+            let complete = ports::cut_html(&mut html);
+            (html, complete)
+        }))
+    }
+
+    /// The `Content-ID`s that the HTML of `mail` refers to. None when the
+    /// HTML cannot be read: a refused credential or a mail gone fails.
+    async fn referred_by_html(
+        &self,
+        mail: &ProviderMailId,
+        cids: &[String],
+    ) -> Result<BTreeSet<String>, MailProviderError> {
+        match self.html(mail).await {
+            Ok(Some((html, _))) => Ok(domain::referred_cids(&html, cids)),
+            Err(error @ (MailProviderError::Reconnect { .. } | MailProviderError::NotFound)) => {
+                Err(error)
+            }
+            Ok(None) | Err(_) => Ok(BTreeSet::new()),
         }
     }
 
@@ -415,13 +447,9 @@ impl MailProvider for OutlookProvider {
     }
 
     async fn fetch_html(&self, id: &ProviderMailId) -> Result<Option<MailHtml>, MailProviderError> {
-        let mut request = RequestSpec::get(&["me", "messages", id.as_str()]);
-        request.query.push(("$select".into(), "body".into()));
-        let mut message = self.api.send(self.account, request).await?;
-        let Some(mut html) = message::take_html(&mut message) else {
+        let Some((html, complete)) = self.html(id).await? else {
             return Ok(None);
         };
-        let complete = ports::cut_html(&mut html);
         // An image never costs the mail: past the time given, the mail keeps
         // the images already read.
         let mut images = InlineImages::new();
@@ -437,24 +465,69 @@ impl MailProvider for OutlookProvider {
         }))
     }
 
+    /// The body is read only when a file has a `Content-ID`. `isInline` is
+    /// not trusted.
     async fn attachments(
         &self,
-        _id: &ProviderMailId,
+        id: &ProviderMailId,
     ) -> Result<Vec<ListedAttachment>, MailProviderError> {
-        Err(MailProviderError::Failed {
-            detail: "attachments_not_read".to_owned(),
-        })
+        let mut request = RequestSpec::get(&["me", "messages", id.as_str(), "attachments"]);
+        request.query.push((
+            "$select".into(),
+            // `contentId` is a file attachment's: without the type Graph
+            // answers 400.
+            "id,name,size,contentType,isInline,microsoft.graph.fileAttachment/contentId".into(),
+        ));
+        let mut entries = Vec::new();
+        self.api
+            .each_item(self.account, request, ATTACHMENTS_LIMIT, |item| {
+                let cid = item["contentId"].as_str().and_then(domain::content_id);
+                entries.push((message::listed(item), cid));
+            })
+            .await?;
+        let cids: Vec<String> = entries.iter().filter_map(|(_, cid)| cid.clone()).collect();
+        let referred = if cids.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.referred_by_html(id, &cids).await?
+        };
+        entries
+            .into_iter()
+            .map(|(file, cid)| {
+                let mut file = file?;
+                file.in_html = cid.is_some_and(|cid| referred.contains(&cid));
+                Ok(file)
+            })
+            .collect()
     }
 
+    /// The raw bytes of `/$value`: those of a file, the MIME of an item.
     async fn attachment(
         &self,
-        _id: &ProviderMailId,
-        _attachment: &AttachmentId,
-        _max: usize,
+        id: &ProviderMailId,
+        attachment: &AttachmentId,
+        max: usize,
     ) -> Result<AttachmentContent, MailProviderError> {
-        Err(MailProviderError::Failed {
-            detail: "attachments_not_read".to_owned(),
-        })
+        let request = RequestSpec::get(&[
+            "me",
+            "messages",
+            id.as_str(),
+            "attachments",
+            attachment.as_str(),
+            "$value",
+        ]);
+        match self.api.download(self.account, request, max).await {
+            Ok(Some(bytes)) => Ok(AttachmentContent::Bytes(bytes)),
+            Ok(None) => Ok(AttachmentContent::TooLarge),
+            Err(MailProviderError::NotFound) => {
+                // The same answer for the file and for the mail.
+                let mut request = RequestSpec::get(&["me", "messages", id.as_str()]);
+                request.query.push(("$select".into(), "id".into()));
+                self.api.send(self.account, request).await?;
+                Ok(AttachmentContent::Gone)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// By id; by `key` when Graph no longer knows the id.

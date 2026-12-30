@@ -7,9 +7,14 @@ use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
 use common::*;
-use domain::{AccountId, ImageKind, Located, Location, MessageKey, ProviderMailId};
+use domain::{
+    AccountId, AttachmentId, DeclaredSize, ImageKind, Located, Location, MessageKey, ProviderMailId,
+};
 use outlook::OutlookConnector;
-use ports::{FetchedMail, InlineImage, MailConnector, MailHtml, MailProvider, MailProviderError};
+use ports::{
+    AttachmentContent, FetchedMail, InlineImage, ListedAttachment, MailConnector, MailHtml,
+    MailProvider, MailProviderError,
+};
 use serde_json::{Value, json as value};
 use wiremock::matchers::{headers, method, path, path_regex, query_param};
 use wiremock::{Mock, ResponseTemplate};
@@ -855,4 +860,333 @@ async fn fetch_html_returns_what_it_has_when_the_images_take_too_long() {
     let mail = html_of(&provider).await.unwrap().unwrap();
     assert_eq!(mail.html, html);
     assert!(mail.images.is_empty());
+}
+
+// --- the files of a mail ----------------------------------------------------
+
+const FILES_SELECT: &str = "id,name,size,contentType,isInline,\
+microsoft.graph.fileAttachment/contentId";
+
+async fn mount_files(env: &Env, response: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path(format!("{MESSAGES_PATH}/m1/attachments")))
+        .and(query_param("$select", FILES_SELECT))
+        .respond_with(response)
+        .mount(&env.server)
+        .await;
+}
+
+/// An attachment as Graph lists it.
+fn entry(kind: &str, id: &str, name: &str, mime: Option<&str>, size: u64) -> Value {
+    value!({"@odata.type": format!("#microsoft.graph.{kind}"), "id": id, "name": name,
+        "contentType": mime, "size": size, "isInline": false})
+}
+
+fn page(entries: &[Value]) -> ResponseTemplate {
+    json(200, &value!({ "value": entries }).to_string())
+}
+
+fn file(id: &str, name: &str, mime: &str, size: u64, in_html: bool) -> ListedAttachment {
+    ListedAttachment {
+        id: AttachmentId::new(id).unwrap(),
+        name: Some(name.to_owned()),
+        mime: mime.into(),
+        size: Some(DeclaredSize {
+            bytes: size,
+            reliable: true,
+        }),
+        in_html,
+        cloud_link: false,
+    }
+}
+
+async fn files_of(
+    provider: &Arc<dyn MailProvider>,
+) -> Result<Vec<ListedAttachment>, MailProviderError> {
+    provider.attachments(&id("m1")).await
+}
+
+async fn content_of(
+    provider: &Arc<dyn MailProvider>,
+    attachment: &str,
+    max: usize,
+) -> Result<AttachmentContent, MailProviderError> {
+    let attachment = AttachmentId::new(attachment).unwrap();
+    provider.attachment(&id("m1"), &attachment, max).await
+}
+
+/// `GET .../attachments/{raw}/$value`, `raw` as it stands in the path.
+async fn mount_value(env: &Env, raw: &str, response: ResponseTemplate, times: u64) {
+    Mock::given(method("GET"))
+        .and(path(format!("{MESSAGES_PATH}/m1/attachments/{raw}/$value")))
+        .respond_with(response)
+        .up_to_n_times(times)
+        .expect(times)
+        .mount(&env.server)
+        .await;
+}
+
+fn bytes(content: &[u8]) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_raw(content.to_vec(), "application/pdf")
+}
+
+fn read(content: &[u8]) -> Result<AttachmentContent, MailProviderError> {
+    Ok(AttachmentContent::Bytes(content.to_vec()))
+}
+
+async fn body_requests(env: &Env) -> usize {
+    calls(&env.server, &format!("{MESSAGES_PATH}/m1")).await
+}
+
+#[tokio::test]
+async fn attachments_lists_the_three_types() {
+    let (env, provider) = mailbox().await;
+    let mut unnamed = entry("fileAttachment", "a4", "", None, 3);
+    unnamed["name"] = Value::Null;
+    mount_files(
+        &env,
+        page(&[
+            entry(
+                "fileAttachment",
+                "a1",
+                "facture.pdf",
+                Some("application/pdf"),
+                184,
+            ),
+            entry("itemAttachment", "a2", "Devis", None, 512),
+            entry("referenceAttachment", "a3", "plan.docx", None, 90),
+            unnamed,
+        ]),
+    )
+    .await;
+
+    let files = files_of(&provider).await.unwrap();
+
+    let mut link = file("a3", "plan.docx", "application/octet-stream", 90, false);
+    link.cloud_link = true;
+    let mut last = file("a4", "", "application/octet-stream", 3, false);
+    last.name = None;
+    assert_eq!(
+        files,
+        [
+            file("a1", "facture.pdf", "application/pdf", 184, false),
+            file("a2", "Devis", "message/rfc822", 512, false),
+            link,
+            last,
+        ]
+    );
+    // Without a content id, the body is not read.
+    assert_eq!(body_requests(&env).await, 0);
+}
+
+#[tokio::test]
+async fn attachments_reads_every_page() {
+    let (env, provider) = mailbox().await;
+    let next = format!("{}/v1.0/next-attachments", env.server.uri());
+    let first = value!({
+        "value": [entry("fileAttachment", "a1", "a.txt", Some("text/plain"), 1)],
+        "@odata.nextLink": next,
+    });
+    mount_files(&env, json(200, &first.to_string())).await;
+    Mock::given(method("GET"))
+        .and(path("/v1.0/next-attachments"))
+        .respond_with(page(&[entry(
+            "fileAttachment",
+            "a2",
+            "b.txt",
+            Some("text/plain"),
+            2,
+        )]))
+        .mount(&env.server)
+        .await;
+
+    let files = files_of(&provider).await.unwrap();
+
+    assert_eq!(
+        files,
+        [
+            file("a1", "a.txt", "text/plain", 1, false),
+            file("a2", "b.txt", "text/plain", 2, false),
+        ]
+    );
+}
+
+/// Two inline images, the first referred to by the body of the mail.
+fn two_images() -> ResponseTemplate {
+    let image = |id: &str, cid: &str| {
+        let mut entry = entry("fileAttachment", id, "i.png", Some("image/png"), 8);
+        entry["isInline"] = value!(true);
+        entry["contentId"] = value!(cid);
+        entry
+    };
+    page(&[image("a1", "<in@x>"), image("a2", "out@x")])
+}
+
+fn images(referred: bool) -> [ListedAttachment; 2] {
+    [
+        file("a1", "i.png", "image/png", 8, referred),
+        file("a2", "i.png", "image/png", 8, false),
+    ]
+}
+
+#[tokio::test]
+async fn attachments_tells_the_images_the_html_refers_to() {
+    let (env, provider) = html_mailbox("html", "<img src=cid:in@x>").await;
+    mount_files(&env, two_images()).await;
+
+    let files = files_of(&provider).await.unwrap();
+
+    assert_eq!(files, images(true));
+}
+
+#[tokio::test]
+async fn attachments_refers_to_no_image_without_html() {
+    let (env, provider) = html_mailbox("text", "cid:in@x").await;
+    mount_files(&env, two_images()).await;
+    assert_eq!(files_of(&provider).await.unwrap(), images(false));
+
+    let (env, provider) = mailbox().await;
+    mount_message(&env, "m1", ResponseTemplate::new(503)).await;
+    mount_files(&env, two_images()).await;
+    assert_eq!(files_of(&provider).await.unwrap(), images(false));
+}
+
+#[tokio::test]
+async fn attachments_fails_on_a_mail_gone_or_refused_credentials() {
+    let (env, provider) = mailbox().await;
+    mount_files(&env, ResponseTemplate::new(404)).await;
+    assert_eq!(files_of(&provider).await, Err(MailProviderError::NotFound));
+
+    // The body is refused.
+    let (env, provider) = mailbox().await;
+    mount_message(&env, "m1", ResponseTemplate::new(401)).await;
+    mount_files(&env, two_images()).await;
+    let err = files_of(&provider).await.unwrap_err();
+    assert!(
+        matches!(err, MailProviderError::Reconnect { .. }),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn attachment_gives_the_bytes_as_they_are() {
+    let (env, provider) = mailbox().await;
+    mount_value(&env, "a1", bytes(b"%PDF-1"), 1).await;
+
+    let content = content_of(&provider, "a1", 6).await;
+
+    assert_eq!(content, read(b"%PDF-1"));
+}
+
+#[tokio::test]
+async fn attachment_escapes_its_id_in_the_path() {
+    let (env, provider) = mailbox().await;
+    mount_value(&env, "a%2Fb+c=", bytes(b"%PDF"), 1).await;
+
+    let content = content_of(&provider, "a/b+c=", 100).await;
+
+    assert_eq!(content, read(b"%PDF"));
+}
+
+#[tokio::test]
+async fn attachment_past_the_most_bytes_is_too_large() {
+    let (env, provider) = mailbox().await;
+    mount_value(&env, "a1", bytes(b"%PDF-1"), 1).await;
+
+    let content = content_of(&provider, "a1", 5).await;
+
+    assert_eq!(content, Ok(AttachmentContent::TooLarge));
+}
+
+/// The mailbox of `env` with a connector `edit` configured.
+async fn configured(
+    env: &Env,
+    edit: impl FnOnce(&mut outlook::OutlookConfig),
+) -> Arc<dyn MailProvider> {
+    mount_token(&env.server).await;
+    let mut changed = config(&env.server);
+    edit(&mut changed);
+    OutlookConnector::new(changed, env.clock.clone())
+        .unwrap()
+        .open(AccountId::new(1), credentials(), env.sink.clone())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn attachment_stops_reading_past_the_cut() {
+    let env = env().await;
+    let base = endless_server(3_001);
+    let provider = configured(&env, |config| config.api_base = base).await;
+
+    let read = content_of(&provider, "a1", 3_000);
+    let content = tokio::time::timeout(Duration::from_secs(5), read).await;
+
+    assert_eq!(content.unwrap(), Ok(AttachmentContent::TooLarge));
+}
+
+#[tokio::test]
+async fn attachment_may_take_longer_than_another_call() {
+    let env = env().await;
+    let provider = configured(&env, |config| {
+        config.timeout = Duration::from_millis(200);
+    })
+    .await;
+    let slow = bytes(b"%PDF").set_delay(Duration::from_millis(600));
+    mount_value(&env, "a1", slow, 1).await;
+
+    let content = content_of(&provider, "a1", 100).await;
+
+    assert_eq!(content, read(b"%PDF"));
+}
+
+#[tokio::test]
+async fn attachment_refreshes_a_refused_token_once() {
+    let (env, provider) = mailbox().await;
+    mount_value(&env, "a1", ResponseTemplate::new(401), 1).await;
+    mount_value(&env, "a1", bytes(b"%PDF"), 1).await;
+
+    let content = content_of(&provider, "a1", 100).await;
+
+    assert_eq!(content, read(b"%PDF"));
+    assert_eq!(calls(&env.server, TOKEN_PATH).await, 2);
+
+    let (env, provider) = mailbox().await;
+    mount_value(&env, "a1", ResponseTemplate::new(401), 2).await;
+    let err = content_of(&provider, "a1", 100).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            MailProviderError::Reconnect {
+                refused: Some(_),
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn attachment_is_asked_for_again_after_an_outage() {
+    let (env, provider) = mailbox().await;
+    mount_value(&env, "a1", ResponseTemplate::new(503), 1).await;
+    mount_value(&env, "a1", bytes(b"%PDF"), 1).await;
+
+    let content = content_of(&provider, "a1", 100).await;
+
+    assert_eq!(content, read(b"%PDF"));
+}
+
+#[tokio::test]
+async fn attachment_not_found_is_gone_only_when_the_mail_is_there() {
+    for (mail, expected) in [
+        (json(200, r#"{"id": "m1"}"#), Ok(AttachmentContent::Gone)),
+        (ResponseTemplate::new(404), Err(MailProviderError::NotFound)),
+    ] {
+        let (env, provider) = mailbox().await;
+        mount_value(&env, "a1", ResponseTemplate::new(404), 1).await;
+        mount_message(&env, "m1", mail).await;
+
+        assert_eq!(content_of(&provider, "a1", 100).await, expected);
+    }
 }

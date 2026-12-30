@@ -7,13 +7,14 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, EmailAddress, Location, MailMeta, MessageKey, ProviderMailId, ReceivedSource,
-    ThreadId, dmarc,
+    AccountId, AttachmentId, DeclaredSize, EmailAddress, Location, MailMeta, MessageKey,
+    ProviderMailId, ReceivedSource, ThreadId, dmarc,
 };
-use ports::FetchedMail;
+use ports::{FetchedMail, ListedAttachment, MailProviderError};
 use serde_json::Value;
 
 use crate::categories::{is_lock, tag_key};
+use crate::error::unreadable;
 
 /// Reads the `GET me/messages/{id}` answer.
 pub(crate) fn parse(
@@ -92,6 +93,39 @@ pub(crate) fn take_html(message: &mut Value) -> Option<String> {
         Value::String(html) if !html.is_empty() => Some(html),
         _ => None,
     }
+}
+
+/// One entry of the attachments of a mail; `in_html` is the caller's.
+pub(crate) fn listed(attachment: &Value) -> Result<ListedAttachment, MailProviderError> {
+    let id = attachment["id"]
+        .as_str()
+        .and_then(|id| AttachmentId::new(id).ok())
+        .ok_or_else(unreadable)?;
+    let kind = attachment["@odata.type"].as_str().unwrap_or("");
+    // An attached mail, event or contact: `/$value` gives its MIME.
+    let mime = if kind == "#microsoft.graph.itemAttachment" {
+        "message/rfc822"
+    } else {
+        attachment["contentType"]
+            .as_str()
+            .filter(|mime| !mime.is_empty())
+            .unwrap_or("application/octet-stream")
+    };
+    Ok(ListedAttachment {
+        id,
+        name: attachment["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned),
+        mime: mime.to_owned(),
+        size: attachment["size"].as_u64().map(|bytes| DeclaredSize {
+            bytes,
+            reliable: true,
+        }),
+        in_html: false,
+        // A link to a file kept elsewhere: Graph gives no content.
+        cloud_link: kind == "#microsoft.graph.referenceAttachment",
+    })
 }
 
 /// The bytes of a file attachment.
