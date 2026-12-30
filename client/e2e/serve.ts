@@ -359,12 +359,12 @@ export async function serve(
 			if (label) {
 				void text(request).then((body) => {
 					const [, method, key] = label;
-					const answer =
-						method === 'PUT'
-							? labels.update(key, JSON.parse(body) as Schemas['TagUpdateDto'])
-							: labels.remove(key, searchParams.get('move_to'));
-					if (answer) json(response, ...answer);
-					else response.writeHead(204).end();
+					if (method === 'PUT') {
+						json(response, ...labels.update(key, JSON.parse(body) as Schemas['TagUpdateDto']));
+					} else {
+						labels.remove(key, searchParams.get('move_to'));
+						response.writeHead(204).end();
+					}
 				});
 				return;
 			}

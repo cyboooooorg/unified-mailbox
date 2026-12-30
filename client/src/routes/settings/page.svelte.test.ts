@@ -49,6 +49,16 @@ const removal: Schemas['JobDto'] = {
 	finished_at: null
 };
 
+const tag: Schemas['TagDto'] = {
+	key: 'invented',
+	name: 'Voyages',
+	description: 'Tickets.',
+	color: '#2f9e44',
+	is_default: false,
+	deletable: true,
+	mail_count: 2
+};
+
 let closeStream: () => void;
 
 /** Invented answers; a path that is missing cannot be reached. */
@@ -59,7 +69,7 @@ beforeEach(async () => {
 		'/api/v1/health': health,
 		'/api/v1/devices': devices,
 		'/api/v1/accounts': { accounts: [account], connectable: ['imap'] },
-		'/api/v1/tags': [],
+		'/api/v1/tags': [tag],
 		'/api/v1/jobs': [],
 		'/api/v1/settings/language': { language: 'en' }
 	};
@@ -126,7 +136,7 @@ it('marks the device that is used, and only that one', async () => {
 	await expect.element(device('Phone')).not.toMatchTextContent(/This device/);
 });
 
-it('has its five sections', async () => {
+it('has its six sections', async () => {
 	const screen = await render(Page);
 	const part = (name: string) => screen.getByRole('region', { name });
 	for (const name of ['Mode', 'Colours', 'Density']) {
@@ -136,6 +146,7 @@ it('has its five sections', async () => {
 		.element(part('Language').getByLabelText('Language of the interface'))
 		.toHaveValue('en');
 	await expect.element(part('Accounts')).toBeVisible();
+	await expect.element(part('Tags')).toBeVisible();
 	await expect.element(part('Devices')).toBeVisible();
 	await expect.element(part('System status')).toBeVisible();
 });
@@ -143,6 +154,7 @@ it('has its five sections', async () => {
 describe('when a part fails, the others show', () => {
 	const PARTS = [
 		['/api/v1/accounts', 'Accounts', 'ann@example.com'],
+		['/api/v1/tags', 'Tags', 'Voyages'],
 		['/api/v1/devices', 'Devices', 'Phone'],
 		['/api/v1/health', 'System status', 'Operational, version 1.2.3'],
 		['/api/v1/jobs', 'System status', 'No running job.']
@@ -269,4 +281,38 @@ it('reloads the accounts when the server says that they changed', async () => {
 	const [{ onEvent }] = mocks.connectEvents.mock.calls[0] as [EventStreamOptions];
 	onEvent({ type: 'accounts_changed' });
 	await expect.element(screen.getByText('No account is connected yet.')).toBeVisible();
+});
+
+describe('the anchor of the tags', () => {
+	const scroll = () => vi.spyOn(Element.prototype, 'scrollIntoView');
+	let scrolled: ReturnType<typeof scroll>;
+	let address: string;
+	beforeEach(() => {
+		address = location.href;
+		scrolled = scroll().mockImplementation(() => {});
+	});
+	afterEach(() => {
+		scrolled.mockRestore();
+		history.replaceState(history.state, '', address);
+	});
+
+	it('is scrolled to once the parts above have loaded, and only then', async () => {
+		history.replaceState(history.state, '', '#tags');
+		const screen = await connected();
+		await expect.element(screen.getByText('Voyages')).toBeVisible();
+		await vi.waitFor(() => expect(scrolled).toHaveBeenCalledOnce());
+		expect((scrolled.mock.contexts[0] as Element).id).toBe('tags');
+		answers['/api/v1/tags'] = [{ ...tag, name: 'Journeys' }];
+		const [{ onEvent }] = mocks.connectEvents.mock.calls[0] as [EventStreamOptions];
+		onEvent({ type: 'tags_changed' });
+		await expect.element(screen.getByText('Journeys')).toBeVisible();
+		expect(scrolled).toHaveBeenCalledOnce();
+	});
+
+	it('is left alone without it', async () => {
+		const screen = await connected();
+		await expect.element(screen.getByText('Voyages')).toBeVisible();
+		await expect.element(screen.getByText('Tablet')).toBeVisible();
+		expect(scrolled).not.toHaveBeenCalled();
+	});
 });

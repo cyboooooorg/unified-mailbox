@@ -8,8 +8,6 @@ const failure = (status: number, code: string): [number, unknown] => [
 	status,
 	{ error: { code, message: 'invented' } }
 ];
-const fits = (text: string | null, max: number) =>
-	text === null || (text.trim() !== '' && [...text.trim()].length <= max);
 
 /**
  * The tags of one fake server, which the tests edit, with the answers of
@@ -30,32 +28,27 @@ export function fakeTags(
 	const taken = (name: string | null, own: string | null) =>
 		name !== null &&
 		known.some((tag) => tag.key !== own && tag.name?.toLowerCase() === name.trim().toLowerCase());
-	const refused = (body: Schemas['TagUpdateDto'], own: string | null) => {
-		if (!fits(body.name, 40) || !fits(body.description, 500)) {
-			return failure(422, 'invalid_request');
-		}
-		if (!/^#[0-9a-f]{6}$/i.test(body.color)) return failure(422, 'invalid_request');
-		return taken(body.name, own) ? failure(409, 'tag_name_taken') : null;
+	/** As the server: accents stripped, the rest of what is not ASCII dropped. */
+	const derived = (name: string) => {
+		const ascii = name.normalize('NFKD').replace(/[^ -~]/g, '');
+		const slug = ascii
+			.toLowerCase()
+			.replace(/[^a-z0-9]+/g, '-')
+			.replace(/^-|-$/g, '');
+		let key = slug || 'tag';
+		for (let next = 2; known.some((tag) => tag.key === key); next++) key = `${slug}-${next}`;
+		return key;
 	};
 
 	return {
 		list: (): [number, unknown] => [200, known.map(counted)],
 		create(body: Schemas['TagCreateDto']): [number, unknown] {
-			const color = body.color ?? '#868e96';
-			const no = refused({ ...body, color }, null);
-			if (no) return no;
-			const slug =
-				body.name
-					.trim()
-					.toLowerCase()
-					.replace(/[^a-z0-9]+/g, '-') || 'tag';
-			let key = slug;
-			for (let next = 2; known.some((tag) => tag.key === key); next++) key = `${slug}-${next}`;
+			if (taken(body.name, null)) return failure(409, 'tag_name_taken');
 			const tag: Tag = {
-				key,
+				key: derived(body.name),
 				name: body.name.trim(),
 				description: body.description.trim(),
-				color,
+				color: (body.color ?? '#868e96').toLowerCase(),
 				is_default: false,
 				deletable: true,
 				mail_count: 0
@@ -65,36 +58,30 @@ export function fakeTags(
 			return [201, tag];
 		},
 		update(key: string, body: Schemas['TagUpdateDto']): [number, unknown] {
-			const tag = known.find((one) => one.key === key);
-			if (!tag) return failure(404, 'not_found');
-			const no = refused(body, key);
-			if (no) return no;
+			const tag = known.find((one) => one.key === key)!;
 			// A tag of the user has no translated text to fall back to.
 			if (!tag.is_default && (body.name === null || body.description === null)) {
 				return failure(422, 'invalid_request');
 			}
+			if (taken(body.name, key)) return failure(409, 'tag_name_taken');
 			const next = {
 				...tag,
 				name: body.name?.trim() ?? null,
 				description: body.description?.trim() ?? null,
-				color: body.color
+				color: body.color.toLowerCase()
 			};
-			known = known.map((one) => (one === tag ? next : one));
-			changed();
+			const same =
+				next.name === tag.name && next.description === tag.description && next.color === tag.color;
+			if (!same) {
+				known = known.map((one) => (one === tag ? next : one));
+				changed();
+			}
 			return [200, counted(next)];
 		},
-		/** Without a body: `null` when it is done. */
-		remove(key: string, moveTo: string | null): [number, unknown] | null {
-			const tag = known.find((one) => one.key === key);
-			if (!tag) return failure(404, 'not_found');
-			if (!tag.deletable) return failure(409, 'tag_protected');
-			if (moveTo !== null && (moveTo === key || !known.some((one) => one.key === moveTo))) {
-				return failure(422, 'invalid_request');
-			}
-			known = known.filter((one) => one !== tag);
+		remove(key: string, moveTo: string | null): void {
+			known = known.filter((one) => one.key !== key);
 			retag(key, moveTo);
 			changed();
-			return null;
 		}
 	};
 }

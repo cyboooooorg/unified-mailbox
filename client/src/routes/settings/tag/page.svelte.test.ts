@@ -503,9 +503,155 @@ describe('a save', () => {
 		await vi.waitFor(back);
 		expect(messages.current?.text).toBe('Tag saved.');
 	});
+
+	it('pending takes nothing more', async () => {
+		mocks.put.mockReturnValue(new Promise(() => {}));
+		const screen = await open('work');
+		await press(screen, 'Save');
+		await expect.element(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+		// Past the disabled button, as a script or a fast Enter would.
+		document.querySelector('form')!.requestSubmit();
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(mocks.put).toHaveBeenCalledOnce();
+	});
+
+	it('refused takes each error away as its field is typed in', async () => {
+		const screen = await open();
+		await press(screen, 'Create');
+		await expect.element(screen.getByRole('alert')).toBeInTheDocument();
+		expect(screen.getByRole('alert').elements()).toHaveLength(1);
+		await expect
+			.element(description(screen))
+			.toHaveAccessibleDescription('Say which mails Claude files under it.');
+		await name(screen).fill('T');
+		expect(screen.getByText('Give the tag a name.').elements()).toHaveLength(0);
+		await expect.element(name(screen)).not.toHaveAttribute('aria-invalid');
+		await description(screen).fill('T');
+		expect(screen.getByText('Say which mails Claude files under it.').elements()).toHaveLength(0);
+		await expect.element(description(screen)).not.toHaveAttribute('aria-invalid');
+	});
+
+	it('accepts another case of its own name, and refuses the name of another', async () => {
+		const screen = await open('invoices');
+		await name(screen).fill('Work');
+		await press(screen, 'Save');
+		await expect.element(screen.getByText('A tag already has this name.')).toBeInTheDocument();
+		expect(mocks.put).not.toHaveBeenCalled();
+		await name(screen).fill('INVOICES');
+		await press(screen, 'Save');
+		await vi.waitFor(back);
+		expect(sent(mocks.put)).toMatchObject({ name: 'INVOICES' });
+	});
 });
 
-describe('a tag deleted elsewhere', () => {
+describe('the page of a tag', () => {
+	it('tries again after an answered error', async () => {
+		mocks.get.mockResolvedValueOnce(refused('internal', 500));
+		const screen = await open('work');
+		await press(screen, 'Try again');
+		await expect.element(name(screen)).toHaveValue('Work');
+	});
+
+	it('has no link without mails', async () => {
+		const screen = await open('work');
+		await expect.element(name(screen)).toHaveValue('Work');
+		expect(screen.getByRole('link').elements()).toHaveLength(0);
+	});
+
+	it('says "its mail" for one', async () => {
+		tags = [tag('work', { mail_count: 1 })];
+		const screen = await open('work');
+		await expect.element(screen.getByRole('link', { name: 'See its mail' })).toBeInTheDocument();
+	});
+
+	it.each([{ name: 'Job' }, { description: 'My job.' }])(
+		'offers the original texts for %o alone',
+		async (over) => {
+			tags = [tag('work', over)];
+			const screen = await open('work');
+			await expect
+				.element(screen.getByRole('button', { name: 'Original texts' }))
+				.toBeInTheDocument();
+		}
+	);
+});
+
+/** The next answer, given by hand. */
+function held(call: typeof mocks.get) {
+	let answer: (value: unknown) => void = () => {};
+	call.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+	return (value: unknown) => answer(value);
+}
+
+const deleteButton = () => dialog().getByRole('button', { name: 'Delete', exact: true });
+
+describe('the delete dialog', () => {
+	it('waits for the counts before it deletes', async () => {
+		const screen = await open('invoices');
+		await expect.element(name(screen)).toHaveValue('Invoices');
+		const answer = held(mocks.get);
+		await press(screen, 'Delete…');
+		await expect.element(deleteButton()).toBeDisabled();
+		answer({ data: tags, response: { status: 200 } });
+		await expect.element(deleteButton()).toBeEnabled();
+	});
+
+	it('keeps the counts and the targets when they cannot be read again', async () => {
+		const screen = await open('invoices');
+		await expect.element(name(screen)).toHaveValue('Invoices');
+		mocks.get.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+		await press(screen, 'Delete…');
+		await expect.element(deleteButton()).toBeEnabled();
+		await expect.element(dialog().getByLabelText('Its 42 mails go to')).toBeInTheDocument();
+		expect((target().element() as HTMLSelectElement).options).toHaveLength(3);
+	});
+
+	it('deletes once, and does not move who left', async () => {
+		const answer = held(mocks.del);
+		const screen = await open('invoices');
+		await press(screen, 'Delete…');
+		await confirm();
+		await expect.element(deleteButton()).toBeDisabled();
+		(deleteButton().element() as HTMLButtonElement).click();
+		expect(mocks.del).toHaveBeenCalledOnce();
+		await screen.unmount();
+		answer(gone);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(mocks.goto).not.toHaveBeenCalled();
+		expect(messages.current).toBeNull();
+	});
+
+	it('shows a late refusal under the form, and starts anew when reopened', async () => {
+		const answer = held(mocks.del);
+		const screen = await ask('invoices');
+		await target().selectOptions('Work');
+		await confirm();
+		await dialog().getByRole('button', { name: 'Cancel' }).click();
+		await expect.element(dialog()).not.toBeInTheDocument();
+		answer(refused('tag_in_use', 409));
+		await expect
+			.element(screen.getByText('This tag is in use and cannot be deleted.'))
+			.toBeInTheDocument();
+		await press(screen, 'Delete…');
+		await expect.element(target()).toHaveValue('');
+		expect(dialog().getByText('This tag is in use and cannot be deleted.').elements()).toHaveLength(
+			0
+		);
+	});
+
+	it('says a plain error for a 422 without a target', async () => {
+		mocks.del.mockResolvedValue(refused('invalid_request', 422));
+		await ask('invoices');
+		await confirm();
+		await expect.element(dialog().getByRole('alert')).toBeInTheDocument();
+		expect(
+			dialog()
+				.getByText(/That tag no longer exists/)
+				.elements()
+		).toHaveLength(0);
+		expect(mocks.goto).not.toHaveBeenCalled();
+	});
+
 	it('keeps the name of a tag deleted elsewhere', async () => {
 		mocks.del.mockResolvedValue(refused('not_found', 404));
 		const screen = await open('invoices');

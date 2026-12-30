@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import './tokens.css';
@@ -43,6 +43,38 @@ describe('ColorChoice', () => {
 		await expect.element(screen.getByRole('radio', { name: 'Other' })).toBeChecked();
 		await screen.getByRole('radio', { name: 'Orange' }).click();
 		expect(screen.getByLabelText('Choose the colour').elements()).toHaveLength(0);
+	});
+
+	describe('the picker', () => {
+		const spy = () => vi.spyOn(HTMLInputElement.prototype, 'showPicker');
+		let show: ReturnType<typeof spy>;
+		beforeEach(() => {
+			show = spy().mockImplementation(() => {});
+		});
+		afterEach(() => show.mockRestore());
+
+		it('opens at a press on "Other"', async () => {
+			const screen = await render(ColorChoice, props('#e8590c'));
+			await screen.getByRole('radio', { name: 'Other' }).click();
+			expect(show).toHaveBeenCalledOnce();
+		});
+
+		it('stays shut when the arrows reach "Other"', async () => {
+			const screen = await render(ColorChoice, props('#2f9e44'));
+			await userEvent.keyboard('{Tab}{ArrowRight}');
+			await expect.element(screen.getByRole('radio', { name: 'Other' })).toBeChecked();
+			await expect.element(screen.getByLabelText('Choose the colour')).toBeInTheDocument();
+			expect(show).not.toHaveBeenCalled();
+		});
+
+		it('leaves its field to press when it cannot be opened', async () => {
+			show.mockImplementation(() => {
+				throw new DOMException('invented', 'NotAllowedError');
+			});
+			const screen = await render(ColorChoice, props('#e8590c'));
+			await screen.getByRole('radio', { name: 'Other' }).click();
+			await expect.element(screen.getByLabelText('Choose the colour')).toBeInTheDocument();
+		});
 	});
 
 	it('knows a colour written in capitals', async () => {
