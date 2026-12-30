@@ -10,7 +10,8 @@ import {
 	toQuery,
 	toSearch,
 	type Chip,
-	type Filters
+	type Filters,
+	tagSearch
 } from './filters';
 
 const parse = (search: string) => parseFilters(new URLSearchParams(search));
@@ -316,4 +317,17 @@ it.each([
 	expect(chip(of, 'statistics')).toMatchObject({ statistics, without: START });
 	expect(isStarting(chip(of, 'statistics'))).toBe(false);
 	expect(toQuery(START, noon)).not.toHaveProperty('left_out');
+});
+
+describe('tagSearch', () => {
+	const query = (key: string) =>
+		toQuery(parseFilters(new URLSearchParams(tagSearch(key))), new Date());
+
+	it('asks for the tag everywhere, its phishing included', () => {
+		expect(query('invoices')).toEqual({ tag: ['invoices'] });
+	});
+
+	it('looks for spam in the junk too', () => {
+		expect(query('spam')).toEqual({ tag: ['spam'], location: ['inbox', 'archive', 'junk'] });
+	});
 });

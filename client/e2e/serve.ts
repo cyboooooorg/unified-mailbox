@@ -13,7 +13,8 @@ import {
 	png,
 	viewOf
 } from './contents';
-import { folders, inventedMails, mailCounts, mailPage, mailSenders, tags } from './mails';
+import { folders, inventedMails, mailCounts, mailPage, mailSenders } from './mails';
+import { fakeTags } from './tag-store';
 
 type Schemas = components['schemas'];
 
@@ -143,7 +144,6 @@ const API: Record<string, unknown> = {
 	'POST /api/v1/accounts/imap': connectImap,
 	'DELETE /api/v1/accounts/1': (): [number, unknown] => [202, { job_id: removal.id }],
 	'GET /api/v1/jobs/12': removal,
-	'GET /api/v1/tags': tags,
 	'GET /api/v1/sync': sync,
 	'GET /api/v1/classifier/status': classifier,
 	'GET /api/v1/folders': folders,
@@ -194,6 +194,13 @@ export async function serve(
 		status: 'succeeded',
 		finished_at: '2026-01-05T09:00:01Z'
 	};
+	const labels = fakeTags(
+		() => mails,
+		(from, to) => {
+			mails = mails.map((mail) => (mail.tag === from ? { ...mail, tag: to } : mail));
+		},
+		publish
+	);
 	/** The mails before each move, by the id of its job. */
 	const moved = new Map<number, typeof mails>();
 	const move = (ids: number[], to: Schemas['MoveTargetDto']): [number, unknown] => {
@@ -243,6 +250,8 @@ export async function serve(
 	const refused = new Set<string>();
 	const pictures = [png(120, 40, [59, 76, 200]), png(528, 220, [190, 205, 225])];
 	const inbox: Record<string, (body: unknown, query: URLSearchParams) => [number, unknown]> = {
+		'GET /api/v1/tags': () => labels.list(),
+		'POST /api/v1/tags': (body) => labels.create(body as Schemas['TagCreateDto']),
 		'GET /api/v1/mails': (_, query) => [200, mailPage(mails, query)],
 		'GET /api/v1/mails/counts': (_, query) => [200, mailCounts(mails, query)],
 		'GET /api/v1/mails/senders': (_, query) => [200, mailSenders(mails, query)],
@@ -344,6 +353,19 @@ export async function serve(
 			const route = `${request.method} ${path}`;
 			if (failing && path.startsWith('/api/v1/mails')) {
 				json(response, 503, { error: { code: 'provider_unavailable', message: 'invented' } });
+				return;
+			}
+			const label = /^(PUT|DELETE) \/api\/v1\/tags\/([^/]+)$/.exec(route);
+			if (label) {
+				void text(request).then((body) => {
+					const [, method, key] = label;
+					const answer =
+						method === 'PUT'
+							? labels.update(key, JSON.parse(body) as Schemas['TagUpdateDto'])
+							: labels.remove(key, searchParams.get('move_to'));
+					if (answer) json(response, ...answer);
+					else response.writeHead(204).end();
+				});
 				return;
 			}
 			const one = /^PUT \/api\/v1\/mails\/(\d+)\/read$/.exec(route);

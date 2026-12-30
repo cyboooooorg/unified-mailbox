@@ -59,6 +59,7 @@ beforeEach(async () => {
 		'/api/v1/health': health,
 		'/api/v1/devices': devices,
 		'/api/v1/accounts': { accounts: [account], connectable: ['imap'] },
+		'/api/v1/tags': [],
 		'/api/v1/jobs': [],
 		'/api/v1/settings/language': { language: 'en' }
 	};

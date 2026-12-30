@@ -13,8 +13,11 @@ Its screens:
   see [Home](#home).
 - `/inbox`: the mails of every account in one list, newest first, with filters,
   read and unread, a selection and keyboard shortcuts; see [Inbox](#inbox).
-- `/settings`: appearance, language, accounts, paired devices with this one
-  marked, and the system status (server health, event stream, running jobs).
+- `/settings`: appearance, language, accounts, tags, paired devices with this
+  one marked, and the system status (server health, event stream, running
+  jobs); see [Settings](#settings).
+- `/settings/tag`: creates a tag, or edits or deletes one (`?key=<key>`); see
+  [Tags](#tags).
 - `/settings/accounts/imap`: connects a Proton Mail (`?kind=proton`) or
   another IMAP mailbox (`?kind=other`), or reconnects one (`?account=<id>`).
 - `/accounts/oauth?result=<outcome>`: where the server sends the browser after
@@ -57,7 +60,7 @@ Run from `client/`:
 - `src/routes/`: the screens (`+layout.svelte` holds the sign-in redirects, the
   navigation, the event stream and the messages, `pair/` the pairing page,
   `inbox/` the list of mails, `statistics/` the statistics, `settings/` the settings and the IMAP form,
-  `accounts/oauth/` the end of a consent).
+  `accounts/oauth/` the end of a consent, `settings/tag/` the page of a tag).
 - `src/lib/ui/`: the tokens, the base styles and the components.
 - `src/lib/theme/`: typed access to `static/theme.js`.
 - `src/lib/nav/`: the navigation, and the title of the tab with its unread count.
@@ -72,7 +75,8 @@ Run from `client/`:
   panes and the width it keeps.
 - `src/lib/moves/`: the moves of mails: their rules, their jobs, their buttons.
 - `src/lib/reader/`: the open mail: its address, what loads it, its screen.
-- `src/lib/settings/`: one component per section of Settings.
+- `src/lib/settings/`: one component per section of Settings, and the rules of
+  the page of a tag (`tags.ts`: the palette, what is sent, the name clash).
 - `src/lib/api/`: the typed client, the error messages, the generated types.
 - `src/lib/auth/`: the token store, the session, the device name rules.
 - `src/lib/events/`: the event stream reader, and the hub that shares it between
@@ -134,8 +138,41 @@ of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
   applies: a test collects the CSP violations of the page. Use the `expect`
   that `eachBrowser` gives, not the one of `vitest`: the browsers run at the
   same time. Run `npm run build` first.
+  The mails and the tags of the fake server can be changed, and each server has
+  its own (`e2e/tag-store.ts` answers as the server's tag routes): a test that
+  changes them starts its own.
 
 `npx vitest --project unit` or `--project browser` runs one kind.
+
+## Settings
+
+Each part loads on its own, and a failure shows in that part only. The accounts,
+the devices, the jobs and the tags follow their events (`tags_changed` for the
+tags), and everything is loaded again at each reconnection.
+
+### Tags
+
+The section lists the tags in the order of the server, each row leading to
+`/settings/tag?key=<key>`; "New tag" leads to the same page without `key`. The
+[design](../docs/superpowers/specs/2026-12-30-tags-screen-design.md) says what
+the page holds. What matters when changing it:
+
+- A default tag the user has not edited has no stored texts: the page shows the
+  translated ones, and sends `null` for a text left as such, so that it still
+  follows the language.
+- A name is refused when another tag shows it in either language, as the search
+  matches both.
+- What is typed does not follow `tags_changed`. The tags are read again when the
+  delete dialog opens, for its counts and its choices.
+- Cancel, Save and Delete go back to `/settings#tags`, replacing the page of the
+  tag in the history.
+- "See its mails" leads to the list filtered by the tag (`tagSearch` in
+  `src/lib/inbox/filters.ts`). The filters cannot say "everywhere but the trash":
+  for spam it looks in the inbox, the archive and the junk, which leaves the
+  folders out; for any other tag it looks everywhere but the junk (and the sent
+  mails). The list may then hold fewer mails than the count.
+- `api/openapi.json` declares `move_to` of `DELETE /api/v1/tags/{key}` in the
+  path; the server reads it from the query, and the page sends it there.
 
 ## Home
 
@@ -407,7 +444,7 @@ void connectEvents({
 unsubscribes. `events.state` is the state of the stream: a screen that loads only
 on connect also loads when it is already `connected`.
 
-On connect, Settings reloads health, devices, accounts and jobs; `job` events add,
+On connect, Settings reloads health, devices, accounts, tags and jobs; `job` events add,
 update or drop a running job, `device_revoked` reloads the devices, and
 `accounts_changed` and `sync_changed` reload the accounts (the time of the last
 sync changes without an `accounts_changed`). `src/lib/accounts/removals.ts`

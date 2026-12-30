@@ -19,6 +19,7 @@ function setup() {
 		loadHealth: vi.fn(() => Promise.resolve()),
 		deviceSync: { load: vi.fn(() => Promise.resolve()), changed: vi.fn() },
 		accountSync: { load: vi.fn(() => Promise.resolve()), changed: vi.fn() },
+		tagSync: { load: vi.fn(() => Promise.resolve()), changed: vi.fn() },
 		removals: { apply: vi.fn(), refresh: vi.fn() },
 		jobSync: { load: vi.fn(() => Promise.resolve()), apply: vi.fn() },
 		languageSync: { sync: vi.fn(() => Promise.resolve()) }
@@ -33,6 +34,7 @@ describe('status handlers', () => {
 		expect(deps.loadHealth).toHaveBeenCalledOnce();
 		expect(deps.deviceSync.load).toHaveBeenCalledOnce();
 		expect(deps.accountSync.load).toHaveBeenCalledOnce();
+		expect(deps.tagSync.load).toHaveBeenCalledOnce();
 		expect(deps.removals.refresh).toHaveBeenCalledOnce();
 		expect(deps.jobSync.load).toHaveBeenCalledOnce();
 		expect(deps.languageSync.sync).toHaveBeenCalledOnce();
@@ -65,6 +67,13 @@ describe('status handlers', () => {
 		handlers.onEvent({ type });
 		expect(deps.accountSync.changed).toHaveBeenCalledOnce();
 		expect(deps.deviceSync.changed).not.toHaveBeenCalled();
+	});
+
+	it('tags_changed_reloads_the_tags', () => {
+		const { deps, handlers } = setup();
+		handlers.onEvent({ type: 'tags_changed' });
+		expect(deps.tagSync.changed).toHaveBeenCalledOnce();
+		expect(deps.accountSync.changed).not.toHaveBeenCalled();
 	});
 
 	it('resync_does_not_reload_again', () => {

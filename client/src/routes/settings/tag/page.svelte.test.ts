@@ -1,0 +1,404 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { page, userEvent } from 'vitest/browser';
+import { render } from 'vitest-browser-svelte';
+import type { components } from '../../../lib/api/schema';
+import { locale } from '../../../lib/i18n/locale.svelte';
+import { runThemeScript } from '../../../lib/theme/script';
+import { messages } from '../../../lib/ui';
+import '../../../lib/ui/tokens.css';
+import Page from './+page.svelte';
+
+type Tag = components['schemas']['TagDto'];
+
+const mocks = vi.hoisted(() => ({
+	goto: vi.fn(),
+	get: vi.fn(),
+	post: vi.fn(),
+	put: vi.fn(),
+	del: vi.fn(),
+	page: { url: new URL('http://localhost/') }
+}));
+vi.mock('$app/navigation', () => ({ goto: mocks.goto }));
+vi.mock('$app/state', () => ({ page: mocks.page }));
+vi.mock('../../../lib/api/app', () => ({
+	api: { GET: mocks.get, POST: mocks.post, PUT: mocks.put, DELETE: mocks.del }
+}));
+
+const tag = (key: string, over: Partial<Tag> = {}): Tag => ({
+	key,
+	name: null,
+	description: null,
+	color: '#e8590c',
+	is_default: true,
+	deletable: true,
+	mail_count: 0,
+	...over
+});
+const DESCRIPTION = 'Professional exchanges that need no immediate action.';
+const important = tag('important', { mail_count: 3 });
+const work = tag('work', { color: '#f59f00' });
+const spam = tag('spam', { color: '#74b816', deletable: false });
+const invoices = tag('invoices', {
+	name: 'Invoices',
+	description: 'Receipts.',
+	color: '#123456',
+	is_default: false,
+	mail_count: 42
+});
+
+let tags: Tag[];
+const ok = { data: {}, response: { status: 200 } };
+const gone = { response: { status: 204 } };
+const refused = (code: string, status: number) => ({
+	error: { error: { code, message: 'invented' } },
+	response: { status }
+});
+
+beforeEach(async () => {
+	tags = [important, work, spam, invoices];
+	mocks.goto.mockReset().mockResolvedValue(undefined);
+	mocks.get
+		.mockReset()
+		.mockImplementation(() => Promise.resolve({ data: tags, response: { status: 200 } }));
+	mocks.post.mockReset().mockResolvedValue(ok);
+	mocks.put.mockReset().mockResolvedValue(ok);
+	mocks.del.mockReset().mockResolvedValue(gone);
+	messages.hide();
+	locale.set('en');
+	await runThemeScript();
+});
+
+async function open(key?: string) {
+	mocks.page.url = new URL('http://localhost/settings/tag');
+	if (key !== undefined) mocks.page.url.searchParams.set('key', key);
+	const screen = await render(Page);
+	return screen;
+}
+
+type Screen = Awaited<ReturnType<typeof open>>;
+
+const name = (screen: Screen) => screen.getByLabelText('Name', { exact: true });
+const description = (screen: Screen) => screen.getByLabelText('Description', { exact: true });
+const press = (screen: Screen, label: string) =>
+	screen.getByRole('button', { name: label, exact: true }).click();
+const back = () =>
+	expect(mocks.goto).toHaveBeenCalledExactlyOnceWith('/settings#tags', {
+		replaceState: true
+	});
+
+/** The body of the one call made. */
+const sent = (call: typeof mocks.put) =>
+	(call.mock.calls[0] as [string, { body: unknown }])[1].body;
+
+describe('a new tag', () => {
+	it('starts with the first colour no tag uses, and is created trimmed', async () => {
+		const screen = await open();
+		await expect.element(screen.getByRole('heading', { name: 'New tag' })).toBeInTheDocument();
+		await expect.element(screen.getByRole('radio', { name: 'Green' })).toBeChecked();
+		expect(screen.getByRole('button', { name: 'Delete…' }).elements()).toHaveLength(0);
+		expect(screen.getByRole('link').elements()).toHaveLength(0);
+		await name(screen).fill('  Travel ');
+		await description(screen).fill(' Tickets and bookings. ');
+		await press(screen, 'Create');
+		await vi.waitFor(back);
+		expect(mocks.post).toHaveBeenCalledOnce();
+		expect(mocks.post.mock.calls[0][0]).toBe('/api/v1/tags');
+		expect(sent(mocks.post)).toEqual({
+			name: 'Travel',
+			description: 'Tickets and bookings.',
+			color: '#2f9e44'
+		});
+	});
+
+	it('takes another colour', async () => {
+		const screen = await open();
+		await screen.getByRole('radio', { name: 'Other' }).click();
+		await screen.getByLabelText('Choose the colour').fill('#010203');
+		await name(screen).fill('Travel');
+		await description(screen).fill('Tickets.');
+		await press(screen, 'Create');
+		await vi.waitFor(back);
+		expect(sent(mocks.post)).toMatchObject({ color: '#010203' });
+	});
+
+	it('refuses an empty name and an empty description, each with its message', async () => {
+		const screen = await open();
+		await name(screen).fill('   ');
+		await press(screen, 'Create');
+		await expect.element(screen.getByText('Give the tag a name.')).toBeInTheDocument();
+		await expect
+			.element(screen.getByText('Say which mails Claude files under it.'))
+			.toBeInTheDocument();
+		await expect.element(name(screen)).toHaveAttribute('aria-invalid', 'true');
+		await expect.element(name(screen)).toHaveAccessibleDescription('Give the tag a name.');
+		await expect.element(name(screen)).toHaveFocus();
+		await name(screen).fill('Travel');
+		await press(screen, 'Create');
+		expect(screen.getByText('Give the tag a name.').elements()).toHaveLength(0);
+		await expect.element(description(screen)).toHaveFocus();
+		expect(mocks.post).not.toHaveBeenCalled();
+	});
+
+	it('limits the two texts', async () => {
+		const screen = await open();
+		await expect.element(name(screen)).toHaveAttribute('maxlength', '40');
+		await expect.element(description(screen)).toHaveAttribute('maxlength', '500');
+	});
+
+	it('refuses a name another tag shows', async () => {
+		const screen = await open();
+		await name(screen).fill(' important');
+		await description(screen).fill('Tickets.');
+		await press(screen, 'Create');
+		await expect.element(screen.getByText('A tag already has this name.')).toBeInTheDocument();
+		expect(mocks.post).not.toHaveBeenCalled();
+	});
+
+	it('keeps what was typed when the server refuses', async () => {
+		mocks.post.mockResolvedValueOnce(refused('tag_name_taken', 409));
+		const screen = await open();
+		await name(screen).fill('Travel');
+		await description(screen).fill('Tickets.');
+		await press(screen, 'Create');
+		await expect.element(screen.getByText('A tag already has this name.')).toBeInTheDocument();
+		await expect.element(name(screen)).toHaveAttribute('aria-invalid', 'true');
+		await expect.element(name(screen)).toHaveValue('Travel');
+		expect(mocks.goto).not.toHaveBeenCalled();
+		// Another failure, and no answer at all.
+		mocks.post.mockResolvedValueOnce(refused('internal', 500));
+		await press(screen, 'Create');
+		await expect.element(screen.getByText(/Something went wrong/)).toBeInTheDocument();
+		mocks.post.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+		await press(screen, 'Create');
+		await expect.element(screen.getByText(/Something went wrong/)).toBeInTheDocument();
+		await expect.element(description(screen)).toHaveValue('Tickets.');
+	});
+
+	it('does nothing at a second press, and does not move who left', async () => {
+		let answer: (value: unknown) => void = () => {};
+		mocks.post.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+		const screen = await open();
+		await name(screen).fill('Travel');
+		await description(screen).fill('Tickets.');
+		await press(screen, 'Create');
+		await userEvent.click(name(screen));
+		await userEvent.keyboard('{Enter}');
+		expect(mocks.post).toHaveBeenCalledOnce();
+		await screen.unmount();
+		answer(ok);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(mocks.goto).not.toHaveBeenCalled();
+	});
+
+	it('is left with Cancel', async () => {
+		const screen = await open();
+		await press(screen, 'Cancel');
+		back();
+		expect(mocks.post).not.toHaveBeenCalled();
+	});
+});
+
+describe('a tag', () => {
+	it('of the default ones shows its translated texts, and sends them as null', async () => {
+		const screen = await open('work');
+		await expect.element(name(screen)).toHaveValue('Work');
+		await expect.element(description(screen)).toHaveValue(DESCRIPTION);
+		await expect.element(screen.getByText(/stays “work”/)).toBeInTheDocument();
+		await expect.element(screen.getByRole('radio', { name: 'Amber' })).toBeChecked();
+		expect(screen.getByRole('button', { name: 'Original texts' }).elements()).toHaveLength(0);
+		await screen.getByRole('radio', { name: 'Red' }).click();
+		await press(screen, 'Save');
+		await vi.waitFor(back);
+		expect(mocks.put.mock.calls[0]).toMatchObject([
+			'/api/v1/tags/{key}',
+			{ params: { path: { key: 'work' } } }
+		]);
+		expect(sent(mocks.put)).toEqual({ name: null, description: null, color: '#c92a2a' });
+	});
+
+	it('takes back the original texts, which Save keeps', async () => {
+		tags = [tag('work', { name: 'Job', description: 'My job.' })];
+		const screen = await open('work');
+		await expect.element(name(screen)).toHaveValue('Job');
+		await press(screen, 'Original texts');
+		await expect.element(name(screen)).toHaveValue('Work');
+		await expect.element(description(screen)).toHaveValue(DESCRIPTION);
+		expect(mocks.put).not.toHaveBeenCalled();
+		await press(screen, 'Save');
+		await vi.waitFor(back);
+		expect(sent(mocks.put)).toMatchObject({ name: null, description: null });
+	});
+
+	it('offers the original texts when one of them alone is the user’s', async () => {
+		tags = [tag('work', { description: 'My job.' })];
+		const screen = await open('work');
+		await expect
+			.element(screen.getByRole('button', { name: 'Original texts' }))
+			.toBeInTheDocument();
+	});
+
+	it('of the user shows its own, and its other colour', async () => {
+		const screen = await open('invoices');
+		await expect.element(screen.getByRole('heading', { name: 'Tag' })).toBeInTheDocument();
+		await expect.element(name(screen)).toHaveValue('Invoices');
+		await expect.element(screen.getByRole('radio', { name: 'Other' })).toBeChecked();
+		await expect.element(screen.getByLabelText('Choose the colour')).toHaveValue('#123456');
+		expect(screen.getByRole('button', { name: 'Original texts' }).elements()).toHaveLength(0);
+		await expect
+			.element(screen.getByRole('link', { name: 'See its 42 mails' }))
+			.toHaveAttribute('href', '/inbox?in=everywhere&tag=invoices&spam=shown');
+		await description(screen).fill('Receipts, orders.');
+		await press(screen, 'Save');
+		await vi.waitFor(back);
+		expect(sent(mocks.put)).toEqual({
+			name: 'Invoices',
+			description: 'Receipts, orders.',
+			color: '#123456'
+		});
+	});
+
+	it('that is gone says so on Save, and keeps the page', async () => {
+		mocks.put.mockResolvedValue(refused('not_found', 404));
+		const screen = await open('invoices');
+		await press(screen, 'Save');
+		await expect.element(screen.getByText('This tag no longer exists.')).toBeInTheDocument();
+		await expect.element(name(screen)).toHaveValue('Invoices');
+		expect(mocks.goto).not.toHaveBeenCalled();
+	});
+
+	it('that does not exist says so, with a way back', async () => {
+		const screen = await open('nothing');
+		await expect.element(screen.getByText('This tag no longer exists.')).toBeInTheDocument();
+		expect(screen.getByRole('textbox').elements()).toHaveLength(0);
+		await press(screen, 'Back to Settings');
+		back();
+	});
+
+	it('loads again with "Try again"', async () => {
+		mocks.get.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+		const screen = await open('work');
+		await expect.element(screen.getByText('Server unreachable')).toBeInTheDocument();
+		await press(screen, 'Try again');
+		await expect.element(name(screen)).toHaveValue('Work');
+	});
+
+	it('protected says why it is not deleted', async () => {
+		const screen = await open('spam');
+		await expect.element(screen.getByText(/cannot be deleted/)).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Delete…' }).elements()).toHaveLength(0);
+	});
+});
+
+const dialog = () => page.getByRole('dialog');
+const target = () => dialog().getByRole('combobox');
+const confirm = () => dialog().getByRole('button', { name: 'Delete', exact: true }).click();
+const query = () => (mocks.del.mock.calls[0] as [string, { params: unknown }])[1].params;
+
+async function ask(key: string) {
+	const screen = await open(key);
+	await press(screen, 'Delete…');
+	await expect.element(dialog()).toBeInTheDocument();
+	return screen;
+}
+
+describe('deleting', () => {
+	it('asks where the mails go, never to spam, with Cancel focused', async () => {
+		await ask('invoices');
+		await expect.element(dialog()).toHaveAccessibleName('Delete \u2068Invoices\u2069?');
+		await expect.element(dialog()).toHaveAccessibleDescription('Claude no longer picks it.');
+		await expect.element(dialog().getByRole('button', { name: 'Cancel' })).toHaveFocus();
+		await expect.element(dialog().getByLabelText('Its 42 mails go to')).toBeInTheDocument();
+		const options = [...(target().element() as HTMLSelectElement).options];
+		expect(options.map((option) => option.text)).toEqual(['No tag', 'Important', 'Work']);
+		await expect.element(dialog().getByText(/old label/)).toBeInTheDocument();
+		expect(
+			dialog()
+				.getByText(/Home cannot tell/)
+				.elements()
+		).toHaveLength(0);
+		await confirm();
+		await vi.waitFor(back);
+		expect(mocks.del.mock.calls[0][0]).toBe('/api/v1/tags/{key}');
+		expect(query()).toEqual({ path: { key: 'invoices' }, query: {} });
+		expect(messages.current?.text).toBe('\u2068Invoices\u2069 was deleted.');
+	});
+
+	it('sends the mails to the tag chosen', async () => {
+		await ask('invoices');
+		await target().selectOptions('Work');
+		await confirm();
+		await vi.waitFor(back);
+		expect(query()).toEqual({ path: { key: 'invoices' }, query: { move_to: 'work' } });
+	});
+
+	it('has no choice without mails', async () => {
+		await ask('work');
+		expect(target().elements()).toHaveLength(0);
+		expect(
+			dialog()
+				.getByText(/old label/)
+				.elements()
+		).toHaveLength(0);
+	});
+
+	it('counts the mails as they are when it opens', async () => {
+		const screen = await open('work');
+		await expect.element(name(screen)).toHaveValue('Work');
+		tags = [important, { ...work, mail_count: 1 }, spam];
+		await name(screen).fill('Job');
+		await press(screen, 'Delete…');
+		await expect.element(dialog().getByLabelText('Its mail goes to')).toBeInTheDocument();
+		// What is being typed is not touched.
+		await expect.element(name(screen)).toHaveValue('Job');
+	});
+
+	it('warns for the important tag', async () => {
+		await ask('important');
+		await expect.element(dialog().getByText(/Home cannot tell/)).toBeInTheDocument();
+	});
+
+	it('deletes nothing with Cancel', async () => {
+		await ask('invoices');
+		await dialog().getByRole('button', { name: 'Cancel' }).click();
+		await expect.element(dialog()).not.toBeInTheDocument();
+		expect(mocks.del).not.toHaveBeenCalled();
+	});
+
+	it('shows a refusal in the dialog, which stays open', async () => {
+		mocks.del.mockResolvedValueOnce(refused('tag_in_use', 409));
+		await ask('invoices');
+		await confirm();
+		await expect
+			.element(dialog().getByText('This tag is in use and cannot be deleted.'))
+			.toBeInTheDocument();
+		mocks.del.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+		await confirm();
+		await expect.element(dialog().getByText(/Something went wrong/)).toBeInTheDocument();
+		expect(mocks.goto).not.toHaveBeenCalled();
+	});
+
+	it('takes a target deleted meanwhile off the list', async () => {
+		mocks.del.mockResolvedValueOnce(refused('invalid_request', 422));
+		await ask('invoices');
+		await target().selectOptions('Work');
+		tags = [important, spam, invoices];
+		await confirm();
+		await expect
+			.element(dialog().getByText('That tag no longer exists. Choose another one.'))
+			.toBeInTheDocument();
+		await vi.waitFor(() =>
+			expect((target().element() as HTMLSelectElement).options).toHaveLength(2)
+		);
+		mocks.del.mockClear();
+		await confirm();
+		await vi.waitFor(back);
+		expect(query()).toEqual({ path: { key: 'invoices' }, query: {} });
+	});
+
+	it('is done when another device did it', async () => {
+		mocks.del.mockResolvedValue(refused('not_found', 404));
+		await ask('invoices');
+		await confirm();
+		await vi.waitFor(back);
+	});
+});
