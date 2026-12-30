@@ -59,9 +59,9 @@
 		justify-content: center;
 		gap: 0.5rem;
 		min-height: max(var(--control), 2.625rem);
-		padding: 0.5625rem 0.5rem;
+		padding: 0.5rem;
 		text-align: center;
-		border: 1px solid var(--line);
+		border: 1px solid var(--mute);
 		border-radius: var(--radius);
 		cursor: pointer;
 	}
@@ -78,7 +78,7 @@
 	label:has(:checked) {
 		border-color: var(--accent);
 		box-shadow: inset 0 0 0 1px var(--accent);
-		font-weight: 650;
+		font-weight: 600;
 	}
 	label:has(:focus-visible) {
 		outline: 2px solid var(--accent);

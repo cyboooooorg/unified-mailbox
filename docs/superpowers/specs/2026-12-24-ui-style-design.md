@@ -146,7 +146,7 @@ never a literal colour.
 | Token | Use |
 | --- | --- |
 | `--bg`, `--ink`, `--mute` | Page, main text, secondary text |
-| `--line` | Separators and quiet borders |
+| `--line` | Separators, and frames that are not controls |
 | `--accent`, `--on-accent` | Main button, filter the user added, focus ring |
 | `--sel` | Selected or hovered row, search field |
 | `--hl`, `--on-hl` | The highlighter: at most the headline figure and the one-time code |
@@ -163,14 +163,15 @@ never a literal colour.
 
 Every text pair above reaches at least 5.4:1 (WCAG AA asks 4.5:1).
 `--line` and `--sel` are too faint to be the only sign of a control or
-of its state: the borders of checkboxes, of the search field and of the
-two starting chips use `--mute`. The focus ring is `--accent`, and
-`--on-hl` on the highlighter, where `--accent` would not show in dark
-mode.
+of its state: the borders of controls use `--mute` (#249). These are the
+fields, the checkboxes, the quiet button, the choices of a `RadioGroup`
+that are not selected, the two starting chips and the tags of Home. The
+focus ring is `--accent`, and `--on-hl` on the highlighter, where
+`--accent` would not show in dark mode.
 
 Three more variables have no colour of a palette: `--shadow`, `--scrim`
 (what dims the page behind a dialog or a sheet) and `--row-y`, the space
-above and below a list row (`0.75rem` airy, `0.4375rem` compact).
+above and below a list row (`0.75rem` airy, `0.375rem` compact).
 
 `--danger` (#252) marks phishing only: the border and the icon of the
 reader's warning, the icon and the label in a list row, and the icon
@@ -185,6 +186,10 @@ mode, the second near the orange of Important.
 A tag's colour is chosen by the user, so it is never a text colour nor
 the only sign: it fills a dot, next to the tag's name in `--mute`. It is
 set with `style:--tag={color}`.
+
+Spacing (gaps, margins, paddings) goes in steps of 4 px, or of 2 px where
+4 is too coarse (6, 10, 14, 18 px): never an odd or a fractional number
+of pixels (#249).
 
 Shape: 6 px corners, hairline separators, no card around a mail. Only
 what floats (menu, panel, message) has a shadow.
@@ -222,13 +227,25 @@ to `'self'`), with `system-ui, sans-serif` behind it.
 | Interface and list | 15 px |
 | Secondary (tag, count) | 13 px, the smallest size used |
 
+Three bold weights, no other (#249):
+
+- 600 for controls and labels: a button, the label of a field, the
+  current page in the navigation, the chosen option, a state in a list
+  row;
+- 700 for titles, for what is unread, such as the senders listed on
+  Home, and for a figure or a name that stands out in its line (`<b>`,
+  `<strong>`);
+- 750 for the sentence of Home alone.
+
 Sizes are written in `rem`, so the reader's own text size applies.
 Unread is bold plus the "unread" state for assistive technology.
 
 ### Icons and buttons
 
 - Lucide, from `@lucide/svelte` (ISC licence), imported one by one,
-  19 px.
+  19 px, or 15 px when it goes with a word inside a line: a state in a
+  list row, whether the sender is verified, the cross of a chip, the
+  arrow of a tag (#249).
 - An action used often is an icon button: 38 px on a computer, 44 px on a
   phone. It always has an accessible name, and a tooltip on a computer.
 - Buttons, fields, navigation and menu items are at least as tall as an

@@ -173,7 +173,7 @@ it('tightens the lists when compact', async () => {
 	document.documentElement.dataset.density = 'airy';
 	await expect.element(phone).toHaveStyle({ paddingTop: '12px' });
 	document.documentElement.dataset.density = 'compact';
-	await expect.element(phone).toHaveStyle({ paddingTop: '7px' });
+	await expect.element(phone).toHaveStyle({ paddingTop: '6px' });
 });
 
 it('shows a job whose total is not known', async () => {

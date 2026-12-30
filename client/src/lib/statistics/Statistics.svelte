@@ -41,7 +41,7 @@
 		{#if count > 0}
 			<a class="row" href="/inbox{toSearch(filters)}">
 				{@render said()}
-				<ChevronRight size={17} aria-hidden="true" />
+				<ChevronRight size={19} aria-hidden="true" />
 			</a>
 		{:else}
 			<p class="row none">{@render said()}</p>
@@ -61,7 +61,7 @@
 	<p>{m.inbox_no_account()}</p>
 	<a class="row" href="/settings">
 		<span class="grow">{m.inbox_connect()}</span>
-		<ChevronRight size={17} aria-hidden="true" />
+		<ChevronRight size={19} aria-hidden="true" />
 	</a>
 {:else if data}
 	<!-- With none left out, it would change nothing. -->
@@ -253,7 +253,7 @@
 	}
 	/* The numbers stay in one column, with or without the arrow of a link. */
 	.none {
-		padding-right: calc(17px + 0.625rem);
+		padding-right: calc(19px + 0.625rem);
 	}
 	.detail {
 		display: block;

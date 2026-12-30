@@ -31,7 +31,7 @@
 		gap: 0.375rem;
 		max-width: 100%;
 		min-height: 2rem;
-		padding: 0.25rem 0.6875rem;
+		padding: 0.25rem 0.75rem;
 		border: 1px solid var(--accent);
 		border-radius: calc(var(--radius) * 2);
 		background: var(--accent);

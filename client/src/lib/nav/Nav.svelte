@@ -77,14 +77,14 @@
 		align-items: center;
 		gap: 0.5rem;
 		min-height: var(--control);
-		padding: 0.375rem 0.6875rem;
+		padding: 0.375rem 0.75rem;
 		border-radius: var(--radius);
 		color: var(--ink);
 		text-decoration: none;
 	}
 	a[aria-current] {
 		background: var(--sel);
-		font-weight: 650;
+		font-weight: 600;
 	}
 	@media (hover: hover) {
 		a:hover {

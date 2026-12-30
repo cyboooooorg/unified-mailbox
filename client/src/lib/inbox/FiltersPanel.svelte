@@ -291,7 +291,7 @@
 	legend {
 		margin-bottom: 0.25rem;
 		padding: 0;
-		font-weight: 650;
+		font-weight: 600;
 	}
 	.columns {
 		display: grid;
