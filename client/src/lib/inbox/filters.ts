@@ -47,6 +47,10 @@ export interface Filters {
 	accounts: number[];
 	/** One address, in lower case. */
 	sender: string | null;
+	/** Each a part of a sender's name or address; they widen, together with `sender`. */
+	from: string[];
+	/** Each a text searched in the mails; they narrow. */
+	text: string[];
 	/** `null`: the mails counted and those left out. */
 	statistics: InStatistics | null;
 	period: Period | null;
@@ -63,6 +67,8 @@ export const START: Filters = {
 	untagged: false,
 	accounts: [],
 	sender: null,
+	from: [],
+	text: [],
 	statistics: null,
 	period: null,
 	spamHidden: true
@@ -98,6 +104,20 @@ function parseSender(value: string | null): string | null {
 	const address = value?.trim().toLowerCase() ?? '';
 	return /^[^\s@]+@[^\s@]+$/.test(address) ? address : null;
 }
+
+/** How many texts, and how many senders, the server searches at once. */
+export const SEARCH_MAX = 10;
+/** The characters of one of them. */
+export const SEARCH_CHARS = 200;
+
+export const tidy = (text: string): string => text.trim().replace(/\s+/g, ' ');
+/** The server finds nothing without a letter or a digit, and refuses it. */
+export const hasWord = (text: string): boolean => /[\p{L}\p{N}]/u.test(text);
+export const isTooLong = (text: string): boolean => [...text].length > SEARCH_CHARS;
+
+/** What the server takes of the texts of a URL. */
+const parseTexts = (values: string[]): string[] =>
+	unique(values.map(tidy).filter((text) => hasWord(text) && !isTooLong(text))).slice(0, SEARCH_MAX);
 
 function parseFolder(value: string): Folder | null {
 	const at = value.indexOf(':');
@@ -154,6 +174,8 @@ export function parseFilters(search: URLSearchParams): Filters {
 				.filter((id) => id !== null)
 		),
 		sender: parseSender(search.get('sender')),
+		from: parseTexts(search.getAll('by')),
+		text: parseTexts(search.getAll('q')),
 		statistics: STATISTICS.find((one) => one === search.get('statistics')) ?? null,
 		period: parsePeriod(search),
 		spamHidden: search.get('spam') !== 'shown'
@@ -167,6 +189,9 @@ export const sameFolder = (a: Folder | null, b: Folder | null): boolean =>
 export function toSearch(filters: Filters): string {
 	const search = new URLSearchParams();
 	const { places, folders, period } = filters;
+	for (const text of filters.text) search.append('q', text);
+	// `from` is a date.
+	for (const text of filters.from) search.append('by', text);
 	if (places.length === 0) search.set('in', folders.length > 0 ? 'folders' : 'everywhere');
 	else if (places.length > 1 || places[0] !== 'inbox') {
 		for (const place of PLACES) if (includes(places, place)) search.append('in', place);
@@ -200,6 +225,8 @@ export function toQuery(filters: Filters, now: Date): MailQuery {
 	if (filters.untagged) query.untagged = true;
 	if (filters.accounts.length > 0) query.account_id = filters.accounts;
 	if (filters.sender) query.sender = filters.sender;
+	if (filters.from.length > 0) query.from = filters.from;
+	if (filters.text.length > 0) query.text = filters.text;
 	if (filters.statistics) query.left_out = filters.statistics === 'left-out';
 	if (hidesSpam(filters)) query.hide_spam = true;
 	const { period } = filters;
@@ -233,6 +260,8 @@ export type Chip = { without: Filters | null } & (
 	| { kind: 'untagged' }
 	| { kind: 'account'; id: number }
 	| { kind: 'sender'; address: string }
+	| { kind: 'from'; text: string }
+	| { kind: 'text'; text: string }
 	| { kind: 'statistics'; statistics: InStatistics }
 	| { kind: 'period'; period: Period }
 );
@@ -275,6 +304,12 @@ export function chipsOf(filters: Filters): Chip[] {
 			address: filters.sender,
 			without: without({ sender: null })
 		});
+	}
+	for (const text of filters.from) {
+		chips.push({ kind: 'from', text, without: without({ from: drop(filters.from, text) }) });
+	}
+	for (const text of filters.text) {
+		chips.push({ kind: 'text', text, without: without({ text: drop(filters.text, text) }) });
 	}
 	if (filters.statistics) {
 		const { statistics } = filters;
