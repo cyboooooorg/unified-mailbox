@@ -105,9 +105,9 @@ Nothing changes in the mailbox, so dry-run mode holds nothing back.
 
 - Only the `To` recipients are stored: a mail sent with only `Cc` or `Bcc`
   has nobody to wait for.
-- An answer counts once synced. An answer that a filter of the mailbox files
-  directly in a folder is not indexed: the mail sent keeps waiting until it is
-  settled.
+- An answer counts once synced. One that a filter of the mailbox files directly
+  in a folder is not seen by the sync: the mail sent keeps waiting until it is
+  settled, or until a history pass finds the answer, when the history is on.
 - In Gmail, a mail that the user also sends to themselves is stored as
   received: it answers a mail to reply, but never waits for a reply.
 - An automatic reply, a bounce or an answer that landed in the junk ends the
