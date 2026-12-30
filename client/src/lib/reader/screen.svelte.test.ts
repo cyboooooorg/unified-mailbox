@@ -6,6 +6,7 @@ import { locale } from '../i18n/locale.svelte';
 import { messages } from '../ui';
 import '../ui/tokens.css';
 import '../ui/base.css';
+import { createAttachments, type Attachment, type AttachmentsDeps } from './attachments.svelte';
 import Reader from './Reader.svelte';
 import { createReader, type Facts, type View } from './reader.svelte';
 
@@ -66,6 +67,9 @@ let answer: {
 	facts: Facts | 'missing' | null;
 	view: View | 'refused' | 'missing' | null;
 };
+const fetchList = vi.fn<AttachmentsDeps['fetchList']>();
+const prepare = vi.fn<AttachmentsDeps['prepare']>();
+const save = vi.fn<AttachmentsDeps['save']>();
 const onclose = vi.fn();
 const onmark = vi.fn();
 const onkey = vi.fn();
@@ -87,6 +91,9 @@ const DOCUMENT = URL.createObjectURL(
 
 beforeEach(async () => {
 	answer = { facts: facts(), view: view() };
+	for (const one of [fetchList, prepare, save]) one.mockReset();
+	fetchList.mockResolvedValue([]);
+	prepare.mockResolvedValue({ url: '/invented' });
 	onclose.mockReset();
 	onmark.mockReset();
 	for (const one of [ontag, onphishing, onconfirm, onleaveout]) one.mockReset();
@@ -114,6 +121,7 @@ async function read(pending?: 'facts' | 'view', known: typeof tags = []) {
 	});
 	const screen = await render(Reader, {
 		reader,
+		attachments: createAttachments({ fetchList, prepare, save }),
 		focus: false,
 		onfocused: () => {},
 		account: 'me@example.com',
@@ -794,5 +802,146 @@ describe('correcting', () => {
 			const area = getComputedStyle(one.element(), '::after');
 			expect(parseFloat(area.height)).toBeGreaterThanOrEqual(44);
 		}
+	});
+});
+
+describe('the attachments', () => {
+	const file = (over: Partial<Attachment> = {}): Attachment => ({
+		id: '1',
+		name: 'invented.pdf',
+		size: 184_000,
+		warning: null,
+		download: 'yes',
+		...over
+	});
+	const row = (name: string) => browser.getByRole('listitem').filter({ hasText: name });
+
+	it('show their name, their size and why one cannot be downloaded', async () => {
+		fetchList.mockResolvedValue([
+			file(),
+			file({ id: '2', name: 'macros.xlsm', warning: 'risky_type' }),
+			file({ id: '3', name: 'film.mov', size: 61_000_000, download: 'too_large' }),
+			file({ id: '4', name: 'Album', size: 300, download: 'cloud_link' }),
+			file({ id: '5', name: 'unknown.bin', size: null })
+		]);
+		await read();
+		await expect.element(browser.getByRole('list', { name: '5 attachments' })).toBeVisible();
+		await expect.element(row('invented.pdf')).toMatchTextContent(/184\skB/);
+		await expect
+			.element(row('macros.xlsm'))
+			.toMatchTextContent('This type of file may contain code.');
+		await expect.element(row('film.mov')).toMatchTextContent(/over 50 MB.*61\sMB/);
+		await expect.element(row('Album')).toMatchTextContent('A link to a file kept elsewhere');
+		await expect.element(row('Album')).not.toMatchTextContent('300');
+		const names = [...document.querySelectorAll('li button')].map((one) => one.ariaLabel);
+		expect(names).toEqual([
+			'Download invented.pdf',
+			'Download macros.xlsm',
+			'Download unknown.bin'
+		]);
+	});
+
+	it('leave no trace for a mail without any', async () => {
+		await read();
+		await expect.poll(() => fetchList.mock.calls).toEqual([[1]]);
+		await expect.poll(frame).not.toBeNull();
+		expect(document.body.textContent).not.toMatch(/attachment/i);
+	});
+
+	it('are not asked for when the mailbox lost the mail', async () => {
+		answer.facts = facts({ gone: true });
+		await read();
+		await expect.element(text(/Missing from the mailbox/)).toBeVisible();
+		expect(fetchList).not.toHaveBeenCalled();
+	});
+
+	it('say when they are being prepared, and keep the focus', async () => {
+		let settle!: (link: { url: string }) => void;
+		prepare.mockReturnValue(new Promise((resolve) => (settle = resolve)));
+		fetchList.mockResolvedValue([file()]);
+		await read();
+		await button('Download invented.pdf').click();
+		await expect.element(button('Preparing invented.pdf…')).toHaveTextContent('Preparing…');
+		await expect.element(button('Preparing invented.pdf…')).toHaveFocus();
+		settle({ url: '/invented' });
+		await expect.element(button('Download invented.pdf')).toHaveFocus();
+		expect(save.mock.calls).toEqual([['/invented']]);
+	});
+
+	it('say why one could not be downloaded', async () => {
+		prepare.mockResolvedValue({ error: 'An invented reason.' });
+		fetchList.mockResolvedValue([file()]);
+		await read();
+		await button('Download invented.pdf').click();
+		await expect.poll(() => messages.current?.text).toBe('An invented reason.');
+	});
+
+	it('with a warning are asked about first', async () => {
+		fetchList.mockResolvedValue([file({ name: 'macros.xlsm', warning: 'risky_type' })]);
+		await read();
+		await button('Download macros.xlsm').click();
+		const dialog = browser.getByRole('dialog', { name: 'Download macros.xlsm?' });
+		await expect
+			.element(dialog)
+			.toMatchTextContent(
+				'This type of file may contain code. Only open it if you are sure of the sender.'
+			);
+		await expect.element(button('Cancel')).toHaveFocus();
+		await userEvent.keyboard('{Enter}');
+		await expect.element(dialog).not.toBeInTheDocument();
+		expect(prepare).not.toHaveBeenCalled();
+		await button('Download macros.xlsm').click();
+		await button('Download anyway').click();
+		await expect.poll(() => save.mock.calls).toEqual([['/invented']]);
+		expect(prepare.mock.calls).toEqual([[1, '1', true]]);
+	});
+
+	it('are asked about when the mail turned dangerous since', async () => {
+		prepare.mockResolvedValueOnce('confirm');
+		fetchList.mockResolvedValue([file()]);
+		await read();
+		await button('Download invented.pdf').click();
+		await expect
+			.element(browser.getByRole('dialog'))
+			.toMatchTextContent('This mail looks dangerous.');
+		await button('Download anyway').click();
+		await expect.poll(() => prepare.mock.calls.at(-1)).toEqual([1, '1', true]);
+	});
+
+	it('that could not be listed can be asked for again', async () => {
+		fetchList.mockResolvedValueOnce(null).mockResolvedValue([file()]);
+		await read();
+		await expect.element(text('The attachments could not be listed.')).toBeVisible();
+		// The mail itself is there.
+		await expect.poll(frame).not.toBeNull();
+		await button('Try again').click();
+		await expect.element(browser.getByRole('heading', { name: '1 attachment' })).toBeVisible();
+	});
+
+	it('of a mail too large say so, without a useless retry', async () => {
+		fetchList.mockResolvedValue('too_large');
+		await read();
+		await expect.element(text(/too large for its attachments/)).toBeVisible();
+		expect(document.body.textContent).not.toContain('Try again');
+	});
+
+	it.each([
+		[400, true],
+		[0, false]
+	])('that come late, scrolled by %i px, leave the text in place: %s', async (scrolled, still) => {
+		answer.facts = facts({ formatted: false, text: 'Invented line.\n'.repeat(200) });
+		let settle!: (files: Attachment[]) => void;
+		fetchList.mockReturnValue(new Promise((resolve) => (settle = resolve)));
+		await read();
+		const line = () => document.querySelector('.text')!.getBoundingClientRect().top;
+		await expect.poll(() => document.querySelector('.text')).not.toBeNull();
+		window.scrollTo(0, scrolled);
+		const before = line();
+		settle([file(), file({ id: '2' }), file({ id: '3' })]);
+		await expect.element(browser.getByRole('list', { name: '3 attachments' })).toBeInTheDocument();
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		if (still) expect(Math.abs(line() - before)).toBeLessThan(2);
+		else expect(line() - before).toBeGreaterThan(50);
+		window.scrollTo(0, 0);
 	});
 });

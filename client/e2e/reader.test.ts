@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import type { Page, Route } from 'playwright';
 import { afterAll, beforeAll } from 'vitest';
 import { eachBrowser, type Tools } from './browsers';
@@ -365,3 +366,52 @@ eachBrowser(
 		expect(await image.evaluate((one: HTMLImageElement) => one.naturalWidth)).toBe(0);
 	}
 );
+
+for (const width of [1280, 360]) {
+	eachBrowser(`the browser saves a file of a mail, at ${width} px`, async (tools) => {
+		const { page, expect, violations } = tools;
+		await open(page, '/inbox?mail=999', width, 'heading');
+		await page.getByRole('heading', { name: '4 attachments' }).waitFor();
+		await expectNothingWider(tools);
+		const saved = async (act: () => Promise<void>) => {
+			const [download] = await Promise.all([page.waitForEvent('download'), act()]);
+			return {
+				name: download.suggestedFilename(),
+				text: await readFile(await download.path(), 'utf8')
+			};
+		};
+		const plain = await saved(() => page.getByRole('button', { name: /Programme/ }).click());
+		expect(plain.name).toMatch(/^Programme complet .* par tous\.pdf$/);
+		expect(plain.text).toBe('an invented document');
+		// A risky one asks first.
+		await page.getByRole('button', { name: 'Download budget.xlsm' }).click();
+		const dialog = page.getByRole('dialog', { name: 'Download budget.xlsm?' });
+		await dialog.waitFor();
+		await expect
+			.poll(() => page.evaluate(() => document.activeElement?.textContent?.trim()))
+			.toBe('Cancel');
+		const risky = await saved(() =>
+			dialog.getByRole('button', { name: 'Download anyway' }).click()
+		);
+		expect(risky).toEqual({ name: 'budget.xlsm', text: 'an invented sheet' });
+		// Still the app, on the same mail.
+		expect(new URL(page.url()).search).toBe('?mail=999');
+		await page.getByRole('heading', { name: 'Photos du week-end' }).waitFor();
+		expect(await violations()).toEqual([]);
+	});
+}
+
+eachBrowser('a refused address leaves the app on screen', async ({ page, expect }) => {
+	await open(page, '/inbox?mail=999', 1280, 'heading');
+	await page.route('**/attachment-links', (route) =>
+		route.fulfill({
+			json: { url: '/api/v1/attachments/download?t=gone', expires_at: '2026-01-05T09:00:00Z' }
+		})
+	);
+	const asked = page.waitForRequest('**/attachments/download?t=gone').catch(() => null);
+	await page.getByRole('button', { name: /Programme/ }).click();
+	await asked;
+	await page.waitForTimeout(300);
+	expect(new URL(page.url()).pathname).toBe('/inbox');
+	await page.getByRole('heading', { name: 'Photos du week-end' }).waitFor();
+});

@@ -189,3 +189,34 @@ export function png(width: number, height: number, rgb: [number, number, number]
 		chunk('IEND', Buffer.alloc(0))
 	]);
 }
+
+/** The files of the mails that have some. */
+export const FILES: Record<number, (Schemas['AttachmentDto'] & { bytes: string })[]> = {
+	999: [
+		{
+			id: '1',
+			name: 'Programme complet du week-end à la montagne, version définitive relue par tous.pdf',
+			size: 184_320,
+			warning: null,
+			download: 'yes',
+			bytes: 'an invented document'
+		},
+		{
+			id: '2',
+			name: 'budget.xlsm',
+			size: 52_100,
+			warning: 'risky_type',
+			download: 'yes',
+			bytes: 'an invented sheet'
+		},
+		{
+			id: '3',
+			name: 'film.mov',
+			size: 61_000_000,
+			warning: null,
+			download: 'too_large',
+			bytes: ''
+		},
+		{ id: '4', name: 'Album', size: null, warning: null, download: 'cloud_link', bytes: '' }
+	]
+};

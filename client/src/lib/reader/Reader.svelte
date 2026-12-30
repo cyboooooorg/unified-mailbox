@@ -16,6 +16,8 @@
 	import type { MoveTarget } from '../moves/moves';
 	import { Button, ErrorMessage, IconButton, messages } from '../ui';
 	import { narrow, twoPanes } from '../ui/width.svelte';
+	import AttachmentList from './AttachmentList.svelte';
+	import type { Attachments } from './attachments.svelte';
 	import Facts from './Facts.svelte';
 	import LinksPanel from './LinksPanel.svelte';
 	import MailFrame from './MailFrame.svelte';
@@ -24,6 +26,7 @@
 
 	interface Props {
 		reader: Reader;
+		attachments: Attachments;
 		/** The opening asks for the focus on the subject. */
 		focus: boolean;
 		onfocused: () => void;
@@ -48,6 +51,7 @@
 
 	let {
 		reader,
+		attachments,
 		focus,
 		onfocused,
 		account,
@@ -132,6 +136,15 @@
 	});
 	onDestroy(() => cancel?.());
 
+	const asked = $derived(
+		facts && !reader.gone ? { id: facts.id, formatted: facts.formatted } : null
+	);
+	$effect(() => {
+		const mail = asked;
+		untrack(() => attachments.follow(mail));
+	});
+	onDestroy(() => attachments.follow(null));
+
 	async function loadImages() {
 		if (!(await reader.loadImages())) messages.show(m.reader_images_failed());
 	}
@@ -205,6 +218,7 @@
 			</p>
 		{/if}
 		<Facts facts={{ ...facts, gone: reader.gone }} {account} {tags} bind:tagOpen {ontag} />
+		<AttachmentList {attachments} />
 
 		{#if reader.images === 'blocked' || links.length > 0 || linkAt !== null || (reader.view?.document && !reader.notice)}
 			<div class="tools">

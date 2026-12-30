@@ -520,5 +520,20 @@
 	"search_error_unknown_folder": "No folder is at “{value}”. Type its whole path, such as Home/Bills.",
 	"search_error_not_a_day": "“{value}” is not a day. Type 24/12, 24/12/2026 or 2026-12-24.",
 	"search_error_not_available": "“{value}” is not available yet.",
-	"shortcuts_search": "Search"
+	"shortcuts_search": "Search",
+	"attachments_one": "1 attachment",
+	"attachments_many": "{count} attachments",
+	"attachments_download": "Download",
+	"attachments_download_of": "Download {name}",
+	"attachments_preparing": "Preparing…",
+	"attachments_preparing_of": "Preparing {name}…",
+	"attachments_risky_type": "This type of file may contain code.",
+	"attachments_dangerous_mail": "This mail looks dangerous.",
+	"attachments_too_large": "Too large to be downloaded here (over 50 MB): open it in its mailbox.",
+	"attachments_cloud_link": "A link to a file kept elsewhere: open it in its mailbox.",
+	"attachments_failed": "The attachments could not be listed.",
+	"attachments_mail_too_large": "This mail is too large for its attachments to be listed here: open it in its mailbox.",
+	"attachments_confirm_title": "Download {name}?",
+	"attachments_confirm_text": "Only open it if you are sure of the sender.",
+	"attachments_confirm": "Download anyway"
 }
