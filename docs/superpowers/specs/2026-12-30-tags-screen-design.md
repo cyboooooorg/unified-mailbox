@@ -2,7 +2,8 @@
 
 Issue: #90. The API is there since #25 (`2026-11-30-tags-design.md`); the place
 in Settings was decided with the style (`2026-12-24-ui-style-design.md`). This is
-client work only.
+client work, plus one fix of the contract: `move_to` of
+`DELETE /tags/{key}` was declared in the path, though it is read in the query.
 
 ## Why
 
@@ -59,8 +60,9 @@ A change applies to the next mails only.
   that its label in the mailboxes stays `<key>` even when it is renamed.
 - **A name already shown by another tag** is refused in the page, ignoring case,
   translated names of untouched defaults included: the server compares stored
-  names only, and two tags would read the same. The server's `tag_name_taken`
-  shows in the same place.
+  names only, and two tags would read the same. The default names count in both
+  languages, since the language can change. A name left as it was is not judged.
+  The server's `tag_name_taken` shows in the same place.
 - A link gives the mails of the tag in the inbox list, when it has some.
 - "Cancel" and a successful save go back to the section. A failed save keeps the
   page and what was typed. While saving, a second press does nothing.

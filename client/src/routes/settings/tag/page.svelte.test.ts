@@ -154,6 +154,17 @@ describe('a new tag', () => {
 		expect(mocks.post).not.toHaveBeenCalled();
 	});
 
+	it('that already reads as another in French can still change colour', async () => {
+		tags = [work, tag('travail', { name: 'Travail', description: 'Mine.', is_default: false })];
+		const screen = await open('travail');
+		await screen.getByRole('radio', { name: 'Green' }).click();
+		await screen.getByRole('button', { name: 'Save' }).click();
+		await expect.poll(() => mocks.put.mock.calls.length).toBe(1);
+		expect(mocks.put.mock.calls[0][1]).toMatchObject({
+			body: { name: 'Travail', description: 'Mine.', color: '#2f9e44' }
+		});
+	});
+
 	it('keeps what was typed when the server refuses', async () => {
 		mocks.post.mockResolvedValueOnce(refused('tag_name_taken', 409));
 		const screen = await open();

@@ -5,7 +5,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { api } from '../../../lib/api/app';
 	import { describeError, errorMessage, genericError } from '../../../lib/api/errors';
-	import type { components, operations } from '../../../lib/api/schema';
+	import type { components } from '../../../lib/api/schema';
 	import { isolated, withoutBidi } from '../../../lib/i18n/bidi';
 	import { formatNumber } from '../../../lib/i18n/format';
 	import { locale } from '../../../lib/i18n/locale.svelte';
@@ -102,9 +102,11 @@
 	async function save() {
 		if (busy) return;
 		error = null;
+		// A name kept is not judged: it may be a default one in the other language.
+		const renamed = key === null || name.trim() !== opened.name.trim();
 		nameError = !name.trim()
 			? m.tags_name_empty()
-			: nameTaken(name, tags, key)
+			: renamed && nameTaken(name, tags, key)
 				? errorMessage('tag_name_taken')
 				: null;
 		descriptionError = description.trim() ? null : m.tags_description_empty();
@@ -182,16 +184,6 @@
 		else error = text;
 	}
 
-	/**
-	 * `move_to` goes in the query, but `api/openapi.json` declares it in the path:
-	 * the types generated from it are wrong until the server says it right.
-	 */
-	const deletion = (key: string, moveTo: string | null) =>
-		({
-			path: { key },
-			query: moveTo ? { move_to: moveTo } : {}
-		}) as unknown as operations['delete_tag']['parameters'];
-
 	async function remove() {
 		if (busy || key === null) return;
 		busy = true;
@@ -199,7 +191,7 @@
 		const deleted = shownName;
 		try {
 			const { error: failure, response } = await api.DELETE('/api/v1/tags/{key}', {
-				params: deletion(key, count > 0 && moveTo ? moveTo : null),
+				params: { path: { key }, query: count > 0 && moveTo ? { move_to: moveTo } : {} },
 				signal: left.signal
 			});
 			if (left.signal.aborted) return;
