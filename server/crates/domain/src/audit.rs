@@ -101,6 +101,10 @@ coded_enum! {
         /// The user took a mail out of the statistics.
         LeftOut => "left_out",
         CountedAgain => "counted_again",
+        /// The user said that nothing more is expected of a conversation, up
+        /// to a mail.
+        Settled => "settled",
+        Unsettled => "unsettled",
         Pruned => "pruned",
         /// A resync's label check gave up on the classifier, refusing
         /// for good or unavailable too long: its mails stay unclassified.
@@ -476,6 +480,8 @@ mod tests {
             "classification_abandoned",
             "left_out",
             "counted_again",
+            "settled",
+            "unsettled",
         ];
         for code in actions {
             assert_eq!(AuditAction::from_code(code).unwrap().code(), code);

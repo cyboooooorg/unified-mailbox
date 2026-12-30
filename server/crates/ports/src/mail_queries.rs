@@ -4,7 +4,8 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, Category, EmailAddress, FolderPath, Location, MailId, Review, SearchText, TagKey,
+    AccountId, Category, EmailAddress, FolderPath, FollowUpWindow, Location, MailId, Review,
+    SearchText, TagKey,
 };
 
 use crate::RepositoryError;
@@ -61,6 +62,12 @@ pub struct MailListQuery {
     /// Only the mails without a tag that the classifier was asked about,
     /// or would have been within its budget.
     pub sort_failed: bool,
+    /// Only the mails that wait for the user's answer, one for each
+    /// conversation.
+    pub to_reply: bool,
+    /// Only the mails the user sent that wait for a reply. Without a location
+    /// nor a folder, they are searched everywhere but in the trash.
+    pub waiting: bool,
     /// Only the mails left out of the statistics, or only the others;
     /// `None` for both.
     pub left_out: Option<bool>,
@@ -96,6 +103,8 @@ impl Default for MailListQuery {
             phishing: false,
             tagged: false,
             sort_failed: false,
+            to_reply: false,
+            waiting: false,
             left_out: None,
             sender: None,
             from: Vec::new(),
@@ -134,6 +143,10 @@ pub struct MailSummary {
     pub spam_confirmed: bool,
     /// The user left it out of the statistics.
     pub left_out: bool,
+    /// It waits for the user's answer.
+    pub to_reply: bool,
+    /// Sent by the user, it waits for a reply.
+    pub waiting: bool,
     pub summary: Option<String>,
     /// The start of the text, at most [`PREVIEW_MAX_CHARS`] characters.
     pub preview: String,
@@ -209,25 +222,42 @@ pub struct MailFolder {
     pub path: FolderPath,
 }
 
-/// The reads of the mail screens. An account being removed never shows.
+/// The reads of the mail screens. An account being removed never shows. The
+/// window says when a mail is to reply, or waits for a reply.
 #[async_trait]
 pub trait MailQueries: Send + Sync {
-    async fn list(&self, query: &MailListQuery) -> Result<MailListPage, RepositoryError>;
+    async fn list(
+        &self,
+        query: &MailListQuery,
+        window: &FollowUpWindow,
+    ) -> Result<MailListPage, RepositoryError>;
 
     /// Counts what [`list`](Self::list) gives for the same query, over all
     /// its pages: `before` and `limit` change nothing.
-    async fn counts(&self, query: &MailListQuery) -> Result<MailCounts, RepositoryError>;
+    async fn counts(
+        &self,
+        query: &MailListQuery,
+        window: &FollowUpWindow,
+    ) -> Result<MailCounts, RepositoryError>;
 
     /// Who sent what [`list`](Self::list) gives for the same query, over
     /// all its pages: most mails first, then by address. At most `limit`
     /// senders; `before` changes nothing. Leaves out the mails without a
     /// sender.
-    async fn senders(&self, query: &MailListQuery) -> Result<Vec<SenderCount>, RepositoryError>;
+    async fn senders(
+        &self,
+        query: &MailListQuery,
+        window: &FollowUpWindow,
+    ) -> Result<Vec<SenderCount>, RepositoryError>;
 
     /// By account, then by path; the mails missing from their mailbox do
     /// not count.
     async fn folders(&self) -> Result<Vec<MailFolder>, RepositoryError>;
 
     /// `None` for an unknown mail, or one whose account is being removed.
-    async fn detail(&self, id: MailId) -> Result<Option<MailDetail>, RepositoryError>;
+    async fn detail(
+        &self,
+        id: MailId,
+        window: &FollowUpWindow,
+    ) -> Result<Option<MailDetail>, RepositoryError>;
 }

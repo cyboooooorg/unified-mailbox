@@ -34,6 +34,8 @@ fn summary() -> MailSummary {
         gone: false,
         spam_confirmed: false,
         left_out: false,
+        to_reply: false,
+        waiting: true,
         summary: Some("A summary".into()),
         preview: "Hello Alice".into(),
     }
@@ -69,7 +71,7 @@ async fn every_parameter_reaches_the_query() {
     let query = received(
         "?location=inbox&location=trash&folder=2:Clients/Acme&folder=3:%C3%89t%C3%A9%3A%20100%25\
          &account_id=2&account_id=3&tag=work&tag=important&untagged=true&unread=true&locked=true&muted=true\
-         &gone=true&hide_spam=true&phishing=true&tagged=true&sort_failed=true&left_out=true&sender=News%2BA@Example.test\
+         &gone=true&hide_spam=true&phishing=true&tagged=true&sort_failed=true&to_reply=true&waiting=true&left_out=true&sender=News%2BA@Example.test\
          &from=agency&from=Jean%20Dupont&text=facture%20EDF&text=d%27ao%C3%BBt&since=2026-12-08T09:00:00Z&until=2026-12-08T10:00:00%2B01:00\
          &limit=200",
     )
@@ -92,6 +94,8 @@ async fn every_parameter_reaches_the_query() {
             phishing: true,
             tagged: true,
             sort_failed: true,
+            to_reply: true,
+            waiting: true,
             left_out: Some(true),
             sender: Some(EmailAddress::parse("news+a@example.test").unwrap()),
             from: vec![search("agency"), search("Jean Dupont")],
@@ -433,6 +437,8 @@ async fn a_mail_carries_every_field() {
                 "gone": false,
                 "spam_confirmed": true,
                 "left_out": true,
+                "to_reply": false,
+                "waiting": true,
                 "summary": "A summary",
                 "preview": "Hello Alice"
             }],
@@ -461,6 +467,7 @@ async fn one_mail_is_read_with_its_facts_and_its_text() {
     let (_, token) = pair(&h, "Phone").await;
     let mut detail = mail_detail();
     detail.mail.left_out = true;
+    detail.mail.to_reply = true;
     h.mail_queries.add_detail(detail);
     let res = send_auth(&h.router, "GET", &format!("{MAILS}/7"), &token).await;
     assert_eq!(res.status(), 200);
@@ -486,6 +493,8 @@ async fn one_mail_is_read_with_its_facts_and_its_text() {
             "gone": false,
             "spam_confirmed": false,
             "left_out": true,
+            "to_reply": true,
+            "waiting": true,
             "summary": "A summary",
             "authenticated": true,
             "reason": "A reason",
@@ -1019,6 +1028,47 @@ async fn leaving_out_names_the_mails_that_changed() {
 }
 
 #[tokio::test]
+async fn settling_names_the_mails_that_changed() {
+    let (h, provider, id, token) = one_mail().await;
+    let uri = format!("{MAILS}/settle");
+    let settle = async |ids: serde_json::Value, settled: bool| {
+        let body = json!({"ids": ids, "settled": settled});
+        send_body(&h, "POST", &uri, &token, body).await
+    };
+    let id = id.get();
+    for settled in [true, false] {
+        for changed in [json!([id]), json!([])] {
+            let res = settle(json!([id, 999]), settled).await;
+            assert_eq!(res.status(), 200);
+            assert_eq!(json(res).await, json!({"changed": changed}));
+        }
+    }
+    let audit = h.mails.audit();
+    assert_eq!(audit[0].actor.label.as_deref(), Some("Phone"));
+    use domain::AuditAction::{Settled, Unsettled};
+    assert_eq!([audit[0].action, audit[1].action], [Settled, Unsettled]);
+    assert!(provider.calls().is_empty());
+    let many: Vec<i64> = (1..=1_001).collect();
+    assert_eq!(settle(json!(many[..1_000]), true).await.status(), 200);
+    for ids in [json!([]), json!(many)] {
+        assert_eq!(settle(ids, true).await.status(), 422);
+    }
+}
+
+#[tokio::test]
+async fn each_read_gets_the_window_of_the_moment() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    h.mail_queries.add_detail(mail_detail());
+    for uri in [MAILS, COUNTS, SENDERS, "/api/v1/mails/7"] {
+        h.mail_queries.forget_window();
+        assert_eq!(send_auth(&h.router, "GET", uri, &token).await.status(), 200);
+        let expected = domain::FollowUpPolicy::default().window(ports::Clock::now(&*h.clock));
+        assert_eq!(h.mail_queries.window(), Some(expected), "{uri}");
+    }
+}
+
+#[tokio::test]
 async fn corrections_need_a_token() {
     let h = harness();
     for (method, path) in [
@@ -1026,6 +1076,7 @@ async fn corrections_need_a_token() {
         ("PUT", "1/phishing"),
         ("POST", "confirm-spam"),
         ("POST", "leave-out"),
+        ("POST", "settle"),
     ] {
         let res = send(&h.router, method, &format!("{MAILS}/{path}")).await;
         assert_eq!(res.status(), 401, "{path}");

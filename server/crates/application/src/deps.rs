@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use domain::{
-    AccountId, AuditRetention, ClassifierIdentity, Mode, ProviderMailId, SpamPolicy, SyncPolicy,
-    TagKey, TrustedPattern,
+    AccountId, AuditRetention, ClassifierIdentity, FollowUpPolicy, Mode, ProviderMailId,
+    SpamPolicy, SyncPolicy, TagKey, TrustedPattern,
 };
 
 use crate::accounts::PendingAuthorizations;
@@ -74,6 +74,8 @@ pub struct Deps {
     /// protection: what `decide` applies. Its `archive` is the same set as
     /// `archive_tags`.
     pub spam_policy: SpamPolicy,
+    /// `REPLY_DAYS` and `FOLLOWUP_DAYS`: when a mail is to reply or waits.
+    pub follow_up: FollowUpPolicy,
     /// Which engine and model classify, recorded in the audit log.
     pub classifier_identity: ClassifierIdentity,
     /// Classification failures per mail, in memory, shared by every run.

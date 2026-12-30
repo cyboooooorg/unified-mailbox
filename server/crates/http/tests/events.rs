@@ -257,6 +257,7 @@ fn deps_over(h: &Harness, devices: Arc<InMemoryDevices>) -> Deps {
         remote_images: application::testing::FakeRemoteImages::new(),
         views: Default::default(),
         default_mode: domain::Mode::DryRun,
+        follow_up: domain::FollowUpPolicy::default(),
         spam_policy: application::testing::spam_policy(),
         classifier_identity: application::testing::classifier_identity(),
         mail_failures: Default::default(),

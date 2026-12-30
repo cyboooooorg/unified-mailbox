@@ -11,6 +11,7 @@ impl CountMails {
     }
 
     pub async fn execute(&self, query: MailListQuery) -> Result<MailCounts, RepositoryError> {
-        self.0.mail_queries.counts(&query).await
+        let window = self.0.follow_up.window(self.0.clock.now());
+        self.0.mail_queries.counts(&query, &window).await
     }
 }

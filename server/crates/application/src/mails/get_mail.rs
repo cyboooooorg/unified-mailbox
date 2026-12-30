@@ -24,7 +24,8 @@ impl GetMail {
 
     /// `None` for a mail `MailQueries::detail` does not give.
     pub async fn execute(&self, id: MailId) -> Result<Option<OpenedMail>, RepositoryError> {
-        let detail = self.0.mail_queries.detail(id).await?;
+        let window = self.0.follow_up.window(self.0.clock.now());
+        let detail = self.0.mail_queries.detail(id, &window).await?;
         Ok(detail.map(opened))
     }
 }
@@ -79,6 +80,8 @@ pub(crate) mod tests {
                 gone: false,
                 spam_confirmed: false,
                 left_out: false,
+                to_reply: false,
+                waiting: false,
                 summary: None,
                 preview: String::new(),
             },

@@ -240,6 +240,7 @@ async fn env(accounts: usize) -> Env {
         remote_images: application::testing::FakeRemoteImages::new(),
         views: Default::default(),
         default_mode: Mode::DryRun,
+        follow_up: domain::FollowUpPolicy::default(),
         spam_policy: application::testing::spam_policy(),
         classifier_identity: application::testing::classifier_identity(),
         mail_failures: Arc::new(MailFailures::new()),

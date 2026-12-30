@@ -21,6 +21,8 @@ const facts = (over: Partial<Facts> = {}): Facts => ({
 	gone: false,
 	spam_confirmed: false,
 	left_out: false,
+	to_reply: false,
+	waiting: false,
 	gone_since: null,
 	summary: null,
 	reason: null,
