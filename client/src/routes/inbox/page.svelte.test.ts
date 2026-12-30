@@ -26,6 +26,9 @@ vi.mock('$app/state', () => import('../../lib/reader/fixtures-app.svelte'));
 vi.mock('../../lib/api/app', () => ({
 	api: { GET: mocks.get, PUT: mocks.put, POST: mocks.post }
 }));
+// An open mail is never marked as read on its own here: on a slow machine, that came
+// before what a test does with it. The reader's own tests cover it.
+vi.mock('../../lib/reader/read-timer', () => ({ readTimer: () => () => {} }));
 vi.mock('../../lib/auth/session.svelte', () => ({ session: mocks.session }));
 vi.mock('../../lib/events/hub.svelte', () => ({
 	events: {

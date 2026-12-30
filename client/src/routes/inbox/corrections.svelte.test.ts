@@ -499,6 +499,7 @@ describe('the key of the tags', () => {
 		await press('l');
 		await more(reader());
 		await item('Change tag').click();
+		await acted(item('Change tag'));
 		load();
 		await expect.element(filed()).toBeVisible();
 		rows()[0].focus();
