@@ -9,6 +9,8 @@ export type Place = (typeof PLACES)[number];
 
 export const STATES = [
 	'unread',
+	'to_reply',
+	'waiting',
 	'locked',
 	'muted',
 	'gone',
@@ -85,6 +87,25 @@ export const isEverywhere = (filters: Filters): boolean =>
 	filters.places.length === 0 && filters.folders.length === 0;
 
 export const isStart = (filters: Filters): boolean => toSearch(filters) === '';
+
+/** A mail is to reply in the inbox, and waits for a reply out of it: never both. */
+const OPPOSITE: Partial<Record<MailState, MailState>> = {
+	to_reply: 'waiting',
+	waiting: 'to_reply'
+};
+
+/** The inbox and nothing else, as at the start. */
+export const isInboxAlone = ({ places, folders }: Filters): boolean =>
+	places.length === 1 && places[0] === 'inbox' && folders.length === 0;
+
+/** The filters once a state is chosen, or no longer. */
+export function withState(filters: Filters, state: MailState, on: boolean): Filters {
+	const states = filters.states.filter((one) => one !== state && !(on && one === OPPOSITE[state]));
+	if (!on) return { ...filters, states };
+	const next = { ...filters, states: [...states, state] };
+	// No mail of the inbox waits for a reply.
+	return state === 'waiting' && isInboxAlone(filters) ? { ...next, places: [] } : next;
+}
 
 const includes = <T extends string>(list: readonly T[], value: string): value is T =>
 	(list as readonly string[]).includes(value);
@@ -164,7 +185,9 @@ export function parseFilters(search: URLSearchParams): Filters {
 			(folder, index): folder is Folder =>
 				folder !== null && folders.findIndex((other) => sameFolder(other, folder)) === index
 		),
-		states: STATES.filter((state) => search.getAll('is').includes(state)),
+		states: STATES.filter((state) => search.getAll('is').includes(state)).filter(
+			(state, _, all) => state !== 'waiting' || !all.includes('to_reply')
+		),
 		tags: unique(search.getAll('tag').filter((key) => TAG_KEY.test(key))),
 		untagged: search.get('untagged') === '1',
 		accounts: unique(

@@ -13,7 +13,15 @@ import {
 	png,
 	viewOf
 } from './contents';
-import { folders, inventedMails, mailCounts, mailPage, mailSenders, tags } from './mails';
+import {
+	folders,
+	followedMails,
+	inventedMails,
+	mailCounts,
+	mailPage,
+	mailSenders,
+	tags
+} from './mails';
 
 type Schemas = components['schemas'];
 
@@ -162,7 +170,8 @@ function json(response: ServerResponse, status: number, body: unknown): void {
 /** Serves a built directory as the Rust server does, with a fake API. */
 export async function serve(
 	directory: string,
-	options: { csp?: string } = {}
+	/** `followed`: some mails are to reply, and one waits for a reply. */
+	options: { csp?: string; followed?: boolean } = {}
 ): Promise<{
 	url: string;
 	refused(token: string): boolean;
@@ -180,6 +189,8 @@ export async function serve(
 	};
 	// Each server has its own mails: the tests mark them.
 	let mails = inventedMails(Date.now());
+	const followed = options.followed ? followedMails(mails) : null;
+	if (followed) mails = followed;
 	let failing = false;
 	const mark = (ids: number[], read: boolean) => {
 		mails = mails.map((mail) => (ids.includes(mail.id) ? { ...mail, is_read: read } : mail));
@@ -266,6 +277,20 @@ export async function serve(
 				changed.includes(mail.id) ? { ...mail, spam_confirmed: confirmed } : mail
 			);
 			return [200, { changed } satisfies Schemas['SpamConfirmedDto']];
+		},
+		'POST /api/v1/mails/settle': (body) => {
+			const { ids, settled } = body as Schemas['SettleRequest'];
+			mails = mails.map((mail) => {
+				if (!ids.includes(mail.id)) return mail;
+				const was = followed?.find((one) => one.id === mail.id);
+				return {
+					...mail,
+					to_reply: !settled && was?.to_reply === true,
+					waiting: !settled && was?.waiting === true
+				};
+			});
+			publish({ type: 'mails_changed' });
+			return [200, { changed: ids } satisfies Schemas['SettledDto']];
 		},
 		'POST /api/v1/mails/leave-out': (body) => {
 			const { ids, left_out } = body as Schemas['LeaveOutRequest'];

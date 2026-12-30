@@ -1,6 +1,8 @@
 <!-- What a mail shows in the list. The text of a mail is never rendered as HTML. -->
 <script lang="ts">
+	import Reply from '@lucide/svelte/icons/reply';
 	import BellOff from '@lucide/svelte/icons/bell-off';
+	import Hourglass from '@lucide/svelte/icons/hourglass';
 	import Lock from '@lucide/svelte/icons/lock';
 	import TriangleAlert from '@lucide/svelte/icons/triangle-alert';
 	import Unlink from '@lucide/svelte/icons/unlink';
@@ -10,6 +12,7 @@
 	import { locale } from '../i18n/locale.svelte';
 	import Recipients from '../i18n/Recipients.svelte';
 	import { m } from '#lib/paraglide/messages.js';
+	import { followUpOf } from '../moves/follow-up';
 	import { Tag } from '../ui';
 	import { isUnread, type Mail } from './list.svelte';
 	import { PLACE_NAMES, tagName } from './names';
@@ -34,6 +37,7 @@
 	/** What the message says around the names, which are markup of their own. */
 	const to = $derived(m.mail_to({ names: '\u0000' }).split('\u0000'));
 	const tag = $derived(tags.find((one) => one.key === mail.tag));
+	const followUp = $derived(followUpOf(mail));
 	const text = $derived(mail.summary || mail.preview);
 </script>
 
@@ -44,6 +48,13 @@
 			<span class="who">{to[0]}<Recipients list={mail.recipients} />{to[1]}</span>
 		{:else}
 			<bdi class="who">{who}</bdi>
+		{/if}
+		{#if followUp === 'to_reply'}
+			<span class="icon"><Reply size={15} aria-hidden="true" /></span>
+			<span class="hidden">{m.filters_to_reply()}</span>
+		{:else if followUp === 'waiting'}
+			<span class="icon"><Hourglass size={15} aria-hidden="true" /></span>
+			<span class="hidden">{m.filters_waiting()}</span>
 		{/if}
 		{#if mail.locked}
 			<span class="icon"><Lock size={15} aria-hidden="true" /></span>

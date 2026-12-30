@@ -25,6 +25,8 @@ function home(over: Partial<HomeData> = {}): HomeData {
 		pausedUntil: null,
 		filters: homeFilters(['important', 'work']),
 		attention: { total: 0, mails: [] },
+		toReply: { total: 0, mails: [] },
+		unanswered: { total: 0, mails: [] },
 		toRead: 0,
 		sorted: { total: 0, tags: [] },
 		spam: 0,
@@ -43,6 +45,7 @@ const neverSynced = account({ last_sync_at: null });
 describe('the sentence', () => {
 	/** Each case, with every later one true as well: the first that applies wins. */
 	const cases: [string, Partial<HomeData>][] = [
+		['to_reply', { toReply: { total: 2, mails: [] } }],
 		['so_far', { sync: sync({ paused: true }) }],
 		['first_sync', { accounts: [reconnect, neverSynced] }],
 		['unsorted', { failed: 2 }],
@@ -53,7 +56,8 @@ describe('the sentence', () => {
 	];
 	it.each(cases.map(([kind], at) => [kind, at] as const))('is %s before the next', (kind, at) => {
 		const all = Object.assign({}, ...cases.slice(0, at + 1).map(([, over]) => over)) as object;
-		expect(sentenceOf(home(all), true).kind).toBe(kind);
+		// Only the last case may be said when the numbers are old.
+		expect(sentenceOf(home(all), kind !== 'to_reply').kind).toBe(kind);
 	});
 
 	it('says how many', () => {

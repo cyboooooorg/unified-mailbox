@@ -11,7 +11,7 @@ const outOfReach = (account: Account) => !READ_ANYWAY.includes(account.last_erro
 
 export type Sentence =
 	| { kind: 'no_account' | 'no_tag' | 'unsorted' | 'first_sync' | 'so_far' | 'nothing' }
-	| { kind: 'attention' | 'waiting'; count: number };
+	| { kind: 'attention' | 'waiting' | 'to_reply'; count: number };
 
 /**
  * What may be said, the first case that applies. "Nothing" comes last: it is only said when
@@ -32,6 +32,7 @@ export function sentenceOf(data: HomeData, stale: boolean): Sentence {
 	if (behind || accounts.some((one) => mustReconnect(one) || outOfReach(one))) {
 		return { kind: 'so_far' };
 	}
+	if (data.toReply.total > 0) return { kind: 'to_reply', count: data.toReply.total };
 	return { kind: 'nothing' };
 }
 

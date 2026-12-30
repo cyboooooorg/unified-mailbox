@@ -110,6 +110,38 @@ export function inventedMails(now: number): Mail[] {
 	return [...inbox, ...ELSEWHERE.map((mail) => ({ ...base, ...mail }))];
 }
 
+/** The same mails, seven of them to reply, and two sent that wait for a reply. */
+export function followedMails(mails: Mail[]): Mail[] {
+	const asks = new Set(
+		mails
+			.filter((mail) => ['personal', 'work'].includes(mail.tag ?? ''))
+			.slice(0, 7)
+			.map(({ id }) => id)
+	);
+	const sent = (id: number, recipients: string[], subject: string, days: number): Mail => ({
+		...mails[0],
+		id,
+		received_at: new Date(new Date(mails[0].received_at).getTime() - days * DAY).toISOString(),
+		sender: 'ann@example.com',
+		sender_name: 'Ann',
+		recipients,
+		subject,
+		summary: null,
+		location: 'sent',
+		sent: true,
+		sorted: false,
+		tag: null,
+		is_read: true,
+		locked: false,
+		waiting: true
+	});
+	return [
+		...mails.map((mail) => (asks.has(mail.id) ? { ...mail, to_reply: true } : mail)),
+		sent(450, ['syndic@example.org'], 'Devis pour la toiture : relance', 4),
+		sent(449, ['bob@example.net', 'cleo@example.org'], 'Date du prochain atelier', 9)
+	];
+}
+
 export const tags: Schemas['TagDto'][] = (
 	[
 		['important', '#d64545'],
@@ -163,7 +195,7 @@ function matching(mails: Mail[], query: URLSearchParams): Mail[] {
 	return mails.filter(
 		(mail) =>
 			(places.length === 0
-				? !['junk', 'sent', 'trash'].includes(mail.location)
+				? !(asks('waiting') ? ['trash'] : ['junk', 'sent', 'trash']).includes(mail.location)
 				: places.includes(mail.location)) &&
 			(accounts.length === 0 || accounts.includes(String(mail.account_id))) &&
 			((sender === null && from.length === 0) ||
@@ -174,6 +206,8 @@ function matching(mails: Mail[], query: URLSearchParams): Mail[] {
 			) &&
 			(query.get('left_out') === null || String(mail.left_out) === query.get('left_out')) &&
 			(!asks('hide_spam') || (mail.tag !== 'spam' && !mail.is_phishing)) &&
+			(!asks('to_reply') || mail.to_reply) &&
+			(!asks('waiting') || mail.waiting) &&
 			(!asks('unread') || mail.is_read === false) &&
 			(!asks('locked') || mail.locked) &&
 			(!asks('muted') || mail.muted) &&

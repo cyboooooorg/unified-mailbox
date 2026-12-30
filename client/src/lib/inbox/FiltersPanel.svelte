@@ -16,6 +16,7 @@
 		START,
 		STATES,
 		STATISTICS,
+		withState,
 		type Filters,
 		type Folder,
 		type InStatistics,
@@ -123,7 +124,7 @@
 					<Checkbox
 						label={STATE_NAMES[state]()}
 						checked={filters.states.includes(state)}
-						onchange={(on: boolean) => set({ states: toggled(filters.states, state, on) })}
+						onchange={(on: boolean) => onchange(withState(filters, state, on))}
 					/>
 				{/each}
 				<!-- Off and disabled while junk, phishing or the spam tag is asked for. -->

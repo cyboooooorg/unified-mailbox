@@ -24,7 +24,9 @@ describe('the address of each number', () => {
 		['sorted, one tag', filters.sortedAs('work'), '?in=everywhere&tag=work&date=2d'],
 		['spam set aside', filters.spam, '?in=inbox&in=junk&tag=spam&date=2d'],
 		['look like phishing', filters.phishing, '?is=unread&is=phishing'],
-		['could not be sorted', filters.failed, '?is=unread&is=sort_failed']
+		['could not be sorted', filters.failed, '?is=unread&is=sort_failed'],
+		['to reply', filters.toReply, '?is=to_reply'],
+		['wait for a reply', filters.unanswered, '?in=everywhere&is=waiting']
 	])('%s', (_, of, search) => {
 		expect(toSearch(of)).toBe(search);
 	});

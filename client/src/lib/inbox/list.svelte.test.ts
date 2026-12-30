@@ -51,6 +51,7 @@ function setup() {
 		mute: vi.fn().mockResolvedValue({ job: null, archiving: [] }),
 		confirmSpam: vi.fn((ids: number[]): Promise<number[] | null> => Promise.resolve(ids)),
 		leaveOut: vi.fn((ids: number[]): Promise<number[] | null> => Promise.resolve(ids)),
+		settle: vi.fn((ids: number[]): Promise<number[] | null> => Promise.resolve(ids)),
 		startMove: vi.fn().mockResolvedValue(20),
 		startUndo: vi.fn().mockResolvedValue(21),
 		moveEnd: vi.fn().mockResolvedValue({ failed: 0, skipped: 0 }),
@@ -1693,5 +1694,86 @@ describe('moving', () => {
 		list.stop();
 		await ended;
 		expect(deps.startMove).toHaveBeenCalledTimes(2);
+	});
+});
+
+describe('settling', () => {
+	const reply = (id: number) => ({ id, state: 'to_reply' as const });
+	const some = (...items: Mail[]) => ({ items, total: items.length, next_before: null });
+
+	it('ends each state at once, and Undo names the earlier mails too', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValue(some(mail(3, { to_reply: true }), mail(2, { waiting: true })));
+		await list.open(() => ({}));
+		deps.settle.mockResolvedValueOnce([3, 1]);
+		const mails = [reply(3), { id: 2, state: 'waiting' as const }];
+		const first = list.settle(mails, true);
+		expect(list.items.map((one) => one.to_reply || one.waiting)).toEqual([false, false]);
+		const end = await first;
+		expect(end).toEqual({ changed: [3, 2], failed: 0, lost: [], others: [1] });
+		const back = await list.settle(mails, false, Promise.resolve([3, 2, 1]));
+		expect(list.items.map((one) => [one.to_reply, one.waiting])).toEqual([
+			[true, false],
+			[false, true]
+		]);
+		expect(back.failed).toBe(0);
+		expect(deps.settle.mock.calls).toEqual([
+			[[3], true],
+			[[2], true],
+			[[3], false],
+			[[2], false],
+			[[1], false]
+		]);
+	});
+
+	it('leaves the list of the mails to reply', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValue(
+			some(mail(2, { to_reply: true }), mail(1, { to_reply: true }))
+		);
+		await list.open(() => ({ to_reply: true }));
+		await list.settle([reply(2)], true);
+		expect(ids()).toEqual([1]);
+		expect(list.total).toBe(1);
+	});
+
+	it('comes back when the server refuses', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValue(some(mail(2, { to_reply: true })));
+		deps.settle.mockResolvedValueOnce(null);
+		await list.open(() => ({ to_reply: true }));
+		expect(await list.settle([reply(2)], true)).toMatchObject({ changed: [], failed: 1 });
+		expect(list.items[0].to_reply).toBe(true);
+	});
+
+	it('says that the earlier mails could not be taken back', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValue(some(mail(2)));
+		await list.open(() => ({}));
+		deps.settle.mockResolvedValueOnce([2]).mockResolvedValueOnce(null);
+		const back = await list.settle([reply(2)], false, Promise.resolve([2, 1]));
+		expect(back).toMatchObject({ changed: [2], failed: 1 });
+	});
+
+	it('drops a mail that leaves the inbox from those to reply, wherever they are asked for', async () => {
+		const { deps, list, ids } = setup();
+		const two = mail(2, { to_reply: true });
+		deps.fetchPage.mockResolvedValue(some(two, mail(1, { to_reply: true })));
+		await list.open(() => ({ to_reply: true }));
+		void list.move([two], 'archive');
+		expect(ids()).toEqual([1]);
+	});
+
+	it('is not outdated by a mute that ends the state', async () => {
+		const { deps, list } = setup();
+		deps.mayRefresh.mockReturnValue(false);
+		deps.fetchPage.mockResolvedValue(some(mail(2, { to_reply: true })));
+		await list.open(() => ({}));
+		await list.mute(2, true);
+		deps.fetchPage.mockResolvedValue(some(mail(2, { muted: true })));
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(deps.fetchPage).toHaveBeenCalledTimes(2);
+		expect(list.outdated).toBe(false);
 	});
 });

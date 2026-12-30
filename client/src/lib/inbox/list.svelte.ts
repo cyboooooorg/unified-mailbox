@@ -1,5 +1,6 @@
 /* eslint-disable svelte/prefer-svelte-reactivity -- the maps and sets here are never read by a template */
 import type { components } from '../api/schema';
+import { followUpOf, type FollowUp } from '../moves/follow-up';
 import type { MoveEnd } from '../moves/jobs';
 import type { Locked } from '../moves/locks';
 import type { Muted } from '../moves/mutes';
@@ -30,6 +31,8 @@ export interface MailListDeps {
 	confirmSpam(ids: number[], confirmed: boolean): Promise<number[] | null>;
 	/** The same, for the statistics. */
 	leaveOut(ids: number[], leftOut: boolean): Promise<number[] | null>;
+	/** The same; settled, the earlier mails of their conversations change too. */
+	settle(ids: number[], settled: boolean): Promise<number[] | null>;
 	/** The id of the job; `null` when it did not start. */
 	startMove(ids: number[], to: MoveTarget): Promise<number | null>;
 	startUndo(job: number): Promise<number | null>;
@@ -52,6 +55,8 @@ export interface Some {
 	failed: number;
 	/** Of the failed ones, those whose answer never came: they may have changed. */
 	lost: number[];
+	/** Mails that changed with them, not asked for: to undo too. */
+	others?: number[];
 }
 
 /** What the user chooses for a mail, its place aside. */
@@ -63,13 +68,15 @@ const SWITCHES = [
 	'sorted',
 	'is_phishing',
 	'spam_confirmed',
-	'left_out'
+	'left_out',
+	'to_reply',
+	'waiting'
 ] as const;
 export type Switch = (typeof SWITCHES)[number];
 export type Choice = Partial<Pick<Mail, Switch>>;
 type Value = Mail[Switch];
 /** The choices sent for many mails at once, one request after the other. */
-type Shared = 'spam' | 'statistics';
+type Shared = 'spam' | 'statistics' | 'follow_up';
 interface Choices {
 	/** The last choice for each mail that waits for its answer: shown over `base`. */
 	sent: Map<number, { value: Value; order: number }>;
@@ -79,8 +86,10 @@ interface Choices {
 const namesOf = (choice: Choice) => SWITCHES.filter((name) => Object.hasOwn(choice, name));
 
 /** Whether the filters show the mail, as far as its switches go: no stricter than the server. */
-const passes = (query: MailQuery, mail: Pick<Mail, Switch>): boolean =>
+const passes = (query: MailQuery, mail: Mail): boolean =>
 	(!query.unread || mail.is_read === false) &&
+	(!query.to_reply || followUpOf(mail) === 'to_reply') &&
+	(!query.waiting || followUpOf(mail) === 'waiting') &&
 	(!query.locked || mail.locked) &&
 	(!query.muted || mail.muted) &&
 	(!(query.tag?.length || query.untagged) ||
@@ -106,10 +115,18 @@ export interface Move {
 }
 
 /** Whether the filters show the mails of this place, one where a mail can be sent. */
-const covers = (query: MailQuery, { location }: Place): boolean =>
-	query.location?.length || query.folder?.length
+const covers = (query: MailQuery, { location }: Place): boolean => {
+	if (query.to_reply && location !== 'inbox') return false;
+	return query.location?.length || query.folder?.length
 		? (query.location ?? []).some((one) => one === location)
 		: location !== 'junk' && location !== 'trash';
+};
+
+/** As the server would say it: what was chosen here may have ended the state of a mail. */
+const upToDate = (mail: Mail): Mail => {
+	const state = followUpOf(mail);
+	return { ...mail, to_reply: state === 'to_reply', waiting: state === 'waiting' };
+};
 
 /** A mail whose state the server does not know is shown as read. */
 export const isUnread = (mail: Mail): boolean => mail.is_read === false;
@@ -351,7 +368,7 @@ export function createMailList(deps: MailListDeps) {
 			});
 		const theirs = page.items;
 		const shown = Math.min(ours.length, theirs.length);
-		const start = (mails: Mail[]) => JSON.stringify(mails.slice(0, shown));
+		const start = (mails: Mail[]) => JSON.stringify(mails.slice(0, shown).map(upToDate));
 		if (start(theirs) !== start(ours)) outdated = true;
 		else if (uncertain) {
 			count(page.total, from);
@@ -662,6 +679,39 @@ export function createMailList(deps: MailListDeps) {
 			changeSome(ids, { left_out: leftOut }, 'statistics', among, (some) =>
 				deps.leaveOut(some, leftOut)
 			),
+		/**
+		 * Says that nothing more is expected of mails in a state, or takes it back: then
+		 * `among` also names the earlier mails that were settled with them.
+		 */
+		async settle(
+			mails: { id: number; state: FollowUp }[],
+			settled: boolean,
+			among?: Promise<number[]>
+		): Promise<Some> {
+			const asked = new Set(mails.map(({ id }) => id));
+			const others: number[] = [];
+			const parts = (['to_reply', 'waiting'] as const).map((state) => {
+				const ids = mails.filter((mail) => mail.state === state).map(({ id }) => id);
+				return changeSome(ids, { [state]: !settled }, 'follow_up', among, async (some) => {
+					const answer = await deps.settle(some, settled);
+					others.push(...(answer ?? []).filter((id) => !asked.has(id)));
+					return answer && answer.filter((id) => some.includes(id));
+				});
+			});
+			const rest = inTurn('follow_up', async () => {
+				const earlier = [...new Set(await among)].filter((id) => !asked.has(id));
+				if (earlier.length === 0) return 0;
+				const answer = await deps.settle(earlier, settled).catch(() => null);
+				return answer ? 0 : earlier.length;
+			});
+			const ends = await Promise.all(parts);
+			return {
+				changed: ends.flatMap((end) => end.changed),
+				failed: ends.reduce((sum, end) => sum + end.failed, await rest),
+				lost: ends.flatMap((end) => end.lost),
+				others
+			};
+		},
 		/**
 		 * Moves mails, at once on screen: those the filters no longer show leave the list, and
 		 * come back when the mailbox did not take them. `started` is the job of a move the

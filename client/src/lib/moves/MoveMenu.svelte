@@ -4,12 +4,13 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { Menu } from '../ui';
 	import { mayConfirm, mayCorrect, type Correctable } from './corrections';
+	import { settleable, settleLabel, type Followed } from './follow-up';
 	import { leavesOut, leftOutChanges, type Countable } from './left-out';
 	import { lockChanges, makesLocked, type Lockable } from './locks';
 	import { applies, type Movable, type MoveTarget } from './moves';
 
 	interface Props {
-		mails: (Movable & Lockable & Correctable & Countable & { muted: boolean })[];
+		mails: (Movable & Lockable & Correctable & Countable & Followed)[];
 		onmove: (to: MoveTarget) => void;
 		onlock: (locked: boolean) => void;
 		/** For the open mail only: a selection has no conversation. */
@@ -19,9 +20,11 @@
 		onphishing?: (phishing: boolean) => void;
 		onconfirm: () => void;
 		onleaveout: (leftOut: boolean) => void;
+		onsettle: () => void;
 	}
 
-	let { mails, onmove, onlock, onmute, ontag, onphishing, onconfirm, onleaveout }: Props = $props();
+	let { mails, onmove, onlock, onmute, ontag, onphishing, onconfirm, onleaveout, onsettle }: Props =
+		$props();
 
 	const item = (to: MoveTarget, label: string) => ({
 		label,
@@ -33,6 +36,7 @@
 	const muted = $derived(mails.some((mail) => mail.muted));
 	const correctable = $derived(mails.some(mayCorrect));
 	const phishing = $derived(mails.some((mail) => mail.is_phishing));
+	const settles = $derived(settleable(mails).length > 0);
 	const junk = $derived(mails.length > 0 && mails.every((mail) => mail.location === 'junk'));
 </script>
 
@@ -40,6 +44,7 @@
 	label={m.move_more()}
 	icon={Ellipsis}
 	items={[
+		...(settles ? [{ label: settleLabel(mails), onselect: onsettle }] : []),
 		item('inbox', junk ? m.move_not_spam() : m.move_to_inbox()),
 		item('junk', m.move_to_junk()),
 		{

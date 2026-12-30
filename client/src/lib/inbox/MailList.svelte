@@ -60,6 +60,15 @@
 		type Countable
 	} from '../moves/left-out';
 	import {
+		followUpOf,
+		SETTLE_KEY,
+		settleable,
+		settledText,
+		settleEndText,
+		settleUndoText,
+		type Followed
+	} from '../moves/follow-up';
+	import {
 		confirmSpam,
 		correctTag,
 		flagPhishing,
@@ -69,6 +78,7 @@
 		lockOne,
 		moveEnd,
 		muteOne,
+		settle as sendSettle,
 		startMove,
 		startUndo
 	} from '../moves/jobs';
@@ -178,6 +188,7 @@
 		mute: muteOne,
 		confirmSpam,
 		leaveOut,
+		settle: sendSettle,
 		startMove,
 		startUndo,
 		moveEnd,
@@ -470,6 +481,11 @@
 		}
 		if (event.key === MUTE_KEY) {
 			if (!event.repeat) muteKey(mail);
+			event.preventDefault();
+			return;
+		}
+		if (event.key === SETTLE_KEY) {
+			if (!event.repeat) settleKey(mail);
 			event.preventDefault();
 			return;
 		}
@@ -801,8 +817,8 @@
 	/** Confirms that these mails of the junk, listed or not, are spam. They stay there. */
 	export function confirm(asked: Correctable[]): void {
 		sendSome(asked.filter(mayConfirm), {
-			choice: { spam_confirmed: true },
-			before: { spam_confirmed: false },
+			choice: () => ({ spam_confirmed: true }),
+			before: () => ({ spam_confirmed: false }),
 			send: (ids) => list.confirm(ids, true),
 			takeBack: (ids, among) => list.confirm(ids, false, among),
 			text: confirmedText,
@@ -819,8 +835,8 @@
 	/** Leaves these mails, listed or not, out of the statistics, or counts them again. */
 	export function setLeftOut(asked: Countable[], leftOut: boolean): void {
 		sendSome(leftOutChanges(asked, leftOut), {
-			choice: { left_out: leftOut },
-			before: { left_out: !leftOut },
+			choice: () => ({ left_out: leftOut }),
+			before: () => ({ left_out: !leftOut }),
 			send: (ids) => list.leaveOut(ids, leftOut),
 			takeBack: (ids, among) => list.leaveOut(ids, !leftOut, among),
 			text: (count) => leftOutText(count, leftOut),
@@ -829,9 +845,40 @@
 		});
 	}
 
+	/** What the key settles: the selected mails, otherwise this one. */
+	export function settleKey(mail: Followed | undefined): void {
+		if (selection.length > 0) settleSelection();
+		else if (mail) settle([mail]);
+	}
+	function settleSelection() {
+		const asked = settleable(selection);
+		if (asked.length === 0) return;
+		leaveSelection();
+		settle(asked);
+	}
+	/** Says that nothing more is expected of these mails, listed or not. */
+	export function settle(asked: Followed[]): void {
+		const mails = asked.flatMap((mail) => {
+			const state = followUpOf(mail);
+			return state ? [{ id: mail.id, state }] : [];
+		});
+		const states = new Map(mails.map(({ id, state }) => [id, state]));
+		const waiting = mails.every(({ state }) => state === 'waiting');
+		sendSome(mails, {
+			choice: (id) => ({ [states.get(id)!]: false }),
+			before: (id) => ({ [states.get(id)!]: true }),
+			send: () => list.settle(mails, true),
+			takeBack: (_, among) => list.settle(mails, false, among),
+			text: (count) => settledText(count, waiting),
+			endText: (count, end) => settleEndText(count, waiting, end),
+			undoText: settleUndoText
+		});
+	}
+
+	type ChoiceOf = (id: number) => Choice;
 	interface ForSome {
-		choice: Choice;
-		before: Choice;
+		choice: ChoiceOf;
+		before: ChoiceOf;
 		send: (ids: number[]) => Promise<Some>;
 		takeBack: (ids: number[], among: Promise<number[]>) => Promise<Some>;
 		text: (count: number) => string;
@@ -844,11 +891,11 @@
 		if (ids.length === 0) return;
 		const { choice, before } = what;
 		let undone = false;
-		const sent = settleSome(ids, choice, before, what.send(ids));
+		const sent = answerSome(ids, choice, before, what.send(ids));
 		const undo = () => {
 			undone = true;
-			const changed = sent.then((end) => [...end.changed, ...end.lost]);
-			void settleSome(ids, before, choice, what.takeBack(ids, changed)).then((end) =>
+			const changed = sent.then((end) => [...end.changed, ...end.lost, ...(end.others ?? [])]);
+			void answerSome(ids, before, choice, what.takeBack(ids, changed)).then((end) =>
 				messages.follow(what.undoText(end), { minor: end.failed === 0 })
 			);
 		};
@@ -859,11 +906,16 @@
 			messages.follow(text, { of, undo: end.changed.length > 0 ? undo : undefined });
 		});
 	}
-	async function settleSome(ids: number[], choice: Choice, before: Choice, asked: Promise<Some>) {
-		const answered = ids.map((id) => showChoice(id, before, choice));
+	async function answerSome(
+		ids: number[],
+		choice: ChoiceOf,
+		before: ChoiceOf,
+		asked: Promise<Some>
+	) {
+		const answered = ids.map((id) => ({ id, answer: showChoice(id, before(id), choice(id)) }));
 		const end = await asked;
 		const refused = end.failed > 0 && end.changed.length === 0;
-		for (const answer of answered) answer(refused ? null : choice);
+		for (const { id, answer } of answered) answer(refused ? null : choice(id));
 		onstale();
 		return end;
 	}
@@ -993,6 +1045,7 @@
 					onlock={lockSelection}
 					onconfirm={confirmSelection}
 					onleaveout={leaveOutSelection}
+					onsettle={settleSelection}
 				/>
 				<IconButton label={m.inbox_select_done()} icon={X} onclick={leaveSelection} />
 			</div>

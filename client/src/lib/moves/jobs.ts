@@ -112,6 +112,24 @@ export async function leaveOut(ids: number[], leftOut: boolean): Promise<number[
 	return data?.changed ?? null;
 }
 
+/** The most mails one request may settle. */
+const SETTLE_MAX = 1000;
+
+/**
+ * Settles mails and the earlier ones of their conversations, or takes it back for these
+ * alone. The mails that changed, more than those asked for; `null` when the server refused.
+ */
+export async function settle(ids: number[], settled: boolean): Promise<number[] | null> {
+	const changed: number[] = [];
+	for (let at = 0; at < ids.length; at += SETTLE_MAX) {
+		const body = { ids: ids.slice(at, at + SETTLE_MAX), settled };
+		const { data } = await api.POST('/api/v1/mails/settle', { body });
+		if (!data) return null;
+		changed.push(...data.changed);
+	}
+	return changed;
+}
+
 /** The mails that changed; `null` when the server refused. */
 export async function confirmSpam(ids: number[], confirmed: boolean): Promise<number[] | null> {
 	const { data } = await api.POST('/api/v1/mails/confirm-spam', { body: { ids, confirmed } });

@@ -10,7 +10,8 @@
 	import Recipients from '../i18n/Recipients.svelte';
 	import { tagName } from '../inbox/names';
 	import { mayCorrect } from '../moves/corrections';
-	import { Tag } from '../ui';
+	import { followUpOf, settleLabel } from '../moves/follow-up';
+	import { Button, Tag } from '../ui';
 	import type { Facts } from './reader.svelte';
 	import TagMenu from './TagMenu.svelte';
 
@@ -23,9 +24,10 @@
 		/** The list of tags is open. */
 		tagOpen: boolean;
 		ontag: (tag: string) => void;
+		onsettle: () => void;
 	}
 
-	let { facts, account, tags, tagOpen = $bindable(), ontag }: Props = $props();
+	let { facts, account, tags, tagOpen = $bindable(), ontag, onsettle }: Props = $props();
 
 	const address = $derived(withoutBidi(facts.sender));
 	const name = $derived(withoutBidi(facts.sender_name));
@@ -37,6 +39,7 @@
 		if (facts.tag) return tagName(facts.tag, tags);
 		return facts.sorted ? m.filters_untagged() : m.mail_unsorted();
 	});
+	const followUp = $derived(followUpOf(facts));
 	const corrected = $derived.by(() => {
 		const first = facts.corrected;
 		// A tag just chosen may be the first one, which ends the correction.
@@ -83,6 +86,15 @@
 			<time datetime={facts.received_at}>{received}</time>{account ? ` · ${account}` : ''}
 		</dd>
 	</div>
+	{#if followUp}
+		<div>
+			<dt>{m.reader_reply()}</dt>
+			<dd class="follow-up">
+				<span>{followUp === 'to_reply' ? m.reader_to_reply() : m.reader_waiting()}</span>
+				<Button compact onclick={onsettle}>{settleLabel([facts])}</Button>
+			</dd>
+		</div>
+	{/if}
 	{#if filed}
 		<div>
 			<dt>{m.reader_filed()}</dt>
@@ -160,6 +172,12 @@
 	}
 	dd :global(span) {
 		font-size: inherit;
+	}
+	.follow-up {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.375rem 0.75rem;
 	}
 	.check {
 		display: flex;
