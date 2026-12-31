@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { m } from '#lib/paraglide/messages.js';
 	import { api } from '../lib/api/app';
+	import Codes from '../lib/home/Codes.svelte';
 	import Home from '../lib/home/Home.svelte';
 	import { loadHome } from '../lib/home/load';
 	import PageTitle from '../lib/nav/PageTitle.svelte';
@@ -15,6 +16,7 @@
 <PageTitle title={m.home_title()} />
 
 <main>
+	<Codes />
 	<Home data={home.data} failed={home.failed} now={home.now} onretry={home.retry} />
 </main>
 

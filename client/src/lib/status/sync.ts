@@ -11,6 +11,20 @@ export interface Loaded<T> {
 /** Loads a list; `null` (or a throw) means the load failed. */
 export type Fetcher<T> = () => Promise<T[] | null>;
 
+/** A request has no end of its own: after this, the load failed. */
+const LOAD_MS = 15_000;
+
+/** What `load` gives, or `null` when it takes too long. */
+export async function inTime<T>(load: Promise<T | null>): Promise<T | null> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const late = new Promise<null>((done) => (timer = setTimeout(() => done(null), LOAD_MS)));
+	try {
+		return await Promise.race([load, late]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 async function attempt<T>(fetcher: () => Promise<T | null>): Promise<T | null> {
 	try {
 		return (await fetcher()) ?? null;

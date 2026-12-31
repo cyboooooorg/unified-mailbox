@@ -809,5 +809,12 @@
 	"audit_field_account": "Compte",
 	"audit_purged_none": "Le serveur n'a trouvé aucune ancienne entrée à retirer de ce journal",
 	"audit_unsorted": "{actor} n'a pas su classer {name}",
-	"audit_tag_removed": "{actor} a retiré l'étiquette de {name}"
+	"audit_tag_removed": "{actor} a retiré l'étiquette de {name}",
+	"home_codes": "Codes à usage unique",
+	"home_code_copy": "Copier",
+	"home_code_copy_from": "Copier le code de {sender}",
+	"home_code_copied": "Copié",
+	"home_code_copied_from": "Le code de {sender} est copié.",
+	"home_code_copy_failed": "Le code n'a pas pu être copié. Il est sélectionné : copiez-le à la main.",
+	"home_code_arrived": "Code {code}, de {sender}."
 }

@@ -2,10 +2,8 @@
 import { onMount } from 'svelte';
 import { events } from '../events/hub.svelte';
 import { grouped } from './grouped';
-import { createReloadSync, type Loaded } from './sync';
+import { createReloadSync, inTime, type Loaded } from './sync';
 
-/** A request has no end of its own: after this, the load failed. */
-const LOAD_MS = 15_000;
 /** Longer than a reconnection takes when the server is there. */
 const LOST_MS = 5000;
 
@@ -25,15 +23,7 @@ export function createLiveScreen<T extends { at: Date }>(
 	let lost = $state(false);
 
 	const sync = createReloadSync(
-		async () => {
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			const late = new Promise<null>((done) => (timer = setTimeout(() => done(null), LOAD_MS)));
-			try {
-				return await Promise.race([load(new Date()), late]);
-			} finally {
-				clearTimeout(timer);
-			}
-		},
+		() => inTime(load(new Date())),
 		(state) => {
 			loaded = state;
 			now = new Date();
