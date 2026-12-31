@@ -1105,6 +1105,22 @@ describe('opening a mail', () => {
 		expect(app.entries).toHaveLength(1);
 	});
 
+	it('closed while a mail of the conversation opens, still goes back to the list', async () => {
+		mails = threadMails(mails);
+		await reading();
+		await row(1).click();
+		await expect.element(mail(/^You/)).toBeVisible();
+		mocks.goto.mockImplementationOnce(async (...asked: Parameters<typeof app.navigate>) => {
+			await new Promise((done) => setTimeout(done, 100));
+			await app.navigate(...asked);
+		});
+		(mail(/^You/).element() as HTMLElement).click();
+		await userEvent.keyboard('{Escape}{Escape}');
+		await vi.waitFor(() => expect(goBack.mock.calls).toEqual([[-2]]));
+		expect(app.entries).toHaveLength(1);
+		expect(address()).toBe('');
+	});
+
 	it('goes on from the conversation to a mail of the list, then closes over all', async () => {
 		mails = threadMails(mails);
 		await reading();

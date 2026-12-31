@@ -117,6 +117,8 @@
 	let focus = $state(false);
 	/** The keyboard opened it: the focus follows. */
 	let byKey = false;
+	/** The mail on its way: until it is there, `page.state` tells of the one before. */
+	let coming: Promise<unknown> | null = null;
 	/** The list is on its way back: a second press would leave the app. */
 	let closing = false;
 
@@ -168,7 +170,7 @@
 		const first = openId === null;
 		// A fixed app path: there is nothing to resolve against a base.
 		// eslint-disable-next-line svelte/no-navigation-without-resolve
-		void goto(`/inbox${withMail(page.url.search, mail.id)}`, {
+		const going = goto(`/inbox${withMail(page.url.search, mail.id)}`, {
 			reset: false,
 			// From one mail of the list to another, one Back is still enough. From the conversation,
 			// Back returns to the mail that led there.
@@ -176,6 +178,12 @@
 			state: first ? { aboveList: 1 } : how === 'thread' ? oneMore() : { ...page.state },
 			persistState: true
 		});
+		const arrived = Promise.resolve(going)
+			.catch(() => {})
+			.then(() => {
+				if (coming === arrived) coming = null;
+			});
+		coming = arrived;
 	}
 
 	/** One more entry above the list, or above the mail that an address opened. */
@@ -200,7 +208,10 @@
 		});
 	});
 
-	function close() {
+	async function close() {
+		if (openId === null || closing) return;
+		// How far back the list lies is known once the mail is there.
+		while (coming) await coming;
 		if (openId === null || closing) return;
 		closing = true;
 		const { aboveList, aboveMail } = page.state;

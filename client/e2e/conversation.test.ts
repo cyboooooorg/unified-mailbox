@@ -33,9 +33,11 @@ for (const width of [360, 1100]) {
 			const button = await list.getByRole('button').first().boundingBox();
 			expect(button!.height).toBeGreaterThanOrEqual(44);
 
-			await list.getByRole('button', { name: /^You/ }).click();
+			// By the keyboard: the list moves while the mail above it loads, and a click would miss.
+			const choose = (name: RegExp) => list.getByRole('button', { name }).press('Enter');
+			await choose(/^You/);
 			await page.waitForURL('**/inbox?mail=441');
-			await list.getByRole('button', { name: /Archive/ }).click();
+			await choose(/Archive/);
 			await page.waitForURL('**/inbox?mail=440');
 			await page.goBack();
 			await page.waitForURL('**/inbox?mail=441');
@@ -48,13 +50,28 @@ for (const width of [360, 1100]) {
 			await page.goForward();
 			await page.waitForURL('**/inbox?mail=999');
 
+			// Closed as soon as the address of the next mail is there.
+			await list.getByRole('button', { name: /^You/ }).waitFor();
+			await page.evaluate(() => {
+				const push = history.pushState.bind(history);
+				history.pushState = (...entry) => {
+					push(...entry);
+					history.pushState = push;
+					const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true });
+					document.body.dispatchEvent(escape);
+				};
+			});
+			await choose(/^You/);
+			await page.waitForURL('**/inbox');
+			await page.getByRole('feed').waitFor();
+
 			// From an address, as the links of Home, Back then leaves the inbox.
 			await page.goto(own.url);
 			await page.getByRole('navigation').waitFor();
 			await page.goto(`${own.url}/inbox?mail=999`);
-			await list.getByRole('button', { name: /^You/ }).click();
+			await choose(/^You/);
 			await page.waitForURL('**/inbox?mail=441');
-			await list.getByRole('button', { name: /Archive/ }).click();
+			await choose(/Archive/);
 			await page.waitForURL('**/inbox?mail=440');
 			await page.keyboard.press('Escape');
 			await page.waitForURL('**/inbox');
