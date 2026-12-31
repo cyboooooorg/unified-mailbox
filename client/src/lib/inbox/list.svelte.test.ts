@@ -1919,6 +1919,45 @@ describe('grouped by conversation', () => {
 		expect(list.conversationOf(5)?.count).toBe(4);
 	});
 
+	it('expects on a later page a conversation whose newest mail has left', async () => {
+		const { deps, list } = await opened(threads([[9, 2], [7], [6]], 'after-6', 5));
+		deps.mayRefresh.mockReturnValue(false);
+		await list.move([dated(9)], 'trash').ended;
+		expect(rows(list)).toEqual([[7], [6], [2]]);
+		deps.fetchPage.mockResolvedValueOnce(threads([[7], [6], [4, 3]], 'after-4', 5));
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(list.outdated).toBe(false);
+		// Another one, among those of this page, is a change.
+		deps.fetchPage.mockResolvedValueOnce(threads([[8], [7], [6]], 'after-6', 5));
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(list.outdated).toBe(true);
+	});
+
+	it('counts once a row that leaves mail by mail', async () => {
+		const all = setup();
+		all.deps.fetchPage.mockResolvedValueOnce(threads([[9, 5], [7]], 'after-7', 60));
+		await all.list.open(() => ({ hide_spam: true, location: ['inbox'] }));
+		await all.list.move([dated(9)], 'archive').ended;
+		expect(all.list.total).toBe(60);
+		// The server still counts the conversation, by its other mail.
+		all.deps.fetchPage.mockResolvedValueOnce(threads([[3]], 'after-3', 60));
+		await all.list.more();
+		expect(all.list.total).toBe(60);
+		await all.list.correct(5, { tag: 'spam' }, () => Promise.resolve({}));
+		expect([rows(all.list), all.list.total]).toEqual([[[7], [3]], 59]);
+	});
+
+	it('does not count twice a row that left before the total came', async () => {
+		const { deps, list } = await opened(threads([[9, 5], [7]], 'after-7', 60));
+		await list.move([dated(9), dated(5)], 'trash').ended;
+		expect(list.total).toBe(59);
+		deps.fetchPage.mockResolvedValueOnce(threads([[3]], 'after-3', 59));
+		await list.more();
+		expect(list.total).toBe(59);
+	});
+
 	it('is out of date when a mail joins one of its conversations', async () => {
 		const { deps, list } = await opened(threads([[9, 5], [7]]));
 		deps.mayRefresh.mockReturnValue(false);
@@ -1963,9 +2002,11 @@ describe('grouped by conversation', () => {
 		list.hold(9);
 		const next = threads([[7], [5]]);
 		next.items[1].id = 105;
+		next.items[1].count = 6;
 		deps.fetchPage.mockResolvedValueOnce(next);
 		await list.refresh();
 		expect(rows(list)).toEqual([[9, 5], [7]]);
+		expect(list.conversationOf(9)?.count).toBe(6);
 		list.hold(null);
 		expect(rows(list)).toEqual([[7], [5]]);
 	});

@@ -172,7 +172,7 @@
 	const atTop = () => (pane?.scrollTop ?? 0) < 8 && (hidden ? left : window.scrollY) < 8;
 
 	let selecting = $state(false);
-	/** The rows, by the mail that names each one. */
+	/** The mails of the rows chosen: a row stays so when its newest mail leaves. */
 	const selected = new SvelteSet<number>();
 	/** One row for each conversation. */
 	let grouped = $state(loadGrouped());
@@ -538,14 +538,21 @@
 	}
 
 	function toggle(id: number) {
-		if (!selected.delete(id)) selected.add(id);
+		const mails = list.mailsOf(id);
+		const on = !isPicked(id);
+		for (const mail of mails) {
+			if (on) selected.add(mail.id);
+			else selected.delete(mail.id);
+		}
 	}
+	/** Whether the row that this mail names is chosen. */
+	const isPicked = (id: number) => list.mailsOf(id).some((mail) => selected.has(mail.id));
 	function leaveSelection() {
 		selecting = false;
 		selected.clear();
 	}
 	/** Of the rows still on screen: a refresh may have taken some away. */
-	const picks = $derived(list.items.filter((mail) => selected.has(mail.id)));
+	const picks = $derived(list.items.filter((mail) => isPicked(mail.id)));
 	const allSelected = $derived(picks.length > 0 && picks.length === list.items.length);
 	/** The mails of these rows. */
 	const selection = $derived(picks.flatMap((mail) => list.mailsOf(mail.id)));
@@ -975,8 +982,12 @@
 	function leaveOpenMail({ rows, at, mates }: { rows: Mail[]; at: number; mates: Mail[] }) {
 		if (destroyed || at < 0 || list.rowOf(openId) >= 0) return;
 		const stays = (mail: Mail) => list.rowOf(mail.id) >= 0;
+		const place = mates.findIndex((mail) => mail.id === openId);
 		const next =
-			mates.find(stays) ?? rows.slice(at + 1).find(stays) ?? rows.slice(0, at).findLast(stays);
+			mates.slice(place + 1).find(stays) ??
+			mates.find(stays) ??
+			rows.slice(at + 1).find(stays) ??
+			rows.slice(0, at).findLast(stays);
 		if (next && twoPanes.current) onopen(next, 'next');
 		else onclose();
 	}
@@ -1063,7 +1074,7 @@
 					checked={allSelected}
 					onchange={(on: boolean) => {
 						selected.clear();
-						if (on) for (const mail of list.items) selected.add(mail.id);
+						if (on) for (const { id } of list.items) if (!isPicked(id)) toggle(id);
 					}}
 				/>
 				<span class="title" role="status">
@@ -1154,7 +1165,7 @@
 			{onkeydown}
 		>
 			{#each list.items as mail, index (mail.id)}
-				{@const picked = selected.has(mail.id)}
+				{@const picked = isPicked(mail.id)}
 				{@const mails = list.mailsOf(mail.id)}
 				<!-- A press anywhere on the row is a shortcut for its checkbox. -->
 				<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->

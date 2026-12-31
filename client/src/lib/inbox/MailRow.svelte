@@ -108,7 +108,7 @@
 					<Unlink size={15} aria-hidden="true" />{m.mail_gone_short()}
 				</span>
 			{/if}
-			{#if mail.is_phishing}
+			{#if mails.some((one) => one.is_phishing)}
 				<span class="mark strong danger">
 					<TriangleAlert size={15} aria-hidden="true" />{m.mail_phishing()}
 				</span>

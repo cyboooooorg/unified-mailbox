@@ -304,7 +304,8 @@ impl From<MailListPage> for MailPageDto {
 /// A conversation of the grouped list.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ConversationItemDto {
-    /// Names the conversation: the id of its oldest mail.
+    /// Names the conversation: the id of its oldest mail. It changes when an
+    /// older one is indexed.
     pub id: i64,
     /// Its mails that match the filters, newest first: at least one.
     #[schema(min_items = 1)]

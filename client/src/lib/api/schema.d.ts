@@ -1423,7 +1423,8 @@ export interface components {
             count: number;
             /**
              * Format: int64
-             * @description Names the conversation: the id of its oldest mail.
+             * @description Names the conversation: the id of its oldest mail. It changes when an
+             *     older one is indexed.
              */
             id: number;
             /** @description Its mails that match the filters, newest first: at least one. */

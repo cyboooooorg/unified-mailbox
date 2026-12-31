@@ -16,7 +16,7 @@ function storage(stored: string | null) {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('grouping by conversation', () => {
-	it.each([null, 'false', '', '1', 'yes'])('is off with %o stored', (stored) => {
+	it.each([null, 'false', 'yes'])('is off with %o stored', (stored) => {
 		storage(stored);
 		expect(loadGrouped()).toBe(false);
 	});

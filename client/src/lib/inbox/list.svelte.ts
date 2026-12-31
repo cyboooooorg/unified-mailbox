@@ -208,11 +208,12 @@ export function createMailList(deps: MailListDeps) {
 			.map((group) => group.sort(newestFirst))
 			.sort(([a], [b]) => newestFirst(a, b));
 	};
-	/** The rows of `before` that have no mail among `left`, those that `total` leaves out aside. */
+	/** The rows that `total` counts and that lose, with what is not in `left`, their last mail. */
 	const rowsGone = (before: Mail[], left: Mail[]): number => {
 		const stays = new Set(left.map((mail) => mail.id));
+		const counts = ({ id }: Mail) => !uncounted.has(id);
 		return grouped(before).filter(
-			(row) => !row.some(({ id }) => stays.has(id)) && !row.every(({ id }) => uncounted.has(id))
+			(row) => row.some(counts) && !row.some((mail) => stays.has(mail.id) && counts(mail))
 		).length;
 	};
 	const choices = Object.fromEntries(
@@ -438,8 +439,16 @@ export function createMailList(deps: MailListDeps) {
 				const { place } = locate(mail);
 				return place ? { ...mail, ...at(place) } : mail;
 			});
-		const ours = grouped(here).flat();
 		const theirs = page.items;
+		let known = grouped(here);
+		if (page.of.size > 0 && page.next_before !== null) {
+			// A conversation whose newest mail has left may now be of a later page.
+			const last = theirs.findLast(
+				(mail, at) => at === 0 || page.of.get(mail.id)?.id !== page.of.get(theirs[at - 1].id)?.id
+			)!;
+			known = known.filter(([first]) => newestFirst(first, last) <= 0);
+		}
+		const ours = known.flat();
 		const shown = Math.min(ours.length, theirs.length);
 		const start = (mails: Mail[]) => JSON.stringify(mails.slice(0, shown).map(upToDate));
 		if (start(theirs) !== start(ours)) {

@@ -211,12 +211,16 @@ After the mails that need attention, two parts, absent when empty:
   remembered on the device.
 - A row shows its newest mail, with the participants and the number of mails
   when there are several. It is bold when one of the mails chosen is unread: an
-  unread mail in the junk, which the row cannot mark, does not count.
+  unread mail in the junk, which the row cannot mark, does not count. A lock, a
+  mute, a state or a phishing warning shows when any of these mails has it.
 - **An action on a row applies to `mails`, those that the view chose.** In
   the inbox, archiving a conversation archives its mails of the inbox. The
   message says how many mails; undoing returns each to where it was.
 - An action from the open mail applies to that mail only. When it leaves, the
-  next mail of its conversation takes its place in the list.
+  next mail of its row takes its place, in the list and, beside it, in the
+  reader.
+- A page has no limit of mails, only of conversations: a cap would leave some of
+  the mails chosen out of the actions.
 
 ## Differences from Mailbot
 

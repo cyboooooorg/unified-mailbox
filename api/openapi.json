@@ -5721,7 +5721,7 @@
           "id": {
             "type": "integer",
             "format": "int64",
-            "description": "Names the conversation: the id of its oldest mail."
+            "description": "Names the conversation: the id of its oldest mail. It changes when an\nolder one is indexed."
           },
           "mails": {
             "type": "array",

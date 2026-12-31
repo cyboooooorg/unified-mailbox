@@ -1286,6 +1286,13 @@ describe('grouped by conversation', () => {
 		await expect.element(row(1)).not.toMatchTextContent(/in the conversation/);
 	});
 
+	it('names the user only when they wrote', async () => {
+		mails = mails.map((mail) => ({ ...mail, sent: false, sender_name: 'Ann' }));
+		await grouped();
+		await expect.element(row(0)).toMatchTextContent(/Ann.*3 mails/s);
+		await expect.element(row(0)).not.toMatchTextContent(/You/);
+	});
+
 	it('is bold while one of its mails is unread, and shows a lock on any of them', async () => {
 		mails = mails.map((mail, at) => ({ ...mail, is_read: at !== 2, locked: at === 1 }));
 		await grouped();
@@ -1365,11 +1372,141 @@ describe('grouped by conversation', () => {
 		await vi.waitFor(() => expect(app.page.url.search).toContain('mail=996'));
 	});
 
-	it('cannot be switched while rows are selected', async () => {
+	it('acts on every mail of the row from its buttons', async () => {
+		mails = mails.map((mail, at) => ({ ...mail, is_read: at === 0, locked: at === 0 }));
 		await grouped();
+		await userEvent.hover(row(0));
+		const button = (name: string) => row(0).getByRole('button', { name, exact: true });
+		await button('Lock').click();
+		expect(locks()).toEqual([[[999, 998], true]]);
+		await expect.element(button('Unlock')).toBeInTheDocument();
+		await button('Mark as read').click();
+		expect(reads()).toEqual([{ ids: [999, 998], read: true }]);
+		await button('Archive').click();
+		expect(moves()).toEqual([{ ids: [1000, 999, 998], to: 'archive' }]);
+	});
+
+	it('acts on the open mail alone before its facts are there', async () => {
+		const facts = mocks.get.getMockImplementation()!;
+		mocks.get.mockImplementation((path: string, options) =>
+			path === '/api/v1/mails/{id}' ? new Promise(() => {}) : (facts(path, options) as unknown)
+		);
+		await grouped('?mail=999');
+		(document.activeElement as HTMLElement | null)?.blur();
+		await userEvent.keyboard('e');
+		expect(moves()).toEqual([{ ids: [999], to: 'archive' }]);
+	});
+
+	it('mutes the other mails of the row too, and unmutes them', async () => {
+		// Locked, they stay in the inbox, and the server does not name them.
+		mails = mails.map((mail) => ({ ...mail, locked: true, muted: false }));
+		await grouped('?mail=1000');
+		await expect.element(subject()).toBeVisible();
+		row(0).element().focus();
+		await userEvent.keyboard('m');
+		await vi.waitFor(() => expect(mutes()).toEqual([[1000, true]]));
+		await vi.waitFor(() => expect(said()).toBeTruthy());
+		await userEvent.keyboard('z');
+		await vi.waitFor(() => expect(mutes()).toHaveLength(2));
+		await expect.element(row(0)).not.toMatchTextContent(/Muted/i);
+		await userEvent.keyboard('m');
+		await vi.waitFor(() => expect(mutes()).toHaveLength(3));
+		// The newest leaves: what the row says is of the others.
+		(subject().element() as HTMLElement).focus();
+		await userEvent.keyboard('e');
+		await vi.waitFor(() => expect(ids()[0]).toBe(999));
+		await expect.element(row(0)).toMatchTextContent(/Muted/i);
+	});
+
+	it('unmutes a row of which one mail only shows as muted', async () => {
+		mails = mails.map((mail, at) => ({ ...mail, muted: at === 1 }));
+		await grouped();
+		await expect.element(row(0)).toMatchTextContent(/Muted/i);
+		row(0).element().focus();
+		await userEvent.keyboard('m');
+		await vi.waitFor(() => expect(mutes()).toEqual([[1000, false]]));
+	});
+
+	it('shows and settles the state of an older mail, and warns of its phishing', async () => {
+		mails = mails.map((mail, at) => ({
+			...mail,
+			muted: false,
+			to_reply: at === 1,
+			is_phishing: at === 2,
+			tag: at === 2 ? 'spam' : 'work'
+		}));
+		await grouped('?spam=shown');
+		await expect.element(row(0)).toMatchTextContent(/To reply.*Phishing/s);
+		await expect.element(row(1)).not.toMatchTextContent(/To reply|Phishing/);
+		row(0).element().focus();
+		await userEvent.keyboard('d');
+		const settled = mocks.post.mock.calls.filter(([path]) => path === '/api/v1/mails/settle');
+		expect(settled.map(([, asked]) => (asked as { body: unknown }).body)).toEqual([
+			{ ids: [999], settled: true }
+		]);
+	});
+
+	it('keeps a row selected when its newest mail leaves', async () => {
+		await grouped('?mail=1000');
+		await expect.element(subject()).toBeVisible();
 		row(0).element().focus();
 		await userEvent.keyboard('x');
 		await expect.element(browser.getByText('1 selected')).toBeVisible();
-		await expect.element(group()).not.toBeInTheDocument();
+		await reader().getByRole('button', { name: 'Archive', exact: true }).click();
+		await vi.waitFor(() => expect(ids()[0]).toBe(999));
+		await expect.element(browser.getByText('1 selected')).toBeVisible();
+		await expect.element(row(0).getByRole('checkbox')).toBeChecked();
+		await row(0).getByRole('checkbox').click();
+		await expect.element(browser.getByText('0 selected')).toBeVisible();
+	});
+
+	it('selects every row, and says how many', async () => {
+		await grouped();
+		await browser.getByRole('button', { name: 'Select', exact: true }).click();
+		const all = browser.getByRole('checkbox', { name: 'Select all' });
+		await all.click();
+		await expect.element(browser.getByText('50 selected')).toBeVisible();
+		await expect.element(browser.getByRole('checkbox', { name: 'Unselect all' })).toBeChecked();
+	});
+
+	it('opens the mail that follows the one that left, in its row then in the next', async () => {
+		await grouped('?mail=999');
+		await expect.element(subject()).toBeVisible();
+		for (const [left, next] of [
+			[999, 998],
+			[998, 1000],
+			[1000, 996]
+		]) {
+			await vi.waitFor(() => expect(app.page.url.search).toContain(`mail=${left}`));
+			await expect.element(reader().getByRole('button', { name: 'Archive' })).toBeEnabled();
+			await reader().getByRole('button', { name: 'Archive', exact: true }).click();
+			await vi.waitFor(() => expect(app.page.url.search).toContain(`mail=${next}`));
+		}
+		expect(moves().map((move) => move.ids)).toEqual([[999], [998], [1000]]);
+	});
+
+	it('is switched around the open mail, which stays', async () => {
+		app.arrive('?mail=999');
+		await render(Page);
+		await expect.element(row(1)).toHaveAttribute('aria-current', 'true');
+		await group().click();
+		await vi.waitFor(() => expect(ids().slice(0, 2)).toEqual([1000, 996]));
+		await expect.element(row(0)).toHaveAttribute('aria-current', 'true');
+		expect(app.page.url.search).toBe('?mail=999');
+		await group().click();
+		await vi.waitFor(() => expect(ids()[1]).toBe(999));
+		await expect.element(row(1)).toHaveAttribute('aria-current', 'true');
+	});
+
+	it.each([
+		[99, 'Show 50 conversations'],
+		[3, 'Show 1 conversation'],
+		[0, 'No conversation']
+	])('says in the filters, with the first %d mails, "%s"', async (kept, name) => {
+		mails = mails.slice(0, kept);
+		localStorage.setItem('unified-mailbox.grouped', 'true');
+		await render(Page);
+		await browser.getByRole('button', { name: 'Filters', exact: true }).click();
+		await expect.element(browser.getByRole('button', { name, exact: true })).toBeVisible();
 	});
 });

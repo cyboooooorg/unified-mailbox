@@ -26,7 +26,7 @@ for (const width of [360, 1100]) {
 			// To the touch, whatever the button shows.
 			if (width === 360) {
 				const box = (await group.boundingBox())!;
-				expect(box.width).toBeGreaterThanOrEqual(32);
+				expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(44);
 			}
 
 			// It holds after a reload.

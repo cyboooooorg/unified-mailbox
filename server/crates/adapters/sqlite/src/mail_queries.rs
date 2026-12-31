@@ -586,17 +586,22 @@ fn conversation_summary(
             None => names.push((who, name)),
         }
     }
-    let skipped = names.len().saturating_sub(PARTICIPANTS_MAX);
+    // One person may have several addresses.
+    let mut participants: Vec<String> = Vec::new();
+    for (address, name) in names {
+        let shown = name.unwrap_or(address);
+        if !participants.iter().any(|known| known == shown) {
+            participants.push(shown.to_owned());
+        }
+    }
+    let skipped = participants.len().saturating_sub(PARTICIPANTS_MAX);
+    participants.drain(..skipped);
     Some(ConversationSummary {
         id: writers
             .first()
             .map_or(head.id, |writer| MailId::new(writer.id)),
         count,
-        participants: names
-            .into_iter()
-            .skip(skipped)
-            .map(|(address, name)| name.unwrap_or(address).to_owned())
-            .collect(),
+        participants,
         user_wrote,
         mails,
     })
@@ -2776,6 +2781,73 @@ pub(crate) mod tests {
         let page = grouped(&store, query).await;
         assert_eq!((chosen(&page), page.total), (vec![vec![unread]], 1));
         assert_eq!(page.items[0].count, 2);
+    }
+
+    #[tokio::test]
+    async fn a_folder_and_a_state_choose_the_mails_of_a_conversation() {
+        let (store, _dir, a) = one_account().await;
+        const OLD: (&str, &str) = ("received_at", "'2026-12-07T09:00:00.000Z'");
+        const NEW: (&str, &str) = ("received_at", "'2026-12-08T09:00:00.000Z'");
+        const T2: (&str, &str) = ("thread_id", "'t2'");
+        let [asks, news, _, _, filed] = mails(
+            &store,
+            a,
+            [
+                &[T1, ASKS, OLD],
+                &[T1, NEW],
+                // The user answered this one.
+                &[T2, ASKS, OLD],
+                &[T2, SOURCE, SENT, NEW],
+                &[
+                    T1,
+                    OLD,
+                    ("location", "'folder'"),
+                    ("folder_path", "'Clients/Acme'"),
+                ],
+            ],
+        )
+        .await;
+        let page = grouped(&store, in_folders(vec![folder(a, "Clients")])).await;
+        assert_eq!((chosen(&page), page.total), (vec![vec![filed]], 1));
+        let to_reply = MailListQuery {
+            to_reply: true,
+            ..all()
+        };
+        let page = grouped(&store, to_reply).await;
+        assert_eq!((chosen(&page), page.total), (vec![vec![asks]], 1));
+        assert!(page.items[0].mails[0].to_reply);
+        assert_eq!(page.items[0].count, 3);
+        let inbox = MailListQuery {
+            locations: vec![Location::Inbox],
+            ..all()
+        };
+        assert_eq!(chosen(&grouped(&store, inbox).await)[0], [news, asks]);
+    }
+
+    #[tokio::test]
+    async fn a_participant_is_named_once() {
+        let (store, _dir, a) = one_account().await;
+        let from = |address: &'static str, name: &'static str| {
+            [T1, ("sender", address), ("sender_name", name)]
+        };
+        // Stored in this order, at the same millisecond.
+        let ids = mails(
+            &store,
+            a,
+            [
+                &from("'ann@example.test'", "'Ann'"),
+                &from("'ann@example.test'", "'Annie'"),
+                &from("'ann@example.org'", "'Ann'"),
+                &from("NULL", "'No address'"),
+                &from("NULL", "NULL"),
+            ],
+        )
+        .await;
+        let page = grouped(&store, all()).await;
+        assert_eq!(page.items[0].participants, ["Ann", "No address"]);
+        assert_eq!(page.items[0].count, 5);
+        let newest: Vec<i64> = ids.into_iter().rev().collect();
+        assert_eq!(chosen(&page), [newest]);
     }
 
     #[tokio::test]
