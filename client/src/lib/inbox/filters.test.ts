@@ -9,6 +9,7 @@ import {
 	startOfDay,
 	toQuery,
 	toSearch,
+	typedDay,
 	withState,
 	type Chip,
 	type Filters,
@@ -361,5 +362,31 @@ describe('to reply and waiting', () => {
 	it('are asked to the server', () => {
 		expect(toQuery(filters({ states: ['to_reply'] }), noon)).toMatchObject({ to_reply: true });
 		expect(toQuery(filters({ states: ['waiting'] }), noon)).toMatchObject({ waiting: true });
+	});
+});
+
+describe('a day typed in a date field', () => {
+	const chosen = { from: null, to: '2026-03-10' };
+
+	it('is taken once it makes sense', () => {
+		expect(typedDay(chosen, 'from', '2026-03-01', false)).toEqual({
+			from: '2026-03-01',
+			to: '2026-03-10'
+		});
+		expect(typedDay(chosen, 'to', '2026-03-10', false)).toBe('same');
+	});
+
+	it.each(['0202-03-01', '2026-03-11', ''])('waits with %o until the field is left', (day) => {
+		const end = day === '' ? 'to' : 'from';
+		expect(typedDay(chosen, end, day, false)).toBe('wait');
+	});
+
+	it('then drops a year still being typed, keeps the rest', () => {
+		expect(typedDay(chosen, 'from', '0202-03-01', true)).toBe('revert');
+		expect(typedDay(chosen, 'from', '2026-03-11', true)).toEqual({
+			from: '2026-03-11',
+			to: '2026-03-10'
+		});
+		expect(typedDay(chosen, 'to', '', true)).toEqual({ from: null, to: null });
 	});
 });

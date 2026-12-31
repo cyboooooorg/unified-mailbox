@@ -160,6 +160,25 @@ export function startOfDay(day: string): Date | null {
 		: null;
 }
 
+/**
+ * The days once one is typed in a date field. A browser says `change` at each digit of a
+ * year being typed (0002, 0020…): a date that makes no sense yet waits for the field to be
+ * left (`wait`), and is dropped if it still does not (`revert`).
+ */
+export function typedDay(
+	chosen: { from: string | null; to: string | null },
+	end: 'from' | 'to',
+	day: string,
+	left: boolean
+): { from: string | null; to: string | null } | 'same' | 'wait' | 'revert' {
+	if (day === (chosen[end] ?? '')) return 'same';
+	const period = { ...chosen, [end]: day || null };
+	const plausible = day === '' ? left : day >= '1970';
+	const ordered = !period.from || !period.to || period.from <= period.to;
+	if (!plausible || (!ordered && !left)) return left ? 'revert' : 'wait';
+	return period;
+}
+
 function parsePeriod(search: URLSearchParams): Period | null {
 	const last = search.get('date');
 	if (last !== null && Object.hasOwn(RELATIVE_DAYS, last)) return { last: last as RelativePeriod };
