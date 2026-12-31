@@ -32,6 +32,11 @@ it: the same as a success. Revoking the current device signs it out at once,
 without waiting for the stream. A failure is said in the dialog while it is
 open, else under the list.
 
+A revoked device must not come back with a code it made: in the transaction
+of the revocation, the server deletes the unused codes that device made, and a
+code whose maker is revoked is refused, which covers one stored by a request
+let in just before. The codes of other devices and of the command line stay.
+
 ## Pair a device
 
 A button "Pair a device" under the list asks for a code

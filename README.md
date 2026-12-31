@@ -174,8 +174,9 @@ as a hash: keep it. Send it as `Authorization: Bearer <token>`.
   "Pair a device", then open the same address on the other device and type
   the code.
 - `GET /api/v1/devices` lists the devices, and `DELETE
-  /api/v1/devices/{id}` revokes one: its token stops working at once. In
-  the web client: "Revoke" in Settings, Devices.
+  /api/v1/devices/{id}` revokes one: its token stops working at once, and
+  so do the codes it made that were not used yet. In the web client:
+  "Revoke" in Settings, Devices.
 - When every device is lost or revoked, run `pair-code` again on the
   server.
 
@@ -195,7 +196,8 @@ The stream starts with `retry: 3000`. Each event is one `data:` line
 holding JSON tagged by `type`: `job` (a job changed), `device_paired` and
 `device_revoked` (reload the device list), `settings_changed` (reload the
 settings), `tags_changed` (reload the tags), `sync_changed` (reload
-`GET /api/v1/sync`), `accounts_changed` (reload the accounts), `mails_changed` (reload the lists of mails, at most once a second),
+`GET /api/v1/sync`), `accounts_changed` (reload the accounts),
+`mails_changed` (reload the lists of mails, at most once a second),
 `trusted_senders_changed` (reload the trusted senders), `classifier_budget`
 (the monthly classifier budget crossed a threshold, `level` is `warning` or
 `reached`: reload `GET /api/v1/classifier/status`) or `resync` (events were

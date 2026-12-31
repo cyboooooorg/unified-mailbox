@@ -318,7 +318,11 @@ mod tests {
         assert!(f.pair(&code, "  ").await.is_err()); // invalid name
         assert!(f.pair("0000-0000", "Phone").await.is_err()); // unknown code
         assert!(f.pair("nope", "Phone").await.is_err()); // malformed code
+        let old = f.code().await;
+        f.clock.advance(TimeDelta::minutes(10));
+        assert!(f.pair(&old, "Phone").await.is_err()); // expired code
         assert!(f.bus.events().is_empty());
+        let code = f.code().await;
         f.pair(&code, "Phone").await.unwrap();
         assert!(f.pair(&code, "Tablet").await.is_err()); // used code
         assert_eq!(f.bus.events().len(), 1);
@@ -329,6 +333,36 @@ mod tests {
         let f = fixture();
         assert!(!f.revoke(DeviceId::new(999)).await);
         assert!(f.bus.events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn revocation_voids_the_codes_the_device_made() {
+        let f = fixture();
+        let maker = f.pair_new("Phone").await.device.id;
+        let other = f.pair_new("Tablet").await.device.id;
+        let of_maker = f.create(&caller(), Some(maker)).await.code.to_string();
+        let of_other = f.create(&caller(), Some(other)).await.code.to_string();
+        let of_cli = f.code().await;
+        assert!(!f.revoke(DeviceId::new(999)).await);
+        assert!(f.revoke(maker).await);
+        assert!(matches!(
+            f.pair(&of_maker, "Watch").await,
+            Err(PairError::InvalidCode)
+        ));
+        assert!(f.pair(&of_other, "Watch").await.is_ok());
+        assert!(f.pair(&of_cli, "Laptop").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_code_stored_after_the_revocation_of_its_maker_is_refused() {
+        let f = fixture();
+        let maker = f.pair_new("Phone").await.device.id;
+        assert!(f.revoke(maker).await);
+        let code = f.create(&caller(), Some(maker)).await.code.to_string();
+        assert!(matches!(
+            f.pair(&code, "Watch").await,
+            Err(PairError::InvalidCode)
+        ));
     }
 
     #[tokio::test]

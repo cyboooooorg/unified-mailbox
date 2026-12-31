@@ -70,6 +70,7 @@ impl SecretGenerator for SeqSecrets {
 struct StoredCode {
     hash: String,
     expires_at: DateTime<Utc>,
+    created_by: Option<DeviceId>,
     used: bool,
 }
 
@@ -153,6 +154,7 @@ impl DeviceRepository for InMemoryDevices {
         state.codes.push(StoredCode {
             hash: code.code_hash,
             expires_at: code.expires_at,
+            created_by: code.created_by,
             used: false,
         });
         Ok(())
@@ -166,11 +168,18 @@ impl DeviceRepository for InMemoryDevices {
         audit: AuditEntry,
     ) -> Result<Option<Device>, RepositoryError> {
         let mut state = self.0.lock().unwrap();
-        let Some(code) = state
-            .codes
-            .iter_mut()
-            .find(|c| c.hash == code_hash && !c.used && now < c.expires_at)
-        else {
+        let revoked: Vec<DeviceId> = state
+            .devices
+            .iter()
+            .filter(|d| d.device.revoked_at.is_some())
+            .map(|d| d.device.id)
+            .collect();
+        let Some(code) = state.codes.iter_mut().find(|c| {
+            c.hash == code_hash
+                && !c.used
+                && now < c.expires_at
+                && c.created_by.is_none_or(|by| !revoked.contains(&by))
+        }) else {
             return Ok(None);
         };
         code.used = true;
@@ -255,6 +264,7 @@ impl DeviceRepository for InMemoryDevices {
         };
         d.device.revoked_at = Some(at);
         let name = d.device.name.as_str().to_owned();
+        state.codes.retain(|c| c.used || c.created_by != Some(id));
         state
             .audit
             .push(audit.resource_id(id.get().to_string()).resource_label(name));
