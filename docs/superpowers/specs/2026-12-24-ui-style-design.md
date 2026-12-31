@@ -309,16 +309,14 @@ From top to bottom:
    issues).
 2. Warnings, only when there is something to say, in one frame (#250):
    - First, one line each, those that ask for an action: an account to
-     connect again, and mails that look like phishing, the only ones
-     whose icon is in `--danger`.
+     connect again, mails that look like phishing, the only ones whose
+     icon is in `--danger`, the sync pause, and mails gone from a mailbox
+     that wait for a confirmation (#259, #130).
    - Then one line, with an information icon, that gathers the others:
-     "1 account out of reach, sync paused, 12 mails waiting, 3 mails not
-     sorted". It opens in place on the full sentence of each, with its
+     "1 account out of reach, 12 mails waiting, 3 mails not sorted". It opens in place on the full sentence of each, with its
      link. A single one is written in full, with nothing to open.
    - The mails that the sentence already says are waiting are not told
      again: only the end of Claude's pause is.
-   - The sync pause is among the others as long as the client cannot end
-     it (#259).
 3. The sentence: "2 mails need your attention.", or "Nothing needs your
    attention.". The second is never said while mails wait to be sorted:
    the sentence then says so.
@@ -341,8 +339,9 @@ junk folder.
 
 One page of sections, each arriving with its issue: Appearance and
 Language (the existing picker), Accounts (#193, with history
-indexing, #172), Sorting (simulation or active mode, #203), Tags (#90), Devices,
-System status (server health, running jobs, event stream, resync #130),
+indexing, #172), Sync (pause #259, full resync #130), Sorting (simulation or
+active mode, #203), Tags (#90), Devices,
+System status (server health, running jobs, event stream),
 and Audit log (#95). Devices and System status hold what the status page
 at `/` shows today.
 
