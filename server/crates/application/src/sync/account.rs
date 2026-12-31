@@ -1751,6 +1751,7 @@ pub(crate) mod tests {
             remote_images: crate::testing::FakeRemoteImages::new(),
             views: Default::default(),
             attachments: Default::default(),
+            codes: Default::default(),
             default_mode: Mode::Active,
             follow_up: domain::FollowUpPolicy::default(),
             spam_policy: crate::testing::spam_policy(),

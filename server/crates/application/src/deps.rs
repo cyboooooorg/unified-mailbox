@@ -8,6 +8,7 @@ use domain::{
 
 use crate::accounts::PendingAuthorizations;
 use crate::classifier::{ClassifierGate, MailFailures};
+use crate::codes::ReceivedCodes;
 use crate::jobs::UnsavedJobEnds;
 use crate::mail::MailConnectors;
 use crate::mails::{AttachmentLinks, MailViews};
@@ -69,6 +70,8 @@ pub struct Deps {
     pub views: Arc<MailViews>,
     /// The files of mails ready to be downloaded, shared by every use case.
     pub attachments: Arc<AttachmentLinks>,
+    /// The one-time codes just received, shared by every use case.
+    pub codes: Arc<ReceivedCodes>,
     /// The mode when none is stored, from `DRY_RUN`. Use cases read the
     /// current mode per call through `EffectiveMode`, not this field.
     pub default_mode: Mode,

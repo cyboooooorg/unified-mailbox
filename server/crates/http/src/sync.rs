@@ -109,6 +109,21 @@ async fn request_sync(
     ))
 }
 
+/// Says that a client waits for a mail, such as a one-time code.
+///
+/// For 90 seconds, the mailboxes are read every 15 seconds at least, instead
+/// of `POLL_INTERVAL`, and at once when they were to wait longer. Send it
+/// again while it is true. Nothing changes while the sync is paused.
+#[utoipa::path(post, path = "/sync/watch", operation_id = "watch_mails",
+    responses(
+        (status = 204, description = "Noted"),
+        (status = 401, description = "Missing or invalid token", body = ErrorBody),
+    ))]
+async fn watch_mails(_: CurrentDevice, State(state): State<AppState>) -> StatusCode {
+    state.watch_mails.execute();
+    StatusCode::NO_CONTENT
+}
+
 /// Options of a resync request.
 #[derive(Debug, Default, Deserialize, ToSchema)]
 pub struct ResyncRequest {
@@ -199,4 +214,5 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(get_sync, request_sync))
         .routes(routes!(request_resync))
         .routes(routes!(set_sync_paused))
+        .routes(routes!(watch_mails))
 }

@@ -29,4 +29,6 @@ pub enum Event {
     /// Mails arrived, changed or left the index: clients reload the lists
     /// of mails they show.
     MailsChanged,
+    /// A one-time code came: clients reload the codes.
+    CodesChanged,
 }

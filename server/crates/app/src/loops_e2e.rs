@@ -254,6 +254,7 @@ async fn env(accounts: usize) -> Env {
         remote_images: application::testing::FakeRemoteImages::new(),
         views: Default::default(),
         attachments: Default::default(),
+        codes: Default::default(),
         default_mode: Mode::DryRun,
         follow_up: domain::FollowUpPolicy::default(),
         spam_policy: application::testing::spam_policy(),

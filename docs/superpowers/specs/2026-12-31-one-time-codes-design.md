@@ -55,7 +55,9 @@ subject, then the first 5,000 characters of the text.
    "OTP", "your code"; "code de vérification", "code de sécurité", "code à
    usage unique", "code de connexion", "code de confirmation", "code d'accès",
    "code de validation", "code d'authentification", "votre code". Without one,
-   there is no code. The list is one constant: a language is added there.
+   there is no code. After "your code" and "votre code", which shops write too
+   ("your code SAVE2026"), only digits are a code. The list is one constant: a
+   language is added there.
 2. **Candidates** are whole words, bounded by neither a letter nor a digit:
    - 4 to 8 digits, or two groups of 3 or 4 digits split by one space or one
      hyphen (`123 456`);
@@ -69,12 +71,18 @@ subject, then the first 5,000 characters of the text.
    code is 2026"), and what follows a word that names another number (order,
    invoice, reference, customer, postal, promo, discount; commande, facture,
    référence, client, postal, promo, réduction).
-4. **The choice**: the first candidate in the 200 characters after a phrase, or
-   the one that ends in the 40 characters before it ("123456 is your
-   verification code"). When the phrases of a mail lead to different codes,
-   there is none.
+4. **The choice**, for each phrase:
+   - the candidate that ends in the 40 characters before it, in the same
+     sentence ("123456 is your verification code");
+   - else the first one after it, that it leads straight to ("your code is"), in
+     the same sentence within 80 characters, or alone on its line within 200;
+   - else, unsure, a number of 6 digits or more within 200 characters: the text
+     made from HTML has few lines, and a shorter one may be a postcode.
 
-The code copied has no space between digits. The screen may split it to be read.
+   A sure code wins over an unsure one. When two remain, there is none.
+
+The code copied has neither space nor hyphen between digits. The screen may
+split it to be read.
 
 ## Keeping it
 
@@ -110,8 +118,8 @@ The sync polls every `POLL_INTERVAL`, a minute by default. While Home is on
 screen, it polls every 15 seconds:
 
 - `POST /api/v1/sync/watch` (204) says that someone waits for a mail. It holds
-  for 90 seconds, and wakes the loop when the last cycle ended more than 15
-  seconds ago. Home sends it when it is shown, then every minute, and stops when
+  for 90 seconds, and wakes the loop when the next cycle is more than 15
+  seconds away. Home sends it when it is shown, then every minute, and stops when
   it is hidden or left.
 - It makes no job, unlike `POST /api/v1/sync`: there is nothing to follow.
 - The pause of the sync wins, and so does the time a provider asked to wait. A

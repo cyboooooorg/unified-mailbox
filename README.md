@@ -198,6 +198,7 @@ holding JSON tagged by `type`: `job` (a job changed), `device_paired` and
 settings), `tags_changed` (reload the tags), `sync_changed` (reload
 `GET /api/v1/sync`), `accounts_changed` (reload the accounts),
 `mails_changed` (reload the lists of mails, at most once a second),
+`codes_changed` (reload `GET /api/v1/codes`),
 `trusted_senders_changed` (reload the trusted senders), `classifier_budget`
 (the monthly classifier budget crossed a threshold, `level` is `warning` or
 `reached`: reload `GET /api/v1/classifier/status`) or `resync` (events were
@@ -656,6 +657,17 @@ IMAP accounts do too, with these differences:
 - Bridge sometimes fills its whole mailbox again. Meanwhile, a mail that is
   not back yet is not taken for gone: only a complete inventory concludes,
   after the usual 12 hours.
+
+A client that waits for a mail says so with `POST /api/v1/sync/watch`: for 90
+seconds, a cycle starts at most 15 seconds after the last one, whatever
+`POLL_INTERVAL` is. The pause still wins.
+
+`GET /api/v1/codes` lists the one-time codes (sign-in, verification) received in
+the last 15 minutes. Rules find them in English and French mails as soon as the
+server reads them, without waiting for Claude: only in the inbox, only when the
+sender passed DMARC, and not when the mail leads to several codes. A code whose
+mail turns out to be spam or phishing, or goes to the trash, is no longer
+listed. Codes are kept in memory only, and never logged.
 
 Every change of the status sends a `sync_changed` event. The sync polls:
 the providers' push notifications are not used yet. What changed in the

@@ -6,6 +6,7 @@
 //! - [`audit`]: reading and purging the audit log.
 //! - [`classifier`]: the gate in front of the classifier port: pause with
 //!   backoff and the monthly budget.
+//! - [`codes`]: the one-time codes just received, in memory.
 //! - [`devices`]: pairing codes, pairing, bearer token authentication,
 //!   listing and revocation of devices.
 //! - [`history`]: indexing an account's mail history, one pass at a time.
@@ -24,6 +25,7 @@
 pub mod accounts;
 pub mod audit;
 pub mod classifier;
+pub mod codes;
 mod deps;
 pub mod devices;
 pub mod history;
@@ -40,6 +42,7 @@ pub mod testing;
 pub use accounts::*;
 pub use audit::*;
 pub use classifier::*;
+pub use codes::*;
 pub use deps::Deps;
 pub use devices::*;
 pub use history::*;

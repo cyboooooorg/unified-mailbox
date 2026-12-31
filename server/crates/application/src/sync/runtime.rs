@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_lock::{MutexGuardArc, Semaphore};
 use chrono::{DateTime, Utc};
@@ -14,6 +15,9 @@ use crate::jobs::{JobHandle, RunningJob};
 
 /// Mails processed at once across all accounts.
 pub const MAX_MAILS_IN_FLIGHT: usize = 8;
+
+/// Between two cycles while a client waits for a mail.
+pub const WATCHED_INTERVAL: Duration = Duration::from_secs(15);
 
 /// The in-memory state of the sync and resync loops (the sync cycle,
 /// the resync rounds, the per-account locks), lost on restart.
@@ -30,6 +34,8 @@ pub struct SyncRuntime {
     /// When the loop's next cycle starts, as far as it knows; `None`
     /// while a cycle runs or the loop is paused.
     pub next_sync_at: Mutex<Option<DateTime<Utc>>>,
+    /// Until when a client waits for a mail ([`WatchMails`](super::WatchMails)).
+    pub watched_until: Mutex<Option<DateTime<Utc>>>,
     /// The job of a requested sync that no cycle has taken yet.
     pub waiting: Mutex<Option<JobHandle>>,
     /// Held by `RequestSync` from the check of `waiting` to its store, so
@@ -132,6 +138,17 @@ impl SyncRuntime {
         *self.next_sync_at.lock().unwrap() = at;
     }
 
+    /// How long the loop waits between two cycles: `usual`, or less while a
+    /// client waits for a mail.
+    pub fn pace(&self, usual: Duration, now: DateTime<Utc>) -> Duration {
+        let watched = self.watched_until.lock().unwrap();
+        if watched.is_some_and(|until| now < until) {
+            usual.min(WATCHED_INTERVAL)
+        } else {
+            usual
+        }
+    }
+
     /// The account's pass lock, when no pass holds it: the sync cycle
     /// skips a busy account.
     pub fn try_account(&self, id: AccountId) -> Option<AccountGuard> {
@@ -191,6 +208,7 @@ impl Default for SyncRuntime {
             retry_at: Mutex::new(HashMap::new()),
             running: AtomicBool::new(false),
             next_sync_at: Mutex::new(None),
+            watched_until: Mutex::new(None),
             waiting: Mutex::new(None),
             request: async_lock::Mutex::new(()),
             resync_jobs: Mutex::new(Vec::new()),

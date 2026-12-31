@@ -165,6 +165,16 @@ async fn mails_changed_arrives_as_its_type() {
 }
 
 #[tokio::test]
+async fn codes_changed_arrives_as_its_type() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let mut body = open(&h.router, &token).await;
+    h.bus.publish(Event::CodesChanged);
+    let chunk = next_chunk(&mut body, WITHIN).await.unwrap();
+    assert_eq!(data(&chunk), json!({"type": "codes_changed"}));
+}
+
+#[tokio::test]
 async fn trusted_senders_changed_arrives_as_its_type() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;
@@ -257,6 +267,7 @@ fn deps_over(h: &Harness, devices: Arc<InMemoryDevices>) -> Deps {
         remote_images: application::testing::FakeRemoteImages::new(),
         views: Default::default(),
         attachments: Default::default(),
+        codes: Default::default(),
         default_mode: domain::Mode::DryRun,
         follow_up: domain::FollowUpPolicy::default(),
         spam_policy: application::testing::spam_policy(),

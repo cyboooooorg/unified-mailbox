@@ -53,6 +53,8 @@ pub enum EventDto {
     /// Mails arrived, changed or left the index: reload the lists of mails
     /// and the folders. At most one a second.
     MailsChanged,
+    /// A one-time code came: reload `GET /api/v1/codes`.
+    CodesChanged,
     /// The subscriber missed events: reload what is shown. The stream ends
     /// right after it; reconnect.
     Resync,
@@ -127,6 +129,7 @@ fn forward(message: BusMessage, caller: DeviceId) -> Next {
         BusMessage::Event(Event::TagsChanged) => Next::Send(EventDto::TagsChanged),
         BusMessage::Event(Event::SyncChanged) => Next::Send(EventDto::SyncChanged),
         BusMessage::Event(Event::MailsChanged) => Next::Send(EventDto::MailsChanged),
+        BusMessage::Event(Event::CodesChanged) => Next::Send(EventDto::CodesChanged),
         BusMessage::Event(Event::AccountsChanged) => Next::Send(EventDto::AccountsChanged),
         BusMessage::Event(Event::TrustedSendersChanged) => {
             Next::Send(EventDto::TrustedSendersChanged)
