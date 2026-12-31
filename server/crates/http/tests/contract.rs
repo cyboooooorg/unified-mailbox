@@ -118,6 +118,7 @@ fn contract_is_user_facing() {
             r#"get /api/v1/mails/senders "count_senders""#,
             r#"get /api/v1/mails/{id} "get_mail""#,
             r#"get /api/v1/mails/{id}/attachments "list_attachments""#,
+            r#"get /api/v1/mails/{id}/conversation "get_conversation""#,
             r#"get /api/v1/settings/language "get_language""#,
             r#"get /api/v1/settings/mode "get_mode""#,
             r#"get /api/v1/sync "get_sync""#,

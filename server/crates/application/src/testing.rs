@@ -445,6 +445,7 @@ pub struct InMemoryMailQueries {
     queries: Mutex<Vec<ports::MailListQuery>>,
     details: Mutex<Vec<ports::MailDetail>>,
     details_fail: std::sync::atomic::AtomicBool,
+    conversations: Mutex<Vec<(MailId, ports::Conversation)>>,
     window: Mutex<Option<domain::FollowUpWindow>>,
 }
 
@@ -476,6 +477,11 @@ impl InMemoryMailQueries {
     /// A mail that `detail` answers for its id.
     pub fn add_detail(&self, detail: ports::MailDetail) {
         self.details.lock().unwrap().push(detail);
+    }
+
+    /// What `conversation` answers for the mail `id`.
+    pub fn add_conversation(&self, id: MailId, conversation: ports::Conversation) {
+        self.conversations.lock().unwrap().push((id, conversation));
     }
 
     /// Changes a mail that `detail` answers.
@@ -558,6 +564,19 @@ impl ports::MailQueries for InMemoryMailQueries {
         *self.window.lock().unwrap() = Some(*window);
         let details = self.details.lock().unwrap();
         Ok(details.iter().find(|d| d.mail.id == id).cloned())
+    }
+
+    async fn conversation(
+        &self,
+        id: domain::MailId,
+        window: &domain::FollowUpWindow,
+    ) -> Result<Option<ports::Conversation>, RepositoryError> {
+        *self.window.lock().unwrap() = Some(*window);
+        let conversations = self.conversations.lock().unwrap();
+        Ok(conversations
+            .iter()
+            .find(|(of, _)| *of == id)
+            .map(|(_, one)| one.clone()))
     }
 }
 

@@ -3035,6 +3035,67 @@
         }
       }
     },
+    "/api/v1/mails/{id}/conversation": {
+      "get": {
+        "summary": "Reads the conversation of a mail, those the user sent included.",
+        "description": "What is in the trash is left out, except the mail asked for. A mail that\nits mailbox puts in no conversation is alone. Read from the index: it\nanswers with the mailbox out of reach.",
+        "operationId": "get_conversation",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Mail id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The mails of the conversation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConversationDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown mail, or one whose account is being removed; an id that is not a number",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/mails/{id}/lock": {
       "put": {
         "summary": "Locks or unlocks a mail: Claude does not move a locked mail.",
@@ -5334,6 +5395,29 @@
         "properties": {
           "provider": {
             "$ref": "#/components/schemas/ProviderDto"
+          }
+        }
+      },
+      "ConversationDto": {
+        "type": "object",
+        "description": "The mails of a conversation.",
+        "required": [
+          "mails",
+          "total"
+        ],
+        "properties": {
+          "mails": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MailDto"
+            },
+            "description": "Oldest first; the 100 newest when there are more."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many mails the conversation has, those not in `mails` included.",
+            "minimum": 0
           }
         }
       },
