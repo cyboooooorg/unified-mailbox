@@ -1550,3 +1550,157 @@ async fn migration_0035_settles_no_mail_and_keeps_the_audit() {
     assert_eq!(count(store.read(), "audit").await, 3);
     store.close().await;
 }
+
+/// The write connection of a database left at an older version.
+async fn raw_pool(dir: &tempfile::TempDir) -> SqlitePool {
+    sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(crate::store::config(dir).database)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap()
+}
+
+/// Every row of `mails`, each as one line of `column=value` pairs.
+async fn mail_rows(pool: &SqlitePool) -> Vec<String> {
+    let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('mails')")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    let pairs: Vec<String> = columns
+        .iter()
+        .map(|c| format!("'{c}=' || quote({c})"))
+        .collect();
+    sqlx::query_scalar(&format!(
+        "SELECT {} FROM mails ORDER BY id",
+        pairs.join(" || ' ' || ")
+    ))
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// 0037 rebuilds `mails` (#302): no value moves to another column, and the
+/// moves of a mail, which reference it, stay.
+#[tokio::test]
+async fn migration_0037_keeps_the_mails_and_their_moves() {
+    let dir = tempfile::TempDir::new().unwrap();
+    database_at_version(&dir, 36).await;
+    let pool = raw_pool(&dir).await;
+    let a = account(&pool, "gmail", "bob@example.test").await.unwrap();
+    // The columns added since 0021, each with a value of its own.
+    let moved = mail(
+        &pool,
+        a,
+        &[
+            ("subject", "'Quarterly invented report'"),
+            ("touched_at", "'2026-12-01T00:00:00.000Z'"),
+            ("ai_tried_at", "'2026-12-02T00:00:00.000Z'"),
+            ("action_attempts", "3"),
+            ("action_retry_at", "'2026-12-03T00:00:00.000Z'"),
+            ("lock_tries", "4"),
+            ("read_set_at", "'2026-12-04T00:00:00.000Z'"),
+            ("read_asked_at", "'2026-12-05T00:00:00.000Z'"),
+            ("moved_at", "'2026-12-06T00:00:00.000Z'"),
+            ("lock_changed_at", "'2026-12-07T00:00:00.000Z'"),
+            ("action", "'archive'"),
+            ("action_status", "'pending'"),
+            ("action_origin", "'mute'"),
+            ("corrected_from", "'work'"),
+            ("corrected_at", "'2026-12-08T00:00:00.000Z'"),
+            ("left_out", "1"),
+        ],
+    )
+    .await
+    .unwrap();
+    mail(&pool, a, &[("settled", "1")]).await.unwrap();
+    for sql in [
+        format!(
+            "INSERT INTO jobs (id, kind, status, created_at) VALUES (1, 'move', 'succeeded', {AT})"
+        ),
+        "INSERT INTO move_jobs (job_id, target) VALUES (1, 'archive')".to_owned(),
+        format!(
+            "INSERT INTO mail_moves (job_id, mail_id, state, from_location) \
+             VALUES (1, {moved}, 'moved', 'inbox')"
+        ),
+    ] {
+        exec(&pool, &sql).await.unwrap();
+    }
+    let before = mail_rows(&pool).await;
+    pool.close().await;
+
+    let store = crate::store::Store::open(crate::store::config(&dir))
+        .await
+        .unwrap();
+    assert_eq!(mail_rows(store.read()).await, before);
+    let moves: Vec<i64> = sqlx::query_scalar("SELECT mail_id FROM mail_moves")
+        .fetch_all(store.read())
+        .await
+        .unwrap();
+    assert_eq!(moves, [moved]);
+    // The reference still names the rebuilt table: the move goes with its mail.
+    exec(
+        store.write(),
+        &format!("DELETE FROM mails WHERE id = {moved}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(count(store.read(), "mail_moves").await, 0);
+    store.close().await;
+}
+
+/// A mail deleted before 0037 keeps its id as well, wherever it is still
+/// written, even when no mail is left.
+#[tokio::test]
+async fn migration_0037_gives_no_id_still_written_somewhere() {
+    let audit = |resource: &str| {
+        format!(
+            "INSERT INTO audit (at, actor, resource, resource_id, action) \
+             VALUES ({AT}, 'system', '{resource}', '70', 'updated')"
+        )
+    };
+    let resync = |column: &str| format!("INSERT INTO resync (account_id, {column}) VALUES (1, 70)");
+    for (left, next) in [
+        (audit("mail").replace("'updated'", "'pruned'"), 71),
+        // The id of something else says nothing of the mails.
+        (audit("account"), 1),
+        (resync("label_after"), 71),
+        (resync("label_blocked_mail"), 71),
+        (
+            "INSERT INTO resync_label_failed (account_id, mail_id) VALUES (1, 70)".to_owned(),
+            71,
+        ),
+    ] {
+        let dir = tempfile::TempDir::new().unwrap();
+        database_at_version(&dir, 36).await;
+        let pool = raw_pool(&dir).await;
+        exec(&pool, "DELETE FROM mails").await.unwrap();
+        exec(&pool, &left).await.unwrap();
+        pool.close().await;
+
+        let store = crate::store::Store::open(crate::store::config(&dir))
+            .await
+            .unwrap();
+        assert_eq!(mail(store.write(), 1, &[]).await.unwrap(), next, "{left}");
+        store.close().await;
+    }
+}
+
+#[tokio::test]
+async fn the_id_of_a_deleted_mail_is_not_given_again() {
+    let (store, _dir) = test_store().await;
+    let w = store.write();
+    let a = account(w, "gmail", "alice@example.com").await.unwrap();
+    mail(w, a, &[]).await.unwrap();
+    let newest = mail(w, a, &[]).await.unwrap();
+    exec(w, &format!("DELETE FROM mails WHERE id = {newest}"))
+        .await
+        .unwrap();
+    assert_eq!(mail(w, a, &[]).await.unwrap(), newest + 1);
+    // Nor when they all go, as with the account.
+    exec(w, "DELETE FROM mails").await.unwrap();
+    assert_eq!(mail(w, a, &[]).await.unwrap(), newest + 2);
+}

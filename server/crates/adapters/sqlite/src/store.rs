@@ -304,15 +304,8 @@ mod tests {
         .await
         .unwrap();
         // Forget the last migration so the next open runs it again: the
-        // check only follows a start that applied a migration. Undo what
-        // 0035 adds first: it cannot run twice.
-        for undo in [
-            "DROP INDEX mails_to_reply",
-            "DROP INDEX mails_waiting",
-            "ALTER TABLE mails DROP COLUMN settled",
-        ] {
-            sqlx::query(undo).execute(&mut *conn).await.unwrap();
-        }
+        // check only follows a start that applied a migration. 0037 rebuilds
+        // `mails` as it is, so it can run twice.
         sqlx::query(
             "DELETE FROM _sqlx_migrations WHERE version = (SELECT max(version) FROM _sqlx_migrations)",
         )
