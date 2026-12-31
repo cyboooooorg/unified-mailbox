@@ -69,10 +69,12 @@ opens: the appearance (light, dark or same as the device, three palettes,
 two densities, kept on each device), the language, the accounts (see
 [Accounts](#accounts)), the sorting (simulation or active, see
 [Mode](#mode)), the tags Claude sorts with (see [Tags](#tags)), the
-paired devices (this one is marked), and the system status, which
-follows the event stream. While the server only simulates, a badge says
-so on every screen. Revoking the browser's device from another one
-sends it back to the pairing page.
+paired devices, and the system status, which follows the event stream.
+The devices section lists who reaches the server and when each was last
+seen, revokes one, and shows a code to pair another (see [Pairing a
+device](#pairing-a-device)). While the server only simulates, a badge
+says so on every screen. A revoked browser goes back to the pairing
+page.
 
 ### Configuration
 
@@ -168,9 +170,12 @@ The response holds the token (`um_...`). It is shown once and stored only
 as a hash: keep it. Send it as `Authorization: Bearer <token>`.
 
 - A paired device creates the code of the next one with `POST
-  /api/v1/devices/pairing-codes`.
+  /api/v1/devices/pairing-codes`. In the web client: Settings, Devices,
+  "Pair a device", then open the same address on the other device and type
+  the code.
 - `GET /api/v1/devices` lists the devices, and `DELETE
-  /api/v1/devices/{id}` revokes one: its token stops working at once.
+  /api/v1/devices/{id}` revokes one: its token stops working at once. In
+  the web client: "Revoke" in Settings, Devices.
 - When every device is lost or revoked, run `pair-code` again on the
   server.
 

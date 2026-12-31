@@ -14,6 +14,7 @@ import {
 	viewOf
 } from './contents';
 import { folders, followedMails, inventedMails, mailCounts, mailPage, mailSenders } from './mails';
+import { fakeDevices } from './device-store';
 import { fakeTags } from './tag-store';
 
 type Schemas = components['schemas'];
@@ -30,22 +31,6 @@ const TYPES: Record<string, string> = {
 export const FINGERPRINT = '0123456789abcdef'.repeat(4);
 
 const health: Schemas['HealthDto'] = { status: 'ok', version: '0.0.0-test' };
-const devices: Schemas['DeviceDto'][] = [
-	{
-		id: 1,
-		name: 'Office computer',
-		created_at: '2026-01-05T09:00:00Z',
-		last_seen_at: '2026-01-06T08:30:00Z',
-		current: true
-	},
-	{
-		id: 2,
-		name: 'Phone',
-		created_at: '2026-01-05T09:10:00Z',
-		last_seen_at: null,
-		current: false
-	}
-];
 const account = (
 	id: number,
 	provider: Schemas['ProviderDto'],
@@ -128,7 +113,6 @@ const classifier: Schemas['ClassifierStatusDto'] = {
 	}
 };
 const language: Schemas['LanguageSettingDto'] = { language: null };
-const pairing: Schemas['PairingResponse'] = { device_id: 1, token: 'invented-token' };
 
 /** The certificate is unknown until the request accepts it; the password is then wrong. */
 function connectImap(request: Schemas['ConnectImapRequest']): [number, unknown] {
@@ -148,11 +132,9 @@ const API: Record<string, unknown> = {
 	'GET /api/v1/classifier/status': classifier,
 	'GET /api/v1/folders': folders,
 	'GET /api/v1/health': health,
-	'GET /api/v1/devices': devices,
 	'GET /api/v1/jobs': jobs,
 	'GET /api/v1/settings/language': language,
-	'PUT /api/v1/settings/language': language,
-	'POST /api/v1/pairing': pairing
+	'PUT /api/v1/settings/language': language
 };
 
 function json(response: ServerResponse, status: number, body: unknown): void {
@@ -212,6 +194,7 @@ export async function serve(
 		},
 		publish
 	);
+	const paired = fakeDevices(publish);
 	/** The mails before each move, by the id of its job. */
 	const moved = new Map<number, typeof mails>();
 	const move = (ids: number[], to: Schemas['MoveTargetDto']): [number, unknown] => {
@@ -271,6 +254,9 @@ export async function serve(
 			publish({ type: 'settings_changed' });
 			return [200, { mode } satisfies Schemas['ModeSettingDto']];
 		},
+		'GET /api/v1/devices': () => paired.list(),
+		'POST /api/v1/devices/pairing-codes': () => paired.code(),
+		'POST /api/v1/pairing': (body) => paired.pair(body as Schemas['PairingRequest']),
 		'GET /api/v1/tags': () => labels.list(),
 		'POST /api/v1/tags': (body) => labels.create(body as Schemas['TagCreateDto']),
 		'GET /api/v1/mails': (_, query) => [200, mailPage(mails, query)],
@@ -401,6 +387,12 @@ export async function serve(
 						response.writeHead(204).end();
 					}
 				});
+				return;
+			}
+			const revoked = /^DELETE \/api\/v1\/devices\/(\d+)$/.exec(route);
+			if (revoked) {
+				if (paired.revoke(Number(revoked[1]))) response.writeHead(204).end();
+				else json(response, 404, { error: { code: 'not_found' } });
 				return;
 			}
 			const one = /^PUT \/api\/v1\/mails\/(\d+)\/read$/.exec(route);

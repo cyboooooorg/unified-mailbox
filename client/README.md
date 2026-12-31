@@ -150,6 +150,23 @@ Each part loads on its own, and a failure shows in that part only. The accounts,
 the devices, the jobs and the tags follow their events (`tags_changed` for the
 tags), and everything is loaded again at each reconnection.
 
+### Devices
+
+The section lists the current device first. "Revoke" asks before it acts,
+"Pair a device" shows a code. The
+[design](../docs/superpowers/specs/2026-12-31-devices-screen-design.md) says
+what each must tell. What matters when changing it:
+
+- The pairing code is a secret. `PairDeviceDialog.svelte` is mounted for one
+  opening only, so the code lives in that component alone and an answer that
+  comes after the dialog closed reaches nothing. Do not store it, log it, put
+  it in an address or keep the dialog mounted.
+- The dialog learns of a pairing from the list: `device_paired` reloads it, and
+  a device whose id was not there at the opening closes the dialog.
+- The code expires on a timer set from `expires_at`; the clock is read again
+  when the page becomes visible, as timers sleep in a hidden tab.
+- Revoking the current device signs out without waiting for the event stream.
+
 ### Sorting, and the simulation badge
 
 `src/lib/mode/mode.svelte.ts` holds the mode of the server (`GET` and

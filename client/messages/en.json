@@ -37,7 +37,7 @@
 		}
 	],
 	"pair_title": "Pair this device",
-	"pair_intro_before": "Print a code on the server with",
+	"pair_intro_before": "On a device already paired, ask for a code in Settings, Devices. Without one, show it on the server with",
 	"pair_intro_after": ", then enter it here.",
 	"pair_code_label": "Pairing code",
 	"pair_name_label": "Device name",
@@ -617,5 +617,21 @@
 	"mode_confirm": "Switch to active",
 	"mode_now_active": "Active mode: Claude now files your mails.",
 	"mode_now_simulation": "Simulation: Claude will leave your mailboxes alone once what is under way ends. The mails already moved stay where they are.",
-	"mode_unread": "The mode could not be read."
+	"mode_unread": "The mode could not be read.",
+	"devices_seen": "Seen {time}",
+	"devices_never_seen": "Never seen",
+	"devices_revoke": "Revoke",
+	"devices_revoke_label": "Revoke {name}",
+	"devices_revoke_title": "Revoke {name}?",
+	"devices_revoke_text": "It loses its access at once. To come back, it must be paired again.",
+	"devices_revoke_current_text": "This browser loses its access at once and goes back to the pairing page. To come back, it needs a code.",
+	"devices_revoke_last": "It is the only device left: the next code can only be made on the server, with unified-mailbox pair-code.",
+	"devices_revoked": "{name} was revoked.",
+	"devices_pair": "Pair a device",
+	"devices_pair_instructions": "On the other device, open {address} and type this code there.",
+	"devices_pair_until": "Works once, until {time}.",
+	"devices_pair_expired": "This code has expired.",
+	"devices_pair_new": "New code",
+	"devices_paired": "{name} was paired.",
+	"devices_close": "Close"
 }
