@@ -177,6 +177,18 @@ export function threadMails(mails: Mail[]): Mail[] {
 	];
 }
 
+/** The same conversation, with an unread mail more in the inbox. */
+export function groupedMails(mails: Mail[]): Mail[] {
+	const last = THREAD[2];
+	return threadMails(mails)
+		.map((mail) =>
+			mail.id === last
+				? { ...mail, location: 'inbox' as const, folder_path: null, is_read: false }
+				: mail
+		)
+		.sort((a, b) => Date.parse(b.received_at) - Date.parse(a.received_at) || b.id - a.id);
+}
+
 export function conversationOf(mails: Mail[], id: number): Schemas['ConversationDto'] | undefined {
 	const one = mails.find((mail) => mail.id === id);
 	if (!one) return undefined;
@@ -272,6 +284,35 @@ export function mailPage(mails: Mail[], query: URLSearchParams): Schemas['MailPa
 	const items = kept.slice(start, start + Number(query.get('limit') ?? 50));
 	const more = start + items.length < kept.length;
 	return { items, total: kept.length, next_before: more ? String(items.at(-1)!.id) : null };
+}
+
+/** `GET /conversations`: the mails of `thread` are one, and each other mail its own. */
+export function conversationPage(
+	mails: Mail[],
+	query: URLSearchParams,
+	thread: number[] = THREAD
+): Schemas['ConversationPageDto'] {
+	const known = new Set(thread);
+	const kept = matching(mails, query);
+	const first = kept.find((mail) => known.has(mail.id));
+	const heads = kept.filter((mail) => mail === first || !known.has(mail.id));
+	const before = query.get('before');
+	const start = before === null ? 0 : heads.findIndex((mail) => String(mail.id) === before) + 1;
+	const page = heads.slice(start, start + Number(query.get('limit') ?? 50));
+	const items = page.map((head) => {
+		const of = (one: Mail) => (head === first ? known.has(one.id) : one === head);
+		const all = mails.filter((mail) => of(mail) && (mail.location !== 'trash' || mail === head));
+		const names = all.filter((mail) => !mail.sent).map((mail) => mail.sender_name || mail.sender);
+		return {
+			id: head === first ? Math.min(...thread) : head.id,
+			mails: kept.filter(of),
+			count: all.length,
+			participants: [...new Set(names.reverse())].filter((name) => name !== null).slice(-3),
+			user_wrote: all.some((mail) => mail.sent)
+		};
+	});
+	const more = start + items.length < heads.length;
+	return { items, total: heads.length, next_before: more ? String(page.at(-1)!.id) : null };
 }
 
 /** `GET /mails/counts`: how many, and by tag, most mails first. */

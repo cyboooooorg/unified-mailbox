@@ -1,15 +1,16 @@
 //! `MailQueries` over SQLite: what the mail screens read.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use domain::{
     AccountId, Category, EmailAddress, FolderPath, FollowUpWindow, Location, MailId, NO_REPLY,
     Review, SearchText, TagKey,
 };
 use ports::{
-    CONVERSATION_MAX, Conversation, Corrected, MailCounts, MailDetail, MailFolder, MailListPage,
-    MailListQuery, MailPosition, MailQueries, MailSummary, PREVIEW_MAX_CHARS, RepositoryError,
-    SenderCount, TagCount, TagFilter,
+    CONVERSATION_MAX, Conversation, ConversationListPage, ConversationSummary, Corrected,
+    MailCounts, MailDetail, MailFolder, MailListPage, MailListQuery, MailPosition, MailQueries,
+    MailSummary, PARTICIPANTS_MAX, PREVIEW_MAX_CHARS, RepositoryError, SenderCount, TagCount,
+    TagFilter,
 };
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
@@ -243,8 +244,7 @@ fn push_filters(
         sql.push(" AND locked = 1");
     }
     if query.muted {
-        // Not a condition on `thread_id`: the list's index does not hold it,
-        // and every mail would be read from the table.
+        // From the few conversations muted, by the index of the threads.
         sql.push(
             " AND id IN (SELECT mail.id FROM muted_threads AS muted JOIN mails AS mail \
              ON mail.account_id = muted.account_id AND mail.thread_id = muted.thread_id)",
@@ -350,6 +350,14 @@ fn page_query<'a>(
     push_columns(&mut sql, window);
     sql.push(" FROM mails WHERE id IN (SELECT id").push(LISTED);
     push_filters(&mut sql, query, folders, window);
+    push_page(&mut sql, query);
+    sql.push(") ORDER BY received_at DESC, id DESC");
+    sql
+}
+
+/// Appends the position of `query`, the order of the list and its limit, plus
+/// one to know whether another page follows.
+fn push_page(sql: &mut QueryBuilder<'_, Sqlite>, query: &MailListQuery) {
     if let Some(before) = query.before {
         let at = to_db(before.received_at);
         sql.push(" AND received_at <= ")
@@ -361,8 +369,87 @@ fn page_query<'a>(
             .push(")");
     }
     sql.push(" ORDER BY received_at DESC, id DESC LIMIT ")
-        .push_bind(i64::from(query.limit) + 1)
-        .push(") ORDER BY received_at DESC, id DESC");
+        .push_bind(i64::from(query.limit) + 1);
+}
+
+/// What the mails of one conversation share, and no others: without a thread
+/// id, a mail is alone in its own.
+const GROUP: &str = "account_id, thread_id, CASE WHEN thread_id IS NULL THEN id END";
+
+/// How many conversations [`heads_query`] gives, over all the pages.
+fn conversations_count_query<'a>(
+    query: &MailListQuery,
+    folders: &BTreeSet<(i64, String)>,
+    window: &FollowUpWindow,
+) -> QueryBuilder<'a, Sqlite> {
+    let mut sql = QueryBuilder::new("SELECT count(*) FROM (SELECT DISTINCT ");
+    sql.push(GROUP).push(LISTED);
+    push_filters(&mut sql, query, folders, window);
+    sql.push(")");
+    sql
+}
+
+/// The newest mail that matches of each conversation, a page of them.
+fn heads_query<'a>(
+    query: &MailListQuery,
+    folders: &BTreeSet<(i64, String)>,
+    window: &FollowUpWindow,
+) -> QueryBuilder<'a, Sqlite> {
+    let mut sql = QueryBuilder::new(
+        "SELECT id, account_id, thread_id, received_at FROM (SELECT id, account_id, thread_id, \
+         received_at, row_number() OVER (PARTITION BY ",
+    );
+    sql.push(GROUP)
+        .push(" ORDER BY received_at DESC, id DESC) AS place")
+        .push(LISTED);
+    push_filters(&mut sql, query, folders, window);
+    sql.push(") WHERE place = 1");
+    push_page(&mut sql, query);
+    sql
+}
+
+/// A conversation: an account and a thread id.
+type Thread = (i64, String);
+
+/// Appends that a mail is of one of `threads`.
+fn push_threads(sql: &mut QueryBuilder<'_, Sqlite>, threads: &[Thread]) {
+    sql.push(
+        "(account_id, thread_id) IN \
+         (SELECT value ->> 0, value ->> 1 FROM json_each(",
+    )
+    .push_bind(json!(threads).to_string())
+    .push("))");
+}
+
+/// The mails that match of `threads`, and those of `alone`, newest first.
+fn chosen_query<'a>(
+    query: &MailListQuery,
+    folders: &BTreeSet<(i64, String)>,
+    window: &FollowUpWindow,
+    threads: &[Thread],
+    alone: &[i64],
+) -> QueryBuilder<'a, Sqlite> {
+    let mut sql = QueryBuilder::new("");
+    push_columns(&mut sql, window);
+    sql.push(", thread_id FROM mails WHERE id IN (SELECT id")
+        .push(LISTED);
+    push_filters(&mut sql, query, folders, window);
+    sql.push(" AND (");
+    push_threads(&mut sql, threads);
+    sql.push(" OR id IN (SELECT value FROM json_each(")
+        .push_bind(json!(alone).to_string())
+        .push(")))) ORDER BY received_at DESC, id DESC");
+    sql
+}
+
+/// Who wrote each mail of `threads`, oldest first.
+fn writers_query<'a>(threads: &[Thread]) -> QueryBuilder<'a, Sqlite> {
+    let mut sql = QueryBuilder::new(
+        "SELECT id, account_id, thread_id, sender, sender_name, source = 'sent' AS sent, \
+         location = 'trash' AS thrown FROM mails INDEXED BY mails_thread WHERE ",
+    );
+    push_threads(&mut sql, threads);
+    sql.push(" ORDER BY received_at, id");
     sql
 }
 
@@ -448,6 +535,76 @@ struct Row {
     preview: String,
     to_reply: bool,
     waiting: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct ChosenRow {
+    #[sqlx(flatten)]
+    row: Row,
+    thread_id: Option<String>,
+}
+
+#[derive(Clone, sqlx::FromRow)]
+struct WriterRow {
+    id: i64,
+    account_id: i64,
+    thread_id: String,
+    sender: Option<String>,
+    sender_name: Option<String>,
+    sent: bool,
+    thrown: bool,
+}
+
+/// A conversation from its mails chosen, newest first, and from `writers`,
+/// who wrote each of its mails, oldest first.
+fn conversation_summary(
+    mails: Vec<MailSummary>,
+    writers: &[WriterRow],
+) -> Option<ConversationSummary> {
+    let head = mails.first()?;
+    // An address may write under several names: the first one with a name.
+    let mut names: Vec<(&str, Option<&str>)> = Vec::new();
+    let mut user_wrote = false;
+    let mut count = 0;
+    let chosen: HashSet<i64> = mails.iter().map(|mail| mail.id.get()).collect();
+    for writer in writers {
+        if writer.thrown && !chosen.contains(&writer.id) {
+            continue;
+        }
+        count += 1;
+        if writer.sent {
+            user_wrote = true;
+            continue;
+        }
+        let name = writer.sender_name.as_deref().map(str::trim);
+        let name = name.filter(|name| !name.is_empty());
+        let Some(who) = writer.sender.as_deref().or(name) else {
+            continue;
+        };
+        match names.iter_mut().find(|(known, _)| *known == who) {
+            Some((_, known)) => *known = known.or(name),
+            None => names.push((who, name)),
+        }
+    }
+    // One person may have several addresses.
+    let mut participants: Vec<String> = Vec::new();
+    for (address, name) in names {
+        let shown = name.unwrap_or(address);
+        if !participants.iter().any(|known| known == shown) {
+            participants.push(shown.to_owned());
+        }
+    }
+    let skipped = participants.len().saturating_sub(PARTICIPANTS_MAX);
+    participants.drain(..skipped);
+    Some(ConversationSummary {
+        id: writers
+            .first()
+            .map_or(head.id, |writer| MailId::new(writer.id)),
+        count,
+        participants,
+        user_wrote,
+        mails,
+    })
 }
 
 fn summary(row: Row) -> Result<MailSummary, RepositoryError> {
@@ -614,6 +771,104 @@ impl MailQueries for Store {
             None
         };
         Ok(MailListPage {
+            items,
+            total: total as u64,
+            next,
+        })
+    }
+
+    async fn conversations(
+        &self,
+        query: &MailListQuery,
+        window: &FollowUpWindow,
+    ) -> Result<ConversationListPage, RepositoryError> {
+        // One transaction: the total, the page and who wrote tell the same
+        // moment.
+        let mut tx = self.read().begin().await.map_err(fail)?;
+        let folders = named_folders(&mut tx, query).await?;
+        let total: i64 = conversations_count_query(query, &folders, window)
+            .build_query_scalar()
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(fail)?;
+        let mut heads: Vec<(i64, i64, Option<String>, String)> =
+            heads_query(query, &folders, window)
+                .build_query_as()
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(fail)?;
+        let more = heads.len() > usize::from(query.limit);
+        heads.truncate(usize::from(query.limit));
+        let mut threads = Vec::new();
+        let mut alone = Vec::new();
+        for (id, account, thread, _) in &heads {
+            match thread {
+                Some(thread) => threads.push((*account, thread.clone())),
+                None => alone.push(*id),
+            }
+        }
+        let rows: Vec<ChosenRow> = chosen_query(query, &folders, window, &threads, &alone)
+            .build_query_as()
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(fail)?;
+        let writers: Vec<WriterRow> = writers_query(&threads)
+            .build_query_as()
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(fail)?;
+        tx.commit().await.map_err(fail)?;
+
+        let mut wrote: HashMap<Thread, Vec<WriterRow>> = HashMap::new();
+        for writer in writers {
+            let thread = (writer.account_id, writer.thread_id.clone());
+            wrote.entry(thread).or_default().push(writer);
+        }
+        let mut chosen: HashMap<Thread, Vec<MailSummary>> = HashMap::new();
+        let mut single: HashMap<i64, (MailSummary, WriterRow)> = HashMap::new();
+        for ChosenRow { row, thread_id } in rows {
+            match thread_id {
+                Some(thread) => chosen
+                    .entry((row.account_id, thread))
+                    .or_default()
+                    .push(summary(row)?),
+                None => {
+                    let writer = WriterRow {
+                        id: row.id,
+                        account_id: row.account_id,
+                        thread_id: String::new(),
+                        sender: row.sender.clone(),
+                        sender_name: row.sender_name.clone(),
+                        sent: row.sent,
+                        thrown: false,
+                    };
+                    single.insert(row.id, (summary(row)?, writer));
+                }
+            }
+        }
+        let next = match heads.last() {
+            Some((id, _, _, at)) if more => Some(MailPosition {
+                received_at: from_db(at)
+                    .ok_or_else(|| RepositoryError("stored time is invalid".into()))?,
+                id: MailId::new(*id),
+            }),
+            _ => None,
+        };
+        let items = heads
+            .into_iter()
+            .filter_map(|(id, account, thread, _)| match thread {
+                Some(thread) => {
+                    let thread = (account, thread);
+                    let writers = wrote.remove(&thread).unwrap_or_default();
+                    conversation_summary(chosen.remove(&thread)?, &writers)
+                }
+                None => {
+                    let (mail, writer) = single.remove(&id)?;
+                    conversation_summary(vec![mail], &[writer])
+                }
+            })
+            .collect();
+        Ok(ConversationListPage {
             items,
             total: total as u64,
             next,
@@ -2449,6 +2704,326 @@ pub(crate) mod tests {
             ["SEARCH mails USING INDEX mails_thread (account_id=? AND thread_id=?)"],
             "{plan:?}"
         );
+    }
+
+    async fn grouped(store: &Store, query: MailListQuery) -> ConversationListPage {
+        store.conversations(&query, &window()).await.unwrap()
+    }
+
+    /// The ids of the mails of each conversation of the page.
+    fn chosen(page: &ConversationListPage) -> Vec<Vec<i64>> {
+        let ids = |one: &ConversationSummary| one.mails.iter().map(|mail| mail.id.get()).collect();
+        page.items.iter().map(ids).collect()
+    }
+
+    #[tokio::test]
+    async fn a_conversation_is_listed_once_by_its_newest_mail_that_matches() {
+        let (store, _dir, a) = one_account().await;
+        let b = account(store.write(), "outlook", "carol@example.test")
+            .await
+            .unwrap();
+        let hour = |at: &'static str| ("received_at", at);
+        let [one, two, junk, alone, single] = mails(
+            &store,
+            a,
+            [
+                &[T1, hour("'2026-12-08T08:00:00.000Z'")],
+                &[T1, hour("'2026-12-08T09:00:00.000Z'")],
+                &[
+                    T1,
+                    hour("'2026-12-08T11:00:00.000Z'"),
+                    ("location", "'junk'"),
+                ],
+                &[hour("'2026-12-08T10:00:00.000Z'")],
+                &[hour("'2026-12-08T07:00:00.000Z'")],
+            ],
+        )
+        .await;
+        // The same thread id, in another mailbox.
+        let [other] = mails(&store, b, [&[T1, hour("'2026-12-08T06:00:00.000Z'")]]).await;
+        let page = grouped(&store, all()).await;
+        assert_eq!(
+            chosen(&page),
+            [vec![alone], vec![two, one], vec![single], vec![other]]
+        );
+        assert_eq!((page.total, page.next), (4, None));
+        // The mail in the junk is of the conversation, but was not chosen.
+        let counts: Vec<u64> = page.items.iter().map(|one| one.count).collect();
+        assert_eq!(counts, [1, 3, 1, 1]);
+        let ids: Vec<i64> = page.items.iter().map(|item| item.id.get()).collect();
+        assert_eq!(ids, [alone, one, single, other]);
+        let query = MailListQuery {
+            locations: vec![Location::Junk],
+            ..all()
+        };
+        let page = grouped(&store, query).await;
+        assert_eq!((chosen(&page), page.total), (vec![vec![junk]], 1));
+        assert_eq!((page.items[0].id.get(), page.items[0].count), (one, 3));
+    }
+
+    #[tokio::test]
+    async fn the_filters_choose_the_mails_of_a_conversation() {
+        let (store, _dir, a) = one_account().await;
+        let [unread, _, _] = mails(
+            &store,
+            a,
+            [
+                &[T1, ("is_read", "0")],
+                &[T1, ("is_read", "1")],
+                &[("thread_id", "'t2'"), ("is_read", "1")],
+            ],
+        )
+        .await;
+        let query = MailListQuery {
+            unread: true,
+            ..all()
+        };
+        let page = grouped(&store, query).await;
+        assert_eq!((chosen(&page), page.total), (vec![vec![unread]], 1));
+        assert_eq!(page.items[0].count, 2);
+    }
+
+    #[tokio::test]
+    async fn a_folder_and_a_state_choose_the_mails_of_a_conversation() {
+        let (store, _dir, a) = one_account().await;
+        const OLD: (&str, &str) = ("received_at", "'2026-12-07T09:00:00.000Z'");
+        const NEW: (&str, &str) = ("received_at", "'2026-12-08T09:00:00.000Z'");
+        const T2: (&str, &str) = ("thread_id", "'t2'");
+        let [asks, news, _, _, filed] = mails(
+            &store,
+            a,
+            [
+                &[T1, ASKS, OLD],
+                &[T1, NEW],
+                // The user answered this one.
+                &[T2, ASKS, OLD],
+                &[T2, SOURCE, SENT, NEW],
+                &[
+                    T1,
+                    OLD,
+                    ("location", "'folder'"),
+                    ("folder_path", "'Clients/Acme'"),
+                ],
+            ],
+        )
+        .await;
+        let page = grouped(&store, in_folders(vec![folder(a, "Clients")])).await;
+        assert_eq!((chosen(&page), page.total), (vec![vec![filed]], 1));
+        let to_reply = MailListQuery {
+            to_reply: true,
+            ..all()
+        };
+        let page = grouped(&store, to_reply).await;
+        assert_eq!((chosen(&page), page.total), (vec![vec![asks]], 1));
+        assert!(page.items[0].mails[0].to_reply);
+        assert_eq!(page.items[0].count, 3);
+        let inbox = MailListQuery {
+            locations: vec![Location::Inbox],
+            ..all()
+        };
+        assert_eq!(chosen(&grouped(&store, inbox).await)[0], [news, asks]);
+    }
+
+    #[tokio::test]
+    async fn a_participant_is_named_once() {
+        let (store, _dir, a) = one_account().await;
+        let from = |address: &'static str, name: &'static str| {
+            [T1, ("sender", address), ("sender_name", name)]
+        };
+        // Stored in this order, at the same millisecond.
+        let ids = mails(
+            &store,
+            a,
+            [
+                &from("'ann@example.test'", "'Ann'"),
+                &from("'ann@example.test'", "'Annie'"),
+                &from("'ann@example.org'", "'Ann'"),
+                &from("NULL", "'No address'"),
+                &from("NULL", "NULL"),
+            ],
+        )
+        .await;
+        let page = grouped(&store, all()).await;
+        assert_eq!(page.items[0].participants, ["Ann", "No address"]);
+        assert_eq!(page.items[0].count, 5);
+        let newest: Vec<i64> = ids.into_iter().rev().collect();
+        assert_eq!(chosen(&page), [newest]);
+    }
+
+    #[tokio::test]
+    async fn pages_neither_lose_nor_repeat_a_conversation() {
+        let (store, _dir, a) = one_account().await;
+        const NINE: (&str, &str) = ("received_at", "'2026-12-08T09:00:00.000Z'");
+        const TEN: (&str, &str) = ("received_at", "'2026-12-08T10:00:00.000Z'");
+        const T2: (&str, &str) = ("thread_id", "'t2'");
+        const T3: (&str, &str) = ("thread_id", "'t3'");
+        // The older mails of the first ones lie among those of the next page,
+        // at the same millisecond.
+        let [a1, b1, c1, d1, b2, a2] = mails(
+            &store,
+            a,
+            [
+                &[T1, NINE],
+                &[T2, NINE],
+                &[T3, NINE],
+                &[NINE],
+                &[T2, TEN],
+                &[T1, TEN],
+            ],
+        )
+        .await;
+        let query = |before, limit| MailListQuery {
+            before,
+            limit,
+            ..all()
+        };
+        let first = grouped(&store, query(None, 2)).await;
+        assert_eq!(chosen(&first), [vec![a2, a1], vec![b2, b1]]);
+        assert_eq!(first.total, 4);
+        let position = first.next.unwrap();
+        assert_eq!((position.received_at, position.id.get()), (at(10), b2));
+        let second = grouped(&store, query(first.next, 2)).await;
+        assert_eq!(chosen(&second), [vec![d1], vec![c1]]);
+        assert_eq!((second.total, second.next), (4, None));
+        // Cut between two mails of the same millisecond.
+        let one = grouped(&store, query(first.next, 1)).await;
+        assert_eq!(chosen(&one), [vec![d1]]);
+        let last = grouped(&store, query(one.next, 1)).await;
+        assert_eq!((chosen(&last), last.next), (vec![vec![c1]], None));
+    }
+
+    #[tokio::test]
+    async fn a_conversation_says_who_wrote_without_the_trash() {
+        let (store, _dir, a) = one_account().await;
+        let from = |address: &'static str, name: &'static str, at: &'static str| {
+            [
+                T1,
+                ("sender", address),
+                ("sender_name", name),
+                ("received_at", at),
+            ]
+        };
+        let ann = from("'ann@example.test'", "'Ann'", "'2026-12-01T09:00:00.000Z'");
+        let bob = from("'bob@example.test'", "' '", "'2026-12-02T09:00:00.000Z'");
+        let again = from("'bob@example.test'", "'Bob'", "'2026-12-03T09:00:00.000Z'");
+        let cid = from("'cid@example.test'", "NULL", "'2026-12-04T09:00:00.000Z'");
+        let dan = from("'dan@example.test'", "'Dan'", "'2026-12-05T09:00:00.000Z'");
+        let last = from(
+            "'ann@example.test'",
+            "'Annie'",
+            "'2026-12-06T09:00:00.000Z'",
+        );
+        let mut thrown = from("'eve@example.test'", "'Eve'", "'2026-12-07T09:00:00.000Z'").to_vec();
+        thrown.push(("location", "'trash'"));
+        let [_, _, _, _, _, _, thrown] =
+            mails(&store, a, [&ann, &bob, &again, &cid, &dan, &last, &thrown]).await;
+        let page = grouped(&store, all()).await;
+        // Ann wrote first, and is the one left out.
+        assert_eq!(
+            page.items[0].participants,
+            ["Bob", "cid@example.test", "Dan"]
+        );
+        assert_eq!((page.items[0].count, page.items[0].user_wrote), (6, false));
+
+        // Chosen, a mail of the trash counts; an answer by the user is told apart.
+        mails(&store, a, [&[T1, SOURCE, SENT, ("sender_name", "'Me'")]]).await;
+        let trash = MailListQuery {
+            locations: vec![Location::Trash],
+            ..all()
+        };
+        let page = grouped(&store, trash).await;
+        assert_eq!(chosen(&page), [[thrown]]);
+        assert_eq!(
+            page.items[0].participants,
+            ["cid@example.test", "Dan", "Eve"]
+        );
+        assert_eq!((page.items[0].count, page.items[0].user_wrote), (8, true));
+    }
+
+    #[tokio::test]
+    async fn a_mail_without_a_thread_is_listed_as_its_own_conversation() {
+        let (store, _dir, a) = one_account().await;
+        mails(
+            &store,
+            a,
+            [
+                &[SOURCE, SENT, ("received_at", "'2026-12-08T09:00:00.000Z'")],
+                &[
+                    ("sender_name", "'Ann'"),
+                    ("received_at", "'2026-12-08T08:00:00.000Z'"),
+                ],
+            ],
+        )
+        .await;
+        let query = MailListQuery {
+            locations: vec![Location::Inbox, Location::Sent],
+            ..all()
+        };
+        let page = grouped(&store, query).await;
+        let said: Vec<(u64, &[String], bool)> = page
+            .items
+            .iter()
+            .map(|one| (one.count, one.participants.as_slice(), one.user_wrote))
+            .collect();
+        let ann = ["Ann".to_owned()];
+        assert_eq!(said, [(1, &[][..], true), (1, &ann[..], false)]);
+    }
+
+    #[tokio::test]
+    async fn the_conversations_of_an_account_being_removed_do_not_show() {
+        let (store, _dir, a) = one_account().await;
+        mails(&store, a, [&[T1], &[]]).await;
+        sqlx::query("UPDATE accounts SET removing_at = '2026-12-08T09:00:00.000Z'")
+            .execute(store.write())
+            .await
+            .unwrap();
+        let page = grouped(&store, all()).await;
+        assert_eq!(page, ConversationListPage::default());
+    }
+
+    #[tokio::test]
+    async fn only_the_conversations_of_the_page_are_read_from_the_table() {
+        let (store, _dir, a) = one_account().await;
+        let query = MailListQuery {
+            unread: true,
+            before: Some(MailPosition {
+                received_at: at(9),
+                id: MailId::new(1),
+            }),
+            ..all()
+        };
+        let folders = BTreeSet::new();
+        let threads = [(a, "t1".to_owned())];
+        let covered = "USING COVERING INDEX mails_list";
+        let by_thread = "SEARCH mails USING INDEX mails_thread (account_id=? AND thread_id=?)";
+        let by_id = "SEARCH mails USING INTEGER PRIMARY KEY (rowid=?)";
+        for (sql, expected) in [
+            (
+                conversations_count_query(&query, &folders, &window()),
+                vec![covered],
+            ),
+            (heads_query(&query, &folders, &window()), vec![covered]),
+            (
+                chosen_query(&query, &folders, &window(), &threads, &[1]),
+                vec![by_id, covered],
+            ),
+            (writers_query(&threads), vec![by_thread]),
+        ] {
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(&format!("EXPLAIN QUERY PLAN {}", sql.sql()))
+                    .fetch_all(store.read())
+                    .await
+                    .unwrap();
+            let reads: Vec<&str> = plan
+                .iter()
+                .map(|step| step.3.as_str())
+                .filter(|step| step.contains(" mails "))
+                .collect();
+            assert_eq!(reads.len(), expected.len(), "{plan:?}");
+            for read in expected {
+                assert!(reads.iter().any(|step| step.contains(read)), "{plan:?}");
+            }
+        }
     }
 
     /// SQL literals, spelled once.

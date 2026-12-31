@@ -640,5 +640,12 @@
 	"devices_pair_expired": "Ce code a expiré.",
 	"devices_pair_new": "Nouveau code",
 	"devices_paired": "{name} a été associé.",
-	"devices_close": "Fermer"
+	"devices_close": "Fermer",
+	"inbox_group": "Grouper par conversation",
+	"inbox_conversations": "{count} conversations",
+	"inbox_conversations_one": "1 conversation",
+	"mail_conversation": "{count} mails dans la conversation",
+	"filters_show_conversations": "Voir {count} conversations",
+	"filters_show_conversations_one": "Voir 1 conversation",
+	"filters_show_conversations_none": "Aucune conversation"
 }

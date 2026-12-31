@@ -9,6 +9,9 @@ import type { MailQuery } from './filters';
 
 export type Mail = components['schemas']['MailDto'];
 type MailPage = components['schemas']['MailPageDto'];
+type ConversationPage = components['schemas']['ConversationPageDto'];
+/** What a row says of its whole conversation, the mails that the filters leave out included. */
+export type Conversation = Omit<components['schemas']['ConversationItemDto'], 'mails'>;
 
 /** The changes the server announces within this time make one refresh. */
 export const CHANGES_MS = 800;
@@ -16,8 +19,11 @@ export const CHANGES_MS = 800;
 export const MARK_MAX = 1000;
 
 export interface MailListDeps {
-	/** `null` (or a throw) means that it failed. */
-	fetchPage(query: MailQuery): Promise<MailPage | null>;
+	/**
+	 * `null` (or a throw) means that it failed. Given conversations, the list still holds
+	 * their mails, each with its own state, and makes one row of them.
+	 */
+	fetchPage(query: MailQuery): Promise<MailPage | ConversationPage | null>;
 	/** `false` when the mailbox did not take it. */
 	markOne(id: number, read: boolean): Promise<boolean>;
 	/** How many mails failed once the job has ended; `null` when it never started. */
@@ -128,15 +134,41 @@ const upToDate = (mail: Mail): Mail => {
 	return { ...mail, to_reply: state === 'to_reply', waiting: state === 'waiting' };
 };
 
+/** A page as the list holds it: `of` gives the conversation of its mails, when grouped. */
+interface Page {
+	items: Mail[];
+	of: Map<number, Conversation>;
+	total: number;
+	next_before: string | null;
+}
+function pageOf({ items, total, next_before }: MailPage | ConversationPage): Page {
+	const page: Page = { items: [], of: new Map(), total, next_before };
+	for (const item of items) {
+		if (!('mails' in item)) {
+			page.items.push(item);
+			continue;
+		}
+		const { mails, ...conversation } = item;
+		page.items.push(...mails);
+		for (const { id } of mails) page.of.set(id, conversation);
+	}
+	return page;
+}
+/** Newest first, as the server lists them. */
+const newestFirst = (a: Mail, b: Mail) =>
+	Date.parse(b.received_at) - Date.parse(a.received_at) || b.id - a.id;
+
 /** A mail whose state the server does not know is shown as read. */
 export const isUnread = (mail: Mail): boolean => mail.is_read === false;
 
 /** The mails on screen, the pages loaded, and how the list follows the server. */
 export function createMailList(deps: MailListDeps) {
-	let items = $state.raw<Mail[]>([]);
-	/** What the server said, the mails hidden here included. */
+	/** The mails of each row, the one that names it first: alone, unless grouped. */
+	let rows = $state.raw<Mail[][]>([]);
+	const items = $derived(rows.map(([first]) => first));
+	/** What the server said, the rows hidden here included. */
 	let total = $state(0);
-	/** The mails that `total` counts and a move takes out, less those that an undo puts back. */
+	/** The rows that `total` counts and a move takes out, less those that an undo puts back. */
 	let hidden = $state(0);
 	let next = $state<string | null>(null);
 	let loading = $state(false);
@@ -159,6 +191,31 @@ export function createMailList(deps: MailListDeps) {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	/** What the server said, without the choices it has not confirmed. */
 	let base: Mail[] = [];
+	/** The conversations of these mails and of the open one; empty when the list is not grouped. */
+	let conversations = $state.raw(new Map<number, Conversation>());
+	/** The mails by row: those of one conversation together, or each one alone. */
+	const grouped = (mails: Mail[]): Mail[][] => {
+		if (conversations.size === 0) return mails.map((mail) => [mail]);
+		const groups = new Map<number, Mail[]>();
+		for (const mail of mails) {
+			const of = conversations.get(mail.id)?.id ?? mail.id;
+			const group = groups.get(of);
+			if (group) group.push(mail);
+			else groups.set(of, [mail]);
+		}
+		// Without its newest mail, a conversation is as old as the next one.
+		return [...groups.values()]
+			.map((group) => group.sort(newestFirst))
+			.sort(([a], [b]) => newestFirst(a, b));
+	};
+	/** The rows that `total` counts and that lose, with what is not in `left`, their last mail. */
+	const rowsGone = (before: Mail[], left: Mail[]): number => {
+		const stays = new Set(left.map((mail) => mail.id));
+		const counts = ({ id }: Mail) => !uncounted.has(id);
+		return grouped(before).filter(
+			(row) => row.some(counts) && !row.some((mail) => stays.has(mail.id) && counts(mail))
+		).length;
+	};
 	const choices = Object.fromEntries(
 		SWITCHES.map((name): [Switch, Choices] => [name, { sent: new Map(), taken: new Map() }])
 	) as Record<Switch, Choices>;
@@ -250,8 +307,9 @@ export function createMailList(deps: MailListDeps) {
 		};
 		const shown = base.filter((mail) => locate(mail).shown).map(chosen);
 		hidden = 0;
-		for (const mail of base) {
-			hidden += Number(!locate(mail).shown) - Number(uncounted.has(mail.id));
+		for (const row of grouped(base)) {
+			hidden += Number(!row.some((mail) => locate(mail).shown));
+			hidden -= Number(row.every(({ id }) => uncounted.has(id)));
 		}
 		const found = base.find((mail) => mail.id === held);
 		if (found) kept = found;
@@ -263,18 +321,31 @@ export function createMailList(deps: MailListDeps) {
 			);
 			shown.splice(after < 0 ? shown.length : after, 0, chosen({ ...kept, ...learned }));
 		}
-		items = shown;
+		rows = grouped(shown);
 	};
 
 	/** A page, corrected by the choices the server took while it was on its way. */
-	async function attempt(asked: MailQuery): Promise<MailPage | null> {
+	async function attempt(asked: MailQuery): Promise<Page | null> {
 		const from = clock;
-		const page = await deps.fetchPage(asked).catch(() => null);
-		if (!page) return null;
+		const answer = await deps.fetchPage(asked).catch(() => null);
+		if (!answer) return null;
+		const page = pageOf(answer);
 		const mails = page.items
 			.map((mail) => ({ ...mail, ...takenSince(mail.id, from) }))
 			.filter((mail) => passes(asked, mail));
-		return { ...page, items: mails, total: page.total - (page.items.length - mails.length) };
+		const rowsOf = (some: Mail[]) => new Set(some.map(({ id }) => page.of.get(id)?.id ?? id)).size;
+		return { ...page, items: mails, total: page.total - (rowsOf(page.items) - rowsOf(mails)) };
+	}
+
+	/** Takes what a page says of its conversations; `all`: they are the only ones left. */
+	function learnConversations(of: Map<number, Conversation>, all = false): void {
+		const known = new Map(all ? [] : conversations);
+		const open = kept && conversations.get(kept.id);
+		if (kept && open) known.set(kept.id, open);
+		const latest = new Map([...of.values()].map((one) => [one.id, one]));
+		for (const [id, one] of known) known.set(id, latest.get(one.id) ?? one);
+		for (const [id, one] of of) known.set(id, one);
+		conversations = known;
 	}
 
 	async function load(): Promise<void> {
@@ -294,6 +365,7 @@ export function createMailList(deps: MailListDeps) {
 			query = asked;
 			pages = 1;
 			listed.clear();
+			learnConversations(page.of, true);
 			base = page.items;
 			for (const { id } of base) listed.set(id, from);
 			count(page.total, from);
@@ -320,6 +392,7 @@ export function createMailList(deps: MailListDeps) {
 		const known = new Set(base.map((mail) => mail.id));
 		const added = page.items.filter((mail) => !known.has(mail.id));
 		for (const mail of added) listed.set(mail.id, from);
+		learnConversations(page.of);
 		base = [...base, ...added];
 		count(page.total, from);
 		render();
@@ -330,7 +403,7 @@ export function createMailList(deps: MailListDeps) {
 
 	/** Every mail loaded has left: those of the next page, if any, take their place. */
 	function fill(): void {
-		if (items.length === 0 && base.length > 0) void more();
+		if (rows.length === 0 && base.length > 0) void more();
 	}
 
 	/** `mails_changed`, or a stream that comes back and may have missed one. */
@@ -360,17 +433,31 @@ export function createMailList(deps: MailListDeps) {
 		if (id !== latest || mine !== checks || !page) return;
 		// Something was chosen here meanwhile, that this answer may not know.
 		if (clock !== from || pending()) return changed();
-		const ours = base
+		const here = base
 			.filter((mail) => locate(mail).shown)
 			.map((mail) => {
 				const { place } = locate(mail);
 				return place ? { ...mail, ...at(place) } : mail;
 			});
 		const theirs = page.items;
+		let known = grouped(here);
+		if (page.of.size > 0 && page.next_before !== null) {
+			// A conversation whose newest mail has left may now be of a later page.
+			const last = theirs.findLast(
+				(mail, at) => at === 0 || page.of.get(mail.id)?.id !== page.of.get(theirs[at - 1].id)?.id
+			)!;
+			known = known.filter(([first]) => newestFirst(first, last) <= 0);
+		}
+		const ours = known.flat();
 		const shown = Math.min(ours.length, theirs.length);
 		const start = (mails: Mail[]) => JSON.stringify(mails.slice(0, shown).map(upToDate));
-		if (start(theirs) !== start(ours)) outdated = true;
-		else if (uncertain) {
+		if (start(theirs) !== start(ours)) {
+			outdated = true;
+			return;
+		}
+		// Who wrote, and how many mails there are elsewhere, move nothing on screen.
+		if (page.of.size > 0) learnConversations(page.of);
+		if (uncertain) {
 			count(page.total, from);
 			render();
 		} else outdated = page.total !== total - hidden;
@@ -401,8 +488,7 @@ export function createMailList(deps: MailListDeps) {
 			const about = new Set(ids);
 			const waits = ({ id }: Mail) => namesOf(choice).some((name) => choices[name].sent.has(id));
 			const left = base.filter((mail) => !about.has(mail.id) || waits(mail) || passes(query, mail));
-			const gone = base.filter((mail) => !left.includes(mail) && !uncounted.has(mail.id));
-			total = Math.max(0, total - gone.length);
+			total = Math.max(0, total - rowsGone(base, left));
 			base = left;
 		}
 		render();
@@ -526,10 +612,18 @@ export function createMailList(deps: MailListDeps) {
 	}
 
 	return {
+		/** The newest mail of each row. */
 		get items() {
 			return items;
 		},
-		/** How many mails match, on every page. */
+		/** The mails of the row that `id` names, newest first. */
+		mailsOf: (id: number): Mail[] => rows.find(([first]) => first.id === id) ?? [],
+		/** The row that holds the mail, by its place; -1 when none does. */
+		rowOf: (id: number | null): number =>
+			rows.findIndex((row) => row.some((mail) => mail.id === id)),
+		/** What the list knows of the conversation of the mail, when it is grouped. */
+		conversationOf: (id: number): Conversation | undefined => conversations.get(id),
+		/** How many rows match, on every page. */
 		get total() {
 			return Math.max(0, total - hidden);
 		},
@@ -562,6 +656,7 @@ export function createMailList(deps: MailListDeps) {
 			makeQuery = from;
 			base = [];
 			kept = null;
+			conversations = new Map();
 			labels.clear();
 			render();
 			total = 0;

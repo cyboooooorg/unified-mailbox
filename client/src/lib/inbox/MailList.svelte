@@ -7,6 +7,8 @@
 	import LockOpen from '@lucide/svelte/icons/lock-open';
 	import MailIcon from '@lucide/svelte/icons/mail';
 	import MailOpen from '@lucide/svelte/icons/mail-open';
+	import MessageSquare from '@lucide/svelte/icons/message-square';
+	import MessagesSquare from '@lucide/svelte/icons/messages-square';
 	import X from '@lucide/svelte/icons/x';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
@@ -17,6 +19,7 @@
 	import { formatNumber } from '../i18n/format';
 	import { locale } from '../i18n/locale.svelte';
 	import FiltersPanel from './FiltersPanel.svelte';
+	import { loadGrouped, saveGrouped } from './grouping';
 	import {
 		chipsOf,
 		isStart,
@@ -169,11 +172,23 @@
 	const atTop = () => (pane?.scrollTop ?? 0) < 8 && (hidden ? left : window.scrollY) < 8;
 
 	let selecting = $state(false);
+	/** The mails of the rows chosen: a row stays so when its newest mail leaves. */
 	const selected = new SvelteSet<number>();
+	/** One row for each conversation. */
+	let grouped = $state(loadGrouped());
+	function group(on: boolean) {
+		grouped = on;
+		saveGrouped(on);
+	}
 
 	const list = createMailList({
-		fetchPage: async (query) =>
-			(await api.GET('/api/v1/mails', { params: { query } })).data ?? null,
+		fetchPage: async (query) => {
+			const asked = { params: { query } };
+			const { data } = grouped
+				? await api.GET('/api/v1/conversations', asked)
+				: await api.GET('/api/v1/mails', asked);
+			return data ?? null;
+		},
 		markOne: async (id, read) =>
 			(await api.PUT('/api/v1/mails/{id}/read', { params: { path: { id } }, body: { read } }))
 				.response.ok,
@@ -216,6 +231,7 @@
 	// By the text of the filters: a link that changes nothing reloads nothing.
 	$effect(() => {
 		const from = parseFilters(new URLSearchParams(search));
+		void grouped;
 		untrack(() => {
 			leaveSelection();
 			current = null;
@@ -330,13 +346,11 @@
 	let shortcuts = $state(false);
 	let arrived = false;
 	const rowOf = (index: number) => feed?.children[index] as HTMLElement | undefined;
-	const found = $derived(list.items.findIndex((mail) => mail.id === current));
+	const found = $derived(list.rowOf(current));
 	const active = $derived(found >= 0 ? found : Math.min(place, Math.max(0, list.items.length - 1)));
 	$effect(() => {
 		if (found >= 0) place = found;
 	});
-
-	const indexOf = (id: number | null) => list.items.findIndex((mail) => mail.id === id);
 
 	// Before the list leaves the screen, and once it is back.
 	let was: number | null = null;
@@ -375,7 +389,7 @@
 	/** The height of the navigation at the bottom of a phone. */
 	const BOTTOM_BAR = 57;
 	function showRow(id: number) {
-		const at = indexOf(id);
+		const at = list.rowOf(id);
 		const row = rowOf(at >= 0 ? at : active);
 		if (!row) return;
 		row.focus({ preventScroll: true });
@@ -392,7 +406,7 @@
 		arrived = true;
 		if (!narrow.current && document.activeElement === document.body) {
 			// An open mail has its row, or the focus stays where it is.
-			const at = openId === null ? 0 : indexOf(openId);
+			const at = openId === null ? 0 : list.rowOf(openId);
 			void tick().then(() => rowOf(at)?.focus({ preventScroll: true }));
 		}
 	}
@@ -442,6 +456,9 @@
 		if (event.ctrlKey || event.metaKey || event.altKey) return;
 		if (event.key === '/') return searchKey(event);
 		const mail = list.items[from];
+		/** From the list, the whole row; from the open mail, that mail alone. */
+		const row = mail ? list.mailsOf(mail.id) : [];
+		const mails = arrows ? row : row.filter((one) => one.id === openId);
 		const openKey = () => openRow(from, 'key');
 		/** Enter on a button of the row is for the button. */
 		const onRow = (event.target as HTMLElement).localName === 'article';
@@ -462,7 +479,7 @@
 							toggle(mail.id);
 						}
 					: undefined,
-			u: mail ? () => void (selected.size > 0 ? markSelection() : markOne(mail)) : undefined,
+			u: mail ? () => void (selected.size > 0 ? markSelection() : markRow(mails)) : undefined,
 			z: messages.current?.undo ? () => messages.undo() : undefined,
 			Escape: selecting ? leaveSelection : openId !== null ? onclose : undefined,
 			'?': () => (shortcuts = true)
@@ -470,22 +487,22 @@
 		const to = Object.hasOwn(MOVE_KEYS, event.key) ? MOVE_KEYS[event.key] : undefined;
 		if (to) {
 			// Held down, a key would send one mail after another.
-			if (!event.repeat) actKey(to, mail);
+			if (!event.repeat) actKey(to, mails);
 			event.preventDefault();
 			return;
 		}
 		if (event.key === LOCK_KEY) {
-			if (!event.repeat) lockKey(mail);
+			if (!event.repeat) lockKey(mails);
 			event.preventDefault();
 			return;
 		}
 		if (event.key === MUTE_KEY) {
-			if (!event.repeat) muteKey(mail);
+			if (!event.repeat) muteKey(mails);
 			event.preventDefault();
 			return;
 		}
 		if (event.key === SETTLE_KEY) {
-			if (!event.repeat) settleKey(mail);
+			if (!event.repeat) settleKey(mails);
 			event.preventDefault();
 			return;
 		}
@@ -515,24 +532,37 @@
 
 	/** A key pressed in the open mail. */
 	export function readerKey(event: KeyboardEvent): void {
-		const at = indexOf(openId);
+		const at = list.rowOf(openId);
 		// From a mail the list does not show, the next one is the first.
 		press(event, at >= 0 || openId !== null ? at : active, false);
 	}
 
 	function toggle(id: number) {
-		if (!selected.delete(id)) selected.add(id);
+		const mails = list.mailsOf(id);
+		const on = !isPicked(id);
+		for (const mail of mails) {
+			if (on) selected.add(mail.id);
+			else selected.delete(mail.id);
+		}
 	}
+	/** Whether the row that this mail names is chosen. */
+	const isPicked = (id: number) => list.mailsOf(id).some((mail) => selected.has(mail.id));
 	function leaveSelection() {
 		selecting = false;
 		selected.clear();
 	}
-	/** Of the mails still on screen: a refresh may have taken some away. */
-	const selection = $derived(list.items.filter((mail) => selected.has(mail.id)));
-	const allSelected = $derived(selection.length > 0 && selection.length === list.items.length);
+	/** Of the rows still on screen: a refresh may have taken some away. */
+	const picks = $derived(list.items.filter((mail) => isPicked(mail.id)));
+	const allSelected = $derived(picks.length > 0 && picks.length === list.items.length);
+	/** The mails of these rows. */
+	const selection = $derived(picks.flatMap((mail) => list.mailsOf(mail.id)));
 	const makesRead = $derived(selection.length === 0 || selection.some(isUnread));
 
-	const markOne = (mail: Mail) => setRead(mail.id, isUnread(mail));
+	/** Marks the mails of a row read, or unread when they all are. */
+	function markRow(mails: Mail[]): void {
+		if (mails.length === 1) void setRead(mails[0].id, isUnread(mails[0]));
+		else void markAll(mails);
+	}
 
 	/** Marks one mail, listed or not. */
 	export async function setRead(id: number, read: boolean): Promise<void> {
@@ -545,9 +575,13 @@
 	}
 
 	async function markSelection() {
-		const read = makesRead;
-		const ids = selection.filter((mail) => isUnread(mail) === read).map((mail) => mail.id);
+		const asked = selection;
 		leaveSelection();
+		await markAll(asked);
+	}
+	async function markAll(mails: Mail[]) {
+		const read = mails.some(isUnread);
+		const ids = mails.filter((mail) => isUnread(mail) === read).map((mail) => mail.id);
 		if (ids.length === 0) return;
 		const count = formatNumber(ids.length, locale.current);
 		const of = messages.show(
@@ -571,10 +605,10 @@
 		}
 	}
 
-	/** What a key moves: the selected mails, otherwise this one. */
-	export function actKey(to: MoveTarget, mail: Movable | undefined): void {
+	/** What a key moves: the selected mails, otherwise these ones. */
+	export function actKey(to: MoveTarget, mails: Movable[]): void {
 		if (selection.length > 0) actSelection(to);
-		else if (mail) act(to, [mail]);
+		else act(to, mails);
 	}
 	function actSelection(to: MoveTarget) {
 		if (!selection.some((one) => applies(to, one))) return;
@@ -583,10 +617,10 @@
 		act(to, asked);
 	}
 
-	/** What the key locks or unlocks: the selected mails, otherwise this one. */
-	export function lockKey(mail: Lockable | undefined): void {
+	/** What the key locks or unlocks: the selected mails, otherwise these ones. */
+	export function lockKey(mails: Lockable[]): void {
 		if (selection.length > 0) lockSelection(makesLocked(selection));
-		else if (mail) lock(makesLocked([mail]), [mail]);
+		else lock(makesLocked(mails), mails);
 	}
 	function lockSelection(locked: boolean) {
 		const asked = lockChanges(selection, locked);
@@ -621,9 +655,10 @@
 		return end;
 	}
 
-	/** What the key mutes: the conversation of this mail, never those of a selection. */
-	export function muteKey(mail: Pick<Mail, 'id' | 'muted'> | undefined): void {
-		if (selection.length === 0 && mail) void mute(mail.id, !mail.muted);
+	/** What the key mutes: the conversation of these mails, never those of a selection. */
+	export function muteKey(mails: Pick<Mail, 'id' | 'muted'>[]): void {
+		if (selection.length > 0 || mails.length === 0) return;
+		void mute(mails[0].id, !mails.some((mail) => mail.muted));
 	}
 
 	/** The mails whose request waits or is on its way: an opposite one could overtake it. */
@@ -642,8 +677,11 @@
 		muting.add(id);
 		const asked = messages.stamp();
 		const since = list.stamp();
+		// Grouped, the list knows the other mails of the conversation.
+		const row = list.items[list.rowOf(id)];
+		const mates = row ? list.mailsOf(row.id).flatMap((one) => (one.id === id ? [] : one.id)) : [];
 		const sent = turn.then(async () =>
-			list.choice(id, since).muted === muted ? ('done' as const) : await sendMute(id, muted)
+			list.choice(id, since).muted === muted ? ('done' as const) : await sendMute(id, muted, mates)
 		);
 		turn = sent;
 		const answer = await sent;
@@ -668,7 +706,7 @@
 			gone: false
 		}));
 		const move = answer.job === null ? null : showMove(mails, 'archive', answer.job);
-		const undo = () => void unmute(id, move, mails);
+		const undo = () => void unmute(id, move, mails, mates);
 		const of = messages.show(mutedText(mails.length), { undo, asked });
 		if (!move) return;
 		const text = muteEndText(await move.ended);
@@ -684,8 +722,8 @@
 		return answer;
 	}
 	/** Unmutes first: a mail put back in a muted conversation is one the user wants there. */
-	async function unmute(id: number, move: Move | null, mails: Movable[]) {
-		const others = mails.map((mail) => mail.id);
+	async function unmute(id: number, move: Move | null, mails: Movable[], mates: number[]) {
+		const others = [...mails.map((mail) => mail.id), ...mates];
 		muting.add(id);
 		const unmuted = sendMute(id, false, others).finally(() => muting.delete(id));
 		const back = move ? await takeBack(move, mails, unmuted) : { failed: 0, unsure: false };
@@ -845,10 +883,10 @@
 		});
 	}
 
-	/** What the key settles: the selected mails, otherwise this one. */
-	export function settleKey(mail: Followed | undefined): void {
+	/** What the key settles: the selected mails, otherwise these ones. */
+	export function settleKey(mails: Followed[]): void {
 		if (selection.length > 0) settleSelection();
-		else if (mail) settle([mail]);
+		else settle(mails);
 	}
 	function settleSelection() {
 		const asked = settleable(selection);
@@ -929,20 +967,27 @@
 
 	/** Shows a move at once; `started` is its job when the server began it by itself. */
 	function showMove(mails: Movable[], to: MoveTarget, started?: number): Move {
-		const before = list.items;
+		const before = { rows: list.items, at: list.rowOf(openId), mates: [] as Mail[] };
+		if (before.at >= 0) before.mates = list.mailsOf(before.rows[before.at].id);
 		const move = list.move(mails, to, started);
 		for (const { id } of mails) onplaced(id, { location: to, folder_path: null });
 		leaveOpenMail(before);
 		return move;
 	}
 
-	/** The open mail left the list: the next one takes its place, or the list on a phone. */
-	function leaveOpenMail(before: Mail[]) {
-		if (destroyed) return;
-		const at = before.findIndex((mail) => mail.id === openId);
-		if (at < 0 || indexOf(openId) >= 0) return;
-		const stays = (mail: Mail) => indexOf(mail.id) >= 0;
-		const next = before.slice(at + 1).find(stays) ?? before.slice(0, at).findLast(stays);
+	/**
+	 * The open mail left the list: the next one of its conversation takes its place, else that
+	 * of the next row, or the list on a phone. `mates`: the mails of its row, of those before.
+	 */
+	function leaveOpenMail({ rows, at, mates }: { rows: Mail[]; at: number; mates: Mail[] }) {
+		if (destroyed || at < 0 || list.rowOf(openId) >= 0) return;
+		const stays = (mail: Mail) => list.rowOf(mail.id) >= 0;
+		const place = mates.findIndex((mail) => mail.id === openId);
+		const next =
+			mates.slice(place + 1).find(stays) ??
+			mates.find(stays) ??
+			rows.slice(at + 1).find(stays) ??
+			rows.slice(0, at).findLast(stays);
 		if (next && twoPanes.current) onopen(next, 'next');
 		else onclose();
 	}
@@ -978,9 +1023,13 @@
 	}
 
 	const count = $derived(
-		list.total === 1
-			? m.inbox_count_one()
-			: m.inbox_count({ count: formatNumber(list.total, locale.current) })
+		grouped
+			? list.total === 1
+				? m.inbox_conversations_one()
+				: m.inbox_conversations({ count: formatNumber(list.total, locale.current) })
+			: list.total === 1
+				? m.inbox_count_one()
+				: m.inbox_count({ count: formatNumber(list.total, locale.current) })
 	);
 	const noAccount = $derived(accounts.data !== null && accounts.data.accounts.length === 0);
 </script>
@@ -1025,11 +1074,11 @@
 					checked={allSelected}
 					onchange={(on: boolean) => {
 						selected.clear();
-						if (on) for (const mail of list.items) selected.add(mail.id);
+						if (on) for (const { id } of list.items) if (!isPicked(id)) toggle(id);
 					}}
 				/>
 				<span class="title" role="status">
-					{m.inbox_selected({ count: formatNumber(selection.length, locale.current) })}
+					{m.inbox_selected({ count: formatNumber(picks.length, locale.current) })}
 				</span>
 				<MoveButton to="archive" mails={selection} onmove={actSelection} />
 				<IconButton
@@ -1061,7 +1110,14 @@
 					{accounts}
 					{folders}
 					total={list.loaded ? list.total : null}
+					{grouped}
 					onchange={show}
+				/>
+				<IconButton
+					label={m.inbox_group()}
+					icon={grouped ? MessagesSquare : MessageSquare}
+					pressed={grouped}
+					onclick={() => group(!grouped)}
 				/>
 				<IconButton
 					label={m.inbox_select()}
@@ -1109,7 +1165,8 @@
 			{onkeydown}
 		>
 			{#each list.items as mail, index (mail.id)}
-				{@const picked = selected.has(mail.id)}
+				{@const picked = isPicked(mail.id)}
+				{@const mails = list.mailsOf(mail.id)}
 				<!-- A press anywhere on the row is a shortcut for its checkbox. -->
 				<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
 				<article
@@ -1118,7 +1175,7 @@
 					aria-labelledby="mail-{mail.id} mail-{mail.id}-subject"
 					aria-posinset={index + 1}
 					aria-setsize={Math.max(list.total, list.items.length)}
-					aria-current={mail.id === openId ? 'true' : undefined}
+					aria-current={mails.some((one) => one.id === openId) ? 'true' : undefined}
 					class:selecting
 					class:picked={selecting && picked}
 					onclick={(event) => {
@@ -1138,7 +1195,8 @@
 						/>
 					{/if}
 					<MailRow
-						{mail}
+						{mails}
+						conversation={list.conversationOf(mail.id)}
 						tags={known.tags}
 						{now}
 						nameId="mail-{mail.id}"
@@ -1149,22 +1207,22 @@
 						<span class="actions">
 							<MoveButton
 								to="archive"
-								mails={[mail]}
+								{mails}
 								tabindex={index === active ? 0 : -1}
-								onmove={(to: MoveTarget) => act(to, [mail])}
+								onmove={(to: MoveTarget) => act(to, mails)}
 							/>
 							<IconButton
-								label={isUnread(mail) ? m.inbox_mark_read() : m.inbox_mark_unread()}
-								icon={isUnread(mail) ? MailOpen : MailIcon}
+								label={mails.some(isUnread) ? m.inbox_mark_read() : m.inbox_mark_unread()}
+								icon={mails.some(isUnread) ? MailOpen : MailIcon}
 								tabindex={index === active ? 0 : -1}
-								onclick={() => void markOne(mail)}
+								onclick={() => markRow(mails)}
 							/>
 							<IconButton
-								label={mail.locked ? m.lock_unlock() : m.lock_lock()}
-								icon={mail.locked ? LockOpen : Lock}
-								aria-disabled={mail.gone}
+								label={makesLocked(mails) ? m.lock_lock() : m.lock_unlock()}
+								icon={makesLocked(mails) ? Lock : LockOpen}
+								aria-disabled={mails.every((one) => one.gone)}
 								tabindex={index === active ? 0 : -1}
-								onclick={() => lock(!mail.locked, [mail])}
+								onclick={() => lock(makesLocked(mails), mails)}
 							/>
 						</span>
 					{/if}

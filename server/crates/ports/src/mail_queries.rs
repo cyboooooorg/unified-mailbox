@@ -18,6 +18,8 @@ pub const MAIL_PAGE_MAX: u16 = 200;
 pub const SEARCH_TEXTS_MAX: usize = 10;
 /// How many mails of a conversation are read at once.
 pub const CONVERSATION_MAX: u16 = 100;
+/// How many names a listed conversation gives.
+pub const PARTICIPANTS_MAX: usize = 3;
 /// The characters of the text a listed mail carries.
 pub const PREVIEW_MAX_CHARS: usize = 200;
 
@@ -202,6 +204,34 @@ pub struct Conversation {
     pub total: u64,
 }
 
+/// A conversation as the grouped list shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConversationSummary {
+    /// Names the conversation: its oldest mail stored.
+    pub id: MailId,
+    /// Those that match the list's filters, newest first: at least one.
+    pub mails: Vec<MailSummary>,
+    /// All of its mails; as for the next two, those in the trash are left
+    /// out unless they are in `mails`.
+    pub count: u64,
+    /// Who else wrote, by name or address: the last
+    /// [`PARTICIPANTS_MAX`], in order of first appearance.
+    pub participants: Vec<String>,
+    /// One of its mails was sent by the user.
+    pub user_wrote: bool,
+}
+
+/// A page of conversations, by their newest mail that matches: newest first,
+/// then the highest id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConversationListPage {
+    pub items: Vec<ConversationSummary>,
+    /// The conversations with a mail that matches, on every page.
+    pub total: u64,
+    /// `None` on the last page.
+    pub next: Option<MailPosition>,
+}
+
 /// The mails that carry one tag, or none (`None`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TagCount {
@@ -243,6 +273,14 @@ pub trait MailQueries: Send + Sync {
         query: &MailListQuery,
         window: &FollowUpWindow,
     ) -> Result<MailListPage, RepositoryError>;
+
+    /// The conversations of what [`list`](Self::list) gives for the same
+    /// query; `before` and `limit` are about conversations.
+    async fn conversations(
+        &self,
+        query: &MailListQuery,
+        window: &FollowUpWindow,
+    ) -> Result<ConversationListPage, RepositoryError>;
 
     /// Counts what [`list`](Self::list) gives for the same query, over all
     /// its pages: `before` and `limit` change nothing.

@@ -116,6 +116,7 @@ beforeEach(async () => {
 		);
 	messages.hide();
 	localStorage.removeItem('unified-mailbox.list-width');
+	localStorage.removeItem('unified-mailbox.grouped');
 	locale.set('en');
 	await browser.viewport(1100, 800);
 	window.scrollTo(0, 0);

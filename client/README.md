@@ -316,6 +316,16 @@ navigation.
   [spec](../docs/superpowers/specs/2026-12-30-search-design.md); the "?" of the
   field shows them. A new operator is added to `OPERATORS` and `readers`, a new
   state to `STATES`, and both to `SearchHelp.svelte`.
+- **Conversations.** "Group by conversation", in the bar, makes one row of the
+  mails of a conversation (`GET /api/v1/conversations`, with the same filters).
+  It is off at first and kept per device (`src/lib/inbox/grouping.ts`, key
+  `unified-mailbox.grouped`). The row shows its newest mail, who wrote and how
+  many mails the whole conversation has. The list still holds mails, each with
+  its own state (`list.svelte.ts`): `items` is the newest one of each row,
+  `mailsOf` gives those of a row and `rowOf` the row of a mail. An action on a row
+  applies to all its mails, those that the filters chose; one from the open mail
+  applies to that mail only, and the next one of its conversation opens in its
+  place.
 - **Opening a mail.** The address holds it (`/inbox?mail=<id>`, next to the
   filters; `src/lib/reader/address.ts`). A click, `Enter` or `o` open a row. The
   first opening adds an entry to the history, the next mails replace it, so one

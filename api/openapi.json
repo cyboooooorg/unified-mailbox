@@ -803,6 +803,286 @@
         }
       }
     },
+    "/api/v1/conversations": {
+      "get": {
+        "summary": "Lists the conversations of the mails that `GET /mails` lists for the same\nfilters, a page at a time. `limit` is how many conversations.",
+        "operationId": "list_conversations",
+        "parameters": [
+          {
+            "name": "location",
+            "in": "query",
+            "description": "Without a `location` nor a `folder`: every place but the trash, the\nsent mails and the junk; with `waiting`, every place but the trash.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/MailScopeDto"
+              }
+            }
+          },
+          {
+            "name": "folder",
+            "in": "query",
+            "description": "`<account id>:<path>`, as `GET /folders` gives them; subfolders are\nincluded, and the case is ignored.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "name": "account_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "format": "int64"
+              }
+            }
+          },
+          {
+            "name": "tag",
+            "in": "query",
+            "description": "Keys of tags.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "name": "untagged",
+            "in": "query",
+            "description": "The mails that have no tag.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "unread",
+            "in": "query",
+            "description": "Only the unread mails.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "locked",
+            "in": "query",
+            "description": "Only the locked mails.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "muted",
+            "in": "query",
+            "description": "Only the mails of the muted conversations.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "gone",
+            "in": "query",
+            "description": "Only the mails no longer found in their mailbox.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "hide_spam",
+            "in": "query",
+            "description": "Leaves out the mails tagged `spam` or flagged as phishing.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "phishing",
+            "in": "query",
+            "description": "Only the mails flagged as phishing.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "tagged",
+            "in": "query",
+            "description": "Only the mails that have a tag.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "sort_failed",
+            "in": "query",
+            "description": "Only the mails without a tag that could not be sorted: the\nclassifier refused or failed, or its budget was spent. A mail too\nold to be sorted is not one of them.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "to_reply",
+            "in": "query",
+            "description": "Only the mails that wait for the user's answer: the newest one of each\nconversation.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "waiting",
+            "in": "query",
+            "description": "Only the mails the user sent that wait for a reply. Without a\n`location` nor a `folder`, they are searched everywhere but in the\ntrash.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "left_out",
+            "in": "query",
+            "description": "`true` for only the mails left out of the statistics, `false` for\nonly the others; both when absent.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "sender",
+            "in": "query",
+            "description": "Only the mails of this address, whatever the case.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "The mails whose sender, name or address, has every word of this\nvalue, each one the start of a word; accents and case are ignored.\nSeveral values, and `sender`, widen the list. At most 10 values of\n200 characters, each with a letter or a digit.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "name": "text",
+            "in": "query",
+            "description": "Only the mails that have every word of this value in their subject,\nsender, body or summary, read as in `from`. Several values narrow\nthe list. Same limits as `from`.",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "description": "Received at or after this time (RFC 3339).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "description": "Received before this time (RFC 3339), excluded.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "The `next_before` of the previous page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 200; 50 when absent.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 200,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of the conversations that match",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConversationPageDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "As for `GET /mails`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/devices": {
       "get": {
         "summary": "Lists the devices not revoked, oldest first.",
@@ -5417,6 +5697,80 @@
             "type": "integer",
             "format": "int64",
             "description": "How many mails the conversation has, those not in `mails` included.",
+            "minimum": 0
+          }
+        }
+      },
+      "ConversationItemDto": {
+        "type": "object",
+        "description": "A conversation of the grouped list.",
+        "required": [
+          "id",
+          "mails",
+          "count",
+          "participants",
+          "user_wrote"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many mails it has. As for the next two, those in the trash are\nleft out, unless they are in `mails`.",
+            "minimum": 0
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Names the conversation: the id of its oldest mail. It changes when an\nolder one is indexed."
+          },
+          "mails": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MailDto"
+            },
+            "description": "Its mails that match the filters, newest first: at least one.",
+            "minItems": 1
+          },
+          "participants": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Who else wrote, by name or address: the last three, in order of first\nappearance.",
+            "maxItems": 3
+          },
+          "user_wrote": {
+            "type": "boolean",
+            "description": "The user sent one of its mails."
+          }
+        }
+      },
+      "ConversationPageDto": {
+        "type": "object",
+        "description": "A page of conversations, by their newest mail that matches, newest first.",
+        "required": [
+          "items",
+          "total",
+          "next_before"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConversationItemDto"
+            }
+          },
+          "next_before": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass it as `before` to get the next page; null on the last page."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many conversations have a mail that matches, on every page.",
             "minimum": 0
           }
         }
