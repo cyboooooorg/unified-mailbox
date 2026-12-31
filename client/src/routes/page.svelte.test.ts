@@ -177,23 +177,42 @@ describe('what needs attention', () => {
 	});
 });
 
+const oneCode = (): Schemas['CodeDto'] => ({
+	code: '481516',
+	account_id: 1,
+	sender: 'no-reply@example.com',
+	sender_name: 'Example',
+	received_at: new Date().toISOString(),
+	expires_at: new Date(Date.now() + 60_000).toISOString(),
+	mail_id: 7
+});
+
 it('shows a code even when the rest of Home cannot be loaded', async () => {
-	const soon = new Date(Date.now() + 60_000).toISOString();
-	codes = [
-		{
-			code: '481516',
-			account_id: 1,
-			sender: 'no-reply@example.com',
-			sender_name: 'Example',
-			received_at: new Date().toISOString(),
-			expires_at: soon,
-			mail_id: 7
-		}
-	];
+	codes = [oneCode()];
 	failing = '/api/v1/tags';
 	const screen = await render(Page);
 	await expect.element(screen.getByText('Home could not be loaded.')).toBeVisible();
 	await expect.element(screen.getByRole('button', { name: /^Copy the code/ })).toBeVisible();
+});
+
+it('shows the codes above the warnings, and the rest without them', async () => {
+	codes = [oneCode()];
+	paused = true;
+	const screen = await render(Page);
+	const copy = screen.getByRole('button', { name: /^Copy the code/ });
+	await expect.element(copy).toBeVisible();
+	const warnings = screen.getByRole('list', { name: 'Warnings' });
+	await expect.element(warnings).toBeVisible();
+	expect(
+		copy.element().compareDocumentPosition(warnings.element()) & Node.DOCUMENT_POSITION_FOLLOWING
+	).toBeTruthy();
+	await screen.unmount();
+
+	failing = '/api/v1/codes';
+	const without = await render(Page);
+	await expect.element(without.getByRole('heading', { level: 1 })).toBeVisible();
+	expect(without.getByRole('alert').elements()).toHaveLength(0);
+	expect(without.getByRole('button', { name: /^Copy the code/ }).elements()).toHaveLength(0);
 });
 
 it('says that nothing is left, and shows no number at 0', async () => {
@@ -679,12 +698,14 @@ describe('a server that does not answer', () => {
 		fakeClock(new Date(2026, 11, 27, 13, 0));
 		mocks.get.mockImplementation(() => new Promise(() => {}));
 		const screen = await render(Page);
-		await expect.element(screen.getByText('Loading…')).toBeVisible();
+		await expect.element(screen.getByRole('status').filter({ hasText: 'Loading…' })).toBeVisible();
 		vi.advanceTimersByTime(14_000);
-		await expect.element(screen.getByText('Loading…')).toBeVisible();
+		await expect.element(screen.getByRole('status').filter({ hasText: 'Loading…' })).toBeVisible();
 		vi.advanceTimersByTime(1000);
 		await expect.element(screen.getByText('Home could not be loaded.')).toBeVisible();
-		await expect.element(screen.getByText('Loading…')).not.toBeInTheDocument();
+		await expect
+			.element(screen.getByRole('status').filter({ hasText: 'Loading…' }))
+			.not.toBeInTheDocument();
 	});
 });
 

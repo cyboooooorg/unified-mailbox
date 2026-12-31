@@ -45,20 +45,25 @@ async function loadCodes(client: typeof api): Promise<Code[] | null> {
 export function createCodes(client: typeof api) {
 	let loaded = $state.raw<Code[]>([]);
 	let now = $state(Date.now());
-	/** Those of the first load; `null` before it. */
+	/** Every code seen; `null` until the first load ends. */
 	let known: ReadonlySet<string> | null = null;
-	let arrived = $state.raw<ReadonlySet<string>>(new Set());
+	/** The last ones that came while the screen was open. */
+	let arrived = $state.raw<Code[]>([]);
 
 	const live = $derived(loaded.filter(({ until }) => until > now));
 
 	const sync = createReloadSync(
 		() => inTime(loadCodes(client)),
 		({ data, failed }) => {
-			if (!data || failed) return;
+			if (!data || failed) {
+				// What comes after was not there when the screen opened.
+				known ??= new Set();
+				return;
+			}
 			const before = known;
-			const added = data.filter(({ key }) => before && !before.has(key)).map(({ key }) => key);
+			const added = data.filter(({ key }) => before && !before.has(key));
 			known = new Set([...(before ?? []), ...data.map(({ key }) => key)]);
-			if (added.length > 0) arrived = new Set(added);
+			if (added.length > 0) arrived = added;
 			now = Date.now();
 			loaded = data;
 		}
@@ -83,8 +88,9 @@ export function createCodes(client: typeof api) {
 			onConnect: () => sync.changed(),
 			onEvent: ({ type }) => {
 				if (type === 'codes_changed') sync.changed();
-				// A mail stored, thrown away or taken for spam, an account removed.
-				else if (type === 'mails_changed' || type === 'accounts_changed') group.soon();
+				// A mail stored, thrown away (`sync_changed` when it was not stored yet) or taken
+				// for spam, an account removed.
+				else if (['mails_changed', 'sync_changed', 'accounts_changed'].includes(type)) group.soon();
 			}
 		});
 		void sync.load();
@@ -117,9 +123,9 @@ export function createCodes(client: typeof api) {
 		get live() {
 			return live;
 		},
-		/** The last ones that came while the screen was open, if they are still there. */
+		/** To announce: together until the last has left, or the others would be read again. */
 		get arrived() {
-			return live.filter(({ key }) => arrived.has(key));
+			return arrived.some(({ key }) => live.some((one) => one.key === key)) ? arrived : [];
 		}
 	};
 }

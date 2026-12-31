@@ -224,6 +224,7 @@ to `'self'`), with `system-ui, sans-serif` behind it.
 | --- | --- |
 | Home sentence | 42 px computer, 33 px phone (30 px compact on a computer), 750 |
 | Mail subject in the reader | 30 px computer, 26 px phone, 700 |
+| One-time code on Home | 32 px, 700 |
 | Mail body | 16 px, line height 1.6, at most 74 characters wide |
 | Interface and list | 15 px |
 | Secondary (tag, count) | 13 px, the smallest size used |
@@ -461,8 +462,8 @@ Search operators (#38) and actions (#40 to #43) follow.
 
 ## Left to other issues
 
-- **One-time codes.** Finding the code in a mail is server work that does
-  not exist: #202. Home works without it.
+- **One-time codes.** Finding the code in a mail, and the block on Home:
+  [their own spec](2026-12-31-one-time-codes-design.md) (#202).
 - What "needs attention" and "sorted without you" count exactly: #34, with
   the server query. Starting point: unread mails with the `important` tag,
   not flagged as phishing, still in the inbox; and mails filed

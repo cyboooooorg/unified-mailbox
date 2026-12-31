@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { page as browser } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 import type { components } from '../api/schema';
 import type { TokenStore } from '../auth/token-store';
@@ -96,6 +95,7 @@ describe('a code', () => {
 	it('shows with its sender, the domain, the hour, and opens its mail', async () => {
 		const screen = await open();
 		expect(shown()).toEqual(['481516']);
+		expect(document.querySelector('.code')!.closest('a')).toBeNull();
 		const link = screen.getByRole('link');
 		await expect.element(link).toHaveAttribute('href', '/inbox?mail=7');
 		await expect.element(link).toMatchTextContent(/^Example example\.com 10:41 AM$/);
@@ -138,11 +138,33 @@ describe('a code', () => {
 		await expect.element(screen.getByRole('link')).toHaveTextContent(text);
 	});
 
-	it('shows once when the same mail came twice, and the newest first', async () => {
+	it('shows once when the same mail came twice, in the order of the server', async () => {
 		items = [code('4815'), code('4815', { mail_id: 8 }), code('162342')];
 		await open();
 		expect(shown()).toEqual(['4815', '162342']);
 	});
+
+	it('shows twice when two accounts or two senders gave the same', async () => {
+		items = [
+			code('4815'),
+			code('4815', { account_id: 2 }),
+			code('4815', { sender: 'a@example.org' })
+		];
+		await open();
+		expect(shown()).toEqual(['4815', '4815', '4815']);
+	});
+});
+
+it('comes within a minute when the first load fails, which is not told', async () => {
+	const show = vi.spyOn(messages, 'show');
+	failing = true;
+	await open();
+	expect(document.body.textContent?.trim()).toBe('');
+	failing = false;
+	await vi.advanceTimersByTimeAsync(MINUTE);
+	expect(shown()).toEqual(['481516']);
+	expect(spoken()[0]).toBe('Code 481 516, from Example (example.com).');
+	expect(show).not.toHaveBeenCalled();
 });
 
 it('shows nothing without a code, nor when the load fails', async () => {
@@ -174,18 +196,49 @@ describe('the copy', () => {
 		expect(spoken()[1]).toBe('');
 	});
 
+	it('says "Copied" for 5 seconds after the last one', async () => {
+		vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
+		const screen = await open();
+		const button = screen.getByRole('button');
+		const press = async () => {
+			(button.element() as HTMLElement).click();
+			await settle();
+		};
+		await press();
+		await vi.advanceTimersByTimeAsync(3000);
+		await press();
+		await vi.advanceTimersByTimeAsync(4999);
+		await expect.element(button).toHaveTextContent('Copied');
+		await vi.advanceTimersByTimeAsync(1);
+		await expect.element(button).toHaveTextContent('Copy');
+	});
+
+	it('names the address alone when the sender has no name', async () => {
+		items = [code('481516', { sender_name: null })];
+		const screen = await open();
+		await expect
+			.element(screen.getByRole('button'))
+			.toHaveAccessibleName('Copy the code from \u2068no-reply@example.com\u2069');
+	});
+
 	it('refused, selects the code and says so', async () => {
-		vi.spyOn(navigator.clipboard, 'writeText').mockRejectedValue(new Error('invented'));
+		const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
 		vi.spyOn(document, 'execCommand').mockReturnValue(false);
 		const show = vi.spyOn(messages, 'show');
+		items = [code('4815'), code('481516')];
 		const screen = await open();
-		(screen.getByRole('button').element() as HTMLElement).click();
+		const button = screen.getByRole('button').nth(1);
+		(button.element() as HTMLElement).click();
+		await settle();
+		await expect.element(button).toHaveTextContent('Copied');
+		writeText.mockRejectedValue(new Error('invented'));
+		(button.element() as HTMLElement).click();
 		await settle();
 		expect(getSelection()?.toString()).toBe('481516');
 		expect(show).toHaveBeenCalledExactlyOnceWith(
 			'The code could not be copied. It is selected: copy it by hand.'
 		);
-		await expect.element(screen.getByRole('button')).toHaveTextContent('Copy');
+		await expect.element(button).toHaveTextContent('Copy');
 	});
 });
 
@@ -218,6 +271,34 @@ describe('the end of a code', () => {
 		(screen.getByRole('button').element() as HTMLElement).focus();
 		await vi.advanceTimersByTimeAsync(14 * MINUTE);
 		expect(document.activeElement).not.toBe(document.body);
+		expect(shown()).toEqual([]);
+	});
+
+	it('takes the focus neither from another code nor from the page', async () => {
+		items = [
+			code('4815'),
+			code('162342', { expires_at: at(2) }),
+			code('7KQ2MX', { expires_at: at(1) })
+		];
+		const screen = await open();
+		(document.activeElement as HTMLElement | null)?.blur();
+		await vi.advanceTimersByTimeAsync(MINUTE);
+		expect(shown()).toEqual(['4815', '162342']);
+		expect(document.activeElement).toBe(document.body);
+		const button = screen.getByRole('button').first().element() as HTMLElement;
+		button.focus();
+		await vi.advanceTimersByTimeAsync(MINUTE);
+		expect(shown()).toEqual(['4815']);
+		expect(document.activeElement).toBe(button);
+	});
+
+	it('is seen on the return to the page, even when the server is away', async () => {
+		await open();
+		visibility('hidden');
+		vi.setSystemTime(NOW.getTime() + 20 * MINUTE);
+		failing = true;
+		visibility('visible');
+		await settle();
 		expect(shown()).toEqual([]);
 	});
 });
@@ -254,19 +335,48 @@ describe('a code that comes while Home is open', () => {
 		expect(shown()).toEqual([]);
 		expect(spoken()[0]).toBe('');
 	});
+
+	it('with another, is not told again when the other leaves', async () => {
+		items = [];
+		await open();
+		items = [code('4815'), code('162342', { expires_at: at(2) })];
+		await tell('codes_changed');
+		const both = spoken()[0];
+		expect(both).toBe(
+			'Code 4815, from Example (example.com). Code 162 342, from Example (example.com).'
+		);
+		await vi.advanceTimersByTimeAsync(2 * MINUTE);
+		expect(shown()).toEqual(['4815']);
+		expect(spoken()[0]).toBe(both);
+		await vi.advanceTimersByTimeAsync(12 * MINUTE);
+		expect(spoken()[0]).toBe('');
+	});
+
+	it('is not told again when it comes back', async () => {
+		await open();
+		items = [];
+		await tell('codes_changed');
+		items = [code('481516')];
+		await tell('codes_changed');
+		expect(shown()).toEqual(['481516']);
+		expect(spoken()[0]).toBe('');
+	});
 });
 
 describe('the codes load again', () => {
-	it.each(['mails_changed', 'accounts_changed'])('on %s, once for several', async (type) => {
-		await open();
-		items = [];
-		await tell(type);
-		await tell(type);
-		expect(shown()).toEqual(['481516']);
-		await vi.advanceTimersByTimeAsync(GROUP_MS);
-		expect(shown()).toEqual([]);
-		expect(mocks.get).toHaveBeenCalledTimes(2);
-	});
+	it.each(['mails_changed', 'sync_changed', 'accounts_changed'])(
+		'on %s, once for several',
+		async (type) => {
+			await open();
+			items = [];
+			await tell(type);
+			await tell(type);
+			expect(shown()).toEqual(['481516']);
+			await vi.advanceTimersByTimeAsync(GROUP_MS);
+			expect(shown()).toEqual([]);
+			expect(mocks.get).toHaveBeenCalledTimes(2);
+		}
+	);
 
 	it('on a connection and on the return to the page, not on another event', async () => {
 		await open();
@@ -282,6 +392,15 @@ describe('the codes load again', () => {
 		visibility('visible');
 		await settle();
 		expect(mocks.get).toHaveBeenCalledTimes(3);
+	});
+
+	it('after a request that never ends', async () => {
+		mocks.get.mockImplementationOnce(() => new Promise(() => {}));
+		await open();
+		await tell('codes_changed');
+		expect(shown()).toEqual([]);
+		await vi.advanceTimersByTimeAsync(15_000);
+		expect(shown()).toEqual(['481516']);
 	});
 
 	it('within a minute after a failure, which takes nothing away', async () => {
@@ -305,18 +424,39 @@ describe('the watch', () => {
 		await vi.advanceTimersByTimeAsync(MINUTE);
 		expect(sent()).toBe(2);
 		await screen.unmount();
+		const asked = mocks.get.mock.calls.length;
+		visibility('hidden');
+		visibility('visible');
+		mocks.stream.onEvent({ type: 'codes_changed' });
 		await vi.advanceTimersByTimeAsync(3 * MINUTE);
 		expect(sent()).toBe(2);
+		expect(mocks.get.mock.calls).toHaveLength(asked);
+	});
+
+	it('does not start on a hidden page', async () => {
+		visibility('hidden');
+		await open();
+		expect(sent()).toBe(0);
+	});
+
+	it('leaves no load behind', async () => {
+		const screen = await open();
+		mocks.stream.onEvent({ type: 'mails_changed' });
+		await screen.unmount();
+		await vi.advanceTimersByTimeAsync(GROUP_MS);
+		expect(mocks.get).toHaveBeenCalledTimes(1);
 	});
 
 	it('stops while the page is hidden, and is sent on the return', async () => {
 		await open();
 		visibility('hidden');
-		await vi.advanceTimersByTimeAsync(3 * MINUTE);
+		await vi.advanceTimersByTimeAsync(3.5 * MINUTE);
 		expect(sent()).toBe(1);
 		visibility('visible');
 		expect(sent()).toBe(2);
-		await vi.advanceTimersByTimeAsync(MINUTE);
+		await vi.advanceTimersByTimeAsync(MINUTE - 1);
+		expect(sent()).toBe(2);
+		await vi.advanceTimersByTimeAsync(1);
 		expect(sent()).toBe(3);
 	});
 
@@ -327,12 +467,4 @@ describe('the watch', () => {
 		expect(sent()).toBe(2);
 		expect(shown()).toEqual(['481516']);
 	});
-});
-
-it('gives a finger 44 px on a phone', async () => {
-	await browser.viewport(360, 740);
-	const screen = await open();
-	for (const one of [screen.getByRole('button'), screen.getByRole('link')])
-		expect(one.element().getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
-	await browser.viewport(1100, 800);
 });

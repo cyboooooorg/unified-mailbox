@@ -128,7 +128,8 @@ audit log included.
 device token.
 
 An event, `codes_changed`, says that a code came. The other changes come with
-`mails_changed`.
+`mails_changed`, or with the `sync_changed` that ends a pass when the mail was
+not stored yet.
 
 ## Seeing the mail sooner
 

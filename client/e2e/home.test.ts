@@ -126,6 +126,7 @@ eachBrowser('the codes fit, and give 44 px to a finger', async (tools) => {
 		await open(page, 320, own.url);
 		await page.getByRole('list', { name: 'One-time codes' }).waitFor();
 		await expectNothingWider(tools);
+		expect(await page.locator('main a[href="/inbox?mail=1000"]').count()).toBe(1);
 		for (const one of await page.locator('main button, main a[href="/inbox?mail=1000"]').all())
 			expect((await one.boundingBox())!.height).toBeGreaterThanOrEqual(44);
 		await page.evaluate(() => {

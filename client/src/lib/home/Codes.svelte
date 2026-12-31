@@ -159,7 +159,7 @@
 		background: var(--hl);
 		color: var(--on-hl);
 		font-size: 2rem;
-		font-weight: 750;
+		font-weight: 700;
 		font-variant-numeric: tabular-nums;
 		letter-spacing: 0.04em;
 		line-height: 1.35;
@@ -167,7 +167,7 @@
 	}
 	/* A margin, not a space: selected by hand, the code is copied whole. */
 	.code span + span {
-		margin-left: 0.3em;
+		margin-left: 0.625rem;
 	}
 	.mail {
 		display: flex;
