@@ -15,6 +15,8 @@ import {
 } from './contents';
 import {
 	conversationOf,
+	conversationPage,
+	groupedMails,
 	folders,
 	followedMails,
 	inventedMails,
@@ -180,12 +182,12 @@ export async function serve(
 	directory: string,
 	/**
 	 * `followed`: some mails are to reply, and two wait for a reply. `thread`: one has a
-	 * conversation. `mode`: active by default.
+	 * conversation, of which two are in the inbox when `'inbox'`. `mode`: active by default.
 	 */
 	options: {
 		csp?: string;
 		followed?: boolean;
-		thread?: boolean;
+		thread?: boolean | 'inbox';
 		mode?: Schemas['ModeDto'];
 	} = {}
 ): Promise<{
@@ -207,7 +209,8 @@ export async function serve(
 	let mails = inventedMails(Date.now());
 	const followed = options.followed ? followedMails(mails) : null;
 	if (followed) mails = followed;
-	if (options.thread) mails = threadMails(mails);
+	if (options.thread === 'inbox') mails = groupedMails(mails);
+	else if (options.thread) mails = threadMails(mails);
 	let mode = options.mode ?? 'active';
 	let failing = false;
 	const mark = (ids: number[], read: boolean) => {
@@ -292,6 +295,7 @@ export async function serve(
 		'GET /api/v1/tags': () => labels.list(),
 		'POST /api/v1/tags': (body) => labels.create(body as Schemas['TagCreateDto']),
 		'GET /api/v1/mails': (_, query) => [200, mailPage(mails, query)],
+		'GET /api/v1/conversations': (_, query) => [200, conversationPage(mails, query)],
 		'GET /api/v1/mails/counts': (_, query) => [200, mailCounts(mails, query)],
 		'GET /api/v1/mails/senders': (_, query) => [200, mailSenders(mails, query)],
 		'POST /api/v1/mails/read': (body) => {

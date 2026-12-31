@@ -92,17 +92,17 @@
 		setLeftOut(asked: Countable[], leftOut: boolean): void;
 		confirm(mails: Correctable[]): void;
 		settle(asked: Followed[]): void;
-		settleKey(mail: Followed): void;
+		settleKey(mails: Followed[]): void;
 		learn(mail: Pick<Mail, 'id' | Switch>, since: number): void;
 		stamp(): number;
 		choice(id: number, since: number): Choice;
 		placeOf(id: number, since: number): Place | undefined;
 		act(to: MoveTarget, mails: Movable[]): void;
-		actKey(to: MoveTarget, mail: Movable): void;
+		actKey(to: MoveTarget, mails: Movable[]): void;
 		lock(locked: boolean, mails: Lockable[]): void;
-		lockKey(mail: Lockable): void;
+		lockKey(mails: Lockable[]): void;
 		mute(id: number, muted: boolean): Promise<void>;
-		muteKey(mail: Pick<Mail, 'id' | 'muted'>): void;
+		muteKey(mails: Pick<Mail, 'id' | 'muted'>[]): void;
 		names(): { accounts: Schemas['AccountDto'][]; tags: Schemas['TagDto'][] };
 	}>();
 
@@ -230,16 +230,17 @@
 			if (!reader.gone) void list?.setRead(reader.facts.id, reader.facts.is_read === false);
 		} else if (Object.hasOwn(MOVE_KEYS, event.key)) {
 			event.preventDefault();
-			if (!event.repeat) list?.actKey(MOVE_KEYS[event.key], { ...reader.facts, gone: reader.gone });
+			if (!event.repeat)
+				list?.actKey(MOVE_KEYS[event.key], [{ ...reader.facts, gone: reader.gone }]);
 		} else if (event.key === LOCK_KEY) {
 			event.preventDefault();
-			if (!event.repeat) list?.lockKey({ ...reader.facts, gone: reader.gone });
+			if (!event.repeat) list?.lockKey([{ ...reader.facts, gone: reader.gone }]);
 		} else if (event.key === MUTE_KEY) {
 			event.preventDefault();
-			if (!event.repeat) list?.muteKey(reader.facts);
+			if (!event.repeat) list?.muteKey([reader.facts]);
 		} else if (event.key === SETTLE_KEY) {
 			event.preventDefault();
-			if (!event.repeat) list?.settleKey(reader.facts);
+			if (!event.repeat) list?.settleKey([reader.facts]);
 		} else list?.readerKey(event);
 	}
 

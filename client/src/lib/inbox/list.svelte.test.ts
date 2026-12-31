@@ -34,6 +34,29 @@ const page = (ids: number[], next: string | null = null, total = ids.length) => 
 	next_before: next
 });
 
+/** Conversations, each by the ids of its mails: the higher the id, the newer the mail. */
+const dated = (id: number, over: Partial<Mail> = {}) =>
+	mail(id, { received_at: `2026-12-08T09:${String(id).padStart(2, '0')}:00Z`, ...over });
+const threads = (
+	groups: (number | Mail)[][],
+	next: string | null = null,
+	total = groups.length,
+	count = 5
+) => ({
+	items: groups.map((group) => {
+		const mails = group.map((one) => (typeof one === 'number' ? dated(one) : one));
+		return {
+			id: 100 + mails[mails.length - 1].id,
+			mails,
+			count,
+			participants: ['Ann'],
+			user_wrote: false
+		};
+	}),
+	total,
+	next_before: next
+});
+
 /** A promise settled by the test. */
 function deferred<T>() {
 	let resolve!: (value: T) => void;
@@ -1834,5 +1857,116 @@ describe('settling', () => {
 		await vi.advanceTimersByTimeAsync(CHANGES_MS);
 		expect(deps.fetchPage).toHaveBeenCalledTimes(2);
 		expect(list.outdated).toBe(false);
+	});
+});
+
+describe('grouped by conversation', () => {
+	const rows = (list: ReturnType<typeof setup>['list']) =>
+		list.items.map((one) => list.mailsOf(one.id).map(({ id }) => id));
+
+	async function opened(first: ReturnType<typeof threads>) {
+		const all = setup();
+		all.deps.fetchPage.mockResolvedValueOnce(first);
+		await all.list.open(() => ({}));
+		return all;
+	}
+
+	it('makes one row of the mails of a conversation', async () => {
+		const { list, ids } = await opened(threads([[9, 5, 2], [7]], null, 12));
+		expect(rows(list)).toEqual([[9, 5, 2], [7]]);
+		expect(ids()).toEqual([9, 7]);
+		expect(list.total).toBe(12);
+		expect([9, 5, 2, 7, 1, null].map(list.rowOf)).toEqual([0, 0, 0, 1, -1, -1]);
+		expect(list.mailsOf(5)).toEqual([]);
+		expect(list.conversationOf(5)).toMatchObject({ id: 102, count: 5, participants: ['Ann'] });
+	});
+
+	it('knows of no conversation when it is not grouped', async () => {
+		const { deps, list } = await opened(threads([[9, 5]]));
+		deps.fetchPage.mockResolvedValueOnce(page([9, 5]));
+		await list.open(() => ({}));
+		expect(rows(list)).toEqual([[9], [5]]);
+		expect(list.conversationOf(9)).toBeUndefined();
+	});
+
+	it('loses a row, and one of the total, once all its mails have left', async () => {
+		const { list } = await opened(threads([[9, 5], [7], [3]], null, 12));
+		const move = list.move([dated(9), dated(5)], 'trash');
+		expect([rows(list), list.total]).toEqual([[[7], [3]], 11]);
+		await move.ended;
+		expect(list.total).toBe(11);
+		await move.undo();
+		expect([rows(list), list.total]).toEqual([[[9, 5], [7], [3]], 12]);
+	});
+
+	it('goes on with the next mail when the newest one leaves, at its place in time', async () => {
+		const { deps, list } = await opened(threads([[9, 5], [7]]));
+		const move = list.move([dated(9)], 'archive');
+		// The filters say nothing of the place: an archived mail stays.
+		expect(rows(list)).toEqual([[9, 5], [7]]);
+		await move.ended;
+		const trash = list.move([dated(9)], 'trash');
+		expect([rows(list), list.total]).toEqual([[[7], [5]], 2]);
+		expect(list.conversationOf(5)?.id).toBe(105);
+		await trash.ended;
+		// The server lists them the same way: nothing is out of date.
+		deps.mayRefresh.mockReturnValue(false);
+		deps.fetchPage.mockResolvedValueOnce(threads([[7], [5]], null, 2, 4));
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(list.outdated).toBe(false);
+		// What it says of the conversations is taken without a word.
+		expect(list.conversationOf(5)?.count).toBe(4);
+	});
+
+	it('is out of date when a mail joins one of its conversations', async () => {
+		const { deps, list } = await opened(threads([[9, 5], [7]]));
+		deps.mayRefresh.mockReturnValue(false);
+		deps.fetchPage.mockResolvedValueOnce(threads([[10, 9, 5], [7]]));
+		list.changed();
+		await vi.advanceTimersByTimeAsync(CHANGES_MS);
+		expect(list.outdated).toBe(true);
+	});
+
+	it('takes a row out of the total only when no mail of it passes any more', async () => {
+		const all = setup();
+		all.deps.fetchPage.mockResolvedValueOnce(threads([[9, 5], [7]], null, 12));
+		await all.list.open(() => ({ unread: true }));
+		await all.list.mark([9], true);
+		expect([rows(all.list), all.list.total]).toEqual([[[7], [5]], 12]);
+		await all.list.mark([5], true);
+		expect([rows(all.list), all.list.total]).toEqual([[[7]], 11]);
+	});
+
+	it('counts by conversation what a page on its way did not know', async () => {
+		const all = await opened(threads([[9, 5], [7]], null, 2));
+		const slow = deferred<ReturnType<typeof threads>>();
+		all.deps.fetchPage.mockReturnValueOnce(slow.promise);
+		const reading = all.list.open(() => ({ unread: true }));
+		await all.list.mark([9, 5], true);
+		slow.resolve(threads([[9, 5], [7]], null, 2));
+		await reading;
+		expect([rows(all.list), all.list.total]).toEqual([[[7]], 1]);
+	});
+
+	it('joins the mails of the next page to the row of their conversation', async () => {
+		const { deps, list } = await opened(threads([[9, 8], [7]], 'after-7', 3));
+		const again = threads([[8, 4], [3]], null, 3);
+		again.items[0].id = 108;
+		deps.fetchPage.mockResolvedValueOnce(again);
+		await list.more();
+		expect(rows(list)).toEqual([[9, 8, 4], [7], [3]]);
+	});
+
+	it('keeps the open mail in its row when the filters no longer choose it', async () => {
+		const { deps, list } = await opened(threads([[9, 5], [7]]));
+		list.hold(9);
+		const next = threads([[7], [5]]);
+		next.items[1].id = 105;
+		deps.fetchPage.mockResolvedValueOnce(next);
+		await list.refresh();
+		expect(rows(list)).toEqual([[9, 5], [7]]);
+		list.hold(null);
+		expect(rows(list)).toEqual([[7], [5]]);
 	});
 });

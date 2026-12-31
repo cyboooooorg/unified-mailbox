@@ -624,5 +624,12 @@
 	"conversation_you": "You",
 	"conversation_open": "Open mail",
 	"conversation_loading": "Loading the conversation…",
-	"conversation_failed": "The conversation could not be loaded."
+	"conversation_failed": "The conversation could not be loaded.",
+	"inbox_group": "Group by conversation",
+	"inbox_conversations": "{count} conversations",
+	"inbox_conversations_one": "1 conversation",
+	"mail_conversation": "{count} mails in the conversation",
+	"filters_show_conversations": "Show {count} conversations",
+	"filters_show_conversations_one": "Show 1 conversation",
+	"filters_show_conversations_none": "No conversation"
 }

@@ -8,19 +8,22 @@
 	import Unlink from '@lucide/svelte/icons/unlink';
 	import type { components } from '../api/schema';
 	import { withoutBidi } from '../i18n/bidi';
-	import { formatDateTime } from '../i18n/format';
+	import { formatDateTime, formatNumber } from '../i18n/format';
 	import { locale } from '../i18n/locale.svelte';
 	import Recipients from '../i18n/Recipients.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import { followUpOf } from '../moves/follow-up';
 	import { Tag } from '../ui';
-	import { isUnread, type Mail } from './list.svelte';
+	import { isUnread, type Conversation, type Mail } from './list.svelte';
 	import { PLACE_NAMES, tagName } from './names';
 	import type { Place } from './filters';
 	import { formatMailTime } from './time';
 
 	interface Props {
-		mail: Mail;
+		/** Newest first: the row shows the first one, and what any of them needs. */
+		mails: Mail[];
+		/** Of the whole conversation, when the list is grouped. */
+		conversation?: Conversation;
 		tags: components['schemas']['TagDto'][];
 		now: Date;
 		/** The id of the first line, which names the mail with `<nameId>-subject`. */
@@ -29,7 +32,19 @@
 		moved?: boolean;
 	}
 
-	let { mail, tags, now, nameId, moved = false }: Props = $props();
+	let { mails, conversation, tags, now, nameId, moved = false }: Props = $props();
+
+	const mail = $derived(mails[0]);
+	const unread = $derived(mails.some(isUnread));
+	/** Several mails: who wrote them, the user last. */
+	const people = $derived(
+		conversation && conversation.count > 1
+			? [
+					...conversation.participants.map((name) => withoutBidi(name) || m.mail_no_sender()),
+					...(conversation.user_wrote ? [m.conversation_you()] : [])
+				]
+			: []
+	);
 
 	const who = $derived(
 		withoutBidi(mail.sender_name) || withoutBidi(mail.sender) || m.mail_no_sender()
@@ -37,17 +52,29 @@
 	/** What the message says around the names, which are markup of their own. */
 	const to = $derived(m.mail_to({ names: '\u0000' }).split('\u0000'));
 	const tag = $derived(tags.find((one) => one.key === mail.tag));
-	const followUp = $derived(followUpOf(mail));
+	const followUp = $derived(mails.map(followUpOf).reduce((found, state) => found ?? state, null));
 	const text = $derived(mail.summary || mail.preview);
 </script>
 
-<div class="mail" class:unread={isUnread(mail)}>
+<div class="mail" class:unread>
 	<div class="line" id={nameId}>
-		{#if isUnread(mail)}<span class="hidden">{m.mail_unread()}</span>{/if}
-		{#if mail.sent}
+		{#if unread}<span class="hidden">{m.mail_unread()}</span>{/if}
+		{#if people.length > 0}
+			<span class="who">
+				{#each people as name, index (index)}{index > 0 ? ', ' : ''}<bdi>{name}</bdi>{/each}
+			</span>
+		{:else if mail.sent}
 			<span class="who">{to[0]}<Recipients list={mail.recipients} />{to[1]}</span>
 		{:else}
 			<bdi class="who">{who}</bdi>
+		{/if}
+		{#if conversation && conversation.count > 1}
+			<span class="count" aria-hidden="true">
+				{formatNumber(conversation.count, locale.current)}
+			</span>
+			<span class="hidden">
+				{m.mail_conversation({ count: formatNumber(conversation.count, locale.current) })}
+			</span>
 		{/if}
 		{#if followUp === 'to_reply'}
 			<span class="icon"><Reply size={15} aria-hidden="true" /></span>
@@ -56,11 +83,11 @@
 			<span class="icon"><Hourglass size={15} aria-hidden="true" /></span>
 			<span class="hidden">{m.filters_waiting()}</span>
 		{/if}
-		{#if mail.locked}
+		{#if mails.some((one) => one.locked)}
 			<span class="icon"><Lock size={15} aria-hidden="true" /></span>
 			<span class="hidden">{m.mail_locked()}</span>
 		{/if}
-		{#if mail.muted}
+		{#if mails.some((one) => one.muted)}
 			<span class="icon"><BellOff size={15} aria-hidden="true" /></span>
 			<span class="hidden">{m.mail_muted()}</span>
 		{/if}
@@ -125,11 +152,17 @@
 		font-weight: 700;
 	}
 	time,
+	.count,
 	.marks,
 	.mark {
 		flex: none;
 		color: var(--mute);
 		font-size: var(--small);
+	}
+	.count {
+		padding: 0 0.375rem;
+		border: 1px solid var(--line);
+		border-radius: var(--radius);
 	}
 	.icon {
 		align-self: center;
