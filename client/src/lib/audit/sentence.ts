@@ -16,6 +16,8 @@ export interface Known {
 	tags: Schemas['TagDto'][];
 	accounts: Schemas['AccountDto'][];
 	language: Language;
+	/** The mail is on screen: its name, its account and the way to it say nothing new. */
+	thisMail?: boolean;
 }
 
 /** A field that was changed, or a fact: `before` is `null` when there is only a value. */
@@ -165,7 +167,9 @@ const accountEmail = (id: number, { accounts }: Known): string =>
 function resourceName({ resource }: AuditEntry, known: Known): string {
 	const { kind, id } = resource;
 	const label = withoutBidi(resource.label);
-	if (kind === 'mail') return isolated(label || m.mail_no_subject());
+	if (kind === 'mail') {
+		return known.thisMail ? m.audit_this_mail() : isolated(label || m.mail_no_subject());
+	}
 	let name = label;
 	// A default tag never renamed had no name of its own.
 	if (!name && kind === 'tag' && id !== null) name = tagName(id, []);
@@ -342,7 +346,8 @@ function linesOf(entry: AuditEntry, known: Known): Line[] {
 			if (value != null) lines.push(line(field, null, value, known));
 		}
 	}
-	if (entry.resource.kind === 'mail' && entry.account_id !== null && known.accounts.length > 1) {
+	const manyAccounts = known.accounts.length > 1 && !known.thisMail;
+	if (entry.resource.kind === 'mail' && entry.account_id !== null && manyAccounts) {
 		lines.push({
 			label: m.audit_field_account(),
 			before: null,
@@ -361,7 +366,7 @@ function linkOf({ action, resource, account_id }: AuditEntry, known: Known): Lin
 	if (kind === 'tag' && known.tags.some((tag) => tag.key === id)) {
 		return { href: `/settings/tag?key=${encodeURIComponent(id)}`, label: m.audit_see_tag() };
 	}
-	if (kind === 'mail' && /^[1-9]\d*$/.test(id)) {
+	if (kind === 'mail' && !known.thisMail && /^[1-9]\d*$/.test(id)) {
 		return { href: `/inbox?mail=${id}`, label: m.audit_see_mail() };
 	}
 	const account = account_id ?? Number(id);

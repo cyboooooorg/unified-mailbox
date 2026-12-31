@@ -38,11 +38,42 @@ async function journey({ page, expect, violations }: Tools, width: number) {
 	}
 }
 
+async function mailHistory({ page, expect, violations }: Tools, width: number) {
+	const app = await serve('build');
+	try {
+		await page.addInitScript(() => {
+			localStorage.setItem('unified-mailbox.token', 'invented-token');
+			localStorage.setItem('PARAGLIDE_LOCALE', 'en');
+		});
+		await page.setViewportSize({ width, height: 740 });
+		await page.goto(`${app.url}/inbox?mail=1000`);
+		await page.getByRole('button', { name: 'More actions' }).click();
+		await page.getByRole('menuitem', { name: 'See the history' }).click();
+		const dialog = page.getByRole('dialog', { name: 'History of this mail' });
+		await dialog.getByRole('button', { name: /locked this mail/ }).waitFor();
+		expect(await dialog.getByRole('listitem').count()).toBe(2);
+		await dialog.getByRole('button', { name: /sorted this mail/ }).click();
+		await dialog.getByText('Claude Code', { exact: true }).waitFor();
+		await expectNothingWider({ page, expect });
+		await dialog.getByRole('button', { name: 'Close' }).click();
+		await dialog.waitFor({ state: 'detached' });
+		expect(new URL(page.url()).search).toBe('?mail=1000');
+		expect(await violations()).toEqual([]);
+	} finally {
+		await app.close();
+	}
+}
+
 for (const width of [360, 1100]) {
 	for (const colorScheme of ['light', 'dark'] as const) {
 		eachBrowser(
 			`from Settings to the audit log and back, at ${width} px, ${colorScheme}`,
 			(tools) => journey(tools, width),
+			{ colorScheme }
+		);
+		eachBrowser(
+			`the history of a mail from its menu, at ${width} px, ${colorScheme}`,
+			(tools) => mailHistory(tools, width),
 			{ colorScheme }
 		);
 	}

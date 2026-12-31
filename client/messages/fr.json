@@ -816,5 +816,11 @@
 	"home_code_copied": "Copié",
 	"home_code_copied_from": "Le code de {sender} est copié.",
 	"home_code_copy_failed": "Le code n'a pas pu être copié. Il est sélectionné : copiez-le à la main.",
-	"home_code_arrived": "Code {code}, de {sender}."
+	"home_code_arrived": "Code {code}, de {sender}.",
+	"audit_this_mail": "ce mail",
+	"history_see": "Voir l'historique",
+	"history_title": "Historique de ce mail",
+	"history_close": "Fermer",
+	"history_nothing": "Le journal n'a rien sur ce mail : il ne garde que les actions récentes.",
+	"history_failed": "L'historique n'a pas pu être chargé."
 }

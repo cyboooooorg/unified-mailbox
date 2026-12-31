@@ -72,7 +72,7 @@ Run from `client/`:
 - `src/lib/statistics/`: the filters of each number of Statistics, what loads them,
   the chart, the section about Claude.
 - `src/lib/audit/`: the filters of the audit log and their address, its pages
-  and new entries, the words of an entry, its row.
+  and new entries, the words of an entry, its row, the history of one mail.
 - `src/lib/accounts/`: starts a consent, follows the removals to their end,
   the rules of the IMAP form.
 - `src/lib/inbox/`: the filters and their address, the list and how it follows
@@ -242,6 +242,11 @@ what it shows. What matters when changing it:
 - **New entries.** No event says that the log grew: any event, a new connection
   or the return to the page reads the newest page again, once per 800 ms
   (`src/lib/audit/log.svelte.ts`).
+- **The history of one mail** opens from the menu of the open mail
+  (`src/lib/audit/HistoryDialog.svelte`,
+  [design](../docs/superpowers/specs/2026-12-31-mail-history-design.md)): the
+  same entries (`AuditEntries.svelte`), whose sentences say "this mail"
+  (`thisMail` in `tell`).
 
 ## Home
 

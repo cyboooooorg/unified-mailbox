@@ -4,6 +4,7 @@
 	import { page } from '$app/state';
 	import { m } from '#lib/paraglide/messages.js';
 	import PageTitle from '../../lib/nav/PageTitle.svelte';
+	import HistoryDialog from '../../lib/audit/HistoryDialog.svelte';
 	import { api } from '../../lib/api/app';
 	import type { components } from '../../lib/api/schema';
 	import { events } from '../../lib/events/hub.svelte';
@@ -112,6 +113,7 @@
 	);
 	/** The list of tags of the open mail is open. */
 	let tagOpen = $state(false);
+	let historyOpen = $state(false);
 	let pane = $state<HTMLElement>();
 	/** The subject of the open mail is to take the focus. */
 	let focus = $state(false);
@@ -129,6 +131,7 @@
 		const id = openId;
 		untrack(() => {
 			closing = false;
+			historyOpen = false;
 			reader.open(id);
 			pane?.scrollTo(0, 0);
 			// In one pane the list is out of sight: whatever had the focus is gone.
@@ -370,9 +373,11 @@
 					onsettle={() => {
 						if (reader.facts) list?.settle([reader.facts]);
 					}}
+					onhistory={() => (historyOpen = true)}
 					onopen={(id: number) => open({ id }, 'thread')}
 					onkey={readerKey}
 				/>
+				<HistoryDialog bind:open={historyOpen} id={openId} tags={names?.tags ?? []} />
 			{:else}
 				<p class="choose">{m.inbox_choose()}</p>
 			{/if}

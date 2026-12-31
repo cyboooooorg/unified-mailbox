@@ -21,10 +21,22 @@
 		onconfirm: () => void;
 		onleaveout: (leftOut: boolean) => void;
 		onsettle: () => void;
+		/** For the open mail only. */
+		onhistory?: () => void;
 	}
 
-	let { mails, onmove, onlock, onmute, ontag, onphishing, onconfirm, onleaveout, onsettle }: Props =
-		$props();
+	let {
+		mails,
+		onmove,
+		onlock,
+		onmute,
+		ontag,
+		onphishing,
+		onconfirm,
+		onleaveout,
+		onsettle,
+		onhistory
+	}: Props = $props();
 
 	const item = (to: MoveTarget, label: string) => ({
 		label,
@@ -74,6 +86,7 @@
 			label: leaves ? m.left_out_leave() : m.left_out_count(),
 			disabled: leftOutChanges(mails, leaves).length === 0,
 			onselect: () => onleaveout(leaves)
-		}
+		},
+		...(onhistory ? [{ label: m.history_see(), onselect: onhistory }] : [])
 	]}
 />
