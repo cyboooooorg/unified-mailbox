@@ -1,5 +1,5 @@
 import { createReadStream, existsSync, statSync } from 'node:fs';
-import { createServer, type ServerResponse } from 'node:http';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { text } from 'node:stream/consumers';
 import { extname, join, normalize } from 'node:path';
@@ -157,6 +157,13 @@ const API: Record<string, unknown> = {
 
 function json(response: ServerResponse, status: number, body: unknown): void {
 	response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+}
+
+/** A page that closes cuts its requests: there is nobody left to answer. */
+function withBody(request: IncomingMessage, answer: (body: string) => void): void {
+	text(request).then(answer, (error: NodeJS.ErrnoException) => {
+		if (error.code !== 'ECONNRESET') throw error;
+	});
 }
 
 /** Serves a built directory as the Rust server does, with a fake API. */
@@ -385,7 +392,7 @@ export async function serve(
 			}
 			const label = /^(PUT|DELETE) \/api\/v1\/tags\/([^/]+)$/.exec(route);
 			if (label) {
-				void text(request).then((body) => {
+				withBody(request, (body) => {
 					const [, method, key] = label;
 					if (method === 'PUT') {
 						json(response, ...labels.update(key, JSON.parse(body) as Schemas['TagUpdateDto']));
@@ -398,7 +405,7 @@ export async function serve(
 			}
 			const one = /^PUT \/api\/v1\/mails\/(\d+)\/read$/.exec(route);
 			if (one) {
-				void text(request).then((body) => {
+				withBody(request, (body) => {
 					mark([Number(one[1])], (JSON.parse(body) as Schemas['MarkReadRequest']).read);
 					response.writeHead(204).end();
 				});
@@ -406,7 +413,7 @@ export async function serve(
 			}
 			const held = /^PUT \/api\/v1\/mails\/(\d+)\/lock$/.exec(route);
 			if (held) {
-				void text(request).then((body) => {
+				withBody(request, (body) => {
 					lock([Number(held[1])], (JSON.parse(body) as Schemas['LockMailRequest']).locked);
 					json(response, 200, { mailbox: 'written' } satisfies Schemas['MailLockDto']);
 				});
@@ -414,7 +421,7 @@ export async function serve(
 			}
 			const silent = /^PUT \/api\/v1\/mails\/(\d+)\/mute$/.exec(route);
 			if (silent) {
-				void text(request).then((body) => {
+				withBody(request, (body) => {
 					const { muted } = JSON.parse(body) as Schemas['MuteMailRequest'];
 					json(response, 200, mute(Number(silent[1]), muted));
 				});
@@ -422,7 +429,7 @@ export async function serve(
 			}
 			const tagged = /^PUT \/api\/v1\/mails\/(\d+)\/tag$/.exec(route);
 			if (tagged) {
-				void text(request).then((body) => {
+				withBody(request, (body) => {
 					const asked = JSON.parse(body) as Schemas['CorrectTagRequest'];
 					json(response, 200, correct(Number(tagged[1]), asked));
 				});
@@ -430,7 +437,7 @@ export async function serve(
 			}
 			const flagged = /^PUT \/api\/v1\/mails\/(\d+)\/phishing$/.exec(route);
 			if (flagged) {
-				void text(request).then((body) => {
+				withBody(request, (body) => {
 					const { phishing } = JSON.parse(body) as Schemas['FlagPhishingRequest'];
 					const id = Number(flagged[1]);
 					mails = mails.map((one) => (one.id === id ? { ...one, is_phishing: phishing } : one));
@@ -462,7 +469,7 @@ export async function serve(
 			}
 			const linked = /^POST \/api\/v1\/mails\/(\d+)\/attachment-links$/.exec(route);
 			if (linked) {
-				void text(request).then((body) => {
+				withBody(request, (body) => {
 					const asked = JSON.parse(body) as Schemas['NewAttachmentLinkDto'];
 					const file = FILES[Number(linked[1])]?.find((one) => one.id === asked.attachment_id);
 					if (!file) json(response, 404, { error: { code: 'attachment_not_found' } });
@@ -517,7 +524,7 @@ export async function serve(
 			const answer = inbox[route] ?? API[route];
 			if (answer === undefined) json(response, 404, { error: { code: 'not_found' } });
 			else if (typeof answer === 'function') {
-				void text(request).then((body) => {
+				withBody(request, (body) => {
 					const give = answer;
 					json(response, ...give(body ? JSON.parse(body) : undefined, searchParams));
 				});
