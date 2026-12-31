@@ -453,6 +453,11 @@ navigation.
   of the mail has left the focus nowhere, but not from a field, a menu or a
   panel. `j` from a mail that the list does not show opens its first one.
   Closing a mail gives the focus to its row, scrolled into view if need be.
+  While a mail is on its way, a key is for that one, the last asked for, wherever
+  the focus is (`askedId` in `MailList.svelte`): `j` then `e` archives the next
+  mail and opens the one after, and `Escape` closes it as soon as it is there.
+  Only `l` waits for the mail to be on screen. The buttons of the open mail act on
+  the mail they are shown with.
 
 ## Reader
 

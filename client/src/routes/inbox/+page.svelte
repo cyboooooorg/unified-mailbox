@@ -124,6 +124,8 @@
 	let wanted = $state.raw<{ id: number; how: How; byKey: boolean } | null>(null);
 	/** The mail on its way: until it is there, `page.state` tells of the one before. */
 	let coming: Promise<void> | null = null;
+	/** Goes up when the user chooses a mail: a close asked for before is dropped. */
+	let choices = 0;
 	/** The list is on its way back: a second press would leave the app. */
 	let closing = false;
 
@@ -158,7 +160,7 @@
 	function windowKey(event: KeyboardEvent) {
 		const nowhere = event.target === document.body || event.target === document.documentElement;
 		if (!nowhere || event.defaultPrevented) return;
-		if (openId !== null) readerKey(event);
+		if (openId !== null || wanted !== null) readerKey(event);
 		// The last mail of the list took the focus with it.
 		else if (event.key === 'z' && plain(event) && messages.current?.undo) {
 			event.preventDefault();
@@ -168,6 +170,7 @@
 
 	/** By the address, so that a link and Back restore it. */
 	function open(mail: Pick<Mail, 'id'>, how: How) {
+		if (how !== 'move' && how !== 'next') choices++;
 		if (wanted === null && mail.id === openId) {
 			if (how === 'key') focus = true;
 			return;
@@ -230,10 +233,11 @@
 	});
 
 	async function close() {
-		if (openId === null || closing) return;
+		if ((openId === null && !coming) || closing) return;
+		const at = choices;
 		// How far back the list lies is known once the mail is there.
 		while (coming) await coming;
-		if (openId === null || closing) return;
+		if (openId === null || closing || at !== choices) return;
 		closing = true;
 		const { aboveList, aboveMail } = page.state;
 		if (aboveList) history.go(-aboveList);
@@ -243,9 +247,13 @@
 		} else toList();
 	}
 
-	/** A key from the open mail: `u`, `v`, `m`, `d` and the moves act on it, even when the list does not show it. */
+	/**
+	 * A key from the open mail: `u`, `v`, `m`, `d` and the moves act on it, even when the list
+	 * does not show it. Once another one was asked for, the keys are for that one.
+	 */
 	function readerKey(event: KeyboardEvent) {
-		if (!plain(event) || !reader.facts) return list?.readerKey(event);
+		const passed = wanted !== null && wanted.id !== openId;
+		if (!plain(event) || !reader.facts || passed) return list?.readerKey(event);
 		if (event.key === 'u') {
 			event.preventDefault();
 			if (!reader.gone) void list?.setRead(reader.facts.id, reader.facts.is_read === false);

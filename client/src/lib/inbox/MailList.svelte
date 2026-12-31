@@ -460,17 +460,15 @@
 		if (event.ctrlKey || event.metaKey || event.altKey) return;
 		if (event.key === '/') return searchKey(event);
 		const mail = list.items[from];
-		/** From the list, the whole row; from the open mail, that mail alone. */
+		/** From the list, the whole row; from the open mail, that mail alone, or the one on its way. */
 		const row = mail ? list.mailsOf(mail.id) : [];
-		const mails = arrows ? row : row.filter((one) => one.id === openId);
+		const mails = arrows ? row : row.filter((one) => one.id === askedId);
 		const openKey = () => openRow(from, 'key');
 		/** Enter on a button of the row is for the button. */
 		const onRow = (event.target as HTMLElement).localName === 'article';
 		const moves = arrows || twoPanes.current;
-		// From the open mail, the next one is that of the mail on its way.
-		const start = arrows || askedId === openId ? from : list.rowOf(askedId);
-		const next = moves && list.items.length > 0 ? () => move(start + 1) : undefined;
-		const previous = moves && list.items[start] ? () => move(start - 1) : undefined;
+		const next = moves && list.items.length > 0 ? () => move(from + 1) : undefined;
+		const previous = moves && mail ? () => move(from - 1) : undefined;
 		const keys: Record<string, (() => void) | undefined> = {
 			j: next,
 			k: previous,
@@ -487,7 +485,7 @@
 					: undefined,
 			u: mail ? () => void (selected.size > 0 ? markSelection() : markRow(mails)) : undefined,
 			z: messages.current?.undo ? () => messages.undo() : undefined,
-			Escape: selecting ? leaveSelection : openId !== null ? onclose : undefined,
+			Escape: selecting ? leaveSelection : askedId !== null ? onclose : undefined,
 			'?': () => (shortcuts = true)
 		};
 		const to = Object.hasOwn(MOVE_KEYS, event.key) ? MOVE_KEYS[event.key] : undefined;
@@ -513,8 +511,10 @@
 			return;
 		}
 		if (event.key === TAG_KEY) {
-			// A selection has no single tag to change.
-			if (!event.repeat && openId !== null && selection.length === 0) ontagkey();
+			// A selection has no single tag to change, and the list of tags is that of the mail
+			// on screen, which one on its way is about to replace.
+			const there = openId !== null && askedId === openId;
+			if (!event.repeat && there && selection.length === 0) ontagkey();
 			event.preventDefault();
 			return;
 		}
@@ -536,11 +536,11 @@
 	export const choice = (id: number, since: number) => list.choice(id, since);
 	export const placeOf = (id: number, since: number) => list.place(id, since);
 
-	/** A key pressed in the open mail. */
+	/** A key pressed in the open mail, or while one is on its way: it is for the one asked for last. */
 	export function readerKey(event: KeyboardEvent): void {
-		const at = list.rowOf(openId);
+		const at = list.rowOf(askedId);
 		// From a mail the list does not show, the next one is the first.
-		press(event, at >= 0 || openId !== null ? at : active, false);
+		press(event, at >= 0 || askedId !== null ? at : active, false);
 	}
 
 	function toggle(id: number) {
@@ -971,24 +971,31 @@
 		void follow(showMove(mails, to), mails, to);
 	}
 
+	interface Before {
+		/** The mail asked for last. */
+		id: number | null;
+		rows: Mail[];
+		at: number;
+		mates: Mail[];
+	}
 	/** Shows a move at once; `started` is its job when the server began it by itself. */
 	function showMove(mails: Movable[], to: MoveTarget, started?: number): Move {
-		const before = { rows: list.items, at: list.rowOf(openId), mates: [] as Mail[] };
+		const before = { id: askedId, rows: list.items, at: list.rowOf(askedId), mates: [] as Mail[] };
 		if (before.at >= 0) before.mates = list.mailsOf(before.rows[before.at].id);
 		const move = list.move(mails, to, started);
 		for (const { id } of mails) onplaced(id, { location: to, folder_path: null });
-		leaveOpenMail(before);
+		leaveAskedMail(before);
 		return move;
 	}
 
 	/**
-	 * The open mail left the list: the next one of its conversation takes its place, else that
+	 * The open mail, or the one on its way, left the list: the next one of its conversation takes its place, else that
 	 * of the next row, or the list on a phone. `mates`: the mails of its row, of those before.
 	 */
-	function leaveOpenMail({ rows, at, mates }: { rows: Mail[]; at: number; mates: Mail[] }) {
-		if (destroyed || at < 0 || list.rowOf(openId) >= 0) return;
+	function leaveAskedMail({ id, rows, at, mates }: Before) {
+		if (destroyed || at < 0 || list.rowOf(id) >= 0) return;
 		const stays = (mail: Mail) => list.rowOf(mail.id) >= 0;
-		const place = mates.findIndex((mail) => mail.id === openId);
+		const place = mates.findIndex((mail) => mail.id === id);
 		const next =
 			mates.slice(place + 1).find(stays) ??
 			mates.find(stays) ??

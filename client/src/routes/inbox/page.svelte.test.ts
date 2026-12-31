@@ -1156,6 +1156,115 @@ describe('opening a mail', () => {
 			expect(mocks.goto).toHaveBeenCalledTimes(1);
 			expect(address()).toBe('?is=unread');
 		});
+
+		/** The mails sent to the archive, in order. */
+		const archived = () =>
+			(mocks.post.mock.calls as [string, { body: { ids: number[]; to: string } }][])
+				.filter(([path, { body }]) => path === '/api/v1/mails/move' && body.to === 'archive')
+				.map(([, { body }]) => body.ids);
+		/** Keys that reach the open mail, wherever the focus went. */
+		const inMail = async (...keys: string[]) => {
+			for (const key of keys) {
+				subject()
+					.element()
+					.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+				// Two presses are never of the same instant.
+				await new Promise((done) => setTimeout(done));
+			}
+		};
+
+		it.each([
+			['the list', 'je', [[999]], '?mail=998'],
+			['the list', 'ee', [[1000], [999]], '?mail=998'],
+			['the open mail', 'je', [[999]], '?mail=998'],
+			['the open mail', 'ee', [[1000], [999]], '?mail=998']
+		] as const)('from %s, %s moves the mail asked for, then opens the next', async (...asked) => {
+			const [from, keys, ids, end] = asked;
+			await reading();
+			await row(0).click();
+			await expect
+				.element(subject())
+				.toHaveTextContent('Visite de mardi : confirmez avant ce soir');
+			slowly();
+			if (from === 'the list') await userEvent.keyboard(keys);
+			else await inMail(...keys);
+			await vi.waitFor(() => expect(archived()).toEqual(ids));
+			await arriveAll();
+			expect(address()).toBe(end);
+			expect(rows()[focused()]?.dataset.id ?? '998').toBe('998');
+		});
+
+		it('leaves the open mail there when its button is pressed', async () => {
+			await reading();
+			await row(0).click();
+			await expect
+				.element(subject())
+				.toHaveTextContent('Visite de mardi : confirmez avant ce soir');
+			slowly();
+			await userEvent.keyboard('j');
+			await browser.getByRole('region').last().getByRole('button', { name: 'Archive' }).click();
+			await vi.waitFor(() => expect(archived()).toEqual([[1000]]));
+			await arriveAll();
+			// The mail asked for opens all the same.
+			expect(address()).toBe('?mail=999');
+		});
+
+		it('marks the mail asked for, not the one it leaves', async () => {
+			await reading();
+			await row(0).click();
+			await expect
+				.element(subject())
+				.toHaveTextContent('Visite de mardi : confirmez avant ce soir');
+			slowly();
+			await inMail('j', 'u');
+			const marked = () =>
+				mocks.put.mock.calls.map(
+					([, asked]) => (asked as { params: { path: { id: number } } }).params.path.id
+				);
+			await vi.waitFor(() => expect(marked()).toEqual([999]));
+			await arriveAll();
+		});
+
+		it('opens no list of tags for the mail it leaves', async () => {
+			await reading();
+			await row(0).click();
+			await expect
+				.element(subject())
+				.toHaveTextContent('Visite de mardi : confirmez avant ce soir');
+			slowly();
+			await inMail('j', 'l');
+			await new Promise((done) => setTimeout(done, 100));
+			expect(browser.getByRole('menuitemradio').elements()).toHaveLength(0);
+			await arriveAll();
+			expect(address()).toBe('?mail=999');
+		});
+
+		it.each(['the list', 'nothing'])(
+			'takes Escape right after the first click, the focus on %s',
+			async (where) => {
+				await reading();
+				slowly();
+				await row(1).click();
+				if (where === 'nothing') (document.activeElement as HTMLElement).blur();
+				await userEvent.keyboard('{Escape}');
+				await arriveAll();
+				await vi.waitFor(() => expect(address()).toBe(''));
+				expect(goBack).toHaveBeenCalledTimes(1);
+				await vi.waitFor(() => expect(focused()).toBe(1));
+			}
+		);
+
+		it('opens the mail clicked after an Escape', async () => {
+			await reading();
+			slowly();
+			await row(0).click();
+			await userEvent.keyboard('{Escape}');
+			await row(2).click();
+			await arriveAll();
+			await new Promise((done) => setTimeout(done, 50));
+			expect(address()).toBe('?mail=998');
+			expect(goBack).not.toHaveBeenCalled();
+		});
 	});
 
 	it('closes with Escape, after the selection, and gives the focus back', async () => {
