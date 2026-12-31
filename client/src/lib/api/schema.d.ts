@@ -705,6 +705,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mails/{id}/conversation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Reads the conversation of a mail, those the user sent included.
+         * @description What is in the trash is left out, except the mail asked for. A mail that
+         *     its mailbox puts in no conversation is alone. Read from the index: it
+         *     answers with the mailbox out of reach.
+         */
+        get: operations["get_conversation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mails/{id}/lock": {
         parameters: {
             query?: never;
@@ -1360,6 +1382,16 @@ export interface components {
         /** @description The provider to connect a new account of. */
         ConnectRequest: {
             provider: components["schemas"]["ProviderDto"];
+        };
+        /** @description The mails of a conversation. */
+        ConversationDto: {
+            /** @description Oldest first; the 100 newest when there are more. */
+            mails: components["schemas"]["MailDto"][];
+            /**
+             * Format: int64
+             * @description How many mails the conversation has, those not in `mails` included.
+             */
+            total: number;
         };
         CorrectTagRequest: {
             /**
@@ -4362,6 +4394,56 @@ export interface operations {
             };
             /** @description The mailbox cannot be reached, refuses, must be reconnected, or took more than 2 minutes (`provider_unavailable`) */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get_conversation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mail id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The mails of the conversation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConversationDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Unknown mail, or one whose account is being removed; an id that is not a number */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

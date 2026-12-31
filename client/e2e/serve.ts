@@ -13,8 +13,17 @@ import {
 	png,
 	viewOf
 } from './contents';
-import { folders, followedMails, inventedMails, mailCounts, mailPage, mailSenders } from './mails';
 import { fakeDevices } from './device-store';
+import {
+	conversationOf,
+	folders,
+	followedMails,
+	inventedMails,
+	mailCounts,
+	mailPage,
+	mailSenders,
+	threadMails
+} from './mails';
 import { fakeTags } from './tag-store';
 
 type Schemas = components['schemas'];
@@ -151,8 +160,16 @@ function withBody(request: IncomingMessage, answer: (body: string) => void): voi
 /** Serves a built directory as the Rust server does, with a fake API. */
 export async function serve(
 	directory: string,
-	/** `followed`: some mails are to reply, and two wait for a reply. `mode`: active by default. */
-	options: { csp?: string; followed?: boolean; mode?: Schemas['ModeDto'] } = {}
+	/**
+	 * `followed`: some mails are to reply, and two wait for a reply. `thread`: one has a
+	 * conversation. `mode`: active by default.
+	 */
+	options: {
+		csp?: string;
+		followed?: boolean;
+		thread?: boolean;
+		mode?: Schemas['ModeDto'];
+	} = {}
 ): Promise<{
 	url: string;
 	refused(token: string): boolean;
@@ -172,6 +189,7 @@ export async function serve(
 	let mails = inventedMails(Date.now());
 	const followed = options.followed ? followedMails(mails) : null;
 	if (followed) mails = followed;
+	if (options.thread) mails = threadMails(mails);
 	let mode = options.mode ?? 'active';
 	let failing = false;
 	const mark = (ids: number[], read: boolean) => {
@@ -441,6 +459,12 @@ export async function serve(
 			const found = mail && byId(Number(mail[1]));
 			if (found) {
 				json(response, 200, factsNow(found));
+				return;
+			}
+			const thread = /^GET \/api\/v1\/mails\/(\d+)\/conversation$/.exec(route);
+			const conversation = thread && conversationOf(mails, Number(thread[1]));
+			if (conversation) {
+				json(response, 200, conversation);
 				return;
 			}
 			const files = /^GET \/api\/v1\/mails\/(\d+)\/attachments$/.exec(route);

@@ -30,7 +30,10 @@ export function navigate(
 	return Promise.resolve();
 }
 
-export function back(): void {
-	entries.pop();
+/** As `history.go`, to the entries before. */
+export function go(by: number): void {
+	entries.splice(entries.length + by);
 	show();
 }
+
+export const back = () => go(-1);

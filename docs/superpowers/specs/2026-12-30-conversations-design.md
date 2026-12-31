@@ -229,6 +229,7 @@ After the mails that need attention, two parts, absent when empty:
 | an action on a group reaches its junk and archived mails | only the mails of the view |
 | an action on the open mail reaches the conversation | only that mail |
 | the mails of the thread open as plain text in place | they open in the reader |
+| "Me" for every mail from the address of the account | "You" for the mails sent only |
 
 ## Tests
 

@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page as browser, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
-import { inventedMails, mailPage, folders, tags } from '../../../e2e/mails';
+import {
+	conversationOf,
+	inventedMails,
+	mailPage,
+	folders,
+	tags,
+	THREAD,
+	threadMails
+} from '../../../e2e/mails';
 import type { components } from '../../lib/api/schema';
 import { locale } from '../../lib/i18n/locale.svelte';
 import { CHANGES_MS } from '../../lib/inbox/list.svelte';
@@ -94,6 +102,8 @@ beforeEach(async () => {
 				if (path === '/api/v1/accounts') return answer({ accounts, connectable: [] });
 				if (path === '/api/v1/tags') return answer(tags);
 				if (path === '/api/v1/folders') return answer(folders);
+				if (path === '/api/v1/mails/{id}/conversation')
+					return answer(conversationOf(mails, options!.params.path!.id));
 				if (path === '/api/v1/mails/{id}') return factsOf(options!.params.path!.id);
 				if (path === '/api/v1/jobs/{id}')
 					return answer(jobStatus === 200 ? job : undefined, jobStatus);
@@ -959,7 +969,7 @@ describe('two panes', () => {
 });
 
 describe('opening a mail', () => {
-	const goBack = vi.fn(() => app.back());
+	const goBack = vi.fn((by?: number) => app.go(by!));
 	const subject = () => browser.getByRole('heading', { level: 1 }).last();
 	const back = () => browser.getByRole('button', { name: 'Back' });
 	const row = (at: number) => browser.getByRole('article').nth(at);
@@ -971,7 +981,7 @@ describe('opening a mail', () => {
 	beforeEach(() => {
 		mocks.goto.mockImplementation(app.navigate);
 		goBack.mockClear();
-		vi.spyOn(history, 'back').mockImplementation(goBack);
+		vi.spyOn(history, 'go').mockImplementation(goBack);
 	});
 	afterEach(() => vi.restoreAllMocks());
 
@@ -1032,7 +1042,7 @@ describe('opening a mail', () => {
 		await row(3).click();
 		expect(address()).toBe('?mail=996');
 		expect(app.entries).toHaveLength(2);
-		expect(app.page.state).toEqual({ fromList: true });
+		expect(app.page.state).toEqual({ aboveList: 1 });
 	});
 
 	it('closes with Escape, after the selection, and gives the focus back', async () => {
@@ -1048,6 +1058,117 @@ describe('opening a mail', () => {
 		await vi.waitFor(() => expect(focused()).toBe(1));
 		await expect.element(browser.getByText('Choose a mail to read it.')).toBeVisible();
 		expect(open1()).toBeNull();
+	});
+
+	const mail = (name: RegExp) =>
+		browser.getByRole('list', { name: 'Conversation, 4 mails' }).getByRole('button', { name });
+
+	it('opens a mail of the conversation, and Back returns to the one before', async () => {
+		mails = threadMails(mails);
+		await reading();
+		await row(1).click();
+		await mail(/^You/).click();
+		expect(address()).toBe(`?mail=${THREAD[1]}`);
+		await expect.element(subject()).toHaveFocus();
+		await mail(/Archive/).click();
+		expect(address()).toBe(`?mail=${THREAD[0]}`);
+		expect(app.entries).toHaveLength(4);
+		app.back();
+		await expect.element(mail(/Archive/)).toBeVisible();
+		expect(address()).toBe(`?mail=${THREAD[1]}`);
+	});
+
+	it('closes over every mail opened from the conversation', async () => {
+		mails = threadMails(mails);
+		await browser.viewport(800, 700);
+		await reading();
+		await row(1).click();
+		await mail(/^You/).click();
+		await expect.element(mail(/Archive/)).toBeVisible();
+		await back().click();
+		expect(goBack.mock.calls).toEqual([[-2]]);
+		expect(address()).toBe('');
+		expect(app.entries).toHaveLength(1);
+	});
+
+	it('closes to the list a conversation opened by its address', async () => {
+		mails = threadMails(mails);
+		await open('?is=unread&mail=999');
+		await mail(/^You/).click();
+		await mail(/Archive/).click();
+		expect(app.entries).toHaveLength(3);
+		await expect.element(mail(/^You/)).toBeVisible();
+		await userEvent.keyboard('{Escape}');
+		expect(goBack.mock.calls).toEqual([[-2]]);
+		// Back then leaves the inbox, as before.
+		await vi.waitFor(() => expect(address()).toBe('?is=unread'));
+		expect(app.entries).toHaveLength(1);
+	});
+
+	it('closed while a mail of the conversation opens, still goes back to the list', async () => {
+		mails = threadMails(mails);
+		await reading();
+		await row(1).click();
+		await expect.element(mail(/^You/)).toBeVisible();
+		mocks.goto.mockImplementationOnce(async (...asked: Parameters<typeof app.navigate>) => {
+			await new Promise((done) => setTimeout(done, 100));
+			await app.navigate(...asked);
+		});
+		(mail(/^You/).element() as HTMLElement).click();
+		await userEvent.keyboard('{Escape}{Escape}');
+		await vi.waitFor(() => expect(goBack.mock.calls).toEqual([[-2]]));
+		expect(app.entries).toHaveLength(1);
+		expect(address()).toBe('');
+	});
+
+	it('goes on from the conversation to a mail of the list, then closes over all', async () => {
+		mails = threadMails(mails);
+		await reading();
+		await row(1).click();
+		await mail(/^You/).click();
+		await row(3).click();
+		expect(address()).toBe('?mail=996');
+		await userEvent.keyboard('{Escape}');
+		expect(goBack.mock.calls).toEqual([[-2]]);
+		expect(app.entries).toHaveLength(1);
+	});
+
+	const conversations = () =>
+		mocks.get.mock.calls.filter(([path]) => path === '/api/v1/mails/{id}/conversation').length;
+
+	it('asks for the conversation again when the same mail opens, or the stream connects', async () => {
+		await reading();
+		await row(1).click();
+		await vi.waitFor(() => expect(conversations()).toBe(1));
+		await userEvent.keyboard('{Escape}');
+		await row(1).click();
+		await vi.waitFor(() => expect(conversations()).toBe(2));
+		mocks.listeners.forEach((one) => one.onConnect());
+		await vi.waitFor(() => expect(conversations()).toBe(3));
+	});
+
+	it.each([
+		[404, 0],
+		[500, 1]
+	])('after a %i for the conversation, shows %i message', async (status, shown) => {
+		const get = mocks.get.getMockImplementation() as (...asked: unknown[]) => unknown;
+		mocks.get.mockImplementation((path: string, ...rest: unknown[]) =>
+			path === '/api/v1/mails/{id}/conversation' ? answer(undefined, status) : get(path, ...rest)
+		);
+		await open('?mail=999');
+		await vi.waitFor(() => expect(conversations()).toBe(1));
+		await expect.element(subject()).toHaveTextContent('Photos du week-end');
+		await new Promise((done) => setTimeout(done, 100));
+		expect(browser.getByText('The conversation could not be loaded.').all()).toHaveLength(shown);
+	});
+
+	it('reads the conversation again when the mails change', async () => {
+		await open('?mail=999');
+		await expect.element(subject()).toHaveTextContent('Photos du week-end');
+		await expect.element(browser.getByText('Conversation, 4 mails')).not.toBeInTheDocument();
+		mails = threadMails(mails);
+		say('mails_changed');
+		await expect.element(browser.getByText('Conversation, 4 mails')).toBeVisible();
 	});
 
 	it('replaces the address to close a mail the list did not open', async () => {
@@ -1181,12 +1302,12 @@ describe('the open mail and the list', () => {
 	const row = (at: number) => browser.getByRole('article').nth(at);
 	const address = () => app.page.url.search;
 	const toFocusNothing = () => (document.activeElement as HTMLElement).blur();
-	const goBack = vi.fn(() => app.back());
+	const goBack = vi.fn((by?: number) => app.go(by!));
 
 	beforeEach(() => {
 		mocks.goto.mockImplementation(app.navigate);
 		goBack.mockClear();
-		vi.spyOn(history, 'back').mockImplementation(goBack);
+		vi.spyOn(history, 'go').mockImplementation(goBack);
 	});
 	afterEach(() => vi.restoreAllMocks());
 
@@ -1303,12 +1424,12 @@ describe('what the page asks and passes on', () => {
 	const row = (at: number) => browser.getByRole('article').nth(at);
 	const pane = () => document.querySelector<HTMLElement>('.reader')!;
 	const asked = (path: string) => mocks.get.mock.calls.filter(([one]) => one === path).length;
-	const goBack = vi.fn(() => app.back());
+	const goBack = vi.fn((by?: number) => app.go(by!));
 
 	beforeEach(() => {
 		mocks.goto.mockImplementation(app.navigate);
 		goBack.mockClear();
-		vi.spyOn(history, 'back').mockImplementation(goBack);
+		vi.spyOn(history, 'go').mockImplementation(goBack);
 	});
 	afterEach(() => vi.restoreAllMocks());
 
@@ -1369,7 +1490,7 @@ describe('what the page asks and passes on', () => {
 		app.arrive('');
 		await open('?mail=999');
 		await row(0).click();
-		app.page.state = { fromList: true };
+		app.page.state = { aboveList: 1 };
 		(subject().element() as HTMLElement).focus();
 		await userEvent.keyboard('{Escape}{Escape}');
 		expect(goBack).toHaveBeenCalledTimes(1);
