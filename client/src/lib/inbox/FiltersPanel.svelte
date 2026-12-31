@@ -34,10 +34,12 @@
 		folders: Loaded<Schemas['MailFoldersDto']>;
 		/** How many mails match; `null` while it is not known. */
 		total: number | null;
+		/** `total` counts conversations. */
+		grouped?: boolean;
 		onchange: (filters: Filters) => void;
 	}
 
-	let { filters, tags, accounts, folders, total, onchange }: Props = $props();
+	let { filters, tags, accounts, folders, total, grouped = false, onchange }: Props = $props();
 
 	let open = $state(false);
 	/** "Chosen dates" shows its fields before a date is given. */
@@ -98,14 +100,23 @@
 		onchange(START);
 	}
 
+	const texts = $derived(
+		grouped
+			? {
+					none: m.filters_show_conversations_none,
+					one: m.filters_show_conversations_one,
+					many: m.filters_show_conversations
+				}
+			: { none: m.filters_show_none, one: m.filters_show_one, many: m.filters_show }
+	);
 	const show = $derived(
 		total === null
 			? m.filters_close()
 			: total === 0
-				? m.filters_show_none()
+				? texts.none()
 				: total === 1
-					? m.filters_show_one()
-					: m.filters_show({ count: formatNumber(total, locale.current) })
+					? texts.one()
+					: texts.many({ count: formatNumber(total, locale.current) })
 	);
 </script>
 

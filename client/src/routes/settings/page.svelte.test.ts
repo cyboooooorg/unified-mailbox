@@ -314,7 +314,8 @@ it('has its sections in the order of the design', async () => {
 		'Sorting',
 		'Tags',
 		'Devices',
-		'System status'
+		'System status',
+		'Audit log'
 	]);
 });
 
