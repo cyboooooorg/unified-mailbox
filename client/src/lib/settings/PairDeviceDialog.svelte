@@ -36,11 +36,16 @@
 		busy = true;
 		error = null;
 		try {
-			const { data, error: body } = await api.POST('/api/v1/devices/pairing-codes');
+			const { data, error: body, response } = await api.POST('/api/v1/devices/pairing-codes');
 			if (data) {
+				// This clock may be far from the server's: the server says for how long the code
+				// works, this one until when.
+				const now = Date.now();
+				const sent = Date.parse(response.headers.get('date') ?? '');
+				const lifetime = Date.parse(data.expires_at) - (Number.isNaN(sent) ? now : sent);
 				expired = false;
 				failed = false;
-				shown = { code: data.code, expiresAt: Date.parse(data.expires_at) };
+				shown = { code: data.code, expiresAt: now + lifetime };
 			} else {
 				error = describeError(body);
 				failed = true;
@@ -64,7 +69,16 @@
 
 	$effect(() => {
 		if (!shown) return;
-		const timer = setTimeout(expireIfDue, shown.expiresAt - Date.now());
+		const { expiresAt } = shown;
+		let timer: ReturnType<typeof setTimeout>;
+		// A timer may fire before the clock is there: it is then armed again.
+		const arm = () => {
+			timer = setTimeout(
+				() => (Date.now() < expiresAt ? arm() : expireIfDue()),
+				expiresAt - Date.now()
+			);
+		};
+		arm();
 		return () => clearTimeout(timer);
 	});
 

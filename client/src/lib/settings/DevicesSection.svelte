@@ -16,21 +16,29 @@
 
 	interface Props {
 		devices: Loaded<Device[]>;
-		/** Another device lost its access: the list is to be loaded again. */
-		onrevoked: () => void;
+		/** The list is to be loaded again: a device lost its access, or times have passed. */
+		onreload: () => void;
 	}
 
-	let { devices, onrevoked }: Props = $props();
+	let { devices, onreload }: Props = $props();
 
 	// The current one first; a sort keeps the order of the server among the others.
 	const listed = $derived(
 		[...(devices.data ?? [])].sort((a, b) => Number(b.current) - Number(a.current))
 	);
 
+	// No event says that a device was seen again: the list is asked for each minute.
+	function reloadIfVisible() {
+		if (document.visibilityState === 'visible') onreload();
+	}
+
 	// "3 minutes ago" ages, and starts again when the devices are loaded.
 	let tick = $state(0);
 	$effect(() => {
-		const timer = setInterval(() => tick++, 60_000);
+		const timer = setInterval(() => {
+			tick++;
+			reloadIfVisible();
+		}, 60_000);
 		return () => clearInterval(timer);
 	});
 	const now = $derived.by(() => {
@@ -58,7 +66,7 @@
 	const description = $derived(
 		[
 			asked?.current ? m.devices_revoke_current_text() : m.devices_revoke_text(),
-			...(devices.data?.length === 1 ? [m.devices_revoke_last()] : [])
+			...(asked?.current && devices.data?.length === 1 ? [m.devices_revoke_last()] : [])
 		].join(' ')
 	);
 
@@ -91,7 +99,7 @@
 				messages.show(m.devices_revoked({ name: isolated(device.name) }));
 				// Its token is dead: no need to wait for the stream to say so.
 				if (device.current) session.signOut();
-				else onrevoked();
+				else onreload();
 			} else {
 				fail(describeError(body));
 			}
@@ -102,6 +110,8 @@
 		}
 	}
 </script>
+
+<svelte:document onvisibilitychange={reloadIfVisible} />
 
 <Section title={m.status_devices_heading()}>
 	{#if devices.failed}
@@ -115,8 +125,7 @@
 				<li>
 					<div class="text">
 						<strong><bdi>{withoutBidi(device.name)}</bdi></strong>
-						{#if device.current}<span>{m.status_device_current()}</span>{/if}
-						<span>{seen(device)}</span>
+						<span>{device.current ? m.status_device_current() : seen(device)}</span>
 					</div>
 					<Button
 						aria-label={m.devices_revoke_label({ name: isolated(device.name) })}

@@ -13,9 +13,9 @@ Its screens:
   see [Home](#home).
 - `/inbox`: the mails of every account in one list, newest first, with filters,
   read and unread, a selection and keyboard shortcuts; see [Inbox](#inbox).
-- `/settings`: appearance, language, accounts, tags, paired devices with this
-  one marked, and the system status (server health, event stream, running
-  jobs); see [Settings](#settings).
+- `/settings`: appearance, language, accounts, tags, the paired devices, which
+  can be revoked and paired from there, and the system status (server health,
+  event stream, running jobs); see [Settings](#settings).
 - `/settings/tag`: creates a tag, or edits or deletes one (`?key=<key>`); see
   [Tags](#tags).
 - `/settings/accounts/imap`: connects a Proton Mail (`?kind=proton`) or
@@ -163,8 +163,12 @@ what each must tell. What matters when changing it:
   it in an address or keep the dialog mounted.
 - The dialog learns of a pairing from the list: `device_paired` reloads it, and
   a device whose id was not there at the opening closes the dialog.
-- The code expires on a timer set from `expires_at`; the clock is read again
-  when the page becomes visible, as timers sleep in a hidden tab.
+- The code lasts `expires_at` minus the `Date` of the answer, so a browser whose
+  clock is wrong still shows it for the right time. The timer is armed again if
+  it fires early, and the clock is read again when the page becomes visible, as
+  timers sleep in a hidden tab.
+- No event says that a device was seen again: the section asks for the list
+  each minute while the page is visible.
 - Revoking the current device signs out without waiting for the event stream.
 
 ### Sorting, and the simulation badge

@@ -61,7 +61,8 @@ export function fakeDevices(publish: (event: Schemas['EventDto']) => void) {
 			const found = known.find((device) => device.id === id);
 			if (!found) return false;
 			known = known.filter((device) => device !== found);
-			// Its own streams end instead of hearing of it.
+			// The server does not tell the revoked device, whose streams it ends; this one
+			// ends none, and the page signs out by itself.
 			if (!found.current) publish({ type: 'device_revoked', device_id: id });
 			return true;
 		}

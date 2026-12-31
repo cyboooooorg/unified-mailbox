@@ -138,6 +138,23 @@ it('marks the device that is used, and only that one', async () => {
 	await expect.element(device('Phone')).not.toMatchTextContent(/This device/);
 });
 
+it.each([204, 404])('loads the shorter list after a revocation answered %i', async (status) => {
+	const screen = await connected();
+	const section = screen.getByRole('region', { name: 'Devices' });
+	const phone = section.getByRole('listitem').filter({ hasText: 'Phone' });
+	await expect.element(phone).toBeVisible();
+	// No event follows: the page asks by itself.
+	mocks.del.mockImplementation(() => {
+		answers['/api/v1/devices'] = devices.filter((device) => device.name !== 'Phone');
+		const error = status === 404 ? { error: { code: 'not_found' } } : undefined;
+		return Promise.resolve({ error, response: new Response(null, { status }) });
+	});
+	await section.getByRole('button', { name: 'Revoke \u2068Phone\u2069', exact: true }).click();
+	await screen.getByRole('dialog').getByRole('button', { name: 'Revoke', exact: true }).click();
+	await expect.element(phone).not.toBeInTheDocument();
+	await expect.element(section.getByText('Tablet')).toBeVisible();
+});
+
 it('has its six sections', async () => {
 	const screen = await render(Page);
 	const part = (name: string) => screen.getByRole('region', { name });
@@ -184,7 +201,8 @@ it('says that the server fails when it answers an error', async () => {
 
 it('tightens the lists when compact', async () => {
 	const screen = await connected();
-	const phone = screen.getByRole('listitem').filter({ hasText: 'Tablet' });
+	// Not the first row, which has no space above it.
+	const phone = screen.getByRole('listitem').filter({ hasText: 'Phone' });
 	document.documentElement.dataset.density = 'airy';
 	await expect.element(phone).toHaveStyle({ paddingTop: '12px' });
 	document.documentElement.dataset.density = 'compact';

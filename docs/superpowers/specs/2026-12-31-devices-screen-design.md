@@ -9,9 +9,12 @@ one without access to the server.
 
 ## The list
 
-- A row: the name, "This device" on the current one, when it was last seen
-  ("Seen 3 minutes ago", "Never seen"), and a "Revoke" button. The time ages on
-  screen, as in Accounts.
+- A row: the name, "This device" on the current one or, for the others, when it
+  was last seen ("Seen 3 minutes ago", "Never seen"), and a "Revoke" button.
+  The current one needs no time: it is being used.
+- The time ages on screen, as in Accounts. No event says that a device was seen
+  again, so the list is also loaded again each minute while Settings is open and
+  the page visible, and when the page becomes visible again.
 - The current device comes first, the others in the order of the server.
 - Names are written by people: they are shown without bidirectional marks and
   isolated (`src/lib/i18n/bidi.ts`).
@@ -24,8 +27,8 @@ A dialog asks first; Cancel has the focus.
   again."
 - The current device, which may revoke itself: "This browser loses its access at
   once and goes back to the pairing page. To come back, it needs a code."
-- When it is the only one left, the dialog adds that the next code can only be
-  made on the server, with `unified-mailbox pair-code`.
+- When the current device is the only one left, the dialog adds that the next
+  code can only be made on the server, with `unified-mailbox pair-code`.
 
 After it: a message, and the list loads again. A `404` means another device did
 it: the same as a success. Revoking the current device signs it out at once,
@@ -47,6 +50,9 @@ A button "Pair a device" under the list asks for a code
 - the code, large, in characters of equal width, and selectable;
 - "Works once, until 14:32": the time of day, not a countdown, which would be
   read aloud again and again;
+- the browser's clock may be far from the server's: the code lasts `expires_at`
+  minus the `Date` of the answer (minus the browser's time without one), counted
+  from the browser's time, and the time shown is that local one;
 - once it has expired: the code goes away, a sentence says so, and a button makes
   a new one;
 - when a device is paired meanwhile, the dialog closes and a message names it.

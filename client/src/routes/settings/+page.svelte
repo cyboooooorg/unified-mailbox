@@ -104,7 +104,7 @@
 	<AccountsSection {accounts} removals={removals.list} {onremove} ondismiss={removals.dismiss} />
 	<SortingSection />
 	<TagsSection {tags} />
-	<DevicesSection {devices} onrevoked={() => deviceSync.changed()} />
+	<DevicesSection {devices} onreload={() => deviceSync.changed()} />
 	<SystemStatusSection {health} {healthFailed} {jobs} stream={events.state} />
 </main>
 
