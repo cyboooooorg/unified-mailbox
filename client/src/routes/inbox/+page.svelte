@@ -117,8 +117,11 @@
 	let focus = $state(false);
 	/** The keyboard opened it: the focus follows. */
 	let byKey = false;
+	type How = 'click' | 'key' | 'move' | 'next' | 'thread';
+	/** The mail asked for last, until it is there. */
+	let wanted = $state.raw<{ id: number; how: How; byKey: boolean } | null>(null);
 	/** The mail on its way: until it is there, `page.state` tells of the one before. */
-	let coming: Promise<unknown> | null = null;
+	let coming: Promise<void> | null = null;
 	/** The list is on its way back: a second press would leave the app. */
 	let closing = false;
 
@@ -129,7 +132,9 @@
 			reader.open(id);
 			pane?.scrollTo(0, 0);
 			// In one pane the list is out of sight: whatever had the focus is gone.
-			focus = id !== null && (byKey || !twoPanes.current);
+			// A key pressed since moved the focus to the row of a newer one.
+			const passed = wanted !== null && wanted.id !== id;
+			focus = id !== null && ((byKey && !passed) || !twoPanes.current);
 			byKey = false;
 		});
 	});
@@ -159,18 +164,36 @@
 	}
 
 	/** By the address, so that a link and Back restore it. */
-	function open(mail: Pick<Mail, 'id'>, how: 'click' | 'key' | 'move' | 'next' | 'thread') {
-		if (mail.id === openId) {
+	function open(mail: Pick<Mail, 'id'>, how: How) {
+		if (wanted === null && mail.id === openId) {
 			if (how === 'key') focus = true;
 			return;
 		}
 		// The button pressed leaves with its mail.
 		const inside = pane?.contains(document.activeElement) ?? false;
-		byKey = how === 'key' || how === 'thread' || (how === 'next' && inside);
+		const asked = how === 'key' || how === 'thread' || (how === 'next' && inside);
+		wanted = { id: mail.id, how, byKey: asked };
+		coming ??= bring();
+	}
+
+	/** One mail at a time, up to the last one asked for: those between are skipped. */
+	async function bring() {
+		while (wanted) {
+			const asked = wanted;
+			if (asked.id !== openId) await show(asked);
+			else if (asked.byKey) focus = true;
+			// Not there: something else took the screen, and keeps it.
+			if (wanted === asked || openId !== asked.id) wanted = null;
+		}
+		coming = null;
+	}
+
+	async function show({ id, how, byKey: asked }: { id: number; how: How; byKey: boolean }) {
+		byKey = asked;
 		const first = openId === null;
 		// A fixed app path: there is nothing to resolve against a base.
 		// eslint-disable-next-line svelte/no-navigation-without-resolve
-		const going = goto(`/inbox${withMail(page.url.search, mail.id)}`, {
+		const going = goto(`/inbox${withMail(page.url.search, id)}`, {
 			reset: false,
 			// From one mail of the list to another, one Back is still enough. From the conversation,
 			// Back returns to the mail that led there.
@@ -178,12 +201,7 @@
 			state: first ? { aboveList: 1 } : how === 'thread' ? oneMore() : { ...page.state },
 			persistState: true
 		});
-		const arrived = Promise.resolve(going)
-			.catch(() => {})
-			.then(() => {
-				if (coming === arrived) coming = null;
-			});
-		coming = arrived;
+		await Promise.resolve(going).catch(() => {});
 	}
 
 	/** One more entry above the list, or above the mail that an address opened. */
@@ -284,6 +302,7 @@
 	<MailList
 		bind:this={list}
 		{openId}
+		askedId={wanted?.id ?? openId}
 		hidden={openId !== null && !twoPanes.current}
 		onopen={open}
 		onclose={close}

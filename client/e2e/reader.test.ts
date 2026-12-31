@@ -13,12 +13,18 @@ beforeAll(async () => {
 });
 afterAll(() => app.close());
 
-async function open(page: Page, path: string, width: number, ready: 'feed' | 'heading' = 'feed') {
+async function open(
+	page: Page,
+	path: string,
+	width: number,
+	ready: 'feed' | 'heading' = 'feed',
+	on: App = app
+) {
 	await page.addInitScript(() => {
 		localStorage.setItem('unified-mailbox.token', 'invented-token');
 	});
 	await page.setViewportSize({ width, height: 740 });
-	await page.goto(`${app.url}${path}`);
+	await page.goto(`${on.url}${path}`);
 	if (ready === 'feed') await page.getByRole('feed').waitFor();
 	else await page.locator('#open-subject').waitFor();
 }
@@ -55,16 +61,22 @@ eachBrowser('on a phone, Back returns to the same place in the list', async (too
 });
 
 eachBrowser('beside the list, one Back closes after several mails', async ({ page, expect }) => {
-	await open(page, '/inbox?is=unread', 1280);
-	await page.locator('article[aria-posinset="1"]').click();
-	await page.waitForURL('**mail=1000');
-	await page.keyboard.press('j');
-	await page.keyboard.press('j');
-	await page.waitForURL('**mail=998');
-	await page.goBack();
-	await page.waitForURL('**/inbox?is=unread');
-	await page.getByText('Choose a mail to read it.').waitFor();
-	await expect.poll(() => focusedRow(page)).toBe('3');
+	// A server of its own: a mail read in one browser leaves the unread mails of the others.
+	const own = await serve('build');
+	try {
+		await open(page, '/inbox?is=unread', 1280, 'feed', own);
+		await page.locator('article[aria-posinset="1"]').click();
+		await page.waitForURL('**mail=1000');
+		await page.keyboard.press('j');
+		await page.keyboard.press('j');
+		await page.waitForURL('**mail=998');
+		await page.goBack();
+		await page.waitForURL('**/inbox?is=unread');
+		await page.getByText('Choose a mail to read it.').waitFor();
+		await expect.poll(() => focusedRow(page)).toBe('3');
+	} finally {
+		await own.close();
+	}
 });
 
 eachBrowser('an address opens its mail, and closing stays in the app', async ({ page, expect }) => {

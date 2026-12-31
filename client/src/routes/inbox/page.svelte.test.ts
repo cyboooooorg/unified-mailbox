@@ -1046,6 +1046,118 @@ describe('opening a mail', () => {
 		expect(app.page.state).toEqual({ aboveList: 1 });
 	});
 
+	describe('while a mail is on its way', () => {
+		/** Each address asked for shows once `arrive` is called, as on a slow computer. */
+		let waiting: (() => void)[];
+		const arrive = () => waiting.shift()!();
+		const slowly = () => {
+			waiting = [];
+			mocks.goto.mockImplementation(async (...asked: Parameters<typeof app.navigate>) => {
+				await new Promise<void>((done) => waiting.push(done));
+				await app.navigate(...asked);
+			});
+		};
+		async function arriveAll() {
+			while (waiting.length > 0) {
+				arrive();
+				await new Promise((done) => setTimeout(done));
+			}
+		}
+
+		it('loses no key pressed right after the click', async () => {
+			await reading();
+			slowly();
+			await row(0).click();
+			await userEvent.keyboard('jj');
+			expect(focused()).toBe(2);
+			await arriveAll();
+			expect(address()).toBe('?mail=998');
+			expect(focused()).toBe(2);
+			// One entry still: Back returns to the list.
+			expect(app.entries).toHaveLength(2);
+			expect(app.page.state).toEqual({ aboveList: 1 });
+			await userEvent.keyboard('j');
+			await arriveAll();
+			// The spam between the two is hidden.
+			expect(address()).toBe('?mail=996');
+		});
+
+		it('keeps the row of a key when the mail before it arrives', async () => {
+			await reading();
+			slowly();
+			await row(0).click();
+			await userEvent.keyboard('j');
+			arrive();
+			await vi.waitFor(() => expect(address()).toBe('?mail=1000'));
+			await userEvent.keyboard('j');
+			await arriveAll();
+			expect(address()).toBe('?mail=998');
+		});
+
+		it('counts each key pressed in the open mail', async () => {
+			await reading();
+			await userEvent.keyboard('{Enter}');
+			await expect.element(subject()).toHaveFocus();
+			slowly();
+			(subject().element() as HTMLElement).focus();
+			for (let i = 0; i < 2; i++) {
+				subject()
+					.element()
+					.dispatchEvent(
+						new KeyboardEvent('keydown', { key: 'j', bubbles: true, cancelable: true })
+					);
+			}
+			await arriveAll();
+			expect(address()).toBe('?mail=998');
+		});
+
+		it('comes back to the mail it was leaving', async () => {
+			await reading();
+			await row(1).click();
+			slowly();
+			await userEvent.keyboard('jk');
+			await arriveAll();
+			expect(address()).toBe('?mail=999');
+			expect(focused()).toBe(1);
+		});
+
+		it('moves to the subject when Enter asks for the mail on its way', async () => {
+			await reading();
+			await row(0).click();
+			slowly();
+			await userEvent.keyboard('j{Enter}');
+			await arriveAll();
+			expect(address()).toBe('?mail=999');
+			await expect.element(subject()).toHaveTextContent('Photos du week-end');
+			await expect.element(subject()).toHaveFocus();
+		});
+
+		it('leaves the focus on the row of the key that followed Enter', async () => {
+			await reading();
+			slowly();
+			await userEvent.keyboard('{Enter}j');
+			expect(focused()).toBe(1);
+			await arriveAll();
+			expect(address()).toBe('?mail=999');
+			await expect.element(subject()).toHaveTextContent('Photos du week-end');
+			expect(focused()).toBe(1);
+		});
+
+		it('leaves the screen to what took it meanwhile', async () => {
+			await reading();
+			await row(0).click();
+			slowly();
+			// Another navigation wins: the one of the first key ends without its mail.
+			mocks.goto.mockImplementation(() => new Promise<void>((done) => waiting.push(done)));
+			mocks.goto.mockClear();
+			await userEvent.keyboard('jj');
+			app.arrive('?is=unread');
+			await arriveAll();
+			expect(mocks.goto).toHaveBeenCalledTimes(1);
+			expect(address()).toBe('?is=unread');
+		});
+	});
+
 	it('closes with Escape, after the selection, and gives the focus back', async () => {
 		await reading();
 		await userEvent.keyboard('j{Enter}');
