@@ -53,10 +53,12 @@ describe('the days of the log', () => {
 	});
 
 	// 25 hours lie between the two midnights of 25 October, 23 between those of 29 March.
+	// Made in the test: the table is built before the time zone is set.
 	it.each([
-		['autumn', new Date(2026, 9, 25, 23, 30), new Date(2026, 9, 24, 0, 30)],
-		['spring', new Date(2026, 2, 30, 0, 30), new Date(2026, 2, 29, 0, 30)]
-	])('finds yesterday when the clocks change in %s', (_, now, before) => {
+		['autumn', () => [new Date(2026, 9, 25, 23, 30), new Date(2026, 9, 24, 0, 30)]],
+		['spring', () => [new Date(2026, 2, 30, 0, 30), new Date(2026, 2, 29, 0, 30)]]
+	])('finds yesterday when the clocks change in %s', (_, dates) => {
+		const [now, before] = dates();
 		expect(byDay([entry(1, before)], now)[0].named).toBe('yesterday');
 	});
 });
