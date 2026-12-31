@@ -31,6 +31,7 @@ const EVENTS_PATH = '/api/v1/events';
 /** A `Record` over every type: one the server adds fails `npm run check` until it is listed. */
 const KNOWN_TYPES: Record<EventDto['type'], true> = {
 	job: true,
+	device_paired: true,
 	device_revoked: true,
 	resync: true,
 	settings_changed: true,

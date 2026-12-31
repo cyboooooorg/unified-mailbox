@@ -264,6 +264,7 @@ describe('connectEvents', () => {
 
 	// `job` and `resync` have their own tests above.
 	it.each<EventDto>([
+		{ type: 'device_paired', device_id: 8 },
 		{ type: 'device_revoked', device_id: 7 },
 		{ type: 'settings_changed' },
 		{ type: 'tags_changed' },

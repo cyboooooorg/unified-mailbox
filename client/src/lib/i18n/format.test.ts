@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { formatDate, formatDateTime, formatNumber, formatRelative, formatSize } from './format';
+import {
+	formatDate,
+	formatDateTime,
+	formatNumber,
+	formatRelative,
+	formatSize,
+	formatTime
+} from './format';
 
 const now = new Date('2026-03-05T14:07:00Z');
 const ago = (seconds: number) => new Date(now.getTime() - seconds * 1000);
@@ -20,6 +27,12 @@ describe('format', () => {
 		const date = new Date('2026-03-05T14:07:00Z');
 		expect(formatDateTime(date, 'en', 'UTC')).toContain('2:07');
 		expect(formatDateTime(date, 'fr', 'UTC')).toContain('14:07');
+	});
+
+	it('times_of_day_follow_the_locale', () => {
+		const date = '2026-03-05T14:07:00Z';
+		expect(formatTime(date, 'en', 'UTC')).toMatch(/^2:07\sPM$/);
+		expect(formatTime(date, 'fr', 'UTC')).toBe('14:07');
 	});
 
 	it('relative_picks_the_largest_unit', () => {

@@ -199,6 +199,7 @@ fn event_schema_is_a_tagged_one_of() {
         [
             "accounts_changed",
             "classifier_budget",
+            "device_paired",
             "device_revoked",
             "job",
             "mails_changed",

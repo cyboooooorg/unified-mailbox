@@ -350,6 +350,19 @@ async fn other_device_revocation_is_forwarded() {
 }
 
 #[tokio::test]
+async fn pairing_is_forwarded() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let mut body = open(&h.router, &token).await;
+    let (other, _) = pair(&h, "Tablet").await;
+    let chunk = next_chunk(&mut body, WITHIN).await.unwrap();
+    assert_eq!(
+        data(&chunk),
+        json!({"type": "device_paired", "device_id": other})
+    );
+}
+
+#[tokio::test]
 async fn shutdown_ends_stream() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;

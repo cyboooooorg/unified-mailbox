@@ -41,8 +41,9 @@ pub trait DeviceRepository: Send + Sync {
         audit: &AuditEntry,
     ) -> Result<(), RepositoryError>;
 
-    /// In one transaction: marks the code used if it exists, is unused and
-    /// `now < expires_at`, then inserts the device and writes `audit`,
+    /// In one transaction: marks the code used if it exists, is unused,
+    /// `now < expires_at` and the device that made it, if any, is not
+    /// revoked, then inserts the device and writes `audit`,
     /// with its actor id and resource id set to the new device's id.
     /// `None`, and nothing written, otherwise.
     async fn redeem_pairing_code(
@@ -67,7 +68,8 @@ pub trait DeviceRepository: Send + Sync {
 
     /// Revokes the device and writes `audit` in one transaction, with its
     /// resource id set to the device's id and its resource label to the
-    /// device's name. `false`, and nothing written, when the device is
+    /// device's name. In the same transaction, deletes the unused pairing
+    /// codes the device made. `false`, and nothing written, when the device is
     /// unknown or already revoked.
     async fn revoke(
         &self,

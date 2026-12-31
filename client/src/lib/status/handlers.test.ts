@@ -55,6 +55,12 @@ describe('status handlers', () => {
 		expect(deps.languageSync.sync).not.toHaveBeenCalled();
 	});
 
+	it('device_paired_reloads_devices', () => {
+		const { deps, handlers } = setup();
+		handlers.onEvent({ type: 'device_paired', device_id: 7 });
+		expect(deps.deviceSync.changed).toHaveBeenCalledOnce();
+	});
+
 	it('device_revoked_reloads_devices', () => {
 		const { deps, handlers } = setup();
 		handlers.onEvent({ type: 'device_revoked', device_id: 7 });
