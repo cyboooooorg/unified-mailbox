@@ -24,5 +24,5 @@ Executed in the session, tests first. The server part is in place.
   that comes later.
 - [x] **3. `client/e2e`**: the fake server's codes; the block at 320 px and with
   text twice as large, 44 px to a finger, the copy in the three browsers.
-- [ ] **4. Documentation** in `client/README.md`, captures to the user, checks,
+- [x] **4. Documentation** in `client/README.md`, captures to the user, checks,
   reviews, the real server.
