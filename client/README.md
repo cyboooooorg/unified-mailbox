@@ -13,9 +13,9 @@ Its screens:
   see [Home](#home).
 - `/inbox`: the mails of every account in one list, newest first, with filters,
   read and unread, a selection and keyboard shortcuts; see [Inbox](#inbox).
-- `/settings`: appearance, language, accounts, tags, paired devices with this
-  one marked, and the system status (server health, event stream, running
-  jobs); see [Settings](#settings).
+- `/settings`: appearance, language, accounts, tags, the paired devices, which
+  can be revoked and paired from there, and the system status (server health,
+  event stream, running jobs); see [Settings](#settings).
 - `/settings/tag`: creates a tag, or edits or deletes one (`?key=<key>`); see
   [Tags](#tags).
 - `/settings/accounts/imap`: connects a Proton Mail (`?kind=proton`) or
@@ -149,6 +149,27 @@ of the app. Add each new component to it: `e2e/ui-csp.test.ts` uses it.
 Each part loads on its own, and a failure shows in that part only. The accounts,
 the devices, the jobs and the tags follow their events (`tags_changed` for the
 tags), and everything is loaded again at each reconnection.
+
+### Devices
+
+The section lists the current device first. "Revoke" asks before it acts,
+"Pair a device" shows a code. The
+[design](../docs/superpowers/specs/2026-12-31-devices-screen-design.md) says
+what each must tell. What matters when changing it:
+
+- The pairing code is a secret. `PairDeviceDialog.svelte` is mounted for one
+  opening only, so the code lives in that component alone and an answer that
+  comes after the dialog closed reaches nothing. Do not store it, log it, put
+  it in an address or keep the dialog mounted.
+- The dialog learns of a pairing from the list: `device_paired` reloads it, and
+  a device whose id was not there at the opening closes the dialog.
+- The code lasts `expires_at` minus the `Date` of the answer, so a browser whose
+  clock is wrong still shows it for the right time. The timer is armed again if
+  it fires early, and the clock is read again when the page becomes visible, as
+  timers sleep in a hidden tab.
+- No event says that a device was seen again: the section asks for the list
+  each minute while the page is visible.
+- Revoking the current device signs out without waiting for the event stream.
 
 ### Sorting, and the simulation badge
 
@@ -497,7 +518,8 @@ unsubscribes. `events.state` is the state of the stream: a screen that loads onl
 on connect also loads when it is already `connected`.
 
 On connect, Settings reloads health, devices, accounts, tags and jobs; `job` events add,
-update or drop a running job, `device_revoked` reloads the devices, and
+update or drop a running job, `device_paired` and `device_revoked` reload the
+devices, and
 `accounts_changed` and `sync_changed` reload the accounts (the time of the last
 sync changes without an `accounts_changed`). `src/lib/accounts/removals.ts`
 follows a removal from the `job` events, and asks `GET /jobs/{id}` when it may

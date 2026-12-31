@@ -7,6 +7,8 @@ use crate::{BudgetAlert, DeviceId, Job};
 pub enum Event {
     /// A job started, progressed or ended.
     Job(Job),
+    /// A device was paired: clients reload the device list.
+    DevicePaired(DeviceId),
     /// A device was revoked: its streams must close.
     DeviceRevoked(DeviceId),
     /// A setting changed: clients reload the settings.

@@ -85,7 +85,9 @@ impl DeviceRepository for Store {
         let mut tx = self.write().begin().await.map_err(fail)?;
         let used = sqlx::query(
             "UPDATE pairing_codes SET used_at = ? \
-             WHERE code_hash = ? AND used_at IS NULL AND expires_at > ?",
+             WHERE code_hash = ? AND used_at IS NULL AND expires_at > ? \
+             AND NOT EXISTS (SELECT 1 FROM devices \
+             WHERE id = pairing_codes.created_by AND revoked_at IS NOT NULL)",
         )
         .bind(&now)
         .bind(code_hash)
@@ -173,6 +175,12 @@ impl DeviceRepository for Store {
         let Some(name) = name else {
             return Ok(false);
         };
+        // A code it made would let it pair again.
+        sqlx::query("DELETE FROM pairing_codes WHERE created_by = ? AND used_at IS NULL")
+            .bind(id.get())
+            .execute(&mut *tx)
+            .await
+            .map_err(fail)?;
         let audit = audit.resource_id(id.get().to_string()).resource_label(name);
         insert_entry(&mut tx, &audit).await.map_err(fail)?;
         tx.commit().await.map_err(fail)?;
@@ -514,6 +522,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revoke_voids_the_codes_the_device_made() {
+        let (store, _dir) = test_store().await;
+        let maker = pair(&store, "Phone", 'a', t0()).await.id;
+        let other = pair(&store, "Tablet", 'b', t0()).await.id;
+        for (c, by) in [('C', Some(maker)), ('D', Some(other)), ('E', None)] {
+            insert_code(&store, code(c, t0(), by)).await.unwrap();
+        }
+        // Nothing was revoked: every code stays.
+        assert!(!revoke(&store, DeviceId::new(9999), t0()).await.unwrap());
+        assert!(revoke(&store, maker, t0()).await.unwrap());
+        let left: Vec<String> = sqlx::query_scalar(
+            "SELECT code_hash FROM pairing_codes WHERE used_at IS NULL ORDER BY code_hash",
+        )
+        .fetch_all(store.read())
+        .await
+        .unwrap();
+        assert_eq!(left, [hash('D'), hash('E')]);
+        let refused = redeem(&store, &hash('C'), t0(), new_device("Watch", 'c', t0())).await;
+        assert_eq!(refused.unwrap(), None);
+        for (c, token) in [('D', 'd'), ('E', 'e')] {
+            let new = new_device("Watch", token, t0());
+            assert!(redeem(&store, &hash(c), t0(), new).await.unwrap().is_some());
+        }
+    }
+
+    /// As when the request that makes it was let in just before the revocation.
+    #[tokio::test]
+    async fn a_code_stored_after_the_revocation_of_its_maker_is_refused() {
+        let (store, _dir) = test_store().await;
+        let maker = pair(&store, "Phone", 'a', t0()).await.id;
+        assert!(revoke(&store, maker, t0()).await.unwrap());
+        insert_code(&store, code('C', t0(), Some(maker)))
+            .await
+            .unwrap();
+        let refused = redeem(&store, &hash('C'), t0(), new_device("Watch", 'c', t0())).await;
+        assert_eq!(refused.unwrap(), None);
+    }
+
+    #[tokio::test]
     async fn invalid_stored_rows_are_errors() {
         let (store, _dir) = test_store().await;
         sqlx::query("INSERT INTO devices (name, token_hash, created_at) VALUES ('  ', 'x', '2026-11-26T09:00:00.000Z')")
@@ -681,8 +728,18 @@ mod tests {
     async fn failed_entry_rolls_back_the_revoke() {
         let (store, _dir) = test_store().await;
         let d = pair(&store, "Phone", 'a', t0()).await;
+        insert_code(&store, code('C', t0(), Some(d.id)))
+            .await
+            .unwrap();
         fail_audit(&store).await;
         assert!(revoke(&store, d.id, t0()).await.is_err());
         assert_eq!(store.list_active().await.unwrap(), [d]);
+        let kept: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM pairing_codes WHERE code_hash = ?")
+                .bind(hash('C'))
+                .fetch_one(store.read())
+                .await
+                .unwrap();
+        assert_eq!(kept, 1);
     }
 }

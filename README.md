@@ -69,10 +69,12 @@ opens: the appearance (light, dark or same as the device, three palettes,
 two densities, kept on each device), the language, the accounts (see
 [Accounts](#accounts)), the sorting (simulation or active, see
 [Mode](#mode)), the tags Claude sorts with (see [Tags](#tags)), the
-paired devices (this one is marked), and the system status, which
-follows the event stream. While the server only simulates, a badge says
-so on every screen. Revoking the browser's device from another one
-sends it back to the pairing page.
+paired devices, and the system status, which follows the event stream.
+The devices section lists who reaches the server and when each was last
+seen, revokes one, and shows a code to pair another (see [Pairing a
+device](#pairing-a-device)). While the server only simulates, a badge
+says so on every screen. A revoked browser goes back to the pairing
+page.
 
 ### Configuration
 
@@ -168,9 +170,13 @@ The response holds the token (`um_...`). It is shown once and stored only
 as a hash: keep it. Send it as `Authorization: Bearer <token>`.
 
 - A paired device creates the code of the next one with `POST
-  /api/v1/devices/pairing-codes`.
+  /api/v1/devices/pairing-codes`. In the web client: Settings, Devices,
+  "Pair a device", then open the same address on the other device and type
+  the code.
 - `GET /api/v1/devices` lists the devices, and `DELETE
-  /api/v1/devices/{id}` revokes one: its token stops working at once.
+  /api/v1/devices/{id}` revokes one: its token stops working at once, and
+  so do the codes it made that were not used yet. In the web client:
+  "Revoke" in Settings, Devices.
 - When every device is lost or revoked, run `pair-code` again on the
   server.
 
@@ -187,11 +193,11 @@ bearer token.
 - `GET /events` is a server-sent event stream.
 
 The stream starts with `retry: 3000`. Each event is one `data:` line
-holding JSON tagged by `type`: `job` (a job changed), `device_revoked`
-(reload the device list), `settings_changed` (reload the settings),
-`tags_changed` (reload the tags), `sync_changed` (reload
-`GET /api/v1/sync`), `accounts_changed` (reload the
-accounts), `mails_changed` (reload the lists of mails, at most once a second),
+holding JSON tagged by `type`: `job` (a job changed), `device_paired` and
+`device_revoked` (reload the device list), `settings_changed` (reload the
+settings), `tags_changed` (reload the tags), `sync_changed` (reload
+`GET /api/v1/sync`), `accounts_changed` (reload the accounts),
+`mails_changed` (reload the lists of mails, at most once a second),
 `trusted_senders_changed` (reload the trusted senders), `classifier_budget`
 (the monthly classifier budget crossed a threshold, `level` is `warning` or
 `reached`: reload `GET /api/v1/classifier/status`) or `resync` (events were

@@ -36,6 +36,11 @@ export function formatDateTime(value: Instant, language: Language, timeZone?: st
 	}).format(toDate(value));
 }
 
+/** The time of day alone: 2:32 PM, 14:32. */
+export function formatTime(value: Instant, language: Language, timeZone?: string): string {
+	return new Intl.DateTimeFormat(language, { timeStyle: 'short', timeZone }).format(toDate(value));
+}
+
 const UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
 	['year', 365 * 86400],
 	['month', 30 * 86400],
