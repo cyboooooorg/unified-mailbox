@@ -9,6 +9,7 @@
 	import { mode } from '../../lib/mode/mode.svelte';
 	import { removals } from '../../lib/accounts/removals.svelte';
 	import AccountsSection from '../../lib/settings/AccountsSection.svelte';
+	import AuditSection from '../../lib/settings/AuditSection.svelte';
 	import AppearanceSection from '../../lib/settings/AppearanceSection.svelte';
 	import DevicesSection from '../../lib/settings/DevicesSection.svelte';
 	import LanguageSection from '../../lib/settings/LanguageSection.svelte';
@@ -75,7 +76,7 @@
 		accountSync.changed();
 	}
 
-	// Coming back from the page of a tag, or from the simulation badge: the parts above
+	// Coming from the page of a tag, the simulation badge or the audit log: the parts above
 	// the section load after the scroll to the anchor, and would push it away.
 	let target: string | undefined;
 	$effect(() => {
@@ -88,7 +89,7 @@
 	});
 
 	onMount(() => {
-		target = ['tags', 'sorting'].find((id) => location.hash === `#${id}`);
+		target = ['accounts', 'tags', 'sorting'].find((id) => location.hash === `#${id}`);
 		// A stream already open connected before this page could hear it.
 		if (events.state === 'connected') onConnect();
 		return events.subscribe({ onConnect, onEvent });
@@ -106,6 +107,7 @@
 	<TagsSection {tags} />
 	<DevicesSection {devices} onreload={() => deviceSync.changed()} />
 	<SystemStatusSection {health} {healthFailed} {jobs} stream={events.state} />
+	<AuditSection />
 </main>
 
 <style>

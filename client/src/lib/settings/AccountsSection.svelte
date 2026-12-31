@@ -143,90 +143,93 @@
 	{email.slice(0, at)}<wbr />{email.slice(at)}
 {/snippet}
 
-<Section title={m.accounts_title()}>
-	{#if accounts.failed}
-		<ErrorMessage alert={false}>{m.status_unreachable()}</ErrorMessage>
-	{:else if !accounts.data}
-		<p>{m.status_loading()}</p>
-	{/if}
-	{#if accounts.data}
-		{#if kept.length + removals.length > 0}
-			<ul>
-				{#each kept as account (account.id)}
-					{@const problem = accountProblem(account)}
-					<li>
-						<div class="text">
-							<strong>{@render address(account.email)}</strong>
-							<span>{accountSummary(account, now)}</span>
-						</div>
-						<div class="more">
-							<Menu
-								label={m.accounts_actions({ email: account.email })}
-								icon={Ellipsis}
-								items={actions(account)}
-							/>
-						</div>
-						{#if problem}
-							<div class="problem">
-								<ErrorMessage alert={false}>{problem}</ErrorMessage>
-								{#if account.status === 'needs_reconnect'}
-									<Button
-										aria-label={m.accounts_reconnect_label({ email: account.email })}
-										disabled={busy}
-										onclick={() => reconnect(account)}
-									>
-										{m.accounts_reconnect()}
-									</Button>
-								{/if}
+<!-- The audit log links here. -->
+<div id="accounts">
+	<Section title={m.accounts_title()}>
+		{#if accounts.failed}
+			<ErrorMessage alert={false}>{m.status_unreachable()}</ErrorMessage>
+		{:else if !accounts.data}
+			<p>{m.status_loading()}</p>
+		{/if}
+		{#if accounts.data}
+			{#if kept.length + removals.length > 0}
+				<ul>
+					{#each kept as account (account.id)}
+						{@const problem = accountProblem(account)}
+						<li>
+							<div class="text">
+								<strong>{@render address(account.email)}</strong>
+								<span>{accountSummary(account, now)}</span>
 							</div>
-						{/if}
-					</li>
-				{/each}
-				{#each removals as removal (removal.jobId)}
-					<li>
-						<div class="text">
-							<strong>
-								{#if removal.email}
-									{@render address(removal.email)}
-								{:else}
-									{m.accounts_removing_unnamed()}
-								{/if}
-							</strong>
-							{#if !removal.failed}
-								<span>
-									{removal.total === null
-										? m.accounts_removing()
-										: m.accounts_removing_progress({
-												done: formatNumber(removal.done, locale.current),
-												total: formatNumber(removal.total, locale.current)
-											})}
-								</span>
-							{/if}
-						</div>
-						{#if removal.failed}
 							<div class="more">
-								<IconButton
-									label={m.accounts_dismiss()}
-									icon={X}
-									onclick={() => ondismiss(removal.jobId)}
+								<Menu
+									label={m.accounts_actions({ email: account.email })}
+									icon={Ellipsis}
+									items={actions(account)}
 								/>
 							</div>
-							<div class="problem">
-								<ErrorMessage>{m.accounts_removal_failed()}</ErrorMessage>
+							{#if problem}
+								<div class="problem">
+									<ErrorMessage alert={false}>{problem}</ErrorMessage>
+									{#if account.status === 'needs_reconnect'}
+										<Button
+											aria-label={m.accounts_reconnect_label({ email: account.email })}
+											disabled={busy}
+											onclick={() => reconnect(account)}
+										>
+											{m.accounts_reconnect()}
+										</Button>
+									{/if}
+								</div>
+							{/if}
+						</li>
+					{/each}
+					{#each removals as removal (removal.jobId)}
+						<li>
+							<div class="text">
+								<strong>
+									{#if removal.email}
+										{@render address(removal.email)}
+									{:else}
+										{m.accounts_removing_unnamed()}
+									{/if}
+								</strong>
+								{#if !removal.failed}
+									<span>
+										{removal.total === null
+											? m.accounts_removing()
+											: m.accounts_removing_progress({
+													done: formatNumber(removal.done, locale.current),
+													total: formatNumber(removal.total, locale.current)
+												})}
+									</span>
+								{/if}
 							</div>
-						{/if}
-					</li>
-				{/each}
-			</ul>
-		{:else}
-			<p>{m.accounts_none()}</p>
+							{#if removal.failed}
+								<div class="more">
+									<IconButton
+										label={m.accounts_dismiss()}
+										icon={X}
+										onclick={() => ondismiss(removal.jobId)}
+									/>
+								</div>
+								<div class="problem">
+									<ErrorMessage>{m.accounts_removal_failed()}</ErrorMessage>
+								</div>
+							{/if}
+						</li>
+					{/each}
+				</ul>
+			{:else}
+				<p>{m.accounts_none()}</p>
+			{/if}
+			{#if error}
+				<ErrorMessage>{error}</ErrorMessage>
+			{/if}
+			<div class="connect"><Menu label={m.accounts_connect()} items={providers} /></div>
 		{/if}
-		{#if error}
-			<ErrorMessage>{error}</ErrorMessage>
-		{/if}
-		<div class="connect"><Menu label={m.accounts_connect()} items={providers} /></div>
-	{/if}
-</Section>
+	</Section>
+</div>
 
 <Dialog
 	bind:open={removing}
