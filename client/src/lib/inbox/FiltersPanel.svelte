@@ -16,6 +16,7 @@
 		START,
 		STATES,
 		STATISTICS,
+		typedDay,
 		withState,
 		type Filters,
 		type Folder,
@@ -83,18 +84,11 @@
 		if (choice === 'any' || choice === 'custom') set({ period: null });
 		else set({ period: { last: choice } });
 	}
-	/**
-	 * A browser says `change` at each digit of a year being typed (0002, 0020…): a date that
-	 * makes no sense yet waits for the field to be left, and is dropped if it still does not.
-	 */
 	function setDay(end: 'from' | 'to', input: HTMLInputElement, left: boolean) {
-		const day = input.value;
-		if (day === (chosen[end] ?? '')) return;
-		const period = { ...chosen, [end]: day || null };
-		const plausible = day === '' ? left : day >= '1970';
-		const ordered = !period.from || !period.to || period.from <= period.to;
-		if (!plausible || (!ordered && !left)) {
-			if (left) input.value = chosen[end] ?? '';
+		const period = typedDay(chosen, end, input.value, left);
+		if (period === 'same' || period === 'wait') return;
+		if (period === 'revert') {
+			input.value = chosen[end] ?? '';
 			return;
 		}
 		choosing = true;

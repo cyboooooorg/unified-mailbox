@@ -16,6 +16,8 @@ Its screens:
 - `/settings`: appearance, language, accounts, tags, the paired devices, which
   can be revoked and paired from there, and the system status (server health,
   event stream, running jobs); see [Settings](#settings).
+- `/settings/audit`: the audit log, who changed what, by day; see
+  [Audit log](#audit-log).
 - `/settings/tag`: creates a tag, or edits or deletes one (`?key=<key>`); see
   [Tags](#tags).
 - `/settings/accounts/imap`: connects a Proton Mail (`?kind=proton`) or
@@ -60,7 +62,8 @@ Run from `client/`:
 - `src/routes/`: the screens (`+layout.svelte` holds the sign-in redirects, the
   navigation, the event stream and the messages, `pair/` the pairing page,
   `inbox/` the list of mails, `statistics/` the statistics, `settings/` the settings and the IMAP form,
-  `accounts/oauth/` the end of a consent, `settings/tag/` the page of a tag).
+  `accounts/oauth/` the end of a consent, `settings/tag/` the page of a tag,
+  `settings/audit/` the audit log).
 - `src/lib/ui/`: the tokens, the base styles and the components.
 - `src/lib/theme/`: typed access to `static/theme.js`.
 - `src/lib/nav/`: the navigation, and the title of the tab with its unread count.
@@ -68,6 +71,8 @@ Run from `client/`:
   sentence and the warnings may say, the screen.
 - `src/lib/statistics/`: the filters of each number of Statistics, what loads them,
   the chart, the section about Claude.
+- `src/lib/audit/`: the filters of the audit log and their address, its pages
+  and new entries, the words of an entry, its row.
 - `src/lib/accounts/`: starts a consent, follows the removals to their end,
   the rules of the IMAP form.
 - `src/lib/inbox/`: the filters and their address, the list and how it follows
@@ -210,6 +215,33 @@ the page holds. What matters when changing it:
   for spam it looks in the inbox, the archive and the junk, which leaves the
   folders out; for any other tag it looks everywhere but the junk (and the sent
   mails). The list may then hold fewer mails than the count.
+
+### Audit log
+
+The last section of Settings leads to `/settings/audit`. The
+[design](../docs/superpowers/specs/2026-12-31-audit-log-screen-design.md) says
+what it shows. What matters when changing it:
+
+- **Sentences.** `SENTENCES` in `src/lib/audit/sentence.ts` has one per resource
+  and action: an action added to the contract fails `npm run check` until it has
+  its entry. A new one also goes in the table of `sentence.test.ts`. What the
+  client does not know (a code, a field, a detail) shows as it is.
+- **The address** holds the choice of who and the filters
+  (`src/lib/audit/address.ts`), and is replaced, never added to the history.
+
+  | Parameter    | Values                                                      |
+  | ------------ | ----------------------------------------------------------- |
+  | `who`        | `claude`, `mailboxes`, `server`, `all`; absent for the user |
+  | `q`          | a text of 200 characters at most                            |
+  | `resource`   | a resource of the contract                                  |
+  | `account`    | an account id                                               |
+  | `from`, `to` | days such as `2026-12-24`, both included                    |
+
+- **Show more** is one button, marked `aria-disabled` while it loads, so that it
+  keeps the focus.
+- **New entries.** No event says that the log grew: any event, a new connection
+  or the return to the page reads the newest page again, once per 800 ms
+  (`src/lib/audit/log.svelte.ts`).
 
 ## Home
 

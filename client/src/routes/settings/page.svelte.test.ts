@@ -314,7 +314,8 @@ it('has its sections in the order of the design', async () => {
 		'Sorting',
 		'Tags',
 		'Devices',
-		'System status'
+		'System status',
+		'Audit log'
 	]);
 });
 
@@ -335,14 +336,17 @@ describe('the anchor of a section', () => {
 		history.replaceState(history.state, '', address);
 	});
 
-	it.each(['tags', 'sorting'])(
+	it.each(['accounts', 'tags', 'sorting'])(
 		'is scrolled to once all has loaded, and only then: %s',
 		async (id) => {
 			history.replaceState(history.state, '', `#${id}`);
 			const screen = await connected();
 			await expect.element(screen.getByText('Voyages')).toBeVisible();
 			await vi.waitFor(() => expect(scrolled).toHaveBeenCalledOnce());
-			expect((scrolled.mock.contexts[0] as Element).id).toBe(id);
+			const section = scrolled.mock.contexts[0] as Element;
+			expect(section.id).toBe(id);
+			const titles = { accounts: 'Accounts', tags: 'Tags', sorting: 'Sorting' };
+			expect(section.querySelector('h2')?.textContent).toBe(titles[id as keyof typeof titles]);
 			answers['/api/v1/tags'] = [{ ...tag, name: 'Journeys' }];
 			const [{ onEvent }] = mocks.connectEvents.mock.calls[0] as [EventStreamOptions];
 			onEvent({ type: 'tags_changed' });

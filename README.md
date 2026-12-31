@@ -1381,7 +1381,8 @@ pattern is set in `TRUSTED_SENDERS`). Every change sends a
 
 Every change made through the API or the command line is recorded: who
 made it, what it touched, and the values before and after. Entries hold
-codes and values, never a sentence; the client translates them.
+codes and values, never a sentence; the client translates them, and the web
+client shows them under Settings, Audit log.
 `GET /api/v1/audit` (bearer token) lists them, newest first, a page at a
 time. It is the first paginated list of the API, and its convention is
 the one to follow: `limit` (1 to 500, 50 by default) sets the page size,

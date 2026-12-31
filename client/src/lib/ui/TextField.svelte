@@ -3,14 +3,16 @@
 
 	interface Props extends Omit<HTMLInputAttributes, 'value' | 'class' | 'style'> {
 		label: string;
+		/** For a field whose placeholder says what it takes: the label is only read. */
+		hideLabel?: boolean;
 		value: string;
 	}
 
-	let { label, value = $bindable(), ...input }: Props = $props();
+	let { label, hideLabel = false, value = $bindable(), ...input }: Props = $props();
 </script>
 
 <label>
-	{label}
+	<span class:hidden={hideLabel}>{label}</span>
 	<input {...input} bind:value />
 </label>
 
@@ -19,6 +21,14 @@
 		display: grid;
 		gap: 0.375rem;
 		font-weight: 600;
+	}
+	.hidden {
+		position: absolute;
+		overflow: hidden;
+		width: 1px;
+		height: 1px;
+		clip-path: inset(50%);
+		white-space: nowrap;
 	}
 	input {
 		width: 100%;
