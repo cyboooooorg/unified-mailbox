@@ -40,7 +40,9 @@
 		// The user may take the focus elsewhere meanwhile, and keeps it. Once the button is
 		// gone, it is the dialog around, if any, that moves the focus.
 		let taken = false;
-		const moved = () => (taken ||= button.isConnected && document.activeElement !== button);
+		const moved = () => {
+			if (button.isConnected) taken = document.activeElement !== button;
+		};
 		document.addEventListener('focusin', moved);
 		await log.more();
 		await tick();

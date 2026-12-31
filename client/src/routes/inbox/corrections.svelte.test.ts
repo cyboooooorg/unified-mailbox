@@ -53,6 +53,8 @@ let refused: boolean;
 let broken: 'before' | 'applied' | null;
 /** What the server says of a mail beside its row. */
 let detail: Partial<Schemas['MailDetailDto']>;
+/** What the audit log has about the open mail. */
+let logged: Schemas['AuditEntryDto'][];
 /** Each correction asked for, in order. */
 let sent: unknown[];
 /** The corrections wait here while it is an array. */
@@ -122,6 +124,7 @@ beforeEach(async () => {
 	refused = false;
 	broken = null;
 	detail = {};
+	logged = [];
 	sent = [];
 	held = null;
 	mocks.goto.mockReset().mockImplementation(app.navigate);
@@ -141,7 +144,7 @@ beforeEach(async () => {
 			if (path === '/api/v1/accounts') return { accounts: [], connectable: [] };
 			if (path === '/api/v1/tags') return tags;
 			if (path === '/api/v1/folders') return folders;
-			if (path === '/api/v1/audit') return { items: [], next_before: null };
+			if (path === '/api/v1/audit') return { items: logged, next_before: null };
 			if (path === '/api/v1/mails/{id}/conversation')
 				return conversationOf(mails, options!.params!.path.id);
 			if (path === '/api/v1/mails/{id}') {
@@ -1146,11 +1149,32 @@ describe('the history of the open mail', () => {
 			.map(([, options]) => options!.params!.query);
 
 	it('opens from the menu, then gives the focus back to it', async () => {
+		const get = mocks.get.getMockImplementation()!;
+		mocks.get.mockImplementation((path: string, options?: Asked) =>
+			path === '/api/v1/tags'
+				? Promise.resolve(answer([...tags, { ...tags[0], key: 'rent', name: 'Invented name' }]))
+				: (get(path, options) as unknown)
+		);
+		logged = [
+			{
+				id: 1,
+				at: '2026-01-05T09:00:00Z',
+				actor: { kind: 'claude', id: null, label: null, detail: null },
+				resource: { kind: 'mail', id: '999', label: 'Invented' },
+				account_id: 1,
+				action: 'classified',
+				changes: { category: [null, 'rent'] },
+				details: null
+			}
+		];
 		await reading(999);
 		await more(reader());
 		await item('See the history').click();
 		await expect.element(dialog).toBeVisible();
 		expect(queries()).toEqual([{ resource: 'mail', resource_id: '999', limit: 50 }]);
+		await expect
+			.element(dialog.getByRole('button', { name: /Claude sorted this mail/ }))
+			.toMatchTextContent('Invented name');
 		await dialog.getByRole('button', { name: 'Close' }).click();
 		await expect.element(dialog).not.toBeInTheDocument();
 		await expect.element(reader().getByRole('button', { name: 'More actions' })).toHaveFocus();

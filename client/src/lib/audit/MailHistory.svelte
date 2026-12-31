@@ -63,7 +63,8 @@
 <style>
 	.history {
 		position: relative;
-		max-height: 60vh;
+		/* On a phone on its side, what is left beside the title and the button. */
+		max-height: min(60dvh, 100dvh - 12rem);
 		/* The highlight of a row goes a little past its text. */
 		margin-inline: -0.5rem;
 		padding-inline: 0.5rem;

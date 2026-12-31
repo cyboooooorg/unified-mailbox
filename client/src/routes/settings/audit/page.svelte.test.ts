@@ -226,6 +226,24 @@ describe('the audit log', () => {
 		await expect.element(field).toHaveFocus();
 	});
 
+	it('goes to the first new entry when the user left the button and came back', async () => {
+		size = 2;
+		const { row, button, field } = await open();
+		await expect.element(row('Second')).toBeVisible();
+		let answered!: () => void;
+		mocks.get.mockImplementationOnce((path: string, options: Options) => {
+			const given = answer(path, options);
+			return new Promise((done) => (answered = () => done(given)));
+		});
+		const more = button('Show more').element() as HTMLElement;
+		more.focus();
+		await userEvent.keyboard('{Enter}');
+		(field.element() as HTMLElement).focus();
+		more.focus();
+		answered();
+		await expect.element(row('First')).toHaveFocus();
+	});
+
 	it('offers to try again when the log cannot be read', async () => {
 		failing = true;
 		const { row, button, screen } = await open();
@@ -326,6 +344,16 @@ describe('the audit log', () => {
 		const { screen } = await open();
 		await expect.element(screen.getByRole('heading', { name: 'Today' })).toBeVisible();
 		await vi.advanceTimersByTimeAsync(60_000);
+		await expect.element(screen.getByRole('heading', { name: 'Yesterday' })).toBeVisible();
+	});
+
+	it('moves the headings on at the return to the page', async () => {
+		vi.useFakeTimers({ now: new Date(2026, 0, 5, 23, 59, 30), toFake: ['Date'] });
+		log = [entry(1, 'Late')];
+		const { screen } = await open();
+		await expect.element(screen.getByRole('heading', { name: 'Today' })).toBeVisible();
+		vi.setSystemTime(new Date(2026, 0, 6, 8));
+		document.dispatchEvent(new Event('visibilitychange'));
 		await expect.element(screen.getByRole('heading', { name: 'Yesterday' })).toBeVisible();
 	});
 

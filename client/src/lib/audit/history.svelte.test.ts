@@ -80,9 +80,10 @@ describe('the history of one mail', () => {
 		expect(mocks.get.mock.calls[0][0]).toBe('/api/v1/audit');
 		expect(asked).toEqual([{ resource: 'mail', resource_id: '42', limit: 50 }]);
 		await expect.element(dialog.getByRole('heading', { name: 'Today', level: 3 })).toBeVisible();
+		await expect.element(status).toHaveTextContent('3 entries shown');
 	});
 
-	it('names neither the mail nor its account, and leads nowhere', async () => {
+	it('does not name the mail, and leads nowhere', async () => {
 		log = [
 			entry(1, {
 				action: 'classified',
@@ -112,6 +113,17 @@ describe('the history of one mail', () => {
 		await new Promise((done) => setTimeout(done, 100));
 		await expect.element(row(1)).toHaveFocus();
 		expect(asked.at(-1)).toEqual({ resource: 'mail', resource_id: '42', limit: 50, before: 2 });
+	});
+
+	it('keeps the focus on its button while older entries remain', async () => {
+		size = 1;
+		await open();
+		await expect.element(row(3)).toBeVisible();
+		(button('Show more').element() as HTMLElement).focus();
+		await userEvent.keyboard('{Enter}');
+		await expect.element(row(2)).toBeVisible();
+		await new Promise((done) => setTimeout(done, 100));
+		await expect.element(button('Show more')).toHaveFocus();
 	});
 
 	it.each([
@@ -162,13 +174,17 @@ describe('the history of one mail', () => {
 		expect(asked).toHaveLength(2);
 	});
 
-	it('keeps its button in sight under a long list, on a small phone', async () => {
-		await browser.viewport(360, 560);
+	it.each([
+		[360, 560],
+		[560, 320],
+		[740, 320]
+	])('keeps its button in sight under a long list, at %s x %s', async (width, height) => {
+		await browser.viewport(width, height);
 		log = Array.from({ length: 40 }, (_, at) => entry(40 - at));
 		await open();
 		await expect.element(row(40)).toBeVisible();
 		const { bottom } = button('Close').element().getBoundingClientRect();
-		expect(bottom).toBeLessThanOrEqual(560);
+		expect(bottom).toBeLessThanOrEqual(height);
 		expect(row(40).element().getBoundingClientRect().top).toBeGreaterThan(0);
 		const box = dialog.element();
 		expect(box.scrollHeight).toBe(box.clientHeight);
