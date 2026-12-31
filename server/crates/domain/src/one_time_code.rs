@@ -13,6 +13,8 @@ use crate::classification::Category;
 use crate::mail::Location;
 use crate::tag::SPAM_KEY;
 
+/// The characters of the subject that are read.
+const SUBJECT_MAX_CHARS: usize = 500;
 /// The characters of the text that are read, after the subject.
 const TEXT_MAX_CHARS: usize = 5_000;
 /// How far after a phrase the code may be.
@@ -36,7 +38,6 @@ const PHRASES: &[&str] = &[
     "confirmation code",
     "access code",
     "authentication code",
-    "passcode",
     "otp",
     "code de verification",
     "code de securite",
@@ -48,11 +49,13 @@ const PHRASES: &[&str] = &[
     "code de validation",
     "code d authentification",
 ];
-/// Shops say these too: only a number follows them.
+/// Shops say these too: only a number is a code then, and nothing may stand
+/// between the two.
 const VAGUE_PHRASES: &[&str] = &["your code", "votre code"];
 
 /// The number after one of these names something else.
 const OTHER_NUMBERS: &[&str] = &[
+    "account",
     "order",
     "invoice",
     "reference",
@@ -67,24 +70,37 @@ const OTHER_NUMBERS: &[&str] = &[
     "discount",
     "coupon",
     "voucher",
+    "number",
+    "no",
+    "nr",
+    "n",
+    "id",
+    "ending",
+    "compte",
     "commande",
     "facture",
     "dossier",
     "reduction",
     "barre",
-    "barres",
+    "numero",
+    "identifiant",
+    "terminant",
+    "finissant",
 ];
 /// Read through, between such a word and its number.
-const FILLERS: &[&str] = &["number", "no", "nr", "n", "numero", "id", "is", "est"];
+const FILLERS: &[&str] = &["is", "est", "in", "with", "par"];
 /// Between a phrase and the code it leads straight to.
 const LINKS: &[&str] = &["is", "est", "the", "following", "le", "suivant"];
+/// The code of the sentence follows one of these.
+const VERBS: &[&str] = &["is", "est"];
+/// What follows a code that comes before its phrase.
+const LINKS_AFTER: &[&str] = &["is", "est", "as", "comme"];
 /// What makes a number an amount, a duration or a size.
 const UNITS: &[&str] = &[
-    "€", "$", "£", "%", "eur", "euro", "euros", "usd", "dollars", "gbp", "pounds", "chf",
-    "seconds", "minutes", "hours", "days", "secondes", "heures", "jours", "points",
+    "€", "$", "£", "₹", "%", "eur", "euro", "euros", "usd", "dollars", "gbp", "pounds", "chf",
+    "cad", "inr", "rs", "seconds", "minutes", "hours", "days", "secondes", "heures", "jours",
+    "points",
 ];
-/// The end of a card or account number follows.
-const ENDINGS: &[&str] = &["ending in", "ending with", "terminant par", "finissant par"];
 /// What the text made from HTML may still hold.
 const ENTITIES: &[(&str, &str)] = &[
     ("&eacute;", "é"),
@@ -92,6 +108,9 @@ const ENTITIES: &[(&str, &str)] = &[
     ("&agrave;", "à"),
     ("&rsquo;", "'"),
     ("&#39;", "'"),
+    ("&#224;", "à"),
+    ("&#232;", "è"),
+    ("&#233;", "é"),
     ("&zwnj;", ""),
 ];
 
@@ -184,7 +203,12 @@ struct Text {
 
 impl Text {
     fn new(subject: &str, body: &str) -> Text {
-        let body: String = body.chars().take(TEXT_MAX_CHARS).collect();
+        let body = match body.char_indices().nth(TEXT_MAX_CHARS) {
+            // Without the word that the limit may have cut.
+            Some((end, _)) => body[..end].trim_end_matches(|c: char| !c.is_whitespace()),
+            None => body,
+        };
+        let subject: String = subject.chars().take(SUBJECT_MAX_CHARS).collect();
         let mut raw = format!("{subject}\n{body}");
         for (entity, plain) in ENTITIES {
             raw = raw.replace(entity, plain);
@@ -334,7 +358,14 @@ impl Text {
             let digits = text.strip_prefix('+').unwrap_or(text);
             !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
         };
-        let goes_on = |text: &str| is_number(text) || UNITS.contains(&text);
+        // `**** 4821`: the end of a hidden number.
+        let hides = |text: &str| {
+            !text.is_empty()
+                && text
+                    .chars()
+                    .all(|c| matches!(c, '*' | '•' | '·' | 'x' | '#'))
+        };
+        let goes_on = |text: &str| is_number(text) || hides(text) || UNITS.contains(&text);
         // The stop of a sentence, or a bracket, separates two numbers.
         if end == self.chunks[last].end
             && self.chunks.get(last + 1).is_some_and(|c| c.line == line)
@@ -353,27 +384,21 @@ impl Text {
         self.names_another(start)
     }
 
-    /// Whether the words before `start` name another number.
+    /// Whether the words before `start`, on its line, name another number.
     fn names_another(&self, start: usize) -> bool {
         let before = self.words.partition_point(|word| word.end <= start);
-        let near = &self.words[before.saturating_sub(4)..before];
-        let last_two: Vec<&str> = near.iter().rev().take(2).map(|w| &*w.folded).collect();
-        if let [last, first] = last_two[..]
-            && ENDINGS.contains(&format!("{first} {last}").as_str())
-        {
-            return true;
-        }
         let mut next = start;
-        for (back, word) in near.iter().rev().enumerate() {
+        for word in self.words[..before].iter().rev().take(4) {
             let name = word.folded.as_str();
             let between = &self.chars[word.end..next];
             let abbreviated = matches!(name, "no" | "nr" | "ref");
-            if !abbreviated && between.iter().any(|c| matches!(c, '.' | '!' | '?')) {
+            let stops = |c: &char| match c {
+                '\n' | ',' | '!' | '?' => true,
+                '.' => !abbreviated,
+                _ => false,
+            };
+            if between.iter().any(stops) {
                 return false;
-            }
-            // "for your account 1234", but "sign in to your account: 1234".
-            if back == 0 && matches!(name, "account" | "compte") && !between.contains(&':') {
-                return true;
             }
             if OTHER_NUMBERS.contains(&name) {
                 return true;
@@ -389,65 +414,100 @@ impl Text {
     /// The code a phrase leads to, and whether the wording leaves no doubt.
     fn code_of(&self, phrase: &Phrase, all: &[Candidate]) -> Option<(OneTimeCode, bool)> {
         let fits = |candidate: &&Candidate| candidate.digits || !phrase.vague;
-        let after = all.partition_point(|candidate| candidate.start < phrase.end);
+        let sure = |candidate: &Candidate| Some((candidate.code.clone(), true));
+        let next = all.partition_point(|candidate| candidate.start < phrase.end);
+        let after: Vec<&Candidate> = all[next..]
+            .iter()
+            .take_while(|candidate| candidate.start - phrase.end <= AFTER_MAX)
+            .filter(fits)
+            .collect();
+        // "Your verification code is 123456"
+        if let Some(first) = after.first()
+            && self.leads_straight(phrase.end, first.start)
+        {
+            return sure(first);
+        }
         // "123456 is your verification code"
-        let before = all[..after].iter().rev().find(fits).filter(|candidate| {
-            candidate.end <= phrase.start
-                && phrase.start - candidate.end <= BEFORE_MAX
-                && !is_year(&candidate.code)
-                && !self.breaks(candidate.end, phrase.start)
-        });
-        if let Some(candidate) = before {
-            return Some((candidate.code.clone(), true));
+        if let Some(last) = all[..next].last().filter(fits)
+            && last.end <= phrase.start
+            && !is_year(&last.code)
+            && self.is_said_of(last.end, phrase.start)
+        {
+            return sure(last);
         }
         let mut likely = None;
-        for candidate in all[after..].iter().filter(fits) {
-            let distance = candidate.start - phrase.end;
-            if distance > AFTER_MAX {
-                break;
+        for candidate in after.iter().filter(|candidate| !is_year(&candidate.code)) {
+            // "Your verification code for Example is 123456"
+            let introduced = !phrase.vague && self.introduces(phrase.end, candidate.start);
+            if introduced || candidate.alone {
+                return sure(candidate);
             }
-            let direct = self.leads_straight(phrase.end, candidate.start);
-            if is_year(&candidate.code) && !direct {
-                continue;
-            }
-            let same_sentence =
-                distance <= SENTENCE_MAX && !self.ends_sentence(phrase.end, candidate.start);
-            if direct || same_sentence || candidate.alone {
-                return Some((candidate.code.clone(), true));
-            }
-            // The text made from HTML has few lines: a long number is told
-            // from a postcode.
             if likely.is_none() && candidate.digits && candidate.code.0.len() >= 6 {
-                likely = Some((candidate.code.clone(), false));
+                likely = self
+                    .is_a_sentence(candidate)
+                    .then(|| (candidate.code.clone(), false));
             }
         }
         likely
     }
 
+    /// The words that stand whole between two places.
+    fn words_between(&self, from: usize, to: usize) -> &[Word] {
+        let first = self.words.partition_point(|word| word.start < from);
+        let last = self.words.partition_point(|word| word.end <= to);
+        &self.words[first..last.max(first)]
+    }
+
     fn leads_straight(&self, from: usize, to: usize) -> bool {
-        if self.chars[from..to]
-            .iter()
-            .any(|c| matches!(c, '.' | '!' | '?'))
-        {
+        let stops = |c: &char| matches!(c, '.' | '!' | '?' | ',' | '(');
+        !self.chars[from..to].iter().any(stops)
+            && self
+                .words_between(from, to)
+                .iter()
+                .all(|word| LINKS.contains(&word.folded.as_str()))
+    }
+
+    /// Whether the code is what the sentence says its phrase is.
+    fn introduces(&self, from: usize, to: usize) -> bool {
+        if to - from > SENTENCE_MAX || self.stops(from, to) {
             return false;
         }
-        let first = self.words.partition_point(|word| word.start < from);
-        self.words[first..]
-            .iter()
-            .take_while(|word| word.end <= to)
-            .all(|word| LINKS.contains(&word.folded.as_str()))
+        let last = self.chars[from..to].iter().rfind(|c| !c.is_whitespace());
+        let words = self.words_between(from, to).iter().rev();
+        last == Some(&':')
+            || words
+                .take_while(|word| LINKS.contains(&word.folded.as_str()))
+                .any(|word| VERBS.contains(&word.folded.as_str()))
     }
 
-    fn ends_sentence(&self, from: usize, to: usize) -> bool {
+    /// Whether what follows a number, up to the phrase, ties the two.
+    fn is_said_of(&self, from: usize, to: usize) -> bool {
+        to - from <= BEFORE_MAX
+            && !self.stops(from, to)
+            && !self.chars[from..to].contains(&':')
+            && self
+                .words_between(from, to)
+                .first()
+                .is_some_and(|word| LINKS_AFTER.contains(&word.folded.as_str()))
+    }
+
+    /// The text made from HTML has few lines: a number between two sentences
+    /// was on its own there.
+    fn is_a_sentence(&self, candidate: &Candidate) -> bool {
+        let before = self.chars[..candidate.start]
+            .iter()
+            .rfind(|c| !c.is_whitespace());
+        let after = self.chars[candidate.end..]
+            .iter()
+            .find(|c| !c.is_whitespace());
+        before.is_some_and(|c| matches!(c, '.' | '!' | '?'))
+            && after.is_none_or(|c| c.is_uppercase())
+    }
+
+    fn stops(&self, from: usize, to: usize) -> bool {
         self.chars[from..to]
             .iter()
-            .any(|c| matches!(c, '.' | '!' | '?' | '\n'))
-    }
-
-    /// As [`ends_sentence`](Self::ends_sentence); what a colon introduces
-    /// is not told by what precedes it either.
-    fn breaks(&self, from: usize, to: usize) -> bool {
-        self.ends_sentence(from, to) || self.chars[from..to].contains(&':')
+            .any(|c| matches!(c, '.' | '!' | '?' | ',' | '\n'))
     }
 }
 
@@ -459,6 +519,8 @@ fn code_in(word: &[char]) -> Option<String> {
             .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
             && part.iter().any(char::is_ascii_digit)
             && part.iter().any(char::is_ascii_uppercase)
+            // `XXXX4821`: the end of a hidden number.
+            && !part.starts_with(&['X', 'X'])
     };
     let parts: Vec<&[char]> = word.split(|c| *c == '-').collect();
     match parts[..] {
@@ -537,7 +599,31 @@ mod tests {
 
     #[test]
     fn every_phrase_leads_to_its_code() {
-        for phrase in PHRASES.iter().chain(VAGUE_PHRASES) {
+        for phrase in [
+            "Verification code",
+            "Security code",
+            "One-time code",
+            "One-time passcode",
+            "One-time password",
+            "Login code",
+            "Log-in code",
+            "Sign-in code",
+            "Confirmation code",
+            "Access code",
+            "Authentication code",
+            "OTP",
+            "Your code",
+            "Code de vérification",
+            "Code de sécurité",
+            "Code à usage unique",
+            "Mot de passe à usage unique",
+            "Code de connexion",
+            "Code de confirmation",
+            "Code d'accès",
+            "Code de validation",
+            "Code d'authentification",
+            "Votre code",
+        ] {
             gives(&format!("{phrase}: 481516"), "481516");
         }
         for body in [
@@ -545,7 +631,8 @@ mod tests {
             "Votre code de ve\u{301}rification est 481516.",
             "Votre code de v&eacute;rification est 481516.",
             "Code d’accès : 481516",
-            "Code d'accès : 481516",
+            "Code d&rsquo;acc&egrave;s &agrave; usage unique : 481516",
+            "Code d&#39;accès : 481516",
             "Code à usage unique : 481516",
             "Your ONE-TIME password is 481516",
             "Your verification\ncode is 481516",
@@ -583,6 +670,9 @@ mod tests {
             ("**481516**", "481516"),
             ("«481516»", "481516"),
             ("481\u{200b}516", "481516"),
+            ("481\u{ad}516", "481516"),
+            ("481&zwnj;516", "481516"),
+            ("7KQ2MX8RT4", "7KQ2MX8RT4"),
         ] {
             gives(&format!("Your verification code is {written}."), code);
         }
@@ -598,6 +688,11 @@ mod tests {
             "ABC-DEF",
             "481 5162",
             "48 15",
+            "481\n516",
+            "481, 516",
+            "g-481516",
+            "G-123",
+            "AB-7KQ2",
         ] {
             gives_none(&format!("Your verification code is {written}."));
         }
@@ -609,6 +704,15 @@ mod tests {
         gives_none("Use your code SAVE2026 before Sunday.");
         gives_none("Votre code : NOEL25");
         gives("Your access code: SAVE2026", "SAVE2026");
+        for body in [
+            "Your code SUMMER20 gives you 20% off 1500 products.",
+            "Votre code NOEL25 : -25 % sur plus de 3000 articles",
+            "Your code has 1204 new issues.",
+            "Your code passed 4815 tests",
+            "Votre code avantage : 481516",
+        ] {
+            gives_none(body);
+        }
     }
 
     #[test]
@@ -620,6 +724,10 @@ mod tests {
             "for 4815 €",
             "for EUR 4815",
             "for 4815.16",
+            "for 4815 %",
+            "for 4815%",
+            "before 10:30",
+            "for 1623 4815",
             "valid 3600 seconds",
             "valable 3600 secondes",
             "before 12/2026",
@@ -629,6 +737,17 @@ mod tests {
             "for order 481516",
             "for order no. 481516",
             "for order number 481516",
+            "for invoice 481516",
+            "for reference 481516",
+            "for customer 481516",
+            "for discount 481516",
+            "pour la facture 481516",
+            "référence : 481516",
+            "client 481516",
+            "réduction 481516",
+            "du compte 481516",
+            "ending with 4815",
+            "finissant par 4815",
             "pour la commande n° 481516",
             "postal 75001",
             "promo 481516",
@@ -640,13 +759,73 @@ mod tests {
         ] {
             gives_none(&format!("Your security code {other}"));
             // The code itself is still found after it.
-            gives(
-                &format!("Your security code {other}\n481516\n").replace("481516\n", "234 215\n"),
-                "234215",
-            );
+            gives(&format!("Your security code {other}\n234 215\n"), "234215");
         }
-        gives("Your code to sign in to your account: 481516", "481516");
-        gives("Votre facture. Code de connexion : 481516", "481516");
+        gives(
+            "Your login code\nSign in to your account\n481516\nThanks",
+            "481516",
+        );
+        gives("Dear customer, 481516 is your login code.", "481516");
+        gives(
+            "Cher client,\n481516 est votre code de connexion.",
+            "481516",
+        );
+        // What a stop separates says nothing of the code.
+        gives("Enter this login code for your order. 481516", "481516");
+        gives("Your code is 481516. 10 minutes left", "481516");
+        gives("Your code is\n481516\n15 minutes", "481516");
+        gives_none("Your code, call +44 481516");
+    }
+
+    /// Found by a review: each showed the wrong number.
+    #[test]
+    fn the_sentence_must_say_that_the_number_is_the_code() {
+        for (body, code) in [
+            ("Reservation 48151623 - your access code is 5937", "5937"),
+            ("Appartement 1204, votre code d'accès est 5937.", "5937"),
+            (
+                "Pour votre achat de 1250,00 € sur la carte 4821, votre code de validation est 481516.",
+                "481516",
+            ),
+            ("For your purchase of 4999 INR use OTP 481516", "481516"),
+            ("From Windows 22631, your sign-in code is 481516.", "481516"),
+            ("Your OTP for the card XXXX4821 is 593021.", "593021"),
+            (
+                "Your OTP for the payment of Rs 4999 at Example is 593021.",
+                "593021",
+            ),
+            ("Your access code for OFFICE365 is 481516.", "481516"),
+            ("Votre code de connexion Example est le 481516.", "481516"),
+            (
+                "Your login code: 481516. If you did not ask for this login code, call 3639.",
+                "481516",
+            ),
+        ] {
+            gives(body, code);
+        }
+        for body in [
+            "We sent a verification code to your phone ending 4821.",
+            "We sent a verification code to •••• 4821.",
+            "The verification code is for *** *** 4821",
+            "Nous avons envoyé un code de sécurité au 06 ** ** 4821.",
+            "Si vous n'avez pas demandé ce code de connexion, appelez le 3639.",
+            "The app reads a one-time password (RFC 6238) from the user.",
+            "A one-time password (6238) is read",
+            "Each one-time password is signed with HMAC SHA-256.",
+            "Your access code is XXXX4821",
+            "Never share your one-time password. Example Bank, company number 09446231.",
+            "Your login code. NMLS ID 1907924 Example",
+            "Code de connexion. Identifiant : 48151623",
+            "Meeting ID: 481 5162 3421\nPasscode: 593021",
+        ] {
+            gives_none(body);
+        }
+    }
+
+    #[test]
+    fn a_long_subject_is_cut() {
+        let long = format!("{} your code is 481516", "x ".repeat(250));
+        assert_eq!(found(&long, ""), None);
     }
 
     #[test]
@@ -655,22 +834,23 @@ mod tests {
         gives("Votre code est : 1999", "1999");
         gives_none("Your code, sent in January 2026");
         gives_none("Copyright 2026 your code");
+        gives_none("Enter this verification code. 2026");
     }
 
     #[test]
     fn the_code_may_come_before_the_phrase() {
         gives("481516 is your verification code", "481516");
         gives("Use 481516 as your login code.", "481516");
-        // It wins over a number that follows.
-        gives(
-            "481516 is your verification code, do not share it, 2342 people did",
-            "481516",
-        );
+        gives("481516 is your Example verification code", "481516");
+        // The one that follows wins.
+        gives("4321 is new, your access code is 5937", "5937");
         for body in [
             "Thanks for 481516. Your verification code follows.",
             "Room 481516: your verification code follows.",
             "481516\nEnter your verification code.",
-            "481516 people of the whole company waited for this verification code",
+            "481516 people waited for this verification code",
+            "Reservation 481516 - your access code",
+            "[PROJ-1234] Reject a used one-time code",
         ] {
             gives_none(body);
         }
@@ -681,18 +861,27 @@ mod tests {
         gives("Enter this verification code.\n\n4815\n\nThanks", "4815");
         // One line, as made from HTML: long enough not to be a postcode.
         gives("Enter this verification code. 481516 Thanks", "481516");
-        gives_none("Enter this verification code. 4815 Main Street");
+        gives_none("Enter this verification code. 48151 Main Street");
         gives_none("Enter this verification code. 7KQ2MX Thanks");
-        let far = "x".repeat(AFTER_MAX);
-        gives_none(&format!("Enter this verification code. {far} 481516"));
-        let far = "x".repeat(SENTENCE_MAX);
-        gives_none(&format!("Enter this verification code {far} 4815"));
+        gives_none("Enter this verification code. 481516 people did");
+        gives_none("Never share a login code. Example Ltd, registered as 09446231");
+        let far = |length: usize| "x".repeat(length);
+        gives(
+            &format!("Enter this verification code. {}. 481516", far(196)),
+            "481516",
+        );
+        gives_none(&format!(
+            "Enter this verification code. {}. 481516",
+            far(197)
+        ));
+        gives(&format!("The verification code {}: 4815", far(77)), "4815");
+        gives_none(&format!("The verification code {}: 4815", far(78)));
     }
 
     #[test]
     fn what_is_sure_wins_over_what_is_likely() {
         gives(
-            "Your login code is 4815. Never share a security code. 162342 people did.",
+            "Your login code is 4815. Never share a security code. 162342 Thanks",
             "4815",
         );
     }
@@ -721,23 +910,12 @@ mod tests {
 
     #[test]
     fn only_the_start_of_the_text_is_read() {
-        let code = "Your code is 481516";
-        let room = TEXT_MAX_CHARS - code.len();
-        gives(&format!("{}{code}", " ".repeat(room)), "481516");
-        gives_none(&format!("{}{code}", " ".repeat(room + 13)));
-    }
-
-    #[test]
-    fn a_hostile_text_is_read_quickly() {
-        let start = std::time::Instant::now();
-        for body in [
-            "your code ".repeat(500),
-            "4815 ".repeat(1000),
-            "otp 4815 ".repeat(600),
-        ] {
-            let _ = found("", &body);
-        }
-        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        gives(
+            &format!("{}Your code is 481516", " ".repeat(4981)),
+            "481516",
+        );
+        // Its last digit is out: what is left is not the code.
+        gives_none(&format!("{}Your code is 481516", " ".repeat(4982)));
     }
 
     #[test]

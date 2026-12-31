@@ -1433,10 +1433,7 @@ export interface components {
             /** @description The 80 % alert was raised this month. */
             warned: boolean;
         };
-        /**
-         * @description A sign-in or verification code found in a mail. No `Debug`: the code is
-         *     a secret.
-         */
+        /** @description A sign-in or verification code found in a mail. */
         CodeDto: {
             /** Format: int64 */
             account_id: number;

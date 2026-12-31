@@ -23,6 +23,7 @@ use super::resume::{ResumeError, ResumePendingAction, Resumed};
 use super::runtime::AccountGuard;
 use crate::Deps;
 use crate::accounts::{AccountCredentialsSink, MarkForReconnect};
+use crate::codes::ReadCodes;
 use crate::jobs::Progress;
 use crate::mails::apply::ends_pass;
 use crate::mails::{
@@ -649,6 +650,9 @@ impl SyncAccount {
                 settled: Vec::new(),
                 left: inbox.listing.items.iter().map(|m| m.id.clone()).collect(),
             });
+        if let Some(inbox) = inbox.as_ref().filter(|inbox| inbox.complete) {
+            deps.codes.keep_listed(id, inbox.since, &inbox.left);
+        }
         for folder_listing in listed {
             if pass.end.is_some() || pass.cut {
                 break;
@@ -1025,9 +1029,15 @@ impl SyncAccount {
         } else if deps.classifier.paused_until().is_some()
             && policy.ask_window(folder) > TimeDelta::zero()
         {
-            // Nothing is fetched while the classifier is paused: the
+            // Nothing is processed while the classifier is paused: the
             // listing does not tell an old mail from a recent one. A
             // folder with no ask window asks about no mail: it goes on.
+            // Only a one-time code cannot wait.
+            if folder == SyncFolder::Inbox {
+                ReadCodes::new(deps.clone())
+                    .execute(id, provider, &batch, stop)
+                    .await;
+            }
             Tally {
                 deferred: batch.len() as u64,
                 ..Tally::default()
@@ -2117,13 +2127,14 @@ pub(crate) mod tests {
     // The classifier's pause.
 
     #[tokio::test]
-    async fn paused_classifier_fetches_nothing_and_defers() {
+    async fn paused_classifier_processes_nothing_and_defers() {
         let f = fixture();
         f.add("m1", Location::Inbox, t0() - days(1));
         f.add("m2", Location::Inbox, t0() - days(40));
         f.pause_classifier().await;
         let report = f.pass().await;
-        assert_eq!(f.fetches(), 0);
+        // The newest, for a code: it is too old for one.
+        assert_eq!(f.fetches(), 1);
         assert_eq!(report.deferred, 2);
         assert!(!report.backlog);
         assert_eq!(
@@ -2132,6 +2143,71 @@ pub(crate) mod tests {
         );
         assert_eq!(f.state.state(f.id(), SyncFolder::Inbox).days, 0);
         assert_eq!(f.state.state(f.id(), SyncFolder::Junk).retry_from, None);
+    }
+
+    fn codes(f: &Fixture) -> Vec<String> {
+        let live = f.deps.codes.live(&[f.id()].into(), f.deps.clock.now());
+        live.iter().map(|c| c.code.as_str().to_owned()).collect()
+    }
+
+    fn with_code(f: &Fixture, id: &str, code: u32, received_at: DateTime<Utc>) {
+        let mut mail = mail(id, Location::Inbox, received_at);
+        mail.body = format!("Your code is {code}.");
+        f.provider.insert(mail);
+    }
+
+    #[tokio::test]
+    async fn a_code_shows_while_the_classifier_is_paused() {
+        let f = fixture();
+        let minutes = TimeDelta::minutes;
+        with_code(&f, "m1", 481_516, t0() - minutes(1));
+        f.add("m2", Location::Inbox, t0() - minutes(2));
+        with_code(&f, "m3", 1623, t0() - minutes(3));
+        with_code(&f, "old", 4242, t0() - minutes(20));
+        with_code(&f, "older", 4343, t0() - minutes(30));
+        f.pause_classifier().await;
+        assert_eq!(f.pass().await.deferred, 5);
+        assert_eq!(codes(&f), ["481516", "1623"]);
+        assert!(f.stored().is_empty());
+        // Up to the first that is too old.
+        assert_eq!(f.fetches(), 4);
+        // Each is read once; a new one is read.
+        f.pass().await;
+        assert_eq!(f.fetches(), 4);
+        with_code(&f, "m0", 9090, t0());
+        f.pass().await;
+        assert_eq!(f.fetches(), 5);
+        assert_eq!(codes(&f), ["9090", "481516", "1623"]);
+    }
+
+    #[tokio::test]
+    async fn a_mail_thrown_away_during_the_pause_takes_its_code_along() {
+        let f = fixture();
+        with_code(&f, "m1", 481_516, t0());
+        f.pause_classifier().await;
+        f.pass().await;
+        assert_eq!(codes(&f), ["481516"]);
+        f.provider.set_box_location("m1", Location::Trash);
+        f.pass().await;
+        assert!(codes(&f).is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_the_inbox_is_read_for_codes_and_ten_mails_at_most() {
+        let f = fixture();
+        f.add("junk", Location::Junk, t0());
+        for n in 0..12 {
+            with_code(
+                &f,
+                &format!("m{n}"),
+                5000 + n,
+                t0() - TimeDelta::seconds(n.into()),
+            );
+        }
+        f.pause_classifier().await;
+        f.pass().await;
+        assert_eq!(codes(&f).len(), 10);
+        assert_eq!(f.fetches(), 10);
     }
 
     #[tokio::test]

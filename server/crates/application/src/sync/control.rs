@@ -410,6 +410,10 @@ mod tests {
         WatchMails::new(f.deps.clone()).execute();
         assert_eq!((pace(0), pace(89)), (WATCHED_INTERVAL, WATCHED_INTERVAL));
         assert_eq!(pace(90), usual);
+        // Said again.
+        f.clock.advance(TimeDelta::seconds(60));
+        WatchMails::new(f.deps.clone()).execute();
+        assert_eq!((pace(149), pace(150)), (WATCHED_INTERVAL, usual));
         // Never slower than what is set.
         let faster = std::time::Duration::from_secs(5);
         assert_eq!(f.deps.sync.pace(faster, t0()), faster);

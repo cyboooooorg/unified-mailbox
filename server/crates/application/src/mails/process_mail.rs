@@ -2,9 +2,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, ActionOrigin, ActionStatus, Actor, AiOutcome, Category, DecisionInput, Event,
-    Location, MailId, PlannedAction, ProviderMailId, SystemTask, Tag, TagKey, decide,
-    muted_thread_move,
+    AccountId, ActionOrigin, ActionStatus, Actor, AiOutcome, Category, DecisionInput, Location,
+    MailId, PlannedAction, ProviderMailId, SystemTask, Tag, TagKey, decide, muted_thread_move,
 };
 use ports::{
     ActionResult, Inserted, MailProvider, MailProviderError, NewMail, RecordError, RepositoryError,
@@ -14,6 +13,7 @@ use tracing::warn;
 use super::apply::{Subject, apply_action, location_entry, postpone, unless_muted};
 use super::judge::{Judged, Judgment, classified_entry, classify_request, judge, stored_usage};
 use crate::Deps;
+use crate::codes::offer_code;
 use crate::senders::{SenderStanding, Standing};
 use crate::settings::{EffectiveLanguage, EffectiveMode};
 
@@ -126,9 +126,7 @@ impl ProcessMail {
             .await
             .map_err(ProcessError::Provider)?;
         // Before Claude, who may be slow, paused or out of budget.
-        if deps.codes.offer(&fetched, deps.clock.now()) {
-            deps.events.publish(Event::CodesChanged);
-        }
+        offer_code(deps, &fetched);
         let tags = deps.tags.list().await.map_err(ProcessError::Storage)?;
         let language = EffectiveLanguage::new(deps.clone())
             .execute()
@@ -432,7 +430,7 @@ mod tests {
     use chrono::{TimeDelta, TimeZone};
     use domain::{
         AuditAction, AuditEntry, AuditValue, Budget, Classification, ClassifierEngine, Cost,
-        EmailAddress, Mode, Month, NoAnswer, Priority, Resource, Review, SpamConfidence,
+        EmailAddress, Event, Mode, Month, NoAnswer, Priority, Resource, Review, SpamConfidence,
         SpamPolicy,
     };
     use ports::{
@@ -1488,6 +1486,15 @@ mod tests {
         let f = fixture_for(mail, Mode::Active, Budget::Unlimited);
         f.classifier.push(answer("work", 0));
         let _moving = f.deps.sync.moving(AccountId::new(1), key);
+        assert_eq!(f.run().await, Processed::AlreadyKnown);
+        assert_eq!(codes(&f), []);
+    }
+
+    #[tokio::test]
+    async fn a_mail_stored_by_another_run_leaves_no_code_without_a_mail() {
+        let f = with_a_code();
+        f.mails.already_known_on_insert();
+        f.classifier.push(answer("work", 0));
         assert_eq!(f.run().await, Processed::AlreadyKnown);
         assert_eq!(codes(&f), []);
     }

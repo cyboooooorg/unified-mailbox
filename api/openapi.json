@@ -5688,7 +5688,7 @@
       },
       "CodeDto": {
         "type": "object",
-        "description": "A sign-in or verification code found in a mail. No `Debug`: the code is\na secret.",
+        "description": "A sign-in or verification code found in a mail.",
         "required": [
           "code",
           "account_id",

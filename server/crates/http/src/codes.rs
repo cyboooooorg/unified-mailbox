@@ -13,8 +13,8 @@ use crate::auth::CurrentDevice;
 use crate::error::{ApiError, ErrorBody};
 use crate::state::AppState;
 
-/// A sign-in or verification code found in a mail. No `Debug`: the code is
-/// a secret.
+// No `Debug`: the code is a secret.
+/// A sign-in or verification code found in a mail.
 #[derive(Serialize, ToSchema)]
 pub struct CodeDto {
     /// As it is to be typed: digits, or capitals and digits with an

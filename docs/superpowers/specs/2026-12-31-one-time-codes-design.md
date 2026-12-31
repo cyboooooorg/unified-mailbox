@@ -41,23 +41,30 @@ A mail gives a code when all of these hold, at the moment the sync reads it:
 - it was received less than 15 minutes ago;
 - the rules below find one code.
 
+While Claude is paused, the sync processes no mail, but it still reads the
+newest of the inbox for their codes: ten a pass at most, each once, up to the
+first that is too old.
+
 Dry-run changes nothing here: nothing is done in the mailbox.
 
 ## Finding the code
 
 A pure function of `domain`, `one_time_code(subject, body)`. It reads the
-subject, then the first 5,000 characters of the text.
+first 500 characters of the subject, then the first 5,000 of the text.
 
 1. **A phrase says that there is a code**, in English or French, whatever the
-   case, the accents and the kind of apostrophe: "verification code", "security
-   code", "one-time code", "one-time password", "login code", "sign-in code",
-   "confirmation code", "access code", "authentication code", "passcode",
-   "OTP", "your code"; "code de vérification", "code de sécurité", "code à
-   usage unique", "code de connexion", "code de confirmation", "code d'accès",
-   "code de validation", "code d'authentification", "votre code". Without one,
-   there is no code. After "your code" and "votre code", which shops write too
-   ("your code SAVE2026"), only digits are a code. The list is one constant: a
-   language is added there.
+   case, the accents and the kind of apostrophe:
+   - "verification code", "security code", "one-time code", "one-time passcode",
+     "one-time password", "login code", "log-in code", "sign-in code",
+     "confirmation code", "access code", "authentication code", "OTP";
+   - "code de vérification", "code de sécurité", "code à usage unique", "mot de
+     passe à usage unique", "code de connexion", "code de confirmation", "code
+     d'accès", "code de validation", "code d'authentification";
+   - "your code" and "votre code". Shops write them too ("your code SAVE2026"):
+     only digits are a code then, and nothing may stand between the two.
+
+   Without one, there is no code. The lists are constants: a language is added
+   there. "Passcode" alone is left out: a meeting has one.
 2. **Candidates** are whole words, bounded by neither a letter nor a digit:
    - 4 to 8 digits, or two groups of 3 or 4 digits split by one space or one
      hyphen (`123 456`);
@@ -67,17 +74,25 @@ subject, then the first 5,000 characters of the text.
      such groups of 3 to 5 split by a hyphen, kept as written.
 3. **Left out**: what is part of an address (web or mail), an amount or a
    percentage, a date or an hour, a phone number, a number longer than the
-   above, a year (1900 to 2099) unless the phrase leads straight to it ("your
-   code is 2026"), and what follows a word that names another number (order,
-   invoice, reference, customer, postal, promo, discount; commande, facture,
-   référence, client, postal, promo, réduction).
-4. **The choice**, for each phrase:
-   - the candidate that ends in the 40 characters before it, in the same
-     sentence ("123456 is your verification code");
-   - else the first one after it, that it leads straight to ("your code is"), in
-     the same sentence within 80 characters, or alone on its line within 200;
-   - else, unsure, a number of 6 digits or more within 200 characters: the text
-     made from HTML has few lines, and a shorter one may be a postcode.
+   above, the end of a hidden number (`**** 4821`, `XXXX4821`), a year (1900 to
+   2099) unless the phrase leads straight to it ("your code is 2026"), and what
+   follows, on its line, a word that names another number: number, no., ID,
+   order, invoice, reference, customer, account, ticket, case, postal, zip,
+   promo, discount, coupon, voucher, "ending in"; numéro, identifiant, commande,
+   facture, référence, client, compte, dossier, réduction, barre, "terminant
+   par".
+4. **The choice**. The sentence must say that the number is the code: being near
+   is not enough, as an amount or the end of a card number often is nearer. For
+   each phrase, the first of these:
+   - the candidate it leads straight to: "your login code is 123456", "login
+     code: 123456";
+   - the one before it, tied to it: "123456 is your verification code", "use
+     123456 as your login code";
+   - the one its sentence introduces, within 80 characters: "your login code for
+     Example is 123456";
+   - one alone on its line, within 200 characters;
+   - else, unsure, 6 digits or more between two sentences, within 200
+     characters: the text made from HTML has few lines.
 
    A sure code wins over an unsure one. When two remain, there is none.
 
@@ -93,14 +108,17 @@ wait for Claude are read again at the next pass, and so are their codes.
 
 - A code leaves 15 minutes after its mail was received. A mail dated in the
   future counts from the moment it was read.
+- Until its mail is stored, a code leaves when a whole listing of the inbox no
+  longer has the mail.
 - Once its mail is stored, the code follows it: it no longer shows when the mail
   is flagged as phishing or tagged `spam`, or is in the junk or the trash. An
   archived mail keeps its code.
 - Removing the account removes its codes.
 - At most 20 are kept, the newest.
 
-A code is never written in a log, an error or the audit log; the type that holds
-it hides it in its `Debug`.
+A code found is never written in a log or an error; the type that holds it hides
+it in its `Debug`. The mail itself is kept like any other, its subject in the
+audit log included.
 
 ## API
 
@@ -134,8 +152,8 @@ Above the warnings, one block for each code:
 
 - the code, large, on the highlighter (`--hl`), split in two when it has 6 or 8
   digits;
-- the sender's name (the address when there is none, "(unknown sender)" when it
-  is unreadable) and the hour;
+- the sender's name, always with the domain of the address, and the hour: DMARC
+  proves the address, not the name;
 - a "Copy" button, which says "Copied". When the browser refuses, the code is
   selected instead;
 - the block's text opens the mail, once it has an id.

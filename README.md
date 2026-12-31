@@ -667,7 +667,8 @@ the last 15 minutes. Rules find them in English and French mails as soon as the
 server reads them, without waiting for Claude: only in the inbox, only when the
 sender passed DMARC, and not when the mail leads to several codes. A code whose
 mail turns out to be spam or phishing, or goes to the trash, is no longer
-listed. Codes are kept in memory only, and never logged.
+listed. The list is kept in memory only; the mails themselves are stored, their
+subject and text included, as any other.
 
 Every change of the status sends a `sync_changed` event. The sync polls:
 the providers' push notifications are not used yet. What changed in the

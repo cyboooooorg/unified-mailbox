@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -25,6 +25,9 @@ pub struct ReceivedCode {
     pub mail: Option<MailId>,
 }
 
+/// How many mails read for their code only are remembered.
+const READ_KEPT: usize = 500;
+
 struct Kept {
     provider_id: ProviderMailId,
     received: ReceivedCode,
@@ -32,15 +35,19 @@ struct Kept {
 
 /// The codes of the process, the newest first. A restart forgets them.
 #[derive(Default)]
-pub struct ReceivedCodes(Mutex<Vec<Kept>>);
+pub struct ReceivedCodes {
+    kept: Mutex<Vec<Kept>>,
+    /// The mails read for their code while Claude was paused.
+    read: Mutex<VecDeque<(AccountId, ProviderMailId)>>,
+}
 
 impl ReceivedCodes {
     /// Keeps the code of a mail just read, if it is one to show. Returns
     /// whether it is new.
     ///
     /// Only for a mail of the inbox whose sender passed DMARC: a stranger
-    /// could otherwise write under the name of the site the user is
-    /// waiting for.
+    /// could otherwise write from the address of the site the user is
+    /// waiting for. The name beside the address proves nothing.
     pub fn offer(&self, mail: &FetchedMail, now: DateTime<Utc>) -> bool {
         let meta = &mail.meta;
         let received_at = meta.received_at.min(now);
@@ -89,6 +96,37 @@ impl ReceivedCodes {
             .retain(|k| k.received.mail.is_some() || !k.is(account, provider_id));
     }
 
+    /// Drops the codes whose mail left the inbox before it was stored:
+    /// `listed` is the whole of the inbox since `since`.
+    pub(crate) fn keep_listed(
+        &self,
+        account: AccountId,
+        since: DateTime<Utc>,
+        listed: &[ProviderMailId],
+    ) {
+        self.lock().retain(|k| {
+            k.received.mail.is_some()
+                || k.received.account != account
+                || k.received.received_at < since
+                || listed.contains(&k.provider_id)
+        });
+    }
+
+    /// The mail was read for its code: once is enough.
+    pub(crate) fn read(&self, account: AccountId, provider_id: ProviderMailId) {
+        let mut read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+        read.push_back((account, provider_id));
+        if read.len() > READ_KEPT {
+            read.pop_front();
+        }
+    }
+
+    pub(crate) fn was_read(&self, account: AccountId, provider_id: &ProviderMailId) -> bool {
+        let read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+        read.iter()
+            .any(|(of, id)| *of == account && id == provider_id)
+    }
+
     /// The codes that still work, of these accounts, the newest first.
     pub(crate) fn live(
         &self,
@@ -110,7 +148,7 @@ impl ReceivedCodes {
     }
 
     fn lock(&self) -> MutexGuard<'_, Vec<Kept>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -233,10 +271,34 @@ mod tests {
     }
 
     #[test]
+    fn a_mail_that_left_the_inbox_before_it_was_stored_loses_its_code() {
+        let all = ReceivedCodes::default();
+        let ago = |minutes| now() - TimeDelta::minutes(minutes);
+        for (id, code, minutes) in [
+            ("gone", 1111, 1),
+            ("here", 2222, 2),
+            ("stored", 3333, 3),
+            ("before", 4444, 9),
+        ] {
+            all.offer(&mail(id, code, ago(minutes)), now());
+        }
+        let mut other = mail("other", 5555, ago(1));
+        other.meta.account = AccountId::new(2);
+        all.offer(&other, now());
+        all.stored(a(), &pid("stored"), MailId::new(7));
+        all.keep_listed(a(), ago(5), &[pid("here")]);
+        assert_eq!(codes(&all, now()), ["2222", "3333", "4444"]);
+        assert_eq!(
+            all.live(&HashSet::from([AccountId::new(2)]), now()).len(),
+            1
+        );
+    }
+
+    #[test]
     fn the_newest_come_first_and_the_oldest_leave() {
         let all = ReceivedCodes::default();
         let at = |seconds: i64| now() - TimeDelta::seconds(seconds);
-        for n in 0..=(CODES_MAX as u32) {
+        for n in (0..=(CODES_MAX as u32)).rev() {
             all.offer(&mail(&format!("m{n}"), 5000 + n, at(i64::from(n))), now());
         }
         let shown = codes(&all, now());

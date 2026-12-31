@@ -2,7 +2,10 @@ mod common;
 
 use chrono::TimeDelta;
 use common::{Harness, at, html_mailbox, json, send, send_auth};
-use domain::{AccountId, EmailAddress, Location, MailId, ProviderMailId};
+use domain::{
+    AccountId, Actor, AuditAction, AuditEntry, Category, EmailAddress, Location, MailId,
+    ProviderMailId, Resource, SystemTask, TagKey,
+};
 use ports::{AccountRepository, FetchedMail};
 use serde_json::json;
 
@@ -78,8 +81,36 @@ async fn a_stored_mail_decides_whether_its_code_shows() {
     h.mail_queries
         .edit_detail(id, |detail| detail.mail.location = Location::Archive);
     assert_eq!(items(&h, &token).await[0]["code"], "481516");
-    h.mail_queries
-        .edit_detail(id, |detail| detail.mail.is_phishing = true);
+    for location in [Location::Junk, Location::Trash] {
+        h.mail_queries
+            .edit_detail(id, |detail| detail.mail.location = location);
+        assert_eq!(items(&h, &token).await, json!([]));
+    }
+    h.mail_queries.edit_detail(id, |detail| {
+        detail.mail.location = Location::Inbox;
+        detail.mail.category = Some(Category::Tag(TagKey::from_stored("spam").unwrap()));
+    });
+    assert_eq!(items(&h, &token).await, json!([]));
+    h.mail_queries.edit_detail(id, |detail| {
+        detail.mail.category = None;
+        detail.mail.is_phishing = true;
+    });
+    assert_eq!(items(&h, &token).await, json!([]));
+}
+
+#[tokio::test]
+async fn an_account_being_removed_shows_no_code() {
+    let (h, account, _, token) = with_a_code().await;
+    let audit = AuditEntry::new(
+        at(0),
+        &Actor::system(SystemTask::Sync),
+        Resource::Account,
+        AuditAction::Removed,
+    );
+    h.accounts
+        .begin_removal(account, at(0), audit)
+        .await
+        .unwrap();
     assert_eq!(items(&h, &token).await, json!([]));
 }
 
