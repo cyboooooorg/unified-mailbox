@@ -200,20 +200,23 @@ After the mails that need attention, two parts, absent when empty:
 
 - `GET /conversations` takes the parameters of `GET /mails`. The filters
   choose the mails; the conversations are made of the mails chosen.
-- An item has `mail`, the newest mail chosen, as `MailDto`; `ids`, all the
-  mails chosen; and, over the whole conversation except the trash, `count`,
-  `unread` and `participants`: the last three names in order of first
-  appearance, and whether the user wrote.
-- The order is that of `mail`, newest first, with the cursor of the list.
-  `total` counts conversations.
+- An item has `mails`, all the mails chosen, newest first, as `MailDto`: what an
+  action does depends on the state of each one. It also has an `id` that names
+  the conversation, and, over the whole conversation, `count`, `participants`
+  (the last three names in order of first appearance) and `user_wrote`. The
+  trash is left out of these, except the mails chosen.
+- The order is that of the first of `mails`, newest first, with the cursor of
+  the list. `total` counts conversations.
 - A button "Group by conversation" in the bar of the list, off at first and
   remembered on the device.
-- A row shows the participants and the number of mails when there are several,
-  and is bold when one is unread.
-- **An action on a row applies to `ids`, the mails that the view chose.** In
+- A row shows its newest mail, with the participants and the number of mails
+  when there are several. It is bold when one of the mails chosen is unread: an
+  unread mail in the junk, which the row cannot mark, does not count.
+- **An action on a row applies to `mails`, those that the view chose.** In
   the inbox, archiving a conversation archives its mails of the inbox. The
   message says how many mails; undoing returns each to where it was.
-- An action from the open mail applies to that mail only.
+- An action from the open mail applies to that mail only. When it leaves, the
+  next mail of its conversation takes its place in the list.
 
 ## Differences from Mailbot
 
@@ -239,7 +242,7 @@ After the mails that need attention, two parts, absent when empty:
   queries, which must not read every mail from the table; the bounds of the
   settings.
 - Thread: order, trash, sent mails, no thread id, more than 100 mails.
-- Grouped list: pages without a repeated or missing conversation; `ids` against
+- Grouped list: pages without a repeated or missing conversation; `mails` against
   the filters; a conversation half in the junk.
 - Client: the exclusive states, the scope of "Waiting", the operators, each
   case of the sentence of Home, settling and undoing from the three places, the

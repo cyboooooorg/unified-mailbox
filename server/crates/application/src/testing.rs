@@ -445,6 +445,7 @@ pub struct InMemoryMailQueries {
     queries: Mutex<Vec<ports::MailListQuery>>,
     details: Mutex<Vec<ports::MailDetail>>,
     details_fail: std::sync::atomic::AtomicBool,
+    grouped: Mutex<ports::ConversationListPage>,
     conversations: Mutex<Vec<(MailId, ports::Conversation)>>,
     window: Mutex<Option<domain::FollowUpWindow>>,
 }
@@ -457,6 +458,11 @@ impl InMemoryMailQueries {
     /// The page every later `list` returns.
     pub fn set_page(&self, page: ports::MailListPage) {
         *self.page.lock().unwrap() = page;
+    }
+
+    /// The page every later `conversations` returns.
+    pub fn set_grouped(&self, page: ports::ConversationListPage) {
+        *self.grouped.lock().unwrap() = page;
     }
 
     /// What every later `counts` returns.
@@ -527,6 +533,16 @@ impl ports::MailQueries for InMemoryMailQueries {
         self.queries.lock().unwrap().push(query.clone());
         *self.window.lock().unwrap() = Some(*window);
         Ok(self.page.lock().unwrap().clone())
+    }
+
+    async fn conversations(
+        &self,
+        query: &ports::MailListQuery,
+        window: &domain::FollowUpWindow,
+    ) -> Result<ports::ConversationListPage, RepositoryError> {
+        self.queries.lock().unwrap().push(query.clone());
+        *self.window.lock().unwrap() = Some(*window);
+        Ok(self.grouped.lock().unwrap().clone())
     }
 
     async fn counts(

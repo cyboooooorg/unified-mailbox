@@ -985,6 +985,14 @@ need the bearer token, except the two under `/mail-views` and
   newest first, 50 mails at a time (`limit`, up to 200). Pass `next_before`
   as `before` to get the next page: a mail that arrives meanwhile shifts
   nothing.
+- `GET /conversations` takes the same parameters and groups these mails, 50
+  conversations at a time: `{"items": [{"id": 31, "mails": […], "count": 4,
+  "participants": ["Alice", "Bob"], "user_wrote": true}], "total": 8,
+  "next_before": "…"}`. `mails` holds the mails of the conversation that match,
+  newest first, as `GET /mails` gives them; the order and the next page follow
+  the first one. `count`, `participants` (the last three who wrote) and
+  `user_wrote` are about the whole conversation but the trash. `total` counts
+  conversations.
 - `GET /mails/counts` takes the same filters and returns how many mails match,
   in all and by tag: `{"total": 5, "tags": [{"tag": "work", "count": 3},
   {"tag": null, "count": 2}]}`. `null` is the mails without a tag.

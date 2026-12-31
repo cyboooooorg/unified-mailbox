@@ -104,6 +104,7 @@ fn contract_is_user_facing() {
             r#"get /api/v1/attachments/download "download_attachment""#,
             r#"get /api/v1/audit "list_audit""#,
             r#"get /api/v1/classifier/status "get_classifier_status""#,
+            r#"get /api/v1/conversations "list_conversations""#,
             r#"get /api/v1/devices "list_devices""#,
             r#"get /api/v1/events "stream_events""#,
             r#"get /api/v1/folders "list_mail_folders""#,

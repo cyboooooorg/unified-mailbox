@@ -7,11 +7,12 @@ use application::{
     ConnectWithPassword, CorrectTag, CountMails, CountSenders, CreatePairingCode, CreateTag,
     DeleteTag, Deps, DeviceIsActive, EffectiveMode, FinishConnect, FlagPhishing, GetConversation,
     GetJob, GetLanguage, GetMail, LeaveOut, ListAccounts, ListActiveJobs, ListAttachments,
-    ListAudit, ListDevices, ListMailFolders, ListMails, ListTags, ListTrustedSenders, LockMail,
-    LockManyMails, MarkManyRead, MarkRead, MoveMails, MuteConversation, OpenMailView, PairDevice,
-    PrepareAttachment, ReadAttachment, ReadMailImage, ReadMailView, ReconnectWithPassword,
-    RemoveAccount, RemoveTrustedSender, RevokeDevice, SetHistory, SetLanguage, SetMode,
-    SettleMails, StartConnect, StartReconnect, SubscribeEvents, UndoMove, UpdateTag,
+    ListAudit, ListConversations, ListDevices, ListMailFolders, ListMails, ListTags,
+    ListTrustedSenders, LockMail, LockManyMails, MarkManyRead, MarkRead, MoveMails,
+    MuteConversation, OpenMailView, PairDevice, PrepareAttachment, ReadAttachment, ReadMailImage,
+    ReadMailView, ReconnectWithPassword, RemoveAccount, RemoveTrustedSender, RevokeDevice,
+    SetHistory, SetLanguage, SetMode, SettleMails, StartConnect, StartReconnect, SubscribeEvents,
+    UndoMove, UpdateTag,
 };
 
 /// The use cases the routes call, built once in `app`.
@@ -36,6 +37,7 @@ pub struct AppState {
     pub delete_tag: Arc<DeleteTag>,
     pub list_audit: Arc<ListAudit>,
     pub list_mails: Arc<ListMails>,
+    pub list_conversations: Arc<ListConversations>,
     pub count_mails: Arc<CountMails>,
     pub count_senders: Arc<CountSenders>,
     pub get_mail: Arc<GetMail>,
@@ -104,6 +106,7 @@ impl AppState {
             delete_tag: Arc::new(DeleteTag::new(deps.clone())),
             list_audit: Arc::new(ListAudit::new(deps.clone())),
             list_mails: Arc::new(ListMails::new(deps.clone())),
+            list_conversations: Arc::new(ListConversations::new(deps.clone())),
             count_mails: Arc::new(CountMails::new(deps.clone())),
             count_senders: Arc::new(CountSenders::new(deps.clone())),
             get_mail: Arc::new(GetMail::new(deps.clone())),

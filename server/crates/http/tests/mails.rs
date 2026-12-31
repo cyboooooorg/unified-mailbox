@@ -4,13 +4,15 @@ use application::testing::FakeMailProvider;
 use common::{Harness, at, harness, json, one_mail, pair, send, send_auth, send_with};
 use domain::{AccountId, Category, EmailAddress, FolderPath, Location, MailId, SearchText, TagKey};
 use ports::{
-    Conversation, MailCounts, MailDetail, MailFolder, MailListPage, MailListQuery, MailPosition,
-    MailProviderError, MailSummary, SenderCount, TagCount, TagFilter,
+    Conversation, ConversationListPage, ConversationSummary, MailCounts, MailDetail, MailFolder,
+    MailListPage, MailListQuery, MailPosition, MailProviderError, MailSummary, SenderCount,
+    TagCount, TagFilter,
 };
 use serde_json::json;
 use std::sync::Arc;
 
 const MAILS: &str = "/api/v1/mails";
+const CONVERSATIONS: &str = "/api/v1/conversations";
 const COUNTS: &str = "/api/v1/mails/counts";
 const SENDERS: &str = "/api/v1/mails/senders";
 const FOLDERS: &str = "/api/v1/folders";
@@ -536,6 +538,60 @@ async fn a_conversation_gives_its_mails_as_the_list_does_and_how_many_there_are(
         let res = send_auth(&h.router, "GET", &uri, &token).await;
         assert_eq!(res.status(), 404, "{id}");
         assert_eq!(json(res).await["error"]["code"], "not_found", "{id}");
+    }
+}
+
+#[tokio::test]
+async fn the_grouped_list_takes_the_filters_of_the_list_and_gives_its_mails() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let position = MailPosition {
+        received_at: "2026-12-08T09:00:00Z".parse().unwrap(),
+        id: MailId::new(7),
+    };
+    h.mail_queries.set_page(MailListPage {
+        items: vec![summary()],
+        total: 1,
+        next: Some(position),
+    });
+    h.mail_queries.set_grouped(ConversationListPage {
+        items: vec![ConversationSummary {
+            id: MailId::new(3),
+            mails: vec![summary()],
+            count: 4,
+            participants: vec!["Ann".into(), "bob@example.test".into()],
+            user_wrote: true,
+        }],
+        total: 12,
+        next: Some(position),
+    });
+    let filters = "location=inbox&unread=true&limit=2&before=1796720400000_7";
+    let listed = send_auth(&h.router, "GET", &format!("{MAILS}?{filters}"), &token).await;
+    let listed = json(listed).await;
+    let uri = format!("{CONVERSATIONS}?{filters}");
+    let res = send_auth(&h.router, "GET", &uri, &token).await;
+    assert_eq!(res.status(), 200);
+    let expected = json!({
+        "items": [{
+            "id": 3,
+            "mails": listed["items"],
+            "count": 4,
+            "participants": ["Ann", "bob@example.test"],
+            "user_wrote": true
+        }],
+        "total": 12,
+        "next_before": listed["next_before"]
+    });
+    assert_eq!(json(res).await, expected);
+    let queries = h.mail_queries.queries();
+    assert_eq!(queries[0], queries[1]);
+    assert!(queries[1].unread && queries[1].before.is_some());
+
+    assert_eq!(send(&h.router, "GET", &uri).await.status(), 401);
+    for wrong in ["limit=0", "limit=201", "before=x", "text=%20"] {
+        let uri = format!("{CONVERSATIONS}?{wrong}");
+        let res = send_auth(&h.router, "GET", &uri, &token).await;
+        assert_eq!(res.status(), 422, "{wrong}");
     }
 }
 
@@ -1106,7 +1162,14 @@ async fn each_read_gets_the_window_of_the_moment() {
     };
     h.mail_queries.add_conversation(MailId::new(7), alone);
     let conversation = "/api/v1/mails/7/conversation";
-    for uri in [MAILS, COUNTS, SENDERS, "/api/v1/mails/7", conversation] {
+    for uri in [
+        MAILS,
+        CONVERSATIONS,
+        COUNTS,
+        SENDERS,
+        "/api/v1/mails/7",
+        conversation,
+    ] {
         h.mail_queries.forget_window();
         assert_eq!(send_auth(&h.router, "GET", uri, &token).await.status(), 200);
         let expected = common::FOLLOW_UP.window(ports::Clock::now(&*h.clock));

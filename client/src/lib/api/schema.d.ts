@@ -202,6 +202,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/conversations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lists the conversations of the mails that `GET /mails` lists for the same
+         *     filters, a page at a time. `limit` is how many conversations.
+         */
+        get: operations["list_conversations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/devices": {
         parameters: {
             query?: never;
@@ -1390,6 +1410,40 @@ export interface components {
             /**
              * Format: int64
              * @description How many mails the conversation has, those not in `mails` included.
+             */
+            total: number;
+        };
+        /** @description A conversation of the grouped list. */
+        ConversationItemDto: {
+            /**
+             * Format: int64
+             * @description How many mails it has. As for the next two, those in the trash are
+             *     left out, unless they are in `mails`.
+             */
+            count: number;
+            /**
+             * Format: int64
+             * @description Names the conversation: the id of its oldest mail.
+             */
+            id: number;
+            /** @description Its mails that match the filters, newest first: at least one. */
+            mails: components["schemas"]["MailDto"][];
+            /**
+             * @description Who else wrote, by name or address: the last three, in order of first
+             *     appearance.
+             */
+            participants: string[];
+            /** @description The user sent one of its mails. */
+            user_wrote: boolean;
+        };
+        /** @description A page of conversations, by their newest mail that matches, newest first. */
+        ConversationPageDto: {
+            items: components["schemas"]["ConversationItemDto"][];
+            /** @description Pass it as `before` to get the next page; null on the last page. */
+            next_before: string | null;
+            /**
+             * Format: int64
+             * @description How many conversations have a mail that matches, on every page.
              */
             total: number;
         };
@@ -2815,6 +2869,128 @@ export interface operations {
             };
             /** @description Missing or invalid token */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_conversations: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Without a `location` nor a `folder`: every place but the trash, the
+                 *     sent mails and the junk; with `waiting`, every place but the trash.
+                 */
+                location?: components["schemas"]["MailScopeDto"][];
+                /**
+                 * @description `<account id>:<path>`, as `GET /folders` gives them; subfolders are
+                 *     included, and the case is ignored.
+                 */
+                folder?: string[];
+                account_id?: number[];
+                /** @description Keys of tags. */
+                tag?: string[];
+                /** @description The mails that have no tag. */
+                untagged?: boolean;
+                /** @description Only the unread mails. */
+                unread?: boolean;
+                /** @description Only the locked mails. */
+                locked?: boolean;
+                /** @description Only the mails of the muted conversations. */
+                muted?: boolean;
+                /** @description Only the mails no longer found in their mailbox. */
+                gone?: boolean;
+                /** @description Leaves out the mails tagged `spam` or flagged as phishing. */
+                hide_spam?: boolean;
+                /** @description Only the mails flagged as phishing. */
+                phishing?: boolean;
+                /** @description Only the mails that have a tag. */
+                tagged?: boolean;
+                /**
+                 * @description Only the mails without a tag that could not be sorted: the
+                 *     classifier refused or failed, or its budget was spent. A mail too
+                 *     old to be sorted is not one of them.
+                 */
+                sort_failed?: boolean;
+                /**
+                 * @description Only the mails that wait for the user's answer: the newest one of each
+                 *     conversation.
+                 */
+                to_reply?: boolean;
+                /**
+                 * @description Only the mails the user sent that wait for a reply. Without a
+                 *     `location` nor a `folder`, they are searched everywhere but in the
+                 *     trash.
+                 */
+                waiting?: boolean;
+                /**
+                 * @description `true` for only the mails left out of the statistics, `false` for
+                 *     only the others; both when absent.
+                 */
+                left_out?: boolean;
+                /** @description Only the mails of this address, whatever the case. */
+                sender?: string;
+                /**
+                 * @description The mails whose sender, name or address, has every word of this
+                 *     value, each one the start of a word; accents and case are ignored.
+                 *     Several values, and `sender`, widen the list. At most 10 values of
+                 *     200 characters, each with a letter or a digit.
+                 */
+                from?: string[];
+                /**
+                 * @description Only the mails that have every word of this value in their subject,
+                 *     sender, body or summary, read as in `from`. Several values narrow
+                 *     the list. Same limits as `from`.
+                 */
+                text?: string[];
+                /** @description Received at or after this time (RFC 3339). */
+                since?: string;
+                /** @description Received before this time (RFC 3339), excluded. */
+                until?: string;
+                /** @description The `next_before` of the previous page. */
+                before?: string;
+                /** @description Page size, 1 to 200; 50 when absent. */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of the conversations that match */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConversationPageDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description As for `GET /mails` */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

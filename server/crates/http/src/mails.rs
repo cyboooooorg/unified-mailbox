@@ -13,8 +13,9 @@ use domain::{
     TagKey,
 };
 use ports::{
-    Conversation, MAIL_PAGE_DEFAULT, MAIL_PAGE_MAX, MailCounts, MailFolder, MailListPage,
-    MailListQuery, MailPosition, MailSummary, SEARCH_TEXTS_MAX, SenderCount, TagCount, TagFilter,
+    Conversation, ConversationListPage, ConversationSummary, MAIL_PAGE_DEFAULT, MAIL_PAGE_MAX,
+    MailCounts, MailFolder, MailListPage, MailListQuery, MailPosition, MailSummary,
+    SEARCH_TEXTS_MAX, SenderCount, TagCount, TagFilter,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -300,6 +301,62 @@ impl From<MailListPage> for MailPageDto {
     }
 }
 
+/// A conversation of the grouped list.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ConversationItemDto {
+    /// Names the conversation: the id of its oldest mail.
+    pub id: i64,
+    /// Its mails that match the filters, newest first: at least one.
+    #[schema(min_items = 1)]
+    pub mails: Vec<MailDto>,
+    /// How many mails it has. As for the next two, those in the trash are
+    /// left out, unless they are in `mails`.
+    pub count: u64,
+    /// Who else wrote, by name or address: the last three, in order of first
+    /// appearance.
+    #[schema(max_items = 3)]
+    pub participants: Vec<String>,
+    /// The user sent one of its mails.
+    pub user_wrote: bool,
+}
+
+impl From<ConversationSummary> for ConversationItemDto {
+    fn from(one: ConversationSummary) -> Self {
+        ConversationItemDto {
+            id: one.id.get(),
+            mails: one.mails.into_iter().map(MailDto::from).collect(),
+            count: one.count,
+            participants: one.participants,
+            user_wrote: one.user_wrote,
+        }
+    }
+}
+
+/// A page of conversations, by their newest mail that matches, newest first.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ConversationPageDto {
+    pub items: Vec<ConversationItemDto>,
+    /// How many conversations have a mail that matches, on every page.
+    pub total: u64,
+    /// Pass it as `before` to get the next page; null on the last page.
+    #[schema(required = true)]
+    pub next_before: Option<String>,
+}
+
+impl From<ConversationListPage> for ConversationPageDto {
+    fn from(page: ConversationListPage) -> Self {
+        ConversationPageDto {
+            items: page
+                .items
+                .into_iter()
+                .map(ConversationItemDto::from)
+                .collect(),
+            total: page.total,
+            next_before: page.next.map(cursor),
+        }
+    }
+}
+
 /// The mails of one tag.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct TagCountDto {
@@ -567,6 +624,28 @@ async fn list_mails(
     Ok(Json(page.into()))
 }
 
+/// Lists the conversations of the mails that `GET /mails` lists for the same
+/// filters, a page at a time. `limit` is how many conversations.
+#[utoipa::path(get, path = "/conversations", operation_id = "list_conversations",
+    params(MailQueryDto),
+    responses(
+        (status = 200, description = "A page of the conversations that match", body = ConversationPageDto),
+        (status = 401, description = "Missing or invalid token", body = ErrorBody),
+        (status = 422, description = "As for `GET /mails`", body = ErrorBody),
+        (status = 500, description = "Internal error", body = ErrorBody),
+    ))]
+async fn list_conversations(
+    _: CurrentDevice,
+    State(state): State<AppState>,
+    ApiQueryMany(query): ApiQueryMany<MailQueryDto>,
+) -> Result<Json<ConversationPageDto>, ApiError> {
+    let page = state
+        .list_conversations
+        .execute(query.into_query()?)
+        .await?;
+    Ok(Json(page.into()))
+}
+
 /// Counts the mails that `GET /mails` lists for the same filters, on every
 /// page (`before` and `limit` change nothing), and by tag.
 #[utoipa::path(get, path = "/mails/counts", operation_id = "count_mails",
@@ -805,6 +884,7 @@ async fn mark_mails_read(
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_mails))
+        .routes(routes!(list_conversations))
         .routes(routes!(count_mails))
         .routes(routes!(count_senders))
         .routes(routes!(get_mail))
