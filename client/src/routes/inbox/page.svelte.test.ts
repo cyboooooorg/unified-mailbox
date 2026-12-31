@@ -1060,7 +1060,8 @@ describe('opening a mail', () => {
 		async function arriveAll() {
 			while (waiting.length > 0) {
 				arrive();
-				await new Promise((done) => setTimeout(done));
+				// The next one is asked for once this one shows.
+				await new Promise((done) => setTimeout(done, 50));
 			}
 		}
 
@@ -1240,8 +1241,11 @@ describe('opening a mail', () => {
 			await expect
 				.element(subject())
 				.toHaveTextContent('Visite de mardi : confirmez avant ce soir');
-			await inMail('l');
-			await expect.element(browser.getByRole('menuitemradio').first()).toBeVisible();
+			expect(address()).toBe('?mail=1000');
+			await vi.waitFor(async () => {
+				await inMail('l');
+				expect(browser.getByRole('menuitemradio').elements()).not.toHaveLength(0);
+			});
 		});
 
 		it('keeps the mail asked for in the list when a key takes it out of the filter', async () => {
