@@ -13,6 +13,7 @@ const account = (over: Partial<Account> = {}) =>
 		status: 'connected',
 		last_error: null,
 		last_sync_at: '2026-12-28T09:00:00Z',
+		prune: null,
 		...over
 	}) as Account;
 
@@ -40,6 +41,19 @@ const sync = (over: Partial<HomeData['sync']>) => ({ ...home().sync, ...over });
 const now = new Date('2026-12-28T10:00:00Z');
 const reconnect = account({ status: 'needs_reconnect', last_error: 'outlook_invalid_grant' });
 const outOfReach = account({ last_error: 'provider_unavailable' });
+const suspended = account({
+	email: 'bob@example.org',
+	prune: {
+		status: 'suspended',
+		at: '2026-12-28T09:00:00Z',
+		kept: 1100,
+		missing: 240,
+		removed: 0,
+		waiting: 0,
+		accepted: null,
+		total: 0
+	}
+});
 const neverSynced = account({ last_sync_at: null });
 
 describe('the sentence', () => {
@@ -115,7 +129,7 @@ describe('the warnings', () => {
 
 	it('set apart what asks for an action, each in order', () => {
 		const data = home({
-			accounts: [outOfReach, reconnect],
+			accounts: [outOfReach, reconnect, suspended],
 			sync: sync({ paused: true, waiting: 3 }),
 			pausedUntil: '2026-12-28T10:30:00Z',
 			failed: 2,
@@ -124,15 +138,25 @@ describe('the warnings', () => {
 		expect(warningsOf(data, now, 'attention')).toEqual({
 			toDo: [
 				{ kind: 'reconnect', email: 'ann@example.com' },
-				{ kind: 'phishing', count: 1 }
+				{ kind: 'phishing', count: 1 },
+				{ kind: 'paused' },
+				{ kind: 'prune', email: 'bob@example.org' }
 			],
 			toKnow: [
 				{ kind: 'out_of_reach', email: 'ann@example.com' },
-				{ kind: 'paused' },
 				{ kind: 'waiting', count: 3, until: '2026-12-28T10:30:00Z' },
 				{ kind: 'failed', count: 2 }
 			]
 		});
+	});
+
+	it.each([
+		['that the user confirmed', { accepted: 240 }],
+		['of a mailbox read in part', { status: 'skipped' as const }]
+	])('say nothing of missing mails %s', (_, over) => {
+		const prune = { ...suspended.prune!, ...over };
+		const data = home({ accounts: [{ ...suspended, prune }] });
+		expect(warningsOf(data, now, 'nothing')).toEqual({ toDo: [], toKnow: [] });
 	});
 
 	it('leave out the end of a pause that is over', () => {

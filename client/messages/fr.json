@@ -248,7 +248,6 @@
 	"home_warn_phishing_one": "1 mail ressemble à de l'hameçonnage.",
 	"home_warn_short_out_of_reach": "{count} comptes injoignables",
 	"home_warn_short_out_of_reach_one": "1 compte injoignable",
-	"home_warn_short_paused": "synchronisation en pause",
 	"home_warn_short_waiting": "{count} mails en attente",
 	"home_warn_short_waiting_one": "1 mail en attente",
 	"home_warn_short_claude_paused": "Claude en pause",
@@ -822,5 +821,216 @@
 	"history_title": "Historique de ce mail",
 	"history_close": "Fermer",
 	"history_nothing": "Le journal n'a rien sur ce mail : il ne garde que les actions récentes.",
-	"history_failed": "L'historique n'a pas pu être chargé."
+	"history_failed": "L'historique n'a pas pu être chargé.",
+	"job_kind_resync": "Resynchronisation complète",
+	"sync_title": "Synchronisation",
+	"sync_auto": "Lecture automatique",
+	"sync_next": "Prochaine lecture à {time}",
+	"sync_next_soon": "Prochaine lecture dans un instant",
+	"sync_running": "Lecture des boîtes en cours…",
+	"sync_on": "Activée",
+	"sync_paused": "En pause sur tous vos appareils : les nouveaux mails et les codes à usage unique n'arrivent plus.",
+	"sync_pause": "Mettre en pause",
+	"sync_resume": "Reprendre",
+	"resync_title": "Resynchronisation complète",
+	"resync_text": "Relit toutes les boîtes, pour rattraper ce que la lecture automatique a manqué.",
+	"resync_open": "Resynchroniser…",
+	"resync_dialog_title": "Resynchroniser toutes les boîtes ?",
+	"resync_dialog_text": "Toutes les boîtes sont relues, et Claude trie les mails sans étiquette. Cela peut prendre du temps.",
+	"resync_labels": "Remettre aussi dans les boîtes les étiquettes de l'application",
+	"resync_labels_text": "Elles remplacent celles qui ont changé dans les boîtes, même en simulation.",
+	"resync_start": "Resynchroniser",
+	"resync_progress": "Comptes terminés : {done} sur {total}",
+	"resync_paused": "Après un premier passage, la suite attendra la reprise de la lecture.",
+	"resync_done": "Dernière resynchronisation : {when}",
+	"resync_nothing": "Tout était à jour.",
+	"resync_failed": "La dernière resynchronisation ne s'est pas terminée.",
+	"resync_interrupted": "Le serveur a redémarré pendant la dernière resynchronisation, le {when}. La suite ne s'affiche pas ici.",
+	"resync_mails": "Mails",
+	"resync_sorting": "Tri",
+	"resync_tags": "Étiquettes",
+	"resync_forgotten": "Oubliés",
+	"resync_new": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} ajouté",
+				"countPlural=other": "{countText} ajoutés"
+			}
+		}
+	],
+	"resync_moved": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} déplacé",
+				"countPlural=other": "{countText} déplacés"
+			}
+		}
+	],
+	"resync_read": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} marqué lu ou non lu",
+				"countPlural=other": "{countText} marqués lus ou non lus"
+			}
+		}
+	],
+	"resync_gone": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} disparu de sa boîte",
+				"countPlural=other": "{countText} disparus de leur boîte"
+			}
+		}
+	],
+	"resync_back": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} retrouvé",
+				"countPlural=other": "{countText} retrouvés"
+			}
+		}
+	],
+	"resync_classified": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} trié par Claude",
+				"countPlural=other": "{countText} triés par Claude"
+			}
+		}
+	],
+	"resync_adopted": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} repris de la boîte",
+				"countPlural=other": "{countText} repris de la boîte"
+			}
+		}
+	],
+	"resync_labeled": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} écrite",
+				"countPlural=other": "{countText} écrites"
+			}
+		}
+	],
+	"resync_relabeled": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} remplacée",
+				"countPlural=other": "{countText} remplacées"
+			}
+		}
+	],
+	"resync_simulated": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} non écrite (simulation)",
+				"countPlural=other": "{countText} non écrites (simulation)"
+			}
+		}
+	],
+	"resync_pruned": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} mail disparu",
+				"countPlural=other": "{countText} mails disparus"
+			}
+		}
+	],
+	"resync_prune_waiting": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} à venir (12 heures ou plus après le constat)",
+				"countPlural=other": "{countText} à venir (12 heures ou plus après le constat)"
+			}
+		}
+	],
+	"resync_failed_accounts": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} compte n'a pas pu être resynchronisé.",
+				"countPlural=other": "{countText} comptes n'ont pas pu être resynchronisés."
+			}
+		}
+	],
+	"resync_read_in_part": "Une boîte n'a pas pu être lue en entier.",
+	"resync_unclassified": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} mail n'a pas pu être trié.",
+				"countPlural=other": "{countText} mails n'ont pas pu être triés."
+			}
+		}
+	],
+	"resync_label_failed": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} étiquette n'a pas pu être lue ou écrite.",
+				"countPlural=other": "{countText} étiquettes n'ont pas pu être lues ou écrites."
+			}
+		}
+	],
+	"resync_label_listing_cut": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Les étiquettes de {countText} compte ont été lues en partie.",
+				"countPlural=other": "Les étiquettes de {countText} comptes ont été lues en partie."
+			}
+		}
+	],
+	"resync_label_abandoned": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Claude n'a pas répondu : le tri de {countText} compte n'est pas terminé.",
+				"countPlural=other": "Claude n'a pas répondu : le tri de {countText} comptes n'est pas terminé."
+			}
+		}
+	],
+	"prune_skipped": "{email} : boîte lue en partie, aucun mail disparu n'a été oublié.",
+	"prune_suspended": "{email} : {missing} mails sur {kept} ont disparu de la boîte. Par prudence, aucun n'est oublié ici.",
+	"prune_confirmed": "{email} : vous avez confirmé les mails disparus. La resynchronisation les marque comme disparus ; une suivante, au moins 12 heures après, les oubliera.",
+	"prune_open": "Vérifier…",
+	"prune_dialog_title": "Oublier les mails disparus ?",
+	"prune_dialog_text": "Une resynchronisation complète commence et marque ces mails comme disparus. Une suivante, au moins 12 heures après, les oubliera s'ils ne sont pas revenus. Rien n'est supprimé dans vos boîtes.",
+	"prune_dialog_check": "Si vous ne les avez pas supprimés vous-même, regardez d'abord dans la boîte.",
+	"prune_dialog_account": "{email} : {missing} sur {kept}",
+	"prune_confirm": "Les oublier",
+	"home_warn_prune": "Beaucoup de mails ont disparu de {email} : à vérifier.",
+	"prune_dialog_none": "Plus aucun mail n'attend de confirmation.",
+	"resync_under_way": "Nouvelle lecture des boîtes en cours…"
 }

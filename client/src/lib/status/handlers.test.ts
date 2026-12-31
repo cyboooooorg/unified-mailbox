@@ -19,8 +19,10 @@ function setup() {
 		loadHealth: vi.fn(() => Promise.resolve()),
 		deviceSync: { load: vi.fn(() => Promise.resolve()), changed: vi.fn() },
 		accountSync: { load: vi.fn(() => Promise.resolve()), changed: vi.fn() },
+		syncSync: { load: vi.fn(() => Promise.resolve()), changed: vi.fn() },
 		tagSync: { load: vi.fn(() => Promise.resolve()), changed: vi.fn() },
 		removals: { apply: vi.fn(), refresh: vi.fn() },
+		resync: { apply: vi.fn(), refresh: vi.fn() },
 		jobSync: { load: vi.fn(() => Promise.resolve()), apply: vi.fn() },
 		languageSync: { sync: vi.fn(() => Promise.resolve()) }
 	};
@@ -35,7 +37,9 @@ describe('status handlers', () => {
 		expect(deps.deviceSync.load).toHaveBeenCalledOnce();
 		expect(deps.accountSync.load).toHaveBeenCalledOnce();
 		expect(deps.tagSync.load).toHaveBeenCalledOnce();
+		expect(deps.syncSync.load).toHaveBeenCalledOnce();
 		expect(deps.removals.refresh).toHaveBeenCalledOnce();
+		expect(deps.resync.refresh).toHaveBeenCalledOnce();
 		expect(deps.jobSync.load).toHaveBeenCalledOnce();
 		expect(deps.languageSync.sync).toHaveBeenCalledOnce();
 	});
@@ -52,7 +56,31 @@ describe('status handlers', () => {
 		handlers.onEvent({ type: 'job', job });
 		expect(deps.jobSync.apply).toHaveBeenCalledExactlyOnceWith(job);
 		expect(deps.removals.apply).toHaveBeenCalledExactlyOnceWith(job);
+		expect(deps.resync.apply).toHaveBeenCalledExactlyOnceWith(job);
+		expect(deps.accountSync.changed).not.toHaveBeenCalled();
 		expect(deps.languageSync.sync).not.toHaveBeenCalled();
+	});
+
+	// It changes `prune`, and no other event says so.
+	it.each(['succeeded', 'failed', 'interrupted'] as const)(
+		'a_resync_that_%s_reloads_the_accounts',
+		(status) => {
+			const { deps, handlers } = setup();
+			handlers.onEvent({ type: 'job', job: { ...job, kind: 'resync' } });
+			expect(deps.accountSync.changed).not.toHaveBeenCalled();
+			handlers.onEvent({ type: 'job', job: { ...job, status } });
+			expect(deps.accountSync.changed).not.toHaveBeenCalled();
+			handlers.onEvent({ type: 'job', job: { ...job, kind: 'resync', status } });
+			expect(deps.accountSync.changed).toHaveBeenCalledOnce();
+		}
+	);
+
+	it('only_sync_changed_reloads_the_sync', () => {
+		const { deps, handlers } = setup();
+		handlers.onEvent({ type: 'accounts_changed' });
+		expect(deps.syncSync.changed).not.toHaveBeenCalled();
+		handlers.onEvent({ type: 'sync_changed' });
+		expect(deps.syncSync.changed).toHaveBeenCalledOnce();
 	});
 
 	it('device_paired_reloads_devices', () => {

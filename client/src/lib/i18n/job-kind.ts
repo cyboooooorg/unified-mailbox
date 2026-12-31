@@ -6,7 +6,8 @@ export const JOB_KIND_LABELS: Record<string, () => string> = {
 	mails_read: () => m.job_kind_mails_read(),
 	mails_lock: () => m.job_kind_mails_lock(),
 	mails_move: () => m.job_kind_mails_move(),
-	mails_move_undo: () => m.job_kind_mails_move_undo()
+	mails_move_undo: () => m.job_kind_mails_move_undo(),
+	resync: () => m.job_kind_resync()
 };
 
 /** The translated label of a job kind, or the raw kind when it has none. */

@@ -27,6 +27,7 @@ import {
 	mailSenders,
 	threadMails
 } from './mails';
+import { fakeSync } from './sync-store';
 import { fakeTags } from './tag-store';
 
 type Schemas = components['schemas'];
@@ -92,13 +93,6 @@ const removal: Schemas['JobDto'] = {
 	created_at: '2026-01-05T09:00:00Z',
 	finished_at: null
 };
-const jobs: Schemas['JobDto'][] = [];
-const sync: Schemas['SyncStatusDto'] = {
-	next_sync_at: null,
-	paused: false,
-	running: false,
-	waiting: 3
-};
 const classifier: Schemas['ClassifierStatusDto'] = {
 	engine: 'claude_code',
 	model: 'claude-haiku-5-5',
@@ -136,15 +130,12 @@ function connectImap(request: Schemas['ConnectImapRequest']): [number, unknown] 
 
 /** Invented answers, by method and path: a body, or what gives a status and a body. */
 const API: Record<string, unknown> = {
-	'GET /api/v1/accounts': accounts,
 	'POST /api/v1/accounts/imap': connectImap,
 	'DELETE /api/v1/accounts/1': (): [number, unknown] => [202, { job_id: removal.id }],
 	'GET /api/v1/jobs/12': removal,
-	'GET /api/v1/sync': sync,
 	'GET /api/v1/classifier/status': classifier,
 	'GET /api/v1/folders': folders,
 	'GET /api/v1/health': health,
-	'GET /api/v1/jobs': jobs,
 	'GET /api/v1/settings/language': language,
 	'PUT /api/v1/settings/language': language
 };
@@ -182,7 +173,8 @@ export async function serve(
 	/**
 	 * `followed`: some mails are to reply, and two wait for a reply. `thread`: one has a
 	 * conversation, of which two are in the inbox when `'inbox'`. `mode`: active by default.
-	 * `codes`: two one-time codes have just been received.
+	 * `codes`: two one-time codes have just been received. `suspended`: mails gone from the
+	 * first account wait for a confirmation.
 	 */
 	options: {
 		csp?: string;
@@ -190,6 +182,7 @@ export async function serve(
 		thread?: boolean | 'inbox';
 		mode?: Schemas['ModeDto'];
 		codes?: boolean;
+		suspended?: boolean;
 	} = {}
 ): Promise<{
 	url: string;
@@ -197,6 +190,7 @@ export async function serve(
 	fail(now: boolean): void;
 	arrive(subject: string): void;
 	publish(event: Schemas['EventDto']): void;
+	sync: Pick<ReturnType<typeof fakeSync>, 'step' | 'end'>;
 	close(): Promise<void>;
 }> {
 	if (!existsSync(join(directory, 'index.html'))) {
@@ -235,6 +229,7 @@ export async function serve(
 		publish
 	);
 	const paired = fakeDevices(publish);
+	const sync = fakeSync(accounts, 3, options.suspended ?? false, publish);
 	/** The mails before each move, by the id of its job. */
 	const moved = new Map<number, typeof mails>();
 	const move = (ids: number[], to: Schemas['MoveTargetDto']): [number, unknown] => {
@@ -294,6 +289,11 @@ export async function serve(
 			publish({ type: 'settings_changed' });
 			return [200, { mode } satisfies Schemas['ModeSettingDto']];
 		},
+		'GET /api/v1/accounts': () => sync.accounts(),
+		'GET /api/v1/sync': () => sync.status(),
+		'PUT /api/v1/sync/paused': (body) => sync.pause(body as Schemas['SyncPausedDto']),
+		'POST /api/v1/sync/resync': (body) => sync.resync(body as Schemas['ResyncRequest']),
+		'GET /api/v1/jobs': () => sync.jobs(),
 		'GET /api/v1/codes': () => [
 			200,
 			{ items: options.codes ? inventedCodes(mails[0].id) : [] } satisfies Schemas['CodesDto']
@@ -569,6 +569,12 @@ export async function serve(
 				json(response, 200, { ...markJob, id: Number(path.split('/').at(-1)), kind: 'mails_move' });
 				return;
 			}
+			const followedJob = /^GET \/api\/v1\/jobs\/(\d+)$/.exec(route);
+			const resync = followedJob && sync.job(Number(followedJob[1]));
+			if (resync) {
+				json(response, ...resync);
+				return;
+			}
 			const answer = inbox[route] ?? API[route];
 			if (answer === undefined) json(response, 404, { error: { code: 'not_found' } });
 			else if (typeof answer === 'function') {
@@ -610,6 +616,7 @@ export async function serve(
 		},
 		/** Sends an event to every open stream. */
 		publish,
+		sync,
 		close: () =>
 			new Promise((resolve) => {
 				server.close(() => resolve());

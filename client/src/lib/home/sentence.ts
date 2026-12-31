@@ -1,4 +1,5 @@
 import type { components } from '../api/schema';
+import { pruneState } from '../accounts/prune';
 import type { HomeData } from './load';
 
 type Account = components['schemas']['AccountDto'];
@@ -37,7 +38,7 @@ export function sentenceOf(data: HomeData, stale: boolean): Sentence {
 }
 
 export type Warning =
-	| { kind: 'reconnect' | 'out_of_reach'; email: string }
+	| { kind: 'reconnect' | 'out_of_reach' | 'prune'; email: string }
 	| { kind: 'paused' }
 	| { kind: 'waiting'; count: number; until: string | null }
 	| { kind: 'claude_paused'; until: string }
@@ -64,7 +65,10 @@ export function warningsOf(data: HomeData, now: Date, said: Sentence['kind']): W
 		else if (outOfReach(account)) toKnow.push({ kind: 'out_of_reach', email });
 	}
 	if (data.phishing > 0) toDo.push({ kind: 'phishing', count: data.phishing });
-	if (sync.paused) toKnow.push({ kind: 'paused' });
+	if (sync.paused) toDo.push({ kind: 'paused' });
+	for (const account of data.accounts) {
+		if (pruneState(account) === 'suspended') toDo.push({ kind: 'prune', email: account.email });
+	}
 	if (sync.waiting > 0) {
 		const until = pausedUntil && new Date(pausedUntil) > now ? pausedUntil : null;
 		if (said !== 'waiting') toKnow.push({ kind: 'waiting', count: sync.waiting, until });

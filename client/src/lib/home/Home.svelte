@@ -98,7 +98,9 @@
 			case 'out_of_reach':
 				return { text: m.home_warn_out_of_reach({ email: warning.email }), href: '/settings' };
 			case 'paused':
-				return { text: m.home_warn_paused(), href: null };
+				return { text: m.home_warn_paused(), href: '/settings#sync' };
+			case 'prune':
+				return { text: m.home_warn_prune({ email: warning.email }), href: '/settings#sync' };
 			case 'waiting': {
 				const text = one ? m.home_warn_waiting_one() : m.home_warn_waiting({ count });
 				const { until } = warning;
@@ -129,8 +131,6 @@
 			const one = 'count' in warning && warning.count === 1;
 			const count = 'count' in warning ? number(warning.count) : '';
 			switch (warning.kind) {
-				case 'paused':
-					return m.home_warn_short_paused();
 				case 'waiting':
 					return one ? m.home_warn_short_waiting_one() : m.home_warn_short_waiting({ count });
 				case 'claude_paused':
@@ -140,6 +140,8 @@
 				// Counted above, or never gathered: a new kind does not compile without its words.
 				case 'out_of_reach':
 				case 'reconnect':
+				case 'paused':
+				case 'prune':
 				case 'phishing':
 					return [];
 			}

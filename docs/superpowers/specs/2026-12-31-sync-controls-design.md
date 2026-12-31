@@ -48,7 +48,8 @@ Its address is `/settings#sync`.
 - The last result stays on the device, under the button, until the next one. A
   server that no longer knows the job shows nothing.
 - An `interrupted` job: the server restarted. It goes on with the resync, which
-  is no longer followed; the section says so.
+  is no longer followed; the section says so, with the time of the restart, and
+  that a pause holds what is left.
 
 The counters, without the zeros, or "Everything was up to date." when all are:
 
@@ -61,7 +62,8 @@ The counters, without the zeros, or "Everything was up to date." when all are:
 | Warnings | failed accounts, `inventory_cut` and `inventory_failed`, `unclassified`, `label_failed`, `label_listing_cut`, `label_abandoned` |
 
 `inventory_cut` and `inventory_failed` count passes, not accounts: the warning
-gives no number. `prune_suspended` is not repeated: the warning below says it.
+gives no number. `prune_suspended` is not repeated, since the warning below says
+it, but then not everything was up to date.
 A counter that the client does not know is ignored.
 
 ### Mails gone from a mailbox
@@ -73,17 +75,18 @@ From `AccountDto.prune`, per account:
   forgotten. It is not an error: the next resync tries again.
 - `suspended`: a warning with `missing` out of `kept`, and that none is
   forgotten until the user confirms.
-- `suspended`, with `accepted` at least `missing`: "Confirmed", and that it
-  takes effect with the resync.
+- `suspended`, with `accepted` at least `missing`: "Confirmed", and what comes
+  next. The resync that follows forgets nothing yet: it marks the mails as gone,
+  and one that runs at least 12 hours later forgets them.
 
 `confirm_prune` accepts every suspended account at once, at the number the
 server knows then. So one button serves them all; its dialog loads the accounts
-again when it opens, and lists each with its numbers. It says that nothing is
-deleted from the mailboxes, that a mail is forgotten once missing for 12 hours,
-and that confirming starts a full resync.
+again when it opens, and lists each with its numbers. It says that confirming
+starts a full resync, that a later one forgets the mails, 12 hours after or
+more, and that nothing is deleted from the mailboxes.
 
-The server sends no event when `prune` changes: the accounts are loaded again
-when a resync job ends.
+The server sends no event when `prune` changes: Settings loads the accounts
+again when a resync job ends, and Home follows the events of these jobs.
 
 ### On Home
 
