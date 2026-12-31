@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page as browser, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
-import { folders, inventedMails, mailPage, tags } from '../../../e2e/mails';
+import { conversationOf, folders, inventedMails, mailPage, tags } from '../../../e2e/mails';
 import type { components } from '../../lib/api/schema';
 import { locale } from '../../lib/i18n/locale.svelte';
 import * as app from '../../lib/reader/fixtures-app.svelte';
@@ -125,7 +125,7 @@ beforeEach(async () => {
 	sent = [];
 	held = null;
 	mocks.goto.mockReset().mockImplementation(app.navigate);
-	back = vi.spyOn(history, 'back').mockImplementation(app.back);
+	back = vi.spyOn(history, 'go').mockImplementation((by) => app.go(by!));
 	const write = (path: string, asked: Asked) => {
 		if (/\/(tag|phishing|confirm-spam|leave-out|settle)$/.test(path)) return correct(path, asked);
 		if (path.endsWith('/lock')) {
@@ -141,6 +141,8 @@ beforeEach(async () => {
 			if (path === '/api/v1/accounts') return { accounts: [], connectable: [] };
 			if (path === '/api/v1/tags') return tags;
 			if (path === '/api/v1/folders') return folders;
+			if (path === '/api/v1/mails/{id}/conversation')
+				return conversationOf(mails, options!.params!.path.id);
 			if (path === '/api/v1/mails/{id}') {
 				const mail = mails.find((one) => one.id === options!.params!.path.id);
 				return { ...mail, text: 'Invented', formatted: false, corrected: null, ...detail };

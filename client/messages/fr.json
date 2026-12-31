@@ -598,5 +598,12 @@
 	"reader_waiting": "Pas encore de réponse.",
 	"shortcuts_settle": "Plus rien à répondre, ou à attendre",
 	"home_to_reply": "Rien de nouveau, mais {count} mails attendent votre réponse.",
-	"home_to_reply_one": "Rien de nouveau, mais 1 mail attend votre réponse."
+	"home_to_reply_one": "Rien de nouveau, mais 1 mail attend votre réponse.",
+	"conversation_title": "Conversation, {count} mails",
+	"conversation_newest": "Seuls les {count} plus récents sont affichés.",
+	"conversation_see": "Voir les {count} mails",
+	"conversation_you": "Vous",
+	"conversation_open": "Mail ouvert",
+	"conversation_loading": "Chargement de la conversation…",
+	"conversation_failed": "La conversation n'a pas pu être chargée."
 }

@@ -8,6 +8,7 @@ import { messages } from '../ui';
 import '../ui/tokens.css';
 import '../ui/base.css';
 import { createAttachments, type Attachment, type AttachmentsDeps } from './attachments.svelte';
+import { createConversation, type ConversationDeps } from './conversation.svelte';
 import Reader from './Reader.svelte';
 import { createReader, type Facts, type View } from './reader.svelte';
 
@@ -71,6 +72,8 @@ let answer: {
 const fetchList = vi.fn<AttachmentsDeps['fetchList']>();
 const prepare = vi.fn<AttachmentsDeps['prepare']>();
 const save = vi.fn<AttachmentsDeps['save']>();
+const fetchConversation = vi.fn<ConversationDeps['fetch']>();
+const onopen = vi.fn();
 const onclose = vi.fn();
 const onmark = vi.fn();
 const onkey = vi.fn();
@@ -94,6 +97,8 @@ const DOCUMENT = URL.createObjectURL(
 beforeEach(async () => {
 	answer = { facts: facts(), view: view() };
 	for (const one of [fetchList, prepare, save]) one.mockReset();
+	fetchConversation.mockReset().mockResolvedValue({ mails: [], total: 1 });
+	onopen.mockReset();
 	fetchList.mockResolvedValue([]);
 	prepare.mockResolvedValue({ url: '/invented' });
 	onclose.mockReset();
@@ -124,6 +129,8 @@ async function read(pending?: 'facts' | 'view', known: typeof tags = []) {
 	const screen = await render(Reader, {
 		reader,
 		attachments: createAttachments({ fetchList, prepare, save }),
+		conversation: createConversation({ fetch: fetchConversation }),
+		onopen,
 		focus: false,
 		onfocused: () => {},
 		account: 'me@example.com',
@@ -1031,5 +1038,108 @@ describe('the attachments', () => {
 		await expect.poll(() => Math.abs(line() - before)).toBeLessThan(2);
 		expect(window.scrollY).toBeGreaterThan(400);
 		window.scrollTo(0, 0);
+	});
+});
+
+describe('the conversation', () => {
+	type Mail = Awaited<ReturnType<ConversationDeps['fetch']>> & object;
+	const one = (over: object) => ({ ...facts(), preview: '', summary: null, ...over });
+	const thread = (...mails: object[]) =>
+		({ mails: mails.map(one), total: mails.length }) as unknown as Mail;
+	const title = (count: number) =>
+		browser.getByRole('heading', { level: 2, name: `Conversation, ${count} mails` });
+	const items = () => browser.getByRole('list', { name: /^Conversation/ }).getByRole('listitem');
+
+	const three = () =>
+		thread(
+			{ id: 3, location: 'archive', summary: 'An older summary.' },
+			{ id: 4, sent: true, location: 'sent', preview: 'My invented answer' },
+			{ id: 1, summary: 'The open one.' }
+		);
+
+	it('is absent for a mail alone', async () => {
+		fetchConversation.mockResolvedValue(thread({ id: 1 }));
+		await read();
+		await expect.poll(frame).not.toBeNull();
+		expect(labels()).not.toContain('Conversation');
+		await expect.element(browser.getByText(/^Conversation/)).not.toBeInTheDocument();
+	});
+
+	it('says who wrote, where the mail is and what it says, and marks the open one', async () => {
+		fetchConversation.mockResolvedValue(three());
+		await read();
+		await expect.element(title(3)).toBeVisible();
+		await expect
+			.element(items().nth(0))
+			.toMatchTextContent(/Ann Invented.*Archive.*An older summ/s);
+		await expect.element(items().nth(1)).toMatchTextContent(/^\s*You.*My invented answer/s);
+		await expect.element(items().nth(1)).not.toMatchTextContent(/Sent/);
+		const open = items().nth(2);
+		await expect.element(open).toMatchTextContent(/Open mail/);
+		await expect.element(open).not.toMatchTextContent(/Inbox/);
+		expect(open.element().querySelector('button')).toBeNull();
+		expect(open.element().querySelector('[aria-current="true"]')).not.toBeNull();
+		await items().nth(1).getByRole('button').click();
+		expect(onopen.mock.calls).toEqual([[4]]);
+	});
+
+	it('names a folder, a mail without an address, phishing and a missing mail', async () => {
+		fetchConversation.mockResolvedValue(
+			thread(
+				{ id: 2, location: 'folder', folder_path: 'Clients/Acme', sender_name: null, sender: null },
+				{ id: 3, location: 'junk', is_phishing: true, gone: true },
+				{ id: 1, summary: '<b>not bold</b>' }
+			)
+		);
+		await read();
+		await expect.element(items().nth(0)).toMatchTextContent(/\(unknown sender\).*Clients\/Acme/s);
+		await expect.element(items().nth(1)).toMatchTextContent(/Phishing.*Missing.*Junk/s);
+		await expect.element(browser.getByText('<b>not bold</b>')).toBeVisible();
+	});
+
+	it('leads to the mails from the facts, beside the mute', async () => {
+		answer.facts = facts({ muted: true });
+		fetchConversation.mockResolvedValue(three());
+		await read();
+		await button('See the 3 mails').click();
+		await expect.element(title(3)).toHaveFocus();
+		expect(labels().filter((label) => label === 'Conversation')).toHaveLength(1);
+		expect(fact('Conversation')).toMatch(/muted.*See the 3 mails/is);
+	});
+
+	it('says that only the newest are shown', async () => {
+		fetchConversation.mockResolvedValue({ ...three(), total: 240 });
+		await read();
+		await expect.element(title(240)).toBeVisible();
+		await expect.element(text('Only the 3 newest are shown.')).toBeVisible();
+	});
+
+	it('says that it failed, tries again, and gives the focus to its title', async () => {
+		fetchConversation.mockResolvedValue(null);
+		await read();
+		await expect.element(text('The conversation could not be loaded.')).toBeVisible();
+		await expect.poll(frame).not.toBeNull();
+		fetchConversation.mockResolvedValue(three());
+		await button('Try again').click();
+		await expect.element(title(3)).toHaveFocus();
+	});
+
+	it('does not wait for the document, and is not asked before the facts', async () => {
+		fetchConversation.mockResolvedValue(three());
+		const { screen } = await read('facts');
+		await expect.element(heading()).toHaveTextContent('Loading the mail…');
+		expect(fetchConversation).not.toHaveBeenCalled();
+		await screen.unmount();
+		await read('view');
+		await expect.element(title(3)).toBeVisible();
+	});
+
+	it('is easy to press on a phone', async () => {
+		await browser.viewport(360, 740);
+		fetchConversation.mockResolvedValue(three());
+		await read();
+		await expect.element(title(3)).toBeVisible();
+		const { height } = items().nth(1).getByRole('button').element().getBoundingClientRect();
+		expect(height).toBeGreaterThanOrEqual(44);
 	});
 });

@@ -598,5 +598,12 @@
 	"reader_waiting": "No reply yet.",
 	"shortcuts_settle": "Nothing more to reply, or to wait for",
 	"home_to_reply": "Nothing new, but {count} mails wait for your reply.",
-	"home_to_reply_one": "Nothing new, but 1 mail waits for your reply."
+	"home_to_reply_one": "Nothing new, but 1 mail waits for your reply.",
+	"conversation_title": "Conversation, {count} mails",
+	"conversation_newest": "Only the {count} newest are shown.",
+	"conversation_see": "See the {count} mails",
+	"conversation_you": "You",
+	"conversation_open": "Open mail",
+	"conversation_loading": "Loading the conversation…",
+	"conversation_failed": "The conversation could not be loaded."
 }
