@@ -32,6 +32,8 @@ const RETRY: Duration = Duration::from_millis(3000);
 pub enum EventDto {
     /// A job was created, progressed or finished.
     Job { job: JobDto },
+    /// A device was paired: reload the device list.
+    DevicePaired { device_id: i64 },
     /// A device was revoked: a hint to reload the device list.
     DeviceRevoked { device_id: i64 },
     /// The settings changed: reload them.
@@ -114,6 +116,9 @@ enum Next {
 fn forward(message: BusMessage, caller: DeviceId) -> Next {
     match message {
         BusMessage::Event(Event::Job(job)) => Next::Send(EventDto::Job { job: job.into() }),
+        BusMessage::Event(Event::DevicePaired(id)) => Next::Send(EventDto::DevicePaired {
+            device_id: id.get(),
+        }),
         BusMessage::Event(Event::DeviceRevoked(id)) if id == caller => Next::End,
         BusMessage::Event(Event::DeviceRevoked(id)) => Next::Send(EventDto::DeviceRevoked {
             device_id: id.get(),

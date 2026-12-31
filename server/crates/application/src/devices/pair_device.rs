@@ -1,6 +1,6 @@
 use domain::{
-    Actor, ActorKind, AuditAction, AuditEntry, Device, DeviceName, DeviceNameError, PairingCode,
-    Resource,
+    Actor, ActorKind, AuditAction, AuditEntry, Device, DeviceName, DeviceNameError, Event,
+    PairingCode, Resource,
 };
 use ports::{NewDevice, RepositoryError};
 
@@ -38,7 +38,8 @@ impl PairDevice {
     /// is not looked up), then redeems the code and creates the device in
     /// one step of the repository. The new device is the actor of the
     /// `paired` audit entry: the repository completes its id, never the
-    /// code nor the token.
+    /// code nor the token. Publishes [`Event::DevicePaired`] once a code
+    /// was redeemed.
     pub async fn execute(&self, code: &str, name: &str) -> Result<PairedDevice, PairError> {
         let name = DeviceName::new(name).map_err(PairError::InvalidName)?;
         let code = PairingCode::parse(code).map_err(|_| PairError::InvalidCode)?;
@@ -67,6 +68,7 @@ impl PairDevice {
             )
             .await?
             .ok_or(PairError::InvalidCode)?;
+        self.0.events.publish(Event::DevicePaired(device.id));
         Ok(PairedDevice { device, token })
     }
 }

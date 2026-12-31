@@ -187,11 +187,10 @@ bearer token.
 - `GET /events` is a server-sent event stream.
 
 The stream starts with `retry: 3000`. Each event is one `data:` line
-holding JSON tagged by `type`: `job` (a job changed), `device_revoked`
-(reload the device list), `settings_changed` (reload the settings),
-`tags_changed` (reload the tags), `sync_changed` (reload
-`GET /api/v1/sync`), `accounts_changed` (reload the
-accounts), `mails_changed` (reload the lists of mails, at most once a second),
+holding JSON tagged by `type`: `job` (a job changed), `device_paired` and
+`device_revoked` (reload the device list), `settings_changed` (reload the
+settings), `tags_changed` (reload the tags), `sync_changed` (reload
+`GET /api/v1/sync`), `accounts_changed` (reload the accounts), `mails_changed` (reload the lists of mails, at most once a second),
 `trusted_senders_changed` (reload the trusted senders), `classifier_budget`
 (the monthly classifier budget crossed a threshold, `level` is `warning` or
 `reached`: reload `GET /api/v1/classifier/status`) or `resync` (events were

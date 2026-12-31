@@ -478,7 +478,8 @@ unsubscribes. `events.state` is the state of the stream: a screen that loads onl
 on connect also loads when it is already `connected`.
 
 On connect, Settings reloads health, devices, accounts, tags and jobs; `job` events add,
-update or drop a running job, `device_revoked` reloads the devices, and
+update or drop a running job, `device_paired` and `device_revoked` reload the
+devices, and
 `accounts_changed` and `sync_changed` reload the accounts (the time of the last
 sync changes without an `accounts_changed`). `src/lib/accounts/removals.ts`
 follows a removal from the `job` events, and asks `GET /jobs/{id}` when it may

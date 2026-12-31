@@ -1412,6 +1412,11 @@ export interface components {
             /** Format: int64 */
             device_id: number;
             /** @enum {string} */
+            type: "device_paired";
+        } | {
+            /** Format: int64 */
+            device_id: number;
+            /** @enum {string} */
             type: "device_revoked";
         } | {
             /** @enum {string} */

@@ -30,7 +30,8 @@ export function createStatusHandlers(deps: StatusHandlerDeps) {
 			if (event.type === 'job') {
 				deps.removals.apply(event.job);
 				deps.jobSync.apply(event.job);
-			} else if (event.type === 'device_revoked') deps.deviceSync.changed();
+			} else if (event.type === 'device_paired' || event.type === 'device_revoked')
+				deps.deviceSync.changed();
 			// The last sync of an account changes without an `accounts_changed`.
 			else if (event.type === 'accounts_changed' || event.type === 'sync_changed')
 				deps.accountSync.changed();

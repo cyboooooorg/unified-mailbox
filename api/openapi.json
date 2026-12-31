@@ -5482,6 +5482,26 @@
           },
           {
             "type": "object",
+            "description": "A device was paired: reload the device list.",
+            "required": [
+              "device_id",
+              "type"
+            ],
+            "properties": {
+              "device_id": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "device_paired"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
             "description": "A device was revoked: a hint to reload the device list.",
             "required": [
               "device_id",

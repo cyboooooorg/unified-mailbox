@@ -297,8 +297,31 @@ mod tests {
         f.revoke(paired.device.id).await;
         assert!(matches!(
             f.bus.events().as_slice(),
-            [domain::Event::DeviceRevoked(id)] if *id == paired.device.id
+            [_, domain::Event::DeviceRevoked(id)] if *id == paired.device.id
         ));
+    }
+
+    #[tokio::test]
+    async fn pair_publishes_device_paired() {
+        let f = fixture();
+        let paired = f.pair_new("Phone").await;
+        assert!(matches!(
+            f.bus.events().as_slice(),
+            [domain::Event::DevicePaired(id)] if *id == paired.device.id
+        ));
+    }
+
+    #[tokio::test]
+    async fn refused_pairing_publishes_nothing() {
+        let f = fixture();
+        let code = f.code().await;
+        assert!(f.pair(&code, "  ").await.is_err()); // invalid name
+        assert!(f.pair("0000-0000", "Phone").await.is_err()); // unknown code
+        assert!(f.pair("nope", "Phone").await.is_err()); // malformed code
+        assert!(f.bus.events().is_empty());
+        f.pair(&code, "Phone").await.unwrap();
+        assert!(f.pair(&code, "Tablet").await.is_err()); // used code
+        assert_eq!(f.bus.events().len(), 1);
     }
 
     #[tokio::test]
