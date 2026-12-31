@@ -1093,11 +1093,57 @@ describe('opening a mail', () => {
 
 	it('closes to the list a conversation opened by its address', async () => {
 		mails = threadMails(mails);
-		await open('?mail=999');
+		await open('?is=unread&mail=999');
 		await mail(/^You/).click();
+		await mail(/Archive/).click();
+		expect(app.entries).toHaveLength(3);
+		await expect.element(mail(/^You/)).toBeVisible();
 		await userEvent.keyboard('{Escape}');
-		expect(goBack).not.toHaveBeenCalled();
-		expect(address()).toBe('');
+		expect(goBack.mock.calls).toEqual([[-2]]);
+		// Back then leaves the inbox, as before.
+		await vi.waitFor(() => expect(address()).toBe('?is=unread'));
+		expect(app.entries).toHaveLength(1);
+	});
+
+	it('goes on from the conversation to a mail of the list, then closes over all', async () => {
+		mails = threadMails(mails);
+		await reading();
+		await row(1).click();
+		await mail(/^You/).click();
+		await row(3).click();
+		expect(address()).toBe('?mail=996');
+		await userEvent.keyboard('{Escape}');
+		expect(goBack.mock.calls).toEqual([[-2]]);
+		expect(app.entries).toHaveLength(1);
+	});
+
+	const conversations = () =>
+		mocks.get.mock.calls.filter(([path]) => path === '/api/v1/mails/{id}/conversation').length;
+
+	it('asks for the conversation again when the same mail opens, or the stream connects', async () => {
+		await reading();
+		await row(1).click();
+		await vi.waitFor(() => expect(conversations()).toBe(1));
+		await userEvent.keyboard('{Escape}');
+		await row(1).click();
+		await vi.waitFor(() => expect(conversations()).toBe(2));
+		mocks.listeners.forEach((one) => one.onConnect());
+		await vi.waitFor(() => expect(conversations()).toBe(3));
+	});
+
+	it.each([
+		[404, 0],
+		[500, 1]
+	])('after a %i for the conversation, shows %i message', async (status, shown) => {
+		const get = mocks.get.getMockImplementation() as (...asked: unknown[]) => unknown;
+		mocks.get.mockImplementation((path: string, ...rest: unknown[]) =>
+			path === '/api/v1/mails/{id}/conversation' ? answer(undefined, status) : get(path, ...rest)
+		);
+		await open('?mail=999');
+		await vi.waitFor(() => expect(conversations()).toBe(1));
+		await expect.element(subject()).toHaveTextContent('Photos du week-end');
+		await new Promise((done) => setTimeout(done, 100));
+		expect(browser.getByText('The conversation could not be loaded.').all()).toHaveLength(shown);
 	});
 
 	it('reads the conversation again when the mails change', async () => {

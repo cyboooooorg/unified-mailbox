@@ -1012,6 +1012,12 @@ need the bearer token, except the two under `/mail-views` and
 Otherwise it is `true` for a mail rescued from junk, and for any other mail
 neither first seen in junk nor tagged `spam`.
 
+- `GET /mails/{id}/conversation` returns the mails of its conversation, sent
+  ones included, as `{"mails": […], "total": 4}`: the items of `GET /mails`,
+  oldest first. What is in the trash is left out, except the mail asked for.
+  `mails` stops at the 100 newest, `total` counts them all. A mail that its
+  mailbox puts in no conversation is alone. Read from the index too, with the
+  same `404`.
 - `POST /mails/{id}/view`, without a body, reads the HTML of a mail from its
   mailbox, makes it safe to show and answers with the address of a document:
 

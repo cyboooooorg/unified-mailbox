@@ -10,6 +10,8 @@ declare global {
 		interface PageState {
 			/** How many entries lie above the list, this open mail included: closing goes back over them. */
 			aboveList?: number;
+			/** The same above a mail that its address opened, with no list below it. */
+			aboveMail?: number;
 		}
 		// interface Platform {}
 	}

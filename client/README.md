@@ -403,7 +403,8 @@ navigation.
   line of the facts leads to it, since a long mail would hide it. Choosing a mail
   opens it in the reader, with an entry of the history: Back returns to the one
   before, while closing goes back to the list over all of them
-  (`page.state.aboveList` counts them).
+  (`page.state.aboveList` counts them; `aboveMail` when the open mail came from
+  an address, such as a link of Home, with no list below it).
 - **Read** after 1.5 s of visible page, once per opening; not for a mail missing
   from the mailbox or in the trash.
 

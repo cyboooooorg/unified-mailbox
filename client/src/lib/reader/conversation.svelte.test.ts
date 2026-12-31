@@ -92,6 +92,18 @@ it('waits for the last request before it says that it failed', async () => {
 	expect(one.failed).toBe(true);
 });
 
+it('is still trying again when an older request answers', async () => {
+	const one = make();
+	one.follow(1);
+	await settle[0](null);
+	void one.retry();
+	one.reload();
+	await settle[1](null);
+	expect([one.failed, one.retrying]).toEqual([true, true]);
+	await settle[2](null);
+	expect([one.failed, one.retrying]).toEqual([true, false]);
+});
+
 it('tries again once at a time, and keeps the failure until the answer', async () => {
 	const one = make();
 	void one.retry();

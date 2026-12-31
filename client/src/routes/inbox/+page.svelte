@@ -166,7 +166,6 @@
 		const inside = pane?.contains(document.activeElement) ?? false;
 		byKey = how === 'key' || how === 'thread' || (how === 'next' && inside);
 		const first = openId === null;
-		const above = page.state.aboveList;
 		// A fixed app path: there is nothing to resolve against a base.
 		// eslint-disable-next-line svelte/no-navigation-without-resolve
 		void goto(`/inbox${withMail(page.url.search, mail.id)}`, {
@@ -174,23 +173,42 @@
 			// From one mail of the list to another, one Back is still enough. From the conversation,
 			// Back returns to the mail that led there.
 			replace: !first && how !== 'thread',
-			state: first
-				? { aboveList: 1 }
-				: how === 'thread' && above
-					? { ...page.state, aboveList: above + 1 }
-					: { ...page.state },
+			state: first ? { aboveList: 1 } : how === 'thread' ? oneMore() : { ...page.state },
 			persistState: true
 		});
 	}
 
+	/** One more entry above the list, or above the mail that an address opened. */
+	function oneMore(): App.PageState {
+		const { aboveList, aboveMail = 0 } = page.state;
+		return aboveList ? { aboveList: aboveList + 1 } : { aboveMail: aboveMail + 1 };
+	}
+
+	function toList() {
+		// eslint-disable-next-line svelte/no-navigation-without-resolve
+		void goto(`/inbox${withMail(page.url.search, null)}`, { reset: false, replace: true });
+	}
+
+	/** Going back to the mail that an address opened, which the list then replaces. */
+	let leaving = false;
+	$effect(() => {
+		const { aboveMail } = page.state;
+		untrack(() => {
+			if (!leaving || aboveMail) return;
+			leaving = false;
+			toList();
+		});
+	});
+
 	function close() {
 		if (openId === null || closing) return;
 		closing = true;
-		if (page.state.aboveList) history.go(-page.state.aboveList);
-		else {
-			// eslint-disable-next-line svelte/no-navigation-without-resolve
-			void goto(`/inbox${withMail(page.url.search, null)}`, { reset: false, replace: true });
-		}
+		const { aboveList, aboveMail } = page.state;
+		if (aboveList) history.go(-aboveList);
+		else if (aboveMail) {
+			leaving = true;
+			history.go(-aboveMail);
+		} else toList();
 	}
 
 	/** A key from the open mail: `u`, `v`, `m`, `d` and the moves act on it, even when the list does not show it. */

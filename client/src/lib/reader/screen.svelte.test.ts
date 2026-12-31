@@ -317,6 +317,8 @@ describe('the facts', () => {
 			'Conversation',
 			'Statistics'
 		]);
+		// Muted, and alone in its conversation.
+		expect(fact('Conversation')).not.toContain('See the');
 		expect(fact('Statistics')).toBe('Left out of the statistics.');
 		expect(fact('From')).toContain('Ann Invented');
 		expect(fact('From')).toContain('ann@example.com');
@@ -1052,7 +1054,7 @@ describe('the conversation', () => {
 
 	const three = () =>
 		thread(
-			{ id: 3, location: 'archive', summary: 'An older summary.' },
+			{ id: 3, location: 'archive', summary: 'An older summary.', preview: 'Not this' },
 			{ id: 4, sent: true, location: 'sent', preview: 'My invented answer' },
 			{ id: 1, summary: 'The open one.' }
 		);
@@ -1079,6 +1081,9 @@ describe('the conversation', () => {
 		await expect.element(open).not.toMatchTextContent(/Inbox/);
 		expect(open.element().querySelector('button')).toBeNull();
 		expect(open.element().querySelector('[aria-current="true"]')).not.toBeNull();
+		await expect.element(items().nth(0)).toMatchTextContent(/Jan 5/);
+		await expect.element(items().nth(0)).not.toMatchTextContent(/Not this/);
+		await expect.element(text(/newest are shown/)).not.toBeInTheDocument();
 		await items().nth(1).getByRole('button').click();
 		expect(onopen.mock.calls).toEqual([[4]]);
 	});
@@ -1095,6 +1100,37 @@ describe('the conversation', () => {
 		await expect.element(items().nth(0)).toMatchTextContent(/\(unknown sender\).*Clients\/Acme/s);
 		await expect.element(items().nth(1)).toMatchTextContent(/Phishing.*Missing.*Junk/s);
 		await expect.element(browser.getByText('<b>not bold</b>')).toBeVisible();
+	});
+
+	it('names an address alone, without what turns a text round, and where a sent mail went', async () => {
+		fetchConversation.mockResolvedValue(
+			thread(
+				{ id: 2, sender_name: null, location: 'folder', folder_path: 'Cli\u202eents' },
+				{ id: 3, sender_name: 'An\u202en' },
+				{ id: 4, sent: true, location: 'trash' },
+				{ id: 1 }
+			)
+		);
+		await read();
+		await expect.element(items().nth(0)).toMatchTextContent(/ann@example\.com.*Clients/s);
+		await expect.element(items().nth(1)).toMatchTextContent(/Ann/);
+		await expect.element(items().nth(2)).toMatchTextContent(/You.*Trash/s);
+	});
+
+	it('that comes late leaves the text in place once scrolled', async () => {
+		answer.facts = facts({ formatted: false, text: 'Invented line.\n'.repeat(200) });
+		let settle!: (thread: Mail) => void;
+		fetchConversation.mockReturnValue(new Promise((resolve) => (settle = resolve)));
+		await read();
+		const line = () => document.querySelector('.text')!.getBoundingClientRect().top;
+		await expect.poll(() => document.querySelector('.text')).not.toBeNull();
+		window.scrollTo(0, 400);
+		const before = line();
+		settle(three());
+		await expect.element(title(3)).toBeInTheDocument();
+		await expect.poll(() => Math.abs(line() - before)).toBeLessThan(2);
+		expect(window.scrollY).toBeGreaterThan(400);
+		window.scrollTo(0, 0);
 	});
 
 	it('leads to the mails from the facts, beside the mute', async () => {
@@ -1122,6 +1158,33 @@ describe('the conversation', () => {
 		fetchConversation.mockResolvedValue(three());
 		await button('Try again').click();
 		await expect.element(title(3)).toHaveFocus();
+	});
+
+	it('says that it tries again, and leaves the focus where the user went', async () => {
+		fetchConversation.mockResolvedValue(null);
+		await read();
+		await expect.element(button('Try again')).toBeVisible();
+		await expect.poll(frame).not.toBeNull();
+		let settle!: (thread: Mail) => void;
+		fetchConversation.mockReturnValue(new Promise((resolve) => (settle = resolve)));
+		await button('Try again').click();
+		await expect
+			.element(button('Loading the conversation…'))
+			.toHaveAttribute('aria-disabled', 'true');
+		(button('Archive').element() as HTMLElement).focus();
+		settle(three());
+		await expect.element(title(3)).toBeVisible();
+		await expect.element(button('Archive')).toHaveFocus();
+	});
+
+	it('gives the focus to the subject when the new try finds the mail alone', async () => {
+		fetchConversation.mockResolvedValue(null);
+		await read();
+		await expect.element(button('Try again')).toBeVisible();
+		await expect.poll(frame).not.toBeNull();
+		fetchConversation.mockResolvedValue(thread({ id: 1 }));
+		await button('Try again').click();
+		await expect.element(heading()).toHaveFocus();
 	});
 
 	it('does not wait for the document, and is not asked before the facts', async () => {

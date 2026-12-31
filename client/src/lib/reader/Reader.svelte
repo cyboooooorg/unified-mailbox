@@ -297,7 +297,7 @@
 			<p class="quiet">{m.reader_no_text()}</p>
 		{/if}
 
-		<Conversation bind:this={thread} {conversation} {onopen} />
+		<Conversation bind:this={thread} {conversation} {onopen} onalone={() => heading?.focus()} />
 	{/if}
 
 	{#if narrow.current && facts}

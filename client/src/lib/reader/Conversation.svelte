@@ -15,9 +15,11 @@
 	interface Props {
 		conversation: ConversationState;
 		onopen: (id: number) => void;
+		/** A new try found that the mail is alone: the button left with the focus, and nothing took its place. */
+		onalone: () => void;
 	}
 
-	let { conversation, onopen }: Props = $props();
+	let { conversation, onopen, onalone }: Props = $props();
 
 	type Mail = Conversation['mails'][number];
 
@@ -51,7 +53,9 @@
 		await conversation.retry();
 		await tick();
 		// The button left with the focus.
-		if (document.activeElement === document.body) heading?.focus({ preventScroll: true });
+		if (document.activeElement !== document.body) return;
+		if (heading) heading.focus({ preventScroll: true });
+		else onalone();
 	}
 </script>
 
