@@ -26,6 +26,7 @@
 	import { openMail, withMail } from '../../lib/reader/address';
 	import { attachmentsApi } from '../../lib/reader/attachments-api';
 	import { createAttachments } from '../../lib/reader/attachments.svelte';
+	import { createConversation } from '../../lib/reader/conversation.svelte';
 	import Reader from '../../lib/reader/Reader.svelte';
 	import { createReader } from '../../lib/reader/reader.svelte';
 	import { messages } from '../../lib/ui';
@@ -74,6 +75,14 @@
 		now: () => Date.now()
 	});
 	const attachments = createAttachments(attachmentsApi);
+	const conversation = createConversation({
+		fetch: async (id) => {
+			const { data, response } = await api.GET('/api/v1/mails/{id}/conversation', {
+				params: { path: { id } }
+			});
+			return data ?? (response.status === 404 ? 'missing' : null);
+		}
+	});
 
 	let list = $state<{
 		readerKey(event: KeyboardEvent): void;
@@ -108,6 +117,8 @@
 	let focus = $state(false);
 	/** The keyboard opened it: the focus follows. */
 	let byKey = false;
+	/** The mail on its way: until it is there, `page.state` tells of the one before. */
+	let coming: Promise<unknown> | null = null;
 	/** The list is on its way back: a second press would leave the app. */
 	let closing = false;
 
@@ -148,34 +159,67 @@
 	}
 
 	/** By the address, so that a link and Back restore it. */
-	function open(mail: Mail, how: 'click' | 'key' | 'move' | 'next') {
+	function open(mail: Pick<Mail, 'id'>, how: 'click' | 'key' | 'move' | 'next' | 'thread') {
 		if (mail.id === openId) {
 			if (how === 'key') focus = true;
 			return;
 		}
 		// The button pressed leaves with its mail.
 		const inside = pane?.contains(document.activeElement) ?? false;
-		byKey = how === 'key' || (how === 'next' && inside);
+		byKey = how === 'key' || how === 'thread' || (how === 'next' && inside);
 		const first = openId === null;
 		// A fixed app path: there is nothing to resolve against a base.
 		// eslint-disable-next-line svelte/no-navigation-without-resolve
-		void goto(`/inbox${withMail(page.url.search, mail.id)}`, {
+		const going = goto(`/inbox${withMail(page.url.search, mail.id)}`, {
 			reset: false,
-			// From one mail to another, one Back is still enough.
-			replace: !first,
-			state: first ? { fromList: true } : { ...page.state },
+			// From one mail of the list to another, one Back is still enough. From the conversation,
+			// Back returns to the mail that led there.
+			replace: !first && how !== 'thread',
+			state: first ? { aboveList: 1 } : how === 'thread' ? oneMore() : { ...page.state },
 			persistState: true
 		});
+		const arrived = Promise.resolve(going)
+			.catch(() => {})
+			.then(() => {
+				if (coming === arrived) coming = null;
+			});
+		coming = arrived;
 	}
 
-	function close() {
+	/** One more entry above the list, or above the mail that an address opened. */
+	function oneMore(): App.PageState {
+		const { aboveList, aboveMail = 0 } = page.state;
+		return aboveList ? { aboveList: aboveList + 1 } : { aboveMail: aboveMail + 1 };
+	}
+
+	function toList() {
+		// eslint-disable-next-line svelte/no-navigation-without-resolve
+		void goto(`/inbox${withMail(page.url.search, null)}`, { reset: false, replace: true });
+	}
+
+	/** Going back to the mail that an address opened, which the list then replaces. */
+	let leaving = false;
+	$effect(() => {
+		const { aboveMail } = page.state;
+		untrack(() => {
+			if (!leaving || aboveMail) return;
+			leaving = false;
+			toList();
+		});
+	});
+
+	async function close() {
+		if (openId === null || closing) return;
+		// How far back the list lies is known once the mail is there.
+		while (coming) await coming;
 		if (openId === null || closing) return;
 		closing = true;
-		if (page.state.fromList) history.back();
-		else {
-			// eslint-disable-next-line svelte/no-navigation-without-resolve
-			void goto(`/inbox${withMail(page.url.search, null)}`, { reset: false, replace: true });
-		}
+		const { aboveList, aboveMail } = page.state;
+		if (aboveList) history.go(-aboveList);
+		else if (aboveMail) {
+			leaving = true;
+			history.go(-aboveMail);
+		} else toList();
 	}
 
 	/** A key from the open mail: `u`, `v`, `m`, `d` and the moves act on it, even when the list does not show it. */
@@ -216,11 +260,16 @@
 		if (mail && mayCorrect(mail) && names?.tags.length) tagOpen = true;
 	}
 
+	function reload() {
+		reader.reload();
+		conversation.reload();
+	}
+
 	onMount(() =>
 		events.subscribe({
-			onConnect: () => reader.reload(),
+			onConnect: reload,
 			onEvent: (event) => {
-				if (event.type === 'mails_changed') reader.reload();
+				if (event.type === 'mails_changed') reload();
 			}
 		})
 	);
@@ -271,6 +320,7 @@
 				<Reader
 					{reader}
 					{attachments}
+					{conversation}
 					{focus}
 					onfocused={() => (focus = false)}
 					{account}
@@ -300,6 +350,7 @@
 					onsettle={() => {
 						if (reader.facts) list?.settle([reader.facts]);
 					}}
+					onopen={(id: number) => open({ id }, 'thread')}
 					onkey={readerKey}
 				/>
 			{:else}

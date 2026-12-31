@@ -8,8 +8,10 @@ declare global {
 		// interface Locals {}
 		// interface PageData {}
 		interface PageState {
-			/** The entry before this open mail is the list: closing goes back to it. */
-			fromList?: boolean;
+			/** How many entries lie above the list, this open mail included: closing goes back over them. */
+			aboveList?: number;
+			/** The same above a mail that its address opened, with no list below it. */
+			aboveMail?: number;
 		}
 		// interface Platform {}
 	}

@@ -4,7 +4,7 @@ use application::testing::FakeMailProvider;
 use common::{Harness, at, harness, json, one_mail, pair, send, send_auth, send_with};
 use domain::{AccountId, Category, EmailAddress, FolderPath, Location, MailId, SearchText, TagKey};
 use ports::{
-    MailCounts, MailDetail, MailFolder, MailListPage, MailListQuery, MailPosition,
+    Conversation, MailCounts, MailDetail, MailFolder, MailListPage, MailListQuery, MailPosition,
     MailProviderError, MailSummary, SenderCount, TagCount, TagFilter,
 };
 use serde_json::json;
@@ -506,6 +506,37 @@ async fn one_mail_is_read_with_its_facts_and_its_text() {
             "corrected": null
         })
     );
+}
+
+#[tokio::test]
+async fn a_conversation_gives_its_mails_as_the_list_does_and_how_many_there_are() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let page = MailListPage {
+        items: vec![summary()],
+        total: 1,
+        next: None,
+    };
+    h.mail_queries.set_page(page);
+    let conversation = Conversation {
+        mails: vec![summary()],
+        total: 240,
+    };
+    h.mail_queries
+        .add_conversation(MailId::new(7), conversation);
+    let listed = json(send_auth(&h.router, "GET", MAILS, &token).await).await;
+    let uri = format!("{MAILS}/7/conversation");
+    let res = send_auth(&h.router, "GET", &uri, &token).await;
+    assert_eq!(res.status(), 200);
+    let expected = json!({"mails": listed["items"], "total": 240});
+    assert_eq!(json(res).await, expected);
+    assert_eq!(send(&h.router, "GET", &uri).await.status(), 401);
+    for id in ["8", "seven"] {
+        let uri = format!("{MAILS}/{id}/conversation");
+        let res = send_auth(&h.router, "GET", &uri, &token).await;
+        assert_eq!(res.status(), 404, "{id}");
+        assert_eq!(json(res).await["error"]["code"], "not_found", "{id}");
+    }
 }
 
 #[tokio::test]
@@ -1069,7 +1100,13 @@ async fn each_read_gets_the_window_of_the_moment() {
     let h = harness();
     let (_, token) = pair(&h, "Phone").await;
     h.mail_queries.add_detail(mail_detail());
-    for uri in [MAILS, COUNTS, SENDERS, "/api/v1/mails/7"] {
+    let alone = Conversation {
+        mails: vec![],
+        total: 0,
+    };
+    h.mail_queries.add_conversation(MailId::new(7), alone);
+    let conversation = "/api/v1/mails/7/conversation";
+    for uri in [MAILS, COUNTS, SENDERS, "/api/v1/mails/7", conversation] {
         h.mail_queries.forget_window();
         assert_eq!(send_auth(&h.router, "GET", uri, &token).await.status(), 200);
         let expected = common::FOLLOW_UP.window(ports::Clock::now(&*h.clock));

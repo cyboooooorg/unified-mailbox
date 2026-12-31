@@ -5,7 +5,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import type { components } from '../api/schema';
 	import { withoutBidi } from '../i18n/bidi';
-	import { formatDateTime } from '../i18n/format';
+	import { formatDateTime, formatNumber } from '../i18n/format';
 	import { locale } from '../i18n/locale.svelte';
 	import Recipients from '../i18n/Recipients.svelte';
 	import { tagName } from '../inbox/names';
@@ -13,6 +13,7 @@
 	import { followUpOf, settleLabel } from '../moves/follow-up';
 	import { Button, Tag } from '../ui';
 	import type { Facts } from './reader.svelte';
+	import { keepStill } from './still';
 	import TagMenu from './TagMenu.svelte';
 
 	interface Props {
@@ -25,9 +26,29 @@
 		tagOpen: boolean;
 		ontag: (tag: string) => void;
 		onsettle: () => void;
+		/** How many mails its conversation has; 0 when it is alone, or before it is known. */
+		conversation: number;
+		/** Leads to them. */
+		onconversation: () => void;
 	}
 
-	let { facts, account, tags, tagOpen = $bindable(), ontag, onsettle }: Props = $props();
+	let {
+		facts,
+		account,
+		tags,
+		tagOpen = $bindable(),
+		ontag,
+		onsettle,
+		conversation,
+		onconversation
+	}: Props = $props();
+
+	// Its line comes after the mail, which must not move under the eyes.
+	let end = $state<HTMLElement>();
+	$effect.pre(() => {
+		void conversation;
+		if (end) void keepStill(end);
+	});
 
 	const address = $derived(withoutBidi(facts.sender));
 	const name = $derived(withoutBidi(facts.sender_name));
@@ -89,7 +110,7 @@
 	{#if followUp}
 		<div>
 			<dt>{m.reader_reply()}</dt>
-			<dd class="follow-up">
+			<dd class="with-button">
 				<span>{followUp === 'to_reply' ? m.reader_to_reply() : m.reader_waiting()}</span>
 				<Button compact onclick={onsettle}>{settleLabel([facts])}</Button>
 			</dd>
@@ -134,10 +155,17 @@
 			<dd>{m.reader_lock_text()}</dd>
 		</div>
 	{/if}
-	{#if facts.muted}
+	{#if facts.muted || conversation > 0}
 		<div>
 			<dt>{m.reader_conversation()}</dt>
-			<dd>{m.reader_muted_text()}</dd>
+			<dd class="with-button">
+				{#if facts.muted}<span>{m.reader_muted_text()}</span>{/if}
+				{#if conversation > 0}
+					<Button compact onclick={onconversation}>
+						{m.conversation_see({ count: formatNumber(conversation, locale.current) })}
+					</Button>
+				{/if}
+			</dd>
 		</div>
 	{/if}
 	{#if facts.left_out}
@@ -147,6 +175,7 @@
 		</div>
 	{/if}
 </dl>
+<div class="end" bind:this={end}></div>
 
 <style>
 	dl {
@@ -173,11 +202,18 @@
 	dd :global(span) {
 		font-size: inherit;
 	}
-	.follow-up {
+	.with-button {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 0.375rem 0.75rem;
+	}
+	/* Marks the place of what follows, and takes none of the space between two blocks. */
+	.end {
+		display: block;
+		margin-top: -0.875rem;
+		padding: 0;
+		border: 0;
 	}
 	.check {
 		display: flex;

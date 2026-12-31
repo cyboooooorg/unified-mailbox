@@ -142,6 +142,49 @@ export function followedMails(mails: Mail[]): Mail[] {
 	];
 }
 
+/** The mails of one conversation, oldest first; the last is the second one of the inbox. */
+export const THREAD = [440, 441, 442, 999];
+
+/** The mails, with those that make a conversation with the second one of the inbox. */
+export function threadMails(mails: Mail[]): Mail[] {
+	const last = mails.find((mail) => mail.id === THREAD[3])!;
+	const at = (days: number) =>
+		new Date(new Date(last.received_at).getTime() - days * DAY).toISOString();
+	const before: Partial<Mail>[] = [
+		{ location: 'archive', summary: 'Propose un week-end à la montagne.' },
+		{
+			location: 'sent',
+			sent: true,
+			sorted: false,
+			tag: null,
+			sender: 'ann@example.com',
+			sender_name: 'Ann',
+			recipients: ['sender@example.com'],
+			summary: null,
+			preview: 'Avec plaisir ! Je prends l’appareil photo, tu t’occupes du gîte ?'
+		},
+		{ location: 'folder', folder_path: 'Famille/Vacances', summary: 'Le gîte est réservé.' }
+	];
+	return [
+		...mails,
+		...before.map((over, index) => ({
+			...last,
+			is_read: true,
+			id: THREAD[index],
+			received_at: at(9 - 2 * index),
+			...over
+		}))
+	];
+}
+
+export function conversationOf(mails: Mail[], id: number): Schemas['ConversationDto'] | undefined {
+	const one = mails.find((mail) => mail.id === id);
+	if (!one) return undefined;
+	const thread = THREAD.flatMap((of) => mails.find((mail) => mail.id === of) ?? []);
+	const found = thread.includes(one) ? thread : [one];
+	return { mails: found, total: found.length };
+}
+
 export const tags: Schemas['TagDto'][] = (
 	[
 		['important', '#d64545'],

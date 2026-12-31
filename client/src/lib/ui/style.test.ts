@@ -39,6 +39,7 @@ describe('the style document', () => {
 		const small = sizes.filter(({ size }) => size === '15').map(({ file }) => file);
 		expect([...new Set(small)].sort()).toEqual([
 			'lib/inbox/MailRow.svelte',
+			'lib/reader/Conversation.svelte',
 			'lib/reader/Facts.svelte',
 			'lib/reader/TagMenu.svelte',
 			'lib/ui/Chip.svelte'

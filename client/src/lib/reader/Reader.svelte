@@ -18,6 +18,8 @@
 	import { narrow, twoPanes } from '../ui/width.svelte';
 	import AttachmentList from './AttachmentList.svelte';
 	import type { Attachments } from './attachments.svelte';
+	import Conversation from './Conversation.svelte';
+	import type { ConversationState } from './conversation.svelte';
 	import Facts from './Facts.svelte';
 	import LinksPanel from './LinksPanel.svelte';
 	import MailFrame from './MailFrame.svelte';
@@ -27,6 +29,7 @@
 	interface Props {
 		reader: Reader;
 		attachments: Attachments;
+		conversation: ConversationState;
 		/** The opening asks for the focus on the subject. */
 		focus: boolean;
 		onfocused: () => void;
@@ -47,6 +50,8 @@
 		onleaveout: (leftOut: boolean) => void;
 		/** Nothing more is expected of the mail. */
 		onsettle: () => void;
+		/** Another mail of the conversation is chosen. */
+		onopen: (id: number) => void;
 		/** A key pressed inside the mail. */
 		onkey: (event: KeyboardEvent) => void;
 	}
@@ -54,6 +59,7 @@
 	let {
 		reader,
 		attachments,
+		conversation,
 		focus,
 		onfocused,
 		account,
@@ -69,6 +75,7 @@
 		onconfirm,
 		onleaveout,
 		onsettle,
+		onopen,
 		onkey
 	}: Props = $props();
 
@@ -145,6 +152,14 @@
 		untrack(() => attachments.follow(id, may));
 	});
 	onDestroy(() => attachments.follow(null, null));
+
+	// After the facts: it never delays the mail.
+	$effect(() => {
+		const id = facts ? reader.id : null;
+		untrack(() => conversation.follow(id));
+	});
+	onDestroy(() => conversation.follow(null));
+	let thread = $state<{ show(): void }>();
 
 	async function loadImages() {
 		if (!(await reader.loadImages())) messages.show(m.reader_images_failed());
@@ -226,6 +241,8 @@
 			bind:tagOpen
 			{ontag}
 			{onsettle}
+			conversation={conversation.total}
+			onconversation={() => thread?.show()}
 		/>
 		<AttachmentList {attachments} />
 
@@ -279,6 +296,8 @@
 		{:else}
 			<p class="quiet">{m.reader_no_text()}</p>
 		{/if}
+
+		<Conversation bind:this={thread} {conversation} {onopen} onalone={() => heading?.focus()} />
 	{/if}
 
 	{#if narrow.current && facts}

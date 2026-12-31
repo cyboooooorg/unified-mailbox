@@ -16,6 +16,8 @@ pub const MAIL_PAGE_DEFAULT: u16 = 50;
 pub const MAIL_PAGE_MAX: u16 = 200;
 /// How many texts, and how many senders, one list is searched for.
 pub const SEARCH_TEXTS_MAX: usize = 10;
+/// How many mails of a conversation are read at once.
+pub const CONVERSATION_MAX: u16 = 100;
 /// The characters of the text a listed mail carries.
 pub const PREVIEW_MAX_CHARS: usize = 200;
 
@@ -190,6 +192,16 @@ pub struct MailListPage {
     pub next: Option<MailPosition>,
 }
 
+/// The mails of one conversation: an account and the thread id of its
+/// provider. A mail without a thread id is alone in its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conversation {
+    /// The newest [`CONVERSATION_MAX`], oldest first.
+    pub mails: Vec<MailSummary>,
+    /// All of them, those not in `mails` included.
+    pub total: u64,
+}
+
 /// The mails that carry one tag, or none (`None`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TagCount {
@@ -260,4 +272,13 @@ pub trait MailQueries: Send + Sync {
         id: MailId,
         window: &FollowUpWindow,
     ) -> Result<Option<MailDetail>, RepositoryError>;
+
+    /// The conversation of a mail, those the user sent included. Leaves out
+    /// what is in the trash, except the mail asked for. `None` as for
+    /// [`detail`](Self::detail).
+    async fn conversation(
+        &self,
+        id: MailId,
+        window: &FollowUpWindow,
+    ) -> Result<Option<Conversation>, RepositoryError>;
 }

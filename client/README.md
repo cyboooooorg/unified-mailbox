@@ -412,6 +412,15 @@ navigation.
   a failed download, not a page in place of the app. A file with a warning opens
   a dialog first; the server refuses it without the user's answer, also when the
   list did not know the warning yet.
+- **Conversation** (`Conversation.svelte`, `conversation.svelte.ts`): the other
+  mails of the exchange, oldest first, below the open one, from two mails on
+  (`GET /api/v1/mails/{id}/conversation`). It is asked for once the facts are
+  there, and again on `mails_changed`; a reload that fails keeps what is shown. A
+  line of the facts leads to it, since a long mail would hide it. Choosing a mail
+  opens it in the reader, with an entry of the history: Back returns to the one
+  before, while closing goes back to the list over all of them
+  (`page.state.aboveList` counts them; `aboveMail` when the open mail came from
+  an address, such as a link of Home, with no list below it).
 - **Read** after 1.5 s of visible page, once per opening; not for a mail missing
   from the mailbox or in the trash.
 

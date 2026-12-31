@@ -7,8 +7,9 @@ use domain::{
     Review, SearchText, TagKey,
 };
 use ports::{
-    Corrected, MailCounts, MailDetail, MailFolder, MailListPage, MailListQuery, MailPosition,
-    MailQueries, MailSummary, PREVIEW_MAX_CHARS, RepositoryError, SenderCount, TagCount, TagFilter,
+    CONVERSATION_MAX, Conversation, Corrected, MailCounts, MailDetail, MailFolder, MailListPage,
+    MailListQuery, MailPosition, MailQueries, MailSummary, PREVIEW_MAX_CHARS, RepositoryError,
+    SenderCount, TagCount, TagFilter,
 };
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
@@ -514,6 +515,36 @@ fn detail_query<'a>(id: MailId, window: &FollowUpWindow) -> QueryBuilder<'a, Sql
     sql
 }
 
+/// Appends the conversation of the mail `id`, read by the index of the
+/// threads. Without a thread, the mail itself.
+fn push_conversation(sql: &mut QueryBuilder<'_, Sqlite>, id: MailId, of: &(i64, Option<String>)) {
+    let (account, thread) = of;
+    match thread {
+        Some(thread) => sql
+            .push(" FROM mails WHERE account_id = ")
+            .push_bind(*account)
+            .push(" AND thread_id = ")
+            .push_bind(thread.clone())
+            .push(" AND (location <> 'trash' OR id = ")
+            .push_bind(id.get())
+            .push(")"),
+        None => sql.push(" FROM mails WHERE id = ").push_bind(id.get()),
+    };
+}
+
+fn conversation_query<'a>(
+    id: MailId,
+    of: &(i64, Option<String>),
+    window: &FollowUpWindow,
+) -> QueryBuilder<'a, Sqlite> {
+    let mut sql = QueryBuilder::new("");
+    push_columns(&mut sql, window);
+    push_conversation(&mut sql, id, of);
+    sql.push(" ORDER BY received_at DESC, id DESC LIMIT ")
+        .push_bind(i64::from(CONVERSATION_MAX));
+    sql
+}
+
 fn detail(row: DetailRow) -> Result<MailDetail, RepositoryError> {
     let gone_since = row
         .gone_since
@@ -674,6 +705,47 @@ impl MailQueries for Store {
             .await
             .map_err(fail)?;
         row.map(detail).transpose()
+    }
+
+    async fn conversation(
+        &self,
+        id: MailId,
+        window: &FollowUpWindow,
+    ) -> Result<Option<Conversation>, RepositoryError> {
+        // One transaction: the total and the mails tell the same moment.
+        let mut tx = self.read().begin().await.map_err(fail)?;
+        let of: Option<(i64, Option<String>)> = sqlx::query_as(
+            "SELECT account_id, thread_id FROM mails WHERE id = ? \
+             AND account_id IN (SELECT id FROM accounts WHERE removing_at IS NULL)",
+        )
+        .bind(id.get())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(fail)?;
+        let Some(of) = of else {
+            return Ok(None);
+        };
+        let mut count = QueryBuilder::new("SELECT count(*)");
+        push_conversation(&mut count, id, &of);
+        let total: i64 = count
+            .build_query_scalar()
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(fail)?;
+        let rows: Vec<Row> = conversation_query(id, &of, window)
+            .build_query_as()
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(fail)?;
+        tx.commit().await.map_err(fail)?;
+        Ok(Some(Conversation {
+            mails: rows
+                .into_iter()
+                .rev()
+                .map(summary)
+                .collect::<Result<Vec<_>, _>>()?,
+            total: total as u64,
+        }))
     }
 }
 
@@ -2258,6 +2330,124 @@ pub(crate) mod tests {
         assert_eq!(
             store.detail(MailId::new(id), &window()).await.unwrap(),
             None
+        );
+    }
+
+    /// The ids of the conversation of a mail, in order, and its total.
+    async fn thread(store: &Store, id: i64) -> (Vec<i64>, u64) {
+        let read = store.conversation(MailId::new(id), &window()).await;
+        let read = read.unwrap().unwrap();
+        (read.mails.iter().map(|m| m.id.get()).collect(), read.total)
+    }
+
+    #[tokio::test]
+    async fn a_conversation_goes_from_the_oldest_to_the_newest_without_the_trash() {
+        let (store, _dir, a) = one_account().await;
+        let day = |at: &'static str| ("received_at", at);
+        let trash = ("location", "'trash'");
+        let [late, first, sent, junk, thrown, _other] = mails(
+            &store,
+            a,
+            [
+                &[T1, day("'2026-12-05T09:00:00.000Z'")],
+                &[
+                    T1,
+                    day("'2026-12-01T09:00:00.000Z'"),
+                    ("location", "'archive'"),
+                ],
+                &[T1, day("'2026-12-02T09:00:00.000Z'"), SOURCE, SENT],
+                &[
+                    T1,
+                    day("'2026-12-05T09:00:00.000Z'"),
+                    ("location", "'junk'"),
+                ],
+                &[T1, day("'2026-12-04T09:00:00.000Z'"), trash],
+                &[("thread_id", "'t2'")],
+            ],
+        )
+        .await;
+        for asked in [late, first, sent] {
+            assert_eq!(
+                thread(&store, asked).await,
+                (vec![first, sent, late, junk], 4)
+            );
+        }
+        // The one asked for shows, even thrown away.
+        assert_eq!(
+            thread(&store, thrown).await,
+            (vec![first, sent, thrown, late, junk], 5)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_conversation_is_of_one_account_and_a_mail_without_a_thread_is_alone() {
+        let (store, _dir, a) = one_account().await;
+        let b = account(store.write(), "outlook", "carol@example.test")
+            .await
+            .unwrap();
+        let [one, alone, _] = mails(&store, a, [&[T1], &[], &[]]).await;
+        let [other] = mails(&store, b, [&[T1]]).await;
+        assert_eq!(thread(&store, one).await, (vec![one], 1));
+        assert_eq!(thread(&store, other).await, (vec![other], 1));
+        assert_eq!(thread(&store, alone).await, (vec![alone], 1));
+        let nobody = MailId::new(999);
+        assert_eq!(store.conversation(nobody, &window()).await.unwrap(), None);
+        sqlx::query("UPDATE accounts SET removing_at = '2026-12-08T09:00:00.000Z' WHERE id = ?")
+            .bind(b)
+            .execute(store.write())
+            .await
+            .unwrap();
+        let removed = MailId::new(other);
+        assert_eq!(store.conversation(removed, &window()).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_long_conversation_gives_its_hundred_newest_mails() {
+        let (store, _dir, a) = one_account().await;
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 101) \
+             INSERT INTO mails (account_id, provider_id, thread_id, received_at, location, source) \
+             SELECT ?, 'p' || i, 't1', '2026-12-08T09:00:00.000Z', 'inbox', 'inbox' FROM n",
+        )
+        .bind(a)
+        .execute(store.write())
+        .await
+        .unwrap();
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM mails ORDER BY id")
+            .fetch_all(store.read())
+            .await
+            .unwrap();
+        assert_eq!(thread(&store, ids[50]).await, (ids[1..].to_vec(), 101));
+    }
+
+    #[tokio::test]
+    async fn the_mails_of_a_conversation_carry_their_states() {
+        let (store, _dir, a) = one_account().await;
+        let [id] = mails(&store, a, [&[T1, ASKS, ("summary", "'Invented'")]]).await;
+        let read = store.conversation(MailId::new(id), &window()).await;
+        let read = read.unwrap().unwrap();
+        assert!(read.mails[0].to_reply);
+        assert_eq!(read.mails[0].summary.as_deref(), Some("Invented"));
+    }
+
+    #[tokio::test]
+    async fn a_conversation_is_read_by_the_index_of_the_threads() {
+        let (store, _dir, a) = one_account().await;
+        let sql = conversation_query(MailId::new(1), &(a, Some("t1".into())), &window());
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(&format!("EXPLAIN QUERY PLAN {}", sql.sql()))
+                .fetch_all(store.read())
+                .await
+                .unwrap();
+        let reads: Vec<&str> = plan
+            .iter()
+            .map(|step| step.3.as_str())
+            .filter(|step| step.contains(" mails "))
+            .collect();
+        assert_eq!(
+            reads,
+            ["SEARCH mails USING INDEX mails_thread (account_id=? AND thread_id=?)"],
+            "{plan:?}"
         );
     }
 

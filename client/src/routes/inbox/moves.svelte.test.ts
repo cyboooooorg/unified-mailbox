@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page as browser, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
-import { folders, inventedMails, mailPage, tags } from '../../../e2e/mails';
+import { conversationOf, folders, inventedMails, mailPage, tags } from '../../../e2e/mails';
 import type { components } from '../../lib/api/schema';
 import { locale } from '../../lib/i18n/locale.svelte';
 import * as app from '../../lib/reader/fixtures-app.svelte';
@@ -104,7 +104,7 @@ beforeEach(async () => {
 	let jobs = 20;
 	const before = new Map<number, Mail[]>();
 	mocks.goto.mockReset().mockImplementation(app.navigate);
-	vi.spyOn(history, 'back').mockImplementation(app.back);
+	vi.spyOn(history, 'go').mockImplementation((by) => app.go(by!));
 	app.arrive('');
 	const lock = (ids: number[], locked: boolean) =>
 		(mails = mails.map((mail) => (ids.includes(mail.id) ? { ...mail, locked } : mail)));
@@ -177,6 +177,7 @@ beforeEach(async () => {
 						counters: mailbox === null ? {} : { [mailbox]: 1 }
 					});
 				}
+				if (path === '/api/v1/mails/{id}/conversation') return answer(conversationOf(mails, id!));
 				if (path === '/api/v1/mails/{id}') {
 					const mail = mails.find((one) => one.id === id);
 					return answer({

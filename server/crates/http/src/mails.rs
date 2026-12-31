@@ -13,8 +13,8 @@ use domain::{
     TagKey,
 };
 use ports::{
-    MAIL_PAGE_DEFAULT, MAIL_PAGE_MAX, MailCounts, MailFolder, MailListPage, MailListQuery,
-    MailPosition, MailSummary, SEARCH_TEXTS_MAX, SenderCount, TagCount, TagFilter,
+    Conversation, MAIL_PAGE_DEFAULT, MAIL_PAGE_MAX, MailCounts, MailFolder, MailListPage,
+    MailListQuery, MailPosition, MailSummary, SEARCH_TEXTS_MAX, SenderCount, TagCount, TagFilter,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -630,6 +630,50 @@ async fn get_mail(
     Ok(Json(opened.into()))
 }
 
+/// The mails of a conversation.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ConversationDto {
+    /// Oldest first; the 100 newest when there are more.
+    pub mails: Vec<MailDto>,
+    /// How many mails the conversation has, those not in `mails` included.
+    pub total: u64,
+}
+
+impl From<Conversation> for ConversationDto {
+    fn from(conversation: Conversation) -> Self {
+        ConversationDto {
+            mails: conversation.mails.into_iter().map(MailDto::from).collect(),
+            total: conversation.total,
+        }
+    }
+}
+
+/// Reads the conversation of a mail, those the user sent included.
+///
+/// What is in the trash is left out, except the mail asked for. A mail that
+/// its mailbox puts in no conversation is alone. Read from the index: it
+/// answers with the mailbox out of reach.
+#[utoipa::path(get, path = "/mails/{id}/conversation", operation_id = "get_conversation",
+    params(("id" = i64, Path, description = "Mail id")),
+    responses(
+        (status = 200, description = "The mails of the conversation", body = ConversationDto),
+        (status = 401, description = "Missing or invalid token", body = ErrorBody),
+        (status = 404, description = "Unknown mail, or one whose account is being removed; an id that is not a number", body = ErrorBody),
+        (status = 500, description = "Internal error", body = ErrorBody),
+    ))]
+async fn get_conversation(
+    _: CurrentDevice,
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<ConversationDto>, ApiError> {
+    let conversation = state
+        .get_conversation
+        .execute(MailId::new(id))
+        .await?
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "mail not found"))?;
+    Ok(Json(conversation.into()))
+}
+
 /// A user folder that holds at least one mail.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct MailFolderDto {
@@ -764,6 +808,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(count_mails))
         .routes(routes!(count_senders))
         .routes(routes!(get_mail))
+        .routes(routes!(get_conversation))
         .routes(routes!(list_mail_folders))
         .routes(routes!(mark_mail_read))
         .routes(routes!(mark_mails_read))
