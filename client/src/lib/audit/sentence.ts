@@ -70,7 +70,7 @@ const ENGINES: Record<string, () => string> = {
 };
 
 const tagValue = (value: unknown, { tags }: Known): string => {
-	if (value === 'unknown') return m.audit_unknown_tag();
+	if (value === 'unknown') return m.filters_untagged();
 	return typeof value === 'string' ? withoutBidi(tagName(value, tags)) : raw(value);
 };
 
@@ -269,6 +269,7 @@ export const SENTENCES: Record<Action, Partial<Record<Resource, Sentence>>> = {
 	purged: {
 		audit: ({ detail, known }) => {
 			const deleted = counted(detail('deleted'), known);
+			if (deleted?.count === 0) return m.audit_purged_none();
 			return deleted && m.audit_purged(deleted);
 		}
 	},
@@ -276,7 +277,9 @@ export const SENTENCES: Record<Action, Partial<Record<Resource, Sentence>>> = {
 	disconnected: { account: says((who) => m.audit_account_disconnected(who)) },
 	classified: {
 		mail: ({ who, after, known }) => {
-			const tag = sortedAs(after('category'), known);
+			const category = after('category');
+			if (category === 'unknown') return m.audit_unsorted(who);
+			const tag = sortedAs(category, known);
 			return tag ? m.audit_classified({ ...who, tag }) : m.audit_classified_untagged(who);
 		}
 	},
@@ -288,8 +291,15 @@ export const SENTENCES: Record<Action, Partial<Record<Resource, Sentence>>> = {
 	unmuted: { mail: says((who) => m.audit_unmuted(who)) },
 	corrected: {
 		mail: ({ who, after, known }) => {
-			const tag = sortedAs(after('category'), known);
-			return tag ? m.audit_corrected({ ...who, tag }) : m.audit_corrected_untagged(who);
+			const category = after('category');
+			if (category === 'unknown' || category === null) return m.audit_tag_removed(who);
+			const tag = sortedAs(category, known);
+			if (tag) return m.audit_corrected({ ...who, tag });
+			// A correction of the phishing verdict alone leaves the tag.
+			const phishing = after('is_phishing');
+			if (phishing === true) return m.audit_phishing_flagged(who);
+			if (phishing === false) return m.audit_phishing_cleared(who);
+			return m.audit_corrected_untagged(who);
 		}
 	},
 	phishing_flagged: { mail: says((who) => m.audit_phishing_flagged(who)) },

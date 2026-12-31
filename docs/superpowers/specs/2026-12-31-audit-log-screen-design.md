@@ -53,9 +53,11 @@ Yesterday
   valid is ignored, as in the inbox. `who` is left out on "You".
 - **Days**: Today, Yesterday, then the date. The time of each row is that of
   the browser's time zone, with the full date as its title. After midnight the
-  headings follow.
+  headings follow. The list keeps the order of the ids: an entry whose time goes
+  back over midnight joins its day's group, so a day has one heading.
 - **Show more** reads the next page (`before`), 50 entries at a time. A
-  failure keeps what is shown and offers to try again.
+  failure keeps what is shown and offers to try again. The same button stays
+  throughout; after the last page the focus goes to the first entry it brought.
 - **Nothing**: "Nothing yet." without a filter, otherwise "Nothing matches."
   and a button that clears the search and the filters, not the choice of who.
 - **New entries.** No event says that the log grew, and none is added: when
@@ -114,18 +116,18 @@ one. An action unknown for its resource falls back to "{actor}: {action},
 | setting `language` | {a} set the language to {value} |
 | setting `mode` | {a} switched to active mode / to simulation |
 | setting `autosync_paused` | {a} paused / resumed the automatic sync |
-| audit purged | The server removed {count} old entries from this log |
+| audit purged | The server removed {count} old entries from this log; none: The server found no old entry to remove from this log |
 | account added, reconnected, removed | {a} connected / reconnected / removed the mailbox {n} |
 | account disconnected | The mailbox {n} must be connected again |
 | account updated, `history_enabled` | {a} turned on / off the history of {n} |
 | account updated, `prune_accepted` | {a} accepted that the mails gone from {n} be forgotten |
 | account classification_abandoned | Claude could not sort {count} mails of {n} |
-| mail classified | {a} sorted {n} as {tag} |
+| mail classified | {a} sorted {n} as {tag}; category `unknown`: {a} could not sort {n}; no category: {a} sorted {n} |
 | mail moved | {a} moved {n} to {place}; place unchanged or unknown: {a} moved {n} |
 | mail rescued | {a} took {n} out of the junk |
 | mail locked, unlocked | {a} locked / unlocked {n} |
 | mail muted, unmuted | {a} muted / unmuted the conversation of {n} |
-| mail corrected | {a} changed the tag of {n} to {tag} |
+| mail corrected | {a} changed the tag of {n} to {tag}; `unknown` or none: {a} removed the tag of {n}; phishing alone: as phishing_flagged or phishing_cleared |
 | mail phishing_flagged, phishing_cleared | {a} reported {n} as phishing / said that {n} is not phishing |
 | mail spam_confirmed, spam_unconfirmed | {a} confirmed {n} as spam / took back the spam confirmation of {n} |
 | mail left_out, counted_again | {a} left {n} out of the statistics / counted {n} again |

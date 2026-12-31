@@ -80,7 +80,7 @@ export function parseAudit(search: URLSearchParams): AuditFilters {
 export function toSearch({ who, q, resource, account, from, to }: AuditFilters): string {
 	const search = new URLSearchParams();
 	if (who !== 'you') search.set('who', who);
-	if (q.trim()) search.set('q', q.trim());
+	if (q) search.set('q', q);
 	if (resource) search.set('resource', resource);
 	if (account !== null) search.set('account', String(account));
 	if (from) search.set('from', from);
@@ -93,7 +93,7 @@ export function toQuery({ who, q, resource, account, from, to }: AuditFilters): 
 	const query: AuditQuery = { limit: PAGE_SIZE };
 	const actor = ACTORS[who];
 	if (actor) query.actor = actor;
-	if (q.trim()) query.q = q.trim();
+	if (q) query.q = q;
 	if (resource) query.resource = resource;
 	if (account !== null) query.account_id = account;
 	const since = from && startOfDay(from);
@@ -113,7 +113,7 @@ export const filtersSet = ({ resource, account, from, to }: AuditFilters): numbe
 
 /** Whether something other than the choice of who narrows the log. */
 export const isNarrowed = (filters: AuditFilters): boolean =>
-	filters.q.trim() !== '' || filtersSet(filters) > 0;
+	filters.q !== '' || filtersSet(filters) > 0;
 
 /** The search and the filters cleared; who stays. */
 export const cleared = ({ who }: AuditFilters): AuditFilters => ({ ...START, who });

@@ -166,4 +166,59 @@ describe('the pages of the log', () => {
 		expect(ids()).toEqual([4, 3, 2]);
 		expect(fetchPage).toHaveBeenCalledTimes(2);
 	});
+
+	it('drops a read of the newest page answered after a change of filter', async () => {
+		const { log, fetchPage, ids } = setup();
+		await log.open(query);
+		const slow = later<Page>();
+		fetchPage.mockReturnValueOnce(slow.promise);
+		const refresh = log.refresh();
+		fetchPage.mockResolvedValue(page([2]));
+		await log.open({ actor: 'claude' });
+		slow.resolve(page([8, 3]));
+		await refresh;
+		expect(ids()).toEqual([2]);
+	});
+
+	it('reads again on an event after the first page failed', async () => {
+		const { log, fetchPage, ids } = setup();
+		fetchPage.mockResolvedValueOnce(null);
+		await log.open(query);
+		await log.refresh();
+		expect([log.failed, log.loaded, ids()]).toEqual([false, true, [3, 2]]);
+	});
+
+	it('keeps the list when the newest page comes back empty', async () => {
+		const { log, fetchPage, ids } = setup();
+		await log.open(query);
+		fetchPage.mockResolvedValue(page([]));
+		await log.refresh();
+		expect([ids(), log.hasMore]).toEqual([[3, 2], true]);
+	});
+
+	it.each(['open', 'restart'])('forgets the failure of a next page on %s', async (what) => {
+		const { log, fetchPage } = setup();
+		await log.open(query);
+		fetchPage.mockResolvedValueOnce(null);
+		await log.more();
+		expect(log.moreFailed).toBe(true);
+		if (what === 'open') {
+			const slow = later<Page>();
+			fetchPage.mockReturnValueOnce(slow.promise);
+			void log.open({ actor: 'claude' });
+		} else {
+			fetchPage.mockResolvedValue(page([80], 80));
+			await log.refresh();
+		}
+		expect(log.moreFailed).toBe(false);
+	});
+
+	it('asks once for a next page pressed twice', async () => {
+		const { log, fetchPage, ids } = setup();
+		await log.open(query);
+		fetchPage.mockResolvedValue(page([1]));
+		await Promise.all([log.more(), log.more()]);
+		expect(fetchPage).toHaveBeenCalledTimes(2);
+		expect(ids()).toEqual([3, 2, 1]);
+	});
 });

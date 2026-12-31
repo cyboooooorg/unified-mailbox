@@ -37,6 +37,19 @@ export function auditPage(query: URLSearchParams): components['schemas']['AuditP
 		entry(7, {
 			resource: { kind: 'device', id: '2', label: 'Phone' },
 			action: 'revoked'
+		}),
+		entry(6, {
+			actor: { kind: 'mailbox', id: '1', label: 'ann@example.com', detail: null },
+			resource: { kind: 'mail', id: '2', label: 'Invented subject' },
+			action: 'locked',
+			account_id: 1,
+			changes: { locked: [false, true] }
+		}),
+		entry(5, {
+			actor: { kind: 'system', id: 'audit_retention', label: null, detail: null },
+			resource: { kind: 'audit', id: null, label: null },
+			action: 'purged',
+			details: { deleted: 0, retention_days: 30 }
 		})
 	];
 	const actor = query.get('actor');

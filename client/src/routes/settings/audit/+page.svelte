@@ -1,6 +1,6 @@
 <!-- The audit log: who changed what, by day. The address holds the filters. -->
 <script lang="ts">
-	import { onMount, untrack } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 	import ChevronLeft from '@lucide/svelte/icons/chevron-left';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
@@ -150,6 +150,21 @@
 			: named === 'yesterday'
 				? m.audit_yesterday()
 				: formatDate(at, locale.current);
+
+	/** After the last page the button is gone: the focus goes to the first entry it brought. */
+	async function showMore({ currentTarget }: MouseEvent): Promise<void> {
+		const last = log.items.at(-1)?.id;
+		await log.more();
+		if (log.hasMore || log.moreFailed || !log.items.some(({ id }) => id === last)) return;
+		// Unless the user took the focus elsewhere meanwhile.
+		const held = document.activeElement;
+		if (held !== currentTarget && held !== document.body) return;
+		const first = log.items.find(({ id }) => id < last!);
+		if (!first) return;
+		await tick();
+		const row = document.querySelector<HTMLElement>(`[data-entry="${first.id}"]`);
+		(row?.querySelector('button') ?? row)?.focus();
+	}
 
 	const empty = $derived(log.loaded && log.items.length === 0);
 	const status = $derived(
@@ -311,11 +326,19 @@
 	{#if log.moreFailed}
 		<div class="failure">
 			<ErrorMessage>{m.audit_more_failed()}</ErrorMessage>
-			<Button onclick={() => void log.more()}>{m.audit_try_again()}</Button>
 		</div>
-	{:else if log.hasMore}
+	{/if}
+	<!-- One button whatever happens, so that it keeps the focus. Never disabled, which would
+	drop it: a second press while loading does nothing. -->
+	{#if log.hasMore}
 		<div class="more">
-			<Button onclick={() => void log.more()}>{m.audit_more()}</Button>
+			<Button aria-disabled={log.loadingMore} onclick={showMore}>
+				{log.loadingMore
+					? m.inbox_loading_more()
+					: log.moreFailed
+						? m.audit_try_again()
+						: m.audit_more()}
+			</Button>
 		</div>
 	{/if}
 </main>
@@ -386,6 +409,7 @@
 		margin-top: 1.25rem;
 		font-size: var(--small);
 		color: var(--mute);
+		margin-bottom: 0.375rem;
 	}
 	ul {
 		margin: 0;
@@ -395,5 +419,9 @@
 		display: flex;
 		justify-content: center;
 		margin-top: 1rem;
+	}
+	.more :global([aria-disabled='true']) {
+		opacity: 0.5;
+		cursor: default;
 	}
 </style>

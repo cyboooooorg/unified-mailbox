@@ -713,7 +713,7 @@
 			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
 			"selectors": ["countPlural"],
 			"match": {
-				"countPlural=one": "Le serveur a retiré 1 ancienne entrée de ce journal",
+				"countPlural=one": "Le serveur a retiré {countText} ancienne entrée de ce journal",
 				"countPlural=other": "Le serveur a retiré {countText} anciennes entrées de ce journal"
 			}
 		}
@@ -735,7 +735,7 @@
 			],
 			"selectors": ["countPlural"],
 			"match": {
-				"countPlural=one": "Claude n'a pas pu trier 1 mail de {name}",
+				"countPlural=one": "Claude n'a pas pu trier {countText} mail de {name}",
 				"countPlural=other": "Claude n'a pas pu trier {countText} mails de {name}"
 			}
 		}
@@ -767,7 +767,6 @@
 	"audit_none": "aucune valeur",
 	"audit_yes": "oui",
 	"audit_no": "non",
-	"audit_unknown_tag": "inconnu",
 	"audit_folder": "un dossier",
 	"audit_priority_high": "haute",
 	"audit_priority_normal": "normale",
@@ -807,5 +806,8 @@
 	"audit_field_effort": "Effort",
 	"audit_field_engine": "Moteur",
 	"audit_field_served_model": "Modèle servi",
-	"audit_field_account": "Compte"
+	"audit_field_account": "Compte",
+	"audit_purged_none": "Le serveur n'a trouvé aucune ancienne entrée à retirer de ce journal",
+	"audit_unsorted": "{actor} n'a pas su classer {name}",
+	"audit_tag_removed": "{actor} a retiré l'étiquette de {name}"
 }

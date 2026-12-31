@@ -155,6 +155,12 @@ const TABLE: [string, AuditEntry, string, string][] = [
 		'Le serveur a retiré 1 ancienne entrée de ce journal'
 	],
 	[
+		'purged none',
+		entry('audit', 'purged', { details: { deleted: 0, retention_days: 30 } }),
+		'The server found no old entry to remove from this log',
+		"Le serveur n'a trouvé aucune ancienne entrée à retirer de ce journal"
+	],
+	[
 		'purged many',
 		entry('audit', 'purged', { details: { deleted: 1200, retention_days: 30 } }),
 		'The server removed 1,200 old entries from this log',
@@ -210,6 +216,60 @@ const TABLE: [string, AuditEntry, string, string][] = [
 		}),
 		'Claude could not sort 4 mails of ann@example.com',
 		"Claude n'a pas pu trier 4 mails de ann@example.com"
+	],
+	[
+		'abandoned none',
+		entry('account', 'classification_abandoned', { ...box, details: { unclassified: 0 } }),
+		'Claude could not sort 0 mails of ann@example.com',
+		"Claude n'a pas pu trier 0 mail de ann@example.com"
+	],
+	[
+		'abandoned one',
+		entry('account', 'classification_abandoned', { ...box, details: { unclassified: 1 } }),
+		'Claude could not sort 1 mail of ann@example.com',
+		"Claude n'a pas pu trier 1 mail de ann@example.com"
+	],
+	[
+		'classified as unknown',
+		entry('mail', 'classified', change('category', 'unknown')),
+		'Laptop could not sort Hello',
+		"Laptop n'a pas su classer Hello"
+	],
+	[
+		'classified without a tag',
+		entry('mail', 'classified', change('priority', 'low')),
+		'Laptop sorted Hello',
+		'Laptop a trié Hello'
+	],
+	[
+		'corrected to unknown',
+		entry('mail', 'corrected', change('category', 'unknown', 'work')),
+		'Laptop removed the tag of Hello',
+		"Laptop a retiré l'étiquette de Hello"
+	],
+	[
+		'corrected to none',
+		entry('mail', 'corrected', change('category', null, 'work')),
+		'Laptop removed the tag of Hello',
+		"Laptop a retiré l'étiquette de Hello"
+	],
+	[
+		'corrected, phishing alone: reported',
+		entry('mail', 'corrected', change('is_phishing', true, false)),
+		'Laptop reported Hello as phishing',
+		"Laptop a signalé Hello comme de l'hameçonnage"
+	],
+	[
+		'corrected, phishing alone: cleared',
+		entry('mail', 'corrected', change('is_phishing', false, true)),
+		'Laptop said that Hello is not phishing',
+		"Laptop a indiqué que Hello n'est pas de l'hameçonnage"
+	],
+	[
+		'corrected, nothing said',
+		entry('mail', 'corrected', { changes: {} }),
+		'Laptop changed the tag of Hello',
+		"Laptop a changé l'étiquette de Hello"
 	],
 	[
 		'classified',
@@ -371,6 +431,11 @@ describe('the sentences', () => {
 		expect(said(entry('mail', 'locked', { actor: who }))).toBe(`${name} locked Hello`);
 	});
 
+	it('names an actor without id nor label by its kind', () => {
+		const who = actor({ id: null, label: '' });
+		expect(said(entry('mail', 'locked', { actor: who }))).toBe('device locked Hello');
+	});
+
 	it('isolates the names, without their bidirectional marks', () => {
 		const one = entry('mail', 'locked', {
 			actor: actor({ label: 'Lap\u202etop' }),
@@ -435,7 +500,14 @@ describe('what a row unfolds', () => {
 		['location', 'folder', 'Place: a folder'],
 		['category', 'work', 'Tag: Job'],
 		['category', 'spam', 'Tag: Spam'],
-		['category', 'unknown', 'Tag: unknown'],
+		['category', 'unknown', 'Tag: No tag'],
+		['location', 'attic', 'Place: attic'],
+		['mode', 'turbo', 'Mode: turbo'],
+		['priority', 'urgent', 'Priority: urgent'],
+		['engine', 'abacus', 'Engine: abacus'],
+		['language', 'xx', 'Language: xx'],
+		['name', 'Wo\u202erk', 'Name: Work'],
+		['category', 'ta\u2067g', 'Tag: tag'],
 		['language', 'en', 'Language: English'],
 		['mode', 'dry_run', 'Mode: Simulation'],
 		['needs_reply', true, 'Needs a reply: yes'],
@@ -488,6 +560,48 @@ describe('what a row unfolds', () => {
 			details: { constructor: 'x', flag: true }
 		});
 		expect(lines(one)).toEqual(['shade: dim -> {"deep":1}', 'constructor: x', 'flag: yes']);
+	});
+
+	it('removes the bidirectional marks of tag names and unknown fields', () => {
+		const tags = [{ key: 'work', name: 'J\u202eob' }] as Schemas['TagDto'][];
+		const one = entry('mail', 'classified', {
+			changes: { category: [null, 'work'], 'sh\u202eade': [null, 'x'] }
+		});
+		expect(lines(one, { tags })).toEqual(['Tag: Job', 'shade: x']);
+	});
+
+	it('shows what it does not know of how Claude was run', () => {
+		const one = entry('mail', 'classified', {
+			actor: actor({ kind: 'claude', id: null, label: null, detail: { turns: 3 } })
+		});
+		expect(lines(one)).toEqual(['turns: 3']);
+	});
+
+	it('tells a move out of a folder', () => {
+		const one = entry('mail', 'moved', {
+			changes: { folder_path: ['A', null], location: ['folder', 'inbox'] }
+		});
+		expect(said(one)).toBe('Laptop moved Hello to Inbox');
+		expect(lines(one)).toEqual(['Folder: A -> none', 'Place: a folder -> Inbox']);
+	});
+
+	it('tells what a rescue changed', () => {
+		const one = entry('mail', 'rescued', {
+			changes: { location: ['junk', 'inbox'], review: [null, 'rescued'] }
+		});
+		expect(lines(one)).toEqual(['Place: Junk -> Inbox', 'Review: rescued']);
+	});
+
+	it('names an account that is gone by its id', () => {
+		const two = [
+			{ id: 1, email: 'ann@example.com' },
+			{ id: 2, email: 'bob@example.com' }
+		] as Schemas['AccountDto'][];
+		const mail = entry('mail', 'locked', { account_id: 9 });
+		expect(lines(mail, { accounts: two })).toEqual(['Account: Account 9']);
+		expect(said(entry('account', 'added', { id_: '9', label: null }))).toBe(
+			'Laptop connected the mailbox Account 9'
+		);
 	});
 
 	it.each([

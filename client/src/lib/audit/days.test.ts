@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { byDay } from './days';
 import type { AuditEntry } from './log.svelte';
 
@@ -13,14 +13,10 @@ const entry = (id: number, at: Date): AuditEntry => ({
 	details: null
 });
 
-let zone: string | undefined;
 beforeEach(() => {
-	zone = process.env.TZ;
-	process.env.TZ = 'Europe/Paris';
+	vi.stubEnv('TZ', 'Europe/Paris');
 });
-afterEach(() => {
-	process.env.TZ = zone;
-});
+afterEach(() => vi.unstubAllEnvs());
 
 const headings = (entries: AuditEntry[], now: Date) =>
 	byDay(entries, now).map(({ key, named, entries }) => [key, named, entries.map(({ id }) => id)]);
@@ -43,6 +39,16 @@ describe('the days of the log', () => {
 			'yesterday',
 			null,
 			null
+		]);
+	});
+
+	it('gathers a day that comes back, and keeps the order of the list', () => {
+		const late = new Date(2026, 4, 9, 23, 59);
+		const early = new Date(2026, 4, 10, 0, 1);
+		const entries = [entry(4, early), entry(3, late), entry(2, early), entry(1, late)];
+		expect(headings(entries, new Date(2026, 4, 10, 12))).toEqual([
+			['2026-05-10', 'today', [4, 2]],
+			['2026-05-09', 'yesterday', [3, 1]]
 		]);
 	});
 

@@ -19,7 +19,8 @@
 	const unfolds = $derived(told.lines.length > 0 || told.link !== null);
 </script>
 
-<li class="entry">
+<!-- Focused from the page when its last page was asked for. -->
+<li class="entry" data-entry={entry.id} tabindex="-1">
 	<time datetime={entry.at} title={formatDateTime(entry.at, locale.current)}>
 		{formatTime(entry.at, locale.current)}
 	</time>
@@ -84,8 +85,12 @@
 		align-items: flex-start;
 		justify-content: space-between;
 		gap: 0.5rem;
-		width: 100%;
+		/* The highlight goes a little past the text, which stays in line. */
+		width: calc(100% + 1rem);
+		margin-inline: -0.5rem;
+		padding-inline: 0.5rem;
 		border: 0;
+		border-radius: var(--radius);
 		background: none;
 		text-align: left;
 		cursor: pointer;

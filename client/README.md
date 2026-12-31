@@ -237,6 +237,8 @@ what it shows. What matters when changing it:
   | `account`    | an account id                                               |
   | `from`, `to` | days such as `2026-12-24`, both included                    |
 
+- **Show more** is one button, marked `aria-disabled` while it loads, so that it
+  keeps the focus.
 - **New entries.** No event says that the log grew: any event, a new connection
   or the return to the page reads the newest page again, once per 800 ms
   (`src/lib/audit/log.svelte.ts`).

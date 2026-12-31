@@ -41,13 +41,14 @@ const entry = (id: number, name: string, over: Partial<Entry> = {}): Entry => ({
 	...over
 });
 
-const accounts = {
+let accounts = {
 	accounts: [
 		{ id: 1, email: 'ann@example.com' },
 		{ id: 2, email: 'bob@example.com' }
 	],
 	connectable: []
 };
+const bothAccounts = accounts.accounts;
 const tags = [{ key: 'work', name: 'Work', color: '#2f9e44', description: null }];
 
 /** The whole log, newest first, and how many entries a page holds. */
@@ -82,6 +83,7 @@ beforeEach(async () => {
 	log = [entry(3, 'Third'), entry(2, 'Second'), entry(1, 'First')];
 	size = 50;
 	failing = false;
+	accounts = { ...accounts, accounts: bothAccounts };
 	asked.length = 0;
 	mocks.listeners.clear();
 	mocks.get.mockReset().mockImplementation(answer);
@@ -91,7 +93,10 @@ beforeEach(async () => {
 	locale.set('en');
 	await browser.viewport(1100, 800);
 });
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+	vi.useRealTimers();
+	vi.restoreAllMocks();
+});
 
 async function open(search = '') {
 	if (search) await app.navigate(`/settings/audit${search}`, { replace: true });
@@ -175,19 +180,50 @@ describe('the audit log', () => {
 		await expect.element(button('Filters (4)')).toBeInTheDocument();
 	});
 
-	it('reads the next page, and offers again after a failure', async () => {
+	it('keeps one button through a failure and a retry, then focuses the first new entry', async () => {
 		size = 2;
+		log = [entry(4, 'Fourth'), ...log];
 		const { row, button, screen } = await open();
-		await expect.element(row('Second')).toBeVisible();
+		await expect.element(row('Third')).toBeVisible();
+		const more = button('Show more').element() as HTMLButtonElement;
 		failing = true;
-		await button('Show more').click();
+		more.focus();
+		await userEvent.keyboard('{Enter}');
 		await expect.element(screen.getByRole('alert')).toBeVisible();
-		await expect.element(row('Second')).toBeVisible();
+		await expect.element(button('Try again')).toHaveFocus();
+		expect(button('Try again').element()).toBe(more);
+		await expect.element(row('Third')).toBeVisible();
+
 		failing = false;
-		await button('Try again').click();
-		await expect.element(row('First')).toBeVisible();
-		expect(last()).toEqual({ limit: 50, actor: 'device', before: 2 });
+		let answered!: () => void;
+		mocks.get.mockImplementationOnce((path: string, options: Options) => {
+			const given = answer(path, options);
+			return new Promise((done) => (answered = () => done(given)));
+		});
+		await userEvent.keyboard('{Enter}');
+		await expect.element(button('Loading…')).toHaveFocus();
+		await expect.element(button('Loading…')).toHaveAttribute('aria-disabled', 'true');
+		answered();
+		await expect.element(row('Second')).toHaveFocus();
+		expect(last()).toEqual({ limit: 50, actor: 'device', before: 3 });
 		await expect.element(button('Show more')).not.toBeInTheDocument();
+	});
+
+	it('leaves the focus where the user took it while the last page loads', async () => {
+		size = 2;
+		const { row, button, field } = await open();
+		await expect.element(row('Second')).toBeVisible();
+		let answered!: () => void;
+		mocks.get.mockImplementationOnce((path: string, options: Options) => {
+			const given = answer(path, options);
+			return new Promise((done) => (answered = () => done(given)));
+		});
+		await button('Show more').click();
+		(field.element() as HTMLElement).focus();
+		answered();
+		await expect.element(row('First')).toBeVisible();
+		await wait(50);
+		await expect.element(field).toHaveFocus();
 	});
 
 	it('offers to try again when the log cannot be read', async () => {
@@ -255,10 +291,16 @@ describe('the audit log', () => {
 	});
 
 	it('has no button on a row with nothing to unfold', async () => {
-		log = [entry(1, 'Gone', { action: 'deleted', changes: null })];
+		log = [
+			entry(1, 'Phone', {
+				resource: { kind: 'device', id: '2', label: 'Phone' },
+				action: 'revoked',
+				changes: null
+			})
+		];
 		const { screen } = await open();
-		await expect.element(screen.getByText(/deleted the tag/)).toBeVisible();
-		await expect.element(screen.getByRole('button', { name: /Gone/ })).not.toBeInTheDocument();
+		await expect.element(screen.getByText(/revoked the device/)).toBeVisible();
+		await expect.element(screen.getByRole('button', { name: /Phone/ })).not.toBeInTheDocument();
 	});
 
 	it('says that there is nothing yet', async () => {
@@ -285,5 +327,135 @@ describe('the audit log', () => {
 		await expect.element(screen.getByRole('heading', { name: 'Today' })).toBeVisible();
 		await vi.advanceTimersByTimeAsync(60_000);
 		await expect.element(screen.getByRole('heading', { name: 'Yesterday' })).toBeVisible();
+	});
+
+	/** As typed, without the pace of a real keyboard. */
+	const type = (input: Element, value: string) => {
+		(input as HTMLInputElement).value = value;
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+	};
+
+	it('sends one query for a word typed letter by letter', async () => {
+		const { field, row } = await open();
+		await expect.element(row('Third')).toBeVisible();
+		vi.useFakeTimers();
+		for (const value of ['W', 'Wo', 'Wor', 'Work']) {
+			type(field.element(), value);
+			await vi.advanceTimersByTimeAsync(200);
+		}
+		expect(asked).toHaveLength(1);
+		await vi.advanceTimersByTimeAsync(100);
+		expect(asked.map(({ q }) => q)).toEqual([undefined, 'Work']);
+	});
+
+	it('drops a search still waiting when everything is cleared', async () => {
+		log = [];
+		const { field, button, status } = await open('?q=zzz&resource=tag');
+		await expect.element(status).toHaveTextContent('Nothing matches.');
+		// The address has not moved yet when the wait would end, as with the real router.
+		mocks.goto.mockImplementation(() => Promise.resolve());
+		vi.useFakeTimers();
+		type(field.element(), 'zzzz');
+		(button('Clear the search and filters').element() as HTMLElement).click();
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(mocks.goto.mock.calls.map(([to]) => to as string)).toEqual(['/settings/audit']);
+		await expect.element(field).toHaveValue('');
+	});
+
+	const loads = (path: string) => mocks.get.mock.calls.filter(([one]) => one === path).length;
+
+	it('reads the tags and the accounts again on their events and on a connection', async () => {
+		const { row } = await open();
+		await expect.element(row('Third')).toBeVisible();
+		const counts = () => [loads('/api/v1/tags'), loads('/api/v1/accounts')];
+		expect(counts()).toEqual([1, 1]);
+		emit('tags_changed');
+		await expect.poll(counts).toEqual([2, 1]);
+		emit('accounts_changed');
+		await expect.poll(counts).toEqual([2, 2]);
+		mocks.listeners.forEach((one) => one.onConnect());
+		await expect.poll(counts).toEqual([3, 3]);
+	});
+
+	it('waits for a day half typed, and drops it once the field is left', async () => {
+		const { button, screen } = await open();
+		await button('Filters').click();
+		const from = screen.getByLabelText('From', { exact: true });
+		await expect.element(from).toBeVisible();
+		const input = from.element() as HTMLInputElement;
+		input.value = '0202-03-01';
+		input.dispatchEvent(new Event('change', { bubbles: true }));
+		expect(input.value).toBe('0202-03-01');
+		expect(mocks.goto).not.toHaveBeenCalled();
+		input.dispatchEvent(new FocusEvent('blur'));
+		expect(input.value).toBe('');
+		expect(mocks.goto).not.toHaveBeenCalled();
+	});
+
+	it('offers no account to choose when there is one', async () => {
+		accounts = { ...accounts, accounts: bothAccounts.slice(0, 1) };
+		const { button, screen, row } = await open();
+		await expect.element(row('Third')).toBeVisible();
+		await button('Filters').click();
+		await expect.element(screen.getByLabelText('What was changed')).toBeVisible();
+		await expect.element(screen.getByLabelText('Account', { exact: true })).not.toBeInTheDocument();
+	});
+
+	it('keeps an account of the address that is gone', async () => {
+		const { button, screen } = await open('?account=9');
+		await button('Filters (1)').click();
+		const select = screen.getByLabelText('Account', { exact: true });
+		await expect.element(select).toHaveValue('9');
+		await expect.element(select).toMatchTextContent('Account 9');
+	});
+
+	it('does not read while the page is hidden', async () => {
+		const { row } = await open();
+		await expect.element(row('Third')).toBeVisible();
+		vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+		document.dispatchEvent(new Event('visibilitychange'));
+		await wait(GROUP_MS + 200);
+		expect(asked).toHaveLength(1);
+	});
+
+	it('says how many entries are shown', async () => {
+		const { status } = await open();
+		await expect.element(status).toHaveTextContent('3 entries shown');
+		log = [entry(4, 'Fourth'), ...log];
+		emit();
+		await expect.element(status).toHaveTextContent('4 entries shown');
+		log = [entry(1, 'First')];
+		await app.navigate('/settings/audit?who=all', { replace: true });
+		await expect.element(status).toHaveTextContent('1 entry shown');
+	});
+
+	it('names the day of an entry that arrives after midnight', async () => {
+		vi.useFakeTimers({ now: new Date(2026, 0, 5, 23, 59, 58), shouldAdvanceTime: true });
+		log = [entry(1, 'Before')];
+		const { row, screen } = await open();
+		await expect.element(row('Before')).toBeVisible();
+		// Past midnight, before the clock of the page ticks.
+		vi.setSystemTime(new Date(2026, 0, 6, 0, 0, 5));
+		log = [entry(2, 'After'), ...log];
+		emit();
+		await expect.element(row('After')).toBeVisible();
+		await expect.element(screen.getByRole('heading', { name: 'Today' })).toBeVisible();
+		await expect.element(screen.getByRole('heading', { name: 'Yesterday' })).toBeVisible();
+	});
+
+	it('shows a day once when its entries are out of order', async () => {
+		const day = (back: number) => {
+			const now = new Date();
+			return new Date(now.getFullYear(), now.getMonth(), now.getDate() - back, 12).toISOString();
+		};
+		log = [
+			entry(3, 'Third', { at: day(0) }),
+			entry(2, 'Second', { at: day(1) }),
+			entry(1, 'First', { at: day(0) })
+		];
+		const { row, screen } = await open();
+		await expect.element(row('Second')).toBeVisible();
+		await expect.element(row('First')).toBeVisible();
+		expect(screen.getByRole('heading', { level: 2 }).elements()).toHaveLength(2);
 	});
 });

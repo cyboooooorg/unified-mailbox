@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	cleared,
 	filtersSet,
@@ -14,6 +14,8 @@ import {
 const parse = (search: string) => parseAudit(new URLSearchParams(search));
 
 describe('the address of the log', () => {
+	afterEach(() => vi.unstubAllEnvs());
+
 	it('opens on what the user did, and says nothing of it', () => {
 		expect(parse('')).toEqual(START);
 		expect(START.who).toBe('you');
@@ -82,16 +84,12 @@ describe('the address of the log', () => {
 	});
 
 	it('includes both days, to the millisecond, across a change of clocks', () => {
-		const zone = process.env.TZ;
-		process.env.TZ = 'Europe/Paris';
-		try {
-			// 29 March 2026 has 23 hours in Paris.
-			const query = toQuery(parse('from=2026-03-29&to=2026-03-29'));
-			expect(query.since).toBe('2026-03-28T23:00:00.000Z');
-			expect(query.until).toBe('2026-03-29T21:59:59.999Z');
-		} finally {
-			process.env.TZ = zone;
-		}
+		vi.stubEnv('TZ', 'Europe/Paris');
+		expect(new Date(2026, 6, 1).getTimezoneOffset()).toBe(-120);
+		// 29 March 2026 has 23 hours in Paris.
+		const query = toQuery(parse('from=2026-03-29&to=2026-03-29'));
+		expect(query.since).toBe('2026-03-28T23:00:00.000Z');
+		expect(query.until).toBe('2026-03-29T21:59:59.999Z');
 	});
 
 	it('counts the filters of the panel, and clears all but who', () => {
