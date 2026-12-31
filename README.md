@@ -67,9 +67,11 @@ shows the pairing page: print a code with `cargo run -p app -- pair-code`,
 enter it and keep the suggested device name or change it. Settings then
 opens: the appearance (light, dark or same as the device, three palettes,
 two densities, kept on each device), the language, the accounts (see
-[Accounts](#accounts)), the tags Claude sorts with (see [Tags](#tags)),
-the paired devices (this one is marked), and the system status, which
-follows the event stream. Revoking the browser's device from another one
+[Accounts](#accounts)), the sorting (simulation or active, see
+[Mode](#mode)), the tags Claude sorts with (see [Tags](#tags)), the
+paired devices (this one is marked), and the system status, which
+follows the event stream. While the server only simulates, a badge says
+so on every screen. Revoking the browser's device from another one
 sends it back to the pairing page.
 
 ### Configuration
@@ -102,7 +104,7 @@ from (`server/.env` with the command above) to start.
 | --- | --- | --- |
 | `DATA_DIR` | `./data` | Directory of the database (`unified-mailbox.db`) and, by default, of the key file. Created with mode `0700` when missing. |
 | `KEY_FILE` | `$DATA_DIR/secret.key` | The secret key file (see below). Its directory must exist. |
-| `DRY_RUN` | `true` | Mode until one is set through the API: change nothing in the mailboxes, except actions the user asked for. Once a mode is stored, it wins. |
+| `DRY_RUN` | `true` | Mode until one is set in the app or through the API: change nothing in the mailboxes, except actions the user asked for. Once a mode is stored, it wins. |
 | `SPAM_THRESHOLD` | `90` | Spam or phishing confidence, from 0 to 100, at or above which a mail goes to the junk folder. |
 | `PROTECT_KNOWN_SENDERS` | `true` | Never send to junk a mail from a sender the user knows and that passed DMARC. |
 | `ARCHIVE_CATEGORIES` | empty | Comma-separated tag keys (such as `newsletter,promotion`) whose mails are archived once classified. `unknown` is reserved (mails the classifier refused) and rejected. Each key must be an existing tag, or the server refuses to start; to archive a user tag, create it through the API, then add its key here and restart. A listed tag cannot be deleted (`409` `tag_in_use`). |
@@ -954,8 +956,8 @@ device. Two routes, under `/api/v1`, both need the bearer token:
 
 The mode is `dry_run` (change nothing in the mailboxes, except actions the
 user asked for) or `active`. `DRY_RUN` gives the default; a mode chosen
-through the API replaces it, for every device. Two routes, under
-`/api/v1`, both need the bearer token:
+in the app (Settings, Sorting) or through the API replaces it, for every
+device. Two routes, under `/api/v1`, both need the bearer token:
 
 - `GET /settings/mode` returns `{"mode": "dry_run"}`: the stored mode,
   else the default.

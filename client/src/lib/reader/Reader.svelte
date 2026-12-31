@@ -402,11 +402,11 @@
 		}
 	}
 	@media (max-width: 599.98px) {
-		/* The window's height, so that the actions stay at its bottom under a short mail. */
+		/* The window's height, less the strip above the page, so that the actions stay at its bottom under a short mail. */
 		section {
 			flex: 1;
-			min-height: calc(100vh - env(safe-area-inset-top));
-			min-height: calc(100dvh - env(safe-area-inset-top));
+			min-height: calc(100vh - env(safe-area-inset-top) - var(--top-strip, 0px));
+			min-height: calc(100dvh - env(safe-area-inset-top) - var(--top-strip, 0px));
 		}
 		h1 {
 			font-size: 1.625rem;

@@ -6,11 +6,13 @@
 	import type { components } from '../../lib/api/schema';
 	import { events } from '../../lib/events/hub.svelte';
 	import { languageSync } from '../../lib/i18n/app';
+	import { mode } from '../../lib/mode/mode.svelte';
 	import { removals } from '../../lib/accounts/removals.svelte';
 	import AccountsSection from '../../lib/settings/AccountsSection.svelte';
 	import AppearanceSection from '../../lib/settings/AppearanceSection.svelte';
 	import DevicesSection from '../../lib/settings/DevicesSection.svelte';
 	import LanguageSection from '../../lib/settings/LanguageSection.svelte';
+	import SortingSection from '../../lib/settings/SortingSection.svelte';
 	import SystemStatusSection from '../../lib/settings/SystemStatusSection.svelte';
 	import TagsSection from '../../lib/settings/TagsSection.svelte';
 	import { createStatusHandlers } from '../../lib/status/handlers';
@@ -73,18 +75,20 @@
 		accountSync.changed();
 	}
 
-	// Coming back from the page of a tag: the parts above the tags load after the
-	// scroll to the anchor, and would push it away.
-	let toTags = false;
+	// Coming back from the page of a tag, or from the simulation badge: the parts above
+	// the section load after the scroll to the anchor, and would push it away.
+	let target: string | undefined;
 	$effect(() => {
 		const loaded = [accounts, tags, devices].every((part) => part.data || part.failed);
-		if (!toTags || !loaded) return;
-		toTags = false;
-		void tick().then(() => document.getElementById('tags')?.scrollIntoView());
+		const known = mode.current !== null || mode.failed;
+		if (!target || !loaded || !known) return;
+		const section = target;
+		target = undefined;
+		void tick().then(() => document.getElementById(section)?.scrollIntoView());
 	});
 
 	onMount(() => {
-		toTags = location.hash === '#tags';
+		target = ['tags', 'sorting'].find((id) => location.hash === `#${id}`);
 		// A stream already open connected before this page could hear it.
 		if (events.state === 'connected') onConnect();
 		return events.subscribe({ onConnect, onEvent });
@@ -98,6 +102,7 @@
 	<AppearanceSection />
 	<LanguageSection />
 	<AccountsSection {accounts} removals={removals.list} {onremove} ondismiss={removals.dismiss} />
+	<SortingSection />
 	<TagsSection {tags} />
 	<DevicesSection {devices} />
 	<SystemStatusSection {health} {healthFailed} {jobs} stream={events.state} />
