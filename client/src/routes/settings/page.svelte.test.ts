@@ -4,6 +4,7 @@ import type { components } from '../../lib/api/schema';
 import { events } from '../../lib/events/hub.svelte';
 import type { EventStreamOptions, StreamState } from '../../lib/events/stream';
 import { locale } from '../../lib/i18n/locale.svelte';
+import { mode } from '../../lib/mode/mode.svelte';
 import { messages } from '../../lib/ui';
 import '../../lib/ui/tokens.css';
 import { runThemeScript } from '../../lib/theme/script';
@@ -71,7 +72,8 @@ beforeEach(async () => {
 		'/api/v1/accounts': { accounts: [account], connectable: ['imap'] },
 		'/api/v1/tags': [tag],
 		'/api/v1/jobs': [],
-		'/api/v1/settings/language': { language: 'en' }
+		'/api/v1/settings/language': { language: 'en' },
+		'/api/v1/settings/mode': { mode: 'dry_run' }
 	};
 	mocks.connectEvents.mockReset().mockResolvedValue(undefined);
 	mocks.get.mockReset().mockImplementation((path: string) =>
@@ -283,30 +285,64 @@ it('reloads the accounts when the server says that they changed', async () => {
 	await expect.element(screen.getByText('No account is connected yet.')).toBeVisible();
 });
 
-describe('the anchor of the tags', () => {
+it('has its sections in the order of the design', async () => {
+	const screen = await connected();
+	await expect.element(screen.getByText('Voyages')).toBeVisible();
+	const titles = screen.getByRole('heading', { level: 2 }).elements();
+	expect(titles.map((title) => title.textContent)).toEqual([
+		'Appearance',
+		'Language',
+		'Accounts',
+		'Sorting',
+		'Tags',
+		'Devices',
+		'System status'
+	]);
+});
+
+describe('the anchor of a section', () => {
 	const scroll = () => vi.spyOn(Element.prototype, 'scrollIntoView');
 	let scrolled: ReturnType<typeof scroll>;
 	let address: string;
+	let stopMode: () => void;
 	beforeEach(() => {
+		// As the layout does.
+		stopMode = mode.start();
 		address = location.href;
 		scrolled = scroll().mockImplementation(() => {});
 	});
 	afterEach(() => {
+		stopMode();
 		scrolled.mockRestore();
 		history.replaceState(history.state, '', address);
 	});
 
-	it('is scrolled to once the parts above have loaded, and only then', async () => {
-		history.replaceState(history.state, '', '#tags');
+	it.each(['tags', 'sorting'])(
+		'is scrolled to once all has loaded, and only then: %s',
+		async (id) => {
+			history.replaceState(history.state, '', `#${id}`);
+			const screen = await connected();
+			await expect.element(screen.getByText('Voyages')).toBeVisible();
+			await vi.waitFor(() => expect(scrolled).toHaveBeenCalledOnce());
+			expect((scrolled.mock.contexts[0] as Element).id).toBe(id);
+			answers['/api/v1/tags'] = [{ ...tag, name: 'Journeys' }];
+			const [{ onEvent }] = mocks.connectEvents.mock.calls[0] as [EventStreamOptions];
+			onEvent({ type: 'tags_changed' });
+			await expect.element(screen.getByText('Journeys')).toBeVisible();
+			expect(scrolled).toHaveBeenCalledOnce();
+		}
+	);
+
+	it('waits for the mode, and does without it when it cannot be read', async () => {
+		stopMode();
+		history.replaceState(history.state, '', '#sorting');
 		const screen = await connected();
 		await expect.element(screen.getByText('Voyages')).toBeVisible();
+		await expect.element(screen.getByText('Tablet')).toBeVisible();
+		expect(scrolled).not.toHaveBeenCalled();
+		delete answers['/api/v1/settings/mode'];
+		stopMode = mode.start();
 		await vi.waitFor(() => expect(scrolled).toHaveBeenCalledOnce());
-		expect((scrolled.mock.contexts[0] as Element).id).toBe('tags');
-		answers['/api/v1/tags'] = [{ ...tag, name: 'Journeys' }];
-		const [{ onEvent }] = mocks.connectEvents.mock.calls[0] as [EventStreamOptions];
-		onEvent({ type: 'tags_changed' });
-		await expect.element(screen.getByText('Journeys')).toBeVisible();
-		expect(scrolled).toHaveBeenCalledOnce();
 	});
 
 	it('is left alone without it', async () => {

@@ -61,6 +61,17 @@
 			]}
 			onchange={(palette: Palette) => theme.set({ palette })}
 		/>
+		<RadioGroup
+			label="Explained"
+			value={period}
+			options={[
+				{ value: 'week', label: 'Week', description: 'The last seven days, today included.' },
+				{ value: 'month', label: 'Month', description: 'The last thirty days.' }
+			]}
+			onchange={(next: string) => {
+				period = next;
+			}}
+		/>
 	</section>
 
 	<section>

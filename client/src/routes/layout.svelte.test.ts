@@ -14,12 +14,15 @@ const mocks = vi.hoisted(() => ({
 	closeStream: vi.fn(),
 	startStream: vi.fn(),
 	startUnread: vi.fn(),
-	stopUnread: vi.fn()
+	stopUnread: vi.fn(),
+	mode: { current: null as string | null, start: vi.fn() },
+	stopMode: vi.fn()
 }));
 vi.mock('$app/navigation', () => ({ goto: mocks.goto }));
 vi.mock('$app/state', () => ({ page: mocks.page }));
 vi.mock('../lib/auth/session.svelte', () => ({ session: mocks.session }));
 vi.mock('../lib/nav/unread.svelte', () => ({ unread: { start: mocks.startUnread } }));
+vi.mock('../lib/mode/mode.svelte', () => ({ mode: mocks.mode }));
 vi.mock('../lib/events/hub.svelte', () => ({ events: { start: mocks.startStream } }));
 
 const children = createRawSnippet(() => ({ render: () => '<p>The page</p>' }));
@@ -36,6 +39,9 @@ beforeEach(async () => {
 	mocks.startStream.mockReset().mockReturnValue(mocks.closeStream);
 	mocks.stopUnread.mockClear();
 	mocks.startUnread.mockReset().mockReturnValue(mocks.stopUnread);
+	mocks.stopMode.mockClear();
+	mocks.mode.start.mockReset().mockReturnValue(mocks.stopMode);
+	mocks.mode.current = null;
 	locale.set('en');
 	await runThemeScript();
 });
@@ -131,9 +137,69 @@ it('counts the unread mails while the browser is paired', async () => {
 	expect(mocks.stopUnread).toHaveBeenCalledTimes(1);
 });
 
+it('follows the mode while the browser is paired', async () => {
+	const screen = await open('/inbox', true);
+	expect(mocks.mode.start).toHaveBeenCalledTimes(1);
+	expect(mocks.stopMode).not.toHaveBeenCalled();
+	await screen.unmount();
+	expect(mocks.stopMode).toHaveBeenCalledTimes(1);
+});
+
+const badge = (screen: Awaited<ReturnType<typeof open>>) =>
+	screen.getByRole('link', { name: 'Simulation: see the setting' });
+
+it('shows the simulation badge next to the name, and leads to the setting', async () => {
+	await browserPage.viewport(1000, 700);
+	mocks.mode.current = 'dry_run';
+	const screen = await open('/', true);
+	await expect.element(badge(screen)).toBeVisible();
+	await expect.element(badge(screen)).toHaveAttribute('href', '/settings#sorting');
+	const at = badge(screen).element().getBoundingClientRect();
+	const name = document.createRange();
+	name.selectNode(screen.getByRole('banner').element().querySelector('.name')!.firstChild!);
+	const beside = name.getBoundingClientRect();
+	expect(at.left).toBeGreaterThanOrEqual(beside.right);
+	expect(at.left - beside.right).toBeLessThan(20);
+	expect(at.top).toBeLessThan(beside.bottom);
+	expect(at.bottom).toBeGreaterThan(beside.top);
+	expect(badge(screen).elements()).toHaveLength(1);
+});
+
+it.each([
+	['any screen', '/settings'],
+	['an open mail', '/inbox?mail=3']
+])('shows the badge above %s on a phone, 44 px tall', async (_, path) => {
+	await browserPage.viewport(390, 700);
+	mocks.mode.current = 'dry_run';
+	const screen = await open(path, true);
+	await expect.element(badge(screen)).toBeVisible();
+	const at = badge(screen).element().getBoundingClientRect();
+	expect(at.top).toBe(0);
+	expect(at.height).toBeGreaterThanOrEqual(44);
+	const content = screen.getByText('The page').element();
+	expect(at.bottom).toBeLessThanOrEqual(content.getBoundingClientRect().top);
+	await browserPage.viewport(1000, 700);
+});
+
+it.each([
+	['in active mode', 'active', true, '/'],
+	['while the mode is not known', null, true, '/'],
+	['on the pairing page', 'dry_run', false, '/pair']
+])('shows no badge %s', async (_, current, signedIn, path) => {
+	mocks.mode.current = current;
+	for (const width of [390, 1000]) {
+		await browserPage.viewport(width, 700);
+		const screen = await open(path, signedIn);
+		await expect.element(screen.getByText('The page')).toBeVisible();
+		await expect.element(badge(screen)).not.toBeInTheDocument();
+		await screen.unmount();
+	}
+});
+
 it('opens no event stream without a pairing', async () => {
 	await open('/pair', false);
 	expect(mocks.startUnread).not.toHaveBeenCalled();
+	expect(mocks.mode.start).not.toHaveBeenCalled();
 	expect(mocks.startStream).not.toHaveBeenCalled();
 });
 

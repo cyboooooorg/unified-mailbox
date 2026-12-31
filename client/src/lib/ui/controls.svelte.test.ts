@@ -152,6 +152,21 @@ describe('RadioGroup', () => {
 		}
 	});
 
+	it('names an explained option by its label, and describes it by its sentence', async () => {
+		const screen = await render(RadioGroup, {
+			label: 'Mode',
+			value: 'light',
+			options: [
+				{ value: 'light', label: 'Light', description: 'Like paper.' },
+				{ value: 'dark', label: 'Dark', description: 'Like the night.' }
+			],
+			onchange: vi.fn()
+		});
+		const dark = screen.getByRole('radio', { name: 'Dark', exact: true });
+		await expect.element(dark).toHaveAccessibleDescription('Like the night.');
+		await expect.element(screen.getByText('Like the night.')).toBeVisible();
+	});
+
 	it('shows the focus on the option, whose radio is hidden', async () => {
 		const screen = await render(RadioGroup, {
 			label: 'Mode',

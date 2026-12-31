@@ -150,6 +150,22 @@ Each part loads on its own, and a failure shows in that part only. The accounts,
 the devices, the jobs and the tags follow their events (`tags_changed` for the
 tags), and everything is loaded again at each reconnection.
 
+### Sorting, and the simulation badge
+
+`src/lib/mode/mode.svelte.ts` holds the mode of the server (`GET` and
+`PUT /settings/mode`) for the whole app. The layout starts it with the session;
+it reads the mode again at each `settings_changed` and at each reconnection, and
+keeps the last known one when a read fails.
+
+- `SimulationBadge` (`src/lib/nav/`) shows in simulation only, and leads to
+  `/settings#sorting`: in `Nav` from 600 px, in a strip above the page under
+  that, an open mail included. `--top-strip` is the height of that strip, for a
+  screen as tall as the window.
+- Going active asks first, and `mode.choose('active')` sends the `confirm` the
+  server wants: call it only once the user has agreed.
+- The [design](../docs/superpowers/specs/2026-12-31-mode-screen-design.md) says
+  what the dialog must tell.
+
 ### Tags
 
 The section lists the tags in the order of the server, each row leading to
