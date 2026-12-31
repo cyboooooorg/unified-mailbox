@@ -118,3 +118,36 @@ eachBrowser('every link of Home is 44 px high to a finger', async ({ page, expec
 	);
 	expect(low).toEqual([]);
 });
+
+eachBrowser('the codes fit, and give 44 px to a finger', async (tools) => {
+	const { page, expect } = tools;
+	const own = await serve('build', { codes: true });
+	try {
+		await open(page, 320, own.url);
+		await page.getByRole('list', { name: 'One-time codes' }).waitFor();
+		await expectNothingWider(tools);
+		for (const one of await page.locator('main button, main a[href="/inbox?mail=1000"]').all())
+			expect((await one.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+		await page.evaluate(() => {
+			document.documentElement.style.fontSize = '200%';
+		});
+		await expectNothingWider(tools);
+	} finally {
+		await own.close();
+	}
+});
+
+eachBrowser('a code is copied, and its mail opens', async ({ page, violations, expect }) => {
+	const own = await serve('build', { codes: true });
+	try {
+		await open(page, 1100, own.url);
+		await page.getByRole('button', { name: /^Copy the code from .*Impôts/ }).click();
+		await page.getByRole('button', { name: 'Copied' }).waitFor();
+		await page.getByRole('link', { name: /Example Shop/ }).click();
+		await page.getByRole('heading', { name: 'Visite de mardi' }).waitFor();
+		expect(new URL(page.url()).search).toBe('?mail=1000');
+		expect(await violations()).toEqual([]);
+	} finally {
+		await own.close();
+	}
+});

@@ -809,5 +809,12 @@
 	"audit_field_account": "Account",
 	"audit_purged_none": "The server found no old entry to remove from this log",
 	"audit_unsorted": "{actor} could not sort {name}",
-	"audit_tag_removed": "{actor} removed the tag of {name}"
+	"audit_tag_removed": "{actor} removed the tag of {name}",
+	"home_codes": "One-time codes",
+	"home_code_copy": "Copy",
+	"home_code_copy_from": "Copy the code from {sender}",
+	"home_code_copied": "Copied",
+	"home_code_copied_from": "The code from {sender} is copied.",
+	"home_code_copy_failed": "The code could not be copied. It is selected: copy it by hand.",
+	"home_code_arrived": "Code {code}, from {sender}."
 }

@@ -9,8 +9,8 @@ Its screens:
 
 - `/pair`: pairing code and device name, the name suggested from the browser, in
   the language of the app.
-- `/`: Home: what needs attention, what is to be read, what was sorted alone;
-  see [Home](#home).
+- `/`: Home: the one-time codes just received, what needs attention, what is to
+  be read, what was sorted alone; see [Home](#home).
 - `/inbox`: the mails of every account in one list, newest first, with filters,
   read and unread, a selection and keyboard shortcuts; see [Inbox](#inbox).
 - `/settings`: appearance, language, accounts, tags, the paired devices, which
@@ -270,6 +270,14 @@ what it shows. What matters when changing it:
   and `sync_changed` (once for the changes of the same 800 ms), on a new
   connection, on the return to the page, and when the day changes. After a
   failure the last numbers stay, with an error.
+- **One-time codes.** `src/lib/home/Codes.svelte` shows the codes just received
+  above the rest, which loads apart: when one fails, the other still shows. The
+  sender's domain always stands beside the name, which proves nothing. A code
+  leaves at its end without a request, on the server's clock. Without a clipboard
+  (an `http:` address), the copy goes through a hidden field; refused, the code
+  is selected. While Home is on screen, `src/lib/home/codes.svelte.ts` sends
+  `POST /api/v1/sync/watch` every minute, so that the server reads the mailboxes
+  every 15 seconds.
 - **The title of the tab** starts with the unread mails of the inbox, on every
   page of a paired browser. A page sets its title with
   `src/lib/nav/PageTitle.svelte`, never with a `<title>` of its own.

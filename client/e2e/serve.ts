@@ -160,18 +160,36 @@ function withBody(request: IncomingMessage, answer: (body: string) => void): voi
 	});
 }
 
+/** One of a mail of the index, one that Claude is still reading. */
+const inventedCodes = (mail: number): Schemas['CodeDto'][] => {
+	const code = (code: string, sender_name: string, sender: string, minutes: number) => ({
+		code,
+		sender_name,
+		sender,
+		account_id: 1,
+		received_at: new Date(Date.now() - minutes * 60_000).toISOString(),
+		expires_at: new Date(Date.now() + (15 - minutes) * 60_000).toISOString()
+	});
+	return [
+		{ ...code('481516', 'Impôts en ligne', 'ne-pas-repondre@impots.example', 0), mail_id: null },
+		{ ...code('7KQ2MX', 'Example Shop', 'no-reply@accounts.shop.example', 4), mail_id: mail }
+	];
+};
+
 /** Serves a built directory as the Rust server does, with a fake API. */
 export async function serve(
 	directory: string,
 	/**
 	 * `followed`: some mails are to reply, and two wait for a reply. `thread`: one has a
 	 * conversation, of which two are in the inbox when `'inbox'`. `mode`: active by default.
+	 * `codes`: two one-time codes have just been received.
 	 */
 	options: {
 		csp?: string;
 		followed?: boolean;
 		thread?: boolean | 'inbox';
 		mode?: Schemas['ModeDto'];
+		codes?: boolean;
 	} = {}
 ): Promise<{
 	url: string;
@@ -276,6 +294,10 @@ export async function serve(
 			publish({ type: 'settings_changed' });
 			return [200, { mode } satisfies Schemas['ModeSettingDto']];
 		},
+		'GET /api/v1/codes': () => [
+			200,
+			{ items: options.codes ? inventedCodes(mails[0].id) : [] } satisfies Schemas['CodesDto']
+		],
 		'GET /api/v1/audit': (_, query) => [200, auditPage(query)],
 		'GET /api/v1/devices': () => paired.list(),
 		'POST /api/v1/devices/pairing-codes': () => paired.code(),
@@ -398,6 +420,10 @@ export async function serve(
 			const route = `${request.method} ${path}`;
 			if (failing && path.startsWith('/api/v1/mails')) {
 				json(response, 503, { error: { code: 'provider_unavailable', message: 'invented' } });
+				return;
+			}
+			if (route === 'POST /api/v1/sync/watch') {
+				response.writeHead(204).end();
 				return;
 			}
 			const label = /^(PUT|DELETE) \/api\/v1\/tags\/([^/]+)$/.exec(route);

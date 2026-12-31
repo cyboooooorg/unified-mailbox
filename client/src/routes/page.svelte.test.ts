@@ -24,7 +24,14 @@ const mocks = vi.hoisted(() => ({
 		onState(state: string): void;
 	}
 }));
-vi.mock('../lib/api/app', () => ({ api: { GET: mocks.get, POST: mocks.post } }));
+vi.mock('../lib/api/app', () => ({
+	api: {
+		GET: mocks.get,
+		// Sent by the codes every minute: not what these tests count.
+		POST: (path: string, ...rest: unknown[]): unknown =>
+			path === '/api/v1/sync/watch' ? Promise.resolve({}) : mocks.post(path, ...rest)
+	}
+}));
 vi.mock('../lib/nav/unread.svelte', () => ({ unread: { count: null } }));
 // The real hub, on a stream the test drives.
 vi.mock('../lib/events/hub.svelte', async (original) => {
@@ -49,6 +56,7 @@ const account = (over: object = {}) => ({
 let mails: Schemas['MailDto'][];
 let accounts: unknown[];
 let tags: Schemas['TagDto'][];
+let codes: Schemas['CodeDto'][];
 let waiting: number;
 let paused: boolean;
 let pausedUntil: string | null;
@@ -70,6 +78,7 @@ beforeEach(() => {
 	mails = inventedMails(Date.now());
 	accounts = [account()];
 	tags = defaultTags;
+	codes = [];
 	waiting = 0;
 	paused = false;
 	mocks.stream.onState('connected');
@@ -80,12 +89,16 @@ beforeEach(() => {
 		const answers: Record<string, () => unknown> = {
 			'/api/v1/accounts': () => ({ accounts, connectable: [] }),
 			'/api/v1/tags': () => tags,
+			'/api/v1/codes': () => ({ items: codes }),
 			'/api/v1/sync': () => ({ paused, running: false, next_sync_at: null, waiting }),
 			'/api/v1/classifier/status': () => ({ paused_until: pausedUntil }),
 			'/api/v1/mails': () => mailPage(mails, query),
 			'/api/v1/mails/counts': () => mailCounts(mails, query)
 		};
-		return Promise.resolve({ data: isFailing(path, query) ? undefined : answers[path]() });
+		return Promise.resolve({
+			data: isFailing(path, query) ? undefined : answers[path](),
+			response: new Response()
+		});
 	});
 });
 afterEach(() => vi.useRealTimers());
@@ -162,6 +175,25 @@ describe('what needs attention', () => {
 		await expect.element(screen.getByText('<b>bold</b>')).toBeVisible();
 		await expect.element(screen.getByText('Anngnp', { exact: true })).toBeVisible();
 	});
+});
+
+it('shows a code even when the rest of Home cannot be loaded', async () => {
+	const soon = new Date(Date.now() + 60_000).toISOString();
+	codes = [
+		{
+			code: '481516',
+			account_id: 1,
+			sender: 'no-reply@example.com',
+			sender_name: 'Example',
+			received_at: new Date().toISOString(),
+			expires_at: soon,
+			mail_id: 7
+		}
+	];
+	failing = '/api/v1/tags';
+	const screen = await render(Page);
+	await expect.element(screen.getByText('Home could not be loaded.')).toBeVisible();
+	await expect.element(screen.getByRole('button', { name: /^Copy the code/ })).toBeVisible();
 });
 
 it('says that nothing is left, and shows no number at 0', async () => {
@@ -647,12 +679,12 @@ describe('a server that does not answer', () => {
 		fakeClock(new Date(2026, 11, 27, 13, 0));
 		mocks.get.mockImplementation(() => new Promise(() => {}));
 		const screen = await render(Page);
-		await expect.element(screen.getByRole('status')).toHaveTextContent('Loading…');
+		await expect.element(screen.getByText('Loading…')).toBeVisible();
 		vi.advanceTimersByTime(14_000);
-		await expect.element(screen.getByRole('status')).toBeVisible();
+		await expect.element(screen.getByText('Loading…')).toBeVisible();
 		vi.advanceTimersByTime(1000);
 		await expect.element(screen.getByText('Home could not be loaded.')).toBeVisible();
-		await expect.element(screen.getByRole('status')).not.toBeInTheDocument();
+		await expect.element(screen.getByText('Loading…')).not.toBeInTheDocument();
 	});
 });
 
