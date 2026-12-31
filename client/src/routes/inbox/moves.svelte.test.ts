@@ -1286,6 +1286,14 @@ describe('grouped by conversation', () => {
 		await expect.element(row(1)).not.toMatchTextContent(/in the conversation/);
 	});
 
+	it('says that a name made only of marks of direction is unknown', async () => {
+		mails[0] = { ...mails[0], sender_name: '\u202e' };
+		mails[1] = { ...mails[1], sender_name: 'Bob' };
+		mails[2] = { ...mails[2], sender_name: 'Bob' };
+		await grouped();
+		await expect.element(row(0)).toMatchTextContent(/Bob, \(unknown sender\)/);
+	});
+
 	it('names the user only when they wrote', async () => {
 		mails = mails.map((mail) => ({ ...mail, sent: false, sender_name: 'Ann' }));
 		await grouped();
