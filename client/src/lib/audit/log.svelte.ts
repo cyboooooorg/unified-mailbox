@@ -8,6 +8,8 @@ type AuditPage = components['schemas']['AuditPageDto'];
 /** `null` (or a throw) means that it failed. */
 export type FetchPage = (query: AuditQuery) => Promise<AuditPage | null>;
 
+export type AuditLog = ReturnType<typeof createAuditLog>;
+
 export function createAuditLog(fetchPage: FetchPage) {
 	let items = $state.raw<AuditEntry[]>([]);
 	let next = $state<number | null>(null);

@@ -53,6 +53,8 @@ let refused: boolean;
 let broken: 'before' | 'applied' | null;
 /** What the server says of a mail beside its row. */
 let detail: Partial<Schemas['MailDetailDto']>;
+/** What the audit log has about the open mail. */
+let logged: Schemas['AuditEntryDto'][];
 /** Each correction asked for, in order. */
 let sent: unknown[];
 /** The corrections wait here while it is an array. */
@@ -122,6 +124,7 @@ beforeEach(async () => {
 	refused = false;
 	broken = null;
 	detail = {};
+	logged = [];
 	sent = [];
 	held = null;
 	mocks.goto.mockReset().mockImplementation(app.navigate);
@@ -141,6 +144,7 @@ beforeEach(async () => {
 			if (path === '/api/v1/accounts') return { accounts: [], connectable: [] };
 			if (path === '/api/v1/tags') return tags;
 			if (path === '/api/v1/folders') return folders;
+			if (path === '/api/v1/audit') return { items: logged, next_before: null };
 			if (path === '/api/v1/mails/{id}/conversation')
 				return conversationOf(mails, options!.params!.path.id);
 			if (path === '/api/v1/mails/{id}') {
@@ -1135,4 +1139,84 @@ it('believes the latest facts, not the last to answer, for the row of the open m
 	late[0]();
 	await new Promise((done) => setTimeout(done, 50));
 	await expect.element(row(0)).toMatchTextContent(/Personal/);
+});
+
+describe('the history of the open mail', () => {
+	const dialog = browser.getByRole('dialog', { name: 'History of this mail' });
+	const queries = () =>
+		(mocks.get.mock.calls as [string, Asked | undefined][])
+			.filter(([path]) => path === '/api/v1/audit')
+			.map(([, options]) => options!.params!.query);
+
+	it('opens from the menu, then gives the focus back to it', async () => {
+		const get = mocks.get.getMockImplementation()!;
+		mocks.get.mockImplementation((path: string, options?: Asked) =>
+			path === '/api/v1/tags'
+				? Promise.resolve(answer([...tags, { ...tags[0], key: 'rent', name: 'Invented name' }]))
+				: (get(path, options) as unknown)
+		);
+		logged = [
+			{
+				id: 1,
+				at: '2026-01-05T09:00:00Z',
+				actor: { kind: 'claude', id: null, label: null, detail: null },
+				resource: { kind: 'mail', id: '999', label: 'Invented' },
+				account_id: 1,
+				action: 'classified',
+				changes: { category: [null, 'rent'] },
+				details: null
+			}
+		];
+		await reading(999);
+		await more(reader());
+		await item('See the history').click();
+		await expect.element(dialog).toBeVisible();
+		expect(queries()).toEqual([{ resource: 'mail', resource_id: '999', limit: 50 }]);
+		await expect
+			.element(dialog.getByRole('button', { name: /Claude sorted this mail/ }))
+			.toMatchTextContent('Invented name');
+		await dialog.getByRole('button', { name: 'Close' }).click();
+		await expect.element(dialog).not.toBeInTheDocument();
+		await expect.element(reader().getByRole('button', { name: 'More actions' })).toHaveFocus();
+	});
+
+	it('leaves the keys of the list alone while it is open', async () => {
+		await reading(999);
+		await more(reader());
+		await item('See the history').click();
+		await expect.element(dialog.getByRole('button', { name: 'Close' })).toHaveFocus();
+		await press('j');
+		await press('e');
+		await new Promise((done) => setTimeout(done, 50));
+		expect(app.page.url.searchParams.get('mail')).toBe('999');
+		expect(mocks.post).not.toHaveBeenCalledWith('/api/v1/mails/move', expect.anything());
+	});
+
+	it('is there for a mail gone from its mailbox', async () => {
+		detail = { gone_since: '2026-01-05T09:00:00Z' };
+		change([999], { gone: true });
+		app.arrive('?mail=999');
+		await render(Page);
+		await more(reader());
+		await expect.element(item('See the history')).not.toHaveAttribute('aria-disabled', 'true');
+	});
+
+	it('closes with its mail', async () => {
+		await reading(999);
+		await more(reader());
+		await item('See the history').click();
+		await expect.element(dialog).toBeVisible();
+		await app.navigate('/inbox?mail=1000');
+		await expect.element(dialog).not.toBeInTheDocument();
+		expect(queries()).toHaveLength(1);
+	});
+
+	it('is not offered for a selection', async () => {
+		const screen = await reading(999);
+		await screen.getByRole('button', { name: 'Select' }).click();
+		await row(0).click();
+		await more(screen.getByRole('toolbar'));
+		await expect.element(item('Move to inbox')).toBeInTheDocument();
+		expect(item('See the history').elements()).toHaveLength(0);
+	});
 });

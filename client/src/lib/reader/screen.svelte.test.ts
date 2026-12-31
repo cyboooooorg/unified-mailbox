@@ -141,6 +141,7 @@ async function read(pending?: 'facts' | 'view', known: typeof tags = []) {
 		onconfirm,
 		onleaveout,
 		onsettle,
+		onhistory: vi.fn(),
 		onclose,
 		onmark,
 		onlock: vi.fn(),

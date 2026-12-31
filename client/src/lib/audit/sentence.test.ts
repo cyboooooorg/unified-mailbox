@@ -642,6 +642,23 @@ describe('what a row unfolds', () => {
 		expect(lines(one)).toEqual([]);
 		expect(lines(one, { accounts: two })).toEqual(['Account: ann@example.com']);
 		expect(lines(entry('tag', 'updated', { account_id: 1 }), { accounts: two })).toEqual([]);
+		// Its mail is on screen, with its account.
+		expect(lines(one, { accounts: two, thisMail: true })).toEqual([]);
+	});
+});
+
+describe('beside its mail', () => {
+	it.each([
+		['en', 'moved', 'Laptop moved this mail to Archive'],
+		['fr', 'moved', 'Laptop a déplacé ce mail vers Archives'],
+		['fr', 'muted', 'Laptop a mis en sourdine la conversation de ce mail'],
+		['fr', 'pruned', 'Le serveur a oublié ce mail, disparu de sa boîte']
+	] as const)('names no mail and leads nowhere, in %s: %s', (language, action, sentence) => {
+		locale.set(language);
+		const one = entry('mail', action, action === 'moved' ? change('location', 'archive') : {});
+		const told = tell(one, known(language, { thisMail: true }));
+		expect(told.sentence.replace(/[\u2068\u2069]/g, '')).toBe(sentence);
+		expect(told.link).toBeNull();
 	});
 });
 

@@ -816,5 +816,11 @@
 	"home_code_copied": "Copied",
 	"home_code_copied_from": "The code from {sender} is copied.",
 	"home_code_copy_failed": "The code could not be copied. It is selected: copy it by hand.",
-	"home_code_arrived": "Code {code}, from {sender}."
+	"home_code_arrived": "Code {code}, from {sender}.",
+	"audit_this_mail": "this mail",
+	"history_see": "See the history",
+	"history_title": "History of this mail",
+	"history_close": "Close",
+	"history_nothing": "The log has nothing about this mail: it only keeps recent actions.",
+	"history_failed": "The history could not be loaded."
 }

@@ -50,6 +50,8 @@
 		onleaveout: (leftOut: boolean) => void;
 		/** Nothing more is expected of the mail. */
 		onsettle: () => void;
+		/** What happened to the mail is asked for. */
+		onhistory: () => void;
 		/** Another mail of the conversation is chosen. */
 		onopen: (id: number) => void;
 		/** A key pressed inside the mail. */
@@ -75,6 +77,7 @@
 		onconfirm,
 		onleaveout,
 		onsettle,
+		onhistory,
 		onopen,
 		onkey
 	}: Props = $props();
@@ -187,6 +190,7 @@
 			{onconfirm}
 			{onleaveout}
 			{onsettle}
+			{onhistory}
 		/>
 	{/if}
 {/snippet}
