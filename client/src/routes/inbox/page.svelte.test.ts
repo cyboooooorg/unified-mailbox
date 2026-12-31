@@ -1191,7 +1191,7 @@ describe('opening a mail', () => {
 			await vi.waitFor(() => expect(archived()).toEqual(ids));
 			await arriveAll();
 			expect(address()).toBe(end);
-			expect(rows()[focused()]?.dataset.id ?? '998').toBe('998');
+			await vi.waitFor(() => expect(rows()[focused()]?.dataset.id).toBe('998'));
 		});
 
 		it('leaves the open mail there when its button is pressed', async () => {
@@ -1201,12 +1201,12 @@ describe('opening a mail', () => {
 				.element(subject())
 				.toHaveTextContent('Visite de mardi : confirmez avant ce soir');
 			slowly();
-			await userEvent.keyboard('j');
+			await userEvent.keyboard('jj');
 			await browser.getByRole('region').last().getByRole('button', { name: 'Archive' }).click();
 			await vi.waitFor(() => expect(archived()).toEqual([[1000]]));
 			await arriveAll();
 			// The mail asked for opens all the same.
-			expect(address()).toBe('?mail=999');
+			expect(address()).toBe('?mail=998');
 		});
 
 		it('marks the mail asked for, not the one it leaves', async () => {
@@ -1232,11 +1232,84 @@ describe('opening a mail', () => {
 				.element(subject())
 				.toHaveTextContent('Visite de mardi : confirmez avant ce soir');
 			slowly();
-			await inMail('j', 'l');
+			// Come back to, it is loaded again all the same.
+			await inMail('j', 'l', 'k', 'l');
 			await new Promise((done) => setTimeout(done, 100));
 			expect(browser.getByRole('menuitemradio').elements()).toHaveLength(0);
 			await arriveAll();
-			expect(address()).toBe('?mail=999');
+			await expect
+				.element(subject())
+				.toHaveTextContent('Visite de mardi : confirmez avant ce soir');
+			await inMail('l');
+			await expect.element(browser.getByRole('menuitemradio').first()).toBeVisible();
+		});
+
+		it('keeps the mail asked for in the list when a key takes it out of the filter', async () => {
+			await reading('?is=unread');
+			const next = rows()[2].dataset.id;
+			await row(0).click();
+			slowly();
+			await userEvent.keyboard('ju');
+			await vi.waitFor(() => expect(mocks.put).toHaveBeenCalledTimes(1));
+			await new Promise((done) => setTimeout(done, 50));
+			expect(rows()[focused()].dataset.id).toBe('999');
+			await userEvent.keyboard('e');
+			await vi.waitFor(() => expect(archived()).toEqual([[999]]));
+			await arriveAll();
+			expect(address()).toBe(`?is=unread&mail=${next}`);
+		});
+
+		it('sends the key that follows a selection to the mail it opens', async () => {
+			await reading();
+			const ids = rows().map((one) => Number(one.dataset.id));
+			await row(2).click();
+			await expect.element(row(2)).toHaveAttribute('aria-current', 'true');
+			await userEvent.keyboard('x');
+			await row(0).click();
+			slowly();
+			await userEvent.keyboard('e');
+			await vi.waitFor(() => expect(archived()).toEqual([[ids[0], ids[2]]]));
+			await vi.waitFor(() => expect(rows()[focused()]?.dataset.id).toBe(String(ids[3])));
+			await userEvent.keyboard('e');
+			await vi.waitFor(() => expect(archived()[1]).toEqual([ids[3]]));
+			await arriveAll();
+			expect(address()).toBe(`?mail=${ids[4]}`);
+		});
+
+		it('closes on a phone the mail archived before it is there', async () => {
+			await browser.viewport(390, 800);
+			await open();
+			slowly();
+			await row(0).click();
+			(row(0).element() as HTMLElement).focus();
+			await userEvent.keyboard('e');
+			await vi.waitFor(() => expect(archived()).toEqual([[1000]]));
+			await arriveAll();
+			await vi.waitFor(() => expect(address()).toBe(''));
+			expect(goBack).toHaveBeenCalledTimes(1);
+		});
+
+		it('closes all the same when j follows Escape', async () => {
+			await reading();
+			slowly();
+			await row(0).click();
+			await userEvent.keyboard('{Escape}j');
+			await arriveAll();
+			await vi.waitFor(() => expect(address()).toBe(''));
+			await vi.waitFor(() => expect(focused()).toBe(1));
+		});
+
+		it('leaves the focus in the search opened after Escape', async () => {
+			await reading();
+			slowly();
+			await row(0).click();
+			await userEvent.keyboard('{Escape}/');
+			await arriveAll();
+			await vi.waitFor(() => expect(address()).toBe(''));
+			await new Promise((done) => setTimeout(done, 50));
+			await userEvent.keyboard('e');
+			expect(document.activeElement).toBeInstanceOf(HTMLInputElement);
+			expect(archived()).toEqual([]);
 		});
 
 		it.each(['the list', 'nothing'])(

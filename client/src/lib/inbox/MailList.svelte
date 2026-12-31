@@ -361,11 +361,15 @@
 	$effect.pre(() => {
 		if (hidden && !out) left = window.scrollY;
 	});
+	// From the moment it is asked for: a key may take it out of the filters before it is there.
+	$effect(() => {
+		const id = askedId;
+		untrack(() => list.hold(id));
+	});
 	$effect(() => {
 		const id = openId;
 		const gone = hidden;
 		untrack(() => {
-			list.hold(id);
 			if (gone) window.scrollTo(0, 0);
 			else if (out) window.scrollTo(0, left);
 			// Closed: the row has the focus again.
@@ -393,6 +397,8 @@
 	/** The height of the navigation at the bottom of a phone. */
 	const BOTTOM_BAR = 57;
 	function showRow(id: number) {
+		// The user went on to type: the next letters would be taken for shortcuts.
+		if (document.activeElement?.matches('input, textarea')) return;
 		const at = list.rowOf(id);
 		const row = rowOf(at >= 0 ? at : active);
 		if (!row) return;
@@ -511,10 +517,8 @@
 			return;
 		}
 		if (event.key === TAG_KEY) {
-			// A selection has no single tag to change, and the list of tags is that of the mail
-			// on screen, which one on its way is about to replace.
-			const there = openId !== null && askedId === openId;
-			if (!event.repeat && there && selection.length === 0) ontagkey();
+			// A selection has no single tag to change.
+			if (!event.repeat && openId !== null && selection.length === 0) ontagkey();
 			event.preventDefault();
 			return;
 		}
@@ -989,8 +993,9 @@
 	}
 
 	/**
-	 * The open mail, or the one on its way, left the list: the next one of its conversation takes its place, else that
-	 * of the next row, or the list on a phone. `mates`: the mails of its row, of those before.
+	 * The open mail, or the one on its way, left the list: the next one of its conversation
+	 * takes its place, else that of the next row, or the list on a phone. `mates`: the mails
+	 * of its row, of those before.
 	 */
 	function leaveAskedMail({ id, rows, at, mates }: Before) {
 		if (destroyed || at < 0 || list.rowOf(id) >= 0) return;
@@ -1001,8 +1006,11 @@
 			mates.find(stays) ??
 			rows.slice(at + 1).find(stays) ??
 			rows.slice(0, at).findLast(stays);
-		if (next && twoPanes.current) onopen(next, 'next');
-		else onclose();
+		if (next && twoPanes.current) {
+			// The next key is for it, even before it is there.
+			current = next.id;
+			onopen(next, 'next');
+		} else onclose();
 	}
 
 	async function follow(move: Move, mails: Movable[], to: MoveTarget) {

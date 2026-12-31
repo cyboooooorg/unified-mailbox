@@ -124,7 +124,10 @@
 	let wanted = $state.raw<{ id: number; how: How; byKey: boolean } | null>(null);
 	/** The mail on its way: until it is there, `page.state` tells of the one before. */
 	let coming: Promise<void> | null = null;
-	/** Goes up when the user chooses a mail: a close asked for before is dropped. */
+	/**
+	 * Goes up when a click or Enter opens a mail: a close asked for before is dropped. `j` and
+	 * `k` only move in the list that comes back.
+	 */
 	let choices = 0;
 	/** The list is on its way back: a second press would leave the app. */
 	let closing = false;
@@ -249,7 +252,8 @@
 
 	/**
 	 * A key from the open mail: `u`, `v`, `m`, `d` and the moves act on it, even when the list
-	 * does not show it. Once another one was asked for, the keys are for that one.
+	 * does not show it. Once another one was asked for, the keys are for that one, or for
+	 * nothing when the list does not hold it: what it is, is not known yet.
 	 */
 	function readerKey(event: KeyboardEvent) {
 		const passed = wanted !== null && wanted.id !== openId;
@@ -286,6 +290,8 @@
 	const opened = () => reader.facts && { ...reader.facts, gone: reader.gone };
 
 	function tagKey() {
+		// The list of tags is that of the mail on screen, about to be replaced.
+		if (wanted !== null) return;
 		const mail = opened();
 		if (mail && mayCorrect(mail) && names?.tags.length) tagOpen = true;
 	}

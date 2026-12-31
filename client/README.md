@@ -456,7 +456,8 @@ navigation.
   While a mail is on its way, a key is for that one, the last asked for, wherever
   the focus is (`askedId` in `MailList.svelte`): `j` then `e` archives the next
   mail and opens the one after, and `Escape` closes it as soon as it is there.
-  Only `l` waits for the mail to be on screen. The buttons of the open mail act on
+  `l` does nothing until the mail is on screen, nor do the keys that act on a mail
+  when the list does not hold it (one of the conversation). The buttons of the open mail act on
   the mail they are shown with.
 
 ## Reader
