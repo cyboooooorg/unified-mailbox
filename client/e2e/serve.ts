@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { text } from 'node:stream/consumers';
 import { extname, join, normalize } from 'node:path';
 import type { components } from '../src/lib/api/schema';
+import { auditPage } from './audit';
 import {
 	DOCUMENT_HEADERS,
 	documentOf,
@@ -272,6 +273,7 @@ export async function serve(
 			publish({ type: 'settings_changed' });
 			return [200, { mode } satisfies Schemas['ModeSettingDto']];
 		},
+		'GET /api/v1/audit': (_, query) => [200, auditPage(query)],
 		'GET /api/v1/devices': () => paired.list(),
 		'POST /api/v1/devices/pairing-codes': () => paired.code(),
 		'POST /api/v1/pairing': (body) => paired.pair(body as Schemas['PairingRequest']),
