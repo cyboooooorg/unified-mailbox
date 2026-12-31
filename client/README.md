@@ -332,7 +332,9 @@ navigation.
   Back closes. Beside the list, `j` and `k` open the next and previous mails; in
   one pane the mail takes the place of the list, which stays in the document,
   and on a phone the navigation leaves its place. The open row stays in the list
-  while it is open, even once read under the "unread" filter.
+  while it is open, even once read under the "unread" filter. Each `j` or `k`
+  pressed while a mail is on its way counts: the page then goes straight to the
+  last mail asked for.
 - **Following the server.** `mails_changed` is grouped for 800 ms. The list then
   refreshes by itself at its top, with one page loaded and no selection; anywhere
   else it only offers to, and only when what is on screen changed.

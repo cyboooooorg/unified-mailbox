@@ -114,6 +114,8 @@
 	interface Props {
 		/** The mail open beside the list, or in its place. */
 		openId: number | null;
+		/** The mail on its way to be the open one, otherwise the open one. */
+		askedId: number | null;
 		/** Out of sight, while a mail takes its place. */
 		hidden: boolean;
 		/** `move`: from the open mail to the next one; `next`: in place of one that left. */
@@ -134,6 +136,7 @@
 
 	let {
 		openId,
+		askedId,
 		hidden,
 		onopen,
 		onclose,
@@ -367,7 +370,8 @@
 			else if (out) window.scrollTo(0, left);
 			// Closed: the row has the focus again.
 			if (id === null && was !== null) returnTo = was;
-			else if (id !== null) current = id;
+			// A key may have asked for another one since.
+			else if (id !== null) current = askedId;
 			was = id;
 			out = gone;
 		});
@@ -419,7 +423,7 @@
 		// The scroll of the focus alone leaves, in Firefox, a row half under the bar.
 		row?.focus({ preventScroll: true });
 		row?.scrollIntoView({ block: 'nearest' });
-		if (openId !== null && twoPanes.current) onopen(mail, 'move');
+		if (askedId !== null && twoPanes.current) onopen(mail, 'move');
 	}
 
 	function openRow(index: number, how: 'click' | 'key') {
@@ -463,8 +467,10 @@
 		/** Enter on a button of the row is for the button. */
 		const onRow = (event.target as HTMLElement).localName === 'article';
 		const moves = arrows || twoPanes.current;
-		const next = moves && list.items.length > 0 ? () => move(from + 1) : undefined;
-		const previous = moves && mail ? () => move(from - 1) : undefined;
+		// From the open mail, the next one is that of the mail on its way.
+		const start = arrows || askedId === openId ? from : list.rowOf(askedId);
+		const next = moves && list.items.length > 0 ? () => move(start + 1) : undefined;
+		const previous = moves && list.items[start] ? () => move(start - 1) : undefined;
 		const keys: Record<string, (() => void) | undefined> = {
 			j: next,
 			k: previous,
