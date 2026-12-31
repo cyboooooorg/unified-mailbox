@@ -94,6 +94,12 @@ environment variable.
   one of those keeps its ids.
 - 0032 adds `mails.action_origin` (see Processed mails), `claude_decision` for
   the actions already stored, and rebuilds `audit` for two action codes.
+- 0037 rebuilds `mails` so its ids are `AUTOINCREMENT` (#302): the audit log
+  outlives the mails and names them by id, so a deleted mail's id is never
+  given to a new one. The next id also comes after those that the audit log
+  and the resync state still hold for mails deleted before it. A later
+  rebuild of `mails` keeps `AUTOINCREMENT` and its row of `sqlite_sequence`
+  (renaming the new table keeps only the highest id copied).
 - `build.rs` makes cargo rebuild the crate when a migration file is
   added, since `sqlx::migrate!` does not watch the directory on stable.
 

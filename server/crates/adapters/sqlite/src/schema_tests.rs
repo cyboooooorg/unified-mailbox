@@ -1550,3 +1550,251 @@ async fn migration_0035_settles_no_mail_and_keeps_the_audit() {
     assert_eq!(count(store.read(), "audit").await, 3);
     store.close().await;
 }
+
+/// The write connection of a database left at an older version.
+async fn raw_pool(dir: &tempfile::TempDir) -> SqlitePool {
+    sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(crate::store::config(dir).database)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap()
+}
+
+/// Runs the migrations up to `last` on `pool`, with foreign keys off as
+/// `Store::open` does.
+async fn migrate_to(pool: &SqlitePool, last: i64) {
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.migrations = migrator
+        .migrations
+        .iter()
+        .filter(|m| m.version <= last)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    exec(pool, "PRAGMA foreign_keys = OFF").await.unwrap();
+    migrator.run(pool).await.unwrap();
+    exec(pool, "PRAGMA foreign_keys = ON").await.unwrap();
+}
+
+/// Every row of `mails`, a `(column, SQL literal)` for each of its values.
+async fn mail_rows(pool: &SqlitePool) -> Vec<Vec<(String, String)>> {
+    let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('mails')")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for column in columns {
+        let values: Vec<String> =
+            sqlx::query_scalar(&format!("SELECT quote({column}) FROM mails ORDER BY id"))
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        rows.resize(values.len(), Vec::new());
+        for (row, value) in rows.iter_mut().zip(values) {
+            row.push((column.clone(), value));
+        }
+    }
+    rows
+}
+
+/// The definitions of `mails`, its indexes and its triggers, without
+/// comments nor spaces.
+async fn mails_schema(pool: &SqlitePool) -> Vec<(String, String)> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name, sql FROM sqlite_master \
+         WHERE tbl_name = 'mails' AND sql IS NOT NULL ORDER BY name",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    rows.into_iter()
+        .map(|(name, sql)| {
+            let code: String = sql
+                .lines()
+                .map(|line| line.split("--").next().unwrap_or_default())
+                .collect();
+            (name, code.split_whitespace().collect())
+        })
+        .collect()
+}
+
+/// 0037 rebuilds `mails` (#302): apart from AUTOINCREMENT the table, its
+/// indexes and its triggers are the same, no value moves to another column,
+/// and the moves of a mail, which reference it, stay.
+#[tokio::test]
+async fn migration_0037_keeps_the_mails_and_their_moves() {
+    let dir = tempfile::TempDir::new().unwrap();
+    database_at_version(&dir, 36).await;
+    let pool = raw_pool(&dir).await;
+    let a = account(&pool, "gmail", "bob@example.test").await.unwrap();
+    // Every column with a value that is not its default; those that hold
+    // the same type each have their own, or differ in the second mail.
+    let full = mail(
+        &pool,
+        a,
+        &[
+            ("message_key", "'<key@example.test>'"),
+            ("thread_id", "'thread'"),
+            ("received_at", "'2026-12-01T00:00:00.000Z'"),
+            ("sender", "'carol@example.test'"),
+            ("sender_name", "'Carol'"),
+            ("recipients", "'[\"bob@example.test\"]'"),
+            ("subject", "'Quarterly invented report'"),
+            ("dmarc_passed", "1"),
+            ("body", "'An invented body'"),
+            ("location", "'folder'"),
+            ("folder_path", "'Projects'"),
+            ("source", "'junk'"),
+            ("is_read", "1"),
+            ("locked", "1"),
+            ("gone_since", "'2026-12-02T00:00:00.000Z'"),
+            ("review", "'rescued'"),
+            ("review_at", "'2026-12-03T00:00:00.000Z'"),
+            ("category", "'work'"),
+            ("priority", "'high'"),
+            ("needs_reply", "1"),
+            ("spam_confidence", "12"),
+            ("summary", "'An invented summary'"),
+            ("reason", "'An invented reason'"),
+            ("classified_at", "'2026-12-04T00:00:00.000Z'"),
+            ("model", "'a-model'"),
+            ("input_tokens", "101"),
+            ("output_tokens", "102"),
+            ("billing", "'batch'"),
+            ("ai_outcome", "'classified'"),
+            ("action", "'archive'"),
+            ("action_status", "'pending'"),
+            ("touched_at", "'2026-12-05T00:00:00.000Z'"),
+            ("ai_tried_at", "'2026-12-06T00:00:00.000Z'"),
+            ("action_attempts", "3"),
+            ("action_retry_at", "'2026-12-07T00:00:00.000Z'"),
+            ("lock_tries", "4"),
+            ("read_set_at", "'2026-12-08T00:00:00.000Z'"),
+            ("read_asked_at", "'2026-12-09T00:00:00.000Z'"),
+            ("moved_at", "'2026-12-10T00:00:00.000Z'"),
+            ("lock_changed_at", "'2026-12-11T00:00:00.000Z'"),
+            ("action_origin", "'mute'"),
+            ("corrected_from", "'personal'"),
+            ("corrected_at", "'2026-12-12T00:00:00.000Z'"),
+            ("left_out", "1"),
+        ],
+    )
+    .await
+    .unwrap();
+    // The flags: one per mail, so that two of them swapped show.
+    for flag in [
+        "locked_remote",
+        "is_phishing",
+        "settled",
+        "needs_reply",
+        "locked",
+        "dmarc_passed",
+    ] {
+        mail(&pool, a, &[(flag, "1")]).await.unwrap();
+    }
+    for sql in [
+        format!(
+            "INSERT INTO jobs (id, kind, status, created_at) VALUES (1, 'move', 'succeeded', {AT})"
+        ),
+        "INSERT INTO move_jobs (job_id, target) VALUES (1, 'archive')".to_owned(),
+        format!(
+            "INSERT INTO mail_moves (job_id, mail_id, state, from_location) \
+             VALUES (1, {full}, 'moved', 'inbox')"
+        ),
+    ] {
+        exec(&pool, &sql).await.unwrap();
+    }
+    let rows = mail_rows(&pool).await;
+    // The first mail of `database_at_version` holds only defaults: a column
+    // that no mail fills would not show that it was left out of the copy.
+    for (index, (column, default)) in rows[0].iter().enumerate() {
+        assert!(
+            rows.iter().any(|row| row[index].1 != *default),
+            "no mail fills {column}"
+        );
+    }
+    let schema = mails_schema(&pool).await;
+
+    migrate_to(&pool, 37).await;
+
+    assert_eq!(mail_rows(&pool).await, rows);
+    let rebuilt: Vec<(String, String)> = mails_schema(&pool)
+        .await
+        .into_iter()
+        .map(|(name, sql)| (name, sql.replace("PRIMARYKEYAUTOINCREMENT", "PRIMARYKEY")))
+        .collect();
+    assert_eq!(rebuilt, schema);
+    let moves: Vec<i64> = sqlx::query_scalar("SELECT mail_id FROM mail_moves")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(moves, [full]);
+    // The reference still names the rebuilt table: the move goes with its mail.
+    exec(&pool, &format!("DELETE FROM mails WHERE id = {full}"))
+        .await
+        .unwrap();
+    assert_eq!(count(&pool, "mail_moves").await, 0);
+    // The ids go on after the mails copied, even once they are deleted.
+    let last = i64::try_from(rows.len()).unwrap();
+    exec(&pool, "DELETE FROM mails").await.unwrap();
+    assert_eq!(mail(&pool, a, &[]).await.unwrap(), last + 1);
+    pool.close().await;
+}
+
+/// A mail deleted before 0037 keeps its id as well, wherever it is still
+/// written, even when no mail is left.
+#[tokio::test]
+async fn migration_0037_gives_no_id_still_written_somewhere() {
+    let audit = |resource: &str| {
+        format!(
+            "INSERT INTO audit (at, actor, resource, resource_id, action) \
+             VALUES ({AT}, 'system', '{resource}', '70', 'updated')"
+        )
+    };
+    let resync = |column: &str| format!("INSERT INTO resync (account_id, {column}) VALUES (1, 70)");
+    for (left, next) in [
+        (audit("mail").replace("'updated'", "'pruned'"), 71),
+        // The id of something else says nothing of the mails.
+        (audit("account"), 1),
+        (resync("label_after"), 71),
+        (resync("label_walked"), 71),
+        (resync("label_blocked_mail"), 71),
+        (
+            "INSERT INTO resync_label_failed (account_id, mail_id) VALUES (1, 70)".to_owned(),
+            71,
+        ),
+    ] {
+        let dir = tempfile::TempDir::new().unwrap();
+        database_at_version(&dir, 36).await;
+        let pool = raw_pool(&dir).await;
+        exec(&pool, "DELETE FROM mails").await.unwrap();
+        exec(&pool, &left).await.unwrap();
+        pool.close().await;
+
+        let store = crate::store::Store::open(crate::store::config(&dir))
+            .await
+            .unwrap();
+        assert_eq!(mail(store.write(), 1, &[]).await.unwrap(), next, "{left}");
+        store.close().await;
+    }
+}
+
+#[tokio::test]
+async fn the_id_of_a_deleted_mail_is_not_given_again() {
+    let (store, _dir) = test_store().await;
+    let w = store.write();
+    let a = account(w, "gmail", "alice@example.com").await.unwrap();
+    mail(w, a, &[]).await.unwrap();
+    let newest = mail(w, a, &[]).await.unwrap();
+    exec(w, &format!("DELETE FROM mails WHERE id = {newest}"))
+        .await
+        .unwrap();
+    assert_eq!(mail(w, a, &[]).await.unwrap(), newest + 1);
+    // Nor when they all go, as with the account.
+    exec(w, "DELETE FROM mails").await.unwrap();
+    assert_eq!(mail(w, a, &[]).await.unwrap(), newest + 2);
+}
