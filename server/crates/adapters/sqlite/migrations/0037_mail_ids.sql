@@ -135,8 +135,7 @@ ALTER TABLE mails_new RENAME TO mails;
 
 -- The next id comes after every id still written somewhere without a
 -- foreign key, not only after those copied: a mail deleted before this
--- migration keeps its id too. The row is replaced, since an empty `mails`
--- leaves none to update.
+-- migration keeps its id too. The row the copy wrote is replaced.
 DELETE FROM sqlite_sequence WHERE name = 'mails';
 INSERT INTO sqlite_sequence (name, seq)
 SELECT 'mails', coalesce(max(id), 0) FROM (
@@ -145,6 +144,8 @@ SELECT 'mails', coalesce(max(id), 0) FROM (
     SELECT max(CAST(resource_id AS INTEGER)) FROM audit WHERE resource = 'mail'
     UNION ALL
     SELECT max(label_after) FROM resync
+    UNION ALL
+    SELECT max(label_walked) FROM resync
     UNION ALL
     SELECT max(label_blocked_mail) FROM resync
     UNION ALL

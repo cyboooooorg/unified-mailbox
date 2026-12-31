@@ -153,8 +153,9 @@ No change to the server or to the contract.
 ## Limits
 
 - An entry names its mail by id. Since migration 0037 (#302) the id of a
-  deleted mail is never given again, so the link of an old entry opens its own
-  mail or none.
+  deleted mail is never given again, so the link of an entry opens its own mail
+  or none. An id given twice before that migration stays ambiguous until the
+  retention removes the older entries.
 - One entry may stand for several changes, as when a conversation is settled:
   the log says what the server wrote.
 
