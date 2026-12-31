@@ -17,6 +17,7 @@
 //! - [`event`]: [`Event`], what the server pushes to the clients.
 //! - [`moves`]: the moves the code may apply. [`Move`] has no `Delete`
 //!   by design: nothing deletes a mail permanently.
+//! - [`one_time_code`](mod@one_time_code): the sign-in code a mail carries.
 //! - [`processing`]: processing modes and the codes of a processed mail.
 //! - [`decision`]: [`decide`], the rule from a classification to a move.
 //! - [`search`]: [`SearchText`], what the user searches the mails for.
@@ -77,6 +78,7 @@ pub mod label_check;
 pub mod lock;
 pub mod mail;
 pub mod moves;
+pub mod one_time_code;
 pub mod processing;
 pub mod prune;
 pub mod received;
@@ -110,6 +112,7 @@ pub use label_check::*;
 pub use lock::*;
 pub use mail::*;
 pub use moves::*;
+pub use one_time_code::*;
 pub use processing::*;
 pub use prune::*;
 pub use received::*;

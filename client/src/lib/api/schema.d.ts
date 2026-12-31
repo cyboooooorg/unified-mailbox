@@ -202,6 +202,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/codes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lists the one-time codes received in the last 15 minutes.
+         * @description Found by rules when the server reads a mail, before Claude does. Only for a
+         *     mail of the inbox whose sender passed DMARC; a code leaves the list when its
+         *     mail turns out to be spam or phishing, or goes to the trash. `codes_changed`
+         *     says that one came, `mails_changed` that one may have left.
+         */
+        get: operations["list_codes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/conversations": {
         parameters: {
             query?: never;
@@ -1023,6 +1046,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sync/watch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Says that a client waits for a mail, such as a one-time code.
+         * @description For 90 seconds, the mailboxes are read every 15 seconds at least, instead
+         *     of `POLL_INTERVAL`, and at once when they were to wait longer. Send it
+         *     again while it is true. Nothing changes while the sync is paused.
+         */
+        post: operations["watch_mails"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/tags": {
         parameters: {
             query?: never;
@@ -1388,6 +1433,35 @@ export interface components {
             /** @description The 80 % alert was raised this month. */
             warned: boolean;
         };
+        /** @description A sign-in or verification code found in a mail. */
+        CodeDto: {
+            /** Format: int64 */
+            account_id: number;
+            /**
+             * @description As it is to be typed: digits, or capitals and digits with an
+             *     optional hyphen.
+             */
+            code: string;
+            /**
+             * Format: date-time
+             * @description When it leaves the list, 15 minutes after its reception.
+             */
+            expires_at: string;
+            /**
+             * Format: int64
+             * @description `null` until the mail is in the index: Claude may still be reading it.
+             */
+            mail_id: number | null;
+            /** Format: date-time */
+            received_at: string;
+            sender: string | null;
+            /** @description Written by the sender: untrusted. */
+            sender_name: string | null;
+        };
+        CodesDto: {
+            /** @description The newest first. */
+            items: components["schemas"]["CodeDto"][];
+        };
         ConfirmSpamRequest: {
             /** @description `false` takes the confirmation back. */
             confirmed: boolean;
@@ -1527,6 +1601,9 @@ export interface components {
         } | {
             /** @enum {string} */
             type: "mails_changed";
+        } | {
+            /** @enum {string} */
+            type: "codes_changed";
         } | {
             /** @enum {string} */
             type: "resync";
@@ -2871,6 +2948,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ClassifierStatusDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_codes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The codes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CodesDto"];
                 };
             };
             /** @description Missing or invalid token */
@@ -5624,6 +5739,33 @@ export interface operations {
             };
             /** @description Internal error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    watch_mails: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Noted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid token */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };

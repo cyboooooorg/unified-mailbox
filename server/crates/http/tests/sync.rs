@@ -294,3 +294,16 @@ async fn request_resync_with_confirm_prune_accepts() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].actor.id, Some(device_id.to_string()));
 }
+
+#[tokio::test]
+async fn a_watch_is_noted_and_makes_no_job() {
+    let h = harness();
+    let (_, token) = pair(&h, "Phone").await;
+    let watch = "/api/v1/sync/watch";
+    assert_eq!(send(&h.router, "POST", watch).await.status(), 401);
+    assert_eq!(*h.sync.watched_until.lock().unwrap(), None);
+    let res = send_auth(&h.router, "POST", watch, &token).await;
+    assert_eq!(res.status(), 204);
+    assert!(h.sync.watched_until.lock().unwrap().is_some());
+    assert!(h.sync.take_waiting().is_none());
+}

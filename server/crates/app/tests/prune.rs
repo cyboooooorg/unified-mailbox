@@ -151,6 +151,7 @@ async fn env() -> Env {
         remote_images: application::testing::FakeRemoteImages::new(),
         views: Default::default(),
         attachments: Default::default(),
+        codes: Default::default(),
         default_mode: Mode::Active,
         follow_up: domain::FollowUpPolicy::default(),
         spam_policy: application::testing::spam_policy(),

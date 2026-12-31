@@ -803,6 +803,45 @@
         }
       }
     },
+    "/api/v1/codes": {
+      "get": {
+        "summary": "Lists the one-time codes received in the last 15 minutes.",
+        "description": "Found by rules when the server reads a mail, before Claude does. Only for a\nmail of the inbox whose sender passed DMARC; a code leaves the list when its\nmail turns out to be spam or phishing, or goes to the trash. `codes_changed`\nsays that one came, `mails_changed` that one may have left.",
+        "operationId": "list_codes",
+        "responses": {
+          "200": {
+            "description": "The codes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodesDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/conversations": {
       "get": {
         "summary": "Lists the conversations of the mails that `GET /mails` lists for the same\nfilters, a page at a time. `limit` is how many conversations.",
@@ -4528,6 +4567,28 @@
         }
       }
     },
+    "/api/v1/sync/watch": {
+      "post": {
+        "summary": "Says that a client waits for a mail, such as a one-time code.",
+        "description": "For 90 seconds, the mailboxes are read every 15 seconds at least, instead\nof `POLL_INTERVAL`, and at once when they were to wait longer. Send it\nagain while it is true. Nothing changes while the sync is paused.",
+        "operationId": "watch_mails",
+        "responses": {
+          "204": {
+            "description": "Noted"
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/tags": {
       "get": {
         "summary": "Lists the tags in display order, with their mail counts.",
@@ -5625,6 +5686,74 @@
           }
         }
       },
+      "CodeDto": {
+        "type": "object",
+        "description": "A sign-in or verification code found in a mail.",
+        "required": [
+          "code",
+          "account_id",
+          "sender",
+          "sender_name",
+          "received_at",
+          "expires_at",
+          "mail_id"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "code": {
+            "type": "string",
+            "description": "As it is to be typed: digits, or capitals and digits with an\noptional hyphen."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it leaves the list, 15 minutes after its reception."
+          },
+          "mail_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`null` until the mail is in the index: Claude may still be reading it."
+          },
+          "received_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "sender": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sender_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Written by the sender: untrusted."
+          }
+        }
+      },
+      "CodesDto": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CodeDto"
+            },
+            "description": "The newest first."
+          }
+        }
+      },
       "ConfirmSpamRequest": {
         "type": "object",
         "required": [
@@ -6063,6 +6192,21 @@
                 "type": "string",
                 "enum": [
                   "mails_changed"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A one-time code came: reload `GET /api/v1/codes`.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "codes_changed"
                 ]
               }
             }

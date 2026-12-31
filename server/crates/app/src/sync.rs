@@ -33,8 +33,8 @@ pub const STOP_GRACE: Duration = Duration::from_secs(10);
 /// for that cycle, and a full pass never delays a cycle.
 ///
 /// The first cycle runs at once unless the sync is paused. Then the loop
-/// waits `BACKLOG_DELAY` while a backlog remains, the poll interval
-/// otherwise, and forever while paused; a wake on `notify` (a manual
+/// waits `BACKLOG_DELAY` while a backlog remains, the poll interval (or
+/// less while a client waits for a mail, `SyncRuntime::pace`) otherwise, and forever while paused; a wake on `notify` (a manual
 /// request, the pause lifted, a new account) cuts the wait short. The
 /// pause always wins: only a requested sync runs while paused. A new
 /// account wakes the resync loop too (`Deps::resync_waker`): it is due
@@ -83,7 +83,8 @@ async fn run(deps: Deps, notify: Arc<Notify>, mut shutdown: watch::Receiver<bool
             } else if backlog {
                 Some(BACKLOG_DELAY)
             } else {
-                Some(deps.sync_policy.poll_interval)
+                let usual = deps.sync_policy.poll_interval;
+                Some(deps.sync.pace(usual, deps.clock.now()))
             };
             deps.sync
                 .set_next_sync(wait.map(|wait| deps.clock.now() + wait));
@@ -470,6 +471,7 @@ pub(crate) mod tests {
             remote_images: application::testing::FakeRemoteImages::new(),
             views: Default::default(),
             attachments: Default::default(),
+            codes: Default::default(),
             default_mode: domain::Mode::DryRun,
             follow_up: domain::FollowUpPolicy::default(),
             spam_policy: application::testing::spam_policy(),
@@ -599,6 +601,39 @@ pub(crate) mod tests {
         assert_eq!(s.cycles(), 1);
         advance(Duration::from_secs(1)).await;
         assert_eq!(s.cycles(), 2);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_watched_loop_runs_at_once_then_every_fifteen_seconds() {
+        let s = setup();
+        s.connect("first@example.test").await;
+        let task = s.spawn();
+        settle().await;
+        assert_eq!(s.cycles(), 1);
+        let watch = application::sync::WatchMails::new(s.deps.clone());
+        watch.execute();
+        settle().await;
+        assert_eq!(s.cycles(), 2);
+        // Said again: the next cycle is near enough.
+        watch.execute();
+        advance(Duration::from_secs(14)).await;
+        assert_eq!(s.cycles(), 2);
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(s.cycles(), 3);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_does_not_end_the_pause() {
+        let s = setup();
+        s.connect("first@example.test").await;
+        s.pause(true).await;
+        let task = s.spawn();
+        settle().await;
+        application::sync::WatchMails::new(s.deps.clone()).execute();
+        advance(Duration::from_secs(600)).await;
+        assert_eq!(s.cycles(), 0);
         task.abort();
     }
 

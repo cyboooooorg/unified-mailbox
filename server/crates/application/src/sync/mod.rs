@@ -37,7 +37,8 @@ pub use account::{
 };
 pub use all::{CycleReport, SyncAll};
 pub use control::{
-    GetSyncStatus, RequestResync, RequestSync, ResyncOptions, SetSyncPaused, SyncStatus,
+    GetSyncStatus, RequestResync, RequestSync, ResyncOptions, SetSyncPaused, SyncStatus, WATCH_TTL,
+    WatchMails,
 };
 pub use label_check::LabelCounts;
 pub use reconcile::{LOCATE_PER_PASS, ReconcileCounts};

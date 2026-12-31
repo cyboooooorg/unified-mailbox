@@ -13,6 +13,7 @@ use tracing::warn;
 use super::apply::{Subject, apply_action, location_entry, postpone, unless_muted};
 use super::judge::{Judged, Judgment, classified_entry, classify_request, judge, stored_usage};
 use crate::Deps;
+use crate::codes::offer_code;
 use crate::senders::{SenderStanding, Standing};
 use crate::settings::{EffectiveLanguage, EffectiveMode};
 
@@ -91,6 +92,9 @@ pub enum ProcessError {
 /// that nobody recorded. The model never triggers an action: it answers,
 /// and `decide` picks the move.
 ///
+/// A one-time code is kept as soon as the mail is read, before Claude is
+/// asked (`Deps::codes`).
+///
 /// A mail that comes in the inbox in a muted conversation is archived
 /// instead, without Claude, in dry-run mode too.
 pub struct ProcessMail(Deps);
@@ -121,6 +125,8 @@ impl ProcessMail {
             .fetch(&mail.id)
             .await
             .map_err(ProcessError::Provider)?;
+        // Before Claude, who may be slow, paused or out of budget.
+        offer_code(deps, &fetched);
         let tags = deps.tags.list().await.map_err(ProcessError::Storage)?;
         let language = EffectiveLanguage::new(deps.clone())
             .execute()
@@ -251,6 +257,7 @@ impl ProcessMail {
             action_origin: origin,
         };
         if deps.sync.is_moving(meta.account, new.message_key.as_ref()) {
+            deps.codes.forget_unstored(meta.account, &mail.id);
             return Ok(Processed::AlreadyKnown);
         }
         let mut inserted = None;
@@ -279,9 +286,13 @@ impl ProcessMail {
         };
         let stored = match inserted {
             Inserted::Stored(id) => id,
-            Inserted::AlreadyKnown => return Ok(Processed::AlreadyKnown),
+            Inserted::AlreadyKnown => {
+                deps.codes.forget_unstored(meta.account, &mail.id);
+                return Ok(Processed::AlreadyKnown);
+            }
             Inserted::AccountGone => return Ok(Processed::AccountGone),
         };
+        deps.codes.stored(meta.account, &mail.id, stored);
 
         if action_status != Some(ActionStatus::Pending) {
             return Ok(Processed::Stored {
@@ -419,7 +430,7 @@ mod tests {
     use chrono::{TimeDelta, TimeZone};
     use domain::{
         AuditAction, AuditEntry, AuditValue, Budget, Classification, ClassifierEngine, Cost,
-        EmailAddress, Mode, Month, NoAnswer, Priority, Resource, Review, SpamConfidence,
+        EmailAddress, Event, Mode, Month, NoAnswer, Priority, Resource, Review, SpamConfidence,
         SpamPolicy,
     };
     use ports::{
@@ -583,6 +594,7 @@ mod tests {
             remote_images: crate::testing::FakeRemoteImages::new(),
             views: Default::default(),
             attachments: Default::default(),
+            codes: Default::default(),
             default_mode: mode,
             follow_up: domain::FollowUpPolicy::default(),
             spam_policy: SpamPolicy {
@@ -1415,6 +1427,76 @@ mod tests {
         assert!(f.mails.rows().is_empty());
         assert!(f.mails.audit().is_empty());
         assert!(f.provider.calls().iter().all(|c| c.starts_with("fetch")));
+    }
+
+    fn with_a_code() -> Fixture {
+        fixture_of(|mail| mail.body = "Your code is 481516.".to_owned())
+    }
+
+    /// The codes kept: their text and the mail they point to.
+    fn codes(f: &Fixture) -> Vec<(String, Option<MailId>)> {
+        let live = f.deps.codes.live(&[AccountId::new(1)].into(), t0());
+        live.into_iter()
+            .map(|c| (c.code.as_str().to_owned(), c.mail))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_code_is_kept_while_claude_is_away_then_points_to_its_mail() {
+        let mut f = with_a_code();
+        let bus = Arc::new(RecordingBus::new());
+        f.deps.events = bus.clone();
+        f.classifier.push(unavailable());
+        assert_eq!(f.run().await, Processed::Deferred(DeferReason::Unavailable));
+        assert_eq!(codes(&f), [("481516".to_owned(), None)]);
+        assert!(matches!(bus.events()[..], [Event::CodesChanged]));
+
+        f.clock.advance(TimeDelta::minutes(10));
+        f.classifier.push(answer("work", 0));
+        let Processed::Stored { mail, .. } = f.run().await else {
+            panic!("not stored");
+        };
+        assert_eq!(codes(&f), [("481516".to_owned(), Some(mail))]);
+        // Told once.
+        assert!(matches!(bus.events()[..], [Event::CodesChanged]));
+    }
+
+    #[tokio::test]
+    async fn a_code_is_kept_in_dry_run_and_not_from_the_junk() {
+        let mut mail = fetched("m1", Location::Inbox);
+        mail.body = "Your code is 481516.".to_owned();
+        let f = fixture_for(mail.clone(), Mode::DryRun, Budget::Unlimited);
+        f.classifier.push(answer("work", 0));
+        f.run().await;
+        assert_eq!(codes(&f).len(), 1);
+
+        mail.meta.location = Location::Junk;
+        let f = fixture_for(mail, Mode::Active, Budget::Unlimited);
+        f.classifier.push(answer("work", 0));
+        f.run().await;
+        assert_eq!(codes(&f), []);
+    }
+
+    #[tokio::test]
+    async fn a_mail_the_user_is_moving_leaves_no_code() {
+        let mut mail = fetched("m1", Location::Inbox);
+        mail.body = "Your code is 481516.".to_owned();
+        mail.message_key = Some(domain::MessageKey::new("one@example.test").unwrap());
+        let key = mail.message_key.clone().unwrap();
+        let f = fixture_for(mail, Mode::Active, Budget::Unlimited);
+        f.classifier.push(answer("work", 0));
+        let _moving = f.deps.sync.moving(AccountId::new(1), key);
+        assert_eq!(f.run().await, Processed::AlreadyKnown);
+        assert_eq!(codes(&f), []);
+    }
+
+    #[tokio::test]
+    async fn a_mail_stored_by_another_run_leaves_no_code_without_a_mail() {
+        let f = with_a_code();
+        f.mails.already_known_on_insert();
+        f.classifier.push(answer("work", 0));
+        assert_eq!(f.run().await, Processed::AlreadyKnown);
+        assert_eq!(codes(&f), []);
     }
 
     #[tokio::test]

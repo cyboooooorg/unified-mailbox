@@ -104,6 +104,7 @@ fn contract_is_user_facing() {
             r#"get /api/v1/attachments/download "download_attachment""#,
             r#"get /api/v1/audit "list_audit""#,
             r#"get /api/v1/classifier/status "get_classifier_status""#,
+            r#"get /api/v1/codes "list_codes""#,
             r#"get /api/v1/conversations "list_conversations""#,
             r#"get /api/v1/devices "list_devices""#,
             r#"get /api/v1/events "stream_events""#,
@@ -143,6 +144,7 @@ fn contract_is_user_facing() {
             r#"post /api/v1/pairing "pair_device""#,
             r#"post /api/v1/sync "request_sync""#,
             r#"post /api/v1/sync/resync "request_resync""#,
+            r#"post /api/v1/sync/watch "watch_mails""#,
             r#"post /api/v1/tags "create_tag""#,
             r#"post /api/v1/trusted-senders "add_trusted_sender""#,
             r#"put /api/v1/accounts/{id}/history "set_account_history""#,
@@ -200,6 +202,7 @@ fn event_schema_is_a_tagged_one_of() {
         [
             "accounts_changed",
             "classifier_budget",
+            "codes_changed",
             "device_paired",
             "device_revoked",
             "job",

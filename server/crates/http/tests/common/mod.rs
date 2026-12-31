@@ -56,6 +56,7 @@ pub struct Harness {
     pub sync_state: Arc<application::testing::InMemorySyncState>,
     pub remote: Arc<FakeRemoteImages>,
     pub shutdown: tokio::sync::watch::Sender<bool>,
+    pub codes: Arc<application::ReceivedCodes>,
 }
 
 /// The timer of `app`: a test pauses the time to wait for nothing.
@@ -225,6 +226,7 @@ fn harness_full(
     let mail_queries = application::testing::InMemoryMailQueries::new();
     let sync_state = application::testing::InMemorySyncState::new();
     let remote = FakeRemoteImages::new();
+    let codes: Arc<application::ReceivedCodes> = Default::default();
     let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
     let state = AppState::new(
         Deps {
@@ -259,6 +261,7 @@ fn harness_full(
             remote_images: remote.clone(),
             views: Default::default(),
             attachments: Default::default(),
+            codes: codes.clone(),
             default_mode: domain::Mode::DryRun,
             follow_up: FOLLOW_UP,
             spam_policy: application::testing::spam_policy(),
@@ -293,6 +296,7 @@ fn harness_full(
         mails,
         sync_state,
         remote,
+        codes,
         shutdown,
     };
     (harness, repo)

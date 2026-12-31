@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use domain::{
     AccountId, Actor, AuditAction, AuditEntry, AuditValue, Changes, Event, JobId, JobKind,
     PruneStatus, Resource,
@@ -13,7 +13,7 @@ use ports::RepositoryError;
 use tracing::warn;
 
 use super::SYNC_JOB;
-use super::runtime::ResyncJob;
+use super::runtime::{ResyncJob, WATCHED_INTERVAL};
 use crate::Deps;
 use crate::jobs::{Progress, StartJob};
 
@@ -131,6 +131,30 @@ impl RequestSync {
         };
         deps.waker.wake();
         Ok(id)
+    }
+}
+
+/// How long a client that waits for a mail is remembered.
+pub const WATCH_TTL: TimeDelta = TimeDelta::seconds(90);
+
+/// Says that a client waits for a mail: the loop runs its cycles closer
+/// together ([`WATCHED_INTERVAL`]) for [`WATCH_TTL`]. The pause wins.
+pub struct WatchMails(Deps);
+
+impl WatchMails {
+    pub fn new(deps: Deps) -> Self {
+        WatchMails(deps)
+    }
+
+    /// Wakes the loop when it was to wait longer than it does now.
+    pub fn execute(&self) {
+        let deps = &self.0;
+        let now = deps.clock.now();
+        *deps.sync.watched_until.lock().unwrap() = Some(now + WATCH_TTL);
+        let next = *deps.sync.next_sync_at.lock().unwrap();
+        if next.is_some_and(|next| next > now + WATCHED_INTERVAL) {
+            deps.waker.wake();
+        }
     }
 }
 
@@ -357,6 +381,42 @@ mod tests {
             .iter()
             .filter(|e| matches!(e, Event::SyncChanged))
             .count()
+    }
+
+    #[tokio::test]
+    async fn a_watch_wakes_a_loop_that_waits_too_long() {
+        let (f, waker, _) = setup();
+        let watch = WatchMails::new(f.deps.clone());
+        let next = |seconds| {
+            let at = t0() + TimeDelta::seconds(seconds);
+            f.deps.sync.set_next_sync(Some(at));
+        };
+        // Paused, or in a cycle.
+        watch.execute();
+        next(15);
+        watch.execute();
+        assert_eq!(waker.wakes(), 0);
+        next(16);
+        watch.execute();
+        assert_eq!(waker.wakes(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_pace_is_held_for_the_time_of_a_watch() {
+        let (f, _, _) = setup();
+        let usual = std::time::Duration::from_secs(60);
+        let pace = |seconds| f.deps.sync.pace(usual, t0() + TimeDelta::seconds(seconds));
+        assert_eq!(pace(0), usual);
+        WatchMails::new(f.deps.clone()).execute();
+        assert_eq!((pace(0), pace(89)), (WATCHED_INTERVAL, WATCHED_INTERVAL));
+        assert_eq!(pace(90), usual);
+        // Said again.
+        f.clock.advance(TimeDelta::seconds(60));
+        WatchMails::new(f.deps.clone()).execute();
+        assert_eq!((pace(149), pace(150)), (WATCHED_INTERVAL, usual));
+        // Never slower than what is set.
+        let faster = std::time::Duration::from_secs(5);
+        assert_eq!(f.deps.sync.pace(faster, t0()), faster);
     }
 
     #[tokio::test]

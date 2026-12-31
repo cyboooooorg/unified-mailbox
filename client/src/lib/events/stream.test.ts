@@ -272,6 +272,7 @@ describe('connectEvents', () => {
 		{ type: 'accounts_changed' },
 		{ type: 'mails_changed' },
 		{ type: 'trusted_senders_changed' },
+		{ type: 'codes_changed' },
 		{ type: 'classifier_budget', level: 'warning' }
 	])('$type reaches onEvent', async (event) => {
 		const s = start();
