@@ -11,7 +11,7 @@ use domain::{
 };
 use ports::{
     AttachmentContent, CredentialsSink, FetchedMail, InlineImages, Inventory, ListScope, Listed,
-    ListedAttachment, Listing, LockWritten, LockedIds, MailConnector, MailHtml, MailProvider,
+    ListedAttachments, Listing, LockWritten, LockedIds, MailConnector, MailHtml, MailProvider,
     MailProviderError, ProviderCredentials, Tagged,
 };
 use reqwest::Method;
@@ -226,21 +226,21 @@ impl GmailProvider {
     }
 
     /// Reads into `images` those Gmail gives apart, each a `(Content-ID,
-    /// size, attachment id)`. Only a refused credential fails.
+    /// size, attachment id, file)`. Only a refused credential fails.
     async fn read_images(
         &self,
         message: &str,
-        apart: Vec<(String, usize, &str)>,
+        apart: Vec<(String, usize, &str, Option<AttachmentId>)>,
         images: &mut InlineImages,
     ) -> Result<(), MailProviderError> {
-        for (cid, size, attachment) in apart {
+        for (cid, size, attachment, file) in apart {
             if !images.may_request(&cid, size) {
                 continue;
             }
             match self.part_data(message, attachment, false).await {
                 Ok(data) => {
                     if let Some(bytes) = message::bytes_of(&data) {
-                        images.add(&cid, bytes);
+                        images.add(&cid, file, bytes);
                     }
                 }
                 Err(error @ MailProviderError::Reconnect { .. }) => return Err(error),
@@ -510,13 +510,14 @@ impl MailProvider for GmailProvider {
                 continue;
             };
             let size = message::size_of(part);
+            let file = AttachmentId::new(message::file_id_of(part)).ok();
             match message::content_of(part) {
                 Some(Content::Here(data)) if images.accepts(&cid, size) => {
                     if let Some(bytes) = message::bytes_of(data) {
-                        images.add(&cid, bytes);
+                        images.add(&cid, file, bytes);
                     }
                 }
-                Some(Content::Apart(attachment)) => apart.push((cid, size, attachment)),
+                Some(Content::Apart(attachment)) => apart.push((cid, size, attachment, file)),
                 _ => {}
             }
         }
@@ -537,7 +538,7 @@ impl MailProvider for GmailProvider {
     async fn attachments(
         &self,
         id: &ProviderMailId,
-    ) -> Result<Vec<ListedAttachment>, MailProviderError> {
+    ) -> Result<ListedAttachments, MailProviderError> {
         let id_text = path_id(id)?;
         let value = self.full_message(id_text).await?;
         let parts = message::parts_of(value.get("payload").ok_or_else(unreadable)?);
@@ -552,13 +553,14 @@ impl MailProvider for GmailProvider {
         } else {
             self.referred_by_html(id_text, &parts, &cids).await?
         };
-        files
-            .into_iter()
-            .map(|(part, cid)| {
-                let in_html = cid.is_some_and(|cid| referred.contains(&cid));
-                message::listed(part, in_html)
-            })
-            .collect()
+        let files = files.into_iter().map(|(part, cid)| {
+            let in_html = cid.is_some_and(|cid| referred.contains(&cid));
+            message::listed(part, in_html)
+        });
+        Ok(ListedAttachments {
+            files: files.collect::<Result<_, _>>()?,
+            complete: true,
+        })
     }
 
     /// The mail is read again: Gmail's `attachmentId` changes at each read.

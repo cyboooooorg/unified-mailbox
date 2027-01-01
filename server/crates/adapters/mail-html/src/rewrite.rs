@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use ammonia::Url;
-use domain::{IMAGE_PIXELS_MAX, IMAGES_PIXELS_MAX, ImageKind, ImageSize, cid_names};
+use domain::{AttachmentId, IMAGE_PIXELS_MAX, IMAGES_PIXELS_MAX, ImageKind, ImageSize, cid_names};
 use lol_html::html_content::{ContentType, Element, TextChunk, TextType};
 use lol_html::{HandlerResult, RewriteStrSettings, doc_text, element, rewrite_str};
 use ports::{
@@ -104,10 +104,12 @@ pub fn rewrite(
     if !state.visible {
         return Ok(None);
     }
+    let shown_files = state.shown_files();
     Ok(split(&marked).map(|(pieces, slots)| CleanMail {
         pieces,
         slots,
         images: state.kept,
+        shown_files,
         links: state.links.take().into_vec(),
         truncated: false,
     }))
@@ -229,6 +231,15 @@ impl<'a> State<'a> {
             visible: false,
             node: String::new(),
         }
+    }
+
+    /// The files of the mail whose image has a place in the text.
+    fn shown_files(&self) -> Vec<AttachmentId> {
+        let shown = |at: &usize| matches!(self.sources.get(&Source::Cid(*at)), Some(Some(_)));
+        let shown = (0..self.images.len()).filter(shown);
+        shown
+            .filter_map(|at| self.images[at].file.clone())
+            .collect()
     }
 
     fn text(&mut self, chunk: &mut TextChunk<'_>) {

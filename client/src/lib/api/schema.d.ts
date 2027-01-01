@@ -735,8 +735,7 @@ export interface paths {
         };
         /**
          * Lists the files of a mail, in its order, as its mailbox has them now.
-         * @description The images the formatted view shows are not among them: when it has no
-         *     room for all of them, they are all listed. The answer may take 2 minutes,
+         * @description The images of its text are among them, told by `in_text`. The answer may take 2 minutes,
          *     where the whole message is read for it.
          */
         get: operations["list_attachments"];
@@ -1286,6 +1285,12 @@ export interface components {
             download: "yes" | "too_large" | "cloud_link";
             /** @description Opaque: give it back to ask for a link. */
             id: string;
+            /**
+             * @description An image the text of the mail refers to. Leave it out while the
+             *     formatted view shows it: when its `id` is among the `shown_images` of
+             *     `POST /mails/{id}/view`.
+             */
+            in_text: boolean;
             /** @description Cleaned: safe to show and to save under. */
             name: string;
             /**
@@ -1308,6 +1313,16 @@ export interface components {
              *     download the file until it expires.
              */
             url: string;
+        };
+        /** @description The files of a mail. */
+        AttachmentListDto: {
+            /**
+             * @description False when the mail may have other files: it holds more than can be
+             *     listed, or too many levels. Its mailbox shows them.
+             */
+            complete: boolean;
+            /** @description In the order of the mail. */
+            files: components["schemas"]["AttachmentDto"][];
         };
         /**
          * @description What was done.
@@ -2038,6 +2053,11 @@ export interface components {
             load_images: boolean;
             /** @description How many remote images the mail has, 100 at most. */
             remote_images: number;
+            /**
+             * @description The `id`s of the files of the mail that the document shows as images
+             *     of its text, 50 at most; empty without a document.
+             */
+            shown_images: string[];
             /** @description The mail was too long, and cut. */
             truncated: boolean;
         };
@@ -4636,7 +4656,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["AttachmentDto"][];
+                    "application/json": components["schemas"]["AttachmentListDto"];
                 };
             };
             /** @description Missing or invalid token */

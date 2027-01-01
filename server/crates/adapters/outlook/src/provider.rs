@@ -11,7 +11,7 @@ use domain::{
 };
 use ports::{
     AttachmentContent, CredentialsSink, FetchedMail, InlineImages, Inventory, ListScope, Listed,
-    ListedAttachment, Listing, LockWritten, LockedIds, MailConnector, MailHtml, MailProvider,
+    ListedAttachments, Listing, LockWritten, LockedIds, MailConnector, MailHtml, MailProvider,
     MailProviderError, ProviderCredentials, Tagged,
 };
 use reqwest::Method;
@@ -257,7 +257,7 @@ impl OutlookProvider {
             match self.api.send(self.account, request).await {
                 Ok(attachment) => {
                     if let Some(bytes) = message::content_of(&attachment) {
-                        images.add(&cid, bytes);
+                        images.add(&cid, AttachmentId::new(id.as_str()).ok(), bytes);
                     }
                 }
                 Err(error @ MailProviderError::Reconnect { .. }) => return Err(error),
@@ -470,7 +470,7 @@ impl MailProvider for OutlookProvider {
     async fn attachments(
         &self,
         id: &ProviderMailId,
-    ) -> Result<Vec<ListedAttachment>, MailProviderError> {
+    ) -> Result<ListedAttachments, MailProviderError> {
         let mut request = RequestSpec::get(&["me", "messages", id.as_str(), "attachments"]);
         request.query.push((
             "$select".into(),
@@ -479,7 +479,8 @@ impl MailProvider for OutlookProvider {
             "id,name,size,contentType,isInline,microsoft.graph.fileAttachment/contentId".into(),
         ));
         let mut entries = Vec::new();
-        self.api
+        let complete = self
+            .api
             .each_item(self.account, request, ATTACHMENTS_LIMIT, |item| {
                 let cid = item["contentId"].as_str().and_then(domain::content_id);
                 entries.push((message::listed(item), cid));
@@ -491,14 +492,15 @@ impl MailProvider for OutlookProvider {
         } else {
             self.referred_by_html(id, &cids).await?
         };
-        entries
-            .into_iter()
-            .map(|(file, cid)| {
-                let mut file = file?;
-                file.in_html = cid.is_some_and(|cid| referred.contains(&cid));
-                Ok(file)
-            })
-            .collect()
+        let files = entries.into_iter().map(|(file, cid)| {
+            let mut file = file?;
+            file.in_html = cid.is_some_and(|cid| referred.contains(&cid));
+            Ok(file)
+        });
+        Ok(ListedAttachments {
+            files: files.collect::<Result<_, MailProviderError>>()?,
+            complete,
+        })
     }
 
     /// The raw bytes of `/$value`: those of a file, the MIME of an item.

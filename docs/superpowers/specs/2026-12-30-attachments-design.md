@@ -58,25 +58,50 @@ an attachment unless it is:
 
 - a `multipart/*` container;
 - part of the text: a nameless `text/*` part that is not marked `attachment`,
-  other than `text/calendar`;
-- an image shown in the text: the mail may show formatted, its HTML refers to
-  the image's `Content-ID` (`domain::referred_cids`), the image is of a kind
-  and a size the view accepts (`domain::ImageKind`, `INLINE_IMAGE_MAX_BYTES`),
-  and the view has room for every such image of the mail
-  (`domain::view_has_room`): 50 images and 8,000,000 bytes in all, each of a
-  known size. Past that, none is left out, since nothing tells which the view
-  keeps. Any other image is an attachment: one that nothing refers to, an SVG
-  or a HEIC, every image of a dangerous mail, or when the HTML cannot be read.
+  other than `text/calendar`.
 
-The list is decided from what the mail declares, so an image may still be
-hidden though the view does not show it: one whose bytes are not what its type
-says, one over the pixel limits of the view, one the mailbox did not give in
-time for the view, or one left without room by the images written into the
-HTML (`data:`), which share the 8,000,000 bytes.
+### Images of the text
+
+An image shown in the text is not a file to list again. Only the view knows
+which images it shows, so the server lists every file and the client puts the
+two answers together (chosen by the owner, #282):
+
+- The list marks an **image of the text**: the mail may show formatted, its HTML
+  refers to the image's `Content-ID` (`domain::referred_cids`), and the image is
+  of a kind and a size the view accepts (`domain::view_shows`). Any other image
+  is a file like another: one that nothing refers to, an SVG or a HEIC, every
+  image of a dangerous mail, or when the HTML cannot be read.
+- The view names the files whose image has a place in its document. The adapters
+  give each image the identifier it has in the list, so that two parts with the
+  same `Content-ID` are told apart: the view shows one, the other is listed.
+- The client leaves out every file that the view names, whatever its declared
+  type and size, and lists the other images of the text with "An image of the
+  text, not shown in the mail.". Until the view comes, it leaves them all out;
+  without a view, it lists them all. While the reader shows the plain text, the
+  images of the view stay out of the list: they are one touch away.
+
+So an image joins the list when its bytes are not what its type says, when it is
+over the pixel limits, when the mailbox did not give it in time, when the other
+images left it no room, when it comes after the cut of a long mail, and when the
+HTML names it elsewhere than in an `<img>` (a link, a background).
+
+An image counts as shown once it has a place in the document: one that the style
+of the mail hides is not listed (accepted by the owner, #282). Telling whether it
+can be seen would take the layout of the mail, and would list images hidden on
+purpose, such as the variants of a logo.
 
 The adapters tell which images the HTML refers to; whether the mail may show
-formatted is known by the use case. While the reader shows the plain text, the
-images of the formatted view stay out of the list: they are one touch away.
+formatted is known by the use case.
+
+### Incomplete list
+
+Some files are out of reach: those past the 1,000 attachments read of an Outlook
+mail, and, where the IMAP adapter reads the whole message, those past the limits
+of its parser. The list then says that it is not complete, and the client adds
+under it: "This mail may have other files that cannot be listed here: open it in
+its mailbox." (chosen by the owner, #282).
+
+### What is listed
 
 An attached mail is one attachment, an `.eml` file; what it holds is not
 listed. An Outlook cloud link (`referenceAttachment`) is listed but cannot be
@@ -91,7 +116,8 @@ Each attachment has:
   estimate: IMAP gives the encoded size, brought back to three quarters for
   base64, and Outlook counts some overhead;
 - a **warning**: `dangerous_mail`, `risky_type` or none. The first wins;
-- whether it can be **downloaded**: `yes`, `too_large` or `cloud_link`.
+- whether it can be **downloaded**: `yes`, `too_large` or `cloud_link`;
+- whether it is an **image of the text**.
 
 ### Name
 
@@ -146,7 +172,8 @@ These are constants, not settings.
 
 ### Port and adapters
 
-Two methods on `MailProvider`: the attachments of a mail, and the content of
+Two methods on `MailProvider`: the attachments of a mail, with whether they are
+all there, and the content of
 one by its identifier, with the most bytes accepted. A mail moved since the
 last pass is located again, as for the HTML (`open_view.rs`, `fetch`).
 
@@ -159,7 +186,8 @@ A mailbox too large to read a mail whole, where it must, says so
   id: it still needs an identifier.
 - **Outlook:** the body and the list of attachments, all its pages, then
   `/$value`, read as raw bytes and cut at the limit. An attached event or
-  contact is listed as Graph names it. 1,000 attachments at most are listed.
+  contact is listed as Graph names it. 1,000 attachments at most are listed; the
+  list says when there are more.
 - **IMAP:** `BODYSTRUCTURE`, the HTML part when an image has a `Content-ID`,
   then `BODY.PEEK[<section>]`. The file alone is read, and never marked as
   read. Encodings: base64, quoted-printable, none. The HTML is read from 10
@@ -167,8 +195,10 @@ A mailbox too large to read a mail whole, where it must, says so
   - Behind Proton Mail Bridge, whose `BODYSTRUCTURE` is not standard, and on any
     server whose structure cannot be read, the adapter reads the whole message
     and takes the list and the file from it: 73 MB at most, two messages at
-    once, else `attachment_too_large`. A file past the 64 levels or the 10,000
-    parts of the parser (`mail-parser`) is then not listed.
+    once, else `attachment_too_large`. A file past the 64 levels, the 10,000 parts
+    (those of attached mails counted) or the header limits of the parser
+    (`mail-parser`) is then not listed, and the list says that it is not
+    complete.
   - An answer holds 32 nested parentheses at most: deeper ones crash the parser
     of the IMAP library.
 
@@ -176,9 +206,13 @@ A mailbox too large to read a mail whole, where it must, says so
 
 | Route                                        | Answer                                                     |
 | -------------------------------------------- | ---------------------------------------------------------- |
-| `GET /api/v1/mails/{id}/attachments`         | the list, in the order of the mail                         |
+| `GET /api/v1/mails/{id}/attachments`         | the files, in the order of the mail, and `complete`        |
 | `POST /api/v1/mails/{id}/attachment-links`   | `{ attachment_id, confirmed }` gives `{ url, expires_at }` |
 | `GET /api/v1/attachments/download?t=<token>` | the file                                                   |
+
+The first answers `{ files, complete }`. A file has `in_text` for an image of the
+text; `POST /api/v1/mails/{id}/view` answers with `shown_images`, the identifiers
+of those its document shows.
 
 The first two take the bearer token. The identifier is in the body, since an
 Outlook one may hold any character.
@@ -225,6 +259,9 @@ Between the facts of the mail and the row of tools above its text:
   attachments. When it comes after the text and the reader has scrolled, the
   text does not move under their eyes.
 - A mail known as gone is not asked for.
+- An image of the text that the view did not show joins the list once the view
+  has come, with the reason under its name.
+- An incomplete list says so under its last file, or alone when it has none.
 - The whole name shows, on several lines if needed: the extension is never cut.
 - The warning is an icon and words, never a colour alone. It shows too on a
   file that cannot be downloaded here, before the reason. A cloud link shows no
@@ -249,7 +286,7 @@ Between the facts of the mail and the row of tools above its text:
 - 50 MB instead of 150 MB, checked while the content is read, not after.
 - The risk is decided on a cleaned name, and on the declared type too.
 - Nameless parts are listed. An image is hidden only when the formatted view
-  can show it.
+  shows it.
 - A cloud link is listed as such; in Mailbot its download fails.
 - The confirmation comes before the file is read, not after.
 - File names do not go to the log.

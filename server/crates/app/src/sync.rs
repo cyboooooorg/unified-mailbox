@@ -320,7 +320,7 @@ pub(crate) mod tests {
         async fn attachments(
             &self,
             _id: &ProviderMailId,
-        ) -> Result<Vec<ports::ListedAttachment>, MailProviderError> {
+        ) -> Result<ports::ListedAttachments, MailProviderError> {
             Err(MailProviderError::NotFound)
         }
 

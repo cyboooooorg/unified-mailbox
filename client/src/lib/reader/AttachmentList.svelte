@@ -13,17 +13,25 @@
 
 	interface Props {
 		attachments: Attachments;
+		/** The files the text shows as images; `null` while it is not known. */
+		shownImages: string[] | null;
 	}
 
-	let { attachments }: Props = $props();
+	let { attachments, shownImages }: Props = $props();
 
-	const files = $derived(attachments.files);
+	/** An image of the text is a file to list only once the view left it out. */
+	const files = $derived(
+		attachments.files.filter((file) =>
+			shownImages === null ? !file.in_text : !shownImages.includes(file.id)
+		)
+	);
 	const failure = $derived(attachments.failure);
 
 	let end = $state<HTMLElement>();
 	$effect.pre(() => {
 		void files.length;
 		void failure;
+		void attachments.complete;
 		if (end) void keepStill(end);
 	});
 
@@ -100,6 +108,9 @@
 								{reason(file)}
 							</p>
 						{/if}
+						{#if file.in_text}
+							<p class="quiet">{m.attachments_image_not_shown()}</p>
+						{/if}
 						{#if file.download === 'too_large'}
 							<p class="quiet">{m.attachments_too_large()}</p>
 						{:else if file.download === 'cloud_link'}
@@ -124,7 +135,12 @@
 				</li>
 			{/each}
 		</ul>
+		{#if !attachments.complete}
+			<p class="quiet more">{m.attachments_incomplete()}</p>
+		{/if}
 	</div>
+{:else if !attachments.complete}
+	<p class="quiet">{m.attachments_incomplete_none()}</p>
 {/if}
 <div class="end" bind:this={end}></div>
 
@@ -190,6 +206,9 @@
 	}
 	.size {
 		white-space: nowrap;
+	}
+	.more {
+		padding-top: 0.625rem;
 	}
 	.failed {
 		display: flex;

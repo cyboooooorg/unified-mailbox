@@ -7,20 +7,6 @@ pub const INLINE_IMAGES_MAX_BYTES: usize = 8_000_000;
 /// The most inline images kept of a mail.
 pub const INLINE_IMAGES_MAX: usize = 50;
 
-/// Whether the formatted view has room for all the images of these sizes,
-/// each within [`INLINE_IMAGE_MAX_BYTES`]. Not when one has no known size.
-pub fn view_has_room(sizes: impl IntoIterator<Item = Option<u64>>) -> bool {
-    let (mut count, mut bytes) = (0, 0u64);
-    sizes.into_iter().all(|size| {
-        let Some(size) = size else {
-            return false;
-        };
-        count += 1;
-        bytes = bytes.saturating_add(size);
-        count <= INLINE_IMAGES_MAX && bytes <= INLINE_IMAGES_MAX_BYTES as u64
-    })
-}
-
 /// The kinds of image a mail may show. SVG is not one: it holds markup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageKind {

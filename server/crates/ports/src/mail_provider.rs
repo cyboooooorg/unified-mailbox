@@ -183,6 +183,9 @@ pub fn cut_html(html: &mut String) -> bool {
 pub struct InlineImage {
     /// Without angle brackets.
     pub content_id: String,
+    /// The file of the mail it is, as [`MailProvider::attachments`] names it;
+    /// `None` when that is no valid identifier.
+    pub file: Option<AttachmentId>,
     /// Told by the bytes.
     pub kind: ImageKind,
     pub bytes: Vec<u8>,
@@ -243,9 +246,9 @@ impl InlineImages {
             && self.images.iter().all(|i| i.content_id != content_id)
     }
 
-    /// Keeps the image if the limits allow and its bytes are an
-    /// [`ImageKind`]. Returns whether it was kept.
-    pub fn add(&mut self, content_id: &str, bytes: Vec<u8>) -> bool {
+    /// Keeps the image, which is `file` of the mail, if the limits allow and
+    /// its bytes are an [`ImageKind`]. Returns whether it was kept.
+    pub fn add(&mut self, content_id: &str, file: Option<AttachmentId>, bytes: Vec<u8>) -> bool {
         let Some(kind) = ImageKind::of(&bytes) else {
             return false;
         };
@@ -255,6 +258,7 @@ impl InlineImages {
         self.bytes += bytes.len();
         self.images.push(InlineImage {
             content_id: content_id.to_owned(),
+            file,
             kind,
             bytes,
         });
@@ -279,6 +283,14 @@ impl InlineImages {
     pub fn into_vec(self) -> Vec<InlineImage> {
         self.images
     }
+}
+
+/// The files of a mail, in its order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedAttachments {
+    pub files: Vec<ListedAttachment>,
+    /// `false` when a limit of the adapter may have left files out.
+    pub complete: bool,
 }
 
 /// One file of a mail, as its mailbox tells it: facts only, the rules are
@@ -529,7 +541,7 @@ pub trait MailProvider: Send + Sync {
     async fn attachments(
         &self,
         id: &ProviderMailId,
-    ) -> Result<Vec<ListedAttachment>, MailProviderError>;
+    ) -> Result<ListedAttachments, MailProviderError>;
 
     /// The content of one file, by an identifier
     /// [`attachments`](Self::attachments) gave: `TooLarge` past `max` bytes,
@@ -704,14 +716,16 @@ mod tests {
     #[test]
     fn an_image_is_kept_with_its_id_and_the_kind_of_its_bytes() {
         let mut images = InlineImages::new();
-        assert!(images.add("a@b", png(20)));
-        assert!(!images.add("svg@b", b"<svg/>".to_vec()));
-        assert!(!images.add("a@b", png(20)), "one image per id");
+        let file = |id| AttachmentId::new(id).ok();
+        assert!(images.add("a@b", file("1.2"), png(20)));
+        assert!(!images.add("svg@b", None, b"<svg/>".to_vec()));
+        assert!(!images.add("a@b", file("1.3"), png(20)), "one image per id");
         assert!(!images.accepts("a@b", 20));
         assert_eq!(
             images.into_vec(),
             [InlineImage {
                 content_id: "a@b".into(),
+                file: file("1.2"),
                 kind: ImageKind::Png,
                 bytes: png(20),
             }]
@@ -723,21 +737,21 @@ mod tests {
         let mut images = InlineImages::new();
         assert!(images.accepts("a", INLINE_IMAGE_MAX_BYTES));
         assert!(!images.accepts("a", INLINE_IMAGE_MAX_BYTES + 1));
-        assert!(!images.add("a", png(INLINE_IMAGE_MAX_BYTES + 1)));
-        assert!(images.add("b", png(INLINE_IMAGE_MAX_BYTES)));
+        assert!(!images.add("a", None, png(INLINE_IMAGE_MAX_BYTES + 1)));
+        assert!(images.add("b", None, png(INLINE_IMAGE_MAX_BYTES)));
     }
 
     #[test]
     fn the_images_of_a_mail_have_a_limit_in_all() {
         let mut images = InlineImages::new();
-        assert!(images.add("a", png(3_000_000)));
-        assert!(images.add("b", png(3_000_000)));
+        assert!(images.add("a", None, png(3_000_000)));
+        assert!(images.add("b", None, png(3_000_000)));
         assert!(!images.accepts("c", 2_000_001));
-        assert!(!images.add("c", png(2_000_001)));
+        assert!(!images.add("c", None, png(2_000_001)));
         // A smaller one still fits, up to the limit.
         assert!(images.accepts("d", 2_000_000));
-        assert!(images.add("d", png(2_000_000)));
-        assert!(!images.add("e", png(8)));
+        assert!(images.add("d", None, png(2_000_000)));
+        assert!(!images.add("e", None, png(8)));
         assert_eq!(images.into_vec().len(), 3);
     }
 
@@ -745,10 +759,10 @@ mod tests {
     fn a_mail_has_a_limit_of_images() {
         let mut images = InlineImages::new();
         for i in 0..INLINE_IMAGES_MAX {
-            assert!(images.add(&i.to_string(), png(8)), "{i}");
+            assert!(images.add(&i.to_string(), None, png(8)), "{i}");
         }
         assert!(!images.accepts("more", 8));
-        assert!(!images.add("more", png(8)));
+        assert!(!images.add("more", None, png(8)));
         assert_eq!(images.into_vec().len(), 50);
     }
 
@@ -762,7 +776,7 @@ mod tests {
         }
         assert!(!images.may_request("more", 8));
         // An image that needs no request is still kept.
-        assert!(images.add("here", png(8)));
+        assert!(images.add("here", None, png(8)));
     }
 
     #[test]
@@ -770,7 +784,7 @@ mod tests {
         let mut images = InlineImages::new();
         images.stop_requests();
         assert!(!images.may_request("a", 8));
-        assert!(images.add("here", png(8)));
+        assert!(images.add("here", None, png(8)));
     }
 
     #[test]
@@ -806,6 +820,7 @@ mod tests {
             html: "<p>secret words</p>".into(),
             images: vec![InlineImage {
                 content_id: "secret-id@example.com".into(),
+                file: AttachmentId::new("PRIVATE").ok(),
                 kind: ImageKind::Png,
                 bytes: png(11),
             }],

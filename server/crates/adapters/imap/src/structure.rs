@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use async_imap::imap_proto::{BodyParams, BodyStructure, ContentEncoding};
 use domain::{DeclaredSize, PartFacts};
-use mail_parser::{Encoding, MessageParser, MessagePart};
+use mail_parser::{Encoding, MessageParser, MessagePart, PartFlags};
 
 use crate::connection::unescaped;
 
@@ -142,29 +142,78 @@ fn walk(body: &BodyStructure<'_>, section: &str, parts: &mut Vec<Part>) {
     });
 }
 
-/// The parts of a mail, in its order, as the message holds them. The parser
-/// does not recurse, and stops at 64 levels: what is deeper is no part.
-pub(crate) fn of_message(raw: &[u8]) -> Vec<Part> {
+/// The most parts read of a message, those of its attached mails counted.
+const PARTS_MAX: usize = 10_000;
+
+/// The parts of a mail, in its order, as the message holds them, and whether
+/// they are all its files. The parser does not recurse, and stops at 64
+/// levels and [`PARTS_MAX`]: what comes after is no part.
+pub(crate) fn of_message(raw: &[u8]) -> (Vec<Part>, bool) {
     // An attached mail is one file: an encoded one need not be decoded.
-    let parser = MessageParser::default().max_encoded_nesting(0);
+    let parser = MessageParser::default()
+        .max_encoded_nesting(0)
+        .max_parts(PARTS_MAX);
+    let Some(message) = parser.parse(raw) else {
+        return (Vec::new(), true);
+    };
+    let mut all = message.parts();
+    // The limit may be reached inside an attached mail: the files after it
+    // are missing all the same.
+    let mut complete =
+        all.len() < PARTS_MAX || !all.any(|part| part.flags().contains(PartFlags::LIMIT_REACHED));
     let mut parts = Vec::new();
-    if let Some(message) = parser.parse(raw) {
-        walk_message(message.root().root_part(), "", false, &mut parts);
+    for leaf in leaves(message.root().root_part()) {
+        let limits = PartFlags::LIMIT_REACHED | PartFlags::HEADER_LIMIT;
+        let limited = leaf.part.flags().intersects(limits);
+        let part = part_of(leaf);
+        // A `multipart` left closed, or a part whose type was not read. An
+        // attached mail is a file, however deep it goes.
+        complete &= !limited || part.is_file();
+        parts.push(part);
     }
-    parts
+    (parts, complete)
 }
 
-fn walk_message(part: MessagePart<'_>, section: &str, in_digest: bool, parts: &mut Vec<Part>) {
-    let declared = part.content_type();
-    if part.is_multipart() {
-        let digest = declared
+/// A part of a message that holds content, and its section.
+pub(crate) struct Leaf<'m> {
+    pub section: String,
+    /// Directly in a `multipart/digest`.
+    in_digest: bool,
+    pub part: MessagePart<'m>,
+}
+
+/// The parts of a message under `root`, in its order; not what an attached
+/// mail holds.
+pub(crate) fn leaves(root: MessagePart<'_>) -> Vec<Leaf<'_>> {
+    fn walk<'m>(part: MessagePart<'m>, section: &str, in_digest: bool, leaves: &mut Vec<Leaf<'m>>) {
+        if !part.is_multipart() {
+            leaves.push(Leaf {
+                section: leaf(section),
+                in_digest,
+                part,
+            });
+            return;
+        }
+        let digest = part
+            .content_type()
             .and_then(|t| t.subtype())
             .is_some_and(|subtype| subtype.eq_ignore_ascii_case("digest"));
         for (number, child) in (1..).zip(part.children()) {
-            walk_message(child, &child_of(section, number), digest, parts);
+            walk(child, &child_of(section, number), digest, leaves);
         }
-        return;
     }
+    let mut leaves = Vec::new();
+    walk(root, "", false, &mut leaves);
+    leaves
+}
+
+fn part_of(leaf: Leaf<'_>) -> Part {
+    let Leaf {
+        section,
+        in_digest,
+        part,
+    } = leaf;
+    let declared = part.content_type();
     let mime = match declared {
         Some(declared) => format!(
             "{}/{}",
@@ -183,8 +232,8 @@ fn walk_message(part: MessagePart<'_>, section: &str, in_digest: bool, parts: &m
             .flatten()
     });
     let range = part.offset_body() as usize..part.offset_end() as usize;
-    parts.push(Part {
-        section: leaf(section),
+    Part {
+        section,
         name,
         attachment: part
             .content_disposition()
@@ -197,7 +246,7 @@ fn walk_message(part: MessagePart<'_>, section: &str, in_digest: bool, parts: &m
         octets: u32::try_from(range.len()).unwrap_or(u32::MAX),
         range,
         mime,
-    });
+    }
 }
 
 /// A name without control characters; `None` when nothing is left.

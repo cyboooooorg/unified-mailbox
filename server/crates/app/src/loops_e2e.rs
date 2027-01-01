@@ -130,7 +130,7 @@ impl MailProvider for Gated {
     async fn attachments(
         &self,
         id: &ProviderMailId,
-    ) -> Result<Vec<ports::ListedAttachment>, MailProviderError> {
+    ) -> Result<ports::ListedAttachments, MailProviderError> {
         self.inner.attachments(id).await
     }
     async fn attachment(
