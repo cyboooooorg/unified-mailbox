@@ -52,6 +52,9 @@ pub enum ErrorCode {
     NoConversation,
     /// The user sent the mail: it is never sorted.
     MailSent,
+    /// The mail failed DMARC, has no sender or is flagged as phishing: its
+    /// sender cannot be trusted from it.
+    SenderNotVerified,
     /// No tag has that key; or none was asked for, and the mail had one.
     UnknownTag,
     /// The mail has no such file.
@@ -94,6 +97,7 @@ impl ErrorCode {
             | ErrorCode::MoveAlreadyUndone
             | ErrorCode::NoConversation
             | ErrorCode::MailSent
+            | ErrorCode::SenderNotVerified
             | ErrorCode::AttachmentNotDownloadable => StatusCode::CONFLICT,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -313,6 +317,21 @@ impl From<application::CorrectionError> for ApiError {
             E::Refused => ApiError::new(
                 ErrorCode::ProviderUnavailable,
                 "the mailbox did not take the change",
+            ),
+            E::Repository(e) => e.into(),
+        }
+    }
+}
+
+impl From<application::TrustSenderError> for ApiError {
+    fn from(err: application::TrustSenderError) -> ApiError {
+        use application::TrustSenderError as E;
+        match err {
+            E::NotFound => ApiError::new(ErrorCode::NotFound, "mail not found"),
+            E::Sent => ApiError::new(ErrorCode::MailSent, "the user sent this mail"),
+            E::NotVerified => ApiError::new(
+                ErrorCode::SenderNotVerified,
+                "the sender of this mail is not verified",
             ),
             E::Repository(e) => e.into(),
         }

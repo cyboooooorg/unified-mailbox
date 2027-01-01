@@ -12,7 +12,7 @@ use application::{
     MuteConversation, OpenMailView, PairDevice, PrepareAttachment, ReadAttachment, ReadMailImage,
     ReadMailView, ReconnectWithPassword, RemoveAccount, RemoveTrustedSender, RevokeDevice,
     SetHistory, SetLanguage, SetMode, SettleMails, StartConnect, StartReconnect, SubscribeEvents,
-    UndoMove, UpdateTag,
+    TrustSender, UndoMove, UpdateTag,
 };
 
 /// The use cases the routes call, built once in `app`.
@@ -55,6 +55,7 @@ pub struct AppState {
     pub move_mails: Arc<MoveMails>,
     pub undo_move: Arc<UndoMove>,
     pub archive_sender: Arc<ArchiveSender>,
+    pub trust_sender: Arc<TrustSender>,
     pub mute_conversation: Arc<MuteConversation>,
     pub correct_tag: Arc<CorrectTag>,
     pub flag_phishing: Arc<FlagPhishing>,
@@ -126,6 +127,7 @@ impl AppState {
             move_mails: Arc::new(MoveMails::new(deps.clone())),
             undo_move: Arc::new(UndoMove::new(deps.clone())),
             archive_sender: Arc::new(ArchiveSender::new(deps.clone())),
+            trust_sender: Arc::new(TrustSender::new(deps.clone())),
             mute_conversation: Arc::new(MuteConversation::new(deps.clone())),
             correct_tag: Arc::new(CorrectTag::new(deps.clone())),
             flag_phishing: Arc::new(FlagPhishing::new(deps.clone())),

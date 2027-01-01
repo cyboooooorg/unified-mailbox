@@ -1798,3 +1798,25 @@ async fn the_id_of_a_deleted_mail_is_not_given_again() {
     exec(w, "DELETE FROM mails").await.unwrap();
     assert_eq!(mail(w, a, &[]).await.unwrap(), newest + 2);
 }
+
+#[tokio::test]
+async fn migration_0038_keeps_the_moves_with_no_sender_trusted() {
+    let dir = tempfile::TempDir::new().unwrap();
+    database_at_version(&dir, 37).await;
+    let pool = raw_pool(&dir).await;
+    for sql in [
+        "INSERT INTO jobs (id, kind, status, created_at) \
+         VALUES (1, 'mails_move', 'succeeded', '2026-12-29T09:00:00.000Z')",
+        "INSERT INTO move_jobs (job_id, target) VALUES (1, 'junk')",
+    ] {
+        exec(&pool, sql).await.unwrap();
+    }
+    migrate_to(&pool, 38).await;
+    let kept: Vec<(i64, String, Option<String>)> =
+        sqlx::query_as("SELECT job_id, target, trusted FROM move_jobs")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, [(1, "junk".to_owned(), None)]);
+    pool.close().await;
+}

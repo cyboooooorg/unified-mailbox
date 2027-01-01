@@ -3519,6 +3519,7 @@ struct MailsState {
 struct MoveJobRow {
     to: domain::UserMove,
     undone: bool,
+    trusted: Option<String>,
     mails: std::collections::BTreeMap<i64, (&'static str, Option<ports::MoveOrigin>)>,
 }
 
@@ -4125,6 +4126,7 @@ impl ports::MoveRepository for InMemoryMails {
         job: domain::JobId,
         to: domain::UserMove,
         mails: &[MailId],
+        trusted: Option<&TrustedPattern>,
     ) -> Result<Vec<(AccountId, MailId)>, RepositoryError> {
         let mut state = self.0.lock().unwrap();
         if let Some(error) = state.fail_next.take() {
@@ -4134,6 +4136,7 @@ impl ports::MoveRepository for InMemoryMails {
         let row = MoveJobRow {
             to,
             undone: false,
+            trusted: trusted.map(|pattern| pattern.as_str().to_owned()),
             mails: stored
                 .iter()
                 .map(|(_, id)| (id.get(), ("waiting", None)))
@@ -4141,6 +4144,53 @@ impl ports::MoveRepository for InMemoryMails {
         };
         state.move_jobs.insert(job, row);
         Ok(stored)
+    }
+
+    async fn trust_subject(
+        &self,
+        id: MailId,
+    ) -> Result<Option<ports::TrustSubject>, RepositoryError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(error) = state.fail_next.take() {
+            return Err(error);
+        }
+        let row = state.rows.iter().find(|(row, _, _)| *row == id);
+        Ok(row.map(|(_, mail, _)| {
+            let now = &state.current[&id];
+            ports::TrustSubject {
+                account: mail.meta.account,
+                sender: mail.meta.sender.clone(),
+                authenticated: mail.meta.dmarc_passed,
+                phishing: state.sorting_of(id, mail).is_phishing,
+                sent: mail.source == Location::Sent,
+                in_junk: now.location == Location::Junk && now.gone_since.is_none(),
+            }
+        }))
+    }
+
+    async fn rescuable(&self, pattern: &TrustedPattern) -> Result<Vec<MailId>, RepositoryError> {
+        let state = self.0.lock().unwrap();
+        let rows = state.rows.iter().filter(|(id, mail, _)| {
+            let now = &state.current[id];
+            mail.meta
+                .sender
+                .as_ref()
+                .is_some_and(|from| pattern.matches(from))
+                && mail.meta.dmarc_passed
+                && !state.sorting_of(*id, mail).is_phishing
+                && now.location == Location::Junk
+                && now.review.is_none()
+                && now.gone_since.is_none()
+                && mail.source != Location::Sent
+                && !state.lock_of(*id, mail).0
+        });
+        Ok(rows.map(|(id, _, _)| *id).collect())
+    }
+
+    async fn trusted_by(&self, job: domain::JobId) -> Result<Option<String>, RepositoryError> {
+        let state = self.0.lock().unwrap();
+        let row = state.move_jobs.get(&job).filter(|row| !row.undone);
+        Ok(row.and_then(|row| row.trusted.clone()))
     }
 
     async fn archivable_from(

@@ -819,7 +819,7 @@ mod tests {
         };
         let job = ports::JobRepository::create(&store, new).await.unwrap().id;
         let to = domain::UserMove::Trash;
-        ports::MoveRepository::create(&store, job, to, &[id])
+        ports::MoveRepository::create(&store, job, to, &[id], None)
             .await
             .unwrap();
         ports::MoveRepository::begin(&store, job, id, from)

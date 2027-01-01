@@ -610,7 +610,9 @@ export interface paths {
         /**
          * Puts back the mails a `mails_move` job moved, in a `mails_move_undo` job.
          * @description Once per job, running or not: the mails it has not reached stay where
-         *     they are. A mail moved since is left alone (`skipped`).
+         *     they are. A mail moved since is left alone (`skipped`). Undoing a job of
+         *     `POST /mails/{id}/trust-sender` also stops trusting the sender, unless it
+         *     was trusted before.
          */
         post: operations["undo_move"];
         delete?: never;
@@ -872,6 +874,31 @@ export interface paths {
          */
         put: operations["correct_tag"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mails/{id}/trust-sender": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Tells what trusting the sender of a mail would do. */
+        get: operations["preview_trust_sender"];
+        put?: never;
+        /**
+         * Trusts the sender of a mail, and takes its mails out of the junk.
+         * @description In a `mails_move` job, empty when there is none to move. The mail itself
+         *     comes back, then the others of every account that passed DMARC, unless
+         *     flagged as phishing, confirmed as spam or locked. A sender already trusted
+         *     is no error. Undoing the job also stops trusting the sender, unless it was
+         *     trusted before. Applies in dry-run mode too.
+         */
+        post: operations["trust_sender"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1573,7 +1600,7 @@ export interface components {
          * @description Machine-readable error code, stable across versions.
          * @enum {string}
          */
-        ErrorCode: "invalid_pairing_code" | "unauthorized" | "not_found" | "method_not_allowed" | "payload_too_large" | "unsupported_media_type" | "invalid_request" | "tag_name_taken" | "tag_protected" | "tag_in_use" | "trusted_sender_exists" | "trusted_sender_from_config" | "provider_not_configured" | "provider_uses_password" | "login_refused" | "server_unsupported" | "provider_unavailable" | "account_exists" | "account_removing" | "confirmation_required" | "formatted_view_refused" | "mail_missing" | "move_already_undone" | "no_conversation" | "mail_sent" | "unknown_tag" | "attachment_not_found" | "attachment_too_large" | "attachment_not_downloadable" | "internal";
+        ErrorCode: "invalid_pairing_code" | "unauthorized" | "not_found" | "method_not_allowed" | "payload_too_large" | "unsupported_media_type" | "invalid_request" | "tag_name_taken" | "tag_protected" | "tag_in_use" | "trusted_sender_exists" | "trusted_sender_from_config" | "provider_not_configured" | "provider_uses_password" | "login_refused" | "server_unsupported" | "provider_unavailable" | "account_exists" | "account_removing" | "confirmation_required" | "formatted_view_refused" | "mail_missing" | "move_already_undone" | "no_conversation" | "mail_sent" | "sender_not_verified" | "unknown_tag" | "attachment_not_found" | "attachment_too_large" | "attachment_not_downloadable" | "internal";
         ErrorDetail: {
             code: components["schemas"]["ErrorCode"];
             /** @description Human-readable, English; not meant to be parsed. */
@@ -2312,6 +2339,24 @@ export interface components {
             color: string;
             description: string | null;
             name: string | null;
+        };
+        /** @description What trusting the sender of a mail would do now. */
+        TrustSenderDto: {
+            kind: components["schemas"]["TrustedSenderKindDto"];
+            /**
+             * Format: int64
+             * @description How many other mails would.
+             */
+            others: number;
+            /**
+             * @description What would be trusted: the domain of the sender, without `@`, or its
+             *     address when the domain is a public one.
+             */
+            pattern: string;
+            /** @description This mail would come back to the inbox. */
+            rescues_mail: boolean;
+            /** @description Already trusted, itself or through a parent domain. */
+            trusted: boolean;
         };
         /** @description A sender to trust. */
         TrustedSenderCreateDto: {
@@ -5202,6 +5247,142 @@ export interface operations {
             };
             /** @description The mailbox did not take the tag, or its answer was lost: nothing changed here (`provider_unavailable`) */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    preview_trust_sender: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The mail */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What it would do */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrustSenderDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description No such mail */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Sent by the user (`mail_sent`), or its sender may not be trusted from it (`sender_not_verified`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Malformed id */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    trust_sender: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The mail */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sender trusted, job started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobStartedDto"];
+                };
+            };
+            /** @description Missing or invalid token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description No such mail */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Sent by the user (`mail_sent`), or its sender may not be trusted from it (`sender_not_verified`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Malformed id */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

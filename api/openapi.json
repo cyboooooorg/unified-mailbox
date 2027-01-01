@@ -2562,7 +2562,7 @@
     "/api/v1/mails/moves/{job_id}/undo": {
       "post": {
         "summary": "Puts back the mails a `mails_move` job moved, in a `mails_move_undo` job.",
-        "description": "Once per job, running or not: the mails it has not reached stay where\nthey are. A mail moved since is left alone (`skipped`).",
+        "description": "Once per job, running or not: the mails it has not reached stay where\nthey are. A mail moved since is left alone (`skipped`). Undoing a job of\n`POST /mails/{id}/trust-sender` also stops trusting the sender, unless it\nwas trusted before.",
         "operationId": "undo_move",
         "parameters": [
           {
@@ -3942,6 +3942,165 @@
           },
           "503": {
             "description": "The mailbox did not take the tag, or its answer was lost: nothing changed here (`provider_unavailable`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/mails/{id}/trust-sender": {
+      "get": {
+        "summary": "Tells what trusting the sender of a mail would do.",
+        "operationId": "preview_trust_sender",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The mail",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "What it would do",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrustSenderDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such mail",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Sent by the user (`mail_sent`), or its sender may not be trusted from it (`sender_not_verified`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Trusts the sender of a mail, and takes its mails out of the junk.",
+        "description": "In a `mails_move` job, empty when there is none to move. The mail itself\ncomes back, then the others of every account that passed DMARC, unless\nflagged as phishing, confirmed as spam or locked. A sender already trusted\nis no error. Undoing the job also stops trusting the sender, unless it was\ntrusted before. Applies in dry-run mode too.",
+        "operationId": "trust_sender",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The mail",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Sender trusted, job started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobStartedDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such mail",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Sent by the user (`mail_sent`), or its sender may not be trusted from it (`sender_not_verified`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Malformed id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
             "content": {
               "application/json": {
                 "schema": {
@@ -6026,6 +6185,7 @@
           "move_already_undone",
           "no_conversation",
           "mail_sent",
+          "sender_not_verified",
           "unknown_tag",
           "attachment_not_found",
           "attachment_too_large",
@@ -7894,6 +8054,40 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "TrustSenderDto": {
+        "type": "object",
+        "description": "What trusting the sender of a mail would do now.",
+        "required": [
+          "pattern",
+          "kind",
+          "trusted",
+          "rescues_mail",
+          "others"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/TrustedSenderKindDto"
+          },
+          "others": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many other mails would.",
+            "minimum": 0
+          },
+          "pattern": {
+            "type": "string",
+            "description": "What would be trusted: the domain of the sender, without `@`, or its\naddress when the domain is a public one."
+          },
+          "rescues_mail": {
+            "type": "boolean",
+            "description": "This mail would come back to the inbox."
+          },
+          "trusted": {
+            "type": "boolean",
+            "description": "Already trusted, itself or through a parent domain."
           }
         }
       },

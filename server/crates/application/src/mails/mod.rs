@@ -28,6 +28,7 @@ mod process_mail;
 mod remote_loads;
 mod settle;
 mod token;
+mod trust_sender;
 mod views;
 
 pub use announced::*;
@@ -53,6 +54,7 @@ pub use open_view::*;
 pub use process_mail::*;
 pub use settle::*;
 pub use token::LinkToken;
+pub use trust_sender::*;
 pub use views::*;
 
 use domain::{JobId, JobStatus};

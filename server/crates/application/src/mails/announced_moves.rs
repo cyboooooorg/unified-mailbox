@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use domain::{AccountId, AuditEntry, EmailAddress, JobId, MailId, ThreadId, UserMove};
+use domain::{
+    AccountId, AuditEntry, EmailAddress, JobId, MailId, ThreadId, TrustedPattern, UserMove,
+};
 use ports::{
     MoveDone, MoveMissed, MoveOrigin, MoveRepository, MoveSubject, RepositoryError, SyncWaker,
-    UndoOpened,
+    TrustSubject, UndoOpened,
 };
 
 /// As [`AnnouncedMails`](super::AnnouncedMails) does: wakes `waker` once a
@@ -30,8 +32,9 @@ impl MoveRepository for AnnouncedMoves {
         job: JobId,
         to: UserMove,
         mails: &[MailId],
+        trusted: Option<&TrustedPattern>,
     ) -> Result<Vec<(AccountId, MailId)>, RepositoryError> {
-        self.inner.create(job, to, mails).await
+        self.inner.create(job, to, mails, trusted).await
     }
 
     async fn archivable_from(&self, sender: &EmailAddress) -> Result<Vec<MailId>, RepositoryError> {
@@ -44,6 +47,18 @@ impl MoveRepository for AnnouncedMoves {
         thread: &ThreadId,
     ) -> Result<Vec<MailId>, RepositoryError> {
         self.inner.archivable_in(account, thread).await
+    }
+
+    async fn trust_subject(&self, id: MailId) -> Result<Option<TrustSubject>, RepositoryError> {
+        self.inner.trust_subject(id).await
+    }
+
+    async fn rescuable(&self, pattern: &TrustedPattern) -> Result<Vec<MailId>, RepositoryError> {
+        self.inner.rescuable(pattern).await
+    }
+
+    async fn trusted_by(&self, job: JobId) -> Result<Option<String>, RepositoryError> {
+        self.inner.trusted_by(job).await
     }
 
     async fn begin(
@@ -127,7 +142,10 @@ mod tests {
             review: None,
             at: t0(),
         };
-        moves.create(job, UserMove::Archive, &[id]).await.unwrap();
+        moves
+            .create(job, UserMove::Archive, &[id], None)
+            .await
+            .unwrap();
         let subject = moves.begin(job, id, t0()).await.unwrap().unwrap();
         assert_eq!(waker.wakes(), 0);
         let origin = MoveOrigin {
