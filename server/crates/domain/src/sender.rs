@@ -121,13 +121,16 @@ impl TrustedPattern {
     pub fn matches(&self, sender: &EmailAddress) -> bool {
         match self {
             Self::Address(address) => address == sender,
-            Self::Domain(domain) => {
-                let sender_domain = sender.domain();
-                sender_domain == domain.as_str()
-                    || sender_domain
-                        .strip_suffix(domain.as_str())
-                        .is_some_and(|prefix| prefix.ends_with('.'))
-            }
+            Self::Domain(domain) => within(sender.domain(), domain),
+        }
+    }
+
+    /// Whether every sender `other` matches is matched by this pattern too.
+    pub fn covers(&self, other: &TrustedPattern) -> bool {
+        match (self, other) {
+            (_, Self::Address(address)) => self.matches(address),
+            (Self::Domain(domain), Self::Domain(other)) => within(other.as_str(), domain),
+            (Self::Address(_), Self::Domain(_)) => false,
         }
     }
 
@@ -139,6 +142,14 @@ impl TrustedPattern {
             Err(_) => Self::Address(sender.clone()),
         }
     }
+}
+
+/// Whether `name` is `domain` or one of its subdomains.
+fn within(name: &str, domain: &DomainName) -> bool {
+    name == domain.as_str()
+        || name
+            .strip_suffix(domain.as_str())
+            .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
 impl fmt::Display for TrustedPattern {
@@ -191,6 +202,11 @@ impl TrustedSet {
 
     pub fn matches(&self, sender: &EmailAddress) -> bool {
         self.patterns.keys().any(|pattern| pattern.matches(sender))
+    }
+
+    /// Whether trusting `pattern` would change nothing.
+    pub fn covers(&self, pattern: &TrustedPattern) -> bool {
+        self.patterns.keys().any(|held| held.covers(pattern))
     }
 
     /// `Config` wins when both hold the pattern.
@@ -340,6 +356,25 @@ mod tests {
         assert!(!pattern.matches(&addr("a@evil-example.com")));
         assert!(!pattern.matches(&addr("a@notexample.com")));
         assert!(!pattern.matches(&addr("a@example.com.evil.test")));
+    }
+
+    #[test]
+    fn a_pattern_covers_what_it_matches_and_no_more() {
+        let domain = pat("example.com");
+        for covered in ["example.com", "mail.example.com", "a@mail.example.com"] {
+            assert!(domain.covers(&pat(covered)), "{covered}");
+        }
+        assert!(!domain.covers(&pat("notexample.com")));
+        assert!(!pat("mail.example.com").covers(&domain));
+        let address = pat("a@example.com");
+        assert!(address.covers(&address));
+        assert!(!address.covers(&pat("b@example.com")));
+        assert!(!address.covers(&domain));
+
+        let set = TrustedSet::new([pat("example.org")], [domain]);
+        assert!(set.covers(&pat("shop.example.org")));
+        assert!(set.covers(&pat("shop.example.com")));
+        assert!(!set.covers(&pat("example.net")));
     }
 
     #[test]

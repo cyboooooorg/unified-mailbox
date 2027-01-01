@@ -3,10 +3,11 @@
 use chrono::{DateTime, Utc};
 use domain::{
     AccountId, AuditEntry, EmailAddress, JobId, Location, MailId, MessageKey, ProviderMailId,
-    Review, Reviewed, ThreadId, UserMove,
+    Review, Reviewed, ThreadId, TrustedPattern, UserMove,
 };
 use ports::{
-    MoveDone, MoveMissed, MoveOrigin, MoveRepository, MoveSubject, RepositoryError, UndoOpened,
+    MoveDone, MoveMissed, MoveOrigin, MoveRepository, MoveSubject, RepositoryError, TrustSubject,
+    UndoOpened,
 };
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqliteConnection};
@@ -182,6 +183,74 @@ impl MoveRepository for Store {
         .await
         .map_err(fail)?;
         Ok(ids.into_iter().map(MailId::new).collect())
+    }
+
+    async fn trust_subject(&self, id: MailId) -> Result<Option<TrustSubject>, RepositoryError> {
+        let row = sqlx::query(
+            "SELECT account_id, sender, dmarc_passed, is_phishing, source = 'sent' AS sent, \
+             location = 'junk' AND gone_since IS NULL AS in_junk FROM mails WHERE id = ?",
+        )
+        .bind(id.get())
+        .fetch_optional(self.read())
+        .await
+        .map_err(fail)?;
+        row.map(|row| {
+            let sender: Option<String> = row.try_get("sender").map_err(fail)?;
+            Ok(TrustSubject {
+                account: AccountId::new(row.try_get("account_id").map_err(fail)?),
+                sender: sender
+                    .map(|raw| EmailAddress::parse(&raw))
+                    .transpose()
+                    .map_err(fail)?,
+                authenticated: row.try_get("dmarc_passed").map_err(fail)?,
+                phishing: row.try_get("is_phishing").map_err(fail)?,
+                sent: row.try_get("sent").map_err(fail)?,
+                in_junk: row.try_get("in_junk").map_err(fail)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn rescuable(&self, pattern: &TrustedPattern) -> Result<Vec<MailId>, RepositoryError> {
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, sender FROM mails WHERE location = 'junk' AND sender IS NOT NULL \
+             AND dmarc_passed = 1 AND is_phishing = 0 AND review IS NULL AND locked = 0 \
+             AND gone_since IS NULL AND source <> 'sent' ORDER BY id",
+        )
+        .fetch_all(self.read())
+        .await
+        .map_err(fail)?;
+        let mut ids = Vec::new();
+        for (id, sender) in rows {
+            if pattern.matches(&EmailAddress::parse(&sender).map_err(fail)?) {
+                ids.push(MailId::new(id));
+            }
+        }
+        Ok(ids)
+    }
+
+    async fn note_trusted(
+        &self,
+        job: JobId,
+        pattern: &TrustedPattern,
+    ) -> Result<(), RepositoryError> {
+        sqlx::query("UPDATE move_jobs SET trusted = ? WHERE job_id = ?")
+            .bind(pattern.as_str())
+            .bind(job.get())
+            .execute(self.write())
+            .await
+            .map_err(fail)?;
+        Ok(())
+    }
+
+    async fn trusted_by(&self, job: JobId) -> Result<Option<String>, RepositoryError> {
+        let pattern: Option<Option<String>> =
+            sqlx::query_scalar("SELECT trusted FROM move_jobs WHERE job_id = ?")
+                .bind(job.get())
+                .fetch_optional(self.read())
+                .await
+                .map_err(fail)?;
+        Ok(pattern.flatten())
     }
 
     async fn begin(
@@ -606,6 +675,107 @@ mod tests {
             .unwrap();
         let sender = EmailAddress::parse("news@example.test").unwrap();
         assert_eq!(store.archivable_from(&sender).await.unwrap(), [here, there]);
+        store.close().await;
+    }
+
+    async fn set(store: &Store, id: MailId, what: &str) {
+        sqlx::query(&format!("UPDATE mails SET {what} WHERE id = ?"))
+            .bind(id.get())
+            .execute(store.write())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn trusting_takes_only_the_safe_mails_of_the_sender() {
+        let (store, _dir) = open().await;
+        let from = |account, id: &str, sender: &str| {
+            let mut mail = new_mail(account, id, Location::Junk);
+            mail.meta.sender = Some(EmailAddress::parse(sender).unwrap());
+            mail
+        };
+        let here = insert(&store, from(1, "a", "news@shop.test")).await;
+        let there = insert(&store, from(2, "b", "billing@mail.shop.test")).await;
+        insert(&store, from(1, "c", "news@notshop.test")).await;
+        let left = [
+            "location = 'inbox'",
+            "location = 'trash'",
+            "dmarc_passed = 0",
+            "is_phishing = 1",
+            "review = 'confirmed', review_at = '2026-01-01T00:00:00Z'",
+            "review = 'rescued', review_at = '2026-01-01T00:00:00Z'",
+            "locked = 1",
+            "gone_since = '2026-01-01T00:00:00Z'",
+            "source = 'sent'",
+            "sender = NULL",
+        ];
+        for (n, what) in left.iter().enumerate() {
+            let id = insert(&store, from(1, &format!("left{n}"), "news@shop.test")).await;
+            set(&store, id, what).await;
+        }
+        let taken = async |raw| {
+            let pattern = TrustedPattern::parse(raw).unwrap();
+            store.rescuable(&pattern).await.unwrap()
+        };
+        assert_eq!(taken("shop.test").await, [here, there]);
+        assert_eq!(taken("news@shop.test").await, [here]);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn what_trusting_from_a_mail_needs_to_know() {
+        let (store, _dir) = open().await;
+        let id = insert(&store, new_mail(1, "a", Location::Junk)).await;
+        let plain = TrustSubject {
+            account: AccountId::new(1),
+            sender: Some(EmailAddress::parse("news@example.test").unwrap()),
+            authenticated: true,
+            phishing: false,
+            sent: false,
+            in_junk: true,
+        };
+        let now = async || store.trust_subject(id).await.unwrap().unwrap();
+        assert_eq!(now().await, plain);
+        set(&store, id, "gone_since = '2026-01-01T00:00:00Z'").await;
+        assert!(!now().await.in_junk);
+        set(&store, id, "gone_since = NULL, location = 'archive'").await;
+        assert!(!now().await.in_junk);
+        set(
+            &store,
+            id,
+            "sender = NULL, dmarc_passed = 0, is_phishing = 1, source = 'sent'",
+        )
+        .await;
+        let other = TrustSubject {
+            sender: None,
+            authenticated: false,
+            phishing: true,
+            sent: true,
+            in_junk: false,
+            ..plain
+        };
+        assert_eq!(now().await, other);
+        let unknown = store.trust_subject(MailId::new(999)).await.unwrap();
+        assert_eq!(unknown, None);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_job_keeps_the_pattern_it_began_to_trust() {
+        let (store, _dir) = open().await;
+        let plain = job_of_moves(&store).await;
+        let trusting = job_of_moves(&store).await;
+        for job in [plain, trusting] {
+            MoveRepository::create(&store, job, UserMove::Inbox, &[])
+                .await
+                .unwrap();
+        }
+        let pattern = TrustedPattern::parse("shop.test").unwrap();
+        store.note_trusted(trusting, &pattern).await.unwrap();
+        let of = async |job| store.trusted_by(job).await.unwrap();
+        assert_eq!(of(trusting).await.as_deref(), Some("shop.test"));
+        assert_eq!(of(plain).await, None);
+        assert_eq!(of(JobId::new(999)).await, None);
         store.close().await;
     }
 

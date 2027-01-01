@@ -17,6 +17,7 @@ use super::apply::{Subject, apply_action, move_changes};
 use super::mailbox::{self, MailboxError};
 use crate::Deps;
 use crate::jobs::{JobError, JobHandle, Progress, StartJob};
+use crate::senders::{RemoveTrustedSender, SenderUseCaseError};
 use crate::sync::locate::locate_row;
 use crate::sync::runtime::Moving;
 
@@ -53,16 +54,15 @@ impl MoveMails {
         to: UserMove,
         actor: &Actor,
     ) -> Result<MailJob, RepositoryError> {
-        self.run(ids, to, actor, false).await
+        self.run(ids, to, actor, Scope::default()).await
     }
 
-    /// `spare_locked`: a mail locked by the time its turn comes stays.
     pub(super) async fn run(
         &self,
         ids: &[MailId],
         to: UserMove,
         actor: &Actor,
-        spare_locked: bool,
+        scope: Scope,
     ) -> Result<MailJob, RepositoryError> {
         let deps = self.0.clone();
         let mut seen = HashSet::new();
@@ -85,14 +85,33 @@ impl MoveMails {
             mailbox::for_each(&deps, mails, |provider, id| {
                 let (deps, actor, progress) = (&deps, &actor, &progress);
                 async move {
-                    let outcome =
-                        move_one(deps, provider, job, id, (to, spare_locked), actor).await;
+                    let outcome = move_one(deps, provider, job, id, (to, scope), actor).await;
                     report(progress, outcome).await
                 }
             })
             .await
         }))
     }
+}
+
+/// What a job leaves alone, told when the turn of each mail comes.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Scope {
+    /// The locked mails stay.
+    pub spare_locked: bool,
+    /// But for this one, which the user pointed at.
+    pub even_locked: Option<MailId>,
+    /// A mail its mailbox has in neither the junk nor the inbox stays.
+    pub junk_only: bool,
+}
+
+impl Scope {
+    /// Every mail but the locked ones.
+    pub(super) const UNLOCKED: Scope = Scope {
+        spare_locked: true,
+        even_locked: None,
+        junk_only: false,
+    };
 }
 
 /// Archives what a sender left in the inbox, in a [`MOVE_JOB`] job.
@@ -117,7 +136,7 @@ impl ArchiveSender {
     ) -> Result<MailJob, RepositoryError> {
         let ids = self.0.moves.archivable_from(sender).await?;
         MoveMails::new(self.0.clone())
-            .run(&ids, UserMove::Archive, actor, true)
+            .run(&ids, UserMove::Archive, actor, Scope::UNLOCKED)
             .await
     }
 }
@@ -142,7 +161,8 @@ impl UndoMove {
     }
 
     /// Once per job. The mails it has not reached yet stay where they are.
-    /// One that is not where the job put it any more is left alone.
+    /// One that is not where the job put it any more is left alone. The
+    /// sender the job began to trust is trusted no more.
     pub async fn execute(&self, moved: JobId, actor: &Actor) -> Result<MailJob, UndoMoveError> {
         let deps = self.0.clone();
         let mails = match deps.moves.open_undo(moved, deps.clock.now()).await? {
@@ -150,6 +170,9 @@ impl UndoMove {
             UndoOpened::AlreadyUndone => return Err(UndoMoveError::AlreadyUndone),
             UndoOpened::Opened(mails) => mails,
         };
+        if let Some(pattern) = deps.moves.trusted_by(moved).await? {
+            stop_trusting(&deps, actor, &pattern).await?;
+        }
         let handle = start(&deps, UNDO_MOVE_JOB, mails.len()).await?;
         let actor = actor.clone();
         Ok(spawnable(handle, async move |progress: Arc<Progress>| {
@@ -162,6 +185,15 @@ impl UndoMove {
             })
             .await
         }))
+    }
+}
+
+/// The user may have removed the pattern by hand, or configured it, since.
+async fn stop_trusting(deps: &Deps, actor: &Actor, pattern: &str) -> Result<(), RepositoryError> {
+    let remove = RemoveTrustedSender::new(deps.clone());
+    match remove.execute(actor, pattern).await {
+        Err(SenderUseCaseError::Repository(error)) => Err(error),
+        Ok(()) | Err(_) => Ok(()),
     }
 }
 
@@ -225,7 +257,7 @@ async fn move_one(
     provider: Option<Arc<dyn MailProvider>>,
     job: JobId,
     id: MailId,
-    (to, spare_locked): (UserMove, bool),
+    (to, scope): (UserMove, Scope),
     actor: &Actor,
 ) -> Result<Outcome, MailboxError> {
     let _held = deps.sync.mail(id).await;
@@ -233,7 +265,7 @@ async fn move_one(
         // Undone before its turn, or gone with its account.
         return Ok(Outcome::Skipped);
     };
-    let locked = spare_locked && {
+    let locked = scope.spare_locked && scope.even_locked != Some(id) && {
         let rows = deps.mails.lock_targets(&[id]).await?;
         rows.iter().any(|row| row.locked)
     };
@@ -241,7 +273,7 @@ async fn move_one(
         deps.moves.missed(job, id, MoveMissed::Skipped).await?;
         return Ok(Outcome::Skipped);
     }
-    let sent = match send(deps, provider, &subject, to).await {
+    let sent = match send(deps, provider, &subject, to, scope).await {
         Ok(sent) => sent,
         Err(error) => {
             deps.moves.missed(job, id, MoveMissed::Failed).await?;
@@ -374,6 +406,7 @@ async fn send(
     provider: Option<Arc<dyn MailProvider>>,
     subject: &MoveSubject,
     to: UserMove,
+    scope: Scope,
 ) -> Result<Option<Sent>, MailboxError> {
     let (provider, kind, _moving) = reach(deps, provider, subject).await?;
     let provider = provider.as_ref();
@@ -385,6 +418,9 @@ async fn send(
     };
     if subject.location == Location::Archive && reads_archived(kind, &located.location) {
         located.location = Location::Archive;
+    }
+    if scope.junk_only && !matches!(located.location, Location::Junk | Location::Inbox) {
+        return Ok(None);
     }
     if to.skips(&located.location, false) {
         // Already there, and the index did not know: it learns it now.

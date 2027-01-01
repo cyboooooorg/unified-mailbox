@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use domain::{AccountId, AuditEntry, EmailAddress, JobId, MailId, ThreadId, UserMove};
+use domain::{
+    AccountId, AuditEntry, EmailAddress, JobId, MailId, ThreadId, TrustedPattern, UserMove,
+};
 use ports::{
     MoveDone, MoveMissed, MoveOrigin, MoveRepository, MoveSubject, RepositoryError, SyncWaker,
-    UndoOpened,
+    TrustSubject, UndoOpened,
 };
 
 /// As [`AnnouncedMails`](super::AnnouncedMails) does: wakes `waker` once a
@@ -44,6 +46,26 @@ impl MoveRepository for AnnouncedMoves {
         thread: &ThreadId,
     ) -> Result<Vec<MailId>, RepositoryError> {
         self.inner.archivable_in(account, thread).await
+    }
+
+    async fn trust_subject(&self, id: MailId) -> Result<Option<TrustSubject>, RepositoryError> {
+        self.inner.trust_subject(id).await
+    }
+
+    async fn rescuable(&self, pattern: &TrustedPattern) -> Result<Vec<MailId>, RepositoryError> {
+        self.inner.rescuable(pattern).await
+    }
+
+    async fn note_trusted(
+        &self,
+        job: JobId,
+        pattern: &TrustedPattern,
+    ) -> Result<(), RepositoryError> {
+        self.inner.note_trusted(job, pattern).await
+    }
+
+    async fn trusted_by(&self, job: JobId) -> Result<Option<String>, RepositoryError> {
+        self.inner.trusted_by(job).await
     }
 
     async fn begin(

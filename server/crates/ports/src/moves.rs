@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
     AccountId, AuditEntry, EmailAddress, JobId, Location, MailId, MessageKey, ProviderMailId,
-    Reviewed, ThreadId, UserMove,
+    Reviewed, ThreadId, TrustedPattern, UserMove,
 };
 
 use crate::RepositoryError;
@@ -21,6 +21,20 @@ pub struct MoveSubject {
     /// Sent by the user, wherever it sits.
     pub sent: bool,
     pub review: Reviewed,
+}
+
+/// What decides whether the sender of a mail may be trusted from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustSubject {
+    pub account: AccountId,
+    pub sender: Option<EmailAddress>,
+    /// The mail passed DMARC.
+    pub authenticated: bool,
+    pub phishing: bool,
+    /// Sent by the user, wherever it sits.
+    pub sent: bool,
+    /// In the junk, and not missing from its mailbox.
+    pub in_junk: bool,
 }
 
 /// Where a mail was before its move.
@@ -82,6 +96,25 @@ pub trait MoveRepository: Send + Sync {
         account: AccountId,
         thread: &ThreadId,
     ) -> Result<Vec<MailId>, RepositoryError>;
+
+    /// `None` for an unknown mail.
+    async fn trust_subject(&self, id: MailId) -> Result<Option<TrustSubject>, RepositoryError>;
+
+    /// The mails that trusting `pattern` takes out of the junk of any
+    /// account: of a sender it matches, passed DMARC, neither flagged as
+    /// phishing nor reviewed, still in their mailbox, not locked, not sent
+    /// by the user.
+    async fn rescuable(&self, pattern: &TrustedPattern) -> Result<Vec<MailId>, RepositoryError>;
+
+    /// Keeps with `job`, already created, the pattern it began to trust.
+    async fn note_trusted(
+        &self,
+        job: JobId,
+        pattern: &TrustedPattern,
+    ) -> Result<(), RepositoryError>;
+
+    /// The stored text of the pattern `job` began to trust, if any.
+    async fn trusted_by(&self, job: JobId) -> Result<Option<String>, RepositoryError>;
 
     /// Takes a waiting mail to move it. In the same write, the move
     /// planned for it is dropped (its tag, still to write, is not) and the

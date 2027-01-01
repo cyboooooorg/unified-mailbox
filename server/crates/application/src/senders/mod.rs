@@ -7,13 +7,24 @@ mod remove_trusted_sender;
 mod sender_standing;
 
 use chrono::{DateTime, Utc};
-use domain::{PatternSource, TrustedPattern, TrustedPatternError};
+use domain::{PatternSource, TrustedPattern, TrustedPatternError, TrustedSet};
 use ports::{RepositoryError, TrustedSenderWriteError};
 
 pub use add_trusted_sender::*;
 pub use list_trusted_senders::*;
 pub use remove_trusted_sender::*;
 pub use sender_standing::*;
+
+use crate::Deps;
+
+/// The configured patterns and the stored ones, read now.
+pub(crate) async fn trusted_set(deps: &Deps) -> Result<TrustedSet, RepositoryError> {
+    let stored = deps.trusted_senders.list().await?;
+    Ok(TrustedSet::new(
+        deps.trusted_config.iter().cloned(),
+        stored.into_iter().map(|s| s.pattern),
+    ))
+}
 
 /// A trusted pattern with where it comes from. `created_at` is `None` for
 /// a pattern of the configuration.

@@ -3,6 +3,7 @@
 use domain::{Actor, AuditAction, AuditEntry, MailId, Resource, UserMove};
 use ports::RepositoryError;
 
+use super::move_mails::Scope;
 use super::{MailJob, MoveMails};
 use crate::Deps;
 
@@ -77,7 +78,9 @@ impl MuteConversation {
             return Ok(Archiving { mails, job: None });
         }
         let moves = MoveMails::new(deps.clone());
-        let job = moves.run(&mails, UserMove::Archive, actor, true).await?;
+        let job = moves
+            .run(&mails, UserMove::Archive, actor, Scope::UNLOCKED)
+            .await?;
         Ok(Archiving {
             mails,
             job: Some(job),

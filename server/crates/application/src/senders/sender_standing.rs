@@ -1,6 +1,7 @@
-use domain::{AccountId, EmailAddress, ProviderMailId, TrustedSet};
+use domain::{AccountId, EmailAddress, ProviderMailId};
 use ports::RepositoryError;
 
+use super::trusted_set;
 use crate::Deps;
 
 /// How much a sender is vouched for.
@@ -30,11 +31,7 @@ impl SenderStanding {
         sender: &EmailAddress,
         exclude: Option<(AccountId, &ProviderMailId)>,
     ) -> Result<Standing, RepositoryError> {
-        let stored = self.0.trusted_senders.list().await?;
-        let set = TrustedSet::new(
-            self.0.trusted_config.iter().cloned(),
-            stored.into_iter().map(|s| s.pattern),
-        );
+        let set = trusted_set(&self.0).await?;
         let known = self.0.known_senders.is_known(sender, exclude).await?;
         Ok(Standing {
             trusted: set.matches(sender),
