@@ -23,6 +23,10 @@ describe('jobKindLabel', () => {
 		expect(jobKindLabel('mails_lock')).toBe('Updating locks');
 	});
 
+	it('labels_a_full_resync', () => {
+		expect(jobKindLabel('resync')).toBe('Full resync');
+	});
+
 	it('unknown_kind_is_shown_raw', () => {
 		expect(jobKindLabel('labels_sync')).toBe('labels_sync');
 	});

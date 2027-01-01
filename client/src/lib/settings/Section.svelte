@@ -23,6 +23,7 @@
 	}
 	h2 {
 		margin-bottom: 0.875rem;
+		overflow-wrap: anywhere;
 	}
 	div {
 		display: grid;

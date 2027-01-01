@@ -552,10 +552,16 @@ describe('the warnings', () => {
 		expect(shown).toEqual([
 			'ann@example.com must be connected again.',
 			'8 mails look like phishing.',
-			`2 accounts out of reach, sync paused, 1 mail waiting, ${failed} mails not sorted`
+			'The sync is paused.',
+			`2 accounts out of reach, 1 mail waiting, ${failed} mails not sorted`
 		]);
 		const icons = [...all.element().children].map((line) => line.querySelector('svg')!.classList);
-		expect(icons.map((names) => names.contains('lucide-info'))).toEqual([false, false, true]);
+		expect(icons.map((names) => names.contains('lucide-info'))).toEqual([
+			false,
+			false,
+			false,
+			true
+		]);
 		const inside = screen.getByRole('link', { name: `${failed} mails could not be sorted.` });
 		expect(inside.elements()).toHaveLength(0);
 		await screen.getByText(/^2 accounts out of reach/).click();
@@ -565,7 +571,6 @@ describe('the warnings', () => {
 				.element(screen.getByRole('link', { name: `The last sync could not reach ${email}.` }))
 				.toHaveAttribute('href', '/settings');
 		}
-		await expect.element(screen.getByText('The sync is paused.')).toBeVisible();
 		await expect.element(screen.getByText('1 mail is waiting to be sorted.')).toBeVisible();
 	});
 
@@ -580,10 +585,10 @@ describe('the warnings', () => {
 	});
 
 	it('stay open when the numbers change', async () => {
-		paused = true;
+		accounts = [account({ last_error: 'provider_unavailable' })];
 		waiting = 2;
 		const screen = await render(Page);
-		const line = screen.getByText(/^sync paused, 2 mails waiting/);
+		const line = screen.getByText(/^1 account out of reach, 2 mails waiting/);
 		await line.click();
 		expect(getComputedStyle(line.element(), '::first-letter').textTransform).toBe('uppercase');
 		waiting = 5;
@@ -616,8 +621,36 @@ it('says that the sync is paused', async () => {
 	mails = [];
 	paused = true;
 	const screen = await render(Page);
-	await expect.element(screen.getByText('The sync is paused.')).toBeVisible();
+	await expect
+		.element(screen.getByRole('link', { name: 'The sync is paused.' }))
+		.toHaveAttribute('href', '/settings#sync');
 	await expect.element(screen.getByText('Nothing among the mails received so far.')).toBeVisible();
+});
+
+it('leads to the mails gone from a mailbox', async () => {
+	const prune = { status: 'suspended', missing: 240, kept: 1100, accepted: null };
+	accounts = [account({ prune: prune as Schemas['PruneStateDto'] })];
+	const screen = await render(Page);
+	await expect
+		.element(
+			screen.getByRole('link', { name: 'Many mails are gone from ann@example.com: check them.' })
+		)
+		.toHaveAttribute('href', '/settings#sync');
+});
+
+it('follows the mails gone from a mailbox with the resyncs, and only them', async () => {
+	const prune = { status: 'suspended', missing: 240, kept: 1100, accepted: null };
+	accounts = [account({ prune: prune as Schemas['PruneStateDto'] })];
+	const screen = await render(Page);
+	const warning = screen.getByRole('link', { name: /^Many mails are gone/ });
+	await expect.element(warning).toBeVisible();
+	accounts = [account({ prune: { ...prune, accepted: 240 } as Schemas['PruneStateDto'] })];
+	const before = loads();
+	mocks.stream.onEvent({ type: 'job', job: { kind: 'mails_read' } });
+	await new Promise((resolve) => setTimeout(resolve, 1000));
+	expect(loads()).toBe(before);
+	mocks.stream.onEvent({ type: 'job', job: { kind: 'resync' } });
+	await expect.element(warning).not.toBeInTheDocument();
 });
 
 it('says that some mails are not sorted, or not there yet', async () => {

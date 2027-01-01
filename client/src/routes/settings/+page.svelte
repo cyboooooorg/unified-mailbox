@@ -14,9 +14,11 @@
 	import DevicesSection from '../../lib/settings/DevicesSection.svelte';
 	import LanguageSection from '../../lib/settings/LanguageSection.svelte';
 	import SortingSection from '../../lib/settings/SortingSection.svelte';
+	import SyncSection from '../../lib/settings/SyncSection.svelte';
 	import SystemStatusSection from '../../lib/settings/SystemStatusSection.svelte';
 	import TagsSection from '../../lib/settings/TagsSection.svelte';
 	import { createStatusHandlers } from '../../lib/status/handlers';
+	import { resync } from '../../lib/sync/resync.svelte';
 	import { createJobSync, createReloadSync, type Loaded } from '../../lib/status/sync';
 
 	type Schemas = components['schemas'];
@@ -26,6 +28,7 @@
 	let healthFailed = $state(false);
 	let devices = $state<Loaded<Schemas['DeviceDto'][]>>({ data: null, failed: false });
 	let accounts = $state<Loaded<Schemas['AccountsDto']>>({ data: null, failed: false });
+	let sync = $state<Loaded<Schemas['SyncStatusDto']>>({ data: null, failed: false });
 	let tags = $state<Loaded<Schemas['TagDto'][]>>({ data: null, failed: false });
 	let jobs = $state<Loaded<Schemas['JobDto'][]>>({ data: null, failed: false });
 
@@ -38,6 +41,10 @@
 		async () => (await api.GET('/api/v1/devices')).data ?? null,
 		(state) => (devices = state)
 	);
+	const syncSync = createReloadSync(
+		async () => (await api.GET('/api/v1/sync')).data ?? null,
+		(state) => (sync = state)
+	);
 	const tagSync = createReloadSync(
 		async () => (await api.GET('/api/v1/tags')).data ?? null,
 		(state) => (tags = state)
@@ -45,7 +52,10 @@
 	const jobSync = createJobSync(
 		async () => {
 			const { data } = await api.GET('/api/v1/jobs');
-			if (data) removals.running(data);
+			if (data) {
+				removals.running(data);
+				resync.running(data);
+			}
 			return data ?? null;
 		},
 		(state) => (jobs = state)
@@ -65,8 +75,10 @@
 		loadHealth,
 		deviceSync,
 		accountSync,
+		syncSync,
 		tagSync,
 		removals,
+		resync,
 		jobSync,
 		languageSync
 	});
@@ -76,11 +88,11 @@
 		accountSync.changed();
 	}
 
-	// Coming from the page of a tag, the simulation badge or the audit log: the parts above
+	// Coming from Home, the page of a tag, the simulation badge or the audit log: the parts above
 	// the section load after the scroll to the anchor, and would push it away.
 	let target: string | undefined;
 	$effect(() => {
-		const loaded = [accounts, tags, devices].every((part) => part.data || part.failed);
+		const loaded = [accounts, sync, tags, devices].every((part) => part.data || part.failed);
 		const known = mode.current !== null || mode.failed;
 		if (!target || !loaded || !known) return;
 		const section = target;
@@ -89,7 +101,7 @@
 	});
 
 	onMount(() => {
-		target = ['accounts', 'tags', 'sorting'].find((id) => location.hash === `#${id}`);
+		target = ['accounts', 'sync', 'tags', 'sorting'].find((id) => location.hash === `#${id}`);
 		// A stream already open connected before this page could hear it.
 		if (events.state === 'connected') onConnect();
 		return events.subscribe({ onConnect, onEvent });
@@ -103,6 +115,14 @@
 	<AppearanceSection />
 	<LanguageSection />
 	<AccountsSection {accounts} removals={removals.list} {onremove} ondismiss={removals.dismiss} />
+	<SyncSection
+		{sync}
+		{accounts}
+		job={resync.job}
+		onpaused={() => syncSync.changed()}
+		onresync={(id: number) => void resync.start(id)}
+		onconfirmed={() => accountSync.changed()}
+	/>
 	<SortingSection />
 	<TagsSection {tags} />
 	<DevicesSection {devices} onreload={() => deviceSync.changed()} />

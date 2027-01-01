@@ -1,5 +1,6 @@
 /* eslint-disable svelte/prefer-svelte-reactivity -- the dates are replaced, never changed */
 import { onMount } from 'svelte';
+import type { components } from '../api/schema';
 import { events } from '../events/hub.svelte';
 import { grouped } from './grouped';
 import { createReloadSync, inTime, type Loaded } from './sync';
@@ -14,7 +15,9 @@ const LOST_MS = 5000;
  */
 export function createLiveScreen<T extends { at: Date }>(
 	load: (at: Date) => Promise<T | null>,
-	changes: string[]
+	changes: string[],
+	/** Whether an event of another kind changes it too. */
+	also: (event: components['schemas']['EventDto']) => boolean = () => false
 ) {
 	let loaded = $state.raw<Loaded<T>>({ data: null, failed: false });
 	/** The minutes pass: a pause ends, "today" becomes yesterday. */
@@ -44,8 +47,8 @@ export function createLiveScreen<T extends { at: Date }>(
 		void sync.load();
 		const leave = events.subscribe({
 			onConnect: group.soon,
-			onEvent: ({ type }) => {
-				if (changes.includes(type)) group.soon();
+			onEvent: (event) => {
+				if (changes.includes(event.type) || also(event)) group.soon();
 			}
 		});
 		// The day changes, and "since yesterday" with it. A sleeping device wakes up late: the

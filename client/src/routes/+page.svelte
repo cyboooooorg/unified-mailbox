@@ -6,10 +6,13 @@
 	import { loadHome } from '../lib/home/load';
 	import PageTitle from '../lib/nav/PageTitle.svelte';
 	import { createLiveScreen } from '../lib/status/live.svelte';
+	import { RESYNC_KIND } from '../lib/sync/resync';
 
 	const home = createLiveScreen(
 		(at) => loadHome(api, at),
-		['mails_changed', 'tags_changed', 'accounts_changed', 'sync_changed']
+		['mails_changed', 'tags_changed', 'accounts_changed', 'sync_changed'],
+		// The mails gone from a mailbox have no event of their own.
+		(event) => event.type === 'job' && event.job.kind === RESYNC_KIND
 	);
 </script>
 

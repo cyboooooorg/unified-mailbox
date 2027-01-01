@@ -16,11 +16,12 @@ const mocks = vi.hoisted(() => ({
 	connectEvents: vi.fn(),
 	get: vi.fn(),
 	put: vi.fn(),
+	post: vi.fn(),
 	del: vi.fn()
 }));
 vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 vi.mock('../../lib/api/app', () => ({
-	api: { GET: mocks.get, PUT: mocks.put, DELETE: mocks.del }
+	api: { GET: mocks.get, PUT: mocks.put, POST: mocks.post, DELETE: mocks.del }
 }));
 vi.mock('../../lib/events/stream', () => ({ connectEvents: mocks.connectEvents }));
 
@@ -70,6 +71,7 @@ beforeEach(async () => {
 		'/api/v1/health': health,
 		'/api/v1/devices': devices,
 		'/api/v1/accounts': { accounts: [account], connectable: ['imap'] },
+		'/api/v1/sync': { paused: false, running: false, next_sync_at: null, waiting: 0 },
 		'/api/v1/tags': [tag],
 		'/api/v1/jobs': [],
 		'/api/v1/settings/language': { language: 'en' },
@@ -155,7 +157,7 @@ it.each([204, 404])('loads the shorter list after a revocation answered %i', asy
 	await expect.element(section.getByText('Tablet')).toBeVisible();
 });
 
-it('has its six sections', async () => {
+it('has its sections', async () => {
 	const screen = await render(Page);
 	const part = (name: string) => screen.getByRole('region', { name });
 	for (const name of ['Mode', 'Colours', 'Density']) {
@@ -173,6 +175,7 @@ it('has its six sections', async () => {
 describe('when a part fails, the others show', () => {
 	const PARTS = [
 		['/api/v1/accounts', 'Accounts', 'ann@example.com'],
+		['/api/v1/sync', 'Sync', 'On'],
 		['/api/v1/tags', 'Tags', 'Voyages'],
 		['/api/v1/devices', 'Devices', 'Phone'],
 		['/api/v1/health', 'System status', 'Operational, version 1.2.3'],
@@ -186,7 +189,7 @@ describe('when a part fails, the others show', () => {
 		await expect.element(part(section).getByText('Server unreachable')).toBeVisible();
 		expect(screen.getByText('Server unreachable').elements()).toHaveLength(1);
 		for (const [path, name, text] of PARTS) {
-			const shown = expect.element(part(name).getByText(text));
+			const shown = expect.element(part(name).getByText(text, { exact: true }));
 			if (path === failing) await shown.not.toBeInTheDocument();
 			else await shown.toBeVisible();
 		}
@@ -303,6 +306,76 @@ it('reloads the accounts when the server says that they changed', async () => {
 	await expect.element(screen.getByText('No account is connected yet.')).toBeVisible();
 });
 
+it('follows a pause set on another device', async () => {
+	const screen = await connected();
+	const section = screen.getByRole('region', { name: 'Sync' });
+	await expect.element(section.getByRole('button', { name: 'Pause' })).toBeVisible();
+	answers['/api/v1/sync'] = { paused: true, running: false, next_sync_at: null, waiting: 0 };
+	const [{ onEvent }] = mocks.connectEvents.mock.calls[0] as [EventStreamOptions];
+	onEvent({ type: 'sync_changed' });
+	await expect.element(section.getByRole('button', { name: 'Resume' })).toBeVisible();
+});
+
+it('follows a full resync to its result, and to what it leaves to confirm', async () => {
+	const resync: Schemas['JobDto'] = { ...removal, id: 30, kind: 'resync', total: 1 };
+	mocks.post.mockResolvedValue({ data: { job_id: 30 } });
+	answers['/api/v1/jobs/{id}'] = resync;
+	const screen = await connected();
+	const [{ onEvent }] = mocks.connectEvents.mock.calls[0] as [EventStreamOptions];
+	const section = screen.getByRole('region', { name: 'Sync' });
+	await section.getByRole('button', { name: 'Resync…' }).click();
+	await screen.getByRole('dialog').getByRole('button', { name: 'Resync', exact: true }).click();
+	await expect
+		.element(section.getByRole('status'))
+		.toMatchTextContent(/^Reading the mailboxes again/);
+	// No event says that `prune` changed: the end of the job does.
+	answers['/api/v1/accounts'] = {
+		accounts: [
+			{ ...account, prune: { status: 'suspended', missing: 240, kept: 1100, accepted: null } }
+		],
+		connectable: ['imap']
+	};
+	onEvent({ type: 'job', job: { ...resync, status: 'succeeded', done: 1, counters: { new: 2 } } });
+	await expect.element(section.getByText('2 added')).toBeVisible();
+	await expect.element(section.getByText(/240 mails out of 1,100/)).toBeVisible();
+	expect(localStorage.getItem('unified-mailbox.resync')).toBe('30');
+	// Out of reach, then unknown to the server.
+	delete answers['/api/v1/jobs/{id}'];
+	const [{ onConnect }] = mocks.connectEvents.mock.calls[0] as [EventStreamOptions];
+	onConnect();
+	await vi.waitFor(() =>
+		expect(mocks.get.mock.calls.filter(([path]) => path === '/api/v1/jobs/{id}')).toHaveLength(2)
+	);
+	await expect.element(section.getByText('2 added')).toBeVisible();
+	answers['/api/v1/jobs/{id}'] = undefined;
+	onConnect();
+	await expect.element(section.getByText('2 added')).not.toBeInTheDocument();
+	expect(localStorage.getItem('unified-mailbox.resync')).toBeNull();
+});
+
+it('shows a resync that another device asked for', async () => {
+	answers['/api/v1/jobs'] = [{ ...removal, id: 31, kind: 'resync', done: 1, total: 3 }];
+	const screen = await connected();
+	const section = screen.getByRole('region', { name: 'Sync' });
+	await expect.element(section.getByText('Accounts done: 1 of 3')).toBeVisible();
+	answers['/api/v1/jobs'] = [];
+	answers['/api/v1/jobs/{id}'] = undefined;
+	const [{ onConnect }] = mocks.connectEvents.mock.calls[0] as [EventStreamOptions];
+	onConnect();
+	await expect.element(section.getByRole('status')).not.toBeInTheDocument();
+});
+
+it('reads the pause again after changing it, without waiting for the event', async () => {
+	const screen = await connected();
+	const section = screen.getByRole('region', { name: 'Sync' });
+	mocks.put.mockImplementation(() => {
+		answers['/api/v1/sync'] = { paused: true, running: false, next_sync_at: null, waiting: 0 };
+		return Promise.resolve({ data: answers['/api/v1/sync'] });
+	});
+	await section.getByRole('button', { name: 'Pause' }).click();
+	await expect.element(section.getByRole('button', { name: 'Resume' })).toBeVisible();
+});
+
 it('has its sections in the order of the design', async () => {
 	const screen = await connected();
 	await expect.element(screen.getByText('Voyages')).toBeVisible();
@@ -311,6 +384,7 @@ it('has its sections in the order of the design', async () => {
 		'Appearance',
 		'Language',
 		'Accounts',
+		'Sync',
 		'Sorting',
 		'Tags',
 		'Devices',
@@ -336,7 +410,7 @@ describe('the anchor of a section', () => {
 		history.replaceState(history.state, '', address);
 	});
 
-	it.each(['accounts', 'tags', 'sorting'])(
+	it.each(['accounts', 'sync', 'tags', 'sorting'])(
 		'is scrolled to once all has loaded, and only then: %s',
 		async (id) => {
 			history.replaceState(history.state, '', `#${id}`);
@@ -345,7 +419,7 @@ describe('the anchor of a section', () => {
 			await vi.waitFor(() => expect(scrolled).toHaveBeenCalledOnce());
 			const section = scrolled.mock.contexts[0] as Element;
 			expect(section.id).toBe(id);
-			const titles = { accounts: 'Accounts', tags: 'Tags', sorting: 'Sorting' };
+			const titles = { accounts: 'Accounts', sync: 'Sync', tags: 'Tags', sorting: 'Sorting' };
 			expect(section.querySelector('h2')?.textContent).toBe(titles[id as keyof typeof titles]);
 			answers['/api/v1/tags'] = [{ ...tag, name: 'Journeys' }];
 			const [{ onEvent }] = mocks.connectEvents.mock.calls[0] as [EventStreamOptions];
@@ -354,6 +428,23 @@ describe('the anchor of a section', () => {
 			expect(scrolled).toHaveBeenCalledOnce();
 		}
 	);
+
+	it('waits for the sync, which is above the others', async () => {
+		let answer = () => {};
+		const now = mocks.get.getMockImplementation() as (path: string) => Promise<unknown>;
+		mocks.get.mockImplementation((path: string) =>
+			path === '/api/v1/sync'
+				? new Promise((resolve) => (answer = () => resolve(now(path))))
+				: now(path)
+		);
+		history.replaceState(history.state, '', '#tags');
+		const screen = await connected();
+		await expect.element(screen.getByText('Voyages')).toBeVisible();
+		await expect.element(screen.getByText('Tablet')).toBeVisible();
+		expect(scrolled).not.toHaveBeenCalled();
+		answer();
+		await vi.waitFor(() => expect(scrolled).toHaveBeenCalledOnce());
+	});
 
 	it('waits for the mode, and does without it when it cannot be read', async () => {
 		stopMode();

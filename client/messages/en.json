@@ -248,7 +248,6 @@
 	"home_warn_phishing_one": "1 mail looks like phishing.",
 	"home_warn_short_out_of_reach": "{count} accounts out of reach",
 	"home_warn_short_out_of_reach_one": "1 account out of reach",
-	"home_warn_short_paused": "sync paused",
 	"home_warn_short_waiting": "{count} mails waiting",
 	"home_warn_short_waiting_one": "1 mail waiting",
 	"home_warn_short_claude_paused": "Claude paused",
@@ -822,5 +821,216 @@
 	"history_title": "History of this mail",
 	"history_close": "Close",
 	"history_nothing": "The log has nothing about this mail: it only keeps recent actions.",
-	"history_failed": "The history could not be loaded."
+	"history_failed": "The history could not be loaded.",
+	"job_kind_resync": "Full resync",
+	"sync_title": "Sync",
+	"sync_auto": "Automatic reading",
+	"sync_next": "Next reading at {time}",
+	"sync_next_soon": "Next reading in a moment",
+	"sync_running": "Reading the mailboxes…",
+	"sync_on": "On",
+	"sync_paused": "Paused on all your devices: new mails and one-time codes no longer come in.",
+	"sync_pause": "Pause",
+	"sync_resume": "Resume",
+	"resync_title": "Full resync",
+	"resync_text": "Reads every mailbox again, to catch what the automatic reading missed.",
+	"resync_open": "Resync…",
+	"resync_dialog_title": "Resync every mailbox?",
+	"resync_dialog_text": "Every mailbox is read again, and Claude sorts the mails that have no tag. It can take a while.",
+	"resync_labels": "Also put the app's tags back in the mailboxes",
+	"resync_labels_text": "They replace those changed in the mailboxes, in simulation too.",
+	"resync_start": "Resync",
+	"resync_progress": "Accounts done: {done} of {total}",
+	"resync_paused": "What is left after a first pass will wait until you resume the reading.",
+	"resync_done": "Last resync: {when}",
+	"resync_nothing": "Everything was up to date.",
+	"resync_failed": "The last resync did not finish.",
+	"resync_interrupted": "The server restarted during the last resync, on {when}. What follows does not show here.",
+	"resync_mails": "Mails",
+	"resync_sorting": "Sorting",
+	"resync_tags": "Tags",
+	"resync_forgotten": "Forgotten",
+	"resync_new": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} added",
+				"countPlural=other": "{countText} added"
+			}
+		}
+	],
+	"resync_moved": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} moved",
+				"countPlural=other": "{countText} moved"
+			}
+		}
+	],
+	"resync_read": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} marked read or unread",
+				"countPlural=other": "{countText} marked read or unread"
+			}
+		}
+	],
+	"resync_gone": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} gone from its mailbox",
+				"countPlural=other": "{countText} gone from their mailbox"
+			}
+		}
+	],
+	"resync_back": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} found again",
+				"countPlural=other": "{countText} found again"
+			}
+		}
+	],
+	"resync_classified": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} sorted by Claude",
+				"countPlural=other": "{countText} sorted by Claude"
+			}
+		}
+	],
+	"resync_adopted": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} taken from the mailbox",
+				"countPlural=other": "{countText} taken from the mailbox"
+			}
+		}
+	],
+	"resync_labeled": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} written",
+				"countPlural=other": "{countText} written"
+			}
+		}
+	],
+	"resync_relabeled": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} replaced",
+				"countPlural=other": "{countText} replaced"
+			}
+		}
+	],
+	"resync_simulated": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} not written (simulation)",
+				"countPlural=other": "{countText} not written (simulation)"
+			}
+		}
+	],
+	"resync_pruned": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} gone mail",
+				"countPlural=other": "{countText} gone mails"
+			}
+		}
+	],
+	"resync_prune_waiting": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} to come (12 hours or more after it was found gone)",
+				"countPlural=other": "{countText} to come (12 hours or more after they were found gone)"
+			}
+		}
+	],
+	"resync_failed_accounts": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} account could not be resynced.",
+				"countPlural=other": "{countText} accounts could not be resynced."
+			}
+		}
+	],
+	"resync_read_in_part": "A mailbox could not be read whole.",
+	"resync_unclassified": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} mail could not be sorted.",
+				"countPlural=other": "{countText} mails could not be sorted."
+			}
+		}
+	],
+	"resync_label_failed": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "{countText} tag could not be read or written.",
+				"countPlural=other": "{countText} tags could not be read or written."
+			}
+		}
+	],
+	"resync_label_listing_cut": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "The tags of {countText} account were read in part.",
+				"countPlural=other": "The tags of {countText} accounts were read in part."
+			}
+		}
+	],
+	"resync_label_abandoned": [
+		{
+			"declarations": ["input count", "input countText", "local countPlural = count: plural"],
+			"selectors": ["countPlural"],
+			"match": {
+				"countPlural=one": "Claude did not answer: the sorting of {countText} account is not finished.",
+				"countPlural=other": "Claude did not answer: the sorting of {countText} accounts is not finished."
+			}
+		}
+	],
+	"prune_skipped": "{email} was read in part: none of the mails missing from it was forgotten.",
+	"prune_suspended": "{email}: {missing} mails out of {kept} are gone from the mailbox. To be safe, none is forgotten here.",
+	"prune_confirmed": "{email}: you confirmed the missing mails. The resync marks them as gone; one that runs 12 hours later or more forgets them.",
+	"prune_open": "Check…",
+	"prune_dialog_title": "Forget the missing mails?",
+	"prune_dialog_text": "A full resync starts and marks these mails as gone. One that runs 12 hours later or more forgets them, unless they came back. Nothing is deleted from your mailboxes.",
+	"prune_dialog_check": "If you did not delete them yourself, look at the mailbox first.",
+	"prune_dialog_account": "{email}: {missing} of {kept}",
+	"prune_confirm": "Forget them",
+	"home_warn_prune": "Many mails are gone from {email}: check them.",
+	"prune_dialog_none": "No mail waits for a confirmation any more.",
+	"resync_under_way": "Reading the mailboxes again…"
 }

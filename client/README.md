@@ -13,7 +13,8 @@ Its screens:
   be read, what was sorted alone; see [Home](#home).
 - `/inbox`: the mails of every account in one list, newest first, with filters,
   read and unread, a selection and keyboard shortcuts; see [Inbox](#inbox).
-- `/settings`: appearance, language, accounts, tags, the paired devices, which
+- `/settings`: appearance, language, accounts, the sync (its pause, a full
+  resync, the mails gone from a mailbox), tags, the paired devices, which
   can be revoked and paired from there, and the system status (server health,
   event stream, running jobs); see [Settings](#settings).
 - `/settings/audit`: the audit log, who changed what, by day; see
@@ -74,7 +75,8 @@ Run from `client/`:
 - `src/lib/audit/`: the filters of the audit log and their address, its pages
   and new entries, the words of an entry, its row, the history of one mail.
 - `src/lib/accounts/`: starts a consent, follows the removals to their end,
-  the rules of the IMAP form.
+  the rules of the IMAP form, where the mails gone from a mailbox stand.
+- `src/lib/sync/`: follows the last full resync and keeps its result.
 - `src/lib/inbox/`: the filters and their address, the list and how it follows
   the server, the row of a mail, the Filters panel, the separator of the two
   panes and the width it keeps.
@@ -176,6 +178,23 @@ what each must tell. What matters when changing it:
   each minute while the page is visible.
 - Revoking the current device signs out without waiting for the event stream.
 
+### Sync
+
+`SyncSection.svelte`, at `/settings#sync`, where Home leads. The
+[design](../docs/superpowers/specs/2026-12-31-sync-controls-design.md) says
+what it must tell. What matters when changing it:
+
+- `src/lib/sync/resync.svelte.ts` follows the newest `resync` job, whichever
+  device asked for it. Its id is kept per device (`localStorage`, key
+  `unified-mailbox.resync`), so the result is still there on the next visit; a
+  job that the server no longer knows is forgotten.
+- `src/lib/i18n/resync.ts` turns the counters into words. A new counter of the
+  server shows nowhere until it is added there.
+- `confirm_prune` accepts every suspended account at the number the server knows
+  then: the dialog reads the accounts itself, and shows what it read.
+- No event says that `prune` changed: the end of a `resync` job reloads the
+  accounts, and Home loads again on the events of these jobs.
+
 ### Sorting, and the simulation badge
 
 `src/lib/mode/mode.svelte.ts` holds the mode of the server (`GET` and
@@ -265,15 +284,15 @@ what it shows. What matters when changing it:
   `src/lib/home/settling.svelte.ts` hides what was settled until a load asked for
   after the answer, and sends its requests one after the other.
 - **The warnings.** `warningsOf`, in the same file, sets apart what asks for an
-  action (an account to connect again, phishing), one line each, from what is
-  only good to know (an account out of reach, a paused sync, mails that wait or
-  could not be sorted), gathered in one line that opens in place. A new warning
+  action (an account to connect again, phishing, a paused sync, mails gone from a
+  mailbox to confirm), one line each, from what is only good to know (an account
+  out of reach, mails that wait or could not be sorted), gathered in one line that opens in place. A new warning
   goes in one of the two, and one to know also needs its few words
   (`home_warn_short_…`).
 - **Freshness.** Home loads whole or not at all: half of it could say that nothing
   is left. It loads again on `mails_changed`, `tags_changed`, `accounts_changed`
-  and `sync_changed` (once for the changes of the same 800 ms), on a new
-  connection, on the return to the page, and when the day changes. After a
+  and `sync_changed` (once for the changes of the same 800 ms), on the events of
+  a full resync, on a new connection, on the return to the page, and when the day changes. After a
   failure the last numbers stay, with an error.
 - **One-time codes.** `src/lib/home/Codes.svelte` shows the codes just received
   above the rest, which loads apart: when one fails, the other still shows. The
@@ -564,11 +583,11 @@ void connectEvents({
 unsubscribes. `events.state` is the state of the stream: a screen that loads only
 on connect also loads when it is already `connected`.
 
-On connect, Settings reloads health, devices, accounts, tags and jobs; `job` events add,
+On connect, Settings reloads health, devices, accounts, the sync, tags and jobs; `job` events add,
 update or drop a running job, `device_paired` and `device_revoked` reload the
 devices, and
 `accounts_changed` and `sync_changed` reload the accounts (the time of the last
-sync changes without an `accounts_changed`). `src/lib/accounts/removals.ts`
+sync changes without an `accounts_changed`); `sync_changed` reloads the sync too. `src/lib/accounts/removals.ts`
 follows a removal from the `job` events, and asks `GET /jobs/{id}` when it may
 have missed the end. A `resync` is
 already handled by the reader (it calls `onConnect`), so the page does not
