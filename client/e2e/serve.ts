@@ -18,10 +18,11 @@ import { fakeDevices } from './device-store';
 import {
 	conversationOf,
 	conversationPage,
-	groupedMails,
 	folders,
 	followedMails,
+	groupedMails,
 	inventedMails,
+	junkMails,
 	mailCounts,
 	mailPage,
 	mailSenders,
@@ -174,7 +175,7 @@ export async function serve(
 	 * `followed`: some mails are to reply, and two wait for a reply. `thread`: one has a
 	 * conversation, of which two are in the inbox when `'inbox'`. `mode`: active by default.
 	 * `codes`: two one-time codes have just been received. `suspended`: mails gone from the
-	 * first account wait for a confirmation.
+	 * first account wait for a confirmation. `junk`: a shop the user knows is in the junk.
 	 */
 	options: {
 		csp?: string;
@@ -183,6 +184,7 @@ export async function serve(
 		mode?: Schemas['ModeDto'];
 		codes?: boolean;
 		suspended?: boolean;
+		junk?: boolean;
 	} = {}
 ): Promise<{
 	url: string;
@@ -206,6 +208,7 @@ export async function serve(
 	if (followed) mails = followed;
 	if (options.thread === 'inbox') mails = groupedMails(mails);
 	else if (options.thread) mails = threadMails(mails);
+	if (options.junk) mails = junkMails(mails);
 	let mode = options.mode ?? 'active';
 	let failing = false;
 	const mark = (ids: number[], read: boolean) => {
@@ -269,6 +272,47 @@ export async function serve(
 			mail.id === id ? { ...mail, tag, sorted: tag !== null, is_phishing: flag } : mail
 		);
 		return { before: { tag: before, is_phishing } };
+	};
+	/** The domains trusted here, and the one that each job began to trust. */
+	const trusted = new Set<string>();
+	const began = new Map<number, string>();
+	const domainOf = (mail: (typeof mails)[number]) => mail.sender?.split('@')[1] ?? '';
+	const trust = (id: number, act: boolean): [number, unknown] => {
+		const mail = byId(id)!;
+		if (mail.sent || mail.is_phishing) {
+			const code = mail.sent ? 'mail_sent' : 'sender_not_verified';
+			return [409, { error: { code, message: 'invented' } }];
+		}
+		const pattern = domainOf(mail);
+		const others = mails.filter(
+			(one) =>
+				one.id !== id &&
+				one.location === 'junk' &&
+				domainOf(one) === pattern &&
+				!one.is_phishing &&
+				!one.spam_confirmed &&
+				!one.locked
+		);
+		const rescues_mail = mail.location === 'junk';
+		const known = trusted.has(pattern);
+		if (!act) {
+			return [
+				200,
+				{
+					pattern,
+					kind: 'domain',
+					trusted: known,
+					rescues_mail,
+					others: others.length
+				} satisfies Schemas['TrustSenderDto']
+			];
+		}
+		const job = 100 + moved.size;
+		if (!known) began.set(job, pattern);
+		trusted.add(pattern);
+		const answer = move([...(rescues_mail ? [id] : []), ...others.map((one) => one.id)], 'inbox');
+		publish({ type: 'mails_changed' });
+		return answer;
 	};
 	const archivable = (sender: string | null) =>
 		mails.filter((mail) => mail.sender === sender && mail.location === 'inbox' && !mail.locked);
@@ -470,6 +514,11 @@ export async function serve(
 				});
 				return;
 			}
+			const trusting = /^(GET|POST) \/api\/v1\/mails\/(\d+)\/trust-sender$/.exec(route);
+			if (trusting && byId(Number(trusting[2]))) {
+				json(response, ...trust(Number(trusting[2]), trusting[1] === 'POST'));
+				return;
+			}
 			const tagged = /^PUT \/api\/v1\/mails\/(\d+)\/tag$/.exec(route);
 			if (tagged) {
 				withBody(request, (body) => {
@@ -563,6 +612,8 @@ export async function serve(
 				// The places only: what was switched since stays.
 				const places = new Map(moved.get(Number(undo[1]))?.map((mail) => [mail.id, mail.location]));
 				mails = mails.map((mail) => ({ ...mail, location: places.get(mail.id) ?? mail.location }));
+				trusted.delete(began.get(Number(undo[1])) ?? '');
+				publish({ type: 'mails_changed' });
 				json(response, 202, { job_id: 100 });
 				return;
 			}

@@ -24,6 +24,8 @@
 		type MoveTarget,
 		type Place
 	} from '../../lib/moves/moves';
+	import type { TrustPreview } from '../../lib/moves/trust';
+	import TrustSender from '../../lib/moves/TrustSender.svelte';
 	import { openMail, withMail } from '../../lib/reader/address';
 	import { attachmentsApi } from '../../lib/reader/attachments-api';
 	import { createAttachments } from '../../lib/reader/attachments.svelte';
@@ -104,6 +106,7 @@
 		lockKey(mails: Lockable[]): void;
 		mute(id: number, muted: boolean): Promise<void>;
 		muteKey(mails: Pick<Mail, 'id' | 'muted'>[]): void;
+		trust(mail: Movable, preview: TrustPreview): Promise<void>;
 		names(): { accounts: Schemas['AccountDto'][]; tags: Schemas['TagDto'][] };
 	}>();
 
@@ -114,6 +117,7 @@
 	/** The list of tags of the open mail is open. */
 	let tagOpen = $state(false);
 	let historyOpen = $state(false);
+	let trustSender = $state<{ ask(mail: Movable): Promise<void> }>();
 	let pane = $state<HTMLElement>();
 	/** The subject of the open mail is to take the focus. */
 	let focus = $state(false);
@@ -365,6 +369,10 @@
 					onclose={close}
 					onmark={(read: boolean) => void list?.setRead(openId, read)}
 					onmove={move}
+					ontrust={() => {
+						const mail = opened();
+						if (mail) void trustSender?.ask(mail);
+					}}
 					onlock={lock}
 					onmute={(muted: boolean) => void list?.mute(openId, muted)}
 					bind:tagOpen
@@ -390,6 +398,11 @@
 					onhistory={() => (historyOpen = true)}
 					onopen={(id: number) => open({ id }, 'thread')}
 					onkey={readerKey}
+				/>
+				<TrustSender
+					bind:this={trustSender}
+					id={openId}
+					onaccept={(mail: Movable, preview: TrustPreview) => void list?.trust(mail, preview)}
 				/>
 				<HistoryDialog bind:open={historyOpen} id={openId} tags={names?.tags ?? []} />
 			{:else}
