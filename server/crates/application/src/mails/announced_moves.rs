@@ -32,8 +32,9 @@ impl MoveRepository for AnnouncedMoves {
         job: JobId,
         to: UserMove,
         mails: &[MailId],
+        trusted: Option<&TrustedPattern>,
     ) -> Result<Vec<(AccountId, MailId)>, RepositoryError> {
-        self.inner.create(job, to, mails).await
+        self.inner.create(job, to, mails, trusted).await
     }
 
     async fn archivable_from(&self, sender: &EmailAddress) -> Result<Vec<MailId>, RepositoryError> {
@@ -54,14 +55,6 @@ impl MoveRepository for AnnouncedMoves {
 
     async fn rescuable(&self, pattern: &TrustedPattern) -> Result<Vec<MailId>, RepositoryError> {
         self.inner.rescuable(pattern).await
-    }
-
-    async fn note_trusted(
-        &self,
-        job: JobId,
-        pattern: &TrustedPattern,
-    ) -> Result<(), RepositoryError> {
-        self.inner.note_trusted(job, pattern).await
     }
 
     async fn trusted_by(&self, job: JobId) -> Result<Option<String>, RepositoryError> {
@@ -149,7 +142,10 @@ mod tests {
             review: None,
             at: t0(),
         };
-        moves.create(job, UserMove::Archive, &[id]).await.unwrap();
+        moves
+            .create(job, UserMove::Archive, &[id], None)
+            .await
+            .unwrap();
         let subject = moves.begin(job, id, t0()).await.unwrap().unwrap();
         assert_eq!(waker.wakes(), 0);
         let origin = MoveOrigin {

@@ -5,7 +5,7 @@ use domain::{Actor, MailId, TrustedPattern, UserMove};
 use ports::RepositoryError;
 
 use super::MailJob;
-use super::move_mails::{MoveMails, Scope};
+use super::move_mails::{MoveMails, Scope, stop_trusting};
 use crate::Deps;
 use crate::senders::{AddTrustedSender, SenderUseCaseError, trusted_set};
 
@@ -70,7 +70,8 @@ impl TrustSender {
     /// [`rescuable`](ports::MoveRepository::rescuable) tells, but those
     /// locked by the time their turn comes. A sender already trusted is no
     /// error. The undo of the job stops trusting the sender, unless it was
-    /// trusted before.
+    /// trusted before. When the job cannot start, the sender is not trusted
+    /// either.
     pub async fn execute(&self, id: MailId, actor: &Actor) -> Result<MailJob, TrustSenderError> {
         let deps = &self.0;
         let plan = self.plan(id).await?;
@@ -84,14 +85,20 @@ impl TrustSender {
             even_locked: Some(id),
             junk_only: true,
         };
-        let job = MoveMails::new(deps.clone())
-            .run(&ids, UserMove::Inbox, actor, scope)
-            .await?;
-        if added {
-            // Before the answer: Undo may follow at once.
-            deps.moves.note_trusted(job.job_id, &plan.pattern).await?;
+        let trusted = added.then_some(&plan.pattern);
+        let moves = MoveMails::new(deps.clone());
+        let started = moves
+            .run(&ids, UserMove::Inbox, actor, scope, trusted)
+            .await;
+        if started.is_err() && added {
+            // Or asking again would find the sender trusted before, and its
+            // undo would leave it so.
+            let removed = stop_trusting(deps, actor, plan.pattern.as_str()).await;
+            if let Err(error) = removed {
+                tracing::warn!(%error, "a sender stays trusted without its job");
+            }
         }
-        Ok(job)
+        Ok(started?)
     }
 
     async fn plan(&self, id: MailId) -> Result<Plan, TrustSenderError> {
@@ -135,15 +142,23 @@ impl TrustSender {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use chrono::{DateTime, Utc};
     use domain::{
-        AuditAction, DeviceId, DeviceName, EmailAddress, JobId, JobStatus, Location, Review,
+        AuditAction, AuditEntry, DeviceId, DeviceName, EmailAddress, Event, JobId, JobStatus,
+        Location, Review,
     };
-    use ports::{JobRepository, MailProviderError};
+    use ports::{
+        JobRepository, MailProviderError, StoredPattern, TrustedSenderRepository,
+        TrustedSenderWriteError,
+    };
 
     use super::*;
-    use crate::mails::{FlagPhishing, MOVED, SKIPPED, UndoMove, UndoMoveError};
+    use crate::mails::{AnnouncedMoves, FlagPhishing, MOVED, SKIPPED, UndoMove, UndoMoveError};
     use crate::senders::RemoveTrustedSender;
     use crate::sync::account::tests::{Fixture, fixture, hours, row, seed, t0};
+    use crate::testing::RecordingWaker;
 
     fn actor() -> Actor {
         Actor::device(DeviceId::new(7), &DeviceName::new("Test phone").unwrap())
@@ -302,16 +317,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_mail_put_in_the_trash_from_a_webmail_stays_there() {
+    async fn a_mail_taken_out_of_the_junk_from_a_webmail_stays_where_it_is() {
         let f = fixture();
         let asked = junk(&f, "a").await;
-        junk(&f, "b").await;
-        f.provider.set_box_location("b", Location::Trash);
+        for (id, location) in [("b", Location::Trash), ("d", Location::Archive)] {
+            junk(&f, id).await;
+            f.provider.set_box_location(id, location);
+        }
         let back = junk(&f, "c").await;
         f.provider.set_box_location("c", Location::Inbox);
-        assert_eq!(trust(&f, asked).await.1, (2, 1, 0));
-        let b = f.provider.mail("b").unwrap();
-        assert_eq!(b.meta.location, Location::Trash);
+        assert_eq!(trust(&f, asked).await.1, (2, 2, 0));
+        for (id, location) in [("b", Location::Trash), ("d", Location::Archive)] {
+            assert_eq!(f.provider.mail(id).unwrap().meta.location, location);
+        }
         // Already there: the index learns it.
         assert_eq!(place(&f, back), Location::Inbox);
     }
@@ -368,12 +386,17 @@ mod tests {
 
     #[tokio::test]
     async fn undo_takes_the_mails_and_the_trust_back() {
-        let f = fixture();
+        let mut f = fixture();
+        // As in production.
+        let waker = Arc::new(RecordingWaker::new());
+        f.deps.moves = Arc::new(AnnouncedMoves::new(f.mails.clone(), waker));
         let asked = junk(&f, "a").await;
         let other = junk(&f, "b").await;
         let (job, _) = trust(&f, asked).await;
         assert_eq!(undo(&f, job).await, (2, 0, 0));
         assert!(trusted(&f).await.is_empty());
+        let told = |e: &Event| matches!(e, Event::TrustedSendersChanged);
+        assert_eq!(f.bus.events().iter().filter(|e| told(e)).count(), 2);
         for id in [asked, other] {
             assert_eq!(place(&f, id), Location::Junk);
             assert_eq!(row(&f, id).review, None);
@@ -387,8 +410,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn undo_works_with_no_mail_to_move_and_a_pattern_gone_since() {
-        let f = fixture();
+    async fn undo_works_with_no_mail_to_move_and_a_pattern_gone_or_configured_since() {
+        let mut f = fixture();
         let asked = from(&f, "a", Location::Inbox, "news@shop.test").await;
         let (job, moved) = trust(&f, asked).await;
         assert_eq!(moved, (0, 0, 0));
@@ -399,6 +422,102 @@ mod tests {
         let remove = RemoveTrustedSender::new(f.deps.clone());
         remove.execute(&actor(), "shop.test").await.unwrap();
         assert_eq!(undo(&f, job).await, (0, 0, 0));
+
+        let (job, _) = trust(&f, asked).await;
+        f.deps.trusted_config = [pat("shop.test")].into();
+        assert_eq!(undo(&f, job).await, (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_job_that_cannot_start_trusts_nobody_and_can_be_asked_again() {
+        let f = fixture();
+        let asked = junk(&f, "a").await;
+        f.jobs.fail_next_create();
+        let failed = TrustSender::new(f.deps.clone())
+            .execute(asked, &actor())
+            .await;
+        assert!(matches!(failed, Err(TrustSenderError::Repository(_))));
+        assert!(trusted(&f).await.is_empty());
+        assert_eq!(place(&f, asked), Location::Junk);
+        let (job, moved) = trust(&f, asked).await;
+        assert_eq!(moved, (1, 0, 0));
+        assert_eq!(undo(&f, job).await, (1, 0, 0));
+        assert!(trusted(&f).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_undo_that_cannot_stop_trusting_can_be_asked_again() {
+        let mut f = fixture();
+        let asked = junk(&f, "a").await;
+        let (job, _) = trust(&f, asked).await;
+        let real = f.deps.trusted_senders.clone();
+        f.deps.trusted_senders = Arc::new(CannotRemove);
+        let failed = UndoMove::new(f.deps.clone()).execute(job, &actor()).await;
+        assert!(matches!(failed, Err(UndoMoveError::Repository(_))));
+        f.deps.trusted_senders = real;
+        assert_eq!(undo(&f, job).await, (1, 0, 0));
+        assert!(trusted(&f).await.is_empty());
+        assert_eq!(place(&f, asked), Location::Junk);
+    }
+
+    struct CannotRemove;
+
+    #[async_trait::async_trait]
+    impl TrustedSenderRepository for CannotRemove {
+        async fn list(&self) -> Result<Vec<StoredPattern>, RepositoryError> {
+            Ok(Vec::new())
+        }
+
+        async fn insert(
+            &self,
+            _: &TrustedPattern,
+            _: DateTime<Utc>,
+            _: &AuditEntry,
+        ) -> Result<(), TrustedSenderWriteError> {
+            Ok(())
+        }
+
+        async fn delete(&self, _: &str, _: &AuditEntry) -> Result<bool, RepositoryError> {
+            Err(RepositoryError("invented".into()))
+        }
+    }
+
+    /// Another device adds the pattern after this one read the list.
+    struct AddedMeanwhile(Arc<dyn TrustedSenderRepository>);
+
+    #[async_trait::async_trait]
+    impl TrustedSenderRepository for AddedMeanwhile {
+        async fn list(&self) -> Result<Vec<StoredPattern>, RepositoryError> {
+            Ok(Vec::new())
+        }
+
+        async fn insert(
+            &self,
+            _: &TrustedPattern,
+            _: DateTime<Utc>,
+            _: &AuditEntry,
+        ) -> Result<(), TrustedSenderWriteError> {
+            Err(TrustedSenderWriteError::Exists)
+        }
+
+        async fn delete(&self, raw: &str, audit: &AuditEntry) -> Result<bool, RepositoryError> {
+            self.0.delete(raw, audit).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pattern_added_meanwhile_is_no_error_and_outlives_undo() {
+        let mut f = fixture();
+        let add = AddTrustedSender::new(f.deps.clone());
+        add.execute(&actor(), "shop.test").await.unwrap();
+        let real = f.deps.trusted_senders.clone();
+        f.deps.trusted_senders = Arc::new(AddedMeanwhile(real.clone()));
+        let asked = junk(&f, "a").await;
+        let (job, moved) = trust(&f, asked).await;
+        assert_eq!(moved, (1, 0, 0));
+        assert_eq!(undo(&f, job).await, (1, 0, 0));
+        f.deps.trusted_senders = real;
+        assert_eq!(trusted(&f).await, ["shop.test"]);
     }
 
     #[tokio::test]

@@ -132,11 +132,13 @@ impl MoveRepository for Store {
         job: JobId,
         to: UserMove,
         mails: &[MailId],
+        trusted: Option<&TrustedPattern>,
     ) -> Result<Vec<(AccountId, MailId)>, RepositoryError> {
         let mut tx = self.write().begin().await.map_err(fail)?;
-        sqlx::query("INSERT INTO move_jobs (job_id, target) VALUES (?, ?)")
+        sqlx::query("INSERT INTO move_jobs (job_id, target, trusted) VALUES (?, ?, ?)")
             .bind(job.get())
             .bind(to.code())
+            .bind(trusted.map(TrustedPattern::as_str))
             .execute(&mut *tx)
             .await
             .map_err(fail)?;
@@ -229,27 +231,14 @@ impl MoveRepository for Store {
         Ok(ids)
     }
 
-    async fn note_trusted(
-        &self,
-        job: JobId,
-        pattern: &TrustedPattern,
-    ) -> Result<(), RepositoryError> {
-        sqlx::query("UPDATE move_jobs SET trusted = ? WHERE job_id = ?")
-            .bind(pattern.as_str())
-            .bind(job.get())
-            .execute(self.write())
-            .await
-            .map_err(fail)?;
-        Ok(())
-    }
-
     async fn trusted_by(&self, job: JobId) -> Result<Option<String>, RepositoryError> {
-        let pattern: Option<Option<String>> =
-            sqlx::query_scalar("SELECT trusted FROM move_jobs WHERE job_id = ?")
-                .bind(job.get())
-                .fetch_optional(self.read())
-                .await
-                .map_err(fail)?;
+        let pattern: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT trusted FROM move_jobs WHERE job_id = ? AND undone_at IS NULL",
+        )
+        .bind(job.get())
+        .fetch_optional(self.read())
+        .await
+        .map_err(fail)?;
         Ok(pattern.flatten())
     }
 
@@ -528,7 +517,7 @@ mod tests {
             .unwrap();
         let job = job_of_moves(&store).await;
         let asked = [id, MailId::new(999)];
-        let mails = MoveRepository::create(&store, job, UserMove::Trash, &asked);
+        let mails = MoveRepository::create(&store, job, UserMove::Trash, &asked, None);
         assert_eq!(mails.await.unwrap(), [(AccountId::new(1), id)]);
 
         let taken = store.begin(job, id, t0()).await.unwrap().unwrap();
@@ -588,7 +577,7 @@ mod tests {
         store.undone(job, id, back, entry(id)).await.unwrap();
         assert_eq!(audited(&store).await, 2);
         let next = job_of_moves(&store).await;
-        MoveRepository::create(&store, next, UserMove::Junk, &[id])
+        MoveRepository::create(&store, next, UserMove::Junk, &[id], None)
             .await
             .unwrap();
         let now = store.begin(next, id, t0()).await.unwrap().unwrap();
@@ -609,7 +598,7 @@ mod tests {
             panic!("five mails");
         };
         let job = job_of_moves(&store).await;
-        MoveRepository::create(&store, job, UserMove::Archive, &ids)
+        MoveRepository::create(&store, job, UserMove::Archive, &ids, None)
             .await
             .unwrap();
         for id in [moved, moving, skipped, failed] {
@@ -763,19 +752,20 @@ mod tests {
     #[tokio::test]
     async fn a_job_keeps_the_pattern_it_began_to_trust() {
         let (store, _dir) = open().await;
+        let pattern = TrustedPattern::parse("shop.test").unwrap();
         let plain = job_of_moves(&store).await;
         let trusting = job_of_moves(&store).await;
-        for job in [plain, trusting] {
-            MoveRepository::create(&store, job, UserMove::Inbox, &[])
+        for (job, trusted) in [(plain, None), (trusting, Some(&pattern))] {
+            MoveRepository::create(&store, job, UserMove::Inbox, &[], trusted)
                 .await
                 .unwrap();
         }
-        let pattern = TrustedPattern::parse("shop.test").unwrap();
-        store.note_trusted(trusting, &pattern).await.unwrap();
         let of = async |job| store.trusted_by(job).await.unwrap();
         assert_eq!(of(trusting).await.as_deref(), Some("shop.test"));
         assert_eq!(of(plain).await, None);
         assert_eq!(of(JobId::new(999)).await, None);
+        store.open_undo(trusting, t0()).await.unwrap();
+        assert_eq!(of(trusting).await, None);
         store.close().await;
     }
 
@@ -784,7 +774,7 @@ mod tests {
         let (store, _dir) = open().await;
         let id = insert(&store, new_mail(1, "m1", Location::Inbox)).await;
         let job = job_of_moves(&store).await;
-        MoveRepository::create(&store, job, UserMove::Archive, &[id])
+        MoveRepository::create(&store, job, UserMove::Archive, &[id], None)
             .await
             .unwrap();
         store.begin(job, id, t0()).await.unwrap();
@@ -816,7 +806,7 @@ mod tests {
         let (store, _dir) = open().await;
         let id = insert(&store, new_mail(1, "m1", Location::Inbox)).await;
         let job = job_of_moves(&store).await;
-        MoveRepository::create(&store, job, UserMove::Archive, &[id])
+        MoveRepository::create(&store, job, UserMove::Archive, &[id], None)
             .await
             .unwrap();
         store.begin(job, id, t0()).await.unwrap();
@@ -862,7 +852,7 @@ mod tests {
         let a = insert(&store, new_mail(1, "a", Location::Inbox)).await;
         let b = insert(&store, new_mail(2, "b", Location::Inbox)).await;
         let job = job_of_moves(&store).await;
-        MoveRepository::create(&store, job, UserMove::Archive, &[a, b])
+        MoveRepository::create(&store, job, UserMove::Archive, &[a, b], None)
             .await
             .unwrap();
         let count = async || -> i64 {

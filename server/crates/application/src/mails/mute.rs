@@ -79,7 +79,7 @@ impl MuteConversation {
         }
         let moves = MoveMails::new(deps.clone());
         let job = moves
-            .run(&mails, UserMove::Archive, actor, Scope::UNLOCKED)
+            .run(&mails, UserMove::Archive, actor, Scope::UNLOCKED, None)
             .await?;
         Ok(Archiving {
             mails,

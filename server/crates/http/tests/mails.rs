@@ -1311,6 +1311,17 @@ async fn trusting_a_sender_says_what_it_does_then_does_it() {
         now.location = junk.clone();
     });
     provider.set_box_location("m1", junk.clone());
+    // Another one of that sender.
+    let second = domain::ProviderMailId::new("m2").unwrap();
+    let mut fetched = provider.mail("m1").unwrap();
+    fetched.meta.provider_id = second.clone();
+    provider.insert(fetched);
+    let (_, mut other, _) = h.mails.rows().remove(0);
+    other.meta.provider_id = second;
+    other.meta.location = junk.clone();
+    ports::MailRepository::insert(&*h.mails, other, None)
+        .await
+        .unwrap();
     let uri = format!("{MAILS}/{}/trust-sender", id.get());
     let preview = async || json(send_auth(&h.router, "GET", &uri, &token).await).await;
     let mut expected = json!({
@@ -1318,17 +1329,18 @@ async fn trusting_a_sender_says_what_it_does_then_does_it() {
         "kind": "domain",
         "trusted": false,
         "rescues_mail": true,
-        "others": 0,
+        "others": 1,
     });
     assert_eq!(preview().await, expected);
 
     let job = job_of(send_auth(&h.router, "POST", &uri, &token).await).await;
     let answer = ended(&h, &token, job).await;
     assert_eq!(answer["kind"], "mails_move");
-    assert_eq!(answer["counters"], json!({"moved": 1}));
+    assert_eq!(answer["counters"], json!({"moved": 2}));
     assert_eq!(h.mails.now(id).unwrap().location, Location::Inbox);
     expected["trusted"] = json!(true);
     expected["rescues_mail"] = json!(false);
+    expected["others"] = json!(0);
     assert_eq!(preview().await, expected);
 
     let undo = format!("{MAILS}/moves/{job}/undo");

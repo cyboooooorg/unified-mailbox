@@ -77,12 +77,14 @@ pub enum UndoOpened {
 #[async_trait]
 pub trait MoveRepository: Send + Sync {
     /// Stores the mails `job` is to move, waiting; an unknown id is left
-    /// out. Returns those stored, by account then id.
+    /// out. `trusted` is the pattern the job began to trust, kept for its
+    /// undo. Returns those stored, by account then id.
     async fn create(
         &self,
         job: JobId,
         to: UserMove,
         mails: &[MailId],
+        trusted: Option<&TrustedPattern>,
     ) -> Result<Vec<(AccountId, MailId)>, RepositoryError>;
 
     /// The mails of `sender` that "archive all" takes: in the inbox of any
@@ -106,14 +108,8 @@ pub trait MoveRepository: Send + Sync {
     /// by the user.
     async fn rescuable(&self, pattern: &TrustedPattern) -> Result<Vec<MailId>, RepositoryError>;
 
-    /// Keeps with `job`, already created, the pattern it began to trust.
-    async fn note_trusted(
-        &self,
-        job: JobId,
-        pattern: &TrustedPattern,
-    ) -> Result<(), RepositoryError>;
-
-    /// The stored text of the pattern `job` began to trust, if any.
+    /// The stored text of the pattern `job` began to trust, if any. `None`
+    /// once the job is undone.
     async fn trusted_by(&self, job: JobId) -> Result<Option<String>, RepositoryError>;
 
     /// Takes a waiting mail to move it. In the same write, the move

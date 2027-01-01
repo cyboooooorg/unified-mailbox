@@ -51,14 +51,15 @@ Two pull requests: the server, then the screen.
   in the inbox counts as moved, as for any move.
 - A failure leaves that mail where it is, and the others go on.
 - Applies in dry-run (`ActionOrigin::TrustSender`): the user asked for it.
-- The pattern is stored first. If the job cannot start, asking again is safe.
+- The pattern is stored first. If the job cannot start, it is removed again:
+  a second try then starts afresh, its undo included.
 
 Later mails need nothing more: `decide` reads the patterns for each mail.
 
 ## Undo
 
 `POST /mails/moves/{job_id}/undo` also removes the pattern, when that job
-added it, before the mails go back. A pattern trusted before stays. One
+added it, before the mails go back: if that fails, Undo can be asked again. A pattern trusted before stays. One
 removed by hand meanwhile is no error. The job remembers the pattern
 (`move_jobs.trusted`), so a client needs one call and cannot stop halfway.
 

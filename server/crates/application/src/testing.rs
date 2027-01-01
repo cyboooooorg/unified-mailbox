@@ -4109,6 +4109,7 @@ impl ports::MoveRepository for InMemoryMails {
         job: domain::JobId,
         to: domain::UserMove,
         mails: &[MailId],
+        trusted: Option<&TrustedPattern>,
     ) -> Result<Vec<(AccountId, MailId)>, RepositoryError> {
         let mut state = self.0.lock().unwrap();
         if let Some(error) = state.fail_next.take() {
@@ -4118,7 +4119,7 @@ impl ports::MoveRepository for InMemoryMails {
         let row = MoveJobRow {
             to,
             undone: false,
-            trusted: None,
+            trusted: trusted.map(|pattern| pattern.as_str().to_owned()),
             mails: stored
                 .iter()
                 .map(|(_, id)| (id.get(), ("waiting", None)))
@@ -4169,24 +4170,10 @@ impl ports::MoveRepository for InMemoryMails {
         Ok(rows.map(|(id, _, _)| *id).collect())
     }
 
-    async fn note_trusted(
-        &self,
-        job: domain::JobId,
-        pattern: &TrustedPattern,
-    ) -> Result<(), RepositoryError> {
-        let mut state = self.0.lock().unwrap();
-        if let Some(row) = state.move_jobs.get_mut(&job) {
-            row.trusted = Some(pattern.as_str().to_owned());
-        }
-        Ok(())
-    }
-
     async fn trusted_by(&self, job: domain::JobId) -> Result<Option<String>, RepositoryError> {
         let state = self.0.lock().unwrap();
-        Ok(state
-            .move_jobs
-            .get(&job)
-            .and_then(|row| row.trusted.clone()))
+        let row = state.move_jobs.get(&job).filter(|row| !row.undone);
+        Ok(row.and_then(|row| row.trusted.clone()))
     }
 
     async fn archivable_from(

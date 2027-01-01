@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use domain::{
     AccountId, Actor, AuditAction, AuditEntry, EmailAddress, JobId, JobKind, Location, MailId,
-    Move, ProviderKind, ProviderMailId, Resource, Review, UserMove,
+    Move, ProviderKind, ProviderMailId, Resource, Review, TrustedPattern, UserMove,
 };
 use ports::{
     MailProvider, MoveDone, MoveMissed, MoveOrigin, MoveSubject, RepositoryError, UndoOpened,
@@ -54,15 +54,17 @@ impl MoveMails {
         to: UserMove,
         actor: &Actor,
     ) -> Result<MailJob, RepositoryError> {
-        self.run(ids, to, actor, Scope::default()).await
+        self.run(ids, to, actor, Scope::default(), None).await
     }
 
+    /// `trusted`: what the undo of the job stops trusting.
     pub(super) async fn run(
         &self,
         ids: &[MailId],
         to: UserMove,
         actor: &Actor,
         scope: Scope,
+        trusted: Option<&TrustedPattern>,
     ) -> Result<MailJob, RepositoryError> {
         let deps = self.0.clone();
         let mut seen = HashSet::new();
@@ -70,7 +72,7 @@ impl MoveMails {
         let handle = start(&deps, MOVE_JOB, ids.len()).await?;
         let job = handle.id();
         // Before the answer: Undo may follow at once.
-        let mails = match deps.moves.create(job, to, &ids).await {
+        let mails = match deps.moves.create(job, to, &ids, trusted).await {
             Ok(mails) => mails,
             Err(error) => {
                 handle.run(|_| async { Err(storage_error()) }).await;
@@ -136,7 +138,7 @@ impl ArchiveSender {
     ) -> Result<MailJob, RepositoryError> {
         let ids = self.0.moves.archivable_from(sender).await?;
         MoveMails::new(self.0.clone())
-            .run(&ids, UserMove::Archive, actor, Scope::UNLOCKED)
+            .run(&ids, UserMove::Archive, actor, Scope::UNLOCKED, None)
             .await
     }
 }
@@ -165,14 +167,15 @@ impl UndoMove {
     /// sender the job began to trust is trusted no more.
     pub async fn execute(&self, moved: JobId, actor: &Actor) -> Result<MailJob, UndoMoveError> {
         let deps = self.0.clone();
+        // First: opening the undo works once, and this can be asked again.
+        if let Some(pattern) = deps.moves.trusted_by(moved).await? {
+            stop_trusting(&deps, actor, &pattern).await?;
+        }
         let mails = match deps.moves.open_undo(moved, deps.clock.now()).await? {
             UndoOpened::Unknown => return Err(UndoMoveError::NotFound),
             UndoOpened::AlreadyUndone => return Err(UndoMoveError::AlreadyUndone),
             UndoOpened::Opened(mails) => mails,
         };
-        if let Some(pattern) = deps.moves.trusted_by(moved).await? {
-            stop_trusting(&deps, actor, &pattern).await?;
-        }
         let handle = start(&deps, UNDO_MOVE_JOB, mails.len()).await?;
         let actor = actor.clone();
         Ok(spawnable(handle, async move |progress: Arc<Progress>| {
@@ -189,7 +192,11 @@ impl UndoMove {
 }
 
 /// The user may have removed the pattern by hand, or configured it, since.
-async fn stop_trusting(deps: &Deps, actor: &Actor, pattern: &str) -> Result<(), RepositoryError> {
+pub(super) async fn stop_trusting(
+    deps: &Deps,
+    actor: &Actor,
+    pattern: &str,
+) -> Result<(), RepositoryError> {
     let remove = RemoveTrustedSender::new(deps.clone());
     match remove.execute(actor, pattern).await {
         Err(SenderUseCaseError::Repository(error)) => Err(error),
@@ -1032,7 +1039,10 @@ mod tests {
             assert!((&mut pass).now_or_never().is_none());
             let job = f.jobs.create(new_job()).await.unwrap().id;
             let moves = &f.deps.moves;
-            moves.create(job, UserMove::Archive, &[id]).await.unwrap();
+            moves
+                .create(job, UserMove::Archive, &[id], None)
+                .await
+                .unwrap();
             let subject = moves.begin(job, id, t0()).await.unwrap().unwrap();
             let origin = MoveOrigin {
                 location: Location::Inbox,

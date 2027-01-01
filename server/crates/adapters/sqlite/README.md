@@ -100,6 +100,7 @@ environment variable.
   and the resync state still hold for mails deleted before it. A later
   rebuild of `mails` keeps `AUTOINCREMENT` and its row of `sqlite_sequence`
   (renaming the new table keeps only the highest id copied).
+- 0038 adds `move_jobs.trusted` (see Moves), NULL for the jobs already stored.
 - `build.rs` makes cargo rebuild the crate when a migration file is
   added, since `sqlx::migrate!` does not watch the directory on stable.
 
@@ -306,8 +307,9 @@ environment variable.
 ## Moves
 
 - `impl MoveRepository for Store`: what the user moved by hand, for Undo.
-  `move_jobs` has a row per job (target, `undone_at`), `mail_moves` one per
-  mail (state, and where it was with its former review). They are deleted
+  `move_jobs` has a row per job (target, `undone_at`, and `trusted`, the
+  pattern the job began to trust, which its undo removes), `mail_moves` one
+  per mail (state, and where it was with its former review). They are deleted
   with their job or their mail.
 - States: `waiting`, `moving`, then `moved`, `skipped` or `failed`; an undo
   turns `moved` into `undone` and `waiting` into `dropped`. A row still
