@@ -1372,6 +1372,23 @@ describe('grouped by conversation', () => {
 		await expect.element(row(0)).toHaveAttribute('aria-current', 'true');
 	});
 
+	it('moves only the mail on its way from the reader, then opens the next of its row', async () => {
+		await grouped();
+		let arrive!: () => void;
+		const there = new Promise<void>((done) => (arrive = done));
+		mocks.goto.mockImplementation(async (...asked: Parameters<typeof app.navigate>) => {
+			await there;
+			await app.navigate(...asked);
+		});
+		await row(0).click();
+		(document.activeElement as HTMLElement).blur();
+		await userEvent.keyboard('e');
+		expect(moves()).toEqual([{ ids: [1000], to: 'archive' }]);
+		arrive();
+		await vi.waitFor(() => expect(app.page.url.search).toContain('mail=999'));
+		expect(ids().slice(0, 2)).toEqual([999, 996]);
+	});
+
 	it('marks the row of any of its mails as the open one, and goes on from it', async () => {
 		await grouped('?mail=998');
 		await expect.element(row(0)).toHaveAttribute('aria-current', 'true');

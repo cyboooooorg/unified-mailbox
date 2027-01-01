@@ -1060,7 +1060,8 @@ describe('opening a mail', () => {
 		async function arriveAll() {
 			while (waiting.length > 0) {
 				arrive();
-				await new Promise((done) => setTimeout(done));
+				// The next one is asked for once this one shows.
+				await new Promise((done) => setTimeout(done, 50));
 			}
 		}
 
@@ -1155,6 +1156,191 @@ describe('opening a mail', () => {
 			await arriveAll();
 			expect(mocks.goto).toHaveBeenCalledTimes(1);
 			expect(address()).toBe('?is=unread');
+		});
+
+		/** The mails sent to the archive, in order. */
+		const archived = () =>
+			(mocks.post.mock.calls as [string, { body: { ids: number[]; to: string } }][])
+				.filter(([path, { body }]) => path === '/api/v1/mails/move' && body.to === 'archive')
+				.map(([, { body }]) => body.ids);
+		/** Keys that reach the open mail, wherever the focus went. */
+		const inMail = async (...keys: string[]) => {
+			for (const key of keys) {
+				subject()
+					.element()
+					.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+				// Two presses are never of the same instant.
+				await new Promise((done) => setTimeout(done));
+			}
+		};
+
+		it.each([
+			['the list', 'je', [[999]], '?mail=998'],
+			['the list', 'ee', [[1000], [999]], '?mail=998'],
+			['the open mail', 'je', [[999]], '?mail=998'],
+			['the open mail', 'ee', [[1000], [999]], '?mail=998']
+		] as const)('from %s, %s moves the mail asked for, then opens the next', async (...asked) => {
+			const [from, keys, ids, end] = asked;
+			await reading();
+			await row(0).click();
+			await expect
+				.element(subject())
+				.toHaveTextContent('Visite de mardi : confirmez avant ce soir');
+			slowly();
+			if (from === 'the list') await userEvent.keyboard(keys);
+			else await inMail(...keys);
+			await vi.waitFor(() => expect(archived()).toEqual(ids));
+			await arriveAll();
+			expect(address()).toBe(end);
+			await vi.waitFor(() => expect(rows()[focused()]?.dataset.id).toBe('998'));
+		});
+
+		it('leaves the open mail there when its button is pressed', async () => {
+			await reading();
+			await row(0).click();
+			await expect
+				.element(subject())
+				.toHaveTextContent('Visite de mardi : confirmez avant ce soir');
+			slowly();
+			await userEvent.keyboard('jj');
+			await browser.getByRole('region').last().getByRole('button', { name: 'Archive' }).click();
+			await vi.waitFor(() => expect(archived()).toEqual([[1000]]));
+			await arriveAll();
+			// The mail asked for opens all the same.
+			expect(address()).toBe('?mail=998');
+		});
+
+		it('marks the mail asked for, not the one it leaves', async () => {
+			await reading();
+			await row(0).click();
+			await expect
+				.element(subject())
+				.toHaveTextContent('Visite de mardi : confirmez avant ce soir');
+			slowly();
+			await inMail('j', 'u');
+			const marked = () =>
+				mocks.put.mock.calls.map(
+					([, asked]) => (asked as { params: { path: { id: number } } }).params.path.id
+				);
+			await vi.waitFor(() => expect(marked()).toEqual([999]));
+			await arriveAll();
+		});
+
+		it('opens no list of tags for the mail it leaves', async () => {
+			await reading();
+			await row(0).click();
+			await expect
+				.element(subject())
+				.toHaveTextContent('Visite de mardi : confirmez avant ce soir');
+			slowly();
+			// Come back to, it is loaded again all the same.
+			await inMail('j', 'l', 'k', 'l');
+			await new Promise((done) => setTimeout(done, 100));
+			expect(browser.getByRole('menuitemradio').elements()).toHaveLength(0);
+			await arriveAll();
+			await expect
+				.element(subject())
+				.toHaveTextContent('Visite de mardi : confirmez avant ce soir');
+			expect(address()).toBe('?mail=1000');
+			await vi.waitFor(async () => {
+				await inMail('l');
+				expect(browser.getByRole('menuitemradio').elements()).not.toHaveLength(0);
+			});
+		});
+
+		it('keeps the mail asked for in the list when a key takes it out of the filter', async () => {
+			await reading('?is=unread');
+			const next = rows()[2].dataset.id;
+			await row(0).click();
+			slowly();
+			await userEvent.keyboard('ju');
+			await vi.waitFor(() => expect(mocks.put).toHaveBeenCalledTimes(1));
+			await new Promise((done) => setTimeout(done, 50));
+			expect(rows()[focused()].dataset.id).toBe('999');
+			await userEvent.keyboard('e');
+			await vi.waitFor(() => expect(archived()).toEqual([[999]]));
+			await arriveAll();
+			expect(address()).toBe(`?is=unread&mail=${next}`);
+		});
+
+		it('sends the key that follows a selection to the mail it opens', async () => {
+			await reading();
+			const ids = rows().map((one) => Number(one.dataset.id));
+			await row(2).click();
+			await expect.element(row(2)).toHaveAttribute('aria-current', 'true');
+			await userEvent.keyboard('x');
+			await row(0).click();
+			slowly();
+			await userEvent.keyboard('e');
+			await vi.waitFor(() => expect(archived()).toEqual([[ids[0], ids[2]]]));
+			await vi.waitFor(() => expect(rows()[focused()]?.dataset.id).toBe(String(ids[3])));
+			await userEvent.keyboard('e');
+			await vi.waitFor(() => expect(archived()[1]).toEqual([ids[3]]));
+			await arriveAll();
+			expect(address()).toBe(`?mail=${ids[4]}`);
+		});
+
+		it('closes on a phone the mail archived before it is there', async () => {
+			await browser.viewport(390, 800);
+			await open();
+			slowly();
+			await row(0).click();
+			(row(0).element() as HTMLElement).focus();
+			await userEvent.keyboard('e');
+			await vi.waitFor(() => expect(archived()).toEqual([[1000]]));
+			await arriveAll();
+			await vi.waitFor(() => expect(address()).toBe(''));
+			expect(goBack).toHaveBeenCalledTimes(1);
+		});
+
+		it('closes all the same when j follows Escape', async () => {
+			await reading();
+			slowly();
+			await row(0).click();
+			await userEvent.keyboard('{Escape}j');
+			await arriveAll();
+			await vi.waitFor(() => expect(address()).toBe(''));
+			await vi.waitFor(() => expect(focused()).toBe(1));
+		});
+
+		it('leaves the focus in the search opened after Escape', async () => {
+			await reading();
+			slowly();
+			await row(0).click();
+			await userEvent.keyboard('{Escape}/');
+			await arriveAll();
+			await vi.waitFor(() => expect(address()).toBe(''));
+			await new Promise((done) => setTimeout(done, 50));
+			await userEvent.keyboard('e');
+			expect(document.activeElement).toBeInstanceOf(HTMLInputElement);
+			expect(archived()).toEqual([]);
+		});
+
+		it.each(['the list', 'nothing'])(
+			'takes Escape right after the first click, the focus on %s',
+			async (where) => {
+				await reading();
+				slowly();
+				await row(1).click();
+				if (where === 'nothing') (document.activeElement as HTMLElement).blur();
+				await userEvent.keyboard('{Escape}');
+				await arriveAll();
+				await vi.waitFor(() => expect(address()).toBe(''));
+				expect(goBack).toHaveBeenCalledTimes(1);
+				await vi.waitFor(() => expect(focused()).toBe(1));
+			}
+		);
+
+		it('opens the mail clicked after an Escape', async () => {
+			await reading();
+			slowly();
+			await row(0).click();
+			await userEvent.keyboard('{Escape}');
+			await row(2).click();
+			await arriveAll();
+			await new Promise((done) => setTimeout(done, 50));
+			expect(address()).toBe('?mail=998');
+			expect(goBack).not.toHaveBeenCalled();
 		});
 	});
 
