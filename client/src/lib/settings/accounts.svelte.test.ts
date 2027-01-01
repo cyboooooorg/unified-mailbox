@@ -15,10 +15,11 @@ const mocks = vi.hoisted(() => ({
 	goto: vi.fn(),
 	leave: vi.fn(),
 	post: vi.fn(),
-	del: vi.fn()
+	del: vi.fn(),
+	put: vi.fn()
 }));
 vi.mock('$app/navigation', () => ({ goto: mocks.goto }));
-vi.mock('../api/app', () => ({ api: { POST: mocks.post, DELETE: mocks.del } }));
+vi.mock('../api/app', () => ({ api: { POST: mocks.post, DELETE: mocks.del, PUT: mocks.put } }));
 vi.mock('../accounts/leave', () => ({ leave: mocks.leave }));
 
 const EMAIL = 'ann@example.com';
@@ -63,18 +64,22 @@ async function show(
 	{
 		connectable = ['gmail', 'imap', 'outlook'] as Schemas['ProviderDto'][],
 		removals = [] as Removal[],
-		failed = false
+		failed = false,
+		jobs = [] as Schemas['JobDto'][]
 	} = {}
 ) {
 	const onremove = vi.fn();
 	const ondismiss = vi.fn();
+	const onhistory = vi.fn<() => void>();
 	const screen = await render(AccountsSection, {
 		accounts: { data: { accounts, connectable }, failed },
+		jobs,
 		removals,
 		onremove,
-		ondismiss
+		ondismiss,
+		onhistory
 	});
-	return { screen, onremove, ondismiss };
+	return { screen, onremove, ondismiss, onhistory };
 }
 
 type Screen = Awaited<ReturnType<typeof show>>['screen'];
@@ -88,9 +93,11 @@ describe('the list', () => {
 	it('says that it loads, that there is no account, or that the server fails', async () => {
 		const screen = await render(AccountsSection, {
 			accounts: { data: null, failed: false },
+			jobs: [],
 			removals: [],
 			onremove: () => {},
-			ondismiss: () => {}
+			ondismiss: () => {},
+			onhistory: () => {}
 		});
 		await expect.element(screen.getByText('Loading…')).toBeVisible();
 		await screen.rerender({ accounts: { data: null, failed: true } });
@@ -359,5 +366,159 @@ describe('removing', () => {
 		await expect.element(row('An account')).toMatchTextContent('Removing: 1,200 of 5,400');
 		await expect.element(row('bob@example.com')).toMatchTextContent(/when the server restarts/);
 		await expect.element(screen.getByText('No account is connected yet.')).not.toBeInTheDocument();
+	});
+});
+
+describe('the import of the history', () => {
+	const accepted = { data: account(), response: { status: 200 } };
+	const box = (screen: Screen, email = EMAIL) =>
+		screen
+			.getByRole('group', { name: email })
+			.getByRole('checkbox', { name: 'Import the history' });
+	const loaded = (...accounts: Account[]) => ({
+		accounts: { data: { accounts, connectable: [] }, failed: false }
+	});
+
+	it.each([
+		['on', false, true],
+		['off', true, false]
+	])('is turned %s for its account only', async (_, before, enabled) => {
+		mocks.put.mockResolvedValue(accepted);
+		const other = account({ id: 4, email: 'bob@example.com', history_enabled: before });
+		const { screen, onhistory } = await show([account(), other]);
+		onhistory.mockImplementation(
+			() => void screen.rerender(loaded(account(), { ...other, history_enabled: enabled }))
+		);
+		await box(screen, 'bob@example.com').click();
+		await vi.waitFor(() => expect(onhistory).toHaveBeenCalledOnce());
+		expect(mocks.put.mock.calls).toEqual([
+			['/api/v1/accounts/{id}/history', { params: { path: { id: 4 } }, body: { enabled } }]
+		]);
+		const expected = expect.element(box(screen, 'bob@example.com'));
+		if (enabled) await expected.toBeChecked();
+		else await expected.not.toBeChecked();
+		await expect.element(box(screen)).not.toBeChecked();
+	});
+
+	it.each([
+		['refused', () => mocks.put.mockResolvedValueOnce(refused('invented', 500))],
+		['cut', () => mocks.put.mockRejectedValueOnce(new TypeError('Failed to fetch'))]
+	])('goes back when the change is %s, and can be tried again', async (_, fail) => {
+		fail();
+		mocks.put.mockResolvedValue(accepted);
+		const { screen, onhistory } = await show([account()]);
+		await box(screen).click();
+		await expect.element(screen.getByRole('alert')).toBeVisible();
+		await expect.element(box(screen)).not.toBeChecked();
+		expect(onhistory).not.toHaveBeenCalled();
+		await box(screen).click();
+		await expect.element(screen.getByRole('alert')).not.toBeInTheDocument();
+		expect(onhistory).toHaveBeenCalledOnce();
+	});
+
+	it('loads the accounts again when this one is gone, without an error', async () => {
+		mocks.put.mockResolvedValue(refused('not_found', 404));
+		const { screen, onhistory } = await show([account()]);
+		await box(screen).click();
+		await vi.waitFor(() => expect(onhistory).toHaveBeenCalledOnce());
+		await expect.element(screen.getByRole('alert')).not.toBeInTheDocument();
+	});
+
+	it('stays as pressed until the accounts come, then follows them', async () => {
+		mocks.put.mockResolvedValue(accepted);
+		const { screen, onhistory } = await show([account()]);
+		await box(screen).click();
+		await vi.waitFor(() => expect(onhistory).toHaveBeenCalledOnce());
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		await expect.element(box(screen)).toBeChecked();
+		// Another device turned it off meanwhile.
+		await screen.rerender(loaded(account()));
+		await expect.element(box(screen)).not.toBeChecked();
+	});
+
+	it('stays as pressed when the accounts come before the answer', async () => {
+		mocks.put.mockImplementation(() => new Promise(() => {}));
+		const { screen } = await show([account()]);
+		await box(screen).click();
+		await screen.rerender(loaded(account({ last_error: 'mails_failed' })));
+		await expect.element(screen.getByText(/Some mails could not be processed/)).toBeVisible();
+		await expect.element(box(screen)).toBeChecked();
+	});
+
+	it('is sent for a second account while the first one waits', async () => {
+		mocks.put.mockImplementation(() => new Promise(() => {}));
+		const other = account({ id: 4, email: 'bob@example.com' });
+		const { screen } = await show([account(), other]);
+		await box(screen).click();
+		await box(screen, 'bob@example.com').click();
+		expect(mocks.put).toHaveBeenCalledTimes(2);
+		await expect.element(box(screen)).toBeChecked();
+	});
+
+	it('waits for the import of another account', async () => {
+		const history = account().history;
+		const next_run_at = '2026-01-05T09:00:00Z';
+		const { screen } = await show([
+			account({ history_enabled: true, history: { ...history, running: true, job_id: 9 } }),
+			account({
+				id: 4,
+				email: 'bob@example.com',
+				history_enabled: true,
+				history: { ...history, next_run_at }
+			})
+		]);
+		const row = screen.getByRole('group', { name: 'bob@example.com' });
+		await expect.element(row.getByText(/^The import waits for the end/)).toBeVisible();
+	});
+
+	it('sends the last of two quick presses, after the first', async () => {
+		const answers: ((given: unknown) => void)[] = [];
+		mocks.put.mockImplementation(() => new Promise((resolve) => answers.push(resolve)));
+		const { screen } = await show([account()]);
+		await box(screen).click();
+		await expect.element(box(screen)).toBeChecked();
+		await box(screen).click();
+		await expect.element(box(screen)).not.toBeChecked();
+		expect(answers).toHaveLength(1);
+		answers[0](accepted);
+		await vi.waitFor(() => expect(answers).toHaveLength(2));
+		answers[1](accepted);
+		expect(mocks.put.mock.calls.map((call: unknown[]) => call[1])).toEqual([
+			{ params: { path: { id: 3 } }, body: { enabled: true } },
+			{ params: { path: { id: 3 } }, body: { enabled: false } }
+		]);
+		await expect.element(box(screen)).not.toBeChecked();
+	});
+
+	it('shows the progress of its own job', async () => {
+		const history = { ...account().history, running: true, job_id: 9 };
+		const job = { kind: 'history_index', status: 'running', failed: 0, total: 50 };
+		const jobs = [
+			{ ...job, id: 8, done: 2 },
+			{ ...job, id: 9, done: 12 }
+		] as Schemas['JobDto'][];
+		const { screen } = await show([account({ history_enabled: true, history })], { jobs });
+		await expect.element(screen.getByText('Importing: 12 of 50')).toBeVisible();
+	});
+
+	it('shows its problem, without reading it aloud at each load', async () => {
+		const history = { ...account().history, error: 'unavailable' as const };
+		const { screen } = await show([account({ history_enabled: true, history })]);
+		await expect.element(screen.getByText('The mailbox stopped answering.')).toBeVisible();
+		expect(screen.getByRole('alert').elements()).toHaveLength(0);
+	});
+
+	it('says once what it does, when there is an account', async () => {
+		const { screen } = await show([account(), account({ id: 4, email: 'bob@example.com' })]);
+		const note = screen.getByText(
+			/They keep the tags they have, and Claude does not sort them.*does not stop the import/
+		);
+		await expect.element(note).toBeVisible();
+		await screen.rerender({
+			...loaded(),
+			removals: [{ jobId: 12, accountId: 3, email: EMAIL, failed: false, done: 0, total: null }]
+		});
+		await expect.element(screen.getByText('Removing…')).toBeVisible();
+		await expect.element(note).not.toBeInTheDocument();
 	});
 });

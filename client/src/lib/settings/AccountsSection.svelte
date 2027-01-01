@@ -1,6 +1,7 @@
 <script lang="ts">
 	import Ellipsis from '@lucide/svelte/icons/ellipsis';
 	import X from '@lucide/svelte/icons/x';
+	import { untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { m } from '#lib/paraglide/messages.js';
 	import { askConsent } from '../accounts/consent';
@@ -10,23 +11,28 @@
 	import type { components } from '../api/schema';
 	import { accountProblem, accountSummary, PROVIDER_NAMES } from '../i18n/account';
 	import { formatNumber } from '../i18n/format';
+	import { historyStatus } from '../i18n/history';
 	import { locale } from '../i18n/locale.svelte';
 	import type { Loaded } from '../status/sync';
-	import { Button, Dialog, ErrorMessage, IconButton, Menu, type MenuItem } from '../ui';
+	import { Button, Checkbox, Dialog, ErrorMessage, IconButton, Menu, type MenuItem } from '../ui';
 	import Section from './Section.svelte';
 
 	type Account = components['schemas']['AccountDto'];
 
 	interface Props {
 		accounts: Loaded<components['schemas']['AccountsDto']>;
+		/** The running ones: an import says how far it is there. */
+		jobs: components['schemas']['JobDto'][];
 		removals: Removal[];
 		/** The server started to remove an account; without a job, it already had. */
 		onremove: (account: Account, jobId: number | null) => void;
 		/** Takes a failed removal off the screen. */
 		ondismiss: (jobId: number) => void;
+		/** An import was turned on or off: the accounts are to be loaded again at once. */
+		onhistory: () => void;
 	}
 
-	let { accounts, removals, onremove, ondismiss }: Props = $props();
+	let { accounts, jobs, removals, onremove, ondismiss, onhistory }: Props = $props();
 
 	// Until the accounts are loaded again, one being removed is still among them.
 	const kept = $derived(
@@ -93,6 +99,52 @@
 			: [{ label: m.accounts_reconnect(), onselect: () => reconnect(account) }, remove];
 	}
 
+	/** What the user wants, by account, until the accounts are loaded with it. */
+	let wanted = $state<Record<number, boolean>>({});
+	const sending: Record<number, true> = {};
+	// A load asked for after the server accepted: the accounts tell it from now on.
+	$effect(() => {
+		void accounts.data;
+		untrack(() => {
+			for (const id of Object.keys(wanted).map(Number)) if (!(id in sending)) delete wanted[id];
+		});
+	});
+
+	/** One request at a time for an account: the last press wins. */
+	async function setHistory({ id }: Account, enabled: boolean) {
+		wanted[id] = enabled;
+		if (id in sending) return;
+		sending[id] = true;
+		error = null;
+		try {
+			let sent: boolean;
+			do {
+				sent = wanted[id];
+				const {
+					data,
+					error: body,
+					response
+				} = await api.PUT('/api/v1/accounts/{id}/history', {
+					params: { path: { id } },
+					body: { enabled: sent }
+				});
+				// 404: another device removed the account, which the load shows.
+				if (!data && response.status !== 404) {
+					error = describeError(body);
+					delete wanted[id];
+					return;
+				}
+			} while (wanted[id] !== sent);
+			delete sending[id];
+			onhistory();
+		} catch {
+			error = genericError();
+			delete wanted[id];
+		} finally {
+			delete sending[id];
+		}
+	}
+
 	let removing = $state(false);
 	let asked = $state<Account | null>(null);
 	let removeError = $state<string | null>(null);
@@ -156,6 +208,12 @@
 				<ul>
 					{#each kept as account (account.id)}
 						{@const problem = accountProblem(account)}
+						{@const history = historyStatus(
+							account,
+							jobs.find(({ id }) => id === account.history.job_id),
+							now,
+							kept.some((other) => other.id !== account.id && other.history.running)
+						)}
 						<li>
 							<div class="text">
 								<strong>{@render address(account.email)}</strong>
@@ -182,6 +240,17 @@
 									{/if}
 								</div>
 							{/if}
+							<div class="history" role="group" aria-label={account.email}>
+								<Checkbox
+									label={m.accounts_history()}
+									checked={wanted[account.id] ?? account.history_enabled}
+									onchange={(on: boolean) => void setHistory(account, on)}
+								/>
+								{#if history.text}<span>{history.text}</span>{/if}
+								{#if history.error}
+									<ErrorMessage alert={false}>{history.error}</ErrorMessage>
+								{/if}
+							</div>
 						</li>
 					{/each}
 					{#each removals as removal (removal.jobId)}
@@ -220,6 +289,7 @@
 						</li>
 					{/each}
 				</ul>
+				{#if kept.length > 0}<p class="note">{m.accounts_history_note()}</p>{/if}
 			{:else}
 				<p>{m.accounts_none()}</p>
 			{/if}
@@ -271,8 +341,17 @@
 		display: grid;
 		overflow-wrap: anywhere;
 	}
-	.text span {
+	.text span,
+	.history > span,
+	.note {
 		color: var(--mute);
+	}
+	.history {
+		display: grid;
+		grid-column: 1 / -1;
+		gap: 0.25rem;
+		justify-items: start;
+		overflow-wrap: anywhere;
 	}
 	/* The dots, not the button around them, end where the lines and the buttons do. */
 	.more {

@@ -114,7 +114,14 @@
 	<h1>{m.settings_title()}</h1>
 	<AppearanceSection />
 	<LanguageSection />
-	<AccountsSection {accounts} removals={removals.list} {onremove} ondismiss={removals.dismiss} />
+	<AccountsSection
+		{accounts}
+		jobs={jobs.data ?? []}
+		removals={removals.list}
+		{onremove}
+		ondismiss={removals.dismiss}
+		onhistory={() => void accountSync.load()}
+	/>
 	<SyncSection
 		{sync}
 		{accounts}

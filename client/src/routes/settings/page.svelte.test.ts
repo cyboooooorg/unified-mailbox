@@ -37,7 +37,17 @@ const account = {
 	email: 'ann@example.com',
 	status: 'connected',
 	last_error: null,
-	last_sync_at: null
+	last_sync_at: null,
+	history_enabled: false,
+	history: {
+		running: false,
+		job_id: null,
+		indexed: 0,
+		last_run_at: null,
+		done_at: null,
+		next_run_at: null,
+		error: null
+	}
 };
 const removal: Schemas['JobDto'] = {
 	id: 12,
@@ -363,6 +373,25 @@ it('shows a resync that another device asked for', async () => {
 	const [{ onConnect }] = mocks.connectEvents.mock.calls[0] as [EventStreamOptions];
 	onConnect();
 	await expect.element(section.getByRole('status')).not.toBeInTheDocument();
+});
+
+it('imports the history of an account, and follows its job', async () => {
+	const screen = await connected();
+	const group = screen.getByRole('group', { name: 'ann@example.com' });
+	const history = { ...account.history, running: true, job_id: 40 };
+	mocks.put.mockImplementation(() => {
+		answers['/api/v1/accounts'] = {
+			accounts: [{ ...account, history_enabled: true, history }],
+			connectable: ['imap']
+		};
+		return Promise.resolve({ data: {}, response: { status: 200 } });
+	});
+	await group.getByRole('checkbox').click();
+	await expect.element(group.getByText('Importing…')).toBeVisible();
+	const [{ onEvent }] = mocks.connectEvents.mock.calls[0] as [EventStreamOptions];
+	onEvent({ type: 'job', job: { ...removal, id: 40, kind: 'history_index', done: 7, total: 90 } });
+	await expect.element(group.getByText('Importing: 7 of 90')).toBeVisible();
+	await expect.element(group.getByRole('checkbox')).toBeChecked();
 });
 
 it('reads the pause again after changing it, without waiting for the event', async () => {

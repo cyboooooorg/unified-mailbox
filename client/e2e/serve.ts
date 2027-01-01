@@ -190,7 +190,7 @@ export async function serve(
 	fail(now: boolean): void;
 	arrive(subject: string): void;
 	publish(event: Schemas['EventDto']): void;
-	sync: Pick<ReturnType<typeof fakeSync>, 'step' | 'end'>;
+	sync: Pick<ReturnType<typeof fakeSync>, 'step' | 'end' | 'read' | 'imported'>;
 	close(): Promise<void>;
 }> {
 	if (!existsSync(join(directory, 'index.html'))) {
@@ -290,6 +290,7 @@ export async function serve(
 			return [200, { mode } satisfies Schemas['ModeSettingDto']];
 		},
 		'GET /api/v1/accounts': () => sync.accounts(),
+		'PUT /api/v1/accounts/1/history': (body) => sync.history(body as Schemas['HistoryRequest']),
 		'GET /api/v1/sync': () => sync.status(),
 		'PUT /api/v1/sync/paused': (body) => sync.pause(body as Schemas['SyncPausedDto']),
 		'POST /api/v1/sync/resync': (body) => sync.resync(body as Schemas['ResyncRequest']),

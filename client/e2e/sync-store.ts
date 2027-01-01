@@ -2,7 +2,10 @@ import type { components } from '../src/lib/api/schema';
 
 type Schemas = components['schemas'];
 
-/** The pause, a full resync that waits for `end`, and mails gone from the first account. */
+/**
+ * The pause, a full resync that waits for `end`, mails gone from the first account, and the import
+ * of its history, which waits for `read` and `imported`.
+ */
 export function fakeSync(
 	accounts: Schemas['AccountsDto'],
 	waiting: number,
@@ -23,6 +26,31 @@ export function fakeSync(
 				total: 0
 			}
 		: null;
+	let enabled = false;
+	let pass: Schemas['JobDto'] | null = null;
+	let history: Schemas['HistoryDto'] = {
+		running: false,
+		job_id: null,
+		indexed: 0,
+		last_run_at: null,
+		done_at: null,
+		next_run_at: null,
+		error: null
+	};
+	const first = (): Schemas['AccountDto'] => ({
+		...accounts.accounts[0],
+		prune,
+		history_enabled: enabled,
+		history
+	});
+	const endPass = (over: Partial<Schemas['HistoryDto']>) => {
+		if (!pass) return;
+		const ended = { ...pass, status: 'succeeded' as const, finished_at: new Date().toISOString() };
+		pass = null;
+		history = { ...history, running: false, job_id: null, ...over };
+		publish({ type: 'job', job: ended });
+		publish({ type: 'accounts_changed' });
+	};
 	const status = (): Schemas['SyncStatusDto'] => ({
 		paused,
 		running: false,
@@ -34,9 +62,47 @@ export function fakeSync(
 			200,
 			{
 				...accounts,
-				accounts: accounts.accounts.map((one, at) => (at === 0 && prune ? { ...one, prune } : one))
+				accounts: accounts.accounts.map((one, at) => (at === 0 ? first() : one))
 			} satisfies Schemas['AccountsDto']
 		],
+		history: (body: Schemas['HistoryRequest']): [number, unknown] => {
+			enabled = body.enabled;
+			if (!enabled) endPass({});
+			else if (!pass) {
+				pass = {
+					id: 400,
+					kind: 'history_index',
+					status: 'running',
+					done: 0,
+					failed: 0,
+					total: null,
+					error: null,
+					created_at: new Date().toISOString(),
+					finished_at: null
+				};
+				history = { ...history, running: true, job_id: pass.id, error: null };
+				publish({ type: 'job', job: pass });
+			}
+			if (!enabled) history = { ...history, next_run_at: null };
+			publish({ type: 'accounts_changed' });
+			return [200, first()];
+		},
+		/** The import has read `done` mails. */
+		read(done: number, total: number): void {
+			if (!pass) return;
+			pass = { ...pass, done, total };
+			publish({ type: 'job', job: pass });
+		},
+		/** The import ends. */
+		imported(indexed: number, error: Schemas['HistoryDto']['error'] = null): void {
+			const now = Date.now();
+			endPass({
+				indexed,
+				error,
+				done_at: new Date(now).toISOString(),
+				next_run_at: new Date(now + 24 * 3_600_000).toISOString()
+			});
+		},
 		status: (): [number, unknown] => [200, status()],
 		pause: (body: Schemas['SyncPausedDto']): [number, unknown] => {
 			paused = body.paused;
@@ -58,7 +124,7 @@ export function fakeSync(
 			};
 			return [202, { job_id: job.id }];
 		},
-		jobs: (): [number, unknown] => [200, job?.status === 'running' ? [job] : []],
+		jobs: (): [number, unknown] => [200, [job, pass].filter((one) => one?.status === 'running')],
 		job: (id: number): [number, unknown] | null => (job?.id === id ? [200, job] : null),
 		/** One account more is done. */
 		step(): void {
@@ -75,7 +141,7 @@ export function fakeSync(
 			job = {
 				...job,
 				status: 'succeeded',
-				done: accounts.accounts.length - failed,
+				done: accounts.accounts.length,
 				failed,
 				counters,
 				finished_at: new Date().toISOString()

@@ -96,13 +96,15 @@ own line, each a link to the section: only the user can settle them.
 ## History import, on the row of each account (#172)
 
 A checkbox "Import the history" (`PUT /api/v1/accounts/{id}/history`). It says
-that Claude does not sort these mails, and that the pause does not stop the
-import. Below it, while a pass runs, its progress from the `history_index` job;
-otherwise the mails imported, the last error and the next pass.
+once, under the list, that Claude does not sort these mails, that they keep the
+tags they have, and that the pause does not stop the import. Below the checkbox,
+while a pass runs, its progress from the `history_index` job; otherwise the
+mails imported, the last error and the next pass. The server imports one account
+at a time: a due import says that it waits for another one.
 
 | Code | Text |
 |---|---|
-| `reconnect` | Reconnect this account to go on with the import. |
+| `reconnect` | Reconnect this account to go on with the import. Once it is connected again: The mailbox refused access to the last import. |
 | `unavailable` | The mailbox stopped answering. |
 | `listing_failed` | The list of mails could not be read. |
 | `too_many_failures` | Too many mails could not be read: the import stopped. |
