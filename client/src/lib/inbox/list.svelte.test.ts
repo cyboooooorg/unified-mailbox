@@ -862,18 +862,56 @@ describe('muting', () => {
 		deps.fetchPage.mockResolvedValue(page([2, 1]));
 		await list.open(() => ({ location: ['inbox'] }));
 		const many = Array.from({ length: MARK_MAX + 1 }, (_, at) => mail(at + 2));
-		const { ended } = list.move(many, 'archive', 40);
+		const { ended } = list.move(many, 'archive', { job: 40, count: many.length });
 		expect(ids()).toEqual([1]);
 		expect(await ended).toEqual({ failed: 0, unsure: false });
 		expect(deps.startMove).not.toHaveBeenCalled();
 		expect(deps.moveEnd).toHaveBeenCalledExactlyOnceWith(40);
 	});
 
+	it('counts the failures among the mails of the job, also those it does not know', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValue(page([2, 1]));
+		await list.open(() => ({ location: ['inbox'] }));
+		deps.moveEnd.mockResolvedValue({ failed: 3, skipped: 0 });
+		const all = list.move([mail(2)], 'archive', { job: 40, count: 3 });
+		expect(await all.ended).toEqual({ failed: 3, unsure: false });
+		expect(ids()).toEqual([2, 1]);
+		const none = list.move([], 'archive', { job: 41, count: 3 });
+		expect(await none.ended).toEqual({ failed: 3, unsure: false });
+		expect(deps.moveEnd).toHaveBeenLastCalledWith(41);
+	});
+
+	it('leaves the mail where it went when another of the job failed, also in its undo', async () => {
+		const { deps, list, ids } = setup();
+		deps.fetchPage.mockResolvedValueOnce(page([2, 1])).mockResolvedValue(page([1]));
+		await list.open(() => ({ location: ['inbox'] }));
+		deps.moveEnd.mockResolvedValueOnce({ failed: 1, skipped: 0 });
+		const move = list.move([mail(2)], 'archive', { job: 40, count: 3 });
+		expect(await move.ended).toEqual({ failed: 1, unsure: false });
+		expect(ids()).toEqual([1]);
+		deps.fetchPage.mockResolvedValue(page([2, 1]));
+		deps.moveEnd.mockResolvedValueOnce({ failed: 1, skipped: 0 });
+		expect(await move.undo()).toEqual({ failed: 1, unsure: false });
+		expect(ids()).toEqual([2, 1]);
+	});
+
+	it('undoes a job that moved nothing, and says when that did not start', async () => {
+		const { deps, list } = setup();
+		deps.fetchPage.mockResolvedValue(page([2, 1]));
+		await list.open(() => ({ location: ['inbox'] }));
+		const move = list.move([], 'inbox', { job: 40, count: 0 });
+		await move.ended;
+		deps.startUndo.mockResolvedValue(null);
+		expect(await move.undo()).toEqual({ failed: 0, unsure: false, refused: true });
+		expect(deps.startUndo).toHaveBeenCalledExactlyOnceWith(40);
+	});
+
 	it('puts the mails back on screen at once, and asks for it only after the other request', async () => {
 		const { deps, list, ids } = setup();
 		deps.fetchPage.mockResolvedValue(page([2, 1]));
 		await list.open(() => ({ location: ['inbox'] }));
-		const move = list.move([mail(2)], 'archive', 40);
+		const move = list.move([mail(2)], 'archive', { job: 40, count: 1 });
 		await move.ended;
 		const unmuted = deferred<void>();
 		const undone = move.undo(unmuted.promise);
@@ -1442,7 +1480,7 @@ describe('moving', () => {
 	});
 
 	it.each([
-		['did not start', null, undefined, { failed: 1, unsure: false }, 1],
+		['did not start', null, undefined, { failed: 1, unsure: false, refused: true }, 1],
 		['left the mail where it is', 21, { failed: 0, skipped: 1 }, { failed: 1, unsure: false }, 1],
 		['ended nobody knows how', 21, null, { failed: 0, unsure: true }, 2]
 	])('says when the undo %s', async (_, job, end, said, reads) => {
@@ -1595,7 +1633,7 @@ describe('moving', () => {
 		const other = list.move([mail(1)], 'archive');
 		await other.ended;
 		deps.startUndo.mockRejectedValueOnce(new TypeError());
-		expect(await other.undo()).toEqual({ failed: 1, unsure: false });
+		expect(await other.undo()).toEqual({ failed: 1, unsure: false, refused: true });
 	});
 
 	/** 3 mails of 6, the first page. */

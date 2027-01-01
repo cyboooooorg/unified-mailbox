@@ -51,6 +51,13 @@ vi.mock('../../lib/events/hub.svelte', () => ({
 	}
 }));
 
+/** What the server says of accepting a sender. */
+let trusting: Schemas['TrustSenderDto'];
+/** What the server waits for before it accepts a sender, and why it refuses. */
+let accepting: Promise<unknown> | null;
+let refusal: string | null;
+/** The server starts no undo. */
+let stuck: boolean;
 let mails: Mail[];
 /** What the mailbox answers to a lock; `null`: the server refuses. */
 let mailbox: 'written' | 'waiting' | 'unsupported' | null;
@@ -100,6 +107,16 @@ const undos = () =>
 
 beforeEach(async () => {
 	mails = inventedMails(Date.now());
+	trusting = {
+		pattern: 'example.com',
+		kind: 'domain',
+		trusted: false,
+		rescues_mail: true,
+		others: 1
+	};
+	stuck = false;
+	accepting = null;
+	refusal = null;
 	mailbox = 'written';
 	conversation = [1000, 999, 998];
 	deaf = null;
@@ -147,8 +164,20 @@ beforeEach(async () => {
 	mocks.post.mockReset().mockImplementation((path: string, asked: Asked) => {
 		if (path === '/api/v1/mails/{id}/view')
 			return answer(undefined, missing.length > 0 ? 404 : 500);
+		if (stuck && path.endsWith('/undo')) return answer(undefined, 500);
 		const job_id = jobs++;
-		if (path === '/api/v1/mails/lock') {
+		if (path.endsWith('/trust-sender')) {
+			before.set(job_id, mails);
+			const { id } = (asked as unknown as MuteAsked).params.path;
+			if (refusal !== null) {
+				const error = { code: refusal, message: 'invented' };
+				return Promise.resolve({ error: { error }, response: { status: 409, ok: false } });
+			}
+			if (trusting.rescues_mail && failed === 0) {
+				mails = mails.map((mail) => (mail.id === id ? { ...mail, location: 'inbox' } : mail));
+			}
+			if (accepting) return accepting.then(() => answer({ job_id }, 202));
+		} else if (path === '/api/v1/mails/lock') {
 			if (mailbox === null) return answer(undefined, 503);
 			lock(asked.body!.ids, asked.body!.locked!);
 		} else if (asked.body) {
@@ -184,6 +213,7 @@ beforeEach(async () => {
 						counters: mailbox === null ? {} : { [mailbox]: 1 }
 					});
 				}
+				if (path === '/api/v1/mails/{id}/trust-sender') return answer(trusting);
 				if (path === '/api/v1/mails/{id}/conversation') return answer(conversationOf(mails, id!));
 				if (path === '/api/v1/mails/{id}') {
 					const mail = mails.find((one) => one.id === id);
@@ -1533,5 +1563,132 @@ describe('grouped by conversation', () => {
 		await render(Page);
 		await browser.getByRole('button', { name: 'Filters', exact: true }).click();
 		await expect.element(browser.getByRole('button', { name, exact: true })).toBeVisible();
+	});
+});
+
+describe('always accepting a sender', () => {
+	const DONE = '@example.com is now always accepted.';
+	/** From the menu of the open mail, to the end of the dialog. */
+	async function accept(search: string, name = 'Always accept') {
+		const screen = await open(search);
+		await expect.element(subject()).toBeVisible();
+		await reader().getByRole('button', { name: 'More actions' }).click();
+		await browser.getByRole('menuitem', { name: 'Always accept the sender' }).click();
+		await browser.getByRole('dialog').getByRole('button', { name }).click();
+		return screen;
+	}
+	const JUNK = '?in=junk&spam=shown&mail=500';
+
+	it('takes the mail out of the junk at once, and puts it back', async () => {
+		held = true;
+		await accept(JUNK);
+		await vi.waitFor(() => expect(said()).toBe(`${DONE} 2 mails moved to the inbox.`));
+		expect(ids()).not.toContain(500);
+		messages.undo();
+		release();
+		await vi.waitFor(() => expect(said()).toBe('Action undone.'));
+		await vi.waitFor(() => expect(ids()).toContain(500));
+		expect(undos()).toEqual([20]);
+	});
+
+	it('counts the failures among all the mails, and keeps Undo', async () => {
+		failed = 1;
+		await accept(JUNK);
+		await vi.waitFor(() =>
+			expect(said()).toBe(`${DONE} Mail moved to the inbox. 1 mail could not be moved.`)
+		);
+		expect(messages.current?.undo).toBeDefined();
+	});
+
+	it('undoes it even when every mail failed: the sender is accepted all the same', async () => {
+		failed = 2;
+		await accept(JUNK);
+		await vi.waitFor(() => expect(said()).toBe(`${DONE} 2 mails could not be moved.`));
+		await vi.waitFor(() => expect(ids()).toContain(500));
+		messages.undo();
+		await vi.waitFor(() => expect(undos()).toEqual([20]));
+	});
+
+	it('offers no Undo when the sender was accepted already and no mail moved', async () => {
+		trusting = { ...trusting, trusted: true };
+		failed = 2;
+		await accept(JUNK, 'Move to inbox');
+		await vi.waitFor(() => expect(said()).toBe('2 mails could not be moved.'));
+		expect(messages.current?.undo).toBeUndefined();
+	});
+
+	it('leaves the Undo of a later action on screen, and comes after it', async () => {
+		let take = () => {};
+		accepting = new Promise<void>((resolve) => (take = resolve));
+		await accept('?mail=999');
+		await row(3).hover();
+		await row(3).getByRole('button', { name: 'Archive' }).click();
+		expect(said()).toBe('Mail archived.');
+		take();
+		// Its job is followed from the moment its message is there.
+		await vi.waitFor(() =>
+			expect(mocks.get).toHaveBeenCalledWith('/api/v1/jobs/{id}', { params: { path: { id: 20 } } })
+		);
+		expect(said()).toBe('Mail archived.');
+		messages.hide();
+		expect(said()).toMatch(DONE);
+	});
+
+	it('still says it, with Undo, once the inbox is left', async () => {
+		let take = () => {};
+		accepting = new Promise<void>((resolve) => (take = resolve));
+		const screen = await accept(JUNK);
+		await screen.unmount();
+		take();
+		await vi.waitFor(() => expect(said()).toBe(`${DONE} 2 mails moved to the inbox.`));
+		messages.undo();
+		await vi.waitFor(() => expect(undos()).toEqual([20]));
+	});
+
+	it('says why the server refused, and moves nothing', async () => {
+		refusal = 'sender_not_verified';
+		await accept(JUNK);
+		await vi.waitFor(() => expect(said()).toBe('The sender of this mail is not verified.'));
+		expect(ids()).toContain(500);
+	});
+
+	it('does not move a mail that is out of the junk', async () => {
+		trusting = { ...trusting, rescues_mail: false };
+		await accept('?in=trash&mail=499');
+		await vi.waitFor(() => expect(said()).toBe(`${DONE} Mail moved to the inbox.`));
+		expect(ids()).toContain(499);
+	});
+
+	it('is not in the menu of a selection', async () => {
+		const screen = await open();
+		await screen.getByRole('button', { name: 'Select', exact: true }).click();
+		await row(0).click({ position: { x: 150, y: 20 } });
+		await screen.getByRole('button', { name: 'More actions' }).click();
+		await expect
+			.element(browser.getByRole('menuitem', { name: 'Spam', exact: true }))
+			.toBeVisible();
+		await expect
+			.element(browser.getByRole('menuitem', { name: 'Always accept the sender' }))
+			.not.toBeInTheDocument();
+	});
+
+	it('leaves a mail of the inbox where it is, and still undoes', async () => {
+		trusting = { ...trusting, rescues_mail: false, others: 0 };
+		await accept('?mail=999');
+		await vi.waitFor(() => expect(said()).toBe(DONE));
+		expect(ids()).toContain(999);
+		expect(app.page.url.search).toContain('mail=999');
+		messages.undo();
+		await vi.waitFor(() => expect(said()).toBe('Action undone.'));
+		expect(undos()).toEqual([20]);
+	});
+
+	it('says when the undo did not start, with no mail to put back either', async () => {
+		stuck = true;
+		trusting = { ...trusting, rescues_mail: false, others: 0 };
+		await accept('?mail=999');
+		await vi.waitFor(() => expect(said()).toBe(DONE));
+		messages.undo();
+		await vi.waitFor(() => expect(said()).toBe('The action could not be undone.'));
 	});
 });

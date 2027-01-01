@@ -88,6 +88,7 @@ const onphishing = vi.fn();
 const onconfirm = vi.fn();
 const onleaveout = vi.fn();
 const onsettle = vi.fn();
+const ontrust = vi.fn();
 
 /** A document with the head the server writes. */
 const DOCUMENT = URL.createObjectURL(
@@ -109,7 +110,7 @@ beforeEach(async () => {
 	prepare.mockResolvedValue({ url: '/invented' });
 	onclose.mockReset();
 	onmark.mockReset();
-	for (const one of [ontag, onphishing, onconfirm, onleaveout, onsettle]) one.mockReset();
+	for (const one of [ontag, onphishing, onconfirm, onleaveout, onsettle, ontrust]) one.mockReset();
 	messages.hide();
 	locale.set('en');
 	await browser.viewport(1100, 800);
@@ -153,6 +154,7 @@ async function read(pending?: 'facts' | 'view', known: typeof tags = []) {
 		onlock: vi.fn(),
 		onmute: vi.fn(),
 		onmove: () => {},
+		ontrust,
 		onkey
 	});
 	reader.open(1);
@@ -744,6 +746,20 @@ describe('correcting', () => {
 		await expect.element(text(/^Corrected by you/)).toBeVisible();
 		reader.correct({ tag: 'spam' });
 		await expect.element(text(/^Corrected by you/)).not.toBeInTheDocument();
+	});
+
+	it('accepts its sender from the menu', async () => {
+		await read(undefined, tags);
+		await more();
+		await item('Always accept the sender').click();
+		await vi.waitFor(() => expect(ontrust).toHaveBeenCalledOnce());
+	});
+
+	it('leaves the entry disabled on a mail that is not verified', async () => {
+		answer.facts = facts({ authenticated: false });
+		await read(undefined, tags);
+		await more();
+		await expect.element(item('Always accept the sender')).toHaveAttribute('aria-disabled', 'true');
 	});
 
 	it('clears the phishing flag from its warning', async () => {

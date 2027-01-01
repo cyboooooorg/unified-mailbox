@@ -457,6 +457,16 @@ navigation.
   mails it says it changed. A mail that the filters no longer show leaves the
   list, unless it is open: the row kept for it then follows what the reader reads
   (`list.learn`).
+- **Always accepting a sender.** "Always accept the sender" is in the "…" menu of
+  the open mail only, disabled when the sender is not verified, when the mail is
+  flagged as phishing, and on a mail the user sent (`mayTrust` in
+  `src/lib/moves/trust.ts`). `TrustSender.svelte` asks the server what it would do,
+  then the user, with the domain or the address and the number of mails that
+  leave the junk. `trust` in `MailList.svelte`
+  sends the request and `list.move` follows the job of the server, as for a mute:
+  the open mail leaves the junk at once, and the others, which the client does
+  not know, at the next refresh. Undo is one request: the server puts the mails
+  back and stops trusting the sender.
 - **Leaving out of the statistics.** "Leave out of statistics" or "Count in
   statistics" is in the "…" menu of the open mail and of the selection, without a
   key. A selection leaves out as long as one of its mails is counted; the mails of

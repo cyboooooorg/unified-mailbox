@@ -12,6 +12,8 @@
 	interface Props {
 		mails: (Movable & Lockable & Correctable & Countable & Followed)[];
 		onmove: (to: MoveTarget) => void;
+		/** For the open mail only; `null` when its sender may not be trusted. */
+		ontrust?: (() => void) | null;
 		onlock: (locked: boolean) => void;
 		/** For the open mail only: a selection has no conversation. */
 		onmute?: (muted: boolean) => void;
@@ -28,6 +30,7 @@
 	let {
 		mails,
 		onmove,
+		ontrust,
 		onlock,
 		onmute,
 		ontag,
@@ -58,6 +61,9 @@
 	items={[
 		...(settles ? [{ label: settleLabel(mails), onselect: onsettle }] : []),
 		item('inbox', junk ? m.move_not_spam() : m.move_to_inbox()),
+		...(ontrust === undefined
+			? []
+			: [{ label: m.trust_menu(), disabled: ontrust === null, onselect: () => ontrust?.() }]),
 		item('junk', m.move_to_junk()),
 		{
 			label: m.correct_confirm_spam(),

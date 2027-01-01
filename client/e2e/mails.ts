@@ -110,6 +110,31 @@ export function inventedMails(now: number): Mail[] {
 	return [...inbox, ...ELSEWHERE.map((mail) => ({ ...base, ...mail }))];
 }
 
+/** The same mails, and three of one shop in the junk, of which one looks like phishing. */
+export function junkMails(mails: Mail[]): Mail[] {
+	const one = (id: number, sender: string, subject: string, over: Partial<Mail> = {}): Mail => ({
+		...mails[0],
+		id,
+		sender,
+		sender_name: 'Librairie des Tilleuls',
+		subject,
+		summary: null,
+		preview: 'Une commande inventée.',
+		locked: false,
+		location: 'junk',
+		tag: 'newsletter',
+		...over
+	});
+	return [
+		...mails,
+		one(490, 'commandes@librairie-des-tilleuls.example', 'Votre commande est prête'),
+		one(489, 'lettre@librairie-des-tilleuls.example', 'Les livres de janvier'),
+		one(488, 'securite@librairie-des-tilleuls.example', 'Votre compte est bloqué', {
+			is_phishing: true
+		})
+	];
+}
+
 /** The same mails, seven of them to reply, and two sent that wait for a reply. */
 export function followedMails(mails: Mail[]): Mail[] {
 	const asks = new Set(

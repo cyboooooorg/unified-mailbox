@@ -67,6 +67,8 @@ export function movedText(to: MoveTarget, count: number): string {
 export interface Moved {
 	failed: number;
 	unsure: boolean;
+	/** The server did not start the undo: nothing was taken back. */
+	refused?: boolean;
 }
 
 /** What to say once a move of `count` mails has ended; `null`: nothing to add. */
