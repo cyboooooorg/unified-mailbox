@@ -214,7 +214,7 @@ describe('the full resync', () => {
 	it.each<[string, Partial<Job>, string]>([
 		['under way, with no account done yet', {}, 'Reading the mailboxes again…'],
 		// An account that failed is behind it too.
-		['under way, with accounts done', { done: 1, failed: 1 }, 'Accounts done: 2 of 3'],
+		['under way, with accounts done', { done: 2, failed: 1 }, 'Accounts done: 2 of 3'],
 		['under way, of a total unknown', { done: 1, total: null }, 'Accounts done: 1 of 1'],
 		['failed', { status: 'failed' }, 'The last resync did not finish.']
 	])('is %s', async (_, over, text) => {
@@ -274,7 +274,7 @@ describe('the full resync', () => {
 	});
 
 	it('does not say so of a warning alone', async () => {
-		const { screen } = await show({ job: job({ status: 'succeeded', done: 2, failed: 1 }) });
+		const { screen } = await show({ job: job({ status: 'succeeded', done: 3, failed: 1 }) });
 		await expect.element(screen.getByText('1 account could not be resynced.')).toBeVisible();
 		expect(screen.getByText('Everything was up to date.').elements()).toHaveLength(0);
 	});

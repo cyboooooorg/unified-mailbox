@@ -44,9 +44,9 @@ pub struct JobDto {
     pub id: i64,
     pub kind: String,
     pub status: JobStatusDto,
-    /// Items processed with success.
+    /// Items processed, the failed ones included.
     pub done: u64,
-    /// Items that failed.
+    /// Items that failed, among those processed.
     pub failed: u64,
     /// Always present, `null` while the number of items is unknown.
     #[schema(required = true, nullable)]
