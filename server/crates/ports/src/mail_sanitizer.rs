@@ -1,7 +1,7 @@
 use std::fmt;
 
 use async_trait::async_trait;
-use domain::ImageKind;
+use domain::{AttachmentId, ImageKind};
 
 use crate::MailHtml;
 
@@ -65,6 +65,9 @@ pub struct CleanMail {
     pub slots: Vec<usize>,
     /// Distinct, 100 inline and 100 remote at most.
     pub images: Vec<ViewImage>,
+    /// The files of the mail the text shows as images
+    /// ([`InlineImage::file`](crate::InlineImage::file)), 50 at most.
+    pub shown_files: Vec<AttachmentId>,
     /// 200 at most.
     pub links: Vec<MailLink>,
     /// The mail was cut.
@@ -82,6 +85,11 @@ impl CleanMail {
                 .images
                 .iter()
                 .map(|i| i.bytes() + size_of::<ViewImage>())
+                .sum::<usize>()
+            + self
+                .shown_files
+                .iter()
+                .map(|file| file.as_str().len() + size_of::<AttachmentId>())
                 .sum::<usize>()
             + strings(self.links.iter().flat_map(|link| [&link.text, &link.url]))
             + self.slots.len() * size_of::<usize>()
@@ -126,6 +134,7 @@ mod tests {
                     bytes: b"PRIVATE".to_vec(),
                 },
             ],
+            shown_files: vec![],
             links: vec![MailLink {
                 text: "PRIVATE".into(),
                 url: "https://PRIVATE.test/".into(),
@@ -149,6 +158,7 @@ mod tests {
             pieces: vec![],
             slots: vec![],
             images: vec![],
+            shown_files: vec![],
             links: vec![],
             truncated: false,
         };
@@ -179,6 +189,13 @@ mod tests {
                         kind: ImageKind::Png,
                         bytes: vec![0; 1_000],
                     }],
+                    ..empty.clone()
+                },
+                1_000,
+            ),
+            (
+                CleanMail {
+                    shown_files: vec![AttachmentId::new("x".repeat(1_000)).unwrap()],
                     ..empty.clone()
                 },
                 1_000,

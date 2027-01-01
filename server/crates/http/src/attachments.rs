@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use application::{AttachmentFile, Download, MailAttachment};
+use application::{AttachmentFile, Download, MailAttachment, MailAttachments};
 use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::{RawQuery, State};
@@ -99,6 +99,29 @@ pub struct AttachmentDto {
     pub warning: Option<AttachmentWarningDto>,
     #[schema(inline)]
     pub download: AttachmentDownloadDto,
+    /// An image the text of the mail refers to. Leave it out while the
+    /// formatted view shows it: when its `id` is among the `shown_images` of
+    /// `POST /mails/{id}/view`.
+    pub in_text: bool,
+}
+
+/// The files of a mail.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AttachmentListDto {
+    /// In the order of the mail.
+    pub files: Vec<AttachmentDto>,
+    /// False when the mail may have other files: it holds more than can be
+    /// listed, or too many levels. Its mailbox shows them.
+    pub complete: bool,
+}
+
+impl From<MailAttachments> for AttachmentListDto {
+    fn from(listed: MailAttachments) -> Self {
+        AttachmentListDto {
+            files: listed.files.into_iter().map(AttachmentDto::from).collect(),
+            complete: listed.complete,
+        }
+    }
 }
 
 impl From<MailAttachment> for AttachmentDto {
@@ -109,6 +132,7 @@ impl From<MailAttachment> for AttachmentDto {
             size: file.size,
             warning: file.warning.map(AttachmentWarningDto::from),
             download: file.download.into(),
+            in_text: file.in_text,
         }
     }
 }
@@ -134,13 +158,12 @@ pub struct AttachmentLinkDto {
 
 /// Lists the files of a mail, in its order, as its mailbox has them now.
 ///
-/// The images the formatted view shows are not among them: when it has no
-/// room for all of them, they are all listed. The answer may take 2 minutes,
+/// The images of its text are among them, told by `in_text`. The answer may take 2 minutes,
 /// where the whole message is read for it.
 #[utoipa::path(get, path = "/mails/{id}/attachments", operation_id = "list_attachments",
     params(("id" = i64, Path, description = "Mail id")),
     responses(
-        (status = 200, description = "The files", body = Vec<AttachmentDto>),
+        (status = 200, description = "The files", body = AttachmentListDto),
         (status = 401, description = "Missing or invalid token", body = ErrorBody),
         (status = 404, description = "Unknown mail, or one whose account is being removed; an id that is not a number", body = ErrorBody),
         (status = 409, description = "Its mailbox no longer has the mail (`mail_missing`)", body = ErrorBody),
@@ -152,9 +175,9 @@ async fn list_attachments(
     _device: CurrentDevice,
     State(state): State<AppState>,
     ApiPath(id): ApiPath<i64>,
-) -> Result<Json<Vec<AttachmentDto>>, ApiError> {
-    let files = state.list_attachments.execute(MailId::new(id)).await?;
-    Ok(Json(files.into_iter().map(AttachmentDto::from).collect()))
+) -> Result<Json<AttachmentListDto>, ApiError> {
+    let listed = state.list_attachments.execute(MailId::new(id)).await?;
+    Ok(Json(listed.into()))
 }
 
 /// Reads one file of a mail from its mailbox and gives the address to

@@ -7,9 +7,9 @@ use common::{
     HtmlMailbox, assert_refused, harness, headers, html_mailbox, json, pair, send, send_auth,
     send_with, text,
 };
-use domain::{EmailAddress, ImageKind, ImageSize};
+use domain::{AttachmentId, EmailAddress, ImageKind, ImageSize};
 use http_body_util::BodyExt;
-use ports::{MailProviderError, RemoteImage};
+use ports::{InlineImage, MailProviderError, RemoteImage};
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -33,6 +33,7 @@ async fn a_view_gives_its_document_and_the_links() {
             },
             "load_images": false,
             "remote_images": 1,
+            "shown_images": [],
             "links": [{"text": "you", "url": "https://real.test/a"}],
             "truncated": false,
         })
@@ -51,10 +52,30 @@ async fn a_mail_without_html_has_no_document() {
             "document": null,
             "load_images": false,
             "remote_images": 0,
+            "shown_images": [],
             "links": [],
             "truncated": false,
         })
     );
+}
+
+/// Those left out are then files of the list.
+#[tokio::test]
+async fn the_view_names_the_files_its_document_shows() {
+    let m = html_mailbox().await;
+    let image = |file: &str, bytes: &[u8]| InlineImage {
+        content_id: file.to_owned(),
+        file: AttachmentId::new(file).ok(),
+        kind: ImageKind::Png,
+        bytes: bytes.to_vec(),
+    };
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01";
+    let images = vec![image("1.2", png), image("1.3", b"ftypheic")];
+    let html = "<img src='cid:1.2'><img src='cid:1.3'>";
+    m.provider.set_html_with_images("m1", html, images);
+    assert_eq!(json(m.open().await).await["shown_images"], json!(["1.2"]));
+    // The same view, asked for again.
+    assert_eq!(json(m.open().await).await["shown_images"], json!(["1.2"]));
 }
 
 #[tokio::test]

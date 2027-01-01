@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use domain::{
     ATTACHMENT_MAX_BYTES, AttachmentId, AttachmentWarning, DeviceId, MailId, attachment_name,
-    attachment_warning, surely_too_large, view_has_room, view_shows,
+    attachment_warning, surely_too_large, view_shows,
 };
 use futures_util::future::{Either, select};
 use ports::{AttachmentContent, ListedAttachment, MailProvider, ReadTarget, RepositoryError};
@@ -85,13 +85,26 @@ pub struct MailAttachment {
     pub size: Option<u64>,
     pub warning: Option<AttachmentWarning>,
     pub download: Download,
+    /// An image the text refers to, of a kind and a size the formatted view
+    /// can show. Whether it did, the view tells (`CleanMail::shown_files`).
+    /// Never in a mail that shows as text only.
+    pub in_text: bool,
+}
+
+/// The files of a mail, in its order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailAttachments {
+    pub files: Vec<MailAttachment>,
+    /// `false` when files may be missing: the mail has more than can be
+    /// listed.
+    pub complete: bool,
 }
 
 /// The files of a mail, and the mailbox they were read from.
 struct MailFiles {
     target: ReadTarget,
     provider: Arc<dyn MailProvider>,
-    files: Vec<MailAttachment>,
+    listed: MailAttachments,
 }
 
 /// [`ask_files`], within [`READ_TIME`].
@@ -121,30 +134,16 @@ async fn ask_files(deps: &Deps, id: MailId) -> Result<MailFiles, AttachmentError
     })
     .await?;
     let dangerous = !opened.formatted;
-    let shown = !dangerous && view_holds_the_images(&listed);
-    let files = listed
-        .into_iter()
-        .filter(|file| !(shown && shown_in_text(file)))
-        .map(|file| describe(file, dangerous))
-        .collect();
+    let files = listed.files.into_iter();
+    let listed = MailAttachments {
+        files: files.map(|file| describe(file, dangerous)).collect(),
+        complete: listed.complete,
+    };
     Ok(MailFiles {
         target,
         provider,
-        files,
+        listed,
     })
-}
-
-/// Whether the view has room for every image of the text it could show:
-/// if not, none is left out of the list, as nothing tells which it keeps.
-fn view_holds_the_images(files: &[ListedAttachment]) -> bool {
-    let images = files.iter().filter(|file| shown_in_text(file));
-    view_has_room(images.map(|file| file.size.map(|size| size.bytes)))
-}
-
-/// An image the formatted view can show is one touch away: it is not a file
-/// of the list.
-fn shown_in_text(file: &ListedAttachment) -> bool {
-    file.in_html && view_shows(&file.mime, file.size.map(|size| size.bytes))
 }
 
 fn describe(file: ListedAttachment, dangerous: bool) -> MailAttachment {
@@ -157,12 +156,15 @@ fn describe(file: ListedAttachment, dangerous: bool) -> MailAttachment {
     } else {
         Download::Yes
     };
+    let size = file.size.map(|size| size.bytes);
+    let in_text = !dangerous && file.in_html && view_shows(&file.mime, size);
     MailAttachment {
         id: file.id,
         name,
-        size: file.size.map(|size| size.bytes),
+        size,
         warning,
         download,
+        in_text,
     }
 }
 
@@ -174,8 +176,8 @@ impl ListAttachments {
         ListAttachments(deps)
     }
 
-    pub async fn execute(&self, id: MailId) -> Result<Vec<MailAttachment>, AttachmentError> {
-        Ok(read_files(&self.0, id).await?.files)
+    pub async fn execute(&self, id: MailId) -> Result<MailAttachments, AttachmentError> {
+        Ok(read_files(&self.0, id).await?.listed)
     }
 }
 
@@ -201,9 +203,9 @@ impl PrepareAttachment {
         let MailFiles {
             mut target,
             provider,
-            files,
+            listed,
         } = read_files(deps, id).await?;
-        let file = files.into_iter().find(|file| &file.id == attachment);
+        let file = listed.files.into_iter().find(|file| &file.id == attachment);
         let file = file.ok_or(AttachmentError::UnknownAttachment)?;
         match file.download {
             Download::Yes => {}
@@ -390,9 +392,15 @@ mod tests {
         }
 
         async fn list(&self) -> Result<Vec<MailAttachment>, AttachmentError> {
-            ListAttachments::new(self.f.deps.clone())
-                .execute(self.id)
-                .await
+            let listed = ListAttachments::new(self.f.deps.clone());
+            Ok(listed.execute(self.id).await?.files)
+        }
+
+        /// The names of the files told to be images of the text.
+        async fn in_text(&self) -> Vec<String> {
+            let files = self.list().await.unwrap();
+            let images = files.into_iter().filter(|file| file.in_text);
+            images.map(|file| file.name).collect()
         }
 
         async fn names(&self) -> Vec<String> {
@@ -463,6 +471,7 @@ mod tests {
                 size: Some(12),
                 warning: Some(AttachmentWarning::RiskyType),
                 download: Download::Yes,
+                in_text: false,
             }
         );
         assert_eq!(
@@ -480,65 +489,53 @@ mod tests {
         image
     }
 
+    /// Every file is listed: the view alone knows what it showed.
     #[tokio::test]
-    async fn an_image_of_the_text_is_left_out_while_the_view_shows_it() {
+    async fn an_image_of_the_text_the_view_can_show_is_told_apart() {
         let r = reader().await;
         r.holds(vec![
-            inline("1", "shown.png", "image/png"),
+            inline("1", "image.png", "image/png"),
             listed("2", "unreferred.png", "image/png"),
             inline("3", "drawing.svg", "image/svg+xml"),
             sized(inline("4", "large.png", "image/png"), 3_000_001),
+            sized(inline("5", "limit.png", "image/png"), 3_000_000),
         ]);
-        let others = ["unreferred.png", "drawing.svg", "large.png"];
-        assert_eq!(r.names().await, others);
-        let all = ["shown.png", "unreferred.png", "drawing.svg", "large.png"];
+        let all = [
+            "image.png",
+            "unreferred.png",
+            "drawing.svg",
+            "large.png",
+            "limit.png",
+        ];
+        assert_eq!(r.names().await, all);
+        assert_eq!(r.in_text().await, ["image.png", "limit.png"]);
+        // No view, so no image of the text.
         r.flag_as_phishing();
         assert_eq!(r.names().await, all);
+        assert!(r.in_text().await.is_empty());
         r.queries.edit_detail(r.id, |detail| {
             detail.mail.is_phishing = false;
             detail.mail.location = Location::Junk;
         });
-        assert_eq!(r.names().await, all);
-    }
-
-    /// Images of the text of `sizes` bytes, and how many are listed.
-    async fn listed_images(sizes: &[Option<u64>]) -> usize {
-        let r = reader().await;
-        let images = sizes.iter().enumerate().map(|(at, size)| {
-            let mut image = inline(&format!("i{at}"), "shown.png", "image/png");
-            image.size = size.map(|bytes| DeclaredSize {
-                bytes,
-                reliable: true,
-            });
-            image
-        });
-        r.holds(images.collect());
-        r.list().await.unwrap().len()
+        assert!(r.in_text().await.is_empty());
     }
 
     #[tokio::test]
-    async fn the_images_are_all_listed_when_the_view_has_no_room_for_them() {
-        assert_eq!(listed_images(&[Some(1); 50]).await, 0);
-        assert_eq!(listed_images(&[Some(1); 51]).await, 51);
-        let (large, rest) = (Some(3_000_000), Some(2_000_000));
-        assert_eq!(listed_images(&[large, large, rest]).await, 0);
-        let over = Some(2_000_001);
-        assert_eq!(listed_images(&[large, large, over]).await, 3);
-        assert_eq!(listed_images(&[Some(1), None]).await, 2);
+    async fn an_image_of_the_text_can_be_downloaded() {
+        let r = reader().await;
+        r.holds(vec![inline("1", "image.png", "image/png")]);
+        let link = r.prepare("1", false).await.unwrap();
+        assert_eq!(r.read(&link).await.unwrap().name, "image.png");
     }
 
     #[tokio::test]
-    async fn an_image_the_view_cannot_show_takes_none_of_its_room() {
+    async fn a_list_the_mailbox_cut_says_so() {
         let r = reader().await;
-        let mut images = vec![sized(inline("l", "large.png", "image/png"), 3_000_001)];
-        images.push(inline("s", "drawing.svg", "image/svg+xml"));
-        images.push(sized(listed("u", "unreferred.png", "image/png"), 8_000_000));
-        for at in 0..50 {
-            images.push(inline(&format!("i{at}"), "shown.png", "image/png"));
-        }
-        r.holds(images);
-        let names = ["large.png", "drawing.svg", "unreferred.png"];
-        assert_eq!(r.names().await, names);
+        let list = ListAttachments::new(r.f.deps.clone());
+        assert!(list.execute(r.id).await.unwrap().complete);
+        r.f.provider.attachments_cut();
+        let cut = list.execute(r.id).await.unwrap();
+        assert_eq!((cut.files.len(), cut.complete), (1, false));
     }
 
     #[tokio::test]
@@ -675,12 +672,8 @@ mod tests {
     #[tokio::test]
     async fn a_file_that_is_not_in_the_list_is_unknown() {
         let r = reader().await;
-        r.holds(vec![pdf("2"), inline("3", "shown.png", "image/png")]);
-        // Neither one the mail lacks nor an image of the text.
-        for id in ["9", "3"] {
-            let prepared = r.prepare(id, true).await;
-            assert!(matches!(prepared, Err(AttachmentError::UnknownAttachment)));
-        }
+        let prepared = r.prepare("9", true).await;
+        assert!(matches!(prepared, Err(AttachmentError::UnknownAttachment)));
         assert_eq!(r.contents_asked(), 0);
     }
 

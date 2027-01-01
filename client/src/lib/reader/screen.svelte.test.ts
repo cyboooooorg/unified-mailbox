@@ -7,7 +7,12 @@ import { locale } from '../i18n/locale.svelte';
 import { messages } from '../ui';
 import '../ui/tokens.css';
 import '../ui/base.css';
-import { createAttachments, type Attachment, type AttachmentsDeps } from './attachments.svelte';
+import {
+	createAttachments,
+	type Attachment,
+	type AttachmentList,
+	type AttachmentsDeps
+} from './attachments.svelte';
 import { createConversation, type ConversationDeps } from './conversation.svelte';
 import Reader from './Reader.svelte';
 import { createReader, type Facts, type View } from './reader.svelte';
@@ -57,6 +62,7 @@ const view = (over: Partial<View> = {}): View => ({
 	},
 	load_images: false,
 	remote_images: 12,
+	shown_images: [],
 	links: [
 		{ text: 'Offers', url: 'https://example.org/offers' },
 		{ text: '', url: 'https://xn--exmple-cua.test/a-very-long-path' }
@@ -99,7 +105,7 @@ beforeEach(async () => {
 	for (const one of [fetchList, prepare, save]) one.mockReset();
 	fetchConversation.mockReset().mockResolvedValue({ mails: [], total: 1 });
 	onopen.mockReset();
-	fetchList.mockResolvedValue([]);
+	fetchList.mockResolvedValue({ files: [], complete: true });
 	prepare.mockResolvedValue({ url: '/invented' });
 	onclose.mockReset();
 	onmark.mockReset();
@@ -844,18 +850,22 @@ describe('the attachments', () => {
 		size: 184_000,
 		warning: null,
 		download: 'yes',
+		in_text: false,
 		...over
 	});
+	const list = (...files: Attachment[]): AttachmentList => ({ files, complete: true });
 	const row = (name: string) => browser.getByRole('listitem').filter({ hasText: name });
 
 	it('show their name, their size and why one cannot be downloaded', async () => {
-		fetchList.mockResolvedValue([
-			file(),
-			file({ id: '2', name: 'macros.xlsm', warning: 'risky_type' }),
-			file({ id: '3', name: 'film.mov', size: 61_000_000, download: 'too_large' }),
-			file({ id: '4', name: 'Album', size: 300, download: 'cloud_link' }),
-			file({ id: '5', name: 'unknown.bin', size: null })
-		]);
+		fetchList.mockResolvedValue(
+			list(
+				file(),
+				file({ id: '2', name: 'macros.xlsm', warning: 'risky_type' }),
+				file({ id: '3', name: 'film.mov', size: 61_000_000, download: 'too_large' }),
+				file({ id: '4', name: 'Album', size: 300, download: 'cloud_link' }),
+				file({ id: '5', name: 'unknown.bin', size: null })
+			)
+		);
 		await read();
 		await expect.element(browser.getByRole('list', { name: '5 attachments' })).toBeVisible();
 		await expect.element(row('invented.pdf')).toMatchTextContent(/184\skB/);
@@ -881,6 +891,45 @@ describe('the attachments', () => {
 		expect(document.body.textContent).not.toMatch(/attachment/i);
 	});
 
+	it('hold the images of the text that the view did not show', async () => {
+		answer.view = view({ shown_images: ['2', '4'] });
+		fetchList.mockResolvedValue(
+			list(
+				file(),
+				file({ id: '2', name: 'logo.png', in_text: true }),
+				file({ id: '3', name: 'photo.jpg', in_text: true }),
+				// Declared as something else, and shown all the same.
+				file({ id: '4', name: 'odd.bin' })
+			)
+		);
+		await read();
+		await expect.element(browser.getByRole('list', { name: '2 attachments' })).toBeVisible();
+		await expect
+			.element(row('photo.jpg'))
+			.toMatchTextContent('An image of the text, not shown in the mail.');
+		await expect.element(row('invented.pdf')).not.toMatchTextContent('An image of the text');
+		await expect.element(row('logo.png')).not.toBeInTheDocument();
+		await expect.element(row('odd.bin')).not.toBeInTheDocument();
+		await button('Download photo.jpg').click();
+		await expect.poll(() => prepare.mock.calls).toEqual([[1, '3', false]]);
+	});
+
+	it('leave the images of the text out until the view came', async () => {
+		fetchList.mockResolvedValue(list(file(), file({ id: '2', name: 'logo.png', in_text: true })));
+		await read('view');
+		await expect.element(browser.getByRole('heading', { name: '1 attachment' })).toBeVisible();
+		await expect.element(row('logo.png')).not.toBeInTheDocument();
+	});
+
+	it.each([
+		['beside those listed', [file()], /may have other files that cannot be listed/],
+		['when none is listed', [], /may have files that cannot be listed/]
+	])('say that some may be missing, %s', async (_, files, told) => {
+		fetchList.mockResolvedValue({ files, complete: false });
+		await read();
+		await expect.element(text(told)).toBeVisible();
+	});
+
 	it('are not asked for when the mailbox lost the mail', async () => {
 		answer.facts = facts({ gone: true });
 		await read();
@@ -891,7 +940,7 @@ describe('the attachments', () => {
 	it('say when they are being prepared, and keep the focus', async () => {
 		let settle!: (link: { url: string }) => void;
 		prepare.mockReturnValue(new Promise((resolve) => (settle = resolve)));
-		fetchList.mockResolvedValue([file()]);
+		fetchList.mockResolvedValue(list(file()));
 		await read();
 		await button('Download invented.pdf').click();
 		await expect.element(button('Preparing invented.pdf…')).toHaveTextContent('Preparing…');
@@ -903,14 +952,14 @@ describe('the attachments', () => {
 
 	it('say why one could not be downloaded', async () => {
 		prepare.mockResolvedValue({ error: 'An invented reason.' });
-		fetchList.mockResolvedValue([file()]);
+		fetchList.mockResolvedValue(list(file()));
 		await read();
 		await button('Download invented.pdf').click();
 		await expect.poll(() => messages.current?.text).toBe('An invented reason.');
 	});
 
 	it('with a warning are asked about first', async () => {
-		fetchList.mockResolvedValue([file({ name: 'macros.xlsm', warning: 'risky_type' })]);
+		fetchList.mockResolvedValue(list(file({ name: 'macros.xlsm', warning: 'risky_type' })));
 		await read();
 		await button('Download macros.xlsm').click();
 		const dialog = browser.getByRole('dialog', { name: /^Download .*macros\.xlsm/ });
@@ -931,7 +980,7 @@ describe('the attachments', () => {
 
 	it('are asked about when the mail turned dangerous since', async () => {
 		prepare.mockResolvedValueOnce('confirm');
-		fetchList.mockResolvedValue([file()]);
+		fetchList.mockResolvedValue(list(file()));
 		await read();
 		await button('Download invented.pdf').click();
 		await expect
@@ -942,7 +991,7 @@ describe('the attachments', () => {
 	});
 
 	it('that could not be listed can be asked for again', async () => {
-		fetchList.mockResolvedValueOnce(null).mockResolvedValue([file()]);
+		fetchList.mockResolvedValueOnce(null).mockResolvedValue(list(file()));
 		await read();
 		await expect.element(text('The attachments could not be listed.')).toBeVisible();
 		// The mail itself is there.
@@ -966,16 +1015,16 @@ describe('the attachments', () => {
 	});
 
 	it('keep their warning when they cannot be downloaded here', async () => {
-		fetchList.mockResolvedValue([
-			file({ name: 'Album', warning: 'dangerous_mail', download: 'cloud_link' })
-		]);
+		fetchList.mockResolvedValue(
+			list(file({ name: 'Album', warning: 'dangerous_mail', download: 'cloud_link' }))
+		);
 		await read();
 		await expect.element(row('Album')).toMatchTextContent('This mail looks dangerous.');
 		await expect.element(row('Album')).toMatchTextContent('A link to a file kept elsewhere');
 	});
 
 	it('show without waiting for the document', async () => {
-		fetchList.mockResolvedValue([file()]);
+		fetchList.mockResolvedValue(list(file()));
 		await read('view');
 		await expect.element(button('Download invented.pdf')).toBeVisible();
 		expect(frame()).toBeNull();
@@ -983,7 +1032,7 @@ describe('the attachments', () => {
 
 	it('show a whole name, without what could turn it round', async () => {
 		const name = `${'a'.repeat(120)}\u202efdp.exe`;
-		fetchList.mockResolvedValue([file({ name })]);
+		fetchList.mockResolvedValue(list(file({ name })));
 		await browser.viewport(360, 740);
 		await read();
 		await expect.element(button(`Download ${'a'.repeat(120)}fdp.exe`)).toBeVisible();
@@ -1003,8 +1052,8 @@ describe('the attachments', () => {
 	});
 
 	it('are listed again once the server knows that the mail is dangerous', async () => {
-		fetchList.mockResolvedValueOnce([file()]);
-		fetchList.mockResolvedValue([file({ warning: 'dangerous_mail' })]);
+		fetchList.mockResolvedValueOnce(list(file()));
+		fetchList.mockResolvedValue(list(file({ warning: 'dangerous_mail' })));
 		const { reader } = await read();
 		await expect.element(button('Download invented.pdf')).toBeVisible();
 		// Shown before it is stored: an answer now could still be the old one.
@@ -1018,7 +1067,7 @@ describe('the attachments', () => {
 	});
 
 	it('take their question away with the mail', async () => {
-		fetchList.mockResolvedValue([file({ warning: 'risky_type' })]);
+		fetchList.mockResolvedValue(list(file({ warning: 'risky_type' })));
 		const { reader } = await read();
 		await button('Download invented.pdf').click();
 		await expect.element(browser.getByRole('dialog')).toBeVisible();
@@ -1027,17 +1076,22 @@ describe('the attachments', () => {
 		expect(prepare).not.toHaveBeenCalled();
 	});
 
-	it('that come late leave the text in place once scrolled', async () => {
+	it.each([
+		['files', '3 attachments'],
+		['a word on those missing', null]
+	])('that come late, %s, leave the text in place once scrolled', async (_, name) => {
 		answer.facts = facts({ formatted: false, text: 'Invented line.\n'.repeat(200) });
-		let settle!: (files: Attachment[]) => void;
+		let settle!: (files: AttachmentList) => void;
 		fetchList.mockReturnValue(new Promise((resolve) => (settle = resolve)));
 		await read();
 		const line = () => document.querySelector('.text')!.getBoundingClientRect().top;
 		await expect.poll(() => document.querySelector('.text')).not.toBeNull();
 		window.scrollTo(0, 400);
 		const before = line();
-		settle([file(), file({ id: '2' }), file({ id: '3' })]);
-		await expect.element(browser.getByRole('list', { name: '3 attachments' })).toBeInTheDocument();
+		const files = [file(), file({ id: '2' }), file({ id: '3' })];
+		settle(name ? list(...files) : { files: [], complete: false });
+		const added = name ? browser.getByRole('list', { name }) : text(/may have files/);
+		await expect.element(added).toBeInTheDocument();
 		await expect.poll(() => Math.abs(line() - before)).toBeLessThan(2);
 		expect(window.scrollY).toBeGreaterThan(400);
 		window.scrollTo(0, 0);

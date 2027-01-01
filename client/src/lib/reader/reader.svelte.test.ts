@@ -42,6 +42,7 @@ const view = (over: Partial<View> = {}, token = 'a'): View => ({
 	},
 	load_images: false,
 	remote_images: 2,
+	shown_images: [],
 	links: [],
 	truncated: false,
 	...over
@@ -95,13 +96,50 @@ async function answerView(value: View | 'refused' | 'missing' | null, at = asked
 	asked.view[at].resolve(value);
 	await pass();
 }
-async function opened(over: Partial<Facts> = {}, answer: View | null = view()) {
+async function opened(
+	over: Partial<Facts> = {},
+	answer: View | 'refused' | 'missing' | null = view()
+) {
 	const reader = createReader(deps);
 	reader.open(1);
 	await answerFacts(facts(over));
 	if (asked.view.length > 0) await answerView(answer);
 	return reader;
 }
+
+describe('the images of the text shown', () => {
+	const shown = view({ shown_images: ['1.2'] });
+
+	it('are known once the view came, and stay with the plain text', async () => {
+		const reader = createReader(deps);
+		reader.open(1);
+		expect(reader.shownImages).toBeNull();
+		await answerFacts(facts());
+		expect(reader.shownImages).toBeNull();
+		await answerView(shown);
+		expect(reader.shownImages).toEqual(['1.2']);
+		reader.togglePlain();
+		expect(reader.shownImages).toEqual(['1.2']);
+	});
+
+	it('are none without a document', async () => {
+		for (const answer of ['refused', 'missing', null] as const) {
+			expect((await opened({}, answer)).shownImages).toEqual([]);
+			asked = { facts: [], view: [] };
+		}
+		expect((await opened({ formatted: false })).shownImages).toEqual([]);
+	});
+
+	it('are none when the document could not be loaded, or must leave', async () => {
+		const failed = await opened({}, shown);
+		failed.documentFailed();
+		expect(failed.shownImages).toEqual([]);
+		asked = { facts: [], view: [] };
+		const flagged = await opened({}, shown);
+		flagged.correct({ tag: null, is_phishing: true });
+		expect(flagged.shownImages).toEqual([]);
+	});
+});
 
 describe('the states', () => {
 	it('is closed until a mail opens, and after it closes', async () => {
@@ -171,7 +209,7 @@ describe('the states', () => {
 		['refused', 'refused', false],
 		['missing', null, true]
 	] as const)('falls back on the text when the view is %s', async (answer, notice, gone) => {
-		const reader = await opened({}, answer as unknown as View);
+		const reader = await opened({}, answer);
 		expect([reader.body, reader.notice, reader.gone]).toEqual(['text', notice, gone]);
 		// The facts may have changed with it.
 		expect(asked.facts).toHaveLength(2);

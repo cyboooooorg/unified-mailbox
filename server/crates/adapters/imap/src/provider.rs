@@ -13,8 +13,8 @@ use domain::{
 };
 use mail_parser::Encoding;
 use ports::{
-    AttachmentContent, FetchedMail, HTML_MAX_BYTES, Inventory, ListScope, Listed, ListedAttachment,
-    Listing, LockWritten, LockedIds, MailHtml, MailProvider, MailProviderError,
+    AttachmentContent, FetchedMail, HTML_MAX_BYTES, Inventory, ListScope, Listed,
+    ListedAttachments, Listing, LockWritten, LockedIds, MailHtml, MailProvider, MailProviderError,
     ProviderCredentials, Tagged,
 };
 use tokio::sync::{Mutex, MutexGuard, OwnedSemaphorePermit};
@@ -65,6 +65,8 @@ fn is_unreadable(error: &MailProviderError) -> bool {
 /// What the files of a mail are read from.
 struct Files {
     parts: Vec<Part>,
+    /// `false` when a limit of the parser left some out.
+    complete: bool,
     /// The message, when the parts were read from it rather than from its
     /// `BODYSTRUCTURE`.
     message: Option<Vec<u8>>,
@@ -497,11 +499,7 @@ impl Work<'_> {
             .content
             .as_deref()
             .ok_or_else(|| failed("imap_response_unreadable"))?;
-        let whole = raw.len() <= HTML_MAX_BYTES;
-        Ok(message::html(raw).map(|mut mail| {
-            mail.complete &= whole;
-            mail
-        }))
+        Ok(message::html(raw, raw.len() <= HTML_MAX_BYTES))
     }
 
     /// The parts of the mail `id`: from its `BODYSTRUCTURE`, or from the
@@ -527,6 +525,7 @@ impl Work<'_> {
                 parts => {
                     return Ok(Some(Files {
                         parts: parts?,
+                        complete: true,
                         message: None,
                         _turn: None,
                     }));
@@ -553,8 +552,10 @@ impl Work<'_> {
         if message.len() >= most {
             return Err(MailProviderError::TooLarge);
         }
+        let (parts, complete) = structure::of_message(&message);
         Ok(Files {
-            parts: structure::of_message(&message),
+            parts,
+            complete,
             message: Some(message),
             _turn: Some(turn),
         })
@@ -628,7 +629,7 @@ impl Work<'_> {
         &mut self,
         id: &ProviderMailId,
         turn: &mut WholeTurn,
-    ) -> Result<Option<Vec<ListedAttachment>>, MailProviderError> {
+    ) -> Result<Option<ListedAttachments>, MailProviderError> {
         let uid = Uid::parse(id)?;
         let Some(mail) = self.files(&uid, turn).await? else {
             return Ok(None);
@@ -640,10 +641,11 @@ impl Work<'_> {
             true => self.referred(&uid, &mail).await?,
             false => BTreeSet::new(),
         };
+        let complete = mail.complete;
         let files = mail.parts.into_iter().filter(Part::is_file);
-        let listed = files
+        let files = files
             .filter_map(|part| {
-                Some(ListedAttachment {
+                Some(ports::ListedAttachment {
                     // Longer than an identifier only past hundreds of levels.
                     id: AttachmentId::new(part.section.as_str()).ok()?,
                     size: Some(part.size()),
@@ -657,7 +659,7 @@ impl Work<'_> {
                 })
             })
             .collect();
-        Ok(Some(listed))
+        Ok(Some(ListedAttachments { files, complete }))
     }
 
     async fn attachment(
@@ -1390,7 +1392,7 @@ impl MailProvider for ImapProvider {
     async fn attachments(
         &self,
         id: &ProviderMailId,
-    ) -> Result<Vec<ListedAttachment>, MailProviderError> {
+    ) -> Result<ListedAttachments, MailProviderError> {
         work_in_turn!(self, work, turn => work.attachments(id, &mut turn))
     }
 

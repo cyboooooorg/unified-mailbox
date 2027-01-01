@@ -3,10 +3,11 @@ import { SvelteSet } from 'svelte/reactivity';
 import type { components } from '../api/schema';
 
 export type Attachment = components['schemas']['AttachmentDto'];
+export type AttachmentList = components['schemas']['AttachmentListDto'];
 
 export interface AttachmentsDeps {
 	/** `too_large`: the mail cannot be read. `missing`: not in the mailbox any more. */
-	fetchList(id: number): Promise<Attachment[] | 'too_large' | 'missing' | null>;
+	fetchList(id: number): Promise<AttachmentList | 'too_large' | 'missing' | null>;
 	/** The address of the file, or why not. `confirm`: only once the user accepted the warning. */
 	prepare(
 		id: number,
@@ -25,6 +26,7 @@ export function createAttachments(deps: AttachmentsDeps) {
 	/** As the server knows it; `null`: nothing to ask. */
 	let formatted: boolean | null = null;
 	let files = $state.raw<Attachment[]>([]);
+	let complete = $state(true);
 	let failure = $state<'too_large' | 'missing' | 'failed' | null>(null);
 	let retrying = $state(false);
 	/** Files of a mail the server found dangerous after it gave the list. */
@@ -44,6 +46,7 @@ export function createAttachments(deps: AttachmentsDeps) {
 		opening++;
 		clearTimeout(timer);
 		files = [];
+		complete = true;
 		failure = null;
 		retrying = false;
 		dangerous.clear();
@@ -56,8 +59,10 @@ export function createAttachments(deps: AttachmentsDeps) {
 		if (mine !== asked) return;
 		retrying = false;
 		dangerous.clear();
-		files = Array.isArray(answer) ? answer : [];
-		failure = Array.isArray(answer) ? null : (answer ?? 'failed');
+		const list = typeof answer === 'string' ? null : answer;
+		files = list?.files ?? [];
+		complete = list?.complete ?? true;
+		failure = typeof answer === 'string' ? answer : list ? null : 'failed';
 	}
 
 	return {
@@ -113,6 +118,10 @@ export function createAttachments(deps: AttachmentsDeps) {
 			return files.map((file) =>
 				dangerous.has(file.id) ? { ...file, warning: 'dangerous_mail' } : file
 			);
+		},
+		/** `false` when the mail may have files that the list does not. */
+		get complete() {
+			return complete;
 		},
 		get failure() {
 			return failure;

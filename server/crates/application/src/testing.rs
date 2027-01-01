@@ -618,6 +618,7 @@ impl ports::MailSanitizer for PlainSanitizer {
             pieces: vec![mail.html],
             slots: vec![],
             images: vec![],
+            shown_files: vec![],
             links: vec![],
             truncated: !mail.complete,
         })
@@ -1526,7 +1527,7 @@ mod tests {
         async fn attachments(
             &self,
             id: &ProviderMailId,
-        ) -> Result<Vec<ports::ListedAttachment>, ports::MailProviderError> {
+        ) -> Result<ports::ListedAttachments, ports::MailProviderError> {
             self.0.attachments(id).await
         }
         async fn attachment(
@@ -2639,6 +2640,8 @@ struct MailState {
     attachments: std::collections::HashMap<String, Vec<(ports::ListedAttachment, Vec<u8>)>>,
     /// `attachments` never answers.
     attachments_hang: bool,
+    /// `attachments` says that files may be missing.
+    attachments_cut: bool,
     /// `attachment` never answers.
     attachment_hangs: bool,
     /// Files listed whose content is gone.
@@ -2811,6 +2814,12 @@ impl FakeMailProvider {
         self.0.lock().unwrap().html.insert(id.to_owned(), html);
     }
 
+    /// The HTML of a mail, and the images it refers to.
+    pub fn set_html_with_images(&self, id: &str, html: &str, images: Vec<ports::InlineImage>) {
+        self.set_html(id, html);
+        self.0.lock().unwrap().html.get_mut(id).unwrap().images = images;
+    }
+
     /// The mail is plain text again.
     pub fn clear_html(&self, id: &str) {
         self.0.lock().unwrap().html.remove(id);
@@ -2827,6 +2836,11 @@ impl FakeMailProvider {
     pub fn lose_content(&self, attachment: &str) {
         let mut state = self.0.lock().unwrap();
         state.lost_contents.insert(attachment.to_owned());
+    }
+
+    /// From now on `attachments` says that files may be missing.
+    pub fn attachments_cut(&self) {
+        self.0.lock().unwrap().attachments_cut = true;
     }
 
     /// From now on `attachments` never answers.
@@ -3058,7 +3072,7 @@ impl ports::MailProvider for FakeMailProvider {
     async fn attachments(
         &self,
         id: &ProviderMailId,
-    ) -> Result<Vec<ports::ListedAttachment>, ports::MailProviderError> {
+    ) -> Result<ports::ListedAttachments, ports::MailProviderError> {
         let hangs = {
             let mut state = self.0.lock().unwrap();
             state.enter(format!("attachments {}", id.as_str()))?;
@@ -3070,7 +3084,10 @@ impl ports::MailProvider for FakeMailProvider {
         let mut state = self.0.lock().unwrap();
         state.find(id)?;
         let files = state.attachments.get(id.as_str()).into_iter().flatten();
-        Ok(files.map(|(listed, _)| listed.clone()).collect())
+        Ok(ports::ListedAttachments {
+            files: files.map(|(listed, _)| listed.clone()).collect(),
+            complete: !state.attachments_cut,
+        })
     }
 
     async fn attachment(

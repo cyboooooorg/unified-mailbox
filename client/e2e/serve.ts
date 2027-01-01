@@ -503,17 +503,17 @@ export async function serve(
 			const files = /^GET \/api\/v1\/mails\/(\d+)\/attachments$/.exec(route);
 			if (files) {
 				const all = FILES[Number(files[1])] ?? [];
-				json(
-					response,
-					200,
-					all.map(({ id, name, size, warning, download }) => ({
+				json(response, 200, {
+					files: all.map(({ id, name, size, warning, download, in_text }) => ({
 						id,
 						name,
 						size,
 						warning,
-						download
-					})) satisfies Schemas['AttachmentDto'][]
-				);
+						download,
+						in_text
+					})),
+					complete: true
+				} satisfies Schemas['AttachmentListDto']);
 				return;
 			}
 			const linked = /^POST \/api\/v1\/mails\/(\d+)\/attachment-links$/.exec(route);

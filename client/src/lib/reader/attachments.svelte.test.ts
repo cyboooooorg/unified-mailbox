@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createAttachments, type Attachment, type AttachmentsDeps } from './attachments.svelte';
+import {
+	createAttachments,
+	type Attachment,
+	type AttachmentList,
+	type AttachmentsDeps
+} from './attachments.svelte';
 
 const file = (over: Partial<Attachment> = {}): Attachment => ({
 	id: '1',
@@ -7,8 +12,10 @@ const file = (over: Partial<Attachment> = {}): Attachment => ({
 	size: 11,
 	warning: null,
 	download: 'yes',
+	in_text: false,
 	...over
 });
+const list = (...files: Attachment[]): AttachmentList => ({ files, complete: true });
 
 /** A promise and what settles it. */
 function later<T>() {
@@ -26,7 +33,7 @@ const make = () => createAttachments({ fetchList, prepare, save });
 beforeEach(() => {
 	vi.useFakeTimers();
 	for (const one of [fetchList, prepare, save]) one.mockReset();
-	fetchList.mockResolvedValue([file()]);
+	fetchList.mockResolvedValue(list(file()));
 	prepare.mockResolvedValue({ url: '/invented' });
 });
 afterEach(() => vi.useRealTimers());
@@ -67,14 +74,25 @@ describe('the list', () => {
 	});
 
 	it('of a mail left for another is dropped', async () => {
-		const first = later<Attachment[]>();
+		const first = later<AttachmentList>();
 		fetchList.mockReturnValueOnce(first.promise);
 		const attachments = make();
 		attachments.follow(1, true);
 		attachments.follow(2, null);
-		first.settle([file()]);
+		first.settle(list(file()));
 		await settled();
 		expect(attachments.files).toEqual([]);
+	});
+
+	it('says when files may be missing, for its mail only', async () => {
+		fetchList.mockResolvedValueOnce({ files: [file()], complete: false });
+		const attachments = make();
+		expect(attachments.complete).toBe(true);
+		attachments.follow(1, true);
+		await settled();
+		expect(attachments.complete).toBe(false);
+		attachments.follow(2, null);
+		expect(attachments.complete).toBe(true);
 	});
 
 	it('leaves with a mail that its mailbox lost', async () => {
@@ -86,12 +104,12 @@ describe('the list', () => {
 	});
 
 	it('of a mail closed since is dropped', async () => {
-		const first = later<Attachment[]>();
+		const first = later<AttachmentList>();
 		fetchList.mockReturnValueOnce(first.promise);
 		const attachments = make();
 		attachments.follow(1, true);
 		attachments.follow(null, null);
-		first.settle([file()]);
+		first.settle(list(file()));
 		await settled();
 		expect(attachments.files).toEqual([]);
 	});
@@ -100,7 +118,7 @@ describe('the list', () => {
 		const attachments = make();
 		attachments.follow(1, true);
 		await settled();
-		fetchList.mockResolvedValue([file({ warning: 'dangerous_mail' })]);
+		fetchList.mockResolvedValue(list(file({ warning: 'dangerous_mail' })));
 		attachments.follow(1, false);
 		expect(attachments.files).toEqual([file()]);
 		await settled();
@@ -183,7 +201,7 @@ describe('a download', () => {
 		prepare.mockReturnValue(link.promise);
 		const attachments = await opened();
 		const end = attachments.download('1', true);
-		fetchList.mockResolvedValue([file({ warning: 'dangerous_mail' })]);
+		fetchList.mockResolvedValue(list(file({ warning: 'dangerous_mail' })));
 		attachments.follow(1, false);
 		link.settle({ url: '/invented' });
 		await expect(end).resolves.toBe('confirm');

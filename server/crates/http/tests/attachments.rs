@@ -87,19 +87,34 @@ async fn the_files_of_a_mail_are_listed() {
     assert_eq!(res.status(), 200);
     assert_eq!(
         json(res).await,
-        json!([
-            {"id": "1", "name": "facture.pdf", "size": 13, "warning": null, "download": "yes"},
+        json!({"complete": true, "files": [
+            {"id": "1", "name": "facture.pdf", "size": 13, "warning": null, "download": "yes", "in_text": false},
             {"id": "2", "name": "tool.exe", "size": null, "warning": "risky_type",
-             "download": "yes"},
+             "download": "yes", "in_text": false},
             {"id": "3", "name": "shared.docx", "size": null, "warning": null,
-             "download": "cloud_link"},
+             "download": "cloud_link", "in_text": false},
             {"id": "4", "name": "video.mp4", "size": 60_000_000, "warning": null,
-             "download": "too_large"},
-        ])
+             "download": "too_large", "in_text": false},
+        ]})
     );
     m.h.mail_queries
         .edit_detail(m.id, |detail| detail.mail.is_phishing = true);
-    assert_eq!(json(list(&m).await).await[0]["warning"], "dangerous_mail");
+    assert_eq!(
+        json(list(&m).await).await["files"][0]["warning"],
+        "dangerous_mail"
+    );
+}
+
+#[tokio::test]
+async fn an_image_of_the_text_and_a_list_cut_are_told() {
+    let m = html_mailbox().await;
+    let mut image = listed("1", "photo.png", "image/png", Some(13));
+    image.in_html = true;
+    holds(&m, vec![image]);
+    m.provider.attachments_cut();
+    let body = json(list(&m).await).await;
+    assert_eq!(body["files"][0]["in_text"], true);
+    assert_eq!(body["complete"], false);
 }
 
 #[tokio::test]

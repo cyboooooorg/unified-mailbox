@@ -29,7 +29,8 @@ Keep one `HtmlSanitizer`: its clones share the limit of two at once.
 
 The result is cut where the source of each image goes, and `images` holds the
 bytes of an inline one or the address of a remote one. Joined with nothing in
-between, the pieces show no image.
+between, the pieces show no image. `shown_files` names the files of the mail
+that are among those images.
 
 ## What it does
 

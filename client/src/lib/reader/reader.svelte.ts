@@ -252,6 +252,15 @@ export function createReader(deps: ReaderDeps) {
 		get view() {
 			return view;
 		},
+		/**
+		 * The files of the mail that its document shows as images; `null` while it is not known.
+		 * They stay told while the plain text shows: the document is one touch away.
+		 */
+		get shownImages(): string[] | null {
+			const without = ['refused', 'failed', 'missing'].includes(viewStatus);
+			if (without || facts?.formatted === false) return [];
+			return view?.shown_images ?? null;
+		},
 		get images(): 'none' | 'blocked' | 'shown' {
 			if (body() !== 'document' || !withImages()) return 'none';
 			return wantImages ? 'shown' : 'blocked';
