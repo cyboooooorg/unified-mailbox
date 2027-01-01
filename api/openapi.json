@@ -6510,7 +6510,7 @@
           "done": {
             "type": "integer",
             "format": "int64",
-            "description": "Items processed with success.",
+            "description": "Items processed, the failed ones included.",
             "minimum": 0
           },
           "error": {
@@ -6523,7 +6523,7 @@
           "failed": {
             "type": "integer",
             "format": "int64",
-            "description": "Items that failed.",
+            "description": "Items that failed, among those processed.",
             "minimum": 0
           },
           "finished_at": {

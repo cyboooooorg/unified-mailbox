@@ -7,6 +7,7 @@ export const JOB_KIND_LABELS: Record<string, () => string> = {
 	mails_lock: () => m.job_kind_mails_lock(),
 	mails_move: () => m.job_kind_mails_move(),
 	mails_move_undo: () => m.job_kind_mails_move_undo(),
+	history_index: () => m.job_kind_history_index(),
 	resync: () => m.job_kind_resync()
 };
 

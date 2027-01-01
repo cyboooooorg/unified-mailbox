@@ -172,11 +172,11 @@
 			{#if job}
 				<div class="wide job">
 					<p role="status">
-						{#if running && job.done + job.failed === 0}
+						{#if running && job.done === 0}
 							{m.resync_under_way()}
 						{:else if running}
 							{m.resync_progress({
-								done: number(job.done + job.failed),
+								done: number(job.done),
 								total: number(job.total ?? listed.length)
 							})}
 						{:else if job.status === 'succeeded'}

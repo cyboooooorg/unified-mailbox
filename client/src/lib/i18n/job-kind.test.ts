@@ -27,6 +27,10 @@ describe('jobKindLabel', () => {
 		expect(jobKindLabel('resync')).toBe('Full resync');
 	});
 
+	it('labels_a_history_import', () => {
+		expect(jobKindLabel('history_index')).toBe('History import');
+	});
+
 	it('unknown_kind_is_shown_raw', () => {
 		expect(jobKindLabel('labels_sync')).toBe('labels_sync');
 	});

@@ -1744,14 +1744,14 @@ export interface components {
             created_at: string;
             /**
              * Format: int64
-             * @description Items processed with success.
+             * @description Items processed, the failed ones included.
              */
             done: number;
             /** @description Always present, `null` unless the job failed. */
             error: string | null;
             /**
              * Format: int64
-             * @description Items that failed.
+             * @description Items that failed, among those processed.
              */
             failed: number;
             /**

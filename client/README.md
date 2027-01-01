@@ -178,6 +178,14 @@ what each must tell. What matters when changing it:
   each minute while the page is visible.
 - Revoking the current device signs out without waiting for the event stream.
 
+### The import of the history
+
+Each account has a checkbox for the import of its history (older mails, archive
+and folders). `src/lib/i18n/history.ts` turns `history` and the running
+`history_index` job into words; a new error code of the server shows a general
+message until it is added there. The server sends `accounts_changed` when a pass
+starts and ends, and the progress comes from the `job` events.
+
 ### Sync
 
 `SyncSection.svelte`, at `/settings#sync`, where Home leads. The
