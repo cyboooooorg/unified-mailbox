@@ -1059,6 +1059,7 @@ neither first seen in junk nor tagged `spam`.
     },
     "load_images": false,
     "remote_images": 12,
+    "shown_images": ["3"],
     "links": [{ "text": "Our shop", "url": "https://shop.example/" }],
     "truncated": false
   }
@@ -1073,6 +1074,9 @@ neither first seen in junk nor tagged `spam`.
   without any. Loading them tells the sender that the mail was opened: do it
   when the user asks, or at once when `load_images` is `true`, which means that
   the sender is trusted and the mail passed DMARC.
+
+  `shown_images` holds the `id` of each file of the mail that the document shows
+  as an image: leave those out of the list of its files (below).
 - `GET /mail-views/document?t=…` is that document. It needs no bearer token,
   since an iframe sends none: load it in one with
   `sandbox="allow-same-origin"`, and never with `allow-scripts`. The address
@@ -1108,24 +1112,35 @@ written on the server's disk:
 - `GET /mails/{id}/attachments` lists them, in the order of the mail:
 
   ```json
-  [
-    {
-      "id": "2",
-      "name": "invoice.pdf",
-      "size": 184000,
-      "warning": null,
-      "download": "yes"
-    }
-  ]
+  {
+    "files": [
+      {
+        "id": "2",
+        "name": "invoice.pdf",
+        "size": 184000,
+        "warning": null,
+        "download": "yes",
+        "in_text": false
+      }
+    ],
+    "complete": true
+  }
   ```
 
   `name` is cleaned, safe to show and to save under. `size` is an estimate, or
   `null`. `warning` is `dangerous_mail` (the mail may only be shown as text),
   `risky_type` (the file may run code) or `null`. `download` is `yes`,
   `too_large` (over 50 MB) or `cloud_link` (a link to a file kept elsewhere:
-  open it in its mailbox). The images the formatted view shows are not listed:
-  when the mail holds more than it has room for (50 images, 8 MB in all), or
-  one of unknown size, they are all listed. The list takes 2 minutes at most.
+  open it in its mailbox). The list takes 2 minutes at most.
+
+  `in_text` marks an image that the text of the mail refers to. Only the
+  formatted view knows whether it shows it: leave out the files named by
+  `shown_images` of `POST /mails/{id}/view`, and show the others once the view
+  has answered, or failed.
+
+  `complete` is `false` when the mail may have other files, which only its
+  mailbox shows: past 1,000 attachments on Outlook; past 10,000 parts or 64
+  levels where an IMAP message is read whole, as behind Proton Mail Bridge.
 - `POST /mails/{id}/attachment-links` with `{"attachment_id": "2"}` reads the
   file and answers `{"url": "/api/v1/attachments/download?t=…",
   "expires_at": "…"}`. A file with a `warning` also needs `"confirmed": true`.

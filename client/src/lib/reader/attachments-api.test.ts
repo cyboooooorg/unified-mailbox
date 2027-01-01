@@ -18,8 +18,9 @@ beforeEach(() => {
 
 describe('the list', () => {
 	it('is what the server gives, empty too', async () => {
-		GET.mockResolvedValue({ data: [], response: new Response() });
-		await expect(attachmentsApi.fetchList(7)).resolves.toEqual([]);
+		const list = { files: [], complete: true };
+		GET.mockResolvedValue({ data: list, response: new Response() });
+		await expect(attachmentsApi.fetchList(7)).resolves.toEqual(list);
 		expect(GET).toHaveBeenCalledWith('/api/v1/mails/{id}/attachments', {
 			params: { path: { id: 7 } }
 		});

@@ -248,7 +248,7 @@
 			conversation={conversation.total}
 			onconversation={() => thread?.show()}
 		/>
-		<AttachmentList {attachments} />
+		<AttachmentList {attachments} shownImages={reader.shownImages} />
 
 		{#if reader.images === 'blocked' || links.length > 0 || linkAt !== null || (reader.view?.document && !reader.notice)}
 			<div class="tools">

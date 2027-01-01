@@ -6,13 +6,14 @@
 
 use chrono::{DateTime, Utc};
 use domain::{
-    AccountId, EmailAddress, HtmlPart, Location, MailMeta, MessageKey, ProviderMailId,
-    ReceivedSource, ThreadId,
+    AccountId, AttachmentId, EmailAddress, HtmlPart, Location, MailMeta, MessageKey,
+    ProviderMailId, ReceivedSource, ThreadId,
 };
 use mail_parser::{MessageParser, PartKind};
 use ports::{FetchedMail, InlineImages, MailHtml};
 
 use crate::headers::{self, Header};
+use crate::structure::{self, Leaf};
 use crate::{auth_results, tags::ToolTag};
 
 /// The domain of the ids Bridge makes up. It adds one to `References`.
@@ -101,15 +102,18 @@ pub(crate) fn parse(
     }
 }
 
-/// The HTML of a message, maybe cut, and the images it refers to; `None`
-/// without an HTML part. An attached mail's parts are not the message's.
-pub(crate) fn html(raw: &[u8]) -> Option<MailHtml> {
+/// The HTML of a message and the images it refers to; `None` without an HTML
+/// part. An attached mail's parts are not the message's. `whole` is `false`
+/// for a message that was cut: its last image may be half there, and is left
+/// out.
+pub(crate) fn html(raw: &[u8], whole: bool) -> Option<MailHtml> {
     let message = MessageParser::default().parse(raw)?;
-    let root = message.root();
+    let leaves = structure::leaves(message.root().root_part());
     // Walked here: `html_body` misses the HTML beside a text inside a
     // `multipart/alternative`, as Apple Mail sends it.
-    let parts = root
-        .parts()
+    let parts = leaves
+        .iter()
+        .map(|leaf| leaf.part)
         .filter(|part| matches!(part.kind(), PartKind::Html))
         .map(|part| HtmlPart {
             part,
@@ -126,21 +130,23 @@ pub(crate) fn html(raw: &[u8]) -> Option<MailHtml> {
     if html.is_empty() {
         return None;
     }
-    let complete = ports::cut_html(&mut html);
+    let complete = ports::cut_html(&mut html) && whole;
 
-    let cids: Vec<String> = root
-        .parts()
-        .filter_map(|part| part.content_id().and_then(domain::content_id))
+    let cids: Vec<String> = leaves
+        .iter()
+        .filter_map(|leaf| leaf.part.content_id().and_then(domain::content_id))
         .collect();
     let referred = domain::referred_cids(&html, &cids);
     let mut images = InlineImages::new();
-    for part in root.parts() {
+    for Leaf { section, part, .. } in &leaves {
         let cid = part.content_id().and_then(domain::content_id);
         let Some(cid) = cid.filter(|cid| referred.contains(cid)) else {
             continue;
         };
-        if images.accepts(&cid, part.decoded_len()) {
-            images.add(&cid, part.decoded().into_owned());
+        let cut = !whole && part.offset_end() as usize == raw.len();
+        if !cut && images.accepts(&cid, part.decoded_len()) {
+            let file = AttachmentId::new(section.as_str()).ok();
+            images.add(&cid, file, part.decoded().into_owned());
         }
     }
     Some(MailHtml {

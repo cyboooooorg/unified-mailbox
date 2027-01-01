@@ -2510,8 +2510,9 @@ async fn the_images_the_html_refers_to_come_with_it() {
 
     let mail = html_of(&raw).await.unwrap();
 
-    let expected = ["one@x", "two@x"].map(|cid| InlineImage {
+    let expected = [("one@x", "2"), ("two@x", "3")].map(|(cid, section)| InlineImage {
         content_id: cid.into(),
+        file: Some(attachment_id(section)),
         kind: ImageKind::Png,
         bytes: PNG.to_vec(),
     });
@@ -2638,7 +2639,9 @@ fn described(structure: &str, sections: &[(&str, &str)]) -> Env {
 }
 
 async fn attachments_of(env: &Env) -> Result<Vec<ListedAttachment>, MailProviderError> {
-    env.open().await.attachments(&id("100:1:INBOX")).await
+    let listed = env.open().await.attachments(&id("100:1:INBOX")).await?;
+    assert!(listed.complete);
+    Ok(listed.files)
 }
 
 async fn content_of(env: &Env, section: &str, max: usize) -> AttachmentContent {
@@ -3157,7 +3160,9 @@ async fn assert_whole_mail_read(env: &Env) {
     let provider = env.open().await;
     let mail = id("100:1:INBOX");
 
-    assert_eq!(provider.attachments(&mail).await.unwrap(), whole_files());
+    let listed = provider.attachments(&mail).await.unwrap();
+    assert_eq!(listed.files, whole_files());
+    assert!(listed.complete);
     for (section, content) in [
         ("1.2", &b"\x89PNG\r\n\x1a\nimage"[..]),
         ("2", b"%PDF-1.4"),
@@ -3322,12 +3327,125 @@ async fn a_message_nested_without_end_is_read_without_overflow() {
     let attached = "Content-Type: message/rfc822\n\n".repeat(5_000) + "Subject: s\n\nx";
     // A file deeper than the parser goes is not listed.
     for (raw, files) in [(nested_multiparts(5_000), 0), (attached, 1)] {
-        let env = behind_bridge(&raw);
-
-        assert_eq!(attachments_of(&env).await.unwrap().len(), files);
+        assert_eq!(listing_of(&raw).await.0.len(), files);
     }
     let shallow = behind_bridge(&nested_multiparts(10));
     assert_eq!(attachments_of(&shallow).await.unwrap().len(), 1);
+}
+
+/// A message read whole, and whether its list is complete.
+async fn listing_of(raw: &str) -> (Vec<String>, bool) {
+    let provider = behind_bridge(raw).open().await;
+    let listed = provider.attachments(&id("100:1:INBOX")).await.unwrap();
+    let mimes = listed.files.into_iter().map(|file| file.mime);
+    (mimes.collect(), listed.complete)
+}
+
+const PDF_PART: &str = "Content-Type: application/pdf\n\nx";
+
+#[tokio::test]
+async fn files_past_the_parts_the_parser_reads_are_told_to_be_missing() {
+    // The `multipart` itself is a part: 9,999 files make the 10,000 that the
+    // parser reads, and nothing is missing then.
+    for (count, listed, complete) in [(9_999, 9_999, true), (10_000, 9_999, false)] {
+        let raw = multipart("mixed", &vec![PDF_PART; count]);
+
+        let (files, told) = listing_of(&raw).await;
+
+        assert_eq!((files.len(), told), (listed, complete), "{count}");
+    }
+}
+
+#[tokio::test]
+async fn files_after_an_attached_mail_of_too_many_parts_are_told_to_be_missing() {
+    let inner = multipart("digest", &vec!["Subject: s\n\nx"; 10_000]);
+    let attached = format!("Content-Type: message/rfc822\n\n{inner}");
+
+    let (files, complete) = listing_of(&multipart("mixed", &[&attached, PDF_PART])).await;
+
+    assert_eq!(files, ["message/rfc822"]);
+    assert!(!complete);
+}
+
+#[tokio::test]
+async fn files_deeper_than_the_parser_goes_are_told_to_be_missing() {
+    for (levels, listed) in [(63, 1), (64, 0)] {
+        let (files, complete) = listing_of(&nested_multiparts(levels)).await;
+
+        assert_eq!((files.len(), complete), (listed, listed == 1), "{levels}");
+    }
+    // An attached mail is one file, however deep it goes.
+    let attached = "Content-Type: message/rfc822\n\n".repeat(100) + "Subject: s\n\nx";
+    let (files, complete) = listing_of(&attached).await;
+    assert_eq!((files.len(), complete), (1, true));
+}
+
+#[tokio::test]
+async fn a_part_whose_type_is_past_the_headers_read_is_told_to_be_missing() {
+    let part = format!("{}{PDF_PART}", "X-A: b\n".repeat(66_000));
+
+    let (files, complete) = listing_of(&multipart("mixed", &[HTML_PART, &part])).await;
+
+    assert!(files.is_empty());
+    assert!(!complete);
+}
+
+/// The list names them the same, so the one not shown can be told.
+#[tokio::test]
+async fn an_image_is_named_as_its_file_when_two_have_its_id() {
+    let image = |content: &str| {
+        format!(
+            "Content-Type: image/png\nContent-ID: <a@x>\n\
+             Content-Transfer-Encoding: base64\n\n{content}"
+        )
+    };
+    // `<svg/>`, then two images.
+    let images = ["PHN2Zy8+", PNG_BASE64, PNG_BASE64].map(image);
+    let html = "Content-Type: text/html\n\n<img src=cid:a@x>";
+    let related = multipart("related", &[html, &images[0], &images[1], &images[2]]);
+    let env = behind_bridge(&multipart("mixed", &[&related, PDF_PART]));
+    let provider = env.open().await;
+
+    let mail = provider.fetch_html(&id("100:1:INBOX")).await.unwrap();
+
+    let shown = mail.unwrap().images.into_iter().map(|image| image.file);
+    assert_eq!(shown.collect::<Vec<_>>(), [Some(attachment_id("1.3"))]);
+    let listed = attachments_of(&env).await.unwrap();
+    let listed: Vec<_> = listed.iter().map(|f| (f.id.as_str(), f.in_html)).collect();
+    let all = [("1.2", true), ("1.3", true), ("1.4", true), ("2", false)];
+    assert_eq!(listed, all);
+}
+
+#[tokio::test]
+async fn an_image_cut_with_its_message_is_left_out() {
+    let image = |cid: &str, content: &str| {
+        format!(
+            "Content-Type: image/png\nContent-ID: <{cid}>\n\
+             Content-Transfer-Encoding: base64\n\n{content}"
+        )
+    };
+    let filler = format!("X-A: b\n\n{}", "a".repeat(ports::HTML_MAX_BYTES - 2_000));
+    let cut = format!("iVBORw0KGgpp{}", "AAAA".repeat(2_000));
+    let raw = multipart(
+        "related",
+        &[
+            "Content-Type: text/html\n\n<img src=cid:whole@x><img src=cid:cut@x>",
+            &image("whole@x", PNG_BASE64),
+            &filler,
+            &image("cut@x", &cut),
+        ],
+    );
+
+    let mail = html_of(&raw).await.unwrap();
+
+    let shown: Vec<_> = mail.images.iter().map(|i| i.content_id.as_str()).collect();
+    assert_eq!(shown, ["whole@x"]);
+
+    // Last in a message that is whole, though its `multipart` is not closed.
+    let html = "Content-Type: text/html\n\n<img src=cid:last@x>";
+    let raw = multipart("related", &[html, &image("last@x", PNG_BASE64)]);
+    let open = raw.trim_end().trim_end_matches("--related--");
+    assert_eq!(html_of(open).await.unwrap().images.len(), 1);
 }
 
 /// `levels` attached mails, each inside the one before, in a mail of one
@@ -3378,7 +3496,7 @@ async fn a_message_is_read_whole_up_to_one_byte_under_the_limit() {
         let file = provider.attachment(&mail, &attachment_id("1"), 1_000).await;
 
         if read {
-            assert_eq!(files.unwrap().len(), 1, "{limit}");
+            assert_eq!(files.unwrap().files.len(), 1, "{limit}");
             assert_eq!(file, Ok(AttachmentContent::Bytes(b"x".to_vec())));
         } else {
             assert_eq!(files, Err(MailProviderError::TooLarge), "{limit}");
@@ -3389,7 +3507,7 @@ async fn a_message_is_read_whole_up_to_one_byte_under_the_limit() {
 
 const WHOLE_FETCH: &str = "UID FETCH 1 (UID FLAGS BODY.PEEK[]<0.";
 
-type Read = tokio::task::JoinHandle<Result<Vec<ListedAttachment>, MailProviderError>>;
+type Read = tokio::task::JoinHandle<Result<ports::ListedAttachments, MailProviderError>>;
 
 fn list_on(provider: &Arc<dyn MailProvider>) -> Read {
     let provider = provider.clone();
@@ -3432,7 +3550,7 @@ async fn two_messages_are_read_whole_at_a_time() {
 
     // A read given up lets the next one ask.
     first.abort();
-    assert_eq!(third.await.unwrap().unwrap(), whole_files());
+    assert_eq!(third.await.unwrap().unwrap().files, whole_files());
     assert_eq!(env.server.commands(WHOLE_FETCH), 3);
 }
 
@@ -3449,7 +3567,7 @@ async fn a_read_given_up_while_it_waits_takes_no_turn() {
     given_up.abort();
     first.abort();
 
-    assert_eq!(next.await.unwrap().unwrap(), whole_files());
+    assert_eq!(next.await.unwrap().unwrap().files, whole_files());
     assert_eq!(env.server.commands(WHOLE_FETCH), 3);
 }
 
@@ -3475,6 +3593,7 @@ async fn html_that_cannot_be_read_leaves_the_images_as_files() {
         let files = provider.attachments(&id("100:1:INBOX")).await;
 
         let files = files.unwrap_or_else(|error| panic!("{fault:?}: {error}"));
+        let files = files.files;
         assert_eq!(files.len(), 5, "{fault:?}");
         assert!(files.iter().all(|file| !file.in_html), "{fault:?}");
         // The next call has a connection that works.
@@ -3538,7 +3657,7 @@ async fn an_attached_mail_in_base64_is_named_and_given_decoded() {
     let provider = env.open().await;
     let mail = id("100:1:INBOX");
 
-    let files = provider.attachments(&mail).await.unwrap();
+    let files = provider.attachments(&mail).await.unwrap().files;
     let read = provider.attachment(&mail, &attachment_id("1"), 1_000).await;
 
     assert_eq!(files[0].name.as_deref(), Some("inside"));

@@ -563,9 +563,10 @@ fn content() -> ResponseTemplate {
     json(200, &body.to_string())
 }
 
-fn image(cid: &str) -> InlineImage {
+fn image(id: &str, cid: &str) -> InlineImage {
     InlineImage {
         content_id: cid.into(),
+        file: AttachmentId::new(id).ok(),
         kind: ImageKind::Png,
         bytes: PNG.to_vec(),
     }
@@ -631,7 +632,7 @@ async fn fetch_html_reads_the_images_the_html_refers_to() {
 
     let mail = html_of(&provider).await.unwrap().unwrap();
 
-    assert_eq!(mail.images, [image("one@x"), image("two@x")]);
+    assert_eq!(mail.images, [image("a1", "one@x"), image("a2", "two@x")]);
 }
 
 #[tokio::test]
@@ -648,7 +649,7 @@ async fn fetch_html_leaves_out_an_image_that_cannot_be_read() {
 
     let mail = html_of(&provider).await.unwrap().unwrap();
 
-    assert_eq!(mail.images, [image("here@x")]);
+    assert_eq!(mail.images, [image("a2", "here@x")]);
 }
 
 #[tokio::test]
@@ -755,7 +756,7 @@ async fn fetch_html_stops_asking_for_images_on_a_rate_limit_or_an_outage() {
 
         // The first image, then one attempt for the second.
         assert_eq!(attachment_requests(&env).await, 2, "{status}");
-        assert_eq!(mail.images, [image("0@x")]);
+        assert_eq!(mail.images, [image("a0", "0@x")]);
     }
 }
 
@@ -773,7 +774,7 @@ async fn fetch_html_looks_at_a_thousand_attachments() {
 
     let mail = html_of(&provider).await.unwrap().unwrap();
 
-    assert_eq!(mail.images, [image("in@x")]);
+    assert_eq!(mail.images, [image("a1", "in@x")]);
 }
 
 fn limited() -> ResponseTemplate {
@@ -853,7 +854,7 @@ async fn fetch_html_returns_what_it_has_when_the_images_take_too_long() {
     mount_attachment(&env, "a1", content(), 1).await;
     mount_attachment(&env, "a2", content().set_delay(slow), 1).await;
     let mail = html_of(&provider).await.unwrap().unwrap();
-    assert_eq!(mail.images, [image("a@x")]);
+    assert_eq!(mail.images, [image("a1", "a@x")]);
 
     let (env, provider) = impatient_mailbox(html).await;
     mount_attachments(&env, listing().set_delay(slow), 1).await;
@@ -903,7 +904,9 @@ fn file(id: &str, name: &str, mime: &str, size: u64, in_html: bool) -> ListedAtt
 async fn files_of(
     provider: &Arc<dyn MailProvider>,
 ) -> Result<Vec<ListedAttachment>, MailProviderError> {
-    provider.attachments(&id("m1")).await
+    let listed = provider.attachments(&id("m1")).await?;
+    assert!(listed.complete);
+    Ok(listed.files)
 }
 
 async fn content_of(
@@ -1009,6 +1012,40 @@ async fn attachments_reads_every_page() {
             file("a2", "b.txt", "text/plain", 2, false),
         ]
     );
+}
+
+#[tokio::test]
+async fn attachments_past_a_thousand_are_left_out_and_it_says_so() {
+    for (count, complete) in [(1_000, true), (1_001, false)] {
+        let (env, provider) = mailbox().await;
+        let file = |i| entry("fileAttachment", &format!("a{i}"), "a.txt", None, 1);
+        mount_files(&env, page(&(0..count).map(file).collect::<Vec<_>>())).await;
+
+        let listed = provider.attachments(&id("m1")).await.unwrap();
+
+        assert_eq!((listed.files.len(), listed.complete), (1_000, complete));
+    }
+}
+
+/// The list names them the same, so the one not shown can be told.
+#[tokio::test]
+async fn fetch_html_names_the_file_of_an_image_when_two_have_its_id() {
+    let (env, provider) = html_mailbox("html", "<img src=cid:a@x>").await;
+    mount_attachments(&env, listed(&[("a1", "a@x", 13), ("a2", "a@x", 13)]), 1).await;
+    mount_attachment(&env, "a1", content(), 1).await;
+    mount_attachment(&env, "a2", content(), 0).await;
+    let both = ["a1", "a2"].map(|id| {
+        let mut entry = entry("fileAttachment", id, "i.png", Some("image/png"), 8);
+        entry["contentId"] = value!("a@x");
+        entry
+    });
+    mount_files(&env, page(&both)).await;
+
+    let mail = html_of(&provider).await.unwrap().unwrap();
+
+    assert_eq!(mail.images, [image("a1", "a@x")]);
+    let files = files_of(&provider).await.unwrap();
+    assert!(files.len() == 2 && files.iter().all(|file| file.in_html));
 }
 
 /// Two inline images, the first referred to by the body of the mail.

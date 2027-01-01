@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use domain::ImageKind;
+use domain::{AttachmentId, ImageKind};
 use ports::{InlineImage, ViewImage};
 
 use super::*;
@@ -64,6 +64,7 @@ fn data_uri(mime: &str, bytes: &[u8]) -> String {
 fn inline(id: &str, bytes: Vec<u8>) -> InlineImage {
     InlineImage {
         content_id: id.to_owned(),
+        file: AttachmentId::new(format!("file of {id}")).ok(),
         kind: ImageKind::Png,
         bytes,
     }
@@ -506,6 +507,50 @@ mod images {
         assert_eq!(mail.images.len(), 101);
         assert_eq!(mail.slots.len(), 101);
         assert!(matches!(mail.images[100], ViewImage::Remote { .. }));
+    }
+
+    /// The files the view of `html` shows, when the mail has these images.
+    fn shown_files(html: &str, images: Vec<InlineImage>) -> Vec<String> {
+        let files = view(html, images).shown_files.into_iter();
+        files.map(|file| file.as_str().to_owned()).collect()
+    }
+
+    #[test]
+    fn the_view_names_the_files_it_shows() {
+        let images = || ["y", "x", "z"].map(|id| inline(id, png(24))).to_vec();
+        // In the order of the mail; the same bytes are still two files.
+        let html = "<img src='cid:x'><img src='cid:y'><img src='cid:x'>";
+        assert_eq!(shown_files(html, images()), ["file of y", "file of x"]);
+        assert!(shown_files("<p>a</p>", images()).is_empty());
+        // One the style hides has its place all the same.
+        let hidden = "<p>a</p><img style='display:none' src='cid:x'>";
+        assert_eq!(shown_files(hidden, images()), ["file of x"]);
+        let mut unnamed = inline("x", png(24));
+        unnamed.file = None;
+        assert!(shown_files("<img src='cid:x'>", vec![unnamed]).is_empty());
+    }
+
+    #[test]
+    fn a_file_the_view_does_not_show_is_not_named() {
+        for html in [
+            "<a href='cid:x'>see</a>",
+            "<p style='background:url(cid:x)'>a</p>",
+            "<table background='cid:x'><tr><td>a</td></tr></table>",
+            "<p>cid:x</p>",
+        ] {
+            let files = shown_files(html, vec![inline("x", png(24))]);
+            assert!(files.is_empty(), "{html}");
+        }
+        let html = "<p>a</p><img src='cid:x'>";
+        for bytes in [png_of(10_000, 5_001), png(3_000_001), b"ftypheic".to_vec()] {
+            assert!(shown_files(html, vec![inline("x", bytes)]).is_empty());
+        }
+        let past_the_cut = format!("<p>{}</p><img src='cid:x'>", "a".repeat(CHARS_MAX));
+        assert!(shown_files(&past_the_cut, vec![inline("x", png(24))]).is_empty());
+        // The images written in the text take the place of the last one.
+        let [a, b, c] = [3_000_000, 2_999_999, 2_000_001].map(uri);
+        let html = format!("<img src='{a}'><img src='{b}'><img src='{c}'><img src='cid:x'>");
+        assert!(shown_files(&html, vec![inline("x", png(24))]).is_empty());
     }
 
     /// The first pass gives up for the text, the second reads the images

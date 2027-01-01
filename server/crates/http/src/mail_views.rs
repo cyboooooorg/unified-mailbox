@@ -101,6 +101,9 @@ pub struct MailViewDto {
     pub load_images: bool,
     /// How many remote images the mail has, 100 at most.
     pub remote_images: usize,
+    /// The `id`s of the files of the mail that the document shows as images
+    /// of its text, 50 at most; empty without a document.
+    pub shown_images: Vec<String>,
     /// The distinct links, in the order of the mail, 200 at most.
     pub links: Vec<MailLinkDto>,
     /// The mail was too long, and cut.
@@ -114,6 +117,7 @@ impl From<Option<ShownMail>> for MailViewDto {
                 document: None,
                 load_images: false,
                 remote_images: 0,
+                shown_images: vec![],
                 links: vec![],
                 truncated: false,
             };
@@ -122,6 +126,8 @@ impl From<Option<ShownMail>> for MailViewDto {
         let remote_images = images
             .filter(|image| matches!(image, ViewImage::Remote { .. }))
             .count();
+        let shown = view.mail.shown_files.iter();
+        let shown_images = shown.map(|file| file.as_str().to_owned());
         let url = format!("{DOCUMENT_PATH}?t={}", view.token.as_str());
         MailViewDto {
             document: Some(MailDocumentDto {
@@ -131,6 +137,7 @@ impl From<Option<ShownMail>> for MailViewDto {
             }),
             load_images,
             remote_images,
+            shown_images: shown_images.collect(),
             links: view.mail.links.iter().map(MailLinkDto::from).collect(),
             truncated: view.mail.truncated,
         }
@@ -333,6 +340,7 @@ mod tests {
                     bytes: vec![],
                 },
             ],
+            shown_files: vec![],
             links: vec![],
             truncated: false,
         };

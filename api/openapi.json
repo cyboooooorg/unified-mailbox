@@ -3263,7 +3263,7 @@
     "/api/v1/mails/{id}/attachments": {
       "get": {
         "summary": "Lists the files of a mail, in its order, as its mailbox has them now.",
-        "description": "The images the formatted view shows are not among them: when it has no\nroom for all of them, they are all listed. The answer may take 2 minutes,\nwhere the whole message is read for it.",
+        "description": "The images of its text are among them, told by `in_text`. The answer may take 2 minutes,\nwhere the whole message is read for it.",
         "operationId": "list_attachments",
         "parameters": [
           {
@@ -3283,10 +3283,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/AttachmentDto"
-                  }
+                  "$ref": "#/components/schemas/AttachmentListDto"
                 }
               }
             }
@@ -5472,7 +5469,8 @@
           "name",
           "size",
           "warning",
-          "download"
+          "download",
+          "in_text"
         ],
         "properties": {
           "download": {
@@ -5487,6 +5485,10 @@
           "id": {
             "type": "string",
             "description": "Opaque: give it back to ask for a link."
+          },
+          "in_text": {
+            "type": "boolean",
+            "description": "An image the text of the mail refers to. Leave it out while the\nformatted view shows it: when its `id` is among the `shown_images` of\n`POST /mails/{id}/view`."
           },
           "name": {
             "type": "string",
@@ -5535,6 +5537,27 @@
           "url": {
             "type": "string",
             "description": "Relative to the server. It needs no bearer token: whoever has it can\ndownload the file until it expires."
+          }
+        }
+      },
+      "AttachmentListDto": {
+        "type": "object",
+        "description": "The files of a mail.",
+        "required": [
+          "files",
+          "complete"
+        ],
+        "properties": {
+          "complete": {
+            "type": "boolean",
+            "description": "False when the mail may have other files: it holds more than can be\nlisted, or too many levels. Its mailbox shows them."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AttachmentDto"
+            },
+            "description": "In the order of the mail."
           }
         }
       },
@@ -7393,6 +7416,7 @@
           "document",
           "load_images",
           "remote_images",
+          "shown_images",
           "links",
           "truncated"
         ],
@@ -7447,6 +7471,13 @@
             "type": "integer",
             "description": "How many remote images the mail has, 100 at most.",
             "minimum": 0
+          },
+          "shown_images": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The `id`s of the files of the mail that the document shows as images\nof its text, 50 at most; empty without a document."
           },
           "truncated": {
             "type": "boolean",

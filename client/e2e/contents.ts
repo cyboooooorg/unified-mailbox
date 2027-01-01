@@ -138,7 +138,14 @@ export function factsOf(
 export function viewOf(mail: Mail, token: string, until: number): Schemas['MailViewDto'] {
 	const content = contentOf(mail);
 	if (!content) {
-		return { document: null, load_images: false, remote_images: 0, links: [], truncated: false };
+		return {
+			document: null,
+			load_images: false,
+			remote_images: 0,
+			shown_images: [],
+			links: [],
+			truncated: false
+		};
 	}
 	const url = `/api/v1/mail-views/document?t=${token}`;
 	return {
@@ -149,6 +156,7 @@ export function viewOf(mail: Mail, token: string, until: number): Schemas['MailV
 		},
 		load_images: content.trusted ?? false,
 		remote_images: content.remote,
+		shown_images: [],
 		links: content.links,
 		truncated: false
 	};
@@ -199,6 +207,7 @@ export const FILES: Record<number, (Schemas['AttachmentDto'] & { bytes: string }
 			size: 184_320,
 			warning: null,
 			download: 'yes',
+			in_text: false,
 			bytes: 'an invented document'
 		},
 		{
@@ -207,6 +216,7 @@ export const FILES: Record<number, (Schemas['AttachmentDto'] & { bytes: string }
 			size: 52_100,
 			warning: 'risky_type',
 			download: 'yes',
+			in_text: false,
 			bytes: 'an invented sheet'
 		},
 		{
@@ -215,8 +225,17 @@ export const FILES: Record<number, (Schemas['AttachmentDto'] & { bytes: string }
 			size: 61_000_000,
 			warning: null,
 			download: 'too_large',
+			in_text: false,
 			bytes: ''
 		},
-		{ id: '4', name: 'Album', size: null, warning: null, download: 'cloud_link', bytes: '' }
+		{
+			id: '4',
+			name: 'Album',
+			size: null,
+			warning: null,
+			download: 'cloud_link',
+			in_text: false,
+			bytes: ''
+		}
 	]
 };

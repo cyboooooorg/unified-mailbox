@@ -1780,6 +1780,8 @@ async fn fetched_html(payload: Value) -> Option<MailHtml> {
 fn image(cid: &str, bytes: &[u8]) -> InlineImage {
     InlineImage {
         content_id: cid.into(),
+        // Of a part without a `partId`.
+        file: AttachmentId::new("root").ok(),
         kind: ImageKind::Png,
         bytes: bytes.to_vec(),
     }
@@ -1906,6 +1908,34 @@ async fn fetch_html_reads_the_images_the_html_refers_to() {
     let mail = html_of(&provider).await.unwrap().unwrap();
 
     assert_eq!(mail.images, [image("here@x", PNG), image("apart@x", PNG)]);
+}
+
+/// The list names them the same, so the one not shown can be told.
+#[tokio::test]
+async fn fetch_html_names_the_file_of_an_image_when_two_have_its_id() {
+    let image = |part: Value, id: &str| named(with_cid(at_part(part, id), "a@x"), "i.png");
+    let (env, provider) = html_mailbox(multipart(
+        "multipart/related",
+        vec![
+            part("text/html", b"<img src=cid:a@x><img src=cid:b@x>"),
+            image(part("image/png", b"<svg/>"), "0.1"),
+            image(part("image/png", PNG), "0.2"),
+            image(part("image/png", PNG), "0.3"),
+            with_cid(at_part(apart("image/png", "a1", 8), "0.4"), "b@x"),
+        ],
+    ))
+    .await;
+    mount_attachment(&env.server, "a1", attachment(PNG), 1).await;
+
+    let mail = html_of(&provider).await.unwrap().unwrap();
+
+    let shown = mail.images.iter().map(|image| image.file.as_ref().unwrap());
+    let shown: Vec<&str> = shown.map(AttachmentId::as_str).collect();
+    assert_eq!(shown, ["0.2", "0.4"]);
+    let listed = files_of(&provider).await.unwrap();
+    let listed: Vec<_> = listed.iter().map(|f| (f.id.as_str(), f.in_html)).collect();
+    let all = ["0.1", "0.2", "0.3", "0.4"].map(|id| (id, true));
+    assert_eq!(listed, all);
 }
 
 #[tokio::test]
@@ -2209,9 +2239,10 @@ fn file(id: &str, name: Option<&str>, mime: &str, size: u64, in_html: bool) -> L
 async fn files_of(
     provider: &Arc<dyn MailProvider>,
 ) -> Result<Vec<ListedAttachment>, MailProviderError> {
-    provider
-        .attachments(&ProviderMailId::new("m1").unwrap())
-        .await
+    let mail = ProviderMailId::new("m1").unwrap();
+    let listed = provider.attachments(&mail).await?;
+    assert!(listed.complete);
+    Ok(listed.files)
 }
 
 async fn content_of(

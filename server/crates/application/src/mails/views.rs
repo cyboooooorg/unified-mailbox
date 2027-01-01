@@ -175,6 +175,7 @@ mod tests {
             pieces: vec![String::new()],
             slots: vec![],
             images: vec![],
+            shown_files: vec![],
             links: vec![],
             truncated: false,
         };
