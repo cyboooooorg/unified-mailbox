@@ -106,6 +106,13 @@
 		type MoveTarget,
 		type Place
 	} from '../moves/moves';
+	import {
+		comingBack,
+		startTrust,
+		trustedText,
+		trustEndText,
+		type TrustPreview
+	} from '../moves/trust';
 	import { createReloadSync, type Loaded } from '../status/sync';
 	import { Button, Checkbox, Chip, ErrorMessage, IconButton, messages, SearchField } from '../ui';
 	import { hovers, narrow, twoPanes } from '../ui/width.svelte';
@@ -715,7 +722,10 @@
 			sent: false,
 			gone: false
 		}));
-		const move = answer.job === null ? null : showMove(mails, 'archive', answer.job);
+		const move =
+			answer.job === null
+				? null
+				: showMove(mails, 'archive', { job: answer.job, count: mails.length });
 		const undo = () => void unmute(id, move, mails, mates);
 		const of = messages.show(mutedText(mails.length), { undo, asked });
 		if (!move) return;
@@ -975,6 +985,33 @@
 		void follow(showMove(mails, to), mails, to);
 	}
 
+	/** Accepts the sender of this mail, listed or not: the server takes its mails back. */
+	export async function trust(mail: Movable, preview: TrustPreview): Promise<void> {
+		const asked = messages.stamp();
+		const job = await startTrust(mail.id);
+		if (typeof job === 'string') {
+			messages.follow(job);
+			return;
+		}
+		// Which others come back is not known here: the list is told when they have moved.
+		const mails = preview.rescues_mail ? [mail] : [];
+		const count = comingBack(preview);
+		const move = showMove(mails, 'inbox', { job, count });
+		const undo = async () => {
+			const end = await takeBack(move, mails);
+			messages.follow(end.refused ? m.trust_undo_failed() : undoText(end), {
+				minor: !end.refused && !end.unsure && end.failed === 0
+			});
+		};
+		const of = messages.show(trustedText(preview), { undo: () => void undo(), asked });
+		const end = await move.ended;
+		const text = trustEndText(preview, end);
+		if (text === null) return;
+		const some = !preview.trusted || end.unsure || end.failed < count;
+		messages.follow(text, { of, undo: some ? () => void undo() : undefined });
+		onstale();
+	}
+
 	interface Before {
 		/** The mail asked for last. */
 		id: number | null;
@@ -982,8 +1019,12 @@
 		at: number;
 		mates: Mail[];
 	}
-	/** Shows a move at once; `started` is its job when the server began it by itself. */
-	function showMove(mails: Movable[], to: MoveTarget, started?: number): Move {
+	/** Shows a move at once; `started`: as for `list.move`. */
+	function showMove(
+		mails: Movable[],
+		to: MoveTarget,
+		started?: { job: number; count: number }
+	): Move {
 		const before = { id: askedId, rows: list.items, at: list.rowOf(askedId), mates: [] as Mail[] };
 		if (before.at >= 0) before.mates = list.mailsOf(before.rows[before.at].id);
 		const move = list.move(mails, to, started);

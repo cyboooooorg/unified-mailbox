@@ -810,9 +810,9 @@ export function createMailList(deps: MailListDeps) {
 		/**
 		 * Moves mails, at once on screen: those the filters no longer show leave the list, and
 		 * come back when the mailbox did not take them. `started` is the job of a move the
-		 * server began by itself.
+		 * server began by itself, and how many mails it moves: some may not be known here.
 		 */
-		move(mails: Movable[], to: MoveTarget, started?: number): Move {
+		move(mails: Movable[], to: MoveTarget, started?: { job: number; count: number }): Move {
 			const mine = ++order;
 			const there: Place = { location: to, folder_path: null };
 			const jobs: { id: number; count: number }[] = [];
@@ -828,14 +828,18 @@ export function createMailList(deps: MailListDeps) {
 			const run = async (): Promise<Moved> => {
 				const result: Moved = { failed: 0, unsure: false };
 				let again = false;
-				const size = started === undefined ? MARK_MAX : mails.length;
-				for (let at = 0; at < mails.length && !undone; at += size) {
+				const size = started === undefined ? MARK_MAX : Math.max(mails.length, 1);
+				// A job of the server is followed even when no mail of it is known here.
+				for (let at = 0; (at === 0 || at < mails.length) && !undone; at += size) {
 					const part = mails.slice(at, at + size).map(({ id }) => ({ id, place: there }));
 					const ids = part.map(({ id }) => id);
-					const start = (started === undefined ? deps.startMove(ids, to) : Promise.resolve(started))
+					const count = started?.count ?? part.length;
+					const start = (
+						started === undefined ? deps.startMove(ids, to) : Promise.resolve(started.job)
+					)
 						.catch(() => null)
 						.then((id) => {
-							if (id !== null) jobs.push({ id, count: part.length });
+							if (id !== null) jobs.push({ id, count });
 							return id;
 						});
 					starting = start;
@@ -849,7 +853,7 @@ export function createMailList(deps: MailListDeps) {
 						settleMove(part, mine, null);
 					} else {
 						result.failed += end.failed;
-						const all = end.failed >= part.length;
+						const all = count > 0 && end.failed >= count;
 						if (!all && end.failed + end.skipped > 0) again = true;
 						settleMove(part, mine, !all);
 					}
@@ -879,13 +883,16 @@ export function createMailList(deps: MailListDeps) {
 					jobs.map(async ({ id, count }) => {
 						const undo = await deps.startUndo(id).catch(() => null);
 						const end = undo === null ? null : await deps.moveEnd(undo).catch(() => null);
-						if (undo === null) result.failed += count;
-						else if (end === null) result.unsure = true;
+						if (undo === null) {
+							result.failed += count;
+							result.refused = true;
+						} else if (end === null) result.unsure = true;
 						// Moved again since, from here or elsewhere: it is left alone.
 						else result.failed += end.failed + end.skipped;
 					})
 				);
-				const none = !result.unsure && result.failed >= mails.length;
+				const total = started?.count ?? mails.length;
+				const none = !result.unsure && total > 0 && result.failed >= total;
 				const all = !result.unsure && result.failed === 0;
 				settleMove(origins, back, all ? true : none ? false : null);
 				if (!all && !none) await reread();

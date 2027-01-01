@@ -14,6 +14,7 @@
 	import MoveMenu from '../moves/MoveMenu.svelte';
 	import { mayCorrect } from '../moves/corrections';
 	import type { MoveTarget } from '../moves/moves';
+	import { mayTrust } from '../moves/trust';
 	import { Button, ErrorMessage, IconButton, messages } from '../ui';
 	import { narrow, twoPanes } from '../ui/width.svelte';
 	import AttachmentList from './AttachmentList.svelte';
@@ -40,6 +41,7 @@
 		/** Read or unread: by the button, or after 1.5 s. */
 		onmark: (read: boolean) => void;
 		onmove: (to: MoveTarget) => void;
+		ontrust: () => void;
 		onlock: (locked: boolean) => void;
 		onmute: (muted: boolean) => void;
 		/** The list of tags is open: by its button, the menu, or the key. */
@@ -69,6 +71,7 @@
 		onclose,
 		onmark,
 		onmove,
+		ontrust,
 		onlock,
 		onmute,
 		tagOpen = $bindable(),
@@ -183,6 +186,7 @@
 		<MoveMenu
 			{mails}
 			{onmove}
+			ontrust={reader.facts && mayTrust(reader.facts) ? ontrust : null}
 			{onlock}
 			{onmute}
 			ontag={() => (tagOpen = tags.length > 0)}
@@ -429,6 +433,11 @@
 			padding: 0.25rem 0.5rem calc(0.25rem + env(safe-area-inset-bottom));
 			border-top: 1px solid var(--line);
 			background: var(--bg);
+		}
+		/* Large text on a small phone: narrower rather than out of the screen. */
+		.bottom > :global(button) {
+			flex-shrink: 1;
+			min-width: 0;
 		}
 	}
 </style>
