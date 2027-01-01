@@ -1302,6 +1302,61 @@ async fn archiving_a_sender_says_how_many_then_does_it() {
 }
 
 #[tokio::test]
+async fn trusting_a_sender_says_what_it_does_then_does_it() {
+    let (h, provider, id, token) = one_mail().await;
+    let junk = Location::Junk;
+    h.mails.edit(id, |mail, now| {
+        mail.meta.sender = Some(EmailAddress::parse("news@shop.test").unwrap());
+        mail.meta.dmarc_passed = true;
+        now.location = junk.clone();
+    });
+    provider.set_box_location("m1", junk.clone());
+    let uri = format!("{MAILS}/{}/trust-sender", id.get());
+    let preview = async || json(send_auth(&h.router, "GET", &uri, &token).await).await;
+    let mut expected = json!({
+        "pattern": "shop.test",
+        "kind": "domain",
+        "trusted": false,
+        "rescues_mail": true,
+        "others": 0,
+    });
+    assert_eq!(preview().await, expected);
+
+    let job = job_of(send_auth(&h.router, "POST", &uri, &token).await).await;
+    let answer = ended(&h, &token, job).await;
+    assert_eq!(answer["kind"], "mails_move");
+    assert_eq!(answer["counters"], json!({"moved": 1}));
+    assert_eq!(h.mails.now(id).unwrap().location, Location::Inbox);
+    expected["trusted"] = json!(true);
+    expected["rescues_mail"] = json!(false);
+    assert_eq!(preview().await, expected);
+
+    let undo = format!("{MAILS}/moves/{job}/undo");
+    let job = job_of(send_auth(&h.router, "POST", &undo, &token).await).await;
+    ended(&h, &token, job).await;
+    assert_eq!(h.mails.now(id).unwrap().location, junk);
+    assert_eq!(preview().await["trusted"], false);
+}
+
+#[tokio::test]
+async fn a_sender_that_cannot_be_trusted_has_its_code() {
+    let (h, _, id, token) = one_mail().await;
+    let refused = async |id: i64, status: u16, code: &str| {
+        for method in ["GET", "POST"] {
+            let uri = format!("{MAILS}/{id}/trust-sender");
+            let res = send_auth(&h.router, method, &uri, &token).await;
+            assert_eq!(res.status(), status, "{method} {code}");
+            assert_eq!(json(res).await["error"]["code"], code);
+        }
+    };
+    h.mails.edit(id, |mail, _| mail.meta.dmarc_passed = false);
+    refused(id.get(), 409, "sender_not_verified").await;
+    h.mails.edit(id, |mail, _| mail.source = Location::Sent);
+    refused(id.get(), 409, "mail_sent").await;
+    refused(999, 404, "not_found").await;
+}
+
+#[tokio::test]
 async fn moving_requires_a_token() {
     let h = harness();
     for (method, uri) in [
@@ -1309,6 +1364,8 @@ async fn moving_requires_a_token() {
         ("POST", "/moves/1/undo"),
         ("GET", "/archive-sender?sender=a@example.test"),
         ("POST", "/archive-sender"),
+        ("GET", "/1/trust-sender"),
+        ("POST", "/1/trust-sender"),
     ] {
         let res = send(&h.router, method, &format!("{MAILS}{uri}")).await;
         assert_eq!(res.status(), 401, "{uri}");

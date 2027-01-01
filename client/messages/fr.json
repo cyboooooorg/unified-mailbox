@@ -89,6 +89,7 @@
 	"error_move_already_undone": "Cette action a déjà été annulée.",
 	"error_no_conversation": "Ce mail n'appartient à aucune conversation connue.",
 	"error_mail_sent": "Un mail que vous avez envoyé n'est pas trié.",
+	"error_sender_not_verified": "L'expéditeur de ce mail n'est pas vérifié.",
 	"error_unknown_tag": "Cette étiquette n'existe plus.",
 	"error_attachment_not_found": "Ce mail n'a pas cette pièce jointe.",
 	"error_attachment_too_large": "Cette pièce jointe dépasse 50 Mo.",

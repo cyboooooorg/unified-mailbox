@@ -27,6 +27,15 @@ pub enum TrustedSenderKindDto {
     Domain,
 }
 
+impl From<PatternKind> for TrustedSenderKindDto {
+    fn from(kind: PatternKind) -> Self {
+        match kind {
+            PatternKind::Address => TrustedSenderKindDto::Address,
+            PatternKind::Domain => TrustedSenderKindDto::Domain,
+        }
+    }
+}
+
 /// Where a trusted pattern comes from.
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -53,10 +62,7 @@ impl From<TrustedSenderSummary> for TrustedSenderDto {
     fn from(summary: TrustedSenderSummary) -> Self {
         TrustedSenderDto {
             pattern: summary.pattern.as_str().to_owned(),
-            kind: match summary.pattern.kind() {
-                PatternKind::Address => TrustedSenderKindDto::Address,
-                PatternKind::Domain => TrustedSenderKindDto::Domain,
-            },
+            kind: summary.pattern.kind().into(),
             source: match summary.source {
                 PatternSource::Config => TrustedSenderSourceDto::Config,
                 PatternSource::User => TrustedSenderSourceDto::User,

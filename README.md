@@ -1222,6 +1222,18 @@ each move is in the audit log. Nothing is ever deleted for good.
   address in the inbox of every account, the locked ones aside, and
   `POST /mails/archive-sender` with `{"sender": "news@example.com"}` archives
   them in a `mails_move` job.
+- `POST /mails/{id}/trust-sender` always accepts the sender of a mail: it
+  trusts its domain, or its address on a public webmail domain (see
+  [Trusted senders](#trusted-senders)), then moves to the inbox, in a
+  `mails_move` job, this mail when it is in the junk, and the other junk mails
+  of that sender in every account. Those others stay when they failed DMARC,
+  are flagged as phishing, were confirmed as spam or are locked. It answers
+  `409` with `sender_not_verified` when the mail itself failed DMARC, has no
+  sender or is flagged as phishing, and with `mail_sent` for one you sent.
+  Undoing the job also stops trusting the sender, unless it was trusted
+  before. `GET` on the same path says what it would do: the `pattern` and its
+  `kind`, whether it is already `trusted`, `rescues_mail`, and the number of
+  `others`.
 
 Two routes lock and unlock mails. Claude does not move a locked mail, and
 "archive all" from a sender leaves it, even one locked while it runs. The mail
@@ -1375,6 +1387,9 @@ dropped (`@Example.COM` is `example.com`). A webmail domain such as
 - `DELETE /trusted-senders/{pattern}` answers `204`. The path is parsed
   like the body (`%40Example.COM` removes `example.com`); an invalid
   pattern is a `422`, an unknown one a `404`.
+
+`POST /mails/{id}/trust-sender` trusts the sender of a mail and takes its
+mails out of the junk.
 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8000/api/v1/trusted-senders

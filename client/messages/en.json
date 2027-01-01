@@ -89,6 +89,7 @@
 	"error_move_already_undone": "This action was already undone.",
 	"error_no_conversation": "This mail belongs to no known conversation.",
 	"error_mail_sent": "A mail you sent is not sorted.",
+	"error_sender_not_verified": "The sender of this mail is not verified.",
 	"error_unknown_tag": "This tag no longer exists.",
 	"error_attachment_not_found": "This mail has no such attachment.",
 	"error_attachment_too_large": "This attachment is larger than 50 MB.",

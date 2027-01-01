@@ -30,6 +30,7 @@ const MESSAGES: Record<ErrorCode, () => string> = {
 	move_already_undone: () => m.error_move_already_undone(),
 	no_conversation: () => m.error_no_conversation(),
 	mail_sent: () => m.error_mail_sent(),
+	sender_not_verified: () => m.error_sender_not_verified(),
 	unknown_tag: () => m.error_unknown_tag(),
 	attachment_not_found: () => m.error_attachment_not_found(),
 	attachment_too_large: () => m.error_attachment_too_large(),
